@@ -280,7 +280,7 @@ Writeback errors (decisions 5392, 5415, Linux's errseq). `weir_rt_disk_lose` set
 
 ## Process
 
-**M-Malloc** (`src/main.rs` `malloc::one_thread`; glibc's `mallopt` parameters, process-wide). Default (an arena per thread, glibc's padding) → One thread (`M_ARENA_MAX` 1, `M_TOP_PAD` 64 MiB). Only `main` makes the transition, once, after parsing the command line and before the command thread starts, and only when the command runs on one thread (`Command::threads`); `weir lsp`, `weir explore` and `weir test --explore` with more than one job, and every library caller (the tests, the playground) stay in Default. No transition back. Off glibc there is one state.
+**M-Malloc** (`src/main.rs` `malloc::tune`; glibc's `mallopt` parameters, process-wide). Default (an arena per thread, glibc's padding) → Padded (an arena per thread, `M_TOP_PAD` 64 MiB) or One thread (`M_ARENA_MAX` 1, `M_TOP_PAD` 64 MiB). Only `main` makes the transition, once, after parsing the command line and before the command thread starts: to One thread when the command runs on one thread (`Command::threads`), else to Padded: `weir explore` and `weir test --explore` with more than one job, and a command that checks when a check runs on more than one thread (`WEIR_CHECK_THREADS`; one arena's lock held its workers up: 109,178 context switches and 3.9 s task-clock against 1,895 and 3.4 s on `weir check` of selfhost/roundtrip.weir at 4 threads). `weir lsp` and every library caller (the tests, the playground) stay in Default. No transition back. Off glibc there is one state.
 
 ## Invalid states and transitions found
 

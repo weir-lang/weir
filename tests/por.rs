@@ -63,13 +63,13 @@ fn explored() -> Vec<Explored> {
     let mut out = Vec::new();
     let mut add = |f: &Path, accept: bool, paths: usize, fuel: u64| {
         let src = std::fs::read_to_string(f).expect("read program");
-        let (io_faults, unchecked) = match common::annotations(&src, accept) {
-            Ok(common::Expect::Accept(run)) => (run.io_faults, None),
+        let (io_faults, weak, unchecked) = match common::annotations(&src, accept) {
+            Ok(common::Expect::Accept(run)) => (run.io_faults, run.weak, None),
             Ok(common::Expect::Reject {
                 io_faults,
                 unchecked,
                 ..
-            }) => (io_faults, unchecked),
+            }) => (io_faults, None, unchecked),
             _ => return,
         };
         let limits = match accept {
@@ -85,7 +85,8 @@ fn explored() -> Vec<Explored> {
             path: f.display().to_string(),
             src,
             checked: accept,
-            limits: limits.with(Rare::IoFaults, io_faults.unwrap_or(0)),
+            limits: (limits.with(Rare::IoFaults, io_faults.unwrap_or(0)))
+                .with(Rare::Weak, weak.unwrap_or(0)),
             budget: ExploreBudget {
                 paths,
                 fuel,

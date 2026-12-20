@@ -12,6 +12,11 @@ thread_local! {
 
 impl<'p> Index<'p> {
     fn divergence(&self) -> &Divergence {
+        self.shared_divergence()
+    }
+    /// The divergence call graph's decisions, made now if no query has: what another index of
+    /// the same program starts from (`Index::with_parts`), as a check's worker threads' do.
+    pub(in crate::check) fn shared_divergence(&self) -> &Arc<Divergence> {
         self.divergence.get_or_init(|| {
             #[cfg(test)]
             DIVERGENCES.with(|n| n.set(n.get() + 1));

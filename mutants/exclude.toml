@@ -409,10 +409,11 @@ what = "replace match guard own with true in Checker<'p>::check_resume\\b"
 what = "delete field why from struct InstSummary expression in Checker<'p>::(check_drop_unit|check_handler_unit)\\b"
 
 # The round number and the count of checked instances feed only the progress callback
-# (`weir lsp`'s progress), never a check. (Not line-anchored: `run`'s only arithmetic is
-# these two, and the anchors went stale; mutation pass over decisions 551–579.)
+# (`weir lsp`'s progress), never a check. (Not line-anchored: `rounds`' only arithmetic is
+# these two, and the anchors went stale; mutation pass over decisions 551–579; the loop
+# moved from `run` to `rounds` when the round's checks went to workers, decision 15396.)
 [[exclude]]
-what = "replace \\+=? with [-*]=? in Driver<'p>::run\\b"
+what = "replace \\+=? with [-*]=? in Driver<'p>::rounds\\b"
 
 # `begin_unit` resets `mute` before every instance check, and after a trait bound's
 # `infer` nothing of its unit reads it (its conformance check is skipped).
@@ -1404,15 +1405,6 @@ at = "if self.cuts.get() == cuts && !self.out() {"
 # searched-world program) and all 116 of tests/cli.rs pass.
 [[exclude]]
 what = "replace -= with (\\+=|/=) in M<'a, 'p, 't>::uninstall\\b"
-
-# Decision 4720, equivalent. `Explained::of` numbers a coin-space answer `index` by the pause
-# points before it, `partition_point(|&p| p < index)` over `paused`, the indices of pause
-# points; `index` is a coin's, never in `paused`, so `p <= index` is the same predicate.
-# (Column 63 picks that line's; the pause note's `p < *index` at column 62 is killed by
-# cli `a_path_mixing_coins_and_pauses_replays_as_explained`.) Probe: as above, all pass.
-[[exclude]]
-what = "^replace < with <= in Explained::of$"
-at = "index: *index - paused.partition_point(|&p| p < *index),"
 
 # Round gate `just deep c44e5395` wave 6 (as of 84896eb4). Probes ran each mutant gated by
 # `WEIR_MUT` in one release build (`/var/tmp/deep-survivors/patch/gate6.patch`), the
@@ -2785,17 +2777,6 @@ what = "replace \\+= with \\*= in BodyLowerer<'_>::lower_for_each\\b"
 [[exclude]]
 what = "delete match arm ast::ExprKind::Index\\{base, \\.\\.\\} in runs_code\\b"
 
-# Decisions 10053, 10059, a hang (the landing pass's TIMEOUT over cc0f4302b..c4483be04, rerun
-# and not caught). `through_elements`' worklist terminates only because `seen.insert(o)`
-# admits each node once; with `||` an `Element` node already seen is pushed again, so element
-# nodes whose origins reach one another refill the worklist forever. Probe: the pass's gate
-# build copied aside, list `git diff cc0f4302b c4483be04 -- src | weir-mutants --in-diff -
-# --list` (411 mutants, as the pass), `WEIR_SCHEMA_MUTANT=192 timeout 60 weir check
-# tests/corpus/reject/R-payload-mut-sibling-stored.w` exit 124 at 60 s, mutant 0 exit 1 in
-# 0.05 s. No test can do more than time out on it.
-[[exclude]]
-what = "replace && with \\|\\| in Ctx::through_elements\\b"
-
 # Decision 10098, a hang (the r10072 NativeMain hand-off pass's TIMEOUT over
 # 9e43138f9..7cd34a7dd, rerun and not caught). `settle_waits`' walk terminates only because
 # `blocked.insert(w)` admits each waiter once; with `||` a waiter still unsettled is pushed
@@ -3632,15 +3613,6 @@ nth = 1
 # bits, so `|` and `^` between them are one value. Probe: as above, mutant 242, identical.
 [[exclude]]
 what = "^replace \\| with \\^ in LocalInfo::keep_answer$"
-
-# Decision 11221, speed only. `may_borrow_into_shape`'s second `||` as `&&` keeps an answer
-# also where one of the two types names no declaration: under no closed parameter the answer
-# reads the two types and the declarations alone, so a kept one is the walk's. Probe: as
-# above, mutant 383, identical.
-[[exclude]]
-what = "^replace \\|\\| with && in Index<'p>::may_borrow_into_shape$"
-at = "if !closed.is_empty() || !names_decl(result) || !names_decl(storage) {"
-nth = 2
 
 # Decision 11225, equivalent. `run_writes`' first `||` as `&&` keeps the variants a closure
 # local's run writes: its call ends every loan of the storage it writes first (R-Loan clause
@@ -5153,3 +5125,60 @@ what = "^replace \\| with \\^ in dev$"
 [[exclude]]
 what = "^replace \\|\\| with && in Checker<'p>::retire_variants_by$"
 at = "let selfish = own(&x) || reached.iter().any(own);"
+
+# Decision 15400, speed only. `may_borrow_into_shape` keeps its answers by the two types'
+# numbers and the closed names, everything the walk reads, so which pairs it keeps (the
+# `names_decl` filter: `&&` as `||`, or either `!` deleted) changes how often it walks, never
+# an answer. Probe: the pass's build of a6ac59594, arms 42, 43 and 44 against arm 0, `weir check
+# --format json` output and exit code over every tests/corpus case, every `.weir` of
+# tests/surface, tests/std, examples and selfhost and `--lib` of each std and selfhost module
+# (9,781 runs each, spikes/r15312-speed/mutprobe.sh): none differs.
+[[exclude]]
+what = "^replace && with \\|\\| in Index<'p>::may_borrow_into_shape$"
+at = "if !names_decl(result) && !names_decl(storage) {"
+
+[[exclude]]
+what = "^delete ! in Index<'p>::may_borrow_into_shape$"
+at = "if !names_decl(result) && !names_decl(storage) {"
+
+# Decision 15400, speed only. `positions` keeps a type's borrow positions by its number, and
+# the walk reads the type, the declarations and `finite` alone, so keeping the types that name
+# no declaration instead of those that do (`!` deleted) changes only what is walked again.
+# Probe: as above, arm 46, 9,781 runs, none differs.
+[[exclude]]
+what = "^delete ! in Index<'p>::positions$"
+at = "if !names_decl(ty) {"
+# Decision 15370, equivalent (memory only). `keep` sizes a cell's history: `weak::HISTORY` stores
+# while the path may deviate once the data-race monitor records, else the latest alone. With `||`
+# a cell keeps four at `--weak 0` once a fork happened, where no load reads an older store and no
+# `store-order` place is offered (`weak_pick` asks nothing with the budget spent), and keeps four
+# before the first fork at `--weak 1`, where the one strand running knows every store (its floor
+# is the latest) and a forked strand inherits that knowledge with its clock; `store` and
+# `store_only` touch the cell alike for the sleep sets. Probe: arm 48 of the pass's own build
+# (`target/weir-mutants/gate/weir`, a0784b09f, `WEIR_SCHEMA_MUTANT=48`) against it unmutated,
+# `weir explore --max-paths 3000` at `--weak 0` and 1, with and without `--reduction sleep-sets`,
+# over the 166 accept cases of spikes/r15312-weakmem2/accept.list, tests/std/lockfree.weir,
+# lockfree_epoch.weir and search_lost_update.weir: 676 runs, no output differs.
+[[exclude]]
+what = "^replace && with \\|\\| in M<'a, 'p, 't>::keep$"
+# Decision 15325, equivalent. `store_reach` walks a known instance's state into what its instance
+# node depends on only where the state's capability lends (`state_lends_mut`); `-> true` walks a
+# state no op lends too. A store carrying a borrow can reach such a state, but the mutant then only
+# adds loan nodes to the landing set, and the storage behind them is reached by the unmutated walk
+# already, so no rule or line moves (round r15312's exclusion review: one program of a 9,872-program
+# survey gains a landing, with the same output). Probe: the pass's build of cbd016eb1 under arm 154
+# against arm 0, `weir check`'s rules and lines on 3,479 programs (both round hunts, HolderT's, the
+# three reviews', this triage's) and the 6,450 matrix programs naming an `&mut` result: none differs.
+[[exclude]]
+what = "^replace match guard self\\.state_lends_mut\\(ctx, o\\) with true in Checker<'p>::store_reach$"
+
+# Decision 15401, equivalent. `check_instance` takes a check back from the pool only where it
+# offered it (`offered`); with the guard `true` it asks for every check, and the pool finds one
+# never offered neither queued, running nor done and answers `None`, as the guard does (an
+# offered check is taken back in its round, so none is left done from an earlier one). Probe:
+# the arm built env-gated in a copy of cf32f28e2's tree, the lib tests of `check::units`,
+# `check::view` and `cli` pass (50 of 50), and `weir check --format short` at
+# `WEIR_CHECK_THREADS=4` over 7,337 programs (tests/corpus, tests/std, examples, selfhost) prints
+# and exits as the unmutated build on every one.
+[[exclude]]
+what = "^replace match guard offered with true in Driver<'p>::check_instance$"

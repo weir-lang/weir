@@ -16,11 +16,13 @@ use weir::package::{self, FetchMode, FsLoader, Packages};
 use weir::por::Reduction;
 use weir::query::Query;
 
-/// glibc's allocator, tuned once by `main` for a command whose work runs on one thread
-/// (`Command::threads`): the command thread, spawned for its stack, would allocate from an
-/// arena of its own, which glibc grows by an `mprotect` every few pages. `weir lsp` and an
-/// exploration on several threads keep glibc's default, an arena per thread, as one arena's
-/// lock would hold their threads up. Nothing where glibc is not the libc.
+/// glibc's allocator, tuned once by `main` for the threads a command runs its work on
+/// (`Command::threads`): a heap grows 64 MiB at a time, where glibc would grow it by an
+/// `mprotect` every few pages, and a command on one thread allocates from one arena, the main
+/// one, as its command thread, spawned for its stack, would take an arena of its own. A command
+/// on several threads (an exploration's jobs, a check's workers) keeps an arena per thread, as
+/// one arena's lock would hold its threads up; `weir lsp` keeps glibc's default. Nothing where
+/// glibc is not the libc.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod malloc {
     use std::ffi::c_int;
@@ -47,17 +49,19 @@ mod malloc {
         let _ = mallopt(param as c_int, value);
     }
 
-    /// One arena, the main one, grown 64 MiB at a time. Called before the command thread
-    /// starts (docs/state-machines.md M-Malloc).
-    pub(super) fn one_thread() {
-        set(Param::ArenaMax, 1);
+    /// Heaps grown 64 MiB at a time, and for `threads` of one a single arena, the main one.
+    /// Called before the command thread starts (docs/state-machines.md M-Malloc).
+    pub(super) fn tune(threads: usize) {
+        if threads == 1 {
+            set(Param::ArenaMax, 1);
+        }
         set(Param::TopPad, 64 << 20);
     }
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 mod malloc {
-    pub(super) fn one_thread() {}
+    pub(super) fn tune(_threads: usize) {}
 }
 
 /// One command's help: what `weir --help` lists, `weir <name> --help` prints, a usage error
@@ -80,6 +84,10 @@ const DIR: (&str, &str) = (
 );
 const ARGS: (&str, &str) = ("-- args..", "the program's arguments");
 const MAX_PATHS: (&str, &str) = ("--max-paths <n>", "the paths to run (default 100000)");
+const WEAK: (&str, &str) = (
+    "--weak <n>",
+    "the weak-memory deviations one path may take: an atomic load reading an older store, a store placed before a later one (default 0)",
+);
 const TOTAL_FUEL: (&str, &str) = (
     "--total-fuel <n>",
     "what the paths spend together (default 1000000000)",
@@ -222,7 +230,7 @@ const COMMANDS: &[Help] = &[
         name: "run",
         about: "check a program, then interpret it",
         usage: "usage: weir run [--unchecked] [--coins <i>,..] [--explain-path] [--trace-steps]
-                [--max-fuel <n>] [--io-faults <n>] [--dir <path>[:<name>]]..
+                [--max-fuel <n>] [--io-faults <n>] [--weak <n>] [--dir <path>[:<name>]]..
                 [--format human|short] <file.w|file.weir> [-- args..]",
         options: &[
             UNCHECKED,
@@ -240,6 +248,7 @@ const COMMANDS: &[Help] = &[
                 "--io-faults <n>",
                 "the I/O failures the path's choices may inject (default 0)",
             ),
+            WEAK,
             DIR,
             LAYOUT,
             ARGS,
@@ -249,7 +258,7 @@ const COMMANDS: &[Help] = &[
         name: "test",
         about: "run each `#[test]` function and doc test of a file or a package",
         usage: "usage: weir test [--explore | --native] [--max-paths <n>] [--max-fuel <n>]
-                 [--total-fuel <n>] [--jobs <n>] [--coins <test>=<i>,..]..
+                 [--total-fuel <n>] [--jobs <n>] [--weak <n>] [--coins <test>=<i>,..]..
                  [--filter <text>].. [--dir <path>[:<name>]].. [--format human|short]
                  [<file.w|file.weir|dir>] [-- args..]",
         options: &[
@@ -268,6 +277,7 @@ const COMMANDS: &[Help] = &[
             ),
             TOTAL_FUEL,
             JOBS,
+            WEAK,
             (
                 "--coins <test>=<i>,..",
                 "replay a choice path in the named `#[test]`; runs no doc test; repeatable",
@@ -286,8 +296,9 @@ const COMMANDS: &[Help] = &[
         about: "run every coin and scheduler path of a program, counting each outcome",
         usage: "usage: weir explore [--unchecked] [--conform] [--stop-on-failure] [--max-paths <n>]
                     [--max-fuel <n>] [--total-fuel <n>] [--jobs <n>] [--io-faults <n>]
-                    [--preemptions <n>] [--checkpoint-memory <MiB>] [--progress <s>]
-                    [--reduction none|sleep-sets] [--sample|--grow <seed> [--deviations <n>]]
+                    [--preemptions <n>] [--weak <n>] [--checkpoint-memory <MiB>]
+                    [--progress <s>] [--reduction none|sleep-sets]
+                    [--sample|--grow <seed> [--deviations <n>]]
                     [--dir <path>[:<name>]].. [--format human|short]
                     <file.w|file.weir> [-- args..]",
         options: &[
@@ -312,6 +323,7 @@ const COMMANDS: &[Help] = &[
                 "--preemptions <n>",
                 "the preemptions of one simulated thread by another one path may take (default 2)",
             ),
+            WEAK,
             (
                 "--checkpoint-memory <MiB>",
                 "the run-state copies paths resume from, held at once (default 1024; 0: none)",
@@ -980,6 +992,17 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             ) => {
                 *limits = limits.with(Rare::IoFaults, parsed(a, value(a)?, "a count")?);
             }
+            (
+                _,
+                Some(
+                    Command::Run { limits, .. }
+                    | Command::Explore { limits, .. }
+                    | Command::Test { limits, .. },
+                ),
+                "--weak",
+            ) => {
+                *limits = limits.with(Rare::Weak, parsed(a, value(a)?, "a count")?);
+            }
             (_, Some(Command::Explore { limits, .. }), "--preemptions") => {
                 *limits = limits.with(Rare::Preempt, parsed(a, value(a)?, "a count")?);
             }
@@ -1486,9 +1509,7 @@ fn main() -> ExitCode {
             return Exit::Refused.into();
         }
     };
-    if cmd.threads() == 1 {
-        malloc::one_thread();
-    }
+    malloc::tune(cmd.threads());
     let worker = std::thread::Builder::new()
         .name("weir".into())
         .stack_size(weir::STACK_BYTES)

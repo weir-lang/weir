@@ -528,6 +528,9 @@ pub struct Run {
     pub outcomes: Option<Vec<Outcome>>,
     /// `//~ IO-FAULTS n`: the `Rare::IoFaults` budget for the case's explores and runs.
     pub io_faults: Option<u32>,
+    /// `//~ WEAK n`: the `Rare::Weak` budget for an accept case's explores and runs (core.md §4
+    /// *Weak memory*).
+    pub weak: Option<u32>,
 }
 
 impl Run {
@@ -539,6 +542,7 @@ impl Run {
             trace: self.trace.or(base.trace),
             outcomes: self.outcomes.or(base.outcomes),
             io_faults: self.io_faults.or(base.io_faults),
+            weak: self.weak.or(base.weak),
         }
     }
 }
@@ -716,6 +720,9 @@ pub fn annotations(src: &str, accept: bool) -> Result<Expect, String> {
                         .map_err(|_| format!("bad `//~ IO-FAULTS {val}`"))?,
                 );
             }
+            "WEAK" => {
+                run.weak = Some(val.parse().map_err(|_| format!("bad `//~ WEAK {val}`"))?);
+            }
             "TRACE" => run.trace = Some(trace_events(val)?),
             "UNCHECKED" => unchecked = Some(val.parse()?),
             "PARSE" => {
@@ -751,7 +758,7 @@ pub fn annotations(src: &str, accept: bool) -> Result<Expect, String> {
             None => Ok(Expect::Accept(run)),
         };
     }
-    if let Some(e) = carried("reject", &["OUTCOME", "EVERY", "TRACE", "OUTCOMES"]) {
+    if let Some(e) = carried("reject", &["OUTCOME", "EVERY", "TRACE", "OUTCOMES", "WEAK"]) {
         return Err(e);
     }
     if errors.is_empty() {
@@ -1186,7 +1193,8 @@ pub fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
 /// it matches `exp`, and that sleep sets agree (`reduction_agrees`); returns the exploration.
 pub fn check_accept_run(an: &weir::Analysis, exp: &Run) -> Result<Exploration, String> {
     let (idx, sm) = (&an.accepted().expect("checked"), an.sources());
-    let limits = Limits::DEFAULT.with(Rare::IoFaults, exp.io_faults.unwrap_or(0));
+    let limits = (Limits::DEFAULT.with(Rare::IoFaults, exp.io_faults.unwrap_or(0)))
+        .with(Rare::Weak, exp.weak.unwrap_or(0));
     let mut walk = Walk::default();
     let ex = interp::explore(
         idx,

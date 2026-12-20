@@ -279,7 +279,15 @@ impl<'p> Checker<'p> {
             .filter_map(|l| ctx.nodes.loans.get(&l).filter(|loan| !loan.holder))
             .flat_map(|loan| loan.base.difference(&loan.behind).copied())
             .collect();
-        let points = |x: usize| match (ty, ctx.storage_ty(x)) {
+        // An element range a call lent is storage of the elements' type (`lend_elements`).
+        let typed = |x: usize| {
+            (ctx.storage_ty(x)).or_else(|| {
+                (ctx.is_element(x))
+                    .then(|| ctx.locals[x].ty())
+                    .filter(|t| **t != Ty::Unit)
+            })
+        };
+        let points = |x: usize| match (ty, typed(x)) {
             (Some(t), Some(s)) => self.idx.may_write_into(t, s),
             (Some(t), None) => self.has_mut_borrow(t),
             (None, _) => true,
@@ -410,28 +418,48 @@ impl<'p> Checker<'p> {
     /// would: each holder's frontier (R-Store clause 9) of what it holds (`held_in`), judged by
     /// the holder's storage type, followed on from there, never past a shared borrow, whose
     /// referent is frozen (W-Type clause 15). Anywhere else, or with a holder no type says,
-    /// everything the holders reach (a weak update; decision 12629).
+    /// everything the holders reach (a weak update; decision 12629). A mutex's holder node is
+    /// written only under its lock, which judges that store (R-Store clause 2): no store through
+    /// a place or a call's `&mut` lands there.
     pub(super) fn store_reach(
         &self,
         ctx: &Ctx,
         flow: &Flow,
         holders: &BTreeSet<usize>,
     ) -> BTreeSet<usize> {
-        let plain =
-            |h: &usize| (ctx.storage_ty(*h)).is_some_and(|t| self.idx.plain_through_shared(t));
-        if !holders.iter().all(plain) {
-            return flow.reach(holders);
-        }
+        // A capability's state stands for what its ops lend, which its clauses reach past only
+        // through what that state holds (`frontier`), never through its instance.
+        let plain = |h: &usize| {
+            ctx.locals[*h].kind == LocalKind::State
+                || (ctx.storage_ty(*h)).is_some_and(|t| self.idx.plain_through_shared(t))
+        };
         let mut seen = holders.clone();
-        let mut work: Vec<usize> = seen.iter().copied().collect();
-        while let Some(o) = work.pop() {
-            let held = ctx.held_in(flow, o);
-            for x in self.frontier(ctx, flow, ctx.storage_ty(o), &held) {
-                if seen.insert(x) {
-                    work.push(x);
+        if holders.iter().all(plain) {
+            let mut work: Vec<usize> = seen.iter().copied().collect();
+            while let Some(o) = work.pop() {
+                let held = ctx.held_in(flow, o);
+                // A known instance's state lends what its fields borrow (`op_deps`).
+                let held = match ctx.locals[o].kind {
+                    LocalKind::State if self.state_lends_mut(ctx, o) => std::borrow::Cow::Owned(
+                        (held.iter().copied())
+                            .flat_map(|x| match ctx.locals[x].kind {
+                                LocalKind::Instance => flow.origins(x).clone(),
+                                _ => BTreeSet::from([x]),
+                            })
+                            .collect(),
+                    ),
+                    _ => held,
+                };
+                for x in self.frontier(ctx, flow, ctx.storage_ty(o), &held) {
+                    if seen.insert(x) {
+                        work.push(x);
+                    }
                 }
             }
+        } else {
+            seen = flow.reach(holders);
         }
+        seen.retain(|x| ctx.locals[*x].kind != LocalKind::Holder);
         seen
     }
 

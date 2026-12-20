@@ -35,18 +35,27 @@ impl Default for Sha256 {
 }
 
 impl Sha256 {
+    /// Adds `bytes`: whole blocks are compressed straight from them, the rest kept until a
+    /// block fills.
     pub fn update(&mut self, mut bytes: &[u8]) {
         self.len = self.len.wrapping_add(bytes.len() as u64);
-        while !bytes.is_empty() {
+        if self.filled > 0 {
             let n = (64 - self.filled).min(bytes.len());
             self.block[self.filled..self.filled + n].copy_from_slice(&bytes[..n]);
             self.filled += n;
             bytes = &bytes[n..];
-            if self.filled == 64 {
-                compress(&mut self.state, &self.block);
-                self.filled = 0;
+            if self.filled < 64 {
+                return;
             }
+            compress_blocks(&mut self.state, std::slice::from_ref(&self.block));
+            self.filled = 0;
         }
+        let (blocks, rest) = bytes.as_chunks::<64>();
+        if !blocks.is_empty() {
+            compress_blocks(&mut self.state, blocks);
+        }
+        self.block[..rest.len()].copy_from_slice(rest);
+        self.filled = rest.len();
     }
 
     /// The digest as 64 lowercase hex digits.
@@ -58,6 +67,103 @@ impl Sha256 {
         }
         self.update(&bits.to_be_bytes());
         self.state.iter().map(|w| format!("{w:08x}")).collect()
+    }
+}
+
+/// Compresses `blocks` into `state` in order: with the CPU's SHA extensions where it has them
+/// (`shani`), each block by `compress` otherwise. The two compute the same function.
+fn compress_blocks(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+    #[cfg(target_arch = "x86_64")]
+    if shani::available() {
+        // SAFETY: `available` found the target features `shani::compress` is compiled with.
+        unsafe { shani::compress(state, blocks) };
+        return;
+    }
+    for block in blocks {
+        compress(state, block);
+    }
+}
+
+/// SHA-256's block function by the x86 SHA extensions (`sha256rnds2`, `sha256msg1`,
+/// `sha256msg2`): the state held as the ABEF and CDGH halves those instructions take, four
+/// rounds a step, the message schedule four words at a time.
+#[cfg(target_arch = "x86_64")]
+mod shani {
+    use std::arch::x86_64::*;
+
+    /// Whether this CPU has the SHA extensions and the SSE levels `compress` uses.
+    pub(super) fn available() -> bool {
+        std::arch::is_x86_feature_detected!("sha")
+            && std::arch::is_x86_feature_detected!("sse4.1")
+            && std::arch::is_x86_feature_detected!("ssse3")
+    }
+
+    /// Words `w[i-16..i]` in four vectors to the next four, `w[i..i+4]`.
+    #[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+    fn schedule(w0: __m128i, w1: __m128i, w2: __m128i, w3: __m128i) -> __m128i {
+        let t = _mm_add_epi32(_mm_sha256msg1_epu32(w0, w1), _mm_alignr_epi8(w3, w2, 4));
+        _mm_sha256msg2_epu32(t, w3)
+    }
+
+    /// Four rounds with message words `w` and round constants `K[4i..4i+4]`.
+    #[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+    fn rounds(abef: &mut __m128i, cdgh: &mut __m128i, w: __m128i, i: usize) {
+        let k = super::K[4 * i..4 * i + 4].as_chunks::<4>().0[0];
+        let k = _mm_set_epi32(k[3] as i32, k[2] as i32, k[1] as i32, k[0] as i32);
+        let t = _mm_add_epi32(w, k);
+        *cdgh = _mm_sha256rnds2_epu32(*cdgh, *abef, t);
+        *abef = _mm_sha256rnds2_epu32(*abef, *cdgh, _mm_shuffle_epi32(t, 0x0E));
+    }
+
+    /// # Safety
+    /// The CPU has the target features enabled here (`available`).
+    #[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+    pub(super) unsafe fn compress(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+        // Each 32-bit word of a block is big-endian.
+        let swap = _mm_set_epi64x(0x0c0d_0e0f_0809_0a0b, 0x0405_0607_0001_0203);
+        let word = |b: &[u8; 64], j: usize| {
+            let lane = b[16 * j..16 * j + 16].as_chunks::<16>().0[0];
+            _mm_shuffle_epi8(
+                _mm_set_epi64x(
+                    i64::from_le_bytes(lane[8..].try_into().expect("eight bytes")),
+                    i64::from_le_bytes(lane[..8].try_into().expect("eight bytes")),
+                ),
+                swap,
+            )
+        };
+        let lo = |s: &[u32], k: usize| (s[k] as i64) | ((s[k + 1] as i64) << 32);
+        let dcba = _mm_set_epi64x(lo(state, 2), lo(state, 0));
+        let hgfe = _mm_set_epi64x(lo(state, 6), lo(state, 4));
+        let cdab = _mm_shuffle_epi32(dcba, 0xb1);
+        let efgh = _mm_shuffle_epi32(hgfe, 0x1b);
+        let mut abef = _mm_alignr_epi8(cdab, efgh, 8);
+        let mut cdgh = _mm_blend_epi16(efgh, cdab, 0xf0);
+        for b in blocks {
+            let (abef0, cdgh0) = (abef, cdgh);
+            let mut w = [word(b, 0), word(b, 1), word(b, 2), word(b, 3)];
+            for (i, &wi) in w.iter().enumerate() {
+                rounds(&mut abef, &mut cdgh, wi, i);
+            }
+            for i in 4..16 {
+                let next = schedule(w[i % 4], w[(i + 1) % 4], w[(i + 2) % 4], w[(i + 3) % 4]);
+                w[i % 4] = next;
+                rounds(&mut abef, &mut cdgh, next, i);
+            }
+            abef = _mm_add_epi32(abef, abef0);
+            cdgh = _mm_add_epi32(cdgh, cdgh0);
+        }
+        let feba = _mm_shuffle_epi32(abef, 0x1b);
+        let dchg = _mm_shuffle_epi32(cdgh, 0xb1);
+        let dcba = _mm_blend_epi16(feba, dchg, 0xf0);
+        let hgef = _mm_alignr_epi8(dchg, feba, 8);
+        let mut out = [0u32; 8];
+        for (k, v) in [dcba, hgef].into_iter().enumerate() {
+            out[4 * k] = _mm_cvtsi128_si32(v) as u32;
+            out[4 * k + 1] = _mm_extract_epi32(v, 1) as u32;
+            out[4 * k + 2] = _mm_extract_epi32(v, 2) as u32;
+            out[4 * k + 3] = _mm_extract_epi32(v, 3) as u32;
+        }
+        *state = out;
     }
 }
 
@@ -126,4 +232,28 @@ fn sha256_matches_the_fips_vectors() {
         hex(&[&million[..]]),
         "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
     );
+}
+
+/// The block function this CPU runs (`compress_blocks`, by the SHA extensions where it has
+/// them) agrees with the portable one over runs of drawn blocks, from drawn states.
+#[cfg(test)]
+#[test]
+fn sha256_block_functions_agree() {
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    for n in 0..40 {
+        let blocks: Vec<[u8; 64]> = (0..n % 5 + 1)
+            .map(|_| std::array::from_fn(|_| next() as u8))
+            .collect();
+        let start: [u32; 8] = std::array::from_fn(|_| next() as u32);
+        let (mut fast, mut slow) = (start, start);
+        compress_blocks(&mut fast, &blocks);
+        blocks.iter().for_each(|b| compress(&mut slow, b));
+        assert_eq!(fast, slow, "{n} blocks");
+    }
 }

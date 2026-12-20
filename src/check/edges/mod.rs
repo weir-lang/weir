@@ -217,6 +217,7 @@ impl<'p> Checker<'p> {
             | LocalKind::Replaced
             | LocalKind::Element
             | LocalKind::Shared
+            | LocalKind::Holder
             | LocalKind::Loan => false,
         }
     }
@@ -624,6 +625,7 @@ impl<'p> Checker<'p> {
     pub(super) fn dead(&self, ctx: &Ctx, flow: &Flow, o: usize) -> bool {
         let l = &ctx.locals[o];
         !flow.get(o)
+            && l.kind != LocalKind::Holder
             && !flow.uninit.contains_key(&o)
             && (l.kind.is_node() || l.held_param || !self.local_is_copy(l))
     }
@@ -932,11 +934,7 @@ impl<'p> Checker<'p> {
                 };
                 self.err_noted(Rule::Escape, at, msg, vec![note]);
                 left = Some(Left::Region);
-            } else if let Some(&x) = ctx
-                .through_elements(flow, origins)
-                .intersection(nodes)
-                .next()
-            {
+            } else if let Some(&x) = ctx.through_held(flow, origins).intersection(nodes).next() {
                 // It borrows `x` directly (or through elements), so only its type can hold the
                 // borrow inside a parameter's values.
                 let owned = self.borrow_only_in_param(ty);
@@ -955,7 +953,7 @@ impl<'p> Checker<'p> {
                 continue;
             }
             let Some(&x) = ctx
-                .through_elements(flow, flow.origins(h))
+                .through_held(flow, flow.origins(h))
                 .intersection(nodes)
                 .next()
             else {
@@ -1248,6 +1246,7 @@ impl Ctx {
             | LocalKind::Referent
             | LocalKind::SelfField { .. }
             | LocalKind::Pending
+            | LocalKind::Holder
             | LocalKind::Frame
             | LocalKind::Generation
             | LocalKind::Variant

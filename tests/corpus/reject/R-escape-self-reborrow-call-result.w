@@ -1,6 +1,7 @@
-// corpus.md §5.S.2 R-escape-self-reborrow-call-result ❌ R-Escape: `s.p = get(&s.w)` stores into `s` a call's result that reaches what `s.w` points to through a shared borrow of `s.w`, and `take(s)` hands the pair to code that writes through `s.w` and reads `*s.p` (decision 13430)
-// The result holds no loan taken through `&mut o`, but it depends on `s`, the root of `&s.w`, so the store keeps `s` among what `s` holds and `s` depends on itself (R-Store clause 1, R-Escape clause 4): the argument depends on `s`, moved by that use. Base accepted it (decision 13480's H3). Rust refuses the move (E0505). Unchecked, frozen-referent reports the read.
-//~ ERROR R-Escape @13
+// corpus.md §5.S.2 R-escape-self-reborrow-call-result ❌ R-Escape, R-Loan: `s.p = get(&s.w)` stores into `s` a call's result that reaches what `s.w` points to through a shared borrow of `s.w`, and `take(s)` hands the pair to code that writes through `s.w` and reads `*s.p` (decision 13430)
+// The result holds no loan taken through `&mut o`, but it depends on `s`, the root of `&s.w`, so the store keeps `s` among what `s` holds and `s` depends on itself (R-Store clause 1, R-Escape clause 4): the argument depends on `s`, moved by that use. Base accepted it (decision 13480's H3). Rust refuses the move (E0505). Since decision 15420 `s` also keeps the shared loan `&s.w`, which lends what `s.w` points to, so handing `s` to a writer of it ends that loan: R-Loan at the same use, as the R-Loan text reads it (backlog L60 item 4). Unchecked, frozen-referent reports the read.
+//~ ERROR R-Escape @14
+//~ ERROR R-Loan @14
 //~ UNCHECKED violation frozen-referent
 struct S: forget { p: &Int, w: &mut Int }
 fn get(x: &&mut Int) -> &Int { &**x }

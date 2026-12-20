@@ -418,6 +418,13 @@ impl Checker<'_> {
         };
         let operand = (ctx.call_args.get(&e.id)).is_some_and(|u| u.reserved);
         let behind = !operand && lent.is_some_and(|t| self.has_mut_borrow(&t));
+        // A shared loan freezes what the `&mut`s at its place point to (R-Loan clause 14), its
+        // `behind`, kept apart from the place (clause 21).
+        if behind && !excl {
+            let more = self.behind_mut(ctx, flow, &lp.base);
+            let loan = ctx.nodes.loans.get_mut(&l).expect("a loan just taken");
+            loan.behind.extend(more.difference(&loan.base));
+        }
         let closure = self.closure_captures.contains(&e.id);
         let held_end = |shared| HeldEnd {
             borrow: site.name(),
@@ -906,7 +913,10 @@ impl Checker<'_> {
     /// loan's place lies what the `&mut`s held there point to too (`behind_mut`), which the
     /// callee may reach through them and hand out, or a write through the result may reach: the
     /// loan covers that storage whole, as its `behind`, which no write through the result lands
-    /// on directly (a cursor's item writes an element, never the collection's shape).
+    /// on directly (a cursor's item writes an element, never the collection's shape). A shared
+    /// loan's `behind` lies outside its place (`place_loan`): the result refining it keeps it as
+    /// such, never in its place, which would move where a read-out through the result lands
+    /// (`lock_payload`).
     /// Not where that loan is the element range the call lends (`lent`), which is the place.
     /// A result borrowing an instance's state reborrows through the `&mut`s that state holds
     /// (R-Loan clause 21): it refines their loans too, so a use of what they were taken from (an
@@ -1015,7 +1025,7 @@ impl Checker<'_> {
             return !m.is_mut();
         }
         let mut positions = Vec::new();
-        self.borrow_positions(ty, &mut FxSet::default(), &mut positions);
+        self.borrow_positions(ty, &mut positions);
         !positions.is_empty()
             && (positions.iter()).all(|p| matches!(p, Ty::Borrow(Mutability::Shared, ..)))
     }

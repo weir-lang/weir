@@ -1177,7 +1177,16 @@ impl<'p> Checker<'p> {
             // into `*w` under that node instead of a loan (`s.p = get(&s.w, …)`).
             let (own, _) = loans_of(w);
             let excl = |l: &usize| ctx.nodes.loans[l].excl;
+            // A holder's loans, a subset of the writer's with one exclusive, need one among
+            // the writer's: without it no holder is kept, and none is walked.
+            if !own.iter().any(excl) {
+                continue;
+            }
             for h in 0..ctx.locals.len() {
+                // A local with no origins reaches no loan.
+                if flow.origins(h).is_empty() {
+                    continue;
+                }
                 let (held, selfish) = loans_of(h);
                 if h != w
                     && !selfish
@@ -1393,8 +1402,16 @@ impl<'p> Checker<'p> {
     /// of received storage depends on that position's stand-in, so a body that runs an owner's
     /// backing it was handed marks the parameter that brought it
     /// (`enters_backings`; hole 7279). A type parameter's value (its glue is the caller's,
-    /// `destroys`), an answer and a continuation's frame are opaque.
-    pub(super) fn borrow_positions(&self, ty: &Ty, seen: &mut FxSet<Ty>, out: &mut Vec<Ty>) {
+    /// `destroys`), an answer and a continuation's frame are opaque. Appended to `out` in walk
+    /// order; a type naming a declaration has its list kept per index (`Index::positions`).
+    pub(super) fn borrow_positions(&self, ty: &Ty, out: &mut Vec<Ty>) {
+        self.idx.positions(ty, out, |ty, out| {
+            self.positions_walk(ty, &mut FxSet::default(), out)
+        });
+    }
+    /// `borrow_positions`, walked: it reads the type, the declarations and whether the program
+    /// is finite (`Index::finite`) alone.
+    fn positions_walk(&self, ty: &Ty, seen: &mut FxSet<Ty>, out: &mut Vec<Ty>) {
         match ty {
             Ty::Dyn(_, _, DynHolds::Owned, _) => {}
             Ty::Borrow(..)
@@ -1410,7 +1427,7 @@ impl<'p> Checker<'p> {
             | Ty::Gen(_, t)
             | Ty::Rc(_, _, t)
             | Ty::Mutex(t)
-            | Ty::Array(_, t) => self.borrow_positions(t, seen, out),
+            | Ty::Array(_, t) => self.positions_walk(t, seen, out),
             Ty::Named(n, home, args) => {
                 // By instance, as `Index::seen_key` cuts its walks: by declaration where a use
                 // is expansive (W-Type), whose instances are unbounded.
@@ -1422,7 +1439,7 @@ impl<'p> Checker<'p> {
                     return;
                 }
                 for f in (self.idx.fields_homed(n, home.as_deref(), args)).unwrap_or_default() {
-                    self.borrow_positions(&f, seen, out);
+                    self.positions_walk(&f, seen, out);
                 }
             }
             plain_ty!()
@@ -1443,7 +1460,7 @@ impl<'p> Checker<'p> {
     /// where two such parameters appear: `owned` on either alone leaves the other's borrows.
     pub(super) fn borrow_only_in_param(&self, ty: &Ty) -> Option<(String, Span)> {
         let mut positions = Vec::new();
-        self.borrow_positions(ty, &mut FxSet::default(), &mut positions);
+        self.borrow_positions(ty, &mut positions);
         if !positions.is_empty() {
             return None;
         }

@@ -339,10 +339,10 @@ const RUNS = new Set(["run", "explore", "trace"]);
 let busy = false;
 
 // The paths the last exploration found, replayable from the Trace menu. An option's value is the
-// path's answers, `{ coins, pauses }`, as the engine's trace request takes them.
+// path's answers, `{ coins, pauses, weak }`, as the engine's trace request takes them.
 function resetTrace() {
   const t = $("trace");
-  t.innerHTML = '<option value="">Trace…</option><option value=\'{"coins":[],"pauses":[]}\'>default path</option>';
+  t.innerHTML = '<option value="">Trace…</option><option value=\'{"coins":[],"pauses":[],"weak":[]}\'>default path</option>';
   t.disabled = busy;
 }
 
@@ -351,11 +351,13 @@ function fillTrace(paths) {
   for (const p of paths) {
     const o = document.createElement("option");
     const pauses = p.pauses ?? [];
-    o.value = JSON.stringify({ coins: p.coins, pauses });
+    const weak = p.weak ?? [];
+    o.value = JSON.stringify({ coins: p.coins, pauses, weak });
     // The path as `weir explore` prints it after `coin:`: the indices of its `true` answers, then
-    // those of its pauses after a `p` (systems.md §21.17).
+    // those of its pauses after a `p` (systems.md §21.17), then its weak-memory answers after a
+    // `w` (docs/core.md §4).
     const trues = (a, pre) => a.flatMap((c, i) => (c ? [`${pre}${i}`] : []));
-    const items = [...trues(p.coins, ""), ...trues(pauses, "p")];
+    const items = [...trues(p.coins, ""), ...trues(pauses, "p"), ...trues(weak, "w")];
     o.textContent = `${p.label}  [${items.length ? items.join(",") : "(none)"}]`;
     $("trace").append(o);
   }

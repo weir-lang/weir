@@ -307,6 +307,11 @@ impl<'p> W<'p> {
 
     pub(super) fn expr(&mut self, e: &Expr) -> Res {
         let span = e.span;
+        // W-Type clause 13's capability sentence reads the capability graph of the whole
+        // program, which `KW.check` does not transcribe (decision 15430).
+        if self.growing.contains(&span) {
+            self.reject("instance-growing recursion (W-Type clause 13)", span)?;
+        }
         match &e.kind {
             ExprKind::Unit => self.ctor("unit", span),
             ExprKind::Int(n) => {

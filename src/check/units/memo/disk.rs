@@ -702,6 +702,11 @@ impl<'p> Disk<'p> {
         })
     }
 
+    /// Whether `replay` may find a certified check of `unit`.
+    pub(in crate::check) fn has(&self, unit: Unit<'p>) -> bool {
+        self.certs.get(&unit).is_some_and(|c| !c.is_empty())
+    }
+
     fn replay_one(
         digests: &mut Digests<'p>,
         cert: &Cert,
@@ -810,6 +815,19 @@ mod tests {
                 warm.rechecked
             );
         }
+    }
+
+    /// A run may replay a unit's check from the kept certificates (`Disk::has`, which keeps the
+    /// workers off it) only where one certifies the unit as it now is: after a body edit of `f`,
+    /// `f`'s certificate is stale and `h`'s stands.
+    #[test]
+    fn only_a_unit_certified_as_it_stands_may_replay() {
+        let certs = run_with_records(&program(BASE), None).1.expect("accepted");
+        let new = program(&BASE.replacen("x +% 1", "x +% 3", 1));
+        let idx = Index::new(&new);
+        let disk = Disk::new(&certs, &certificate_key(&new), &idx).expect("the same key");
+        assert!(!disk.has(Unit::Fn("f")), "a stale certificate of `f`");
+        assert!(disk.has(Unit::Fn("h")), "no certificate of `h`");
     }
 
     /// A declaration edit changes the key, and certificates of another key replay nothing; a

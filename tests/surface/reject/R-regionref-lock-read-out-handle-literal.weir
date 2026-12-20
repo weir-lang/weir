@@ -1,0 +1,25 @@
+// surface-only R-regionref-lock-read-out-handle-literal ❌ R-RegionRef: a `&Mutex` read out of another tracked value (`&*(*q).r`) is locked to store a borrow of the tracked arena's own storage into a value already in it: the holder the handles carry lies past a `Ref[t]`, so the store is into `t`'s storage (decision 15315; hole 12634)
+//~ ERROR R-RegionRef @23
+//~ UNCHECKED violation object-liveness
+struct Leaf: destruct { d: u8 } drop { event("leaf") }
+struct Node: destruct { peer: Option<&Leaf> } drop { if let Some(l) = self.peer { if l.d == 1u8 { event("one") } else { event("other") } } }
+struct W: destruct { r: Ref<Mutex<Node>>, k: u8 }
+struct Q: destruct { r: Ref<Mutex<Node>>, k: u8 }
+fn no() -> Bool { false }
+fn go(m: &Mutex<Node>, l: &Leaf) with Lock { m.with_lock(|p| { p.peer = Some(l); }) }
+fn look(m: &Mutex<Node>, l: &Leaf) -> u8 with Lock { m.with_lock(|p| { if p.peer.is_some() { l.d } else { 0u8 } }) }
+fn pass(m: &Mutex<Node>, l: &Leaf) with Lock { go(m, l) }
+fn pass_look(m: &Mutex<Node>, l: &Leaf) -> u8 with Lock { look(m, l) }
+impl Leaf {
+    fn pin(&self, m: &Mutex<Node>) with Lock { m.with_lock(|p| { p.peer = Some(self); }) }
+    fn peek(&self, m: &Mutex<Node>) -> u8 with Lock { m.with_lock(|p| { if p.peer.is_some() { self.d } else { 0u8 } }) }
+}
+fn main() with Alloc, Lock {
+    let t = tracked_arena();
+    let o = alloc_ref(t, mutex(Node { peer: None }));
+    let q = alloc_ref(t, Q { r: o, k: 1u8 });
+    let mx = &*(*q).r;
+    let b = alloc_ref(t, Leaf { d: 1u8 });
+    (mx).with_lock(|p| { p.peer = Some(&*b); });
+    destroy t;
+}

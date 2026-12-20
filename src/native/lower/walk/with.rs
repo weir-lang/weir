@@ -284,7 +284,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 body_fn: body_fn_sym.clone(),
                 ans_ty: ans_ty.clone(),
                 ans_mty: *ans_mty,
-                outward: self.may_suspend_outward(None),
+                outward: self.body_may_suspend_outward(args, body),
                 tasks,
                 exits: false,
             };
@@ -306,7 +306,6 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 self.note_held_owner_fields(t, fplace, true);
             }
         }
-        self.refuse_outer_move(span, &format!("the state of `{}`", hdecl.name))?;
         let built = self.build_with_body_fn(
             body_fn_sym.clone(),
             cap_binder,
@@ -372,7 +371,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 body_fn: body_fn_sym.clone(),
                 ans_ty: final_ty.clone(),
                 ans_mty: final_mty,
-                outward: self.may_suspend_outward(None),
+                outward: self.body_may_suspend_outward(args, body),
                 tasks: makes_tasks(hdecl),
                 exits,
             };
@@ -579,6 +578,16 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             self.cx.frame_srcs.insert(sym.clone(), src);
         }
         let mut call_args = self.visible_operands(&vis, false)?;
+        // Each word of a closure environment made outside the body that holds a pool the body
+        // reaches, by its address: the body stores a pool it moves there too, as this unit
+        // does its own literals' (`relocate_pool`, decision 14515).
+        let words: Vec<(String, Place)> = (self.pool_envs.iter())
+            .filter(|(r, _)| vis.pools.iter().any(|(p, _)| p == r))
+            .cloned()
+            .collect();
+        let words: Vec<(String, Operand)> = (words.into_iter())
+            .map(|(r, w)| (r, self.addr_of_place(w)))
+            .collect();
         // Each exit the body takes past the `with`, numbered from 2 (0 is a normal end, 1 an
         // unwind).
         let mut exits: Vec<(ExitTargetKey, Ty, MirTy)> = Vec::new();
@@ -654,8 +663,6 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             ..self.child_env()
         };
         let mut sub = FnBuilder::for_unit(self.cx, sym, ret_mty, FnShape::WithBody, env);
-        (sub.outer_pool_envs).extend(self.outer_pool_envs.iter().cloned());
-        (sub.outer_pool_envs).extend(self.pool_envs.iter().map(|(r, _)| r.clone()));
         let cap_lid = sub.add_param(MirTy::Ptr);
         for (n, vb) in vis.vars {
             let lid = sub.add_param(MirTy::Ptr);
@@ -692,6 +699,11 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             call_args.push(Operand::local(*orig_lid, MirTy::Ptr));
             sub.enter_glue(lid, sdecl, stargs.clone(), home.clone());
         }
+        for (r, at) in words {
+            let lid = sub.add_param(MirTy::Ptr);
+            call_args.push(at);
+            sub.pool_envs.push((r, Place::deref(lid, MirTy::Ptr)));
+        }
         call_args.extend(slot_args);
         for slot in &mut exit_slots {
             if slot.caller_local.is_some() {
@@ -708,7 +720,6 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             closure,
             ..
         } = sub.lower_block_typed(body, with_ty)?;
-        sub.refuse_outer_move(body.span, "a binding")?;
         // A literal the body made as its value has its environment in the body's frame, which
         // ends with the body: the body copies it into a slot of this function's, which the value
         // then names (decision 154: a `with` may yield a closure naming none of its own).

@@ -1005,6 +1005,8 @@ impl<'p> Checker<'p> {
         self.group_spots.extend(groups.map(|(_, a)| a.id));
         let ctor_args = self.check_args_footed(ctx, flow, footed, types, args, span, &what, &nodes);
         self.cross_args(ctx, flow, &ctor_args, span);
+        // Its clauses may store what the fields borrow through a Δ_inst op's `&mut` result.
+        self.store_into_lent(ctx, flow, &inst, &ctor_args, span);
         self.forget_ran(ctx, flow, &nodes);
         self.moving_home = saved_home;
         // The fields fix the slots the capabilities left as a call's arguments do (R-Home
@@ -2856,7 +2858,7 @@ impl<'p> Checker<'p> {
     /// `&` is read-only (W-Type clause 15) but for a `Mutex` payload or a handle's target
     /// (`has_mut_borrow`), so only through an `&mut` it reaches by value or such a payload,
     /// and not through an `&mut T` whose `T` holds no borrow (`resize`'s `&mut Mem[_]`).
-    fn writes_through(&self, ty: &Ty) -> bool {
+    pub(super) fn writes_through(&self, ty: &Ty) -> bool {
         match ty {
             Ty::Borrow(Mutability::Mut, t, _) if !self.idx.carries_borrow(t) => false,
             _ => self.has_mut_borrow(ty),

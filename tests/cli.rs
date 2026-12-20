@@ -211,6 +211,74 @@ fn main() -> usize {
     assert_eq!(err, want);
 }
 
+/// The handle cells a type holds (`written_cells`) depend on the bounds of the type parameters
+/// in scope: two functions over one `Rc` cell type, each storing a value of the parameter the
+/// other bounds `owned`, are each R-Store at their own store, whichever is checked first (a
+/// list kept across their scopes dropped the second).
+#[test]
+fn rc_cell_stores_under_crossed_owned_bounds_are_each_reported() {
+    let src = "struct Two<A, B>: forget { a: A, b: B }
+fn put<T: copy>[Lock: Lock](m: &Mutex[Option<T>], r: &T) -> Unit {
+    Lock.with_lock(m, |o: &mut Option<T>| -> Unit { let old = replace(o, Some<T>(*r)); destroy old; });
+}
+fn second<T: copy owned, U: copy>[al: Alloc, Lock: Lock](v: U) -> U {
+    let c: Rc[_] Two<Mutex[Option<T>], Mutex[Option<U>]> = rc[al](Two<Mutex[Option<T>], Mutex[Option<U>]> { a: mutex<Option<T>>(None<T>()), b: mutex<Option<U>>(None<U>()) });
+    let x = v;
+    put<U>[Lock](&(*c).b, &x);
+    destroy c;
+    v
+}
+fn first<T: copy, U: copy owned>[al: Alloc, Lock: Lock](v: T) -> T {
+    let c: Rc[_] Two<Mutex[Option<T>], Mutex[Option<U>]> = rc[al](Two<Mutex[Option<T>], Mutex[Option<U>]> { a: mutex<Option<T>>(None<T>()), b: mutex<Option<U>>(None<U>()) });
+    let x = v;
+    put<T>[Lock](&(*c).a, &x);
+    destroy c;
+    v
+}
+fn main[al: Alloc, Lock: Lock]() -> Int { first<Int, Int>[al, Lock](7) +% second<Int, Int>[al, Lock](7) }
+";
+    let (code, _, err) = run("main.w", src, &["check", "--format", "short"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("main.w:8:5: error[R-Store]: this call may store a borrow into a `Mutex`")
+            && err.contains("main.w:5:33: help: declare `U: copy owned`")
+            && err.contains(
+                "main.w:15:5: error[R-Store]: this call may store a borrow into a `Mutex`"
+            )
+            && err.contains("main.w:12:17: help: declare `T: copy owned`"),
+        "{err}"
+    );
+}
+
+/// A capability seen as each of two effects it includes, by two drop glues in one unit, is
+/// judged against each glue's own effect's ops (`view_as`): the second glue's `park`, a `once`
+/// clause that cancels, fails its inferred `linear`, though the first glue's effect has no
+/// `park`.
+#[test]
+fn one_capability_viewed_as_two_included_effects_keeps_each_effects_ops() {
+    let src = "effect P { tail op p() -> Unit; }
+effect M : P { once op park() -> Unit; }
+effect A : M { tail op a() -> Unit; }
+handler H for A { tail p() { () } once park() cont k { cancel k } tail a() { () } }
+struct G1: destruct {} drop[q: P] { q.p() }
+struct G2: destruct {} drop[c: M] { c.park() }
+fn main() -> Unit {
+    with h = H {
+        let g1 = G1 {};
+        destroy[h] g1;
+        let g2 = G2 {};
+        destroy[h] g2
+    }
+}
+";
+    let (code, _, err) = run("main.w", src, &["check", "--format", "short"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("main.w:12:9: error[R-Bound]: the `A` capability supplied for `c` does not satisfy the drop glue of `G2`'s bound: it supplies `park: once`; `c.park: linear` required"),
+        "{err}"
+    );
+}
+
 /// A call that may store a borrow into a `Mutex` in two `Rc` cells past their handles, each
 /// payload holding borrows only inside values of one type parameter `T`, suggests the one
 /// bound that keeps both borrow-free: `T: owned`, with its fix, as for one cell.
@@ -4491,6 +4559,552 @@ fn cancelled_completion_makes_no_fault_choice() {
     assert!(
         out.starts_with("paths: 46 (all), inconclusive: 1\n"),
         "{out}"
+    );
+}
+
+/// IRIW [from the C11 litmus tests, Batty et al., POPL 2011]: two branches store 1 to `x` and
+/// to `y`, two load both in opposite orders, and value 1 is the readers disagreeing on which
+/// store came first (core.md §4 *Weak memory*). `weir explore --weak 1` meets it with `Relaxed`
+/// accesses and with `Release` stores and `Acquire` loads, which RC11 does not order across
+/// cells, never with `SeqCst` ones; with no weak-memory budget, never. No preemption is needed:
+/// the branches' ends hand over.
+#[test]
+fn weak_memory_iriw_readers_disagree_below_seqcst() {
+    let iriw = |store: &str, load: &str| {
+        format!(
+            "effect E {{ tail op run() -> Int; }}
+handler C[th: Threads] for E shared cross {{
+    tail run() {{
+        let x = atomic(0);
+        let y = atomic(0);
+        let p = atomic(0);
+        let q = atomic(0);
+        par[th] i in 0..4 {{
+            if i == 0 {{
+                atomic_store(&x, 1, {store})
+            }} else if i == 1 {{
+                atomic_store(&y, 1, {store})
+            }} else if i == 2 {{
+                let a = atomic_load(&x, {load});
+                let b = atomic_load(&y, {load});
+                atomic_store(&p, a *% 10 +% b, Relaxed)
+            }} else {{
+                let c = atomic_load(&y, {load});
+                let d = atomic_load(&x, {load});
+                atomic_store(&q, c *% 10 +% d, Relaxed)
+            }}
+        }};
+        if atomic_load(&p, SeqCst) == 10 {{ if atomic_load(&q, SeqCst) == 10 {{ 1 }} else {{ 0 }} }} else {{ 0 }}
+    }}
+}}
+fn main[th: Threads]() -> Int {{ with c = C[th] {{ c.run() }} }}
+"
+        )
+    };
+    for (store, load, weak) in [
+        ("Relaxed", "Relaxed", true),
+        ("Release", "Acquire", true),
+        ("SeqCst", "SeqCst", false),
+    ] {
+        let src = iriw(store, load);
+        for (budget, disagree) in [("0", false), ("1", weak)] {
+            let args = ["explore", "--preemptions", "0", "--weak", budget];
+            let (code, out) = weir("iriw.w", &src, &args);
+            assert_eq!(code, 0, "{store}/{load} --weak {budget}: {out}");
+            assert_eq!(
+                out.contains("value 1:"),
+                disagree,
+                "{store}/{load} --weak {budget}: {out}"
+            );
+        }
+    }
+}
+
+/// A seeded bug only weak memory shows (core.md §4 *Weak memory*): a seqlock reader that loads
+/// the version again with no `fence(Acquire)` before it [Boehm, MSPC 2012] validates a torn
+/// snapshot of two `Relaxed` cells. The interleavings alone never show it (`weir explore
+/// --stop-on-failure`, exit 0); under `--weak 1` the search stops at it (exit 9) on a path whose
+/// `stale-read` deviation is in the `w` index space, and `weir run --coins` replays that path
+/// to the same halt with no `--weak`. A-weak-seqlock-fenced is the fenced reader.
+#[test]
+fn weak_memory_finds_a_seqlock_reader_missing_its_fence() {
+    const SEQLOCK: &str = "effect E { tail op run() -> Int; }
+handler C[th: Threads, f: Fatal] for E shared cross {
+    tail run() {
+        let s = atomic(0);
+        let a = atomic(0);
+        let b = atomic(0);
+        par[th] i in 0..2 {
+            if i == 0 {
+                atomic_store(&s, 1, Relaxed);
+                fence(Release);
+                atomic_store(&a, 1, Relaxed);
+                atomic_store(&b, 1, Relaxed);
+                atomic_store(&s, 2, Release)
+            } else {
+                let v1 = atomic_load(&s, Acquire);
+                let x = atomic_load(&a, Relaxed);
+                let y = atomic_load(&b, Relaxed);
+                let v2 = atomic_load(&s, Relaxed);
+                if v1 == v2 { if v1 == 1 { () } else { if x == y { () } else { f.fatal(\"torn snapshot\") } } } else { () }
+            }
+        };
+        atomic_load(&a, SeqCst)
+    }
+}
+fn main[th: Threads, f: Fatal]() -> Int { with c = C[th, f] { c.run() } }
+";
+    let (code, out) = weir("seqlock.w", SEQLOCK, &["explore", "--stop-on-failure"]);
+    assert_eq!(code, 0, "{out}");
+    let args = ["explore", "--stop-on-failure", "--weak", "1"];
+    let (code, out) = weir("seqlock.w", SEQLOCK, &args);
+    assert_eq!(code, 9, "{out}");
+    assert!(out.contains("outcome: halt \"torn snapshot\""), "{out}");
+    assert!(
+        out.contains(" stale-read: the load read the store "),
+        "{out}"
+    );
+    let coins = (out.lines())
+        .find_map(|l| l.strip_prefix("coin: "))
+        .expect("the path");
+    assert!(coins.split(',').any(|c| c.starts_with('w')), "{out}");
+    let (_, out) = weir("seqlock.w", SEQLOCK, &["run", "--coins", coins]);
+    assert!(out.contains("outcome: halt \"torn snapshot\""), "{out}");
+}
+
+/// `std::lockfree`'s epoch under weak memory (decision 15376): `lfm_pin` reads the epoch again
+/// after publishing its record and re-pins until the two agree, and the thread that unlinks a
+/// node stamps it by a read-modify-write of the epoch. Before, `weir explore --weak 1` met a
+/// use-after-free (`raw`) on both programs: in tests/std/lockfree.weir a reader whose record
+/// became visible two epochs behind, in tests/std/lockfree_epoch.weir a reader pinned at the
+/// epoch an advance stored that never saw the unlink; each read the link the unlink overwrote
+/// (a stale read) and followed it into the freed node. Every path now ends in the one outcome,
+/// on more paths than with no weak-memory budget, so stale reads were offered.
+#[test]
+fn lockfree_epoch_holds_under_weak_memory() {
+    let paths = |out: &str| -> Option<usize> {
+        let line = out.lines().next()?;
+        let n = line.strip_prefix("paths: ")?.split(' ').next()?;
+        n.parse().ok()
+    };
+    for (path, value) in [
+        ("tests/std/lockfree.weir", 2050),
+        ("tests/std/lockfree_epoch.weir", 1010),
+    ] {
+        let src = fixture(path);
+        let mut seen = Vec::new();
+        for budget in ["0", "1"] {
+            let (code, out) = weir("map.weir", &src, &["explore", "--weak", budget]);
+            assert_eq!(code, 0, "{path} --weak {budget}: {out}");
+            let n = paths(&out).unwrap_or_else(|| panic!("{path}: {out}"));
+            let all = format!(
+                "paths: {n} (all), inconclusive: 0\noutcome: every path ends in an outcome\n  \
+                 value {value}: {n} paths\n"
+            );
+            assert_eq!(out, all, "{path} --weak {budget}");
+            seen.push(n);
+        }
+        assert!(seen[1] > seen[0], "{path}: {seen:?}");
+    }
+}
+
+/// A weak-memory deviation that spends the path's last unit offers only answers the rest of
+/// the path can tell apart (decision 15377, core.md §4 *Weak memory*): after it every load reads
+/// a cell's latest store. At `--preemptions 0` the writer runs first. A reader loading twice
+/// after `Relaxed` stores of 1, 2 and 1 is offered the 2 and the initial 0 at `--weak 1`, not
+/// the first 1, alike the latest (3 paths); at `--weak 2` its first read still may take the
+/// first 1, so the second reads the 2 after it (value 12). A store of 5 beside stores of 1 and
+/// 2 goes before them at one place, not two (2 paths). A store of 1 that does not release,
+/// followed by a `Release` store of 1, is still offered: read by an `Acquire` load it acquires
+/// nothing, and the reader's read of the slot the release published races (`--unchecked`).
+#[test]
+fn weak_memory_offers_no_answer_the_path_cannot_tell_apart() {
+    const READS: &str = "effect E { tail op run() -> Int; }
+handler C[th: Threads] for E shared cross {
+    tail run() {
+        let x = atomic(0);
+        let r = atomic(0);
+        par[th] i in 0..2 {
+            if i == 0 {
+                atomic_store(&x, 1, Relaxed);
+                atomic_store(&x, 2, Relaxed);
+                atomic_store(&x, 1, Relaxed)
+            } else {
+                let a = atomic_load(&x, Relaxed);
+                let b = atomic_load(&x, Relaxed);
+                atomic_store(&r, a *% 10 +% b, Relaxed)
+            }
+        };
+        atomic_load(&r, SeqCst)
+    }
+}
+fn main[th: Threads]() -> Int { with c = C[th] { c.run() } }
+";
+    const STORES: &str = "effect E { tail op run() -> Int; }
+handler C[th: Threads] for E shared cross {
+    tail run() {
+        let x = atomic(0);
+        par[th] i in 0..2 {
+            if i == 0 {
+                atomic_store(&x, 1, Relaxed);
+                atomic_store(&x, 2, Relaxed)
+            } else {
+                atomic_store(&x, 5, Relaxed)
+            }
+        };
+        atomic_load(&x, SeqCst)
+    }
+}
+fn main[th: Threads]() -> Int { with c = C[th] { c.run() } }
+";
+    const RELEASED: &str = "effect E { tail op run() -> Int; }
+handler C[th: Threads, al: Alloc[heap], fr: Free[heap]] for E shared cross {
+    tail run() {
+        let n = alloc_raw<Int>[al](1usize);
+        let src = atomic(n);
+        let flag = atomic(0);
+        let done = atomic(0);
+        let out = atomic(0);
+        par[th] i in 0..2 {
+            let p = atomic_load(&src, Relaxed);
+            if i == 0 {
+                unsafe { ptr_write(p, 7) };
+                atomic_store(&flag, 1, Relaxed);
+                atomic_store(&flag, 1, Release);
+                atomic_store(&done, 1, Relaxed)
+            } else {
+                if atomic_load(&done, Relaxed) == 1 {
+                    if atomic_load(&flag, Acquire) == 1 {
+                        let o = fetch_add(&out, ptr_read(p), Relaxed);
+                        ()
+                    } else {
+                        ()
+                    }
+                } else {
+                    ()
+                }
+            }
+        };
+        unsafe { free_raw[fr](n, 1usize) };
+        atomic_load(&out, SeqCst)
+    }
+}
+fn main[th: Threads, al: Alloc, fr: Free]() -> Int { with c = C[th, al, fr] { c.run() } }
+";
+    let explore = |src: &str, weak: &str| {
+        let args = ["explore", "--preemptions", "0", "--weak", weak];
+        weir("weak.w", src, &args)
+    };
+    let (code, out) = explore(READS, "1");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        out,
+        "paths: 3 (all), inconclusive: 0\noutcome: every path ends in an outcome\n  \
+         value 11: 1 paths\n  value 21: 1 paths\n  value 1: 1 paths\n"
+    );
+    let (code, out) = explore(READS, "2");
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.starts_with("paths: 8 (all)") && out.contains("  value 12: 1 paths\n"),
+        "{out}"
+    );
+    let (code, out) = explore(STORES, "1");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        out,
+        "paths: 2 (all), inconclusive: 0\noutcome: every path ends in an outcome\n  \
+         value 5: 1 paths\n  value 2: 1 paths\n"
+    );
+    let unchecked = |weak: &str| {
+        let args = [
+            "explore",
+            "--unchecked",
+            "--stop-on-failure",
+            "--weak",
+            weak,
+        ];
+        weir("released.w", RELEASED, &args)
+    };
+    let (code, out) = unchecked("0");
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = unchecked("1");
+    assert_eq!(code, 3, "{out}");
+    assert!(
+        out.contains("violation[data-race]: read of `slot 0"),
+        "{out}"
+    );
+}
+
+/// The weak model's per-cell rules, each on a two-branch program at `--preemptions 0` (the
+/// first branch runs whole, then the second) and `--weak 1`, by its exact outcome counts
+/// (core.md §4 *Weak memory*, decisions 15370–15378): an RMW goes right after an older store it
+/// reads, one place per store it would read alike (`rmws`), a `compare_exchange` only after one
+/// holding its expected value (`cas`); a `Relaxed` RMW is no cell's `SeqCst` store (`rmw_sc`),
+/// a `SeqCst` store bounds only `SeqCst` loads (`sc_floor`), and a `SeqCst` load finds the
+/// cell's `SeqCst` store by its own stamp, after a store before the fork too (`stamps`,
+/// `prefork`); a store alike the latest takes no place (`alike`), one of the same value but
+/// another clock does (`released`), stores alike by a fence's clock read alike (`fenced`), and
+/// a cell keeps four stores (`history`). A `SeqCst` fence at `--weak 0`, and any other fence,
+/// writes no cell, so sleep sets commute it with another thread's atomics (`fence_sc`). A stale
+/// read followed by a coin replays by `weir run --coins`, the coin numbered past the weak answer
+/// and the weak answer in its own space, each explanation counting the stores it skipped, and a
+/// later load or store taking no deviation leaves the explanation as it was.
+#[test]
+fn weak_memory_cells_replay_and_explain() {
+    let program = |body: &str| {
+        format!(
+            "effect E {{ tail op run() -> Int; }}
+handler C[th: Threads] for E shared cross {{
+    tail run() {{
+        let x = atomic(0);
+        let r = atomic(0);
+{body}
+    }}
+}}
+fn main[th: Threads]() -> Int {{ with c = C[th] {{ c.run() }} }}
+"
+        )
+    };
+    let two = |first: &str, second: &str, result: &str| {
+        program(&format!(
+            "        par[th] i in 0..2 {{ if i == 0 {{ {first} }} else {{ {second} }} }};\n        {result}"
+        ))
+    };
+    let read = "let a = atomic_load(&x, SeqCst); atomic_store(&r, a, Relaxed)";
+    let cases = [
+        (
+            "fenced",
+            two(
+                "fence(Release); atomic_store(&x, 1, Relaxed); atomic_store(&x, 2, Relaxed); \
+                 atomic_store(&x, 1, Relaxed)",
+                "let a = atomic_load(&x, Relaxed); let b = atomic_load(&x, Relaxed); \
+                 atomic_store(&r, a *% 10 +% b, Relaxed)",
+                "atomic_load(&r, SeqCst)",
+            ),
+            vec![(11, 1), (21, 1), (1, 1)],
+        ),
+        (
+            "alike",
+            two(
+                "atomic_store(&x, 2, Relaxed)",
+                "atomic_store(&x, 2, Relaxed)",
+                "atomic_load(&x, SeqCst)",
+            ),
+            vec![(2, 1)],
+        ),
+        (
+            "released",
+            two(
+                "atomic_store(&x, 2, Release)",
+                "atomic_store(&x, 2, Release)",
+                "atomic_load(&x, SeqCst)",
+            ),
+            vec![(2, 2)],
+        ),
+        (
+            "history",
+            two(
+                "atomic_store(&x, 1, Relaxed); atomic_store(&x, 2, Relaxed); \
+                 atomic_store(&x, 3, Relaxed); atomic_store(&x, 4, Relaxed); \
+                 atomic_store(&x, 5, Relaxed)",
+                "let a = atomic_load(&x, Relaxed); atomic_store(&r, a, Relaxed)",
+                "atomic_load(&r, SeqCst)",
+            ),
+            vec![(5, 1), (4, 1), (3, 1), (2, 1)],
+        ),
+        (
+            "rmws",
+            two(
+                "atomic_store(&x, 1, Relaxed); atomic_store(&x, 1, Relaxed); \
+                 atomic_store(&x, 2, Relaxed)",
+                "let a = fetch_add(&x, 10, Relaxed); atomic_store(&r, a, Relaxed)",
+                "atomic_load(&r, SeqCst) *% 100 +% atomic_load(&x, SeqCst)",
+            ),
+            vec![(212, 1), (102, 1), (2, 1)],
+        ),
+        (
+            "cas",
+            two(
+                "atomic_store(&x, 1, Relaxed)",
+                "let v = match compare_exchange(&x, 0, 5, Relaxed, Relaxed) { Ok(o) => o, \
+                 Err(o) => 10 +% o }; atomic_store(&r, v, Relaxed)",
+                "atomic_load(&r, SeqCst) *% 100 +% atomic_load(&x, SeqCst)",
+            ),
+            vec![(1101, 1), (1, 1)],
+        ),
+        (
+            "rmw_sc",
+            two(
+                "let o = fetch_add(&x, 1, Relaxed); ()",
+                "let a = atomic_load(&x, SeqCst); atomic_store(&x, a, Relaxed)",
+                "atomic_load(&x, SeqCst)",
+            ),
+            vec![(1, 1), (0, 1)],
+        ),
+        (
+            "sc_floor",
+            two(
+                "atomic_store(&x, 1, SeqCst)",
+                "let a = atomic_load(&x, Relaxed); atomic_store(&r, a, Relaxed)",
+                "atomic_load(&r, SeqCst)",
+            ),
+            vec![(1, 1), (0, 1)],
+        ),
+        (
+            "stamps",
+            two(
+                "atomic_store(&x, 1, Relaxed); atomic_store(&x, 2, SeqCst)",
+                read,
+                "atomic_load(&r, SeqCst)",
+            ),
+            vec![(2, 1)],
+        ),
+        (
+            "prefork",
+            two(
+                "atomic_store(&x, 2, SeqCst); atomic_store(&x, 1, Relaxed)",
+                read,
+                "atomic_load(&r, SeqCst)",
+            )
+            .replace(
+                "        par[th]",
+                "        atomic_store(&x, 5, Relaxed);\n        par[th]",
+            ),
+            vec![(1, 1), (2, 1)],
+        ),
+    ];
+    let explained = |src: &str, args: &[&str]| {
+        let mut all = vec!["run", "--explain-path"];
+        all.extend(args);
+        weir("explain.w", src, &all)
+    };
+    let rmws = &cases.iter().find(|c| c.0 == "rmws").expect("rmws").1;
+    assert_eq!(
+        explained(rmws, &["--coins", "w0,w1,w2"]),
+        (
+            0,
+            "rare arms: 1\n  #w0 store-order: the store went before 3 later store(s) its thread \
+             did not know\noutcome: value 2\ntrace: \n"
+                .to_string()
+        )
+    );
+    // With budget left, a later load or store that takes no deviation leaves the explanation.
+    let reads = two(
+        "atomic_store(&x, 1, Relaxed); atomic_store(&x, 2, Relaxed); atomic_store(&x, 1, Relaxed)",
+        "let a = atomic_load(&x, Relaxed); let b = atomic_load(&x, Relaxed); \
+         atomic_store(&r, a *% 10 +% b, Relaxed)",
+        "atomic_load(&r, SeqCst)",
+    );
+    assert_eq!(
+        explained(&reads, &["--weak", "2", "--coins", "w0"]),
+        (
+            0,
+            "rare arms: 1\n  #w0 stale-read: the load read the store 1 before the latest\n\
+             outcome: value 21\ntrace: \n"
+                .to_string()
+        )
+    );
+    let stores = two(
+        "atomic_store(&x, 1, Relaxed); atomic_store(&x, 2, Relaxed)",
+        "atomic_store(&x, 5, Relaxed); atomic_store(&x, 6, Relaxed)",
+        "atomic_load(&x, SeqCst)",
+    );
+    assert_eq!(
+        explained(&stores, &["--weak", "2", "--coins", "w0,w1"]),
+        (
+            0,
+            "rare arms: 1\n  #w0 store-order: the store went before 2 later store(s) its thread \
+             did not know\noutcome: value 6\ntrace: \n"
+                .to_string()
+        )
+    );
+    for (name, src, outcomes) in &cases {
+        let args = ["explore", "--preemptions", "0", "--weak", "1"];
+        let (code, out) = weir("cell.w", src, &args);
+        let n: usize = outcomes.iter().map(|o| o.1).sum();
+        let mut want =
+            format!("paths: {n} (all), inconclusive: 0\noutcome: every path ends in an outcome\n");
+        for (v, k) in outcomes {
+            want += &format!("  value {v}: {k} paths\n");
+        }
+        assert_eq!((code, out), (0, want), "{name}");
+    }
+    let fence_sc = program(
+        "        let y = atomic(0);
+        par[th] i in 0..2 {
+            if i == 0 {
+                fence(SeqCst);
+                atomic_store(&x, 1, Relaxed);
+                fence(Acquire)
+            } else {
+                let a = atomic_load(&y, Relaxed);
+                atomic_store(&y, a +% 1, Relaxed)
+            }
+        };
+        atomic_load(&x, SeqCst)",
+    );
+    let args = ["explore", "--reduction", "sleep-sets", "--weak", "0"];
+    let (code, out) = weir("fence.w", &fence_sc, &args);
+    assert_eq!(
+        (code, out.as_str()),
+        (
+            0,
+            "paths: 2 (all), inconclusive: 0, pruned: 5\noutcome: every path ends in an outcome\n  \
+             value 1: 2 paths\n"
+        )
+    );
+    const STALE_COIN: &str = "effect E { tail op run() -> Int; }
+handler C[th: Threads, f: Fatal] for E shared cross {
+    tail run() {
+        let x = atomic(0);
+        let done = atomic(0);
+        par[th] i in 0..2 {
+            if i == 0 {
+                atomic_store(&x, 1, Relaxed);
+                atomic_store(&done, 1, Relaxed)
+            } else {
+                if atomic_load(&done, Relaxed) == 1 {
+                    let a = atomic_load(&x, Relaxed);
+                    if coin() { if a == 1 { () } else { f.fatal(\"stale, then a coin\") } } else { () }
+                } else {
+                    ()
+                }
+            }
+        };
+        atomic_load(&x, SeqCst)
+    }
+}
+fn main[th: Threads, f: Fatal]() -> Int { with c = C[th, f] { c.run() } }
+";
+    let args = ["explore", "--stop-on-failure", "--weak", "1"];
+    let (code, out) = weir("stale.w", STALE_COIN, &args);
+    assert_eq!(code, 9, "{out}");
+    assert!(out.contains("\ncoin: 3,w1\n"), "{out}");
+    let args = ["run", "--coins", "3,w1", "--explain-path"];
+    let (code, out) = weir("stale.w", STALE_COIN, &args);
+    assert_eq!(
+        (code, out.as_str()),
+        (
+            9,
+            "rare arms: 2\n  #w1 stale-read: the load read the store 1 before the latest\n  \
+             #3 coin: coin() answered true\noutcome: halt \"stale, then a coin\" at 13:57\n\
+             trace: fatal:stale, then a coin\n"
+        )
+    );
+    let stores = two(
+        "atomic_store(&x, 1, Relaxed); atomic_store(&x, 2, Relaxed)",
+        "atomic_store(&x, 5, Relaxed)",
+        "atomic_load(&x, SeqCst)",
+    );
+    let args = ["run", "--coins", "w0", "--explain-path"];
+    let (code, out) = weir("stores.w", &stores, &args);
+    assert_eq!(
+        (code, out.as_str()),
+        (
+            0,
+            "rare arms: 1\n  #w0 store-order: the store went before 1 later store(s) its thread \
+             did not know\noutcome: value 2\ntrace: \n"
+        )
     );
 }
 
@@ -12673,6 +13287,51 @@ fn kernel_refuses_an_unused_capability_parameter() {
     assert!(out.starts_with('{'), "{out}");
 }
 
+/// `weir kernel` keeps a program outside at each call W-Type clause 13's capability sentence
+/// refuses, its recursion growing the forwarding handler it installs (decision 15430): the model
+/// has no capability graph. Each growing call is named, by the export and by `--coverage`, in
+/// Core W and in a surface program; one forwarding handler installed once, outside the
+/// recursion, is not refused for it (kills `growing_supplies -> Vec<Span>` with `vec![]` and
+/// with `vec![Default::default()]`).
+#[test]
+fn kernel_keeps_growing_recursions_outside() {
+    let root = Path::new(ROOT);
+    let grows = "tests/corpus/reject/R-forward-recursion-grows.w";
+    let surface = "tests/surface/reject/W-type-forward-recursion-grows.weir";
+    for (path, line) in [(grows, 10), (surface, 16)] {
+        let (code, out, err) = weir_in(root, &["kernel", path]);
+        assert_eq!(
+            (code, out.as_str(), err),
+            (
+                2,
+                "",
+                format!(
+                    "outside the fragment: instance-growing recursion (W-Type clause 13) at {path}:{line}\n"
+                )
+            )
+        );
+    }
+    let (code, out, err) = weir_in(root, &["kernel", "--coverage", grows]);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let why = "instance-growing recursion (W-Type clause 13)";
+    assert_eq!(
+        out,
+        format!(
+            "fn lvl ({grows}:8): outside\n  {why} ({grows}:10)\n\
+             fn deep ({grows}:14): outside\n  {why} ({grows}:15)\n\
+             fn main ({grows}:17): outside\n  via fn `lvl` ({grows}:8): {why} ({grows}:10)\n  \
+             via fn `deep` ({grows}:14): {why} ({grows}:15)\ninside: 0 of 3 functions\n"
+        )
+    );
+    let once = "tests/corpus/accept/A-forward-recursion-one-instance.w";
+    let (code, out, err) = weir_in(root, &["kernel", "--coverage", once]);
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert!(
+        out.contains("closure") && !out.contains("instance-growing"),
+        "{out}"
+    );
+}
+
 /// An inline hint is native code's alone: `weir kernel` and `weir interface` of a program with
 /// hints on a function, a generic one, a `pub` one and a clause of each kind print what they
 /// print of the program without them (written on the same lines, so every line number agrees).
@@ -17641,7 +18300,7 @@ fn self_reborrow_refusal_notes_the_store_and_what_to_write() {
     let (code, _, err) = run("call_result.w", src, &["check"]);
     assert_eq!(code, 1, "{err}");
     let at = err.find(note).unwrap_or_else(|| panic!("{err}"));
-    assert!(err[at..].contains("call_result.w:12:5"), "{err}");
+    assert!(err[at..].contains("call_result.w:13:5"), "{err}");
     let src = include_str!("corpus/reject/R-escape-self-loan-move-arg.w");
     let (code, _, err) = run("self_loan.w", src, &["check"]);
     assert_eq!(code, 1, "{err}");
@@ -18190,6 +18849,184 @@ fn doc_test_without_footer_fails_with_its_run_at_the_files_lines() {
              violation[raw]: `ptr_read` of an uninitialised slot at 7:35\n"
         ),
         "{out}"
+    );
+}
+
+/// `ptr_offset(p, 0 -% d)` steps `d` slots back, as native code's `getelementptr` does
+/// (decision 12691): an interposing allocator stepping back inside its own block runs under
+/// `weir run` as its binary does, where the interpreter used to saturate the offset and report
+/// a `raw` violation at slot `usize::MAX`. A step back past the block's start is still met by
+/// the access that uses it.
+#[test]
+fn ptr_offset_steps_back_by_a_wrapped_offset() {
+    let shift = "use std::raw::{layout_new, mem_from_ptr, mem_into_ptr, ptr_offset};
+struct V: forget { x: Int }
+handler Shift for Alloc in up with up: Alloc {
+    fn alloc(l: Layout) {
+        let m = up.alloc(unsafe { layout_new(l.size +% 16, 16) });
+        let p = unsafe { mem_into_ptr(m) };
+        unsafe { mem_from_ptr(ptr_offset(p, 16), l.size) }
+    }
+    fn free(m: Mem) {
+        let q = unsafe { mem_into_ptr(m) };
+        up.free(unsafe { mem_from_ptr(ptr_offset(q, 0 -% 16), 0) })
+    }
+    fn resize(_m: &mut Mem, _l: Layout) {}
+}
+fn main() -> Int with Alloc {
+    with a = Shift {
+        let b = new[a] V { x: 7 };
+        let n = b.x;
+        destroy b;
+        n
+    }
+}
+";
+    let (code, out) = weir("shift.weir", shift, &["run"]);
+    assert_eq!((code, out.as_str()), (0, "outcome: value 7\ntrace: \n"));
+    let before = "use std::raw::{alloc_raw, free_raw, ptr_offset, ptr_read, ptr_write};
+fn main() -> u64 with Alloc {
+    let p = alloc_raw::<u64>(4, 8);
+    unsafe { ptr_write(p, 5u64) };
+    let v = unsafe { ptr_read(ptr_offset(p, 0 -% 1)) };
+    unsafe { free_raw(p, 4) };
+    v
+}
+";
+    let (code, out) = weir("before.weir", before, &["run"]);
+    assert_eq!(code, 3, "{out}");
+    assert!(
+        out.starts_with("violation[raw]: `ptr_read` at slot "),
+        "{out}"
+    );
+}
+
+/// `ptr_offset` steps as Rust's `wrapping_add` under `weir run` as natively (decision 15355):
+/// a null pointer stepped one slot of `u64` is address 8, not null, and stepped back is null;
+/// `ptr_from_addr(16)` stepped one slot is address 24; a step out of a block and back, by one
+/// slot or a thousand, reads the block (the interpreter kept a stepped null null and stepped an
+/// address by bytes).
+#[test]
+fn ptr_offset_steps_addresses_by_slots() {
+    let src = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native/ptr_offset_wraps.weir"),
+    )
+    .unwrap();
+    let (code, out) = weir("steps.weir", &src, &["run"]);
+    assert_eq!((code, out.as_str()), (0, "outcome: value 5531\ntrace: \n"));
+}
+
+/// A `u64` pointer stepped one slot from null is address 8 in a checked run, a foreign pointer
+/// whose free mark bits are those below its pointee's alignment its address leaves zero, as
+/// natively: a mark of 4 fits and one of 8 is a `raw` violation. A run with no checker knows no
+/// pointee for `ptr_offset` and keeps the stepped pointer the null of its own type (decision
+/// 15355), whose bits below 8 are free, so both marks are judged alike there. A `u64` pointer
+/// made from address 12 leaves only bits below 4 free, so a mark of 4 is a violation.
+#[test]
+fn ptr_offset_of_null_unchecked_keeps_its_alignment() {
+    let tagged = |base: &str, t: u8| {
+        format!(
+            "use std::raw::{{ptr_from_addr, ptr_null, ptr_offset, ptr_tag, ptr_tag_of}};
+fn main() -> usize {{
+    let p = unsafe {{ ptr_tag({base}, {t}) }};
+    ptr_tag_of(p)
+}}
+"
+        )
+    };
+    let stepped = "ptr_offset(ptr_null::<u64>(), 1)";
+    for args in [&["run"][..], &["run", "--unchecked"]] {
+        let (code, out) = weir("tag.weir", &tagged(stepped, 4), args);
+        assert_eq!(
+            (code, out.as_str()),
+            (0, "outcome: value 4\ntrace: \n"),
+            "{args:?}"
+        );
+        let (code, out) = weir("tag.weir", &tagged(stepped, 8), args);
+        assert_eq!(code, 3, "{args:?}: {out}");
+        assert!(
+            out.starts_with("violation[raw]: `ptr_tag` of mark bits 8 on a pointer"),
+            "{args:?}: {out}"
+        );
+    }
+    let (code, out) = weir("tag.weir", &tagged("ptr_from_addr::<u64>(12)", 4), &["run"]);
+    assert_eq!(code, 3, "{out}");
+    assert!(
+        out.starts_with(
+            "violation[raw]: `ptr_tag` of mark bits 4 on a pointer whose pointee is 4-aligned"
+        ),
+        "{out}"
+    );
+}
+
+/// A handler that is not canonical keeps `INSTANCE_DEPTH` (decision 15351): `Down`'s clause
+/// installs `Drop0`, a suspending handler, and a `Down` over it around its own `go`, so each
+/// level is a new `Down` instance and a new clause instance, which `weir build` refuses at 128
+/// (a canonical handler's clauses nest up to R-Canon clause 13's limit instead).
+#[test]
+fn non_canonical_clause_instances_refused_at_128() {
+    let src = "use std::sched::{drop_empty, pop, push, queue};
+
+effect Push {
+    linear fn yield(x: Int);
+}
+effect Rec {
+    linear fn go(n: Int) -> Int;
+}
+handler Sum(mut t: Int) for Push {
+    fn yield(x) cont k {
+        self.t +%= x;
+        resume k(())
+    }
+}
+handler Drop0(mut q: Queue<Unit, linear>) for Push {
+    fn yield(_x) cont k {
+        push(self.q, k);
+        let j = pop(self.q);
+        resume j(())
+    }
+    finally {
+        drop_empty(self.q)
+    }
+}
+handler Down : shared for Rec with Push, Alloc {
+    fn go(n) cont k {
+        yield(n);
+        let r = if n == 0 { 0 } else { with Drop0(queue()) { with Down { go(n -% 1) } } };
+        resume k(r)
+    }
+}
+fn main() -> Int with Alloc {
+    with Sum(0) { with Down { go(10) } }
+}
+";
+    let (code, out) = weir("down.weir", src, &["run"]);
+    assert_eq!((code, out.as_str()), (0, "outcome: value 0\ntrace: \n"));
+    let (code, _, err) = run("down.weir", src, &["build", "--emit-llvm"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("`Down.go` is instantiated inside 128 of its own instances"),
+        "{err}"
+    );
+}
+
+/// W-Type clause 13's capability sentence (decision 15353): a recursion handing on a forwarding
+/// handler it installs over its own capability is refused at the call, naming the function and
+/// the instance it would make, as `weir build` named it.
+#[test]
+fn forward_recursion_names_its_growing_instance() {
+    let src = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/corpus/reject/R-forward-recursion-grows.w"),
+    )
+    .unwrap();
+    let (code, _, err) = run("grows.w", &src, &["check"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains(
+            "`lvl` is instantiated inside its own instances, each a new one (`lvl[Fwd[…]]`)"
+        ),
+        "{err}"
     );
 }
 

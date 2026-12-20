@@ -284,6 +284,7 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                         ty: elem,
                         ptr,
                         index: i,
+                        inbounds: true,
                     },
                 );
                 match stored {

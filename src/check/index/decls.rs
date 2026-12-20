@@ -301,6 +301,11 @@ impl<'p> Decls<'p> {
     pub(in crate::check) fn canons_naming(&self, h: &str) -> &[&'p CanonDecl] {
         self.canon_handlers.get(h).map_or(&[], Vec::as_slice)
     }
+    /// Whether handler `h` is canonical (a `canon` declaration names it), so installed only by
+    /// `canon` resolution (R-Canon clause 10).
+    pub fn is_canonical(&self, h: &str) -> bool {
+        self.canon_handlers.contains_key(h)
+    }
     /// The role of effect `effect`.
     pub fn role(&self, effect: &str) -> Role {
         self.roles.get(effect).copied().unwrap_or_default()

@@ -268,6 +268,33 @@ impl Hb {
     pub(super) fn clock(&self, s: usize) -> Clock {
         self.clocks[s].clone()
     }
+    /// The running strand and its own time: the epoch of what it does now, which a strand
+    /// knows once its clock reaches it (`knows`).
+    pub(super) fn epoch(&self) -> (usize, u64) {
+        let c = self.cur.strand;
+        (c, self.clocks[c][c])
+    }
+    /// Whether what strand `s` did at its time `t` happens before the running code.
+    pub(super) fn knows(&self, s: usize, t: u64) -> bool {
+        self.clocks[self.cur.strand].get(s).is_some_and(|&n| n >= t)
+    }
+    /// Whether acquiring `a` and acquiring `b` leave the running strand's clock alike: past
+    /// what it knows, each carries what the other does. So does a read that does not acquire
+    /// either, which its strand's next acquire fence acquires with a clock no smaller.
+    pub(super) fn acquires_alike(&self, a: &Clock, b: &Clock) -> bool {
+        let c = &self.clocks[self.cur.strand];
+        let at = |l: &Clock, k: usize| l.get(k).copied().unwrap_or(0);
+        (0..a.len().max(b.len())).all(|k| at(a, k).max(at(c, k)) == at(b, k).max(at(c, k)))
+    }
+    /// An atomic write with ordering `ord` into `l`, the clock its store carries: a release
+    /// (`release`) for one that releases, else what the strand's last release fence knew.
+    pub(super) fn atomic_write(&mut self, ord: AtomicOrd, l: &mut Clock) {
+        if ord.releases() {
+            self.release(l);
+        } else if let Some(f) = self.fences.read(self.cur.strand) {
+            clock_join(l, &f.released);
+        }
+    }
     /// A release into `l`: `l` learns everything this strand did so far.
     pub(super) fn release(&mut self, l: &mut Clock) {
         let c = self.cur.strand;
@@ -290,17 +317,10 @@ impl Hb {
             clock_join(&mut self.fences.get_mut(self.cur.strand).heard, l);
         }
     }
-    /// An atomic write that does not release, into a cell whose clock is `l`: it releases what
-    /// the strand's last release fence did.
-    pub(super) fn write_unreleased(&mut self, l: &mut Clock) {
-        if let Some(f) = self.fences.read(self.cur.strand) {
-            clock_join(l, &f.released);
-        }
-    }
     /// `fence(ord)`: an acquiring one acquires what the strand's atomic reads heard, a releasing
     /// one keeps the strand's clock for its later atomic writes and then moves on, as `release`
-    /// does. `SeqCst` is `AcqRel` here: the interleavings the interpreter runs are sequentially
-    /// consistent already.
+    /// does. `SeqCst` is `AcqRel` here: its total order makes no happens-before edge, and what
+    /// it orders among the cells' stores is `weak::AtomicCell::sc_fence`'s.
     pub(super) fn fence(&mut self, ord: AtomicOrd) {
         let c = self.cur.strand;
         if ord.acquires() {

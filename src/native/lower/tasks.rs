@@ -105,25 +105,35 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         c
     }
 
-    /// Whether code here can suspend to a handler installed outside this function, other than
-    /// `own` (a `finally[c]` holds its own handler, which it cannot suspend to).
-    pub(super) fn may_suspend_outward(&self, own: Option<&HandlerInst>) -> bool {
-        self.suspends_past(|i| own == Some(i))
+    /// Whether the body of a `with` here, of handler arguments `args`, can suspend to a handler
+    /// installed outside this function: through a capability in scope, or a closure value in
+    /// scope that `args` or `body` names, the one way either calls it. A closure it never names
+    /// cannot suspend it, so one calling a recursion still being lowered makes no step function
+    /// of a `with` beside it (issue #11; decision 10098).
+    pub(super) fn body_may_suspend_outward(&self, args: &[Expr], body: &Block) -> bool {
+        let text = format!("{args:?}{body:?}");
+        let names = super::closures::ident_tokens(&text);
+        self.caps_suspend_past(|_| false) || self.closures_suspend(|n| names.contains(n))
     }
 
-    /// Whether a capability in scope here, but a handler `skip` names, or a closure value may
-    /// suspend.
-    fn suspends_past(&self, skip: impl Fn(&HandlerInst) -> bool) -> bool {
+    /// Whether a capability in scope here, but a handler `skip` names, may suspend.
+    fn caps_suspend_past(&self, skip: impl Fn(&HandlerInst) -> bool) -> bool {
         self.cap_scopes.iter().flatten().any(|(_, b)| {
             self.cx.cap_suspends(&b.id) && !matches!(&b.id, CapId::User(i) if skip(i))
-        }) || (self.scopes.iter().flatten())
-            .any(|(_, v)| v.closure.as_ref().is_some_and(|c| c.suspends))
+        })
+    }
+
+    /// Whether a closure value in scope whose name `named` accepts may suspend.
+    fn closures_suspend(&self, named: impl Fn(&str) -> bool) -> bool {
+        (self.scopes.iter().flatten())
+            .any(|(n, v)| named(n) && v.closure.as_ref().is_some_and(|c| c.suspends))
     }
 
     /// Whether a drive of `d` here may see its body suspend past it: to a handler installed
-    /// outside the `with`, in scope here or beyond this function.
+    /// outside the `with`, in scope here or beyond this function. The body calls only the
+    /// closures in scope at its `with` that it names, which `d.outward` counted there.
     pub(super) fn drive_outward(&self, d: &DriveCtx<'p>) -> bool {
-        d.outward || self.may_suspend_outward(Some(&d.inst))
+        d.outward || self.caps_suspend_past(|i| i == &*d.inst)
     }
 
     /// The environment pointer to call closure literal `clos` with; `value` is the closure.

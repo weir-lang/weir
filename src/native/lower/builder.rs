@@ -30,8 +30,6 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             arena_places: HashMap::new(),
             pool_places: HashMap::new(),
             pool_envs: Vec::new(),
-            outer_pool_envs: HashSet::new(),
-            outer_move: false,
             pool_temps: HashSet::new(),
             gen_checks: None,
             extra_free_caps: BTreeMap::new(),
@@ -458,9 +456,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     /// environment made here holding its old address learns (`pool_envs`). `copied`: its
     /// header was copied to `place` (a struct's field, a `with`'s state, a parameter), so the
     /// header left behind is poisoned (`weir_rt_pool_moved`): a handle any other route still
-    /// checks through it halts "stale pool handle", and its release frees nothing. A copy of a
-    /// pool a closure made outside this `with` body reads is noted in `outer_move`, which the
-    /// body refuses (`refuse_outer_move`): that closure's environment is its maker's.
+    /// checks through it halts "stale pool handle", and its release frees nothing.
     pub(super) fn relocate_pool(&mut self, r: String, place: Place, copied: bool) {
         let Some(old) = self.pool_places.insert(r.clone(), place.clone()) else {
             return;
@@ -470,7 +466,6 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         }
         self.repoint_pool_envs(&r, place);
         if copied {
-            self.outer_move |= self.outer_pool_envs.contains(&r);
             // A `pool[c]()` temporary is named by nothing but the value it moves into.
             if old.proj.is_empty() && self.pool_temps.contains(&old.local) {
                 return;
@@ -494,22 +489,6 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         for w in words {
             self.assign(w, Rvalue::Use(addr.clone()));
         }
-    }
-
-    /// Refuses, at `span`, the copy `relocate_pool` noted of a pool a closure made outside
-    /// this `with` body reads, into what `into` names: the closure would read the header left
-    /// behind (rule: one cell per region per function, decision 14514).
-    pub(super) fn refuse_outer_move(&mut self, span: Span, into: &str) -> Res<()> {
-        if !std::mem::take(&mut self.outer_move) {
-            return Ok(());
-        }
-        Err(Outside::at(
-            format!(
-                "a `with` body moving into {into} a pool that a closure made outside the body \
-                 reads"
-            ),
-            span,
-        ))
     }
 
     /// The owner places before a branch, for `restore_moved_owners`.
@@ -725,6 +704,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                         ty: emty,
                         ptr: base.clone(),
                         index,
+                        inbounds: true,
                     };
                     let elem = self.temp_local(MirTy::Ptr, at);
                     acc = self.held_pool_addr(t, Place::deref(elem, emty), home, acc);
@@ -809,7 +789,6 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             let before = self.addr_of_place(old);
             let at = self.held_pool_addr(ty, place, home, before);
             let ptr = self.temp_local(MirTy::Ptr, Rvalue::Use(at));
-            self.outer_move |= copied && self.outer_pool_envs.contains(home.as_str());
             self.relocate_pool(home.to_string(), Place::deref(ptr, MirTy::Pool), false);
             return;
         }

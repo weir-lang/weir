@@ -364,6 +364,25 @@ theorem qs_writeEndsLoans_renew {q : Place} {n : Nat} {s : St}
           (qs_mono (qs_renewLoan h1 (hk _ hmem)) fun _ s2 h2 _ _ => qs_pure h2)
   · exact qs_pure (RenewSt.refl s)
 
+/-- `endLoans` renews loans only (`qs_writeEndsLoans_renew`'s loop). -/
+theorem qs_endLoans_renew {lp : Check.LoanPlace} {keep : List Nat} {n : Nat} {s : St}
+    (hk : ∀ q ∈ s.ctx.loans, (s.ctx.locals.getD q.1 default).kind = .loan) :
+    QS (Check.endLoans lp keep n) s fun _ s' => RenewSt s s' := by
+  unfold Check.endLoans
+  qs_bindc; apply qs_getCtx; intro _ _
+  qs_bindc; apply qs_getFlow; intro _ _
+  refine qs_bind' (by fr_tac) (fun _ => fr_pure _) (qs_mono (qs_forIn_renew (RenewSt s)
+    (fun _ _ => by fr_tac) ?_ s (RenewSt.refl s)) fun _ s2 h2 _ _ => qs_pure h2)
+  rintro ⟨l, loan⟩ hmem s1 h1
+  dsimp only
+  split
+  · exact qs_pure h1
+  · qs_bindc; apply qs_getFlow; intro _ _
+    split
+    · exact qs_pure h1
+    · exact qs_bind' (fr_renewLoan l _) (fun _ => fr_pure _)
+        (qs_mono (qs_renewLoan h1 (hk _ hmem)) fun _ s2 h2 _ _ => qs_pure h2)
+
 /-! ## The write with its value held (decision 10791) -/
 
 /-- Of the origins `os` a stored value held, what `os'` keeps: every node a renewal keeps

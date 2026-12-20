@@ -98,7 +98,10 @@ pub(super) enum Note<'p> {
     /// the choice; `world`: a std handler performed that op (a world's executor), so what it did
     /// is the next completion or wake-up; else `frames` is where the program performed it,
     /// through the std functions `via` if it called some (`crash_point`), innermost first, and
-    /// `at` the op of the `AT_THE_OP` clause that called them, if one did.
+    /// `at` the op of the `AT_THE_OP` clause that called them, if one did. `back`: for a
+    /// weak-memory choice, how many stores back from the latest its load read or how many
+    /// later stores its store went before (`M::note_back`), which its chain's answer is not
+    /// once options skip stores; else 0.
     Choice {
         index: usize,
         what: Choice,
@@ -107,6 +110,7 @@ pub(super) enum Note<'p> {
         via: Vec<&'p str>,
         at: Option<&'p str>,
         frames: Frames,
+        back: usize,
     },
     /// The program completed a `Loopback` op (`slot_reap_at`, `slot_fail_at`, `slot_short_at`).
     Done {
@@ -147,14 +151,14 @@ pub(super) enum How {
     Whole,
 }
 
-/// One deviation of a path: the answer's index in its space (`pause`: among the pause points'),
-/// what asked for it (`fault`, `delay`, `pick`, `part` for a draw; else the choice point,
-/// `coin`, `choice`, `preempt`, …), what it did, and where; for a crash or a failed sync, then,
-/// what it did to each unsynced change (`disk`).
+/// One deviation of a path: the answer's index in its `space` (`CoinPath`), what asked for it
+/// (`fault`, `delay`, `pick`, `part` for a draw; else the choice point, `coin`, `choice`,
+/// `preempt`, …), what it did, and where; for a crash or a failed sync, then, what it did to
+/// each unsynced change (`disk`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Deviation {
     pub index: usize,
-    pub pause: bool,
+    pub space: Space,
     pub kind: String,
     pub did: String,
     pub frames: Frames,
@@ -262,7 +266,26 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 via: if world { Vec::new() } else { via },
                 at,
                 frames,
+                back: 0,
             });
+        }
+    }
+
+    /// The weak-memory choice just made (its chain's first answer, the latest `stale-read` or
+    /// `store-order` note) read the store `back` before the latest, or put its store before
+    /// `back` later ones.
+    pub(super) fn note_back(&mut self, back: usize) {
+        let Some(notes) = &mut self.notes else { return };
+        let last = notes.iter_mut().rev().find_map(|n| match n {
+            Note::Choice {
+                what: Choice::StaleRead | Choice::StoreOrder,
+                back,
+                ..
+            } => Some(back),
+            _ => None,
+        });
+        if let Some(b) = last {
+            *b = back;
         }
     }
 
@@ -427,16 +450,22 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
 
 impl Explained {
     /// The deviations of a path whose run recorded `notes`, with the chain continuations
-    /// `chained` (`M::chained`) and the pause points' answers `paused` (`M::paused`) among its
-    /// answers: each named by its index in its own space (`CoinPath`).
-    pub(super) fn of(notes: Vec<Note<'_>>, chained: &[usize], paused: &[usize]) -> Explained {
+    /// `chained` (`M::chained`), the pause points' answers `paused` (`M::paused`) and the
+    /// weak-memory choices' `weakly` (`M::weakly`) among its answers: each named by its index in
+    /// its own space (`CoinPath`).
+    pub(super) fn of(
+        notes: Vec<Note<'_>>,
+        chained: &[usize],
+        paused: &[usize],
+        weakly: &[usize],
+    ) -> Explained {
         let continues = |i: usize| chained.binary_search(&i).is_ok();
         let mut out: Vec<Deviation> = Vec::new();
         // Whether the last deviation was a crash's or a failed sync's, whose `disk_settle`s and
         // `disk_lose` follow it before anything completes.
         let mut settling = false;
         for (n, note) in notes.iter().enumerate() {
-            let (index, what, draw, world, via, at, frames) = match note {
+            let (index, what, draw, world, via, at, frames, back) = match note {
                 Note::Choice {
                     index,
                     what,
@@ -445,7 +474,8 @@ impl Explained {
                     via,
                     at,
                     frames,
-                } => (index, what, draw, world, via, at, frames),
+                    back,
+                } => (index, what, draw, world, via, at, frames, back),
                 Note::Disk { lines } => {
                     if settling && let Some(d) = out.last_mut() {
                         d.disk.extend(lines.iter().cloned());
@@ -465,7 +495,7 @@ impl Explained {
                     settling = false;
                     out.push(Deviation {
                         index: paused.partition_point(|&p| p < *index),
-                        pause: true,
+                        space: Space::Pauses,
                         kind: "preempt".into(),
                         did: format!("the other ready tasks ran after this {after}"),
                         frames: frames.clone(),
@@ -562,14 +592,27 @@ impl Explained {
                     (_, None, _) => match what {
                         Choice::Coin => ("coin() answered true".into(), frames.clone()),
                         Choice::Arm => (format!("choice answered {answer}"), frames.clone()),
+                        Choice::StaleRead => (
+                            format!("the load read the store {back} before the latest"),
+                            frames.clone(),
+                        ),
+                        Choice::StoreOrder => (
+                            format!("the store went before {back} later store(s) its thread did not know"),
+                            frames.clone(),
+                        ),
                         w => (format!("{w} answered true"), frames.clone()),
                     },
                 }
             };
             settling = crash || via.iter().any(|v| SETTLES.contains(v));
+            let before = |s: &[usize]| s.partition_point(|&p| p < *index);
+            let (index, space) = match what.space() {
+                Space::Weak => (before(weakly), Space::Weak),
+                _ => (*index - before(paused) - before(weakly), Space::Coins),
+            };
             out.push(Deviation {
-                index: *index - paused.partition_point(|&p| p < *index),
-                pause: false,
+                index,
+                space,
                 kind,
                 did,
                 frames,
@@ -632,7 +675,7 @@ impl Render for Explained {
     fn render(&self, sm: &SourceMap, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "rare arms: {}", self.arms.len())?;
         for d in &self.arms {
-            let p = if d.pause { "p" } else { "" };
+            let p = d.space.prefix();
             write!(f, "\n  #{p}{} {}: {}", d.index, d.kind, d.did)?;
             if !d.frames.acts.is_empty() {
                 write!(f, " at {}", sm.show(&d.frames))?;
@@ -674,6 +717,7 @@ mod tests {
             via: Vec::new(),
             at: None,
             frames: Frames::default(),
+            back: 0,
         };
         let done = |how| Note::Done {
             op: DeviceOp::WriteAt,
@@ -681,7 +725,7 @@ mod tests {
             frames: Frames::default(),
         };
         let notes = vec![fault(3), done(How::Whole), fault(5), done(How::Failed(5))];
-        let arms = Explained::of(notes, &[], &[]).arms;
+        let arms = Explained::of(notes, &[], &[], &[]).arms;
         let did: Vec<(usize, &str)> = (arms.iter()).map(|d| (d.index, d.did.as_str())).collect();
         let cut = "the link was cut: the op stalls, its process cut off from the other nodes' until the cut heals";
         assert_eq!(did, [(3, cut), (5, "write_at failed (EIO)")]);

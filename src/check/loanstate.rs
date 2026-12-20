@@ -11,9 +11,11 @@ pub(super) struct Loan {
     pub(super) excl: bool,
     /// The storage nodes the place lies in, every execution of the borrow joined.
     pub(super) base: BTreeSet<usize>,
-    /// The part of `base` that lies behind the `&mut`s held at the place (`behind_mut`): loans
-    /// of it meet this one, but a write through the borrow lands there only through those
-    /// `&mut`s, never directly (`frontier`).
+    /// What lies behind the `&mut`s held at the place (`behind_mut`): of an exclusive loan,
+    /// part of `base`, whose loans meet this one, but a write through the borrow lands there
+    /// only through those `&mut`s, never directly (`frontier`); of a shared one, storage
+    /// outside its place, which a holder whose type may borrow it keeps the loan for
+    /// (`may_hold`), and a write there ends through the `&mut`s its place holds (`freezes`).
     pub(super) behind: BTreeSet<usize>,
     /// The path below `base`; a prefix covers its extensions.
     pub(super) path: Vec<Step>,

@@ -160,9 +160,13 @@ pub(super) struct Answers {
     tys: crate::fxhash::FxMap<Ty, u32>,
     kept: crate::fxhash::FxMap<(Query, u8, u32), Answer>,
     glues: crate::fxhash::FxMap<u32, Arc<GlueOf>>,
-    /// `may_borrow_into_shape`'s answers asked with no closed type parameter, by the numbers
-    /// of the result and the storage type.
-    shapes: crate::fxhash::FxMap<(u32, u32), bool>,
+    /// `may_borrow_into_shape`'s answers by the numbers of the result and the storage type,
+    /// each with the closed type parameters it was asked under.
+    shapes: crate::fxhash::FxMap<(u32, u32), Vec<ShapeAnswer>>,
+    /// `Checker::borrow_positions`' lists, by the number of the type.
+    positions: crate::fxhash::FxMap<u32, Arc<[Ty]>>,
+    /// `Checker::written_cells`' lists asked under no type parameter, by the number of the type.
+    cells: crate::fxhash::FxMap<u32, Arc<[(Ty, Ty)]>>,
     /// The walks `asked` made to keep an answer, for the tests that pin what is kept.
     #[cfg(test)]
     walked: usize,
@@ -183,6 +187,8 @@ impl Answers {
     fn forget(&mut self) {
         self.kept.clear();
         self.shapes.clear();
+        self.positions.clear();
+        self.cells.clear();
     }
     /// The drop glue kept for `ty` (`Index::glue_of`).
     fn glue(&self, ty: &Ty) -> Option<&Arc<GlueOf>> {
@@ -211,21 +217,25 @@ impl Answers {
             self.walked += 1;
         }
     }
-    /// `Index::may_borrow_into_shape`'s answer kept for `result` and `storage`.
-    fn shape(&self, result: &Ty, storage: &Ty) -> Option<bool> {
-        if let (Some(&r), Some(&s)) = (self.tys.get(result), self.tys.get(storage))
-            && let Some(&b) = self.shapes.get(&(r, s))
-        {
-            return Some(b);
-        }
-        None
+    /// `Index::may_borrow_into_shape`'s answer kept for `result` and `storage` under `closed`.
+    fn shape(&self, result: &Ty, storage: &Ty, closed: &[&str]) -> Option<bool> {
+        let (r, s) = (self.tys.get(result)?, self.tys.get(storage)?);
+        let kept = self.shapes.get(&(*r, *s))?;
+        let same = |c: &[Box<str>]| {
+            c.len() == closed.len() && c.iter().zip(closed).all(|(a, b)| **a == **b)
+        };
+        kept.iter().find(|(c, _)| same(c)).map(|&(_, b)| b)
     }
-    /// Keeps `b` as `may_borrow_into_shape`'s answer for `result` and `storage`.
-    fn keep_shape(&mut self, result: &Ty, storage: &Ty, b: bool) {
+    /// Keeps `b` as `may_borrow_into_shape`'s answer for `result` and `storage` under `closed`.
+    fn keep_shape(&mut self, result: &Ty, storage: &Ty, closed: &[&str], b: bool) {
         let key = (self.ty_id(result), self.ty_id(storage));
-        self.shapes.insert(key, b);
+        let closed = closed.iter().map(|&c| c.into()).collect();
+        self.shapes.entry(key).or_default().push((closed, b));
     }
 }
+
+/// A `may_borrow_into_shape` answer and the closed type parameters it was asked under.
+type ShapeAnswer = (Box<[Box<str>]>, bool);
 
 /// Whether `t` names a struct or enum, at any depth: whether a walk of it may pass
 /// declarations, and so is worth keeping (`Index::asked`).
@@ -1496,23 +1506,70 @@ impl<'p> Index<'p> {
         if !self.expansive.is_empty() {
             return true;
         }
-        // Under no closed parameter the answer reads the two types and the declarations alone:
-        // kept by the types' numbers. A closed one is read wherever a type parameter is met,
-        // also one a type omitting a declaration's argument leaves (`Instance::field`).
-        if !closed.is_empty() || !names_decl(result) || !names_decl(storage) {
+        // The answer reads the two types, the declarations and `closed` alone (a closed name
+        // is read wherever a type parameter is met, also one a type omitting a declaration's
+        // argument leaves, `Instance::field`): kept by the types' numbers and the closed names.
+        // A pair naming no declaration walks no field, so is not worth keeping.
+        if !names_decl(result) && !names_decl(storage) {
             return self.borrows_into_shape(result, storage, closed);
         }
-        if let Some(b) = self
-            .answers
-            .read()
-            .expect("walk memo")
-            .shape(result, storage)
-        {
+        if let Some(b) = (self.answers.read().expect("walk memo")).shape(result, storage, closed) {
             return b;
         }
         let b = self.borrows_into_shape(result, storage, closed);
-        (self.answers.write().expect("walk memo")).keep_shape(result, storage, b);
+        (self.answers.write().expect("walk memo")).keep_shape(result, storage, closed, b);
         b
+    }
+    /// Appends the borrow positions of `ty` (`Checker::borrow_positions`) to `out`: those
+    /// `walk` appends, kept by the type's number when it names a declaration. The list reads
+    /// the type, the declarations and `finite` alone, none of which changes once the index is
+    /// built.
+    pub(in crate::check) fn positions(
+        &self,
+        ty: &Ty,
+        out: &mut Vec<Ty>,
+        walk: impl FnOnce(&Ty, &mut Vec<Ty>),
+    ) {
+        if !names_decl(ty) {
+            return walk(ty, out);
+        }
+        let kept = {
+            let a = self.answers.read().expect("walk memo");
+            (a.tys.get(ty)).and_then(|t| a.positions.get(t)).cloned()
+        };
+        let list: Arc<[Ty]> = match kept {
+            Some(l) => l,
+            None => {
+                let mut fresh = Vec::new();
+                walk(ty, &mut fresh);
+                let l: Arc<[Ty]> = fresh.into();
+                let mut a = self.answers.write().expect("walk memo");
+                let t = a.ty_id(ty);
+                a.positions.insert(t, Arc::clone(&l));
+                l
+            }
+        };
+        out.extend(list.iter().cloned());
+    }
+    /// The handles and mutex payloads storage of type `ty` holds in place
+    /// (`Checker::written_cells`) asked under no type parameter: `walk`'s list, kept by the
+    /// type's number. Under none, the walk reads the type and what the index fixes alone.
+    pub(in crate::check) fn cells(
+        &self,
+        ty: &Ty,
+        walk: impl FnOnce(&Ty) -> Vec<(Ty, Ty)>,
+    ) -> Arc<[(Ty, Ty)]> {
+        {
+            let a = self.answers.read().expect("walk memo");
+            if let Some(l) = (a.tys.get(ty)).and_then(|t| a.cells.get(t)) {
+                return Arc::clone(l);
+            }
+        }
+        let l: Arc<[(Ty, Ty)]> = walk(ty).into();
+        let mut a = self.answers.write().expect("walk memo");
+        let t = a.ty_id(ty);
+        a.cells.insert(t, Arc::clone(&l));
+        l
     }
     /// `may_borrow_into_shape`, walked.
     fn borrows_into_shape(&self, result: &Ty, storage: &Ty, closed: &[&str]) -> bool {
@@ -2048,18 +2105,22 @@ mod tests {
         assert_eq!(fresh.owns(&e, (&g.tparams).into()), owns);
     }
 
-    /// `may_borrow_into_shape` keeps an answer asked under no closed type parameter by the two
-    /// types alone; one asked with closed ones reads them and never takes it. Below, with `T`
+    /// `may_borrow_into_shape` keeps an answer by the two types and the closed type parameters
+    /// it was asked under: one asked under other closed ones never takes it. Below, with `T`
     /// open an `O<T>`'s payload may be anything an `&Int` points at, with `T` closed it holds
-    /// no `Int`.
+    /// no `Int`; each order is asked of a fresh index.
     #[test]
-    fn a_shape_answer_is_kept_only_under_no_closed_parameter() {
+    fn a_shape_answer_is_kept_by_its_closed_parameters() {
         let src = "enum O<T>: forget { S(T), N }\nfn main() -> Int { 1 }";
         let prog = crate::Analysis::new("t.w", src)
             .into_program()
             .expect("parses");
         let idx = Index::new(&prog);
-        let shapes = |idx: &Index| idx.answers.read().expect("walk memo").shapes.len();
+        let shapes = |idx: &Index| {
+            (idx.answers.read().expect("walk memo").shapes.values())
+                .map(Vec::len)
+                .sum::<usize>()
+        };
         let int_ref = Ty::Borrow(Mutability::Shared, Box::new(Ty::Int), None);
         let result = Ty::Named("O".into(), None, vec![int_ref]);
         let storage = Ty::Named("O".into(), None, vec![Ty::Param("T".into())]);
@@ -2067,10 +2128,12 @@ mod tests {
         assert_eq!(shapes(&idx), 1);
         assert!(idx.may_borrow_into_shape(&result, &storage, &[]));
         assert!(!idx.may_borrow_into_shape(&result, &storage, &["T"]));
-        assert_eq!(shapes(&idx), 1);
+        assert!(!idx.may_borrow_into_shape(&result, &storage, &["T"]));
+        assert_eq!(shapes(&idx), 2);
         let fresh = Index::new(&prog);
         assert!(!fresh.may_borrow_into_shape(&result, &storage, &["T"]));
-        assert_eq!(shapes(&fresh), 0);
+        assert!(fresh.may_borrow_into_shape(&result, &storage, &[]));
+        assert_eq!(shapes(&fresh), 2);
     }
 
     /// A region walk's answer is kept by its entry point's flags as well as its type (`regions`):

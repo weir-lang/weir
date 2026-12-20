@@ -107,7 +107,7 @@ if (isMainThread) {
       const ex = await compare("explore", ["explore", "--max-paths", "4096", "--total-fuel", "64000000"], { cmd: "explore" }, src);
       for (const p of ex?.paths ?? []) {
         // A replay ends with the run's result line, then its `trace:` line; the result holds the label.
-        const t = await ask(`trace [${p.coins}|${p.pauses}]`, { cmd: "trace", coins: p.coins, pauses: p.pauses, files: { "main.weir": src } });
+        const t = await ask(`trace [${p.coins}|${p.pauses}]`, { cmd: "trace", coins: p.coins, pauses: p.pauses, weak: p.weak, files: { "main.weir": src } });
         if (!t) continue;
         const result = t.text.trimEnd().split("\n").at(-2) ?? "";
         compared++;

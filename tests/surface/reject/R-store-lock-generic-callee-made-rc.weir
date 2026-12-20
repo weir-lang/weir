@@ -1,0 +1,20 @@
+// surface-only R-store-lock-generic-callee-made-rc ❌ R-Store: a generic callee locks the mutex in an `Rc` cell a callee made (`mkrc()`) through a trait getter and stores a borrow of a block local in it; no `rc(mutex(…))` here makes a holder node
+// A locking call lands past a handle its arguments reach whatever its parameter types, and an `Rc` cell takes no borrow (R-Store clauses 2, 14; decision 15321; hole 14888, found by review).
+//~ ERROR R-Store @14
+//~ UNCHECKED violation borrow-liveness
+fn put(m: &Mutex<Option<&Int>>, v: &Int) with Lock { m.with_lock(|o| { *o = Some(v); }) }
+trait Lk { fn lm(&self) -> &Mutex<Option<&Int>>; }
+impl Lk for Mutex<Option<&Int>> { fn lm(&self) -> &Mutex<Option<&Int>> { self } }
+fn gp<T: Lk>(t: &T, v: &Int) with Lock { put(t.lm(), v); }
+fn mkrc() -> Rc<Mutex<Option<&Int>>> with Alloc { rc(mutex(None)) }
+fn main() -> Int with Lock, Alloc, Free {
+    let c = mkrc();
+    {
+        let x = 5;
+        gp(&*c, &x);
+    }
+    let _y = 9;
+    let v = c.with_lock(|o| match *o { Some(r) => *r, None => 0 });
+    destroy c;
+    v
+}

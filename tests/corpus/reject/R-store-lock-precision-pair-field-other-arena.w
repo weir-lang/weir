@@ -1,6 +1,6 @@
-// corpus.md §5.L.4 A-store-lock-pair-field-other-arena ✅ value 0: a local pair holds `Ref`s into an arena declared inside the block and one declared before it; the callback locked through `&(*w.a).m` stores a borrow of a block local
-// Written `&p`, the payload lies where an assignment to `p` would land (`store_cell`): in the inner arena alone, which the borrowed local outlives; the other handle the pair holds is no place it lies (R-Store clause 3; decision 12634).
-//~ OUTCOME value 0
+// corpus.md §5.L.4 R-store-lock-precision-pair-field-other-arena ❌ R-Escape: a local pair holds `Ref`s into an arena declared inside the block and one declared before it; the callback locked through `&(*w.a).m` stores a borrow of a block local, which the other handle's mutex is taken to hold too
+// A precision cost (decision 15318): the store lands in every holder `&(*w.a).m` reaches (R-Store clause 14), and the pair's origins carry both handles' holders, saying no field; the mutex past `w.b` is not the one locked, and no monitor fires (value 0 unchecked).
+//~ ERROR R-Escape @14
 struct H: forget { m: Mutex[Option<&Int>] }
 struct Two<A, B>: forget copy { a: A, b: B }
 fn main[al: Alloc, lk: Lock]() -> Int {

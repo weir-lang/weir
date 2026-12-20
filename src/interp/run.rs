@@ -181,13 +181,15 @@ pub(super) enum Ran {
 }
 
 /// What one run gave (`M::finish`): the run, every answer made, the indices of those that are
-/// pause points' (`M::paused`), of those that continue a `choice(n)` chain (`M::chained`) and
+/// pause points' (`M::paused`) and weak-memory choices' (`M::weakly`), of those that continue a
+/// `choice(n)` chain (`M::chained`) and
 /// of the `false` ones that take no child (`M::fixed`), the fuel spent, and, when asked, what
 /// its rare answers did and each choice's class.
 pub(super) struct PathRun {
     pub(super) ran: Ran,
     pub(super) made: Vec<bool>,
     pub(super) paused: Vec<usize>,
+    pub(super) weakly: Vec<usize>,
     pub(super) chained: Vec<usize>,
     pub(super) fixed: Vec<usize>,
     pub(super) fuel: u64,
@@ -392,10 +394,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let stdout = std::mem::take(&mut self.stdout);
         let made = std::mem::take(&mut self.made);
         let paused = std::mem::take(&mut self.paused);
+        let weakly = std::mem::take(&mut self.weakly);
         let chained = std::mem::take(&mut self.chained);
         let fixed = std::mem::take(&mut self.fixed);
         let classes = self.classes.take().unwrap_or_default();
-        let mut explained = (self.notes.take()).map(|n| Explained::of(n, &chained, &paused));
+        let mut explained =
+            (self.notes.take()).map(|n| Explained::of(n, &chained, &paused, &weakly));
         let fuel = limits.fuel - self.left.fuel;
         let result = match r {
             Err(Stop::Pruned) => {
@@ -404,6 +408,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     ran: Ran::Pruned,
                     made,
                     paused,
+                    weakly,
                     chained,
                     fixed,
                     fuel,
@@ -528,6 +533,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             ran: Ran::Path(result),
             made,
             paused,
+            weakly,
             chained,
             fixed,
             fuel,

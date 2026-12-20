@@ -36,6 +36,7 @@ pub use decls::Role;
 pub(super) use decls::{Callee, CanonTable, Decls, Unit, canon_table, merged, self_head};
 pub(super) use expansive::ExpansiveUse;
 use expansive::expansive_uses;
+pub use expansive::growing_supplies;
 pub(super) use expansive::mentions;
 pub use layout::{Alias, never_null};
 pub(super) use shape::{Carry, Shape};
@@ -471,7 +472,9 @@ pub struct Literals {
     /// it different types.
     pub let_tys: HashMap<ExprId, Option<Ty>>,
     /// R-Array: the element type of each array literal and `array_repeat` call, in its code
-    /// unit's terms, whose layout lays out the array's elements in a run (`Index::array_elem`).
+    /// unit's terms, whose layout lays out the array's elements in a run (`Index::array_elem`);
+    /// and each `ptr_offset` and `ptr_tag` call's pointee, whose slots it steps and whose
+    /// alignment frees a foreign pointer's mark bits.
     pub elems: HashMap<ExprId, Ty>,
     /// R-FrameAlloc clauses 5 and 12: each call on a call-graph cycle with an S edge, and each
     /// `dyn` call with one, whose callee's frame is a chunk taken from the `Alloc` the call
@@ -636,7 +639,8 @@ impl<'p> Index<'p> {
         self.literals.let_tys.get(&init.id)?.as_ref()
     }
     /// The element type of array literal or `array_repeat` call `e` as the checked program
-    /// types it (R-Array), in its code unit's terms; `None` in an unchecked index.
+    /// types it (R-Array), or the pointee of `ptr_offset` or `ptr_tag` call `e`, in its code
+    /// unit's terms; `None` in an unchecked index.
     pub fn array_elem(&self, e: &Expr) -> Option<&Ty> {
         self.literals.elems.get(&e.id)
     }

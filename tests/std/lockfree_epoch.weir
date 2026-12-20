@@ -1,0 +1,62 @@
+// `std::lockfree`'s epoch (decision 15376) from three threads beside each other: the first
+// removes key 1 and collects, the second collects, the third reads key 1. Two advances free 1's
+// entry, and an advance needs no pinned record behind it, so a reader pinned meanwhile has to
+// have acquired the unlink before it walks, or an atomic load of the bucket's head may read the
+// link the unlink overwrote (`weir explore --weak 1`, a stale read) and follow it into the freed
+// entry, which the `raw` monitor reports. Two orders do that unless `lfm_pin` reads the epoch
+// again after publishing its record and the unlink's stamp is a read-modify-write of the epoch:
+// a reader that reads the epoch, then publishes its record pinned at it after both advances,
+// and a reader that pins at the epoch the second thread's advance stored, which read the epoch
+// before the first thread's unlink was stamped with a plain load and so never saw the unlink.
+use std::lockfree::{LockFreeMap};
+
+struct Entry {
+    n: Int,
+} drop {
+    event("entry gone")
+}
+
+effect Run {
+    fn run() -> Int;
+}
+
+handler Workers: shared cross for Run with th: Threads, Alloc, Free, Panic {
+    fn run() {
+        let m: LockFreeMap<Int, Entry> = LockFreeMap::new(1);
+        m.pin(|g| {
+            let _ = g.insert(1, Entry { n: 10 });
+        });
+        let seen = atomic(0);
+        let freed = atomic(0usize);
+        par[th] i in 0..3 {
+            if i == 0 {
+                m.pin(|g| {
+                    let _ = g.remove(&1);
+                });
+                let n = m.collect();
+                let _ = freed.fetch_add(n, SeqCst);
+            } else if i == 1 {
+                let n = m.collect();
+                let _ = freed.fetch_add(n, SeqCst);
+            } else {
+                m.pin(|g| {
+                    match g.get(&1) {
+                        Some(e) => seen.store(e.n, SeqCst),
+                        None => seen.store(10, SeqCst),
+                    }
+                });
+            }
+        }
+        let n = m.collect() +% m.collect() +% m.collect();
+        let _late = freed.fetch_add(n, SeqCst);
+        destroy m;
+        freed.load(SeqCst).wrap::<Int>() * 1000 + seen.load(SeqCst)
+    }
+}
+
+fn main() -> Int with Threads, Alloc, Free, Panic {
+    with Workers { run() }
+}
+
+//> outcome: value 1010
+//> trace: entry gone

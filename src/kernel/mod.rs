@@ -252,6 +252,9 @@ struct W<'p> {
     refusing_alloc: Option<Span>,
     /// Whether a user capability parameter's bound writes a `row`.
     row_bound: bool,
+    /// The calls and `with`s W-Type clause 13 refuses for growing their capability's instances
+    /// (`check::growing_supplies`), over the program weir checks.
+    growing: Vec<Span>,
     /// A census's (`coverage`): then a construct outside the fragment is noted and the writing
     /// goes on, its JSON never read.
     tally: Option<RefCell<Tally<'p>>>,
@@ -285,6 +288,7 @@ impl<'p> W<'p> {
             literals,
             refusing_alloc: refusing_alloc(prog),
             row_bound: user_cap_params(prog).any(|c| c.bound.row.is_some()),
+            growing: crate::check::growing_supplies(whole),
             tally,
         }
     }

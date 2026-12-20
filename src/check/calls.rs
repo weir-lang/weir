@@ -83,6 +83,11 @@ pub(super) struct Args {
     /// ghost terms where the arguments after the last one whose evaluation may write begin, and
     /// the first of those arguments.
     pub(super) settled: Option<(super::factstate::Facts, usize, usize)>,
+    /// Whether the code the arguments are handed to may lock a mutex they reach and store into
+    /// its payload (R-Store clause 4): a callee supplied a `Lock` capability or one of
+    /// an effect whose clauses this call does not see, a closure called by name, an op's
+    /// clause; never a built-in or a callback, which stores no borrow (W-ClosureBorrow).
+    pub(super) locks: bool,
 }
 
 /// Per argument, what a call's write-back reads: types, holders, origins and lent storage.
@@ -1170,6 +1175,10 @@ impl<'p> Checker<'p> {
             &owners,
             span,
         );
+        if out.locks {
+            let parts = (&out.tys[..], &out.origins[..]);
+            self.store_into_holders(ctx, flow, parts, (&reached, &BTreeSet::new()), span);
+        }
     }
 
     /// The owners of the regions a value of type `ty` lives in, an owner's own region not
@@ -1898,6 +1907,177 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// R-Store clause 4 for holders: the callee may lock any mutex an argument
+    /// reaches and store into its payload what the call hands, whatever its declared types
+    /// show (a trait method of a type parameter's bound hands out an `&Mutex`, decision 14888):
+    /// so each holder node an argument reaches gains what the call hands that the payload may
+    /// keep (`payload_takes`), but what only that argument hands on its way to the holder (its
+    /// own place, the handles and borrows it reaches the mutex through), which no callee leaves
+    /// in the payload: a loan of it is refused where the callee stores it (`run_closure_here`),
+    /// as at an `&mut` parameter's exits (R-Store clause 6). A `fn` value is no storage a
+    /// callee reaches.
+    fn store_into_holders(
+        &mut self,
+        ctx: &Ctx,
+        flow: &mut Flow,
+        (tys, origins): (&[Ty], &[BTreeSet<usize>]),
+        (handed, extra): (&[BTreeSet<usize>], &BTreeSet<usize>),
+        span: Span,
+    ) {
+        for (i, (t, o)) in tys.iter().zip(origins).enumerate() {
+            if matches!(t, Ty::Fn(..)) {
+                continue;
+            }
+            let only_here = |x: usize| {
+                !extra.contains(&x)
+                    && (handed.iter().enumerate()).all(|(j, s)| j == i || !s.contains(&x))
+            };
+            let all: BTreeSet<usize> = handed.iter().flatten().chain(extra).copied().collect();
+            // Past a handle the argument reaches whose payload holds a mutex in place, the
+            // store lands in the handle's cell (`store_past_handles`), whatever the callee's
+            // parameter types say (decision 15321).
+            let stored: BTreeSet<usize> = all.iter().copied().filter(|&x| !only_here(x)).collect();
+            self.store_past_handles(ctx, flow, o, &stored, (tys, handed, extra), span);
+            let holders = self.lock_holders(ctx, flow, o);
+            for h in holders {
+                let held_ty = match (ctx.locals[h].kind, ctx.locals[h].ty()) {
+                    (LocalKind::Referent, Ty::Borrow(_, t, _)) => (**t).clone(),
+                    (_, t) => t.clone(),
+                };
+                let payloads = self.mutex_payloads(&held_ty);
+                if payloads.is_empty() {
+                    continue;
+                }
+                // What the payload already reaches it gains nothing from (decision 724).
+                let has = flow.reach(&BTreeSet::from([h]));
+                let leads = |x: usize| flow.reach(&BTreeSet::from([x])).contains(&h);
+                let on_way = |x: usize| {
+                    only_here(x)
+                        && (leads(x)
+                            || (ctx.nodes.loans.get(&x))
+                                .is_some_and(|l| l.base.iter().any(|&b| leads(b))))
+                };
+                let held: BTreeSet<usize> = (all.iter().copied())
+                    .filter(|&x| !has.contains(&x) && !on_way(x) && self.may_hold(ctx, h, x))
+                    .collect();
+                let kept: BTreeSet<usize> = (payloads.iter())
+                    .flat_map(|p| self.payload_takes(p, &held, (tys, handed, extra)))
+                    .collect();
+                if !kept.is_empty() {
+                    self.gain_origins(ctx, flow, h, &kept, span);
+                }
+            }
+        }
+    }
+
+    /// R-Store clause 4 for capabilities: a callee supplied capability `c` may store what the
+    /// call hands through an `&mut` an op of `c` lends (`get() -> &mut &Int`), whatever it does
+    /// with it, as through an `&mut` argument: so the storage such an op's result borrows here
+    /// (`op_deps`, a capability parameter's state standing for all of it) gains what the
+    /// arguments reach, the owners of their regions and what the other capabilities' such
+    /// ops lend (decision 15320). The result's pointee can hold a borrow (`writes_through`),
+    /// so its type keeps all of them.
+    pub(super) fn store_into_lent(
+        &mut self,
+        ctx: &Ctx,
+        flow: &mut Flow,
+        caps: &[CapInfo],
+        out: &Args,
+        span: Span,
+    ) {
+        let lent: Vec<BTreeSet<usize>> = caps
+            .iter()
+            .flat_map(|c| self.op_lent_storage(ctx, flow, c))
+            .collect();
+        if lent.is_empty() {
+            return;
+        }
+        let (mut reached, mut owners) = (BTreeSet::new(), BTreeSet::new());
+        for (o, t) in out.origins.iter().zip(&out.tys) {
+            if !matches!(t, Ty::Fn(..)) {
+                reached.extend(ctx.reach_atoms(flow, o));
+                owners.extend(self.region_owners(ctx, t));
+            }
+        }
+        for nodes in &lent {
+            reached.extend(ctx.reach_atoms(flow, nodes));
+        }
+        // An instance installed here, or its state, is no storage a store makes a borrow of:
+        // what its ops lend is among the nodes its lent storage reaches.
+        reached.retain(|&x| {
+            !matches!(ctx.locals[x].kind, LocalKind::Instance | LocalKind::State)
+                || ctx.outer_nodes.contains(&x)
+                || ctx.inst_states.contains(&x)
+                || ctx.inst_nodes.contains(&x)
+        });
+        for nodes in &lent {
+            let mut kept = owners.clone();
+            kept.extend(reached.iter().copied());
+            // What that storage already reaches it gains nothing from (decision 724).
+            let has = flow.reach(nodes);
+            kept.retain(|o| !has.contains(o));
+            if !kept.is_empty() {
+                self.add_origins(ctx, flow, nodes, &kept, (None, None), span);
+            }
+        }
+    }
+
+    /// Per op of capability `c` whose result lends an `&mut` through which a borrow may be
+    /// stored (`writes_through`), the storage that result borrows here (`op_deps`).
+    fn op_lent_storage(&self, ctx: &Ctx, flow: &Flow, c: &CapInfo) -> Vec<BTreeSet<usize>> {
+        let trait_row = (self.idx.is_trait_effect(&c.sig.effect)).then_some(&c.sig.row);
+        let mut out = Vec::new();
+        for decl in self.lending_ops(c) {
+            let provider = match &c.results {
+                Some(m) => OpProvider::Known(m),
+                None => OpProvider::Any(trait_row),
+            };
+            let mut r = self.declared_result(provider, &c.sig.effect, &decl);
+            if c.canon_nested {
+                r.state = false;
+                r.deps &= !self.stateless(&c.sig.effect);
+            }
+            // Where a store through the result lands, as through a local holding it.
+            let nodes: BTreeSet<usize> = (self
+                .frontier(ctx, flow, Some(&decl.ret), &ctx.op_deps(flow, c, r))
+                .into_iter())
+            .filter(|&x| !ctx.loan_marker(x))
+            .collect();
+            if !nodes.is_empty() {
+                out.push(nodes);
+            }
+        }
+        out
+    }
+
+    /// The ops of capability `c`, as its effect's arguments fix them, whose result lends an
+    /// `&mut` through which a borrow may be stored (`writes_through`) by a type it shows: a
+    /// value of a type parameter of this code is opaque to it, and to the code it is handed
+    /// (R-OverflowFact clause 7), so nothing stores through it.
+    pub(super) fn lending_ops(&self, c: &CapInfo) -> Vec<OpDecl> {
+        let Some(e) = self.idx.effect_decl(&c.sig.effect) else {
+            return Vec::new();
+        };
+        let shown = |t: &Ty| {
+            let mut named = Vec::new();
+            super::tywalk::ty_params(t, &mut named);
+            let sub: Vec<(String, Ty)> = named.into_iter().map(|n| (n, Ty::Unit)).collect();
+            self.writes_through(&t.subst_ty(&sub))
+        };
+        // A trait's method whose handler this code does not know is a canonical clause's, of
+        // a handler without fields (R-Canon clause 1): its result borrows the receiver it is
+        // handed, which the perform's own argument lands, never the state (decision 15323).
+        let method = |d: &OpDecl| {
+            c.results.is_none()
+                && self.idx.is_trait_effect(&c.sig.effect)
+                && (d.params.iter()).any(|p| matches!(p.ty, Ty::Borrow(..)))
+        };
+        (e.ops.iter())
+            .filter_map(|op| self.op_subst(&c.sig.effect, &c.sig.args, &op.name))
+            .filter(|d| shown(&d.ret) && !method(d))
+            .collect()
+    }
+
     /// R-Store clauses 2 and 3 across a call: a callee handed storage that holds a handle in
     /// place (`written_cells`) may store what it is handed into the interior-mutable storage of
     /// the handle's payload (`with_lock` on `&**h`), which every copy of the handle reaches,
@@ -2017,7 +2197,18 @@ impl<'p> Checker<'p> {
     /// a closure's or `dyn` box's captures are written by its body, judged
     /// where it is written; an erroneous type was reported; an owner, a `Slots` table, a
     /// continuation and an atomic cell hold no handle in place.
+    ///
+    /// The walk reads the type, the declarations, whether the program is finite and
+    /// `carries_borrow`, which reads the type parameters in scope: under none the list is kept
+    /// per index (`Index::cells`).
     fn written_cells(&self, t: &Ty) -> Vec<(Ty, Ty)> {
+        if !self.scope.tparams.list.is_empty() {
+            return self.cells_walk(t);
+        }
+        self.idx.cells(t, |t| self.cells_walk(t)).to_vec()
+    }
+    /// `written_cells`, walked.
+    fn cells_walk(&self, t: &Ty) -> Vec<(Ty, Ty)> {
         let mut out: Vec<(Ty, Ty)> = Vec::new();
         let mut seen: FxSet<(Ty, Option<Ty>)> = FxSet::default();
         // Keyed by declaration where a use is expansive (W-Type clause 13, which rejects the
@@ -2039,10 +2230,15 @@ impl<'p> Checker<'p> {
                     }
                     work.push(((**i).clone(), under));
                 }
-                Ty::Named(n, _, args) => {
+                Ty::Named(n, home, args) => {
                     if seen.insert((key(&t), under.as_ref().map(key))) {
+                        // A homed struct's fields live in its home (`Q[t]`'s `Ref[home]` is a
+                        // `Ref[t]`, R-Home).
                         let fields = self.idx.fields_at(n, args).unwrap_or_default();
-                        work.extend(fields.into_iter().map(|f| (f, under.clone())));
+                        work.extend(fields.into_iter().map(|f| match home {
+                            Some(h) => (f.subst_region(HOME, h), under.clone()),
+                            None => (f, under.clone()),
+                        }));
                     }
                 }
                 Ty::Rc(_, _, i) | Ty::RRef(_, i) | Ty::Gen(_, i) => {
@@ -2307,6 +2503,7 @@ impl<'p> Checker<'p> {
                             | LocalKind::Element
                             | LocalKind::Shared
                             | LocalKind::Loan
+                            | LocalKind::Holder
                             | LocalKind::Child => false,
                         }
                 })
@@ -2752,7 +2949,7 @@ impl<'p> Checker<'p> {
         let label = format!("the result of {what}");
         self.shape_exit(ctx, (tys[0].0, Leaving::Value), &reached, &label, tail);
         // A range lent from a by-value parameter's storage ends with it (R-Disjoint clause 1).
-        let held = ctx.through_elements(flow, origins);
+        let held = ctx.through_held(flow, origins);
         if let Some(&id) = held.iter().find(|o| params.contains(o)) {
             let x = ctx.locals[id].label();
             let msg = format!("{label} borrows parameter `{x}`, which ends with the call");
@@ -3203,6 +3400,7 @@ impl<'p> Checker<'p> {
         // A callback's or `dyn` box's body stores no borrow (W-ClosureBorrow clause 5, R-Dyn
         // clause 4), so none of its arguments stores into another.
         if closure.is_some() {
+            a.locks = true;
             self.cross_args(ctx, flow, &a, span);
         }
         // A closure's body runs here (below) and forgets what it writes as it runs; a callback's
@@ -3471,12 +3669,26 @@ impl<'p> Checker<'p> {
             let self_loan = before.iter().any(|(r, was)| {
                 (flow.reach(flow.origins(*r)).iter()).any(|o| !was.contains(o) && top.contains(o))
             });
+            // A loan of the payload itself among what it stored (`&p.a` into `p.x`).
+            let payload_loan = (gained.iter()).any(|o| {
+                (ctx.nodes.loans.get(o)).is_some_and(|l| l.base.iter().any(|b| lent.contains(b)))
+            });
             for &x in holder {
                 let mut kept: BTreeSet<usize> = (gained.iter().copied())
                     .filter(|&o| self.may_hold(ctx, x, o))
                     .collect();
                 if self_loan {
                     kept.insert(x);
+                    // The payload of a mutex this code received lies in its caller's storage,
+                    // which cannot see a loan of itself left there (R-Store clause 6's exit
+                    // check, as for an `&mut` parameter's referent; decision 12634).
+                    if payload_loan && ctx.locals[x].kind == LocalKind::Referent {
+                        let msg = format!(
+                            "this may leave a borrow of the payload of the mutex `{}` points to stored in it: the code holding the mutex outside could not end the loan",
+                            ctx.locals[x].name
+                        );
+                        self.err(Rule::Loan, span, msg);
+                    }
                 }
                 self.gain_origins(ctx, flow, x, &kept, span);
             }
@@ -4373,7 +4585,11 @@ impl<'p> Checker<'p> {
             }
             None => ctx.reach_atoms(flow, &a.origins.iter().flatten().copied().collect()),
         };
+        a.locks = got
+            .iter()
+            .any(|c| RootEffect::from_name(&c.sig.effect).is_none_or(|r| r == RootEffect::Lock));
         self.cross_args(ctx, flow, &a, span);
+        self.store_into_lent(ctx, flow, &got, &a, span);
         let Args {
             mut eff,
             tys,
@@ -6113,7 +6329,10 @@ impl<'p> Checker<'p> {
     /// arguments of its `with`, and what its fields gained wherever it was entered). A
     /// capability this code received, or a Δ_inst capability in a clause, depends on what
     /// installed it only for its lifetime (R-Loan clause 27): the code supplying it as an
-    /// instance is judged against the writes this code's summary publishes.
+    /// instance is judged against the writes this code's summary publishes. A holder node it
+    /// reaches whose payload can hold a borrow may come to borrow any storage while the
+    /// instance lives, by a store this point does not see (R-Store clause 2, decision 14879):
+    /// so it reaches every region bound here.
     pub(super) fn cap_reach(&self, ctx: &Ctx, flow: &Flow, c: &CapInfo) -> BTreeSet<Storage> {
         let mut out = BTreeSet::new();
         if let Some(n) = c.node
@@ -6122,8 +6341,36 @@ impl<'p> Checker<'p> {
         {
             let origins = BTreeSet::from([n]);
             self.origin_regions(ctx, flow, (&Ty::Unit, &origins), true, &mut out);
+            let open_holder = (flow.reach(&origins).into_iter()).any(|x| self.open_holder(ctx, x));
+            if open_holder {
+                let bound = (0..ctx.locals.len()).filter(|&id| ctx.is_region_binder(id));
+                out.extend(bound.filter_map(|id| {
+                    (ctx.locals[id].region.as_ref()).map(|r| Storage::Region(r.name().to_string()))
+                }));
+            }
         }
         out
+    }
+
+    /// Whether node `x` is or holds a mutex payload that can hold a borrow, by node or by type
+    /// (decision 15321): a holder node, or storage whose type holds such a mutex in place
+    /// (`mutex_payloads`) or past a handle it holds in place (`written_cells`), whatever made
+    /// the mutex: a callee's result, a parameter, a move into an arena.
+    pub(super) fn open_holder(&self, ctx: &Ctx, x: usize) -> bool {
+        let l = &ctx.locals[x];
+        let st = match (l.kind, l.ty()) {
+            (LocalKind::Holder, Ty::Mutex(p)) => return self.carries_borrow(p),
+            (LocalKind::Referent, Ty::Borrow(_, t, _)) => &**t,
+            (
+                LocalKind::Var(_)
+                | LocalKind::SelfField { .. }
+                | LocalKind::Element
+                | LocalKind::Pending,
+                t,
+            ) => t,
+            _ => return false,
+        };
+        !self.mutex_payloads(st).is_empty() || !self.written_cells(st).is_empty()
     }
 
     /// Whether `t` names a type parameter of the code being checked that is not bounded
@@ -6140,7 +6387,7 @@ impl<'p> Checker<'p> {
     /// (`Index::position_storage`).
     fn concrete_borrow(&self, t: &Ty) -> bool {
         let mut positions = Vec::new();
-        self.borrow_positions(t, &mut FxSet::default(), &mut positions);
+        self.borrow_positions(t, &mut positions);
         positions.iter().any(|p| !matches!(p, Ty::Owner(..)))
     }
 
@@ -6309,6 +6556,7 @@ impl<'p> Checker<'p> {
             handed
         };
         if crosses {
+            a.locks = true;
             self.cross_args(ctx, flow, &a, span);
         }
         let writes = !puts.is_empty();
@@ -7536,57 +7784,107 @@ impl<'p> Checker<'p> {
         eff.reenter.extend(passed.into_iter().map(|g| (g, uid)));
     }
 
-    /// The storage `with_lock`'s `&Mutex` argument (of type `ty`) may point to, its payload's
-    /// holders: the place its loan names (`lent`), else what it holds; and of those, the
-    /// holders that may be the mutex itself or hold it in place, which `check_with_lock` reads
-    /// its landing from. A lent place whose storage may hold a borrow of the mutex
-    /// (`may_borrow_into`), or that the `&Mutex` cannot point into (`may_write_into`,
-    /// `frontier`'s read-from rule: `h: &Mutex[T]` of `mx = get(&h)` returning `*s`), is a
-    /// place the borrow may have been read out of (`P { own: Mutex[T], r: &Mutex[T] }` read
-    /// out of by `p.r`): the storage its value reaches that may be the mutex, or that no type
-    /// says, holds the payload too (R-Escape clause 15), and is a holder the landing is read
-    /// from where no other lent place reaches it. `frontier` itself does not answer: it drops
-    /// what a frozen shared loan lends, which a `Mutex` payload is written through, and no loan
-    /// says which part of a place a helper's result was read out of.
-    fn lock_payload(
+    /// The holders a store through an `&Mutex` value holding `origins` lands in (R-Store
+    /// clause 2): every holder node they reach, which a `mutex(…)` of this code made, and the
+    /// storage they reach that holds a mutex in place (`holds_mutex`), one no `mutex(…)` here
+    /// made (a parameter's referent, a local a callee's result initialised, handler state).
+    /// A loan, an instance, a shape, a generation and a task hold none.
+    pub(super) fn lock_holders(
         &self,
         ctx: &Ctx,
         flow: &Flow,
-        (lent, origins): (Option<&BTreeSet<usize>>, &BTreeSet<usize>),
-        ty: &Ty,
-    ) -> (BTreeSet<usize>, BTreeSet<usize>) {
-        let Some(lent) = lent else {
-            let reached = (origins.iter()).flat_map(|&x| flow.reach(flow.origins(x)));
-            let reached: BTreeSet<usize> = reached.collect();
-            return (origins.clone(), origins - &reached);
-        };
-        let Ty::Borrow(_, mutex, _) = ty else {
-            return (lent.clone(), lent.clone());
-        };
-        let read_out = |b: &usize| {
-            (ctx.storage_ty(*b)).is_some_and(|t| {
-                !self.idx.may_write_into(ty, t) || self.idx.may_borrow_into(t, mutex)
+        origins: &BTreeSet<usize>,
+    ) -> BTreeSet<usize> {
+        (flow.reach(origins).into_iter())
+            .filter(|&x| {
+                let l = &ctx.locals[x];
+                match l.kind {
+                    LocalKind::Holder
+                    | LocalKind::SelfState
+                    | LocalKind::State
+                    | LocalKind::Frame => true,
+                    LocalKind::Var(_)
+                    | LocalKind::SelfField { .. }
+                    | LocalKind::Element
+                    | LocalKind::Pending => self.holds_mutex(l.ty()),
+                    LocalKind::Referent => match l.ty() {
+                        Ty::Borrow(_, t, _) => self.holds_mutex(t),
+                        _ => true,
+                    },
+                    LocalKind::Instance
+                    | LocalKind::Generation
+                    | LocalKind::Variant
+                    | LocalKind::Replaced
+                    | LocalKind::Shared
+                    | LocalKind::Child
+                    | LocalKind::Loan => false,
+                }
             })
-        };
-        let (read, kept): (BTreeSet<usize>, BTreeSet<usize>) =
-            lent.iter().copied().partition(read_out);
-        let mut out = lent.clone();
-        for &b in &read {
-            out.extend(flow.reach(flow.origins(b)).into_iter().filter(|&x| {
-                !ctx.loan_marker(x)
-                    && ctx.locals[x].kind != LocalKind::Instance
-                    && ctx
-                        .storage_ty(x)
-                        .is_none_or(|t| self.idx.may_write_into(ty, t))
-            }));
+            .collect()
+    }
+
+    /// Whether storage of type `t` holds a `Mutex` in place (`mutex_payloads`), or may as a
+    /// type parameter's or an answer's value.
+    fn holds_mutex(&self, t: &Ty) -> bool {
+        let mut opaque = false;
+        !self.mutex_walk(t, &mut opaque).is_empty() || opaque
+    }
+
+    /// The payloads of the mutexes storage of type `t` holds in place that can hold a borrow.
+    fn mutex_payloads(&self, t: &Ty) -> Vec<Ty> {
+        let mut opaque = false;
+        let mut out = self.mutex_walk(t, &mut opaque);
+        out.retain(|p| self.carries_borrow(p));
+        out
+    }
+
+    /// The payloads of the mutexes storage of type `t` holds in place: through fields, variant
+    /// payloads, boxes, arrays, slices and raw pointers (a `Buf`'s elements); a borrow and a
+    /// handle's payload are other storage. `opaque` is set where a type parameter's or an
+    /// answer's value may hold one.
+    fn mutex_walk(&self, t: &Ty, opaque: &mut bool) -> Vec<Ty> {
+        let finite = self.idx.finite();
+        let key = |t: &Ty| if finite { t.clone() } else { t.erase_args() };
+        let mut seen: FxSet<Ty> = FxSet::default();
+        let mut out: Vec<Ty> = Vec::new();
+        let mut work = vec![t.clone()];
+        while let Some(t) = work.pop() {
+            match &t {
+                Ty::Param(_) | Ty::Answer(_) => *opaque = true,
+                Ty::Mutex(p) => {
+                    if !out.contains(&**p) {
+                        out.push((**p).clone());
+                    }
+                    work.push((**p).clone());
+                }
+                Ty::Boxed(_, i) | Ty::Ptr(_, i) | Ty::Array(_, i) | Ty::Slice(i) => {
+                    work.push((**i).clone());
+                }
+                Ty::Named(n, _, args) => {
+                    if seen.insert(key(&t)) {
+                        work.extend(self.idx.fields_at(n, args).unwrap_or_default());
+                    }
+                }
+                Ty::Borrow(..)
+                | Ty::Rc(..)
+                | Ty::RRef(..)
+                | Ty::Gen(..)
+                | Ty::Fn(_)
+                | Ty::Dyn(..)
+                | Ty::Owner(..)
+                | Ty::Slots(..)
+                | Ty::NewSlots
+                | Ty::Cont(..)
+                | Ty::Queue(..)
+                | Ty::NewQueue
+                | Ty::Atomic(_)
+                | Ty::Fd
+                | Ty::Group
+                | Ty::Mem(_)
+                | plain_ty!() => {}
+            }
         }
-        // What a lent place that is not read out of reaches is storage behind the mutex's
-        // holder, not the holder: `&*o` and `mx = &*o` name `o`, `&m` the local `m`.
-        let behind: BTreeSet<usize> = (kept.iter())
-            .flat_map(|&x| flow.reach(flow.origins(x)))
-            .collect();
-        let holders = &out - &behind;
-        (out, holders)
+        out
     }
 
     /// `l.with_lock(&m, f)` on a `Lock` capability: `m: &Mutex[T]` and `f: fn(&mut T) -> U`
@@ -7638,9 +7936,8 @@ impl<'p> Checker<'p> {
         // points to: a closure literal's body runs on it under the lock, after the op's own
         // checks, so what it stores through its `&mut` parameter lands there (R-Escape clause
         // 15). A callback parameter's body is unknown here.
-        let (payload, holders) =
-            self.lock_payload(ctx, flow, (a.lent[0].as_ref(), &a.origins[0]), &a.tys[0]);
-        let payload = [payload];
+        let holders = self.lock_holders(ctx, flow, &a.origins[0]);
+        let payload = [holders.clone()];
         let site = a.closures[1].as_ref().map(|c| Rc::clone(&c.site));
         if a.closures[1].is_none() {
             self.cross_args(ctx, flow, &a, span);
@@ -7812,10 +8109,11 @@ impl<'p> Checker<'p> {
             // storage (R-Store clause 3, R-RegionRef clause 3), as an assignment through the
             // handle is (decision 12634). Written `&p`, the payload lies where an assignment to
             // `p` would land (`store_cell`): an `Rc` cell, which takes no borrow, or a region's
-            // storage. Else it lies past a handle a holder is (`mx = &*o` names `o`) or holds in
-            // place with a `Mutex` of the argument's type in its payload (`written_cells`:
-            // `mx = &*h.r` names `h`). Each such landing is judged: the `&Mutex` may be the
-            // mutex in any of them, which no field order decides.
+            // storage. Else it lies past a handle the argument reaches whose payload holds a
+            // mutex in place (`mx = &*o` names `o`), or that storage it reaches holds in place
+            // with a `Mutex` of the argument's type in its payload (`written_cells`: `mx =
+            // &*h.r` names `h`). Each such landing is judged: the `&Mutex` may be the mutex in
+            // any of them, which no field order decides.
             let binder = |r: &str| ctx.region_binder(r).ok_or_else(|| r.to_string());
             let cell = match &a.tys[0] {
                 Ty::Borrow(_, m, _) => (**m).clone(),
@@ -7829,17 +8127,22 @@ impl<'p> Checker<'p> {
                 Some(Landing::Region(b, None)) => vec![Landing::Region(b, Some(cell.clone()))],
                 Some(l) => vec![l],
                 None => {
-                    // A holder the read-out rule added, not lent, holds the payload past a
-                    // handle only where a `Mutex` that handle's payload holds in place may be
-                    // the mutex (`&b` of `b: Rc[_] S2` beside `mutex(&b)` holds none).
-                    let lent = a.lent[0].as_ref().unwrap_or(&a.origins[0]);
+                    let storage = (flow.reach(&a.origins[0]).into_iter()).filter(|&x| {
+                        matches!(
+                            ctx.locals[x].kind,
+                            LocalKind::Var(_)
+                                | LocalKind::SelfField { .. }
+                                | LocalKind::Referent
+                                | LocalKind::Pending
+                        )
+                    });
                     let mut found: Vec<Landing> = Vec::new();
-                    for &x in &holders {
+                    for x in storage {
                         match super::init::storage_ty(&ctx.locals[x]) {
-                            Ty::RRef(r, i) | Ty::Gen(r, i) if lent.contains(&x) => {
+                            Ty::RRef(r, i) | Ty::Gen(r, i) if self.holds_mutex(i) => {
                                 found.push(Landing::Region(binder(r), Some((**i).clone())));
                             }
-                            Ty::Rc(..) if lent.contains(&x) => found.push(Landing::Rc),
+                            Ty::Rc(_, _, i) if self.holds_mutex(i) => found.push(Landing::Rc),
                             t => {
                                 let cells = self.written_cells(t).into_iter().filter(|(_, p)| {
                                     self.idx

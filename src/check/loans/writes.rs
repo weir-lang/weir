@@ -34,6 +34,33 @@ impl Checker<'_> {
         }
     }
 
+    /// A move of field `node` out of `self` (`place`), in `finally` or drop glue, ends the loans
+    /// of it as a write of it does (R-Loan clauses 6, 15) [from Rust: E0505]: what borrows
+    /// `self`'s state through the own capability lends the state node, which the move leaves
+    /// live. A loan of the field's own node is held by what depends on that node, which the
+    /// move ends (R-Escape clause 7): the move ends no such loan.
+    pub(in crate::check) fn move_ends_loans(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        (place, node): (&Expr, usize),
+        span: Span,
+    ) {
+        if ctx.nodes.loans.is_empty() {
+            return;
+        }
+        if let Some(lp) = self.loan_place(ctx, flow, place) {
+            let mut keep = ctx.gone_through(&lp.through);
+            keep.extend(
+                (ctx.nodes.loans.iter())
+                    .filter(|(_, l)| l.base.contains(&node))
+                    .map(|(&l, _)| l),
+            );
+            let cause = format!("the move out of `{}`", print::expr(place));
+            self.end_loans(ctx, flow, &lp, &keep, (cause, span));
+        }
+    }
+
     /// Code holding `own` runs here (a closure called or handed on) and writes `written`,
     /// whole: every loan of that storage ends but those in `keep` (the other operands', the
     /// handing check's), the exclusive ones its value holds, which it writes through

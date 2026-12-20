@@ -5,12 +5,15 @@ use super::*;
 
 /// A use, inside generic item `item`, of `used` that nests one of `item`'s type parameters in a
 /// larger type argument and lies on a cycle of the instantiation graph, so monomorphising
-/// `item` never runs out of new instances.
+/// `item` never runs out of new instances. With `cap`, a call that on a cycle of the capability
+/// graph supplies a capability parameter an instance holding one of its own unit's (`cap_growth`):
+/// `item` is then the callee, and `used` the instance the call makes, sketched.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::check) struct ExpansiveUse {
     item: String,
     used: String,
     span: Span,
+    cap: bool,
 }
 
 impl Index<'_> {
@@ -18,13 +21,203 @@ impl Index<'_> {
     /// terminate.
     pub(in crate::check) fn expansive_reports(&self) -> impl Iterator<Item = (Span, String)> + '_ {
         self.expansive.iter().map(|u| {
-            let msg = format!(
-                "`{}` uses `{}`, which leads back to `{}` at an ever larger type argument, so monomorphisation would not terminate",
-                u.item, u.used, u.item
-            );
+            let msg = match u.cap {
+                false => format!(
+                    "`{}` uses `{}`, which leads back to `{}` at an ever larger type argument, so monomorphisation would not terminate",
+                    u.item, u.used, u.item
+                ),
+                true => format!(
+                    "`{}` is instantiated inside its own instances, each a new one (`{}`), so its monomorphisation would not end: a recursive call under a forwarding handler installed around it makes a new instance per level",
+                    u.item, u.used
+                ),
+            };
             (u.span, msg)
         })
     }
+}
+
+/// What a capability name supplies where it is written: the capability parameters of the
+/// enclosing function or handler it holds, and whether through an instance a `with` made of
+/// them (the handler it installed).
+#[derive(Clone)]
+struct CapSrc<'p> {
+    params: Vec<usize>,
+    through: Option<&'p str>,
+}
+
+/// One supply of a capability parameter: from the enclosing unit's parameter `from` to the
+/// callee's or installed handler's parameter `to`; `grows` names the call when the supply is
+/// an instance holding `from` (callee, the instance's handler, where).
+struct CapEdge<'p> {
+    from: (&'p str, usize),
+    to: (&'p str, usize),
+    grows: Option<(&'p str, &'p str, Span)>,
+}
+
+/// A function's or handler's code as `cap_walk` reads it: its name and capability parameters,
+/// and the names `with`s and closures bound around the code being read.
+struct CapUnit<'p> {
+    name: &'p str,
+    params: &'p [CapParam],
+    scope: Vec<(&'p str, CapSrc<'p>)>,
+}
+
+impl<'p> CapUnit<'p> {
+    /// What capability argument `a` supplies here.
+    fn resolve(&self, a: &'p CapArg) -> CapSrc<'p> {
+        let none = CapSrc {
+            params: Vec::new(),
+            through: None,
+        };
+        let CapArgKind::Name(n) = &a.kind else {
+            return none;
+        };
+        if let Some((_, s)) = self.scope.iter().rev().find(|(m, _)| m == n) {
+            return s.clone();
+        }
+        CapSrc {
+            params: self
+                .params
+                .iter()
+                .position(|p| p.name == *n)
+                .into_iter()
+                .collect(),
+            through: None,
+        }
+    }
+
+    /// The edges of supplying `caps` to `to`'s capability parameters at `at`.
+    fn supply(&self, to: &'p str, caps: &'p [CapArg], at: Span, out: &mut Vec<CapEdge<'p>>) {
+        for (j, a) in caps.iter().enumerate() {
+            let s = self.resolve(a);
+            for &p in &s.params {
+                out.push(CapEdge {
+                    from: (self.name, p),
+                    to: (to, j),
+                    grows: s.through.map(|h| (to, h, at)),
+                });
+            }
+        }
+    }
+
+    /// `body` with `cap` bound to an instance of `through` made of `caps`.
+    fn bind(
+        &mut self,
+        (cap, through, caps): (&'p str, &'p str, &'p [CapArg]),
+        body: &'p Block,
+        out: &mut Vec<CapEdge<'p>>,
+    ) {
+        let params = caps.iter().flat_map(|a| self.resolve(a).params).collect();
+        let through = Some(through);
+        self.scope.push((cap, CapSrc { params, through }));
+        self.walk(Child::Block(body), out);
+        self.scope.pop();
+    }
+
+    /// The capability edges of code `c`. A call's callee may be no function (a closure, a
+    /// built-in): its node then has no edge out, so it closes no cycle.
+    fn walk(&mut self, c: Child<'p>, out: &mut Vec<CapEdge<'p>>) {
+        let Child::Expr(e) = c else {
+            return c.children(|k| self.walk(k, out));
+        };
+        match &e.kind {
+            ExprKind::With {
+                cap,
+                handler,
+                caps,
+                args,
+                body,
+                ..
+            } => {
+                self.supply(handler, caps, e.span, out);
+                for a in args {
+                    self.walk(Child::Expr(a), out);
+                }
+                self.bind((cap, handler, caps), body, out);
+            }
+            ExprKind::WithCanon {
+                cap,
+                effect,
+                caps,
+                body,
+                ..
+            } => self.bind((cap, effect, caps), body, out),
+            ExprKind::Call { callee, caps, .. } => {
+                self.supply(callee, caps, e.span, out);
+                c.children(|k| self.walk(k, out));
+            }
+            ExprKind::Closure { caps, .. } => {
+                let n = self.scope.len();
+                for cp in caps {
+                    let none = CapSrc {
+                        params: Vec::new(),
+                        through: None,
+                    };
+                    self.scope.push((&cp.name, none));
+                }
+                c.children(|k| self.walk(k, out));
+                self.scope.truncate(n);
+            }
+            _ => c.children(|k| self.walk(k, out)),
+        }
+    }
+}
+
+/// W-Type clause 13's capability sentence: the capability graph has a node per capability
+/// parameter of a function or handler and an edge from each to each parameter a call or a
+/// `with` in its code supplies it to, growing where the supply is an instance a `with` made
+/// holding it. A cycle through a growing edge makes a new instance of its callee at each turn
+/// (`lvl[Fwd[Fwd[…]]]`), as an expansive type argument does: one report per callee.
+fn cap_growth<'p>(prog: &'p Program) -> Vec<ExpansiveUse> {
+    let mut edges = Vec::new();
+    let unit = |name: &'p String, params| CapUnit {
+        name,
+        params,
+        scope: Vec::new(),
+    };
+    for f in &prog.fns {
+        unit(&f.name, &f.caps).walk(Child::Block(&f.body), &mut edges);
+    }
+    for h in &prog.handlers {
+        let mut u = unit(&h.name, &h.caps);
+        for b in (h.clauses.iter().map(|c| &c.body)).chain(&h.finally) {
+            u.walk(Child::Block(b), &mut edges);
+        }
+    }
+    if edges.iter().all(|e| e.grows.is_none()) {
+        return Vec::new();
+    }
+    let mut node: HashMap<(&str, usize), usize> = HashMap::new();
+    let mut id = |k| {
+        let n = node.len();
+        *node.entry(k).or_insert(n)
+    };
+    let ends: Vec<(usize, usize)> = edges.iter().map(|e| (id(e.from), id(e.to))).collect();
+    let mut succ = vec![Vec::new(); node.len()];
+    for &(f, t) in &ends {
+        succ[f].push(t);
+    }
+    let mut comp = vec![0; succ.len()];
+    for (c, members) in tarjan(&succ).into_iter().enumerate() {
+        for m in members {
+            comp[m] = c;
+        }
+    }
+    let mut out: Vec<ExpansiveUse> = Vec::new();
+    for (e, &(f, t)) in edges.iter().zip(&ends) {
+        if let Some((callee, through, span)) = e.grows
+            && comp[f] == comp[t]
+            && !out.iter().any(|u| u.item == callee)
+        {
+            out.push(ExpansiveUse {
+                item: callee.to_string(),
+                used: format!("{callee}[{through}[…]]"),
+                span,
+                cap: true,
+            });
+        }
+    }
+    out
 }
 
 /// `target<args>` written at `span` inside an item.
@@ -282,8 +475,18 @@ pub(super) fn expansive_uses(idx: &Decls<'_>) -> Vec<ExpansiveUse> {
                 item: items[ii].name.to_string(),
                 used: fmt_effect(u.target, &args),
                 span: u.span,
+                cap: false,
             });
         }
     }
+    out.extend(cap_growth(idx.program()));
     out
+}
+
+/// Where W-Type clause 13's capability sentence refuses `prog` (`cap_growth`): each call or
+/// `with` on a cycle of the capability graph supplying an instance that holds its own unit's
+/// capability. `weir kernel` keeps such a program outside the fragment, the model having no
+/// capability graph (decision 15430).
+pub fn growing_supplies(prog: &Program) -> Vec<Span> {
+    cap_growth(prog).into_iter().map(|u| u.span).collect()
 }

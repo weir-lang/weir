@@ -294,6 +294,11 @@ impl<'p> Reuse<'p> {
         found.map(Rc::clone)
     }
 
+    /// Whether `replay` may find a check of `unit`.
+    pub(in crate::check) fn has(&self, unit: Unit<'p>) -> bool {
+        self.replayable.get(&unit).is_some_and(|r| !r.is_empty())
+    }
+
     /// The checks of the units `view` has no instance of: a run that checked some units only
     /// (`check::report_reach`) keeps them for a later one.
     pub(in crate::check) fn unchecked(self, view: &View<'p>) -> Vec<Arc<Entry>> {

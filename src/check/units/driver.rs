@@ -8,9 +8,9 @@ use std::sync::Arc;
 use super::*;
 use memo::disk::{Disk, Persisted};
 use memo::{DeclMemo, Entry, EvalPlace, Memo, Prior, Reuse, Skeleton, UnitName};
-#[cfg(debug_assertions)]
 use view::GlueRead;
 use view::Reads;
+use workers::{Job, Pool, Setup};
 
 /// What a round leaves: every instance's published summary.
 type RoundState = Vec<Option<Arc<InstSummary>>>;
@@ -35,6 +35,9 @@ pub(in crate::check) struct Inst<'p> {
     /// Instances whose checks used its summary.
     callers: BTreeSet<usize>,
     queued: bool,
+    /// Its check this round was offered to the workers (`Driver::offer`) and not yet taken
+    /// back.
+    offered: bool,
 }
 
 /// What the check of the declarations found (`Checker::check_declarations`).
@@ -70,6 +73,8 @@ pub(in crate::check) struct Driver<'p> {
     pub(in crate::check) insts: Vec<Inst<'p>>,
     /// Instances to check in the current round (`run`), and those queued for the next.
     work: VecDeque<usize>,
+    /// Those of `work` queued since the workers were last offered checks (`offer`).
+    unoffered: Vec<usize>,
     /// Instances that read the drop-glue memo: checked again when a ghost call's `get` atoms
     /// grow.
     glue_users: BTreeSet<usize>,
@@ -93,6 +98,16 @@ pub(in crate::check) struct Driver<'p> {
     /// Whether the run may skip the embedded std's `pub fn`s it reaches (`Persisted::embedded`):
     /// `settle`'s to read, with the embedded std's checked metadata.
     embedded: bool,
+    /// The threads the rounds' checks run on (`run`).
+    threads: usize,
+    /// The checks workers ran that the run adopted (`fresh_check`), the checks it offered them
+    /// (`offer`) and the workers it started (`Pool::offer`).
+    #[cfg(test)]
+    adopted: usize,
+    #[cfg(test)]
+    offers: usize,
+    #[cfg(test)]
+    workers: usize,
 }
 
 impl<'p> Checker<'p> {
@@ -243,7 +258,7 @@ impl<'p> Driver<'p> {
         prog: &'p Program,
         probe: Option<Box<probe::Probe<'p>>>,
     ) -> (Self, Vec<Diag>) {
-        Self::check_program_watched(prog, probe, None, None, None, None)
+        Self::check_program_watched(prog, probe, None, None, None, None, *workers::THREADS)
     }
 
     /// `check_program`, reusing the checks of `prev`, a run over another program (`Prior`),
@@ -259,7 +274,9 @@ impl<'p> Driver<'p> {
         persisted: Option<&Persisted>,
         watch: Option<Watch<'p>>,
     ) -> Option<(Self, Vec<Diag>)> {
-        let run = || Self::check_program_watched(prog, probe, only, prev, persisted, watch);
+        let threads = *workers::THREADS;
+        let run =
+            || Self::check_program_watched(prog, probe, only, prev, persisted, watch, threads);
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
             Ok(done) => Some(done),
             Err(payload) if payload.is::<Cancelled>() => None,
@@ -267,6 +284,7 @@ impl<'p> Driver<'p> {
         }
     }
 
+    /// `check_program_cancellable`'s run, its checks on `threads` threads.
     fn check_program_watched(
         prog: &'p Program,
         probe: Option<Box<probe::Probe<'p>>>,
@@ -274,6 +292,7 @@ impl<'p> Driver<'p> {
         prev: Option<(Prior<'_>, Memo)>,
         persisted: Option<&Persisted>,
         watch: Option<Watch<'p>>,
+        threads: usize,
     ) -> (Self, Vec<Diag>) {
         let skeleton = match &prev {
             Some((Prior::Filled(_), m)) => m.skeleton.clone(),
@@ -302,6 +321,7 @@ impl<'p> Driver<'p> {
             view: View::default(),
             insts: Vec::new(),
             work: VecDeque::new(),
+            unoffered: Vec::new(),
             glue_users: BTreeSet::new(),
             reuse,
             disk,
@@ -318,6 +338,13 @@ impl<'p> Driver<'p> {
             versions: Vec::new(),
             version: Vec::new(),
             embedded: persisted.is_some_and(|p| p.embedded),
+            threads,
+            #[cfg(test)]
+            adopted: 0,
+            #[cfg(test)]
+            offers: 0,
+            #[cfg(test)]
+            workers: 0,
         };
         let mut decls = match d.reuse.decls.take() {
             Some(memo) => d.c.replay_declarations(memo, &mut d.view),
@@ -439,6 +466,7 @@ impl<'p> Driver<'p> {
             published: None,
             callers: BTreeSet::new(),
             queued: false,
+            offered: false,
         });
         self.versions.push(Vec::new());
         self.version.push(u32::MAX);
@@ -451,6 +479,7 @@ impl<'p> Driver<'p> {
         if !inst.queued {
             inst.queued = true;
             self.work.push_back(id);
+            self.unoffered.push(id);
         }
     }
 
@@ -458,8 +487,32 @@ impl<'p> Driver<'p> {
     /// way, is checked against the summaries the previous round published, then the round's
     /// summaries are published at once and the instances that used a changed one are queued
     /// for the next round, so the result does not depend on the order of checks. A round that
-    /// repeats an earlier state never ends, and is reported (`no_fixpoint`).
+    /// repeats an earlier state never ends, and is reported (`no_fixpoint`). Over more than
+    /// one thread (`workers::THREADS`) and with no probe, workers run the checks ahead
+    /// (`offer`), each taken back in this order (`check_instance`).
     fn run(&mut self, progress: Option<&dyn Fn(Progress)>) -> Vec<Diag> {
+        let threads = self.threads;
+        if threads < 2 || self.c.probe.is_some() {
+            return self.rounds(progress, None);
+        }
+        // The driver mostly waits for the check it takes back next, so each thread is a worker.
+        std::thread::scope(|s| {
+            let mut pool = Pool::new(s, threads);
+            let diags = self.rounds(progress, Some(&mut pool));
+            #[cfg(test)]
+            {
+                self.workers = pool.started();
+            }
+            diags
+        })
+    }
+
+    /// `run`'s rounds, offering their checks to `pool`'s workers when given.
+    fn rounds(
+        &mut self,
+        progress: Option<&dyn Fn(Progress)>,
+        mut pool: Option<&mut Pool<'_, '_, 'p>>,
+    ) -> Vec<Diag> {
         let mut states: Vec<RoundState> = Vec::new();
         // Each round's state by its summaries' versions, to its first round.
         let mut seen: HashMap<Vec<u32>, usize> = HashMap::new();
@@ -467,10 +520,26 @@ impl<'p> Driver<'p> {
         loop {
             let round = states.len() as u32 + 1;
             let mut done = Vec::new();
-            while let Some(id) = self.work.pop_front() {
+            // The round's view, which the workers fork, made at its first offer.
+            let mut base = None;
+            loop {
+                self.offer(pool.as_deref_mut(), &mut base);
+                let Some(id) = self.work.pop_front() else {
+                    break;
+                };
                 self.c.poll_cancel();
                 self.insts[id].queued = false;
-                done.push((id, self.check_instance(id)));
+                let entry = self.check_instance(id, pool.as_deref());
+                if let Some(p) = pool.as_deref()
+                    && base.is_some()
+                {
+                    let made = self.insts[id].glue.iter().zip(&entry.glue);
+                    p.learn(made.filter_map(|(&s, g)| match g {
+                        GlueRead::End(_, v) => Some((s, v.clone())),
+                        GlueRead::Cached(..) | GlueRead::Start(_) => None,
+                    }));
+                }
+                done.push((id, entry));
                 checked += 1;
                 if let Some(tell) = progress {
                     tell(Progress {
@@ -564,18 +633,87 @@ impl<'p> Driver<'p> {
             .collect()
     }
 
+    /// Offers `pool`'s workers the checks queued since the last offer that no earlier check
+    /// will stand in for, as far as the published summaries decide (`offered`), over `base`,
+    /// this round's view, forked from the driver's at the first; with no pool, forgets them.
+    fn offer(&mut self, pool: Option<&mut Pool<'_, '_, 'p>>, base: &mut Option<Arc<View<'p>>>) {
+        let Some(pool) = pool else {
+            self.unoffered.clear();
+            return;
+        };
+        let mut unoffered = std::mem::take(&mut self.unoffered);
+        for id in unoffered.drain(..) {
+            if !self.offered(id) {
+                continue;
+            }
+            let base = Arc::clone(base.get_or_insert_with(|| {
+                pool.forked();
+                Arc::new(self.view.fork())
+            }));
+            let inst = &mut self.insts[id];
+            inst.offered = true;
+            #[cfg(test)]
+            {
+                self.offers += 1;
+            }
+            let job = Job {
+                id,
+                unit: inst.unit,
+                base,
+            };
+            pool.offer(job, || self.setup());
+        }
+        self.unoffered = unoffered;
+    }
+
+    /// Whether instance `id`'s check this round is worth offering to the workers: no check of
+    /// an earlier run may stand in for it (`Reuse::replay`, `Disk::replay`), and its last
+    /// check, if any, read a summary the previous round changed (`replay_last`, whose memo
+    /// part the driver alone can judge).
+    fn offered(&self, id: usize) -> bool {
+        let inst = &self.insts[id];
+        if self.reuse.has(inst.unit) || self.disk.as_ref().is_some_and(|d| d.has(inst.unit)) {
+            return false;
+        }
+        let Some(last) = &inst.last else {
+            return true;
+        };
+        let units = inst.read.iter().map(|&k| self.insts[k].unit);
+        !self.view.sees(units.zip(&last.summaries))
+    }
+
+    /// What a worker builds its checker from: what the driver's index and checker share.
+    pub(in crate::check) fn setup(&self) -> Setup<'p> {
+        Setup {
+            prog: self.c.idx.program(),
+            live: Arc::clone(&self.c.live),
+            expansive: self.c.idx.expansive(),
+            divergence: Arc::clone(self.c.idx.shared_divergence()),
+            cancel: self.c.cancel,
+        }
+    }
+
     /// Instance `id`'s check against the published summaries: its own last one or an earlier
     /// run's, if its reads see the same values now (`replay_last`, `Reuse::replay`), or else a
-    /// check by `c`.
-    fn check_instance(&mut self, id: usize) -> Arc<Entry> {
+    /// check by `c`, or by a worker of `pool` that `c` would make (`fresh_check`).
+    fn check_instance(&mut self, id: usize, pool: Option<&Pool<'_, '_, 'p>>) -> Arc<Entry> {
         let unit = self.insts[id].unit;
+        // An offered check is taken back whichever check stands, and none stands in for it
+        // (`offered`): a worker that ran it did no wasted work.
+        let offered = std::mem::take(&mut self.insts[id].offered);
+        let ahead = match pool {
+            Some(p) if offered => p.take(id),
+            _ => None,
+        };
         if let Some(entry) = self.replay_last(id) {
+            debug_assert!(!offered, "{}: offered, then replayed", self.insts[id].name);
             self.replayed += 1;
             self.memo.entries.push(Arc::clone(&entry));
             return entry;
         }
         let entry = match self.reuse.replay(unit, &mut self.view) {
             Some(e) => {
+                debug_assert!(!offered, "{}: offered, then reused", self.insts[id].name);
                 self.reused += 1;
                 let read = self.settle(id, &e.reads, &e.reached, !e.entry.glue.is_empty());
                 let idx = &self.c.idx;
@@ -604,12 +742,13 @@ impl<'p> Driver<'p> {
                     reads,
                 } = match disk {
                     Some(check) => {
+                        debug_assert!(!offered, "{}: offered, then kept", self.insts[id].name);
                         self.reused += 1;
                         check
                     }
                     None => {
                         self.ran.push(id);
-                        self.c.check_instance(unit, id, &mut self.view)
+                        self.fresh_check(id, unit, ahead)
                     }
                 };
                 let units: Vec<(Unit<'p>, bool)> =
@@ -637,6 +776,68 @@ impl<'p> Driver<'p> {
         self.memo.entries.push(Arc::clone(&entry));
         self.insts[id].last = Some(Arc::clone(&entry));
         entry
+    }
+
+    /// Instance `id`'s check by `c` over the view as it stands, or `ahead`, the check a worker
+    /// ran of it this round, if that read what this one would read (`View::adopt`): a check is
+    /// a function of its unit, the declarations and its reads (decision 338), so it is this
+    /// one. A worker's panic, a cancel's among them, goes on unwinding here. Under debug
+    /// assertions an adopted check is compared with one by `c`.
+    fn fresh_check(
+        &mut self,
+        id: usize,
+        unit: Unit<'p>,
+        ahead: Option<std::thread::Result<UnitCheck<'p>>>,
+    ) -> UnitCheck<'p> {
+        if let Some(got) = ahead {
+            let check = got.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+            #[cfg(debug_assertions)]
+            let before = self.view.fork();
+            if self.view.adopt(&check.reads) {
+                #[cfg(debug_assertions)]
+                self.assert_adopted(id, unit, &check, before);
+                #[cfg(test)]
+                {
+                    self.adopted += 1;
+                }
+                return check;
+            }
+        }
+        self.c.check_instance(unit, id, &mut self.view)
+    }
+
+    /// `got`, a worker's check of instance `id` adopted over `view` (`fresh_check`), is what a
+    /// check by `c` over `view` finds and reads, and leaves the drop-glue memo as adopting it
+    /// left it.
+    #[cfg(debug_assertions)]
+    fn assert_adopted(
+        &mut self,
+        id: usize,
+        unit: Unit<'p>,
+        got: &UnitCheck<'p>,
+        mut view: View<'p>,
+    ) {
+        let fresh = self.c.check_instance(unit, id, &mut view);
+        let name = &self.insts[id].name;
+        let (r, g) = (&fresh.reads, &got.reads);
+        let summaries = (r.summaries.len() == g.summaries.len())
+            && (r.summaries.iter().zip(&g.summaries)).all(|(a, b)| {
+                (a.unit, a.part, a.published, a.used) == (b.unit, b.part, b.published, b.used)
+                    && a.summary.identical(&b.summary)
+            });
+        assert!(
+            fresh.summary.identical(&got.summary),
+            "{name}: adopted summary"
+        );
+        assert_eq!(fresh.diags, got.diags, "{name}: adopted diagnostics");
+        assert_eq!(fresh.residual, got.residual, "{name}: adopted residual");
+        assert_eq!(fresh.literals, got.literals, "{name}: adopted literals");
+        assert!(summaries, "{name}: adopted summary reads");
+        assert_eq!(r.glue, g.glue, "{name}: adopted glue reads");
+        assert_eq!(r.diverges, g.diverges, "{name}: adopted divergence reads");
+        assert_eq!(r.cycles, g.cycles, "{name}: adopted cycle reads");
+        assert_eq!(r.reached, g.reached, "{name}: adopted reach");
+        assert!(view.same_glue(&self.view), "{name}: adopted glue state");
     }
 
     /// Instance `id`'s last check, if the rounds queue it again though each read of that check
@@ -909,6 +1110,153 @@ mod tests {
             ));
         }
         assert!(replayed.iter().any(|r| r.1 > 0), "{replayed:?}");
+    }
+
+    /// A check whose rounds' checks run ahead on worker threads (`workers`) is the check on one
+    /// thread, whichever checks the workers finish first: each example program checked on one
+    /// thread and twice on four reports the same diagnostics, creates the same instances in the
+    /// same order, publishes the same summaries and runs, replays and reuses the same checks. A
+    /// check on one thread, or reusing every check of an earlier run, offers the workers none.
+    #[test]
+    fn a_check_on_several_threads_is_the_check_on_one() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/core");
+        let (mut checked, mut adopted) = (0, 0);
+        for f in std::fs::read_dir(dir).expect("examples/core") {
+            let path = f.expect("an entry").path();
+            if path.extension().is_none_or(|e| e != "w") {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).expect("readable");
+            let an = crate::Analysis::new("t.w", &src);
+            let Ok(prog) = an.program() else { continue };
+            let run = |threads, prev| {
+                Driver::check_program_watched(prog, None, None, prev, None, None, threads)
+            };
+            let (one, want) = run(1, None);
+            let at = path.display();
+            let work = |d: &Driver| (d.offers, d.workers);
+            assert_eq!(work(&one), (0, 0), "{at}: offers and workers on one thread");
+            for _ in 0..2 {
+                let (four, got) = run(4, None);
+                assert_eq!(got, want, "{at}: diagnostics");
+                let names = |d: &Driver| {
+                    d.insts
+                        .iter()
+                        .map(|i| Arc::clone(&i.name))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(names(&four), names(&one), "{at}: instances");
+                for (k, i) in one.insts.iter().enumerate() {
+                    let same = match (four.summary(k), one.summary(k)) {
+                        (Some(a), Some(b)) => a.identical(b),
+                        (a, b) => a.is_none() && b.is_none(),
+                    };
+                    assert!(same, "{at}: {}'s summary", i.name);
+                }
+                let counts = |d: &Driver| (d.ran.clone(), d.replayed, d.reused);
+                assert_eq!(
+                    counts(&four),
+                    counts(&one),
+                    "{at}: checks run, replayed, reused"
+                );
+                adopted += four.adopted;
+            }
+            // A run reusing every check of an earlier one offers the workers none of them.
+            let (again, got) = run(4, Some((Prior::Program(prog), one.memo.clone())));
+            assert_eq!(got, want, "{at}: diagnostics reusing");
+            assert_eq!(work(&again), (0, 0), "{at}: offers and workers reusing");
+            checked += 1;
+        }
+        assert!(
+            checked > 0 && adopted > 0,
+            "{checked} examples, {adopted} checks adopted"
+        );
+    }
+
+    /// Workers start only while two checks wait for each one started (`Pool::offer`), and a run
+    /// with a probe checks on one thread (`run`): a program of one check, at two or four threads,
+    /// offers it and starts no worker, and with a probe offers none.
+    #[test]
+    fn a_lone_check_starts_no_worker_and_a_probe_offers_none() {
+        let prog = crate::Analysis::new("t.w", "fn main() -> Int { 1 }")
+            .into_program()
+            .expect("parses");
+        let run = |probe, threads| {
+            Driver::check_program_watched(&prog, probe, None, None, None, None, threads)
+        };
+        for threads in [2, 4] {
+            let (d, diags) = run(None, threads);
+            assert!(diags.is_empty(), "{diags:?}");
+            let work = (d.insts.len(), d.offers, d.workers);
+            assert_eq!(work, (1, 1, 0), "at {threads} threads");
+        }
+        let sites = Box::new(probe::Probe::Sites(probe::SiteProbe::default()));
+        let (d, _) = run(Some(sites), 4);
+        assert_eq!((d.offers, d.workers), (0, 0));
+    }
+
+    /// A round whose state repeats an earlier round's ends the rounds (`rounds`, `no_fixpoint`):
+    /// R-bound-no-fixpoint-sched-cycle-kernel's check reports its cycle of rounds in its fifth
+    /// round, the first to repeat a state, instead of running on (found by the mutation pass:
+    /// `rounds`' `<` as `>`, a check that never ended).
+    #[test]
+    fn a_repeated_round_state_ends_the_rounds() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/corpus/reject/R-bound-no-fixpoint-sched-cycle-kernel.w");
+        let src = std::fs::read_to_string(path).expect("readable");
+        let prog = crate::Analysis::new("t.w", &src)
+            .into_program()
+            .expect("parses");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let progress = |p: Progress| assert!(p.round <= 5, "round {}", p.round);
+        let watch = Watch {
+            cancel: &cancel,
+            progress: &progress,
+        };
+        let (_, diags) =
+            Driver::check_program_watched(&prog, None, None, None, None, Some(watch), 1);
+        let bound = diags.iter().filter(|d| d.rule == Rule::Bound).count();
+        assert_eq!(bound, 2, "{diags:?}");
+    }
+
+    /// Under debug assertions an adopted check is compared with the driver's (`assert_adopted`):
+    /// a worker's check that is the driver's passes, and one that differs from it in a summary
+    /// read's use, in the summary it read or in its own summary fails.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn an_adopted_check_differing_from_the_drivers_fails_the_comparison() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        /// Whether `main`'s check, with another `what` (or none), passes as a worker's adopted
+        /// over the driver's view.
+        fn adopted(d: &mut Driver<'_>, what: &str) -> bool {
+            let unit = Unit::Fn("main");
+            let id = d.view.instance_of(unit).expect("main's instance");
+            let before = d.view.fork();
+            let mut got = d.c.check_instance(unit, id, &mut d.view);
+            let f = (got.reads.summaries.iter_mut())
+                .find(|r| r.unit == Unit::Fn("f"))
+                .expect("`f` read");
+            match what {
+                "use" => f.used ^= true,
+                "summary read" => Arc::make_mut(&mut f.summary).migrates = fixed(),
+                "summary" => got.summary.migrates = fixed(),
+                _ => {}
+            }
+            catch_unwind(AssertUnwindSafe(|| {
+                d.assert_adopted(id, unit, &got, before)
+            }))
+            .is_ok()
+        }
+        let src = "fn f(x: Int) -> Int { x +% 1 }\nfn main() -> Int { f(1) }";
+        let prog = crate::Analysis::new("t.w", src)
+            .into_program()
+            .expect("parses");
+        let (mut d, diags) = Driver::check_program(&prog, None);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert!(adopted(&mut d, "nothing"), "the driver's own check failed");
+        for what in ["use", "summary read", "summary"] {
+            assert!(!adopted(&mut d, what), "a check with another {what} passed");
+        }
     }
 
     /// A program's check reaches into the prelude only where its units read it, so a trivial one

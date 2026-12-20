@@ -1,0 +1,17 @@
+// surface-only R-regionref-lock-generic-tracked ❌ R-RegionRef: a generic callee locks, through a trait getter, a mutex moved into a tracked arena and stores a borrow of the same arena's storage in it; `Node`'s glue reads it after `Leaf`'s ran
+// A locking call lands past a `Ref` handle its arguments reach as region storage whatever its parameter types (R-Store clause 14, R-RegionRef clause 3; decision 15321; hole 12634, found by review).
+//~ ERROR R-RegionRef @15
+//~ UNCHECKED violation object-liveness
+struct Leaf: destruct { d: u8 } drop { event("leaf") }
+struct Node: destruct { peer: Option<&Leaf> } drop { if let Some(l) = self.peer { if l.d == 1u8 { event("one") } else { event("other") } } }
+fn go(m: &Mutex<Node>, l: &Leaf) with Lock { m.with_lock(|p| { p.peer = Some(l); }) }
+trait Lk { fn lm(&self) -> &Mutex<Node>; }
+impl Lk for Mutex<Node> { fn lm(&self) -> &Mutex<Node> { self } }
+fn gp<T: Lk>(t: &T, l: &Leaf) with Lock { go(t.lm(), l); }
+fn main() with Alloc, Lock {
+    let t = tracked_arena();
+    let o = alloc_ref(t, mutex(Node { peer: None }));
+    let b = alloc_ref(t, Leaf { d: 1u8 });
+    gp(&*o, &*b);
+    destroy t
+}

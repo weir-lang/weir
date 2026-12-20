@@ -2630,13 +2630,19 @@ impl<'a> Emitter<'a> {
                 ir!(b, "  {r} = select i1 {ovf}, i64 -1, i64 {prod}");
                 Self::store(b, "i64", r, &dst_addr);
             }
-            Rvalue::PtrIndex { ty, ptr, index } => {
+            Rvalue::PtrIndex {
+                ty,
+                ptr,
+                index,
+                inbounds,
+            } => {
                 let vp = self.emit_operand(b, ptr);
                 let vi = self.emit_operand(b, index);
                 let r = b.tmp();
+                let inb = if *inbounds { "inbounds " } else { "" };
                 ir!(
                     b,
-                    "  {r} = getelementptr inbounds {}, ptr {vp}, i64 {vi}",
+                    "  {r} = getelementptr {inb}{}, ptr {vp}, i64 {vi}",
                     self.ir(*ty)
                 );
                 Self::store(b, "ptr", r, &dst_addr);

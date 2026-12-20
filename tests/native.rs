@@ -13,6 +13,8 @@ mod claims;
 mod common;
 #[path = "native/confine.rs"]
 mod confine;
+#[path = "native/contract.rs"]
+mod contract;
 #[path = "native/cpu.rs"]
 mod cpu;
 #[path = "native/debug.rs"]
@@ -80,9 +82,13 @@ const DIFF_MAX_PATHS: usize = 64;
 const PAR_MAX_PATHS: usize = common::MAX_PATHS;
 
 /// Choices only the interpreter's thread simulation makes: native consumes no coin for them, and
-/// under `--sequential-par` its serialised threads take the default path's (decision 2540).
+/// under `--sequential-par` its serialised threads take the default path's (decision 2540). A
+/// weak-memory choice is the hardware's natively: which store a load reads, where a store goes.
 fn scheduler_choice(c: Choice) -> bool {
-    matches!(c, Choice::Schedule | Choice::Preempt)
+    matches!(
+        c,
+        Choice::Schedule | Choice::Preempt | Choice::StaleRead | Choice::StoreOrder | Choice::Older
+    )
 }
 
 /// A choice native never makes: the device's (it completes the first in the device's order, the
@@ -626,6 +632,39 @@ fn corpus_accept_differential() {
     }
 }
 
+/// Every surface accept case with a `main` runs natively as `weir run` runs it: built at -O0 and
+/// -O2, each run matching an explored path (a foreign effect's program by outcome membership,
+/// `differential_linked`) with equal allocation counts. tests/native/contract.rs only lowers
+/// them; this run met A-foreign-mock's binary closing its own standard output.
+#[test]
+fn surface_accept_differential() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let files = common::case_files_ext(root, "tests/surface/accept", "weir");
+    let failures: Vec<String> = common::par_map(&files, |path| {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let src = std::fs::read_to_string(path).expect("read case");
+        let an = file_analysis(path, &src);
+        if (an.accepted()).is_some_and(|c| c.fn_decl("main").is_none()) {
+            return None;
+        }
+        match differential(&name, &an) {
+            Ok(Diff::In(_)) => None,
+            Ok(Diff::Outside(o)) => Some(format!("{name}: outside the native slice: {o:?}")),
+            Ok(d @ (Diff::Rejected | Diff::NoOutcome)) => Some(format!("{name}: {d:?}")),
+            Err(e) => Some(e),
+        }
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(
+        failures.is_empty(),
+        "{} surface failures:\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}
+
 /// Decision 10365: corpus accept cases that pin native lowering lines no faster test reached,
 /// each inside the slice and matching the interpreter: a callback a `Spawn` clause hands to
 /// `task` is specialised to its literal, which may suspend (`LowerCtx::closure_info`;
@@ -961,6 +1000,30 @@ fn homed_literal_drop_differential() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native/homed_literal_drop.weir");
     let src = std::fs::read_to_string(&path).expect("read case");
     inside("homed_literal_drop.weir", &file_analysis(&path, &src));
+}
+
+/// Canonical instances nest as deep as the checker resolved them (decision 15351): the impl
+/// counter of `tests/native/canon_counter_deep.weir` nests 200, one canonical handler's clause
+/// instance in another's per step, past `INSTANCE_DEPTH`, on `weir`'s own stack.
+#[test]
+fn canon_counter_deep_differential() {
+    common::on_big_stack(|| {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native/canon_counter_deep.weir");
+        let src = std::fs::read_to_string(&path).expect("read case");
+        inside("canon_counter_deep.weir", &file_analysis(&path, &src));
+    });
+}
+
+/// `ptr_offset` is Rust's `wrapping_add` natively too (decision 15355): a `getelementptr`
+/// without `inbounds`, so a null pointer stepped is not null and one stepped back is, and a
+/// step out of a block and back reads it (`tests/native/ptr_offset_wraps.weir`; `inbounds`
+/// made both poison, so a safe `ptr_is_null` of a stepped null branched on poison).
+#[test]
+fn ptr_offset_wraps_differential() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native/ptr_offset_wraps.weir");
+    let src = std::fs::read_to_string(&path).expect("read case");
+    inside("ptr_offset_wraps.weir", &file_analysis(&path, &src));
 }
 
 /// Owning iteration under a user `Alloc` handler (`tests/native/alloc_handler_owning_iter.weir`):
@@ -2265,9 +2328,9 @@ fn par_recursion_differential() {
 
 /// Decision 10096: `main` refused as a function that would suspend names the place, each
 /// function on the way from it down to `main` with where it calls the next (here the `with`
-/// a closure calling `g`'s unfinished recursion is in scope of, then `main`'s call of `g`), and
-/// what to write instead; written so, the program builds and matches the interpreter. The way
-/// names a handler's clause and a `with` body as such.
+/// whose body calls a closure calling `g`'s unfinished recursion, then `main`'s call of `g`),
+/// and what to write instead; written so, the program builds and matches the interpreter. The
+/// way names a handler's clause and a `with` body as such.
 #[test]
 fn main_suspending_refusal_names_its_place() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native");
@@ -2276,12 +2339,12 @@ fn main_suspending_refusal_names_its_place() {
     type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], Option<&'a str>);
     let cases: [Case; 3] = [
         (
-            "with_beside_recursive_closure.weir",
+            "with_body_calls_recursive_closure.weir",
             &[("`g`", "9:13"), ("`main`", "17:5")],
-            Some("with_before_recursive_closure.weir"),
+            Some("with_beside_recursive_closure.weir"),
         ),
         (
-            "with_beside_recursive_closure_clause.weir",
+            "with_body_calls_recursive_closure_clause.weir",
             &[
                 ("`H.go`", "11:17"),
                 ("a `with` body", "20:14"),
@@ -2291,7 +2354,7 @@ fn main_suspending_refusal_names_its_place() {
             None,
         ),
         (
-            "with_beside_recursive_closure_in_closure.weir",
+            "with_body_calls_recursive_closure_in_closure.weir",
             &[("a closure", "7:17"), ("`g`", "13:5"), ("`main`", "17:5")],
             None,
         ),
@@ -2311,7 +2374,8 @@ fn main_suspending_refusal_names_its_place() {
         let shown = shown.trim_end();
         assert!(
             o.what.starts_with("`main` would suspend where a `with`")
-                && o.what.contains("define the closure after the `with`")
+                && o.what
+                    .contains("call the closure outside the `with`'s body")
                 && shown.ends_with(&want),
             "{name}: {shown}"
         );
@@ -2320,6 +2384,26 @@ fn main_suspending_refusal_names_its_place() {
             let src = std::fs::read_to_string(&path).expect("read case");
             inside(rewritten, &file_analysis(&path, &src));
         }
+    }
+}
+
+/// Issue #11: a closure calling the recursion still being lowered, in scope at a `with` of a
+/// suspending handler whose body does not name it, makes no step function of the `with`: its
+/// body cannot call the closure (`FnBuilder::body_may_suspend_outward`), so each program
+/// builds and matches the interpreter, the `with` in a function, in a handler's clause and in
+/// a closure.
+#[test]
+fn with_beside_recursive_closure_builds() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native");
+    for name in [
+        "with_beside_recursive_closure.weir",
+        "with_beside_recursive_closure_clause.weir",
+        "with_beside_recursive_closure_in_closure.weir",
+        "with_before_recursive_closure.weir",
+    ] {
+        let path = dir.join(name);
+        let src = std::fs::read_to_string(&path).expect("read case");
+        inside(name, &file_analysis(&path, &src));
     }
 }
 
@@ -7570,10 +7654,11 @@ fn cli_weir_build_flags_and_exit_codes() {
 /// A recursion that makes a new instance of itself at each call has no finite monomorphisation:
 /// `weir build` refuses it (exit 2, naming the function and its latest instance) once an
 /// instance is lowered inside `INSTANCE_DEPTH` (128) of its own, where it used to run without
-/// end (NativeFollow 6002). Here a forwarding handler installed around the recursive call grows
-/// the capability chain, and a suspending one (`Drop0` holds its continuation in its queue; a
-/// tail-resumptive one runs in place, one instance for every installation, decision 11020) is a
-/// new instance per installation. Both check and run in the interpreter.
+/// end (NativeFollow 6002). Here a suspending handler installed around the recursive call
+/// (`Drop0` holds its continuation in its queue; a tail-resumptive one runs in place, one
+/// instance for every installation, decision 11020) is a new instance per installation; the
+/// program checks and runs in the interpreter. A forwarding one, which grows the capability
+/// chain, `weir check` refuses (W-Type clause 13, decision 15353), so `weir build` does too.
 #[test]
 fn growing_instances_refused() {
     const FORWARD: &str = "effect Log {\n    fn log(x: Int) -> Int;\n}\n\
@@ -7587,55 +7672,27 @@ fn growing_instances_refused() {
         fn lvl(n: Int) -> Int with Push, Alloc {\n    yield(n);\n    if n == 0 { 0 } else { let w = with Drop0(queue()) { lvl(n -% 1) }; w +% 1 }\n}\n\
         fn main() -> Int with Alloc {\n    with Sum(0) { lvl(10) }\n}\n";
     let dir = Scratch::new("growing-instances");
-    for (name, src, latest) in [
-        ("forward", FORWARD, "`lvl[Fwd[Fwd[Fwd[Fwd[…]]]]]`"),
-        ("suspend", SUSPEND, "`lvl[Drop0, Alloc]`"),
-    ] {
-        let file = dir.join(format!("{name}.weir"));
-        std::fs::write(&file, src).unwrap();
-        let run = Command::new(env!("CARGO_BIN_EXE_weir"))
-            .arg("run")
-            .arg(&file)
-            .output_within(RUN_LIMIT)
-            .unwrap();
-        assert_eq!(run.status.code(), Some(0), "{name}: weir run: {run:?}");
-        let build = Command::new(env!("CARGO_BIN_EXE_weir"))
-            .args(["build", "--emit-llvm"])
-            .arg(&file)
-            .output_within(RUN_LIMIT)
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&build.stderr);
-        assert_eq!(build.status.code(), Some(2), "{name}: {stderr}");
-        assert!(
-            stderr.contains("`lvl` is instantiated inside 128 of its own instances")
-                && stderr.contains(latest),
-            "{name}: {stderr}"
-        );
-        // The chain of instances it was met in: the innermost eight, how many more, `main`.
-        let shown = format!(", in `lvl` at {}:", file.display());
-        assert_eq!(stderr.matches(&shown).count(), 8, "{name}: {stderr}");
-        let main_at = format!(" more, in `main` at {}:", file.display());
-        assert!(stderr.trim_end().contains(&main_at), "{name}: {stderr}");
-    }
-}
-
-/// A refusal names its place (gap 13 of docs/research/selfhost.md): a drop glue needing two
-/// `Alloc`s serving different regions (decision 7297) is refused at the field whose glue needs
-/// the second, then each glue, function and the destruction down to `main`, and says what to
-/// write instead.
-#[test]
-fn drop_refusal_names_its_place() {
-    const TWO: &str = "struct B: destruct { c: Box[home] Int } drop[al: Alloc[home]] { () }\n\
-        struct A: destruct { b: Box[home] B[home] }\n\
-        struct Two<T, U>: destruct { x: T, y: U }\n\
-        fn k<r: region>[al: Alloc[heap], ar: Alloc[r]](t: Two<A[heap], A[r]>) -> Int {\n    destroy t;\n    0\n}\n\
-        fn main[al: Alloc]() -> Int {\n    let a = arena[al]();\n    with a {\n        \
-        let y: A[a] = A { b: new[a.alloc] B { c: new[a.alloc] (2) } };\n        \
-        let x: A[heap] = A { b: new[al] B { c: new[al] (1) } };\n        \
-        k[al, a.alloc](Two<A[heap], A[a]> { x: x, y: y })\n    }\n}\n";
-    let dir = Scratch::new("drop-refusal");
-    let file = dir.join("two.w");
-    std::fs::write(&file, TWO).unwrap();
+    let file = dir.join("forward.weir");
+    std::fs::write(&file, FORWARD).unwrap();
+    let build = Command::new(env!("CARGO_BIN_EXE_weir"))
+        .args(["build", "--emit-llvm"])
+        .arg(&file)
+        .output_within(RUN_LIMIT)
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&build.stderr);
+    assert_eq!(build.status.code(), Some(1), "forward: {stderr}");
+    assert!(
+        stderr.contains("error[W-Type]: `lvl` is instantiated inside its own instances"),
+        "forward: {stderr}"
+    );
+    let file = dir.join("suspend.weir");
+    std::fs::write(&file, SUSPEND).unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_weir"))
+        .arg("run")
+        .arg(&file)
+        .output_within(RUN_LIMIT)
+        .unwrap();
+    assert_eq!(run.status.code(), Some(0), "weir run: {run:?}");
     let build = Command::new(env!("CARGO_BIN_EXE_weir"))
         .args(["build", "--emit-llvm"])
         .arg(&file)
@@ -7643,17 +7700,92 @@ fn drop_refusal_names_its_place() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&build.stderr);
     assert_eq!(build.status.code(), Some(2), "{stderr}");
-    let f = file.display();
-    for part in [
-        "outside the native slice: no `Alloc` capability for drop of `B[heap]`: the one here serves `"
-            .to_string(),
-        format!("naming the capability each needs (`destroy[c] x`) at {f}:2:"),
-        format!(", in the drop glue of `A[heap]` at {f}:3:"),
-        ", in the drop glue of `Two<A[heap], A[".to_string(),
-        format!("]>` at {f}:5:5, in `k` at {f}:4:1, in `main` at {f}:8:1\n"),
-    ] {
-        assert!(stderr.contains(&part), "{part}\nnot in\n{stderr}");
-    }
+    assert!(
+        stderr.contains("`lvl` is instantiated inside 128 of its own instances")
+            && stderr.contains("`lvl[Drop0, Alloc]`"),
+        "{stderr}"
+    );
+    // The chain of instances it was met in: the innermost eight, how many more, `main`.
+    let shown = format!(", in `lvl` at {}:", file.display());
+    assert_eq!(stderr.matches(&shown).count(), 8, "{stderr}");
+    let main_at = format!(" more, in `main` at {}:", file.display());
+    assert!(stderr.trim_end().contains(&main_at), "{stderr}");
+}
+
+/// Decision 15350: one value's glue can need two capabilities of an effect serving different
+/// regions (decision 7297 refused it, keying glue capabilities by effect alone). `Three`'s
+/// glue takes the heap's `Alloc` (`TL`) for `B[heap]`'s `drop` block, the arena's (`TR`) for
+/// `B[a]`'s, and for `U`'s, which names no region, the site's innermost (`TR`), as the
+/// interpreter's `DropCaps::Site` resolves each: bare, with explicit capabilities in either
+/// order, and as an `Rc`'s payload, whose release passes them in a capability pack whose
+/// `Free` slots its glue binds before its effects' (bound after, the heap's `Free` slot, `TL`,
+/// was the innermost `Alloc` `U`'s glue took).
+#[test]
+fn drop_glue_takes_an_effect_per_region() {
+    const PRE: &str = r#"
+handler TL[up: Alloc] for Alloc region up {
+    tail alloc(l: Layout) { event("L+"); up.alloc(l) }
+    tail free(m: Mem[_]) { event("L-"); up.free(m) }
+    tail resize(m: &mut Mem[_], l: Layout) { up.resize(m, l) }
+}
+handler TR[up: Alloc] for Alloc region up {
+    tail alloc(l: Layout) { event("R+"); up.alloc(l) }
+    tail free(m: Mem[_]) { event("R-"); up.free(m) }
+    tail resize(m: &mut Mem[_], l: Layout) { up.resize(m, l) }
+}
+struct B: destruct { c: Box[home] Int } drop[al: Alloc[home]] { let t = new[al] (7); destroy t; event("B") }
+struct U: destruct { c: Box[home] Int } drop[al: Alloc] { let t = new[al] (7); destroy t; event("U") }
+struct A: destruct { b: Box[home] B[home] }
+struct Three<T, V, W>: destruct { x: T, y: V, u: W }
+"#;
+    let main = |destroy: &str| {
+        format!(
+            "{PRE}fn k<r: region>[al: Alloc[heap], ar: Alloc[r]](t: Three<A[heap], A[r], U[heap]>) -> Int {{
+    {destroy};
+    0
+}}
+fn main[al: Alloc]() -> Int {{
+    let a = arena[al]();
+    with a {{ with tl = TL[al] {{ with tr = TR[a.alloc] {{
+        let y: A[a] = A {{ b: new[tr] B {{ c: new[tr] (2) }} }};
+        let x: A[heap] = A {{ b: new[tl] B {{ c: new[tl] (1) }} }};
+        let u: U[heap] = U {{ c: new[tl] (3) }};
+        k[tl, tr](Three<A[heap], A[a], U[heap]> {{ x: x, y: y, u: u }})
+    }} }} }}
+}}
+"
+        )
+    };
+    // A `Free[heap]` innermost beside the heap's `Alloc`: `B[heap]`'s `drop[al: Alloc[home]]`
+    // takes the `Alloc` serving the heap, not the `Free` serving it.
+    let beside_free = format!(
+        "{PRE}fn k<r: region>[al: Alloc[heap], ar: Alloc[r], fr: Free[heap]](t: Three<A[heap], A[r], U[heap]>, bx: Box[heap] Int) -> Int {{
+    destroy t;
+    destroy[fr] bx;
+    0
+}}
+fn main[al: Alloc, fr: Free]() -> Int {{
+    let a = arena[al]();
+    with a {{ with tl = TL[al] {{ with tr = TR[a.alloc] {{
+        let y: A[a] = A {{ b: new[tr] B {{ c: new[tr] (2) }} }};
+        let x: A[heap] = A {{ b: new[tl] B {{ c: new[tl] (1) }} }};
+        let u: U[heap] = U {{ c: new[tl] (3) }};
+        k[tl, tr, fr](Three<A[heap], A[a], U[heap]> {{ x: x, y: y, u: u }}, new[tl] (9))
+    }} }} }}
+}}
+"
+    );
+    all_in_slice(&[
+        ("two-alloc-beside-free", &*beside_free),
+        ("two-alloc-destroy", &*main("destroy t")),
+        ("two-alloc-destroy-heap", &*main("destroy[al] t")),
+        ("two-alloc-destroy-both", &*main("destroy[al, ar] t")),
+        (
+            "two-alloc-destroy-both-swapped",
+            &*main("destroy[ar, al] t"),
+        ),
+        ("two-alloc-rc", &*main("let c = rc[al](t); destroy c")),
+    ]);
 }
 
 /// Decision 249: a binding of an uninhabited type (`!`, a struct holding one, a borrow of one, an
@@ -7928,6 +8060,11 @@ static PAR_PROGRAMS: LazyLock<Vec<ParProgram>> = LazyLock::new(|| {
         if !src.contains("par[") {
             return None;
         }
+        // A case's `//~ WEAK` budget: its threads' outputs that only weak memory explains.
+        let weak = match common::annotations(&src, true) {
+            Ok(common::Expect::Accept(run)) => run.weak.unwrap_or(0),
+            _ => 0,
+        };
         let an = file_analysis(path, &src);
         let sm = an.sources();
         let checked = an.accepted()?;
@@ -7953,7 +8090,7 @@ static PAR_PROGRAMS: LazyLock<Vec<ParProgram>> = LazyLock::new(|| {
             .expect("lowers as without tsan")
             .ir,
             ir,
-            runs: explored_runs(&checked),
+            runs: explored_runs(&checked, weak),
         });
         Some(ParProgram {
             name: path.file_name().unwrap().to_string_lossy().into_owned(),
@@ -8061,11 +8198,12 @@ impl ExploredRun {
 }
 
 /// The distinct outcomes, with their events, of `idx`'s first `PAR_MAX_PATHS` paths.
-fn explored_runs(idx: &weir::check::Index<'_>) -> Vec<ExploredRun> {
-    let distinct: BTreeSet<(String, Vec<TraceEvent>)> =
-        (Paths::new(idx, Limits::default(), Events::Keep).take(PAR_MAX_PATHS))
-            .filter_map(|t| Some((t.head()?, t.events)))
-            .collect();
+fn explored_runs(idx: &weir::check::Index<'_>, weak: u32) -> Vec<ExploredRun> {
+    let limits = Limits::default().with(Rare::Weak, weak);
+    let distinct: BTreeSet<(String, Vec<TraceEvent>)> = (Paths::new(idx, limits, Events::Keep)
+        .take(PAR_MAX_PATHS))
+    .filter_map(|t| Some((t.head()?, t.events)))
+    .collect();
     (distinct.into_iter())
         .map(|(head, events)| ExploredRun::new(head, events))
         .collect()
@@ -8074,6 +8212,10 @@ fn explored_runs(idx: &weir::check::Index<'_>) -> Vec<ExploredRun> {
 /// Preemptions per path of the guided search, far past the narrow set's two: a real lock or
 /// hand-off order can need several switches in one run.
 const SEARCH_PREEMPT: u32 = 16;
+
+/// Weak-memory deviations per path of the guided search: an atomic load of a threaded run may
+/// read a store older than the latest, which `weir explore --weak` meets (core.md §4).
+const SEARCH_WEAK: u32 = 2;
 
 /// `base` with one to three of its choices flipped and the tail after the last flip dropped:
 /// a forced prefix whose later choices the run makes afresh (their arities are learned from
@@ -8108,7 +8250,8 @@ fn search_admits(
     seed: u64,
     budget: usize,
 ) -> Option<Found> {
-    let limits = Limits::DEFAULT.with(Rare::Preempt, SEARCH_PREEMPT);
+    let limits =
+        (Limits::DEFAULT.with(Rare::Preempt, SEARCH_PREEMPT)).with(Rare::Weak, SEARCH_WEAK);
     let mut rng = SplitMix::new(seed);
     let mut base = Vec::new();
     for at in 0..budget {
@@ -8249,7 +8392,7 @@ fn par_explored_set_admits_any_branch_first() {
         let src = std::fs::read_to_string(&path).expect("read case");
         let an = file_analysis(&path, &src);
         let idx = an.accepted().expect("check");
-        let admitted = explored_runs(&idx).iter().any(|r| r.admits(got));
+        let admitted = explored_runs(&idx, 0).iter().any(|r| r.admits(got));
         (!admitted).then(|| format!("{case}: no explored path admits {got:?}"))
     })
     .collect();

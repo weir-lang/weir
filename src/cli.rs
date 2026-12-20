@@ -246,28 +246,49 @@ impl Command {
         )
     }
 
-    /// The threads the command runs its work on: an exploration's `--jobs`, one otherwise
-    /// (`par` runs on the interpreter's simulated threads, a native build in child processes).
+    /// The threads the command runs its work on: an exploration's `--jobs`, and a check's
+    /// (`check::threads`) where the command checks; one otherwise (`par` runs on the
+    /// interpreter's simulated threads, a native build in child processes, and a check with a
+    /// probe on one).
     pub fn threads(&self) -> usize {
+        let check = crate::check::threads();
         match self {
-            Command::Explore { budget, .. }
+            Command::Explore {
+                budget,
+                gate: Gate::Checked,
+                ..
+            }
             | Command::Test {
                 runner: TestRunner::Explore,
                 budget,
+                ..
+            } => budget.jobs.max(check),
+            Command::Explore {
+                budget,
+                gate: Gate::Unchecked,
                 ..
             } => budget.jobs,
             Command::Test {
                 runner: TestRunner::Run | TestRunner::Native,
                 ..
             }
-            | Command::Check { .. }
-            | Command::Elaborate
-            | Command::Run { .. }
+            | Command::Check { explain: None }
+            | Command::Run {
+                gate: Gate::Checked,
+                ..
+            }
             | Command::Kernel { .. }
             | Command::Interface(_)
             | Command::Build { .. }
             | Command::Query(_)
-            | Command::Diagnostics(_) => 1,
+            | Command::Diagnostics(Scope::Check) => check,
+            Command::Check { explain: Some(_) }
+            | Command::Elaborate
+            | Command::Run {
+                gate: Gate::Unchecked,
+                ..
+            }
+            | Command::Diagnostics(Scope::Elaboration) => 1,
         }
     }
 }
@@ -1748,7 +1769,8 @@ mod tests {
     }
 
     /// The threads a command runs on, which decide `main`'s allocator tuning: an exploration's
-    /// jobs, one for every other command.
+    /// jobs, a check's threads for a command that checks (at least), one for a probe's check
+    /// and for elaboration.
     #[test]
     fn a_command_runs_on_its_explorations_jobs() {
         let budget = ExploreBudget {
@@ -1762,8 +1784,11 @@ mod tests {
             coins: Vec::new(),
             filter: Vec::new(),
         };
-        assert_eq!(test(TestRunner::Explore).threads(), 4);
-        assert_eq!(test(TestRunner::Run).threads(), 1);
-        assert_eq!(Command::Check { explain: None }.threads(), 1);
+        let check = crate::check::threads();
+        assert_eq!(test(TestRunner::Explore).threads(), check.max(4));
+        assert_eq!(test(TestRunner::Run).threads(), check);
+        assert_eq!(Command::Check { explain: None }.threads(), check);
+        assert_eq!(Command::Check { explain: Some(1) }.threads(), 1);
+        assert_eq!(Command::Elaborate.threads(), 1);
     }
 }

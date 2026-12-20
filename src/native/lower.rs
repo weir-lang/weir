@@ -201,21 +201,13 @@ impl std::fmt::Display for EffectKey {
 }
 
 /// A slot of the capability pack a tracked release or `Rc` glue passes its glue:
-/// the capability of an effect the stored types' glue performs, or the `Free` of a region
-/// other than the one the value is stored in.
+/// the capability of an effect the stored types' glue performs, with the region a `drop`
+/// block's capability names it to serve, or the `Free` of a region other than the one the value
+/// is stored in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum GlueSlot {
-    Effect(EffectKey),
+    Effect(EffectKey, Option<String>),
     Free(String),
-}
-
-impl std::fmt::Display for GlueSlot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            GlueSlot::Effect(eff) => eff.fmt(f),
-            GlueSlot::Free(r) => write!(f, "Free@{r}"),
-        }
-    }
 }
 
 /// Static identity of a handler or region capability.
@@ -755,9 +747,9 @@ impl LowerCtx<'_, '_> {
         let name = &decl.name;
         let mut out = Outside::from(format!(
             "`{name}` would suspend where a `with` passes on a suspension of its body, and nothing \
-             resumes it: a closure value in scope at the `with` that may suspend (one calling a \
-             recursion still being compiled may) makes it pass one on; define the closure after \
-             the `with`"
+             resumes it: a closure value its body names that may suspend (one calling a \
+             recursion still being compiled may) makes it pass one on; call the closure outside \
+             the `with`'s body"
         ));
         for link in path.iter().rev().filter(|l| !l.func.starts_with("weir.")) {
             if let Some(at) = link.at.filter(|s| matches!(s.file, FileId::User(_))) {
@@ -1442,23 +1434,19 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
         }
     }
 
-    /// Refuses a new instance of `unit` (declared at `span`) inside `INSTANCE_DEPTH` instances
-    /// of it being lowered: a recursion whose instances grow, which never ends. `inst` names
-    /// the new instance.
+    /// Refuses a new instance of `unit` (declared at `span`) inside `limit` instances of it
+    /// being lowered: a recursion whose instances grow, which never ends. `inst` names the new
+    /// instance.
     fn bound_instance_depth(
         &self,
-        unit: &str,
+        (unit, limit): (&str, usize),
         span: Span,
         inst: impl FnOnce() -> String,
     ) -> Res<()> {
-        if self
-            .unit_depth
-            .get(unit)
-            .is_some_and(|&d| d >= INSTANCE_DEPTH)
-        {
+        if self.unit_depth.get(unit).is_some_and(|&d| d >= limit) {
             return Err(outside(
                 format_args!(
-                    "`{unit}` is instantiated inside {INSTANCE_DEPTH} of its own instances, each \
+                    "`{unit}` is instantiated inside {limit} of its own instances, each \
                      a new one (the latest `{}`), so its monomorphisation would not end: a \
                      recursive call under a suspending or forwarding handler installed around \
                      it makes a new instance per level",
@@ -1558,7 +1546,11 @@ pub(super) struct DynLit<'p> {
     caps: Vec<(String, VarBinding, bool)>,
     clos_caps: &'p [crate::syntax::CapParam],
     params: &'p [Param],
-    ret: &'p Ty,
+    /// The parameters' and the result's types as the maker resolves them: a region its
+    /// parameter types name is the maker's (a local pool's, `pools`), which no binding of the
+    /// instance names (decision 14518).
+    param_tys: Vec<Ty>,
+    ret: Ty,
     body: &'p Block,
     span: Span,
     ty_subst: Vec<(String, Ty)>,
@@ -1788,7 +1780,7 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
         if let Some(sym) = self.instances.get(&key) {
             return Ok(sym.clone());
         }
-        self.bound_instance_depth(&f.name, f.span, || {
+        self.bound_instance_depth((&f.name, INSTANCE_DEPTH), f.span, || {
             let mut inst = String::new();
             sketch_inst(&f.name, &key_targs, caps, 4, &mut inst);
             inst
@@ -1927,7 +1919,14 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
             return Ok(sym.clone());
         }
         let unit = format!("{}.{}", decl.name, cl.op);
-        self.bound_instance_depth(&unit, cl.span, || {
+        // A canonical handler is installed only by `canon` resolution (R-Canon clause 10), so
+        // its clauses' instances nest along a chain of canonical instances the checker resolved
+        // within `CANON_LIMIT` (decision 15351): that bound, not `INSTANCE_DEPTH`, is theirs.
+        let limit = match self.idx.is_canonical(&decl.name) {
+            true => crate::check::CANON_LIMIT,
+            false => INSTANCE_DEPTH,
+        };
+        self.bound_instance_depth((&unit, limit), cl.span, || {
             let mut sketch = String::new();
             inst.sketch(4, &mut sketch);
             format!("{sketch}.{}", cl.op)
@@ -2233,7 +2232,7 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
             ..UnitEnv::default()
         };
         let mut sub = FnBuilder::for_unit(self, sym, MirTy::Unit, FnShape::Fallible, env);
-        let ret = sub.subst_ty(lit.ret);
+        let ret = lit.ret;
         let ret_mty = sub.cx.mir_ty(&ret, lit.span)?;
         sub.ret = ret_mty;
         let block = sub.add_param(MirTy::Ptr);
@@ -2263,8 +2262,7 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
                 (sub.pool_places).insert(r, Place::deref(lid, MirTy::Pool));
             }
         }
-        for p in lit.params {
-            let pty = sub.subst_ty(&p.ty);
+        for (p, pty) in lit.params.iter().zip(lit.param_tys) {
             let pmty = sub.cx.mir_ty(&pty, p.ty_span)?;
             let lid = sub.add_param(pmty);
             sub.bind_var(&p.name, lid, pty, None, None);
@@ -2890,16 +2888,12 @@ struct FnBuilder<'c, 'a, 'p> {
     cap_scopes: Vec<Vec<(Rc<str>, CapBinding)>>,
     arena_places: HashMap<String, Place>,
     pool_places: HashMap<String, Place>,
-    /// Each closure environment word made here that holds a pool's address, by region: a
-    /// pool that moves into other storage afterwards (a `with`'s state, a struct's field) is
-    /// stored there again, so the closure reads the pool where it now is (`relocate_pool`).
+    /// Each closure environment word that holds a pool's address, by region: made here, or
+    /// made by the unit a `with` body is the body of (reached through a pointer the body is
+    /// handed). A pool that moves into other storage afterwards (a `with`'s state, a struct's
+    /// field) is stored there again, so the closure reads the pool where it now is
+    /// (`relocate_pool`, decision 14515).
     pool_envs: Vec<(String, Place)>,
-    /// In a `with` body, the regions whose pools a closure made by an enclosing unit reads
-    /// (their `pool_envs`), which this body cannot store again.
-    outer_pool_envs: HashSet<String>,
-    /// Whether `relocate_pool` copied a pool of `outer_pool_envs`' regions, refused where the
-    /// copy is lowered (`refuse_outer_move`).
-    outer_move: bool,
     /// The locals a `pool[c]()` made its pool in, which nothing names once it moves on: a copy
     /// out of one leaves no header to poison (`relocate_pool`).
     pool_temps: HashSet<LocalId>,

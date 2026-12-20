@@ -141,7 +141,7 @@ impl Checker<'_> {
     ) {
         let mut first = Vec::new();
         for t in held {
-            self.borrow_positions(t, &mut FxSet::default(), &mut first);
+            self.borrow_positions(t, &mut first);
         }
         // Each position type's stand-in.
         let mut made: FxMap<Ty, usize> = FxMap::default();
@@ -167,7 +167,7 @@ impl Checker<'_> {
         let mut below: Vec<Ty> = Vec::new();
         for b in held {
             if let Ty::Borrow(_, pointee, _) = b {
-                self.borrow_positions(pointee, &mut FxSet::default(), &mut below);
+                self.borrow_positions(pointee, &mut below);
             }
         }
         for (i, c) in below.iter().enumerate() {
@@ -226,7 +226,7 @@ impl Checker<'_> {
         };
         let positions = |t: &Ty| {
             let mut out = Vec::new();
-            self.borrow_positions(t, &mut FxSet::default(), &mut out);
+            self.borrow_positions(t, &mut out);
             out
         };
         let all = positions(ty);

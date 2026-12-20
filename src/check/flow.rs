@@ -96,6 +96,11 @@ pub(super) enum LocalKind {
     /// holding that borrow has it among its origins. A write that may change the place ends
     /// the loan by giving it a dead generation; no storage of its own, never dead itself.
     Loan,
+    /// A `Mutex` payload made here (`mutex(…)`), its *holder*: in the origins of every value
+    /// holding the mutex, and of every borrow of it, and what a store through any `&Mutex`
+    /// reaching it lands in (R-Store clause 2). Its type is the mutex's; never dead itself:
+    /// what it depends on is.
+    Holder,
 }
 
 impl LocalKind {
@@ -232,7 +237,7 @@ impl LocalInfo {
     /// field's (a parameter's referent is typed by the borrow pointing at it, not its own).
     fn storage_ty(&self) -> Option<&Ty> {
         match (self.kind, &self.ty) {
-            (LocalKind::Var(_) | LocalKind::SelfField { .. }, s) => Some(s),
+            (LocalKind::Var(_) | LocalKind::SelfField { .. } | LocalKind::Holder, s) => Some(s),
             _ => None,
         }
     }
@@ -296,6 +301,7 @@ impl LocalInfo {
             | LocalKind::Element
             | LocalKind::Loan => self.name.clone(),
             LocalKind::Shared => "non-unique storage".to_string(),
+            LocalKind::Holder => format!("the payload of `{}`", self.name),
             LocalKind::Pending | LocalKind::Child => format!("<{}>", self.name),
             LocalKind::Referent => format!("*{}", self.name),
             LocalKind::SelfField { .. } => format!("self.{}", self.name),
@@ -2194,8 +2200,9 @@ impl Ctx {
     /// What outlives it: what its arguments referred to at entry (`referents`), what the fields
     /// borrow (all `self_deps` reaches in `flow`) and the backings of the owners they hold
     /// (`self_backs`), a Δ_inst instance or its state, the nodes beside them (`outer_nodes`), a
-    /// loan or a shape; the handler's state and the perform site's frame where `allow` admits
-    /// them. Never a local or a parameter.
+    /// loan or a shape, an element range or a mutex's holder, which is where its mutex is (what
+    /// those reach is judged); the handler's state and the perform site's frame where `allow`
+    /// admits them. Never a local or a parameter.
     pub(super) fn left_behind(
         &self,
         flow: &Flow,
@@ -2213,6 +2220,7 @@ impl Ctx {
                 || self.loan_marker(o)
                 || self.shape_node(o)
                 || self.nodes.elements.contains_key(&o)
+                || self.locals[o].kind == LocalKind::Holder
                 || (allow.state && Some(o) == self.self_state)
                 || (allow.frame && self.is_frame(o)))
         })
@@ -2824,6 +2832,14 @@ impl Ctx {
         self.self_deps == Some(x) || self.self_state == Some(x)
     }
 
+    /// The state of a capability this code was handed (a capability parameter's, or a Δ_inst
+    /// one's in handler code): it stands for what that capability's op results lend, storage
+    /// that outlives this code (R-Store clause 6).
+    pub(super) fn outer_state(&self, x: usize) -> bool {
+        self.locals[x].kind == LocalKind::State
+            && (self.outer_nodes.contains(&x) || self.inst_states.contains(&x))
+    }
+
     /// The local the variable `e` names, if `e` is one.
     pub(super) fn var_local(&self, e: &Expr) -> Option<usize> {
         match &e.kind {
@@ -2987,26 +3003,26 @@ impl Ctx {
         out
     }
 
-    /// `origins` with the nodes each `Element` node among them depends on, through the
-    /// `Element` nodes those name: an `Element` node holds no storage of its own (R-Disjoint
-    /// clause 1), so it ends where the storage it lends from does, and a scope end judges what
-    /// holds one as holding that storage (R-Escape clause 10). Borrowed when no origin is an
-    /// `Element` node.
-    pub(super) fn through_elements<'a>(
+    /// `origins` with the nodes each `Element` or holder node among them depends on, through
+    /// the `Element` and holder nodes those name: an `Element` node holds no storage of its own
+    /// (R-Disjoint clause 1), so it ends where the storage it lends from does, and a holder node
+    /// is the payload of a mutex the value holds or borrows (R-Store clause 2), so a
+    /// scope end judges what holds one as holding what they hold (R-Escape clause 10).
+    /// Borrowed when no origin is either.
+    pub(super) fn through_held<'a>(
         &self,
         flow: &Flow,
         origins: &'a BTreeSet<usize>,
     ) -> Cow<'a, BTreeSet<usize>> {
-        let mut work: Vec<usize> = (origins.iter().copied())
-            .filter(|&o| self.is_element(o))
-            .collect();
+        let held = |o: usize| self.is_element(o) || self.locals[o].kind == LocalKind::Holder;
+        let mut work: Vec<usize> = origins.iter().copied().filter(|&o| held(o)).collect();
         if work.is_empty() {
             return Cow::Borrowed(origins);
         }
         let mut seen = origins.clone();
         while let Some(e) = work.pop() {
             for &o in flow.origins(e) {
-                if seen.insert(o) && self.is_element(o) {
+                if seen.insert(o) && held(o) {
                     work.push(o);
                 }
             }
@@ -3465,6 +3481,7 @@ impl LocalInfo {
             | LocalKind::Replaced
             | LocalKind::Element
             | LocalKind::Shared
+            | LocalKind::Holder
             | LocalKind::Loan => return Vec::new(),
         };
         (self.decl.into_iter())

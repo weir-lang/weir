@@ -228,7 +228,10 @@
 //! type installed over such a view (`capability_handing`).
 //! And decision 15301's: a holder of the `&mut` a call reads out of its local's slot
 //! (`pick(&mut m)`), a shared reborrow through it, the holder handed to a writer
-//! (`holder_call_result`).
+//! (`holder_call_result`). And decision 15420's: a call result reached through a shared borrow
+//! of a holder's `&mut` field stored beside it, the referent then written and the result read
+//! (`shared_holder_freeze`); and decision 15421's: a `finally` moving a field out under the own
+//! capability's result (`finally_move_result`).
 
 use super::*;
 use weir::check::Rule;
@@ -291,6 +294,7 @@ holes! { |o, d|
     clause_portable_callback 30 [Escape, HandOut, Spawn] (o);
     abort_value 30 [Escape, HandOut] (o, d);
     handout_mut_field 30 [HandOut] (o);
+    handler_state_box 30 [Store, Escape] (o);
     param_referent_dies 74 [Store, Escape] (o);
     stored_reassigned_param 44 [Store, Escape] (o);
     abort_path_copy 67 [Escape] (o, d);
@@ -461,6 +465,7 @@ holes! { |o, d|
     generic_field_owner_bounded 30 [BoundSupply] (o);
     pool_read_out 40 [Escape, Store] (o);
     lock_read_out 30 [Escape, Store] (o);
+    lock_holder_callee 30 [Loan, Escape, Store] (o);
     glue_peer_borrow 60 [RegionRef, Escape] (o);
     abort_value_migrates 60 [Migrate, Bound] (o);
     dyn_call_cap_region 30 [Home] (o);
@@ -471,6 +476,8 @@ holes! { |o, d|
     region_handing 40 [Spawn] (o);
     capability_handing 40 [Spawn] (o);
     holder_call_result 30 [Loan] (o);
+    shared_holder_freeze 30 [Loan] (o);
+    finally_move_result 30 [Loan] (o);
 }
 
 impl<S: Source> Gen<S> {
@@ -1684,6 +1691,81 @@ impl<S: Source> Gen<S> {
         };
         out.push(format!(
             "{outer}let {m}: Mutex[{pay}] = {none}; {{ {inner}let {h} = {p} {{ own: {none}, r: &{m} }}; let {mx} = {take}; {lk}.with_lock({mx}, |o: &mut {pay}| -> Unit {{ *o = Some<&Int>(&{x}); }}); }}; let _{r} = {lk}.with_lock(&{m}, |o: &mut {pay}| -> Int {{ match *o {{ Some(q) => *q, None => 0 }} }});"
+        ));
+    }
+
+    /// A callee handed `&Mutex` locks it and stores into the payload a borrow of the payload
+    /// itself (the hole, decision 15317) or of a leaf outside the mutex (the neighbour), the
+    /// caller then destroying the mutex, whose payload's glue reads the borrow; or a borrow of a
+    /// block's local, stored by a callee through the `&Mutex` a pair held in a block hands out,
+    /// the mutex read past the block (a hole) or inside it (decision 15315, hole 14888): the
+    /// store lands in the mutex's holder whatever route reaches it.
+    fn lock_holder_callee(&mut self, out: &mut Vec<String>) {
+        let Some(lk) = self.root_cap(CapK::Lock) else {
+            return;
+        };
+        let (m, put) = (self.fresh("m"), self.fresh("put"));
+        if self.chance(0.5) {
+            let (leaf, node, s, l) = (
+                self.fresh("Leaf"),
+                self.fresh("Node"),
+                self.fresh("S"),
+                self.fresh("l"),
+            );
+            self.items.push(format!(
+                "struct {leaf}: destruct {{ d: u8 }} drop {{ event(\"leaf\") }}"
+            ));
+            self.items.push(format!(
+                "struct {node}: destruct {{ peer: Option<&{leaf}> }} drop {{ match self.peer {{ Some(q) => if q.d == 1u8 {{ event(\"one\") }} else {{ event(\"other\") }}, None => () }} }}"
+            ));
+            self.items
+                .push(format!("struct {s}: destruct {{ a: {leaf}, x: {node} }}"));
+            let src = match self.chance(0.6) {
+                true => "&p.a",
+                false => "o",
+            };
+            self.items.push(format!(
+                "fn {put}[k: Lock](mm: &Mutex[{s}], o: &{leaf}) -> Unit {{ k.with_lock(mm, |p: &mut {s}| -> Unit {{ p.x.peer = Some<&{leaf}>({src}); }}) }}"
+            ));
+            out.push(format!(
+                "let {l} = {leaf} {{ d: 1u8 }}; let {m} = mutex<{s}>({s} {{ a: {leaf} {{ d: 1u8 }}, x: {node} {{ peer: None<&{leaf}>() }} }}); {put}[{lk}](&{m}, &{l}); destroy {m}; destroy {l};"
+            ));
+            return;
+        }
+        let (pair, pick, x, h, r) = (
+            self.fresh("Pair"),
+            self.fresh("pick"),
+            self.fresh("x"),
+            self.fresh("h"),
+            self.fresh("r"),
+        );
+        let pay = "Option<&Int>";
+        self.items.push(format!(
+            "struct {pair}: forget {{ a: &Mutex[{pay}], b: &Mutex[{pay}] }}"
+        ));
+        self.items
+            .push(format!("fn {pick}(w: &{pair}) -> &Mutex[{pay}] {{ w.b }}"));
+        self.items.push(format!(
+            "fn {put}[k: Lock](mm: &Mutex[{pay}], v: &Int) -> Unit {{ k.with_lock(mm, |o: &mut {pay}| -> Unit {{ *o = Some<&Int>(v); }}) }}"
+        ));
+        // The mutex made here, or by a callee: a holder is found by type as by node (decision
+        // 15321).
+        let none = match self.chance(0.5) {
+            true => format!("mutex<{pay}>(None<&Int>())"),
+            false => {
+                let mk = self.fresh("mk");
+                self.items.push(format!(
+                    "fn {mk}() -> Mutex[{pay}] {{ mutex<{pay}>(None<&Int>()) }}"
+                ));
+                format!("{mk}()")
+            }
+        };
+        let (outer, inner) = match self.chance(0.7) {
+            true => (String::new(), format!("let {x} = 5; ")),
+            false => (format!("let {x} = 5; "), String::new()),
+        };
+        out.push(format!(
+            "{outer}let {m}: Mutex[{pay}] = {none}; {{ {inner}let {h} = {pair} {{ a: &{m}, b: &{m} }}; {put}[{lk}]({pick}(&{h}), &{x}); }}; let _{r} = {lk}.with_lock(&{m}, |o: &mut {pay}| -> Int {{ match *o {{ Some(q) => *q, None => 0 }} }});"
         ));
     }
 
@@ -4581,6 +4663,78 @@ impl<S: Source> Gen<S> {
             "x",
             format!("with {hn} = {h}(&mut {r}) {{ {g}[{hn}]() }}"),
         );
+    }
+
+    /// Hole 14965 (decision 15320): a clause's result reborrows the `&mut` a non-`mut` `Box`
+    /// field holds, so the perform site's store through it lands in what that field borrows.
+    /// Stored by a function handed the capability (its own local: R-Store at the store), by a
+    /// callee handed a borrow, or by another handler's clause from its field, a borrow of a
+    /// block local (R-Escape where the block ends) or, the neighbour, of an outer one.
+    fn handler_state_box(&mut self, out: &mut Vec<String>) {
+        let (Some(al), Some(fr)) = (self.cap(CapK::Alloc), self.cap(CapK::Free)) else {
+            return;
+        };
+        let (e, h, g, reb) = (
+            self.fresh("Hsb"),
+            self.fresh("HsbH"),
+            self.fresh("hsb"),
+            self.fresh("reb"),
+        );
+        let (f, v, hn, vn) = (
+            self.fresh("Hsf"),
+            self.fresh("HsbV"),
+            self.fresh("h"),
+            self.fresh("v"),
+        );
+        let (z, r, x) = (self.fresh("z"), self.fresh("r"), self.fresh("x"));
+        let (kind, clause) = match self.chance(0.3) {
+            true => ("once", format!("cont c {{ resume c({reb}(*self.k)) }}")),
+            false => ("tail", format!("{{ {reb}(*self.k) }}")),
+        };
+        self.items.push(format!(
+            "effect {e} {{ {kind} op get() -> &mut &Int; tail op rd() -> Int; }}"
+        ));
+        self.items
+            .push(format!("fn {reb}(p: &mut &Int) -> &mut &Int {{ p }}"));
+        self.items.push(format!(
+            "handler {h}[f: Free](k: Box[_] &mut &Int) for {e} {{ {kind} get() {clause} tail rd() {{ ***self.k }} finally {{ let b = self.k; destroy b }} }}"
+        ));
+        let n = self.simple_int().code;
+        out.push(format!("let {z} = {n}; let {r} = &{z};"));
+        let ctor = format!("{h}[{fr}](new[{al}] (&mut {r}))");
+        let inner = self.chance(0.6);
+        let (before, within) = match inner {
+            true => (String::new(), format!("let {x} = 5; ")),
+            false => (format!("let {x} = 5; "), String::new()),
+        };
+        let body = match self.rng.below(3) {
+            0 => {
+                let stored = if inner { "&y" } else { "p" };
+                self.items.push(format!(
+                    "fn {g}[e: {e}](p: &Int) -> Unit {{ let y = 7; let q = e.get(); *q = {stored}; () }}"
+                ));
+                format!("with {hn} = {ctor} {{ {g}[{hn}](&{z}); {hn}.rd() }}")
+            }
+            1 => {
+                self.items.push(format!(
+                    "fn {g}[e: {e}](p: &Int) -> Unit {{ let q = e.get(); *q = p; () }}"
+                ));
+                format!(
+                    "{before}with {hn} = {ctor} {{ {{ {within}{g}[{hn}](&{x}) }}; let y = 9; {hn}.rd() }}"
+                )
+            }
+            _ => {
+                self.items
+                    .push(format!("effect {f} {{ tail op go() -> Unit; }}"));
+                self.items.push(format!(
+                    "handler {v}[e: {e}](b: &Int) for {f} {{ tail go() {{ let q = e.get(); *q = self.b; () }} }}"
+                ));
+                format!(
+                    "{before}with {hn} = {ctor} {{ {{ {within}with {vn} = {v}[{hn}](&{x}) {{ {vn}.go() }} }}; let y = 9; {hn}.rd() }}"
+                )
+            }
+        };
+        self.bind_int(out, "x", format!("{{ {body} }}"));
     }
 
     /// A `resume`'s value, the answer (the `with` body's value), stored into what a field
@@ -13270,6 +13424,123 @@ impl<S: Source> Gen<S> {
         self.let_val(out, Ty::Int, call, 0.0);
     }
 
+    /// Decision 15420 (backlog L60 item 1): a shared borrow of a holder's `&mut` field
+    /// (`&s.w`) handed to a call returning a borrow of what it points to (`get(&s.w)`, beside a
+    /// second source, through a generic or a forwarder), stored into a sibling field
+    /// (`s.p = …`), the referent then written (`*s.w`, a writer copied or reborrowed out of
+    /// `s`, one read out by `getw(&mut s)`, a callee) and `s.p` read: R-Loan at the write or the
+    /// read (clause 14: the shared loan lends what the `&mut` points to); unchecked,
+    /// frozen-referent. Rust refuses each (E0506). The neighbours, one draw in three: the `&mut`
+    /// in a local (`get(&w0)`) read before the write, or no write: accepted.
+    fn shared_holder_freeze(&mut self, out: &mut Vec<String>) {
+        let [s, get, getw, set, name] =
+            ["ShS", "sh_get", "sh_getw", "sh_set", "shared_holder"].map(|n| self.fresh(n));
+        self.items
+            .push(format!("struct {s}: forget {{ p: &Int, w: &mut Int }}"));
+        self.items
+            .push(format!("fn {getw}(s: &mut {s}) -> &mut Int {{ (*s).w }}"));
+        self.items
+            .push(format!("fn {set}(w: &mut Int) -> Unit {{ *w = 5 }}"));
+        let call = |x: &str, this: &mut Self| match this.rng.below(4) {
+            0 => {
+                this.items
+                    .push(format!("fn {get}(x: &&mut Int) -> &Int {{ &**x }}"));
+                format!("{get}({x})")
+            }
+            1 => {
+                this.items.push(format!(
+                    "fn {get}(x: &&mut Int, d: &Int) -> &Int {{ &**x }}"
+                ));
+                format!("{get}({x}, &z)")
+            }
+            2 => {
+                this.items
+                    .push(format!("fn {get}<U>(x: &&mut U) -> &U {{ &**x }}"));
+                format!("{get}<Int>({x})")
+            }
+            _ => {
+                this.items.push(format!(
+                    "fn {get}_in(x: &&mut Int) -> &Int {{ &**x }}\nfn {get}(x: &&mut Int) -> &Int {{ {get}_in(x) }}"
+                ));
+                format!("{get}({x})")
+            }
+        };
+        let body = match self.rng.below(6) {
+            0 => {
+                let got = call("&w0", self);
+                format!(
+                    "let w0 = &mut o;\n    let r = {got};\n    let v = *r;\n    *w0 = 5;\n    v"
+                )
+            }
+            1 => {
+                let got = call("&s.w", self);
+                format!("let s = {s} {{ p: &z, w: &mut o }};\n    s.p = {got};\n    *s.p")
+            }
+            _ => {
+                let got = call("&s.w", self);
+                let write = match self.rng.below(5) {
+                    0 => "*s.w = 5;".to_string(),
+                    1 => "let w = s.w; *w = 5;".to_string(),
+                    2 => "let w = &mut *s.w; *w = 5;".to_string(),
+                    3 => format!("let w = {getw}(&mut s); *w = 5;"),
+                    _ => format!("{set}(s.w);"),
+                };
+                format!(
+                    "let s = {s} {{ p: &z, w: &mut o }};\n    s.p = {got};\n    {write}\n    *s.p"
+                )
+            }
+        };
+        self.items.push(format!(
+            "fn {name}() -> Int {{\n    let o = 41;\n    let z = 0;\n    {body}\n}}"
+        ));
+        let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 15421 (decision 14979's finding): in `finally[c]` a result borrowing `self`'s
+    /// state through the own capability (`c.peek()`, a callee handed `c`) is held while a field
+    /// is moved out (`let m = self.k`, handed to a callee), then read: R-Loan at the read
+    /// (clauses 6, 15: the move ends the loan as a write does); unchecked, object-liveness when
+    /// the moved field is the one lent. Rust refuses it (E0505). The neighbour, one draw in
+    /// three: the result read before the move, accepted.
+    fn finally_move_result(&mut self, out: &mut Vec<String>) {
+        let [k, e, h, g, eat, name] =
+            ["FmK", "Fm", "FmH", "fm_get", "fm_eat", "finally_move"].map(|n| self.fresh(n));
+        self.items.push(format!("struct {k}: forget {{ v: Int }}"));
+        self.items
+            .push(format!("effect {e} {{ tail op peek() -> &Int; }}"));
+        let take = match self.rng.below(2) {
+            0 => "let p = c.peek();".to_string(),
+            _ => {
+                self.items
+                    .push(format!("fn {g}[r: {e}]() -> &Int {{ r.peek() }}"));
+                format!("let p = {g}[c]();")
+            }
+        };
+        // The lent field, three draws in four; else the other, which the result lends too.
+        let field = if self.rng.below(4) == 0 { "j" } else { "k" };
+        let mv = match self.rng.below(2) {
+            0 => format!("let m = self.{field};"),
+            _ => {
+                self.items
+                    .push(format!("fn {eat}(m: {k}) -> Int {{ m.v }}"));
+                format!("let m = {eat}(self.{field});")
+            }
+        };
+        let steps = match self.rng.below(3) {
+            0 => format!("{take} let v = *p; {mv}"),
+            _ => format!("{take} {mv} let v = *p;"),
+        };
+        self.items.push(format!(
+            "handler {h}(k: {k}, j: {k}) for {e} {{ tail peek() {{ &self.k.v }} finally[c] {{ {steps} () }} }}"
+        ));
+        self.items.push(format!(
+            "fn {name}() -> Int {{ with c = {h}({k} {{ v: 1 }}, {k} {{ v: 2 }}) {{ 0 }} }}"
+        ));
+        let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
     /// Decision 13710: an `&mut` of a place holding an `&mut` (`&mut w` of `w: &mut P`, `&mut t`
     /// of a struct whose field is one, the copy of `ww: &mut &mut P`, which reborrows `&mut *ww`)
     /// taken beside a borrow through that `&mut` (`&(*w).x`, `&mut (*w).x`, a payload binder of
@@ -15467,7 +15738,7 @@ impl<S: Source> Gen<S> {
     /// the instance (`c.bump()`, a callee handed `c`, a closure called by name) is R-Loan at
     /// the entry; unchecked, receiver-loan. `peek` lends `k`, which no clause writes: a result
     /// borrowing what a clause or `finally` writes is R-HandOut clause 8's, and a `finally`
-    /// moving `k` out is not drawn (the own capability's loan survives the move, an open hole).
+    /// moving a field out is `finally_move_result`'s (decision 15421).
     /// The neighbours, two draws in five, read the result before the entry, or the receiver is
     /// `shared` (Mode).
     fn own_finally_result(&mut self, out: &mut Vec<String>) {

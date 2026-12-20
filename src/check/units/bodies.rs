@@ -33,6 +33,7 @@ impl<'p> Checker<'p> {
         self.loop_frames.clear();
         self.loop_runs.clear();
         self.closure_bodies.clear();
+        self.viewed.get_mut().clear();
     }
 
     /// The check of `unit`'s body instance (R-Bound): its summary. Its diagnostics are left in

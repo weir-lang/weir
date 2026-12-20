@@ -113,7 +113,7 @@ weir check --explain 143 examples/tour.weir
 
 ```text
 usage: weir run [--unchecked] [--coins <i>,..] [--explain-path] [--trace-steps]
-                [--max-fuel <n>] [--io-faults <n>] [--dir <path>[:<name>]]..
+                [--max-fuel <n>] [--io-faults <n>] [--weak <n>] [--dir <path>[:<name>]]..
                 [--format human|short] <file.w|file.weir> [-- args..]
 ```
 
@@ -127,6 +127,7 @@ Checks the program, then interprets it on its default path and prints the run's 
 | `--trace-steps` | print each machine step on stderr; the last before the result is `unfreed: n heap allocations` when a run that did not halt leaves boxes or raw allocations in the heap |
 | `--max-fuel <n>` | the run's fuel (default 100 000 000) |
 | `--io-faults <n>` | how many I/O failures the path's choices may inject (default 0) |
+| `--weak <n>` | how many weak-memory deviations the path's choices may take (default 0; below) |
 | `--dir <path>[:<name>]` | hand the program a host directory; repeatable |
 | `-- args..` | the program's arguments |
 
@@ -154,9 +155,13 @@ A native binary has no fuel and none of the interpreter's monitors, and works on
 
 **`--io-faults`.** A device operation that can fail may be failed, with an errno, by a `device-fault` choice (docs/core.md §4); one path takes at most `n` of them. With the default 0 no path injects a failure. `weir explore --io-faults 1` runs, beside the paths without one, each path on which one operation fails; `weir run` takes a failure only when `--coins` replays a path that has it.
 
+**`--weak`.** An atomic load may read a store older than the latest, one its thread does not know to be overwritten, by a `stale-read` choice, and a store may take its place in its cell's order before a later store its thread does not know, by a `store-order` choice (docs/core.md §4 *Weak memory*).
+Each such deviation, however far back it goes, counts one, and one path takes at most `n`. With the default 0 every load reads the latest store, the sequentially consistent interleavings. `weir explore --weak 1` runs, beside those, each path on which one load or store deviates; a `SeqCst` access never does.
+
 **`--coins`.** A choice path is written as `weir explore` prints it after `coin:`: the 0-based indices of its `true` answers, increasing (spaces around them allowed); every other answer, and every one past the last index, is `false`; `(none)` or the empty string is the path with none.
 After a `p` come the pause points of a searched world's tasks, an index space of their own, increasing too: `7,13,p2` pauses the task at the third pause point (docs/systems.md §21.17).
-Index `N` is the steps' `choice #N` and `--explain-path`'s `#N`; pause index `N` is their `choice #pN atomic-preempt` and `#pN`.
+After a `w` come the weak-memory choices, a third index space: `0,2,w1,w2` reads, at the second such choice, the store two before the latest. A path with `w` items replays with at least as large a `--weak` as it has `w` items, which `weir run` and `weir test` raise to on their own.
+Index `N` is the steps' `choice #N` and `--explain-path`'s `#N`; pause index `N` is their `choice #pN atomic-preempt` and `#pN`; weak index `N` their `choice #wN stale-read` (`store-order`, `older` for each step further back) and `#wN`.
 Anything else exits 2 naming the item.
 `weir test --coins <test>=<path>`, the playground's Trace menu and a native binary's `--coins`/`--coins-file` read the same form.
 
@@ -167,6 +172,7 @@ Anything else exits 2 naming the item.
 - what it did to its operation: `send failed (ECONNRESET)`, `recv short: 3 of 4 bytes`, `recv completed ahead of 1 older op(s)`, `ran ahead of 1 task(s) due at the same time`, `the fault point fired`;
 - for a simulated disk, at the file op it decided (docs/systems.md §21.14): `the machine crashed before sync`, `write_at failed (ENOSPC)`, `the crash tears the next unsynced item`;
 - for a pause, by its `p` index: `#p0 preempt: the other ready tasks ran after this load`, `… this critical section`, `… this call`;
+- for a weak-memory choice, by its `w` index: `#w1 stale-read: the load read the store 2 before the latest`, `#w0 store-order: the store went before 1 later store(s) its thread did not know`;
 - where, in the program's frames, std's left out: `replica.weir:17:15 in send_all ← answer (replica.weir:60:5) ← task (replica.weir:175:69)`.
 
 Under a crash or a failed sync a line follows for each unsynced change it settled, in the simulated tree's names: `    lost: 2 bytes written at 0 to disk0/log`, `    lost: the rename of disk0/tmp to disk0/data`, `    kept: …`, `    torn: 4 bytes written at 0 to disk0/f: the first 2 on the disk`, and `    not durable: …` after a failed sync.
@@ -175,7 +181,7 @@ Under a crash or a failed sync a line follows for each unsynced change it settle
 
 ```text
 usage: weir test [--explore | --native] [--max-paths <n>] [--max-fuel <n>]
-                 [--total-fuel <n>] [--jobs <n>] [--coins <test>=<i>,..]..
+                 [--total-fuel <n>] [--jobs <n>] [--weak <n>] [--coins <test>=<i>,..]..
                  [--filter <text>].. [--dir <path>[:<name>]].. [--format human|short]
                  [<file.w|file.weir|dir>] [-- args..]
 ```
@@ -214,6 +220,7 @@ A blocked test prints `test <name>: not run: ` and the first error that blocks i
 | `--max-paths <n>`, `--total-fuel <n>` | each test's exploration budget, with `weir explore`'s defaults |
 | `--max-fuel <n>` | each test run's or explored path's fuel (default 1 000 000), not their total |
 | `--jobs <n>` | as `weir explore`'s |
+| `--weak <n>` | the weak-memory deviations each run or explored path may take, as `weir run --weak` (default 0) |
 | `--coins <test>=<i>,..` | replay a choice path in the named test, as `weir run --coins` does for `main`; repeatable, one per test; a name no test has, or one `--filter` leaves out, exits 2 before any test runs |
 | `--filter <text>` | run only the tests whose name, as the report prints it (`demo::util::parses` in a package), contains `<text>`; repeatable, and a test runs when it contains any; exits 2 before any test runs when no test matches |
 | `--dir <path>[:<name>]`, `-- args..` | as `weir run`'s; the directory is reached through the overlay |
@@ -232,8 +239,9 @@ weir test --explore --filter retry --filter backoff .
 ```text
 usage: weir explore [--unchecked] [--conform] [--stop-on-failure] [--max-paths <n>]
                     [--max-fuel <n>] [--total-fuel <n>] [--jobs <n>] [--io-faults <n>]
-                    [--preemptions <n>] [--checkpoint-memory <MiB>] [--progress <s>]
-                    [--reduction none|sleep-sets] [--sample|--grow <seed> [--deviations <n>]]
+                    [--preemptions <n>] [--weak <n>] [--checkpoint-memory <MiB>]
+                    [--progress <s>] [--reduction none|sleep-sets]
+                    [--sample|--grow <seed> [--deviations <n>]]
                     [--dir <path>[:<name>]].. [--format human|short]
                     <file.w|file.weir> [-- args..]
 ```
@@ -251,6 +259,7 @@ Runs every `coin()`, `choice(n)` and scheduler path of the program, then prints 
 | `--jobs <n>` | run `n` paths at once on as many threads (default: the machine's cores; 1 under sleep sets or `--conform`), with the same paths, order and output as one at a time |
 | `--io-faults <n>` | how many I/O failures one path's choices may inject (default 0); see `weir run` |
 | `--preemptions <n>` | how many times one path may switch from a runnable simulated thread to another that did not block or end (default 2; context bounding, docs/core.md §4) |
+| `--weak <n>` | how many weak-memory deviations one path may take (default 0); see `weir run` |
 | `--checkpoint-memory <MiB>` | the copies of run state paths resume from, held at once, each counted as what it alone keeps alive (default 1024; 0: every path runs from the start). A path resumes from a copy of its parent's state taken before it deviates, on any thread; the paths, their order and the output are the same at any value. The process can hold more: values copies share with runs that drop them are not counted (Raft at `--jobs 4`: 1.14 times a 1024 MiB room, 3.7 times a 64 MiB one; docs/research/explore-checkpoints.md §10) |
 | `--progress <s>` | a line on stderr every `s` seconds: ``explore: <n> paths in <t> s, at most <d> deviations on a path, <k> inconclusive, <c> checkpoints held (<m> MiB)`` (default 10 when stderr is a terminal, else 0: none) |
 | `--reduction none\|sleep-sets` | `sleep-sets` cuts paths that only reorder commuting transitions, counted as `pruned` (default `none`) |
@@ -415,7 +424,7 @@ On x86, every function instance given a feature capability, directly or held by 
 
 Exit: 0, 1 diagnostics, 2 outside the native slice, 7 clang or I/O (an unusable scratch or cache directory).
 Exit 2 prints one line on stderr, `outside the native slice: <what> at <file>:<line>:<col>`, then `, in <unit> at <file>:<line>:<col>` for each function instance, handler clause or drop glue being lowered, innermost first down to `main`: a drop glue's place is the destruction that runs it, a function's its declaration (the first eight and the outermost; a longer chain names how many it skips). A refusal met after lowering (a frame's or callback's) names no place, but for one: `main` as a function that would suspend, which nothing resumes.
-That one says what it would suspend at, a `with` that passes on a suspension of its body because a closure in scope may suspend (as one calling a recursion still being compiled may), and what to write instead: define the closure after the `with`. Then `, in <unit> at <file>:<line>:<col>` for each function, clause or `with` body from that place down to `main`, each place the one on the way: the `with` or the call of the next function.
+That one says what it would suspend at, a `with` that passes on a suspension of its body because a closure its body names may suspend (as one calling a recursion still being compiled may), and what to write instead: call the closure outside the `with`'s body. Then `, in <unit> at <file>:<line>:<col>` for each function, clause or `with` body from that place down to `main`, each place the one on the way: the `with` or the call of the next function.
 A program needing infinitely many native instances is outside the slice: a recursion that calls itself under a suspending handler it installs (an instance per installation; a handler whose clauses all run in place, core.md §1.3, is not one), or a forwarding one (`with down: E`, whose instance names the one below it), makes a new instance per level, and `weir build` stops at the 129th instance of one function or clause nested in its own, naming it and the latest instance, exit 2 (the checker refuses growing type arguments, W-Type clause 13).
 7 also, with one line on stderr and nothing compiled, when the compiler is not LLVM's clang 23.1 or newer (a `23.0.0git` trunk build is refused, as is Apple's clang by name) or the host is neither Linux nor macOS on x86_64 or arm64.
 
@@ -451,7 +460,7 @@ Every argument is the program's, `--` and `--report` included: `./prog ARGS` see
 | `WEIR_RT` flag | Effect |
 |---|---|
 | `--report` | print the outcome and trace after the output, as `weir run` does, the root `Stderr` in the trace |
-| `--coins x`, `--coins-file x` | replay a path `weir explore` printed. A `p` item is refused, exit 2: ``weir: `--coins` item `p0` pauses a world's task after an atomic operation, which only the interpreter replays (`weir run --coins`): natively a task runs on between its suspensions`` |
+| `--coins x`, `--coins-file x` | replay a path `weir explore` printed. A `p` item is refused, exit 2: ``weir: `--coins` item `p0` pauses a world's task after an atomic operation, which only the interpreter replays (`weir run --coins`): natively a task runs on between its suspensions``; so is a `w` item: ``weir: `--coins` item `w0` is a weak-memory choice, which store an atomic load reads or where a store goes, which only the interpreter replays (`weir run --coins`): natively the hardware makes it`` |
 | `--dir path[:name]` | as `weir run --dir`, on a real backend, exiting 2 likewise; under `WEIR_DEVICE=sim` it is set aside |
 | `--sequential-par` | run `par` on the deterministic schedule |
 | `--alloc-count-file x` | write `<allocations> <live root-heap blocks>` to `x` at exit; with it or `--report` a halt ends as the other outcomes do, under the runtime's lock and through `exit` |
@@ -858,6 +867,7 @@ weir lsp   # started by the editor: see editors/nvim/, editors/vscode/, editors/
 | `XDG_CACHE_HOME` | `weir check`, `weir build`, `weir fetch`, `weir lsp`, `weir run`, `weir explore`, `weir test` | the caches' parent (default `~/.cache`) |
 | `WEIR_CHECK_CACHE=0` | `weir check`, `weir build`, `weir run`, `weir explore`, `weir test` | reads and keeps no check, IR, object list or test result (below); does not disable clang's object reuse |
 | `WEIR_TEST_CACHE=0` | `weir test` | reruns interpreted tests even if a result was kept; the check can still be reused |
+| `WEIR_CHECK_THREADS` | every command that checks, `weir lsp` | how many threads a check runs its instance checks on (default: the cpus the process may run on; `1` checks on one). Output is the same at any count: each check a worker ran ahead is kept only where what it read is what the one-thread order reads there, and checked again otherwise; read once |
 | `TMPDIR` | `weir build` | scratch files, and the runtime cache when no home is known |
 | `WEIR_COMMIT` | the build of weir itself | the commit `weir --version` names |
 

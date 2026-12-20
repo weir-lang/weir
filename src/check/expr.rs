@@ -445,7 +445,13 @@ impl<'p> Checker<'p> {
                 if !self.is_copy(&t) {
                     // `finally` and drop glue own `self` and may move its fields out, one at a time.
                     match self_field(e) {
-                        Some(f) => self.take_self_field(ctx, flow, f, &t, span),
+                        Some(f) => {
+                            let node = (ctx.self_fields.as_ref()).and_then(|m| m.get(f));
+                            if let Some(node) = node {
+                                self.move_ends_loans(ctx, flow, (e, node), span);
+                            }
+                            self.take_self_field(ctx, flow, f, &t, span)
+                        }
                         _ if self.passes(ctx, e, is_node) => self.err(Rule::Move, span, NODE_MOVE),
                         _ => {
                             let hint = self.take_apart_hint(ctx, e);
@@ -2175,8 +2181,10 @@ impl<'p> Checker<'p> {
     /// local, the variant of storage it declared) has no scope of its own. A deferred run
     /// declared in an outer scope does not end (`carry_deferred`).
     fn iteration_end(&mut self, ctx: &Ctx, back: &Flow, n0: usize, end: Span) {
+        // A holder node is a mutex's payload, which ends with the mutex, not with the iteration
+        // that made it (R-Store clause 14).
         let nodes: BTreeSet<usize> = (n0..ctx.locals.len())
-            .filter(|&x| !ctx.locals[x].kind.deferred())
+            .filter(|&x| !ctx.locals[x].kind.deferred() && ctx.locals[x].kind != LocalKind::Holder)
             .collect();
         let holders: Vec<usize> = (ctx.in_scope().chain(ctx.out_referents.keys().copied()))
             .filter(|&h| h < n0 && !ctx.escaped.iter().any(|&(e, _)| e == h))
@@ -2694,7 +2702,7 @@ impl<'p> Checker<'p> {
                 Some(at) => out(&at, true),
                 None if hidden && node.kind == LocalKind::Referent && Some(x) != ctx.self_deps => {
                     let mut positions = Vec::new();
-                    self.borrow_positions(node.ty(), &mut FxSet::default(), &mut positions);
+                    self.borrow_positions(node.ty(), &mut positions);
                     positions.iter().for_each(|p| out(p, true));
                 }
                 None => out(node.ty(), true),
@@ -3133,7 +3141,8 @@ impl<'p> Checker<'p> {
             // pointee: behind an `&mut Int` no borrow can be stored.
             let l = &ctx.locals[h];
             let held = match (&l.kind, l.ty()) {
-                _ if ctx.handler_storage(h) => into,
+                (LocalKind::State, _) if !self.state_lends_mut(ctx, h) => Some(&Ty::Unit),
+                _ if ctx.handler_storage(h) || l.kind == LocalKind::State => into,
                 (LocalKind::Referent, Ty::Borrow(_, t, _)) => Some(&**t),
                 (_, t) => Some(t),
             };
@@ -3157,21 +3166,27 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// Whether capability state `s` stands for storage a borrow may be stored into: one of its
+    /// capability's ops lends an `&mut` to such storage (`lending_ops`). A state no capability
+    /// in scope names is any capability's.
+    pub(super) fn state_lends_mut(&self, ctx: &Ctx, s: usize) -> bool {
+        let mut caps = ctx.scoped_caps().map(|(_, c)| c);
+        caps.find(|c| c.state == Some(s))
+            .is_none_or(|c| !self.lending_ops(c).is_empty())
+    }
+
     /// Whether storage node `h` may come to hold a borrow of node `o`, by its type. Only a
     /// local's or field's own storage has a type to tell by (`may_borrow_into`): a parameter's
     /// referent stands for all the argument reaches. A loan is held where a borrow of its
-    /// base can be.
+    /// base, or of what lies behind the `&mut`s there (`Loan::behind`), can be.
     pub(super) fn may_hold(&self, ctx: &Ctx, h: usize, o: usize) -> bool {
-        let stored = |x: usize| {
-            let l = &ctx.locals[x];
-            matches!(l.kind, LocalKind::Var(_) | LocalKind::SelfField { .. }).then_some(l.ty())
-        };
+        let stored = |x: usize| ctx.storage_ty(x);
         let Some(ht) = stored(h) else {
             return true;
         };
         let into = |x: usize| stored(x).is_none_or(|xt| self.idx.may_borrow_into(ht, xt));
         match ctx.nodes.loans.get(&o) {
-            Some(loan) => loan.base.iter().any(|&b| into(b)),
+            Some(loan) => loan.base.union(&loan.behind).any(|&b| into(b)),
             None => into(o),
         }
     }
@@ -3206,7 +3221,9 @@ impl<'p> Checker<'p> {
             }
         }
         let answer = Some(h) == ctx.answer;
-        if (answer || ctx.handler_storage(h)) && !ctx.locals[h].captured && !origins.is_empty() {
+        let cap_state = ctx.outer_state(h);
+        let outer = ctx.handler_storage(h) || cap_state;
+        if (answer || outer) && !ctx.locals[h].captured && !origins.is_empty() {
             let bad = if answer {
                 (origins.iter().copied()).find(|&o| !ctx.loan_marker(o) && !ctx.shape_node(o))
             } else {
@@ -3218,6 +3235,8 @@ impl<'p> Checker<'p> {
                 let it = ctx.storage_label(o);
                 let into = if answer {
                     "what a `resume` value borrows, storage outside the `with` that may outlive it"
+                } else if cap_state {
+                    "what an op of a capability this code was handed lends, which outlives it"
                 } else {
                     "`self` or what its fields borrow, which outlive this code"
                 };

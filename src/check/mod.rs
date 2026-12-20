@@ -205,7 +205,7 @@ use index::*;
 pub use index::{
     Alias, CANON_LIMIT, CanonCap, ClaimCmp, ClaimRange, ClaimValue, Claims, ConstGraph, FnClaims,
     Index, LAYOUT, Literals, ReflField, ReflVariant, Relation, Resolved, Role, TParams,
-    match_pattern, never_null,
+    growing_supplies, match_pattern, never_null,
 };
 use live::*;
 pub(crate) use memo::disk::{Certificates, Persisted, certificate_key};
@@ -376,6 +376,10 @@ struct Checker<'p> {
     /// The answers of the type queries asked through `Checker::type_answer` under the type
     /// parameters in scope: a point asks them of every local live there.
     ty_answers: std::cell::RefCell<TyAnswers>,
+    /// `view_as`'s signatures, by the address of the signature viewed, which each entry keeps
+    /// alive so no other takes its address, and the effect it is viewed as: a view reads the
+    /// signature and the effect's ops alone. Dropped at each unit's start.
+    viewed: RefCell<ViewedSigs>,
     /// The nested generic types `check_ty_wf_in` found well-formed with nothing to report or
     /// record (`WfMemo`).
     wf_memo: WfMemo<'p>,
@@ -461,6 +465,10 @@ impl TyQuery {
         (1 << (2 * self as u32), 2 << (2 * self as u32))
     }
 }
+
+/// `Checker::viewed`: per address of a viewed signature, each effect it was viewed as with the
+/// signature viewed and the view.
+type ViewedSigs = crate::fxhash::FxMap<usize, Vec<(Box<str>, Rc<CapSig>, Rc<CapSig>)>>;
 
 /// Type query answers by type, each a pair of bits per `TyQuery` (known, value), under the type
 /// parameters `tparams` they were asked under: an answer is a function of the type and those.
@@ -620,6 +628,12 @@ pub struct Progress {
     pub round: u32,
     pub checked: usize,
     pub queued: usize,
+}
+
+/// How many threads a check runs its rounds' instance checks on (`WEIR_CHECK_THREADS`,
+/// docs/commands.md): one for a check with a probe (`--explain`).
+pub fn threads() -> usize {
+    *units::workers::THREADS
 }
 
 /// The check of `prog`, reusing every instance check of `reuse`, a report of what `Prior`
@@ -978,11 +992,27 @@ impl<'p> Checker<'p> {
         cancel: Option<&'p AtomicBool>,
     ) -> Self {
         let prog = idx.program();
+        let const_graph = (!prog.consts.is_empty()
+            || !prog.const_refs.is_empty()
+            || (prog.fns.iter()).any(|f| f.evaluable == Evaluable::Declared))
+        .then(|| ConstGraph::sharing(prog, idx.canon_table()));
         Checker {
-            const_graph: (!prog.consts.is_empty()
-                || !prog.const_refs.is_empty()
-                || (prog.fns.iter()).any(|f| f.evaluable == Evaluable::Declared))
-            .then(|| ConstGraph::sharing(prog, idx.canon_table())),
+            const_graph,
+            ..Checker::instances(idx, live, probe, cancel)
+        }
+    }
+
+    /// A checker of body instances alone (`check_instance`), as a check's worker threads run
+    /// (`units::workers`): no `const` graph, which only the declarations' check and the
+    /// driver read.
+    fn instances(
+        idx: Index<'p>,
+        live: Arc<Liveness>,
+        probe: Option<Box<probe::Probe<'p>>>,
+        cancel: Option<&'p AtomicBool>,
+    ) -> Self {
+        Checker {
+            const_graph: None,
             idx,
             live,
             diags: Vec::new(),
@@ -1028,6 +1058,7 @@ impl<'p> Checker<'p> {
             group_spots: HashSet::new(),
             glue_checked: crate::fxhash::FxSet::default(),
             ty_answers: std::cell::RefCell::default(),
+            viewed: RefCell::default(),
             wf_memo: WfMemo::default(),
             wf_marks: std::cell::Cell::new(0),
             drop_walk: None,
@@ -1587,9 +1618,18 @@ impl<'p> Checker<'p> {
     pub(super) fn view_as(&self, c: &CapInfo, effect: &str) -> CapInfo {
         let mut v = c.clone();
         if c.sig.effect != effect && self.idx.effect_decl(effect).is_some() {
-            std::rc::Rc::make_mut(&mut v.sig)
-                .kinds
-                .retain(|op, _| self.idx.op(effect, op).is_some());
+            let mut viewed = self.viewed.borrow_mut();
+            let views = viewed.entry(Rc::as_ptr(&c.sig).addr()).or_default();
+            v.sig = match views.iter().find(|(e, ..)| **e == *effect) {
+                Some((_, _, view)) => Rc::clone(view),
+                None => {
+                    let mut sig = (*c.sig).clone();
+                    sig.kinds.retain(|op, _| self.idx.op(effect, op).is_some());
+                    let view = Rc::new(sig);
+                    views.push((effect.into(), Rc::clone(&c.sig), Rc::clone(&view)));
+                    view
+                }
+            };
         }
         v
     }

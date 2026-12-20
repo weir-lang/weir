@@ -131,10 +131,7 @@ fn limits_choices_and_the_host_a_test_reads_are_in_its_key() {
     let idx = an.accepted().expect("accepted");
     let memo =
         Memo::new_in(&idx, Limits::DEFAULT, None, b"bin", PathBuf::new(), 0).expect("a memo");
-    let path = CoinPath {
-        coins: vec![true],
-        pauses: Vec::new(),
-    };
+    let path = CoinPath::of_coins(vec![true]);
     assert_ne!(
         memo.key("tb", &path).map(|k| k.0),
         memo.key("tb", &CoinPath::default()).map(|k| k.0),

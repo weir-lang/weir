@@ -2,16 +2,12 @@
 //! function, a moved pool written back into it, so a handle made before a move reads the pool
 //! after it grows, as the interpreter does. Each `tests/native/pool_moves/*.w` is one shape:
 //! the differential at -O0 and -O2, except `rejected-*` (the checker refuses it, so no native
-//! code meets it) and `outside-*` (`weir build` refuses it, a closure made outside a `with`
-//! body reading a pool the body moves).
+//! code meets it).
 
 use std::path::Path;
 
 use super::common::{case_files, par_map};
 use super::{Bin, Device, Diff, O0, differential, emit_ir, file_analysis};
-
-/// How `weir build` names a pool a closure made outside a `with` body reads.
-const OUTSIDE_READS: &str = " a pool that a closure made outside the body reads";
 
 #[test]
 fn pool_moves_run_as_interpreted() {
@@ -24,12 +20,6 @@ fn pool_moves_run_as_interpreted() {
         let an = file_analysis(path, &src);
         match (differential(&name, &an), name.split('-').next()) {
             (Ok(Diff::Rejected), Some("rejected")) | (Ok(Diff::In(_)), _) => None,
-            (Ok(Diff::Outside(o)), Some("outside"))
-                if o.what.starts_with("a `with` body moving into ")
-                    && o.what.ends_with(OUTSIDE_READS) =>
-            {
-                None
-            }
             (d, _) => Some(format!("{name}: {d:?}")),
         }
     })

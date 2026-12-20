@@ -98,7 +98,9 @@ mod trace;
 mod vals;
 mod verdict;
 mod walk;
+mod weak;
 
+use crate::coins::Space;
 pub(crate) use constant::eval_const;
 use desc::{Desc, Finish, InFlight, OpenFile};
 use device::{SysCall, device_operand};
@@ -130,6 +132,7 @@ pub use verdict::{
     Snapshot, StopReason, Violation,
 };
 use walk::{Crossing, Site, Sites};
+use weak::AtomicCell;
 
 /// The most branches one `par` runs, as many as the native runtime's device workers
 /// (`WEIR_DEV_MAX_WORKERS`); `weir run` and `weir explore` simulate a width up to it as that
@@ -1381,6 +1384,9 @@ struct M<'a, 'p, 't> {
     /// The indices into `made` of the pause points' answers (`Choice::Pause`), an index space of
     /// their own (`CoinPath::pauses`, systems.md §21.17).
     paused: Vec<usize>,
+    /// The indices into `made` of the weak-memory choices' answers (`Choice::space`), an index
+    /// space of their own (`CoinPath::weak`, core.md §4 *Weak memory*).
+    weakly: Vec<usize>,
     /// The indices into `made` of the answers that continue a `choice(n)` chain past its first
     /// answer (`choose_below`): a `true` there moves the same choice one option further, no
     /// further deviation, so `explore` orders paths by the answers that are not (decision 4310).
@@ -1430,8 +1436,8 @@ struct M<'a, 'p, 't> {
     releasing: Option<Option<Site<'p>>>,
     /// The run-order edges a walked run took (`explore` given a walk).
     walk: Outside<Option<&'a mut Walk>>,
-    /// `Atomic[T]` cells: value and synchronisation clock.
-    atomics: Tracked<(AtomicVal, Clock)>,
+    /// `Atomic[T]` cells: their latest stores (`weak::AtomicCell`).
+    atomics: Tracked<AtomicCell>,
     /// `Mutex[T]` cells: inner storage cell, lock state, and synchronisation clock.
     mutexes: Tracked<MutexCell>,
     tables: Tracked<SlotTable<'p>>,
@@ -1621,13 +1627,6 @@ impl Owns for FsNode {}
 impl Owns for VecDeque<Value<'_>> {
     fn owned(&self) -> usize {
         self.capacity() * std::mem::size_of::<Value<'_>>()
-    }
-}
-
-impl Owns for (AtomicVal, Clock) {
-    /// The clock of its last store.
-    fn owned(&self) -> usize {
-        heap(&self.1)
     }
 }
 
@@ -1944,6 +1943,13 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Some(_) => hand_of(limits.fuel),
             None => (limits.fuel, 0),
         };
+        // A path's weak-memory answers replay under a budget of at least their `true`s, which
+        // offers every weak choice point its exploration offered up to its last `true`.
+        let weak = match &setup.forced {
+            Answers::Path(p) => p.weak.iter().filter(|&&b| b).count() as u32,
+            Answers::Made(_) => 0,
+        };
+        let left = limits.with(Rare::Weak, weak.max(limits.per_path[Rare::Weak as usize]));
         M {
             idx,
             k,
@@ -1956,15 +1962,13 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             queues: Tracked::new(Field::Queues, &log, Vec::new()),
             trace: Vec::new(),
             stdout: Vec::new(),
-            left: Limits {
-                fuel: hand,
-                ..limits
-            },
+            left: Limits { fuel: hand, ..left },
             thread: 0,
             threads: 0,
             forced: setup.forced,
             made: Vec::new(),
             paused: Vec::new(),
+            weakly: Vec::new(),
             chained: Vec::new(),
             executors: 0,
             pausing: None,
@@ -2401,11 +2405,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         Ok(())
     }
 
-    /// A ghost choice point: `coin()` and the scheduler's choices share one answer sequence, and
-    /// the pause points (`Choice::Pause`) another, each answered by its own index (`CoinPath`). A
-    /// budgeted one (`Choice::budget`) is offered while its budget lasts and its `true` spends
-    /// one; but for a preemption, taken between transitions, that marks the running transition
-    /// costly so the sleep sets neither commute it nor put it to sleep (`Log::mark_costly`).
+    /// A ghost choice point: `coin()` and the scheduler's choices share one answer sequence, the
+    /// pause points (`Choice::Pause`) another and the weak-memory choices a third, each answered
+    /// by its own index (`CoinPath`, `Choice::space`). A budgeted one (`Choice::budget`) is
+    /// offered while its budget lasts and its `true` spends one; but for a preemption, taken
+    /// between transitions, that marks the running transition costly so the sleep sets neither
+    /// commute it nor put it to sleep (`Log::mark_costly`).
     /// A pause's own note is its point's to make (`pause.rs`), which names the operation.
     fn choose(&mut self, what: Choice) -> bool {
         debug_assert!(self.owing.is_none(), "a choice made owing frees");
@@ -2414,16 +2419,16 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             return false;
         }
         let index = self.made.len();
-        let pause = what == Choice::Pause;
-        let at = if pause {
-            self.paused.len()
-        } else {
-            index - self.paused.len()
+        let space = what.space();
+        let pause = space == Space::Pauses;
+        let at = match space {
+            Space::Pauses => self.paused.len(),
+            Space::Weak => self.weakly.len(),
+            Space::Coins => index - self.paused.len() - self.weakly.len(),
         };
         let b = match &self.forced {
             Answers::Made(f) => f.get(index),
-            Answers::Path(p) if pause => p.pauses.get(at),
-            Answers::Path(p) => p.coins.get(at),
+            Answers::Path(p) => p.answers(space).get(at),
         };
         let b = b.copied().unwrap_or(false);
         self.made.push(b);
@@ -2431,8 +2436,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             c.push(self.choice_class(what));
             *self.classes = Some(c);
         }
-        if pause {
-            self.paused.push(index);
+        match space {
+            Space::Pauses => self.paused.push(index),
+            Space::Weak => self.weakly.push(index),
+            Space::Coins => {}
         }
         step!(
             self,

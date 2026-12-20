@@ -2650,10 +2650,18 @@ impl<'p> Checker<'p> {
                 format!("`Mutex[{elem}]` requires a movable element type; `{elem}` is `fix`"),
             );
         }
-        ExprInfo {
-            ty: Ty::Mutex(Box::new(elem)),
-            ..i
-        }
+        // The payload is a holder, a node of its own made here (R-Store clause 2): what the
+        // payload borrows, it depends on, and every value holding or borrowing the mutex
+        // reaches it through its origins.
+        let ty = Ty::Mutex(Box::new(elem));
+        let h = ctx.locals.len();
+        let mut node = LocalInfo::node("mutex(…)", LocalKind::Holder, OUTER);
+        // The node is the payload's storage: an owner moved in no longer binds its region.
+        node.set_ty(ty.stored_brands(true).into_owned());
+        ctx.locals.push(node);
+        flow.set_origins(&ctx.locals, h, i.origins.clone());
+        i.origins.insert(h);
+        ExprInfo { ty, ..i }
     }
 
     /// R-GenCheck: `gen_new(p, v)`, `gen_get[pa](g)`, `gen_set[pa](g, v)`, `gen_free[pa](p, g)`, `gen_live(p, g)`.

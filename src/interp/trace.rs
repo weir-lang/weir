@@ -3,6 +3,7 @@
 use std::fmt;
 
 use super::{Limit, Monitor, Outcome, Rare};
+use crate::coins::Space;
 use crate::syntax::{Kind, RegionClass, Render, SourceMap, Span};
 
 /// A function-like frame of the machine, as named in a [`Step`].
@@ -69,9 +70,27 @@ pub enum Choice {
     /// other tasks ready at its time run (systems.md §21.17); its answers are an index space of
     /// their own (`CoinPath::pauses`).
     Pause,
+    /// An atomic load reads a store older than the latest, one its strand does not know to be
+    /// overwritten (core.md §4 *Weak memory*).
+    StaleRead,
+    /// An atomic store takes its place in the cell's modification order before a later store
+    /// its strand does not know.
+    StoreOrder,
+    /// A `stale-read` or `store-order` choice goes one store further back: free, as a
+    /// `choice(n)` chain's continuation is.
+    Older,
 }
 
 impl Choice {
+    /// The index space of its answers (`CoinPath`).
+    pub const fn space(self) -> Space {
+        match self {
+            Choice::Pause => Space::Pauses,
+            Choice::StaleRead | Choice::StoreOrder | Choice::Older => Space::Weak,
+            _ => Space::Coins,
+        }
+    }
+
     /// The per-path budget whose one unit a `true` answer spends, if any (`M::choose`).
     pub const fn budget(self) -> Option<Rare> {
         Some(match self {
@@ -80,7 +99,8 @@ impl Choice {
             Choice::DeviceFault => Rare::IoFaults,
             Choice::Short => Rare::Short,
             Choice::WouldBlock => Rare::WouldBlock,
-            Choice::Coin | Choice::Arm => return None,
+            Choice::StaleRead | Choice::StoreOrder => Rare::Weak,
+            Choice::Coin | Choice::Arm | Choice::Older => return None,
             // The world's budget pays for a pause: `Searched.rare`, in the clause it runs.
             Choice::ExecutorCancel
             | Choice::Schedule
@@ -108,6 +128,9 @@ impl fmt::Display for Choice {
             Choice::Short => "short-count",
             Choice::WouldBlock => "would-block",
             Choice::Pause => "atomic-preempt",
+            Choice::StaleRead => "stale-read",
+            Choice::StoreOrder => "store-order",
+            Choice::Older => "older",
         })
     }
 }
@@ -314,7 +337,7 @@ impl fmt::Display for StepKind<'_> {
             StepKind::Unfreed { blocks } => write!(f, "unfreed: {blocks} heap allocations"),
             StepKind::Thread { from, to } => write!(f, "thread t{from} -> t{to}"),
             StepKind::Choice { index, what, value } => {
-                let p = if *what == Choice::Pause { "p" } else { "" };
+                let p = what.space().prefix();
                 write!(f, "choice #{p}{index} {what} = {value}")
             }
             StepKind::Event { text, .. } => write!(f, "event {text:?}"),

@@ -3,6 +3,7 @@
 
 use std::sync::Arc as Rc;
 
+use super::weak::{HISTORY, Store};
 use super::*;
 
 impl<'a, 'p, 't> M<'a, 'p, 't> {
@@ -70,11 +71,199 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
     }
 
-    /// `Atomic[T]` built-ins with memory orderings (systems.md §4.2, §4.5):
-    /// `Acquire`/`AcqRel`/`SeqCst` loads and RMWs acquire from the cell's clock;
-    /// `Release`/`AcqRel`/`SeqCst` stores and RMWs release into it; `Relaxed` does neither, but
-    /// a read that does not acquire is heard by the strand's next acquire fence, and a write that
-    /// does not release releases what its last release fence did (`Hb::fence`).
+    /// Whether the path may still take a weak-memory choice (`Rare::Weak`): else every load
+    /// reads and every store goes last, as in the sequentially consistent interleavings, and
+    /// what strands know of a cell's stores no longer matters for the rest of the path.
+    fn weak(&self) -> bool {
+        self.left.per_path[Rare::Weak as usize] > 0
+    }
+
+    /// Whether a weak-memory deviation now spends the path's last unit: after it every load
+    /// reads a cell's latest store and every store goes last, so only the latest store of each
+    /// cell is read again and what a strand knows of the others no longer matters. Then an
+    /// answer is told apart from another only by what the latest stores hold and carry, and
+    /// one that leaves them alike is no deviation worth a path.
+    fn last_weak(&self) -> bool {
+        self.left.per_path[Rare::Weak as usize] == 1
+    }
+
+    /// The stores cell `a` keeps: `weak::HISTORY` while a load may read an older one, once the
+    /// data-race monitor records (before, the one strand running knows the latest), else the
+    /// latest alone.
+    fn keep(&self) -> usize {
+        if self.weak() && self.hb.recording() {
+            HISTORY
+        } else {
+            1
+        }
+    }
+
+    /// One of `n` options past the default, 0, as a weak-memory choice `what`: its first `true`
+    /// spends the path's `Rare::Weak` budget, each later one of the chain moves one option
+    /// further for free (`Choice::Older`, `chained`), so the choice deviates once. No choice
+    /// point is offered once the budget is spent.
+    fn weak_pick(&mut self, what: Choice, n: usize) -> usize {
+        if n == 0 || !self.can_choose(what) || !self.choose(what) {
+            return 0;
+        }
+        let mut k = 1;
+        while k < n {
+            self.chained.push(self.made.len());
+            if !self.choose(Choice::Older) {
+                break;
+            }
+            k += 1;
+        }
+        k
+    }
+
+    /// The store of cell `a` a load reads: the latest, unless a `stale-read` choice takes one
+    /// of the older stores its strand does not know to be overwritten (no older than the latest
+    /// it knows, nor than the cell's `SeqCst` store for a `SeqCst` load: `AtomicCell::floor`).
+    /// Spending the last unit, it offers only the stores whose value or clock the strand could
+    /// tell from the latest's and from each later one offered (`AtomicCell::told_apart`).
+    /// The strand knows the store it read from then on. That is no recorded write: a store, an
+    /// RMW or a `SeqCst` fence writes the cell, and another strand's load reads only what its
+    /// clock knows, which is not the epoch the reading strand is at (core.md §4 *Weak memory*).
+    fn weak_load(&mut self, a: Id, sc: bool) -> usize {
+        let hb = &self.hb;
+        let cell = &self.atomics[a];
+        let last = cell.len() - 1;
+        if !self.weak() {
+            return last;
+        }
+        let floor = cell.floor(|s, t| hb.knows(s, t), sc);
+        let i = if self.last_weak() {
+            let (older, n) = cell.told_apart(floor, |x, y| hb.acquires_alike(x, y));
+            match self.weak_pick(Choice::StaleRead, n) {
+                0 => last,
+                k => older[k - 1],
+            }
+        } else {
+            last - self.weak_pick(Choice::StaleRead, last - floor)
+        };
+        if i < last {
+            self.note_back(last - i);
+        }
+        let me = self.hb.epoch();
+        self.atomics.raw_mut(a).see(i, me);
+        i
+    }
+
+    /// Stores `val` into cell `a` with ordering `ord`, last in its modification order unless a
+    /// `store-order` choice puts it before later stores its strand does not know (never a
+    /// `SeqCst` store, which goes last in the cell's and the `SeqCst` order). Spending the last
+    /// unit, every such place leaves the latest store the latest, so it offers one, and none
+    /// when the latest holds `val` and carries this store's clock (`AtomicCell::latest_alike`).
+    /// The store carries the strand's clock when it releases, else what its last release fence
+    /// knew.
+    fn weak_store(&mut self, a: Id, val: AtomicVal, ord: AtomicOrd) {
+        let sc = ord == AtomicOrd::SeqCst;
+        let keep = self.keep();
+        if keep == 1 {
+            let hb = &mut self.hb;
+            self.atomics[a].store_only(val, false, sc, |l| hb.atomic_write(ord, l));
+            return;
+        }
+        let me = self.hb.epoch();
+        let hb = &self.hb;
+        let cell = &self.atomics[a];
+        let len = cell.len();
+        let mut places = match sc {
+            true => Vec::new(),
+            false => cell.earlier_places(cell.floor(|s, t| hb.knows(s, t), false)),
+        };
+        let mut sync = Clock::new();
+        self.hb.atomic_write(ord, &mut sync);
+        if self.last_weak() {
+            match self.atomics.peek(a).latest_alike(val, &sync) {
+                true => places.clear(),
+                false => places.truncate(1),
+            }
+        }
+        let at = match self.weak_pick(Choice::StoreOrder, places.len()) {
+            0 => len,
+            k => places[k - 1],
+        };
+        if at < len {
+            self.note_back(len - at);
+        }
+        self.atomics[a].store(at, Store::new(val, sync, me, false), sc, keep);
+    }
+
+    /// The store of cell `a` an RMW with ordering `ord` reads, which it goes right after
+    /// (C++20 [atomics.order] p10), and the stores the cell keeps (`keep`, fixed before the
+    /// choice spends the budget): the latest, unless a `store-order` choice puts it before later
+    /// stores its strand does not know, right after an older store whose value `admits` (a
+    /// `compare_exchange` that succeeds reading it). Never between an RMW and the store it
+    /// read (`AtomicCell::earlier_places`), and never for a `SeqCst` RMW, which reads and
+    /// becomes the cell's `SeqCst` store. Spending the last unit, of places whose stores read
+    /// alike only the latest is offered (`AtomicCell::reads_apart`): either leaves the latest
+    /// store the latest.
+    fn rmw_place(
+        &mut self,
+        a: Id,
+        ord: AtomicOrd,
+        admits: impl Fn(AtomicVal) -> bool,
+    ) -> (usize, usize) {
+        let keep = self.keep();
+        let hb = &self.hb;
+        let cell = &self.atomics[a];
+        let len = cell.len();
+        if keep == 1 || ord == AtomicOrd::SeqCst {
+            return (len - 1, keep);
+        }
+        let mut places = cell.earlier_places(cell.floor(|s, t| hb.knows(s, t), false));
+        places.retain(|&p| admits(cell.get(p - 1).val));
+        if self.last_weak() {
+            cell.reads_apart(&mut places, |x, y| hb.acquires_alike(x, y));
+        }
+        match self.weak_pick(Choice::StoreOrder, places.len()) {
+            0 => (len - 1, keep),
+            k => {
+                self.note_back(len - places[k - 1]);
+                (places[k - 1] - 1, keep)
+            }
+        }
+    }
+
+    /// An RMW's store of `val` into cell `a` right after store `r`, which it read and whose
+    /// clock it carries on (its release sequence), with the strand's clock when `ord` releases,
+    /// else what its last release fence knew; the cell keeps `keep` (`rmw_place`).
+    fn rmw_store(&mut self, a: Id, (r, keep): (usize, usize), val: AtomicVal, ord: AtomicOrd) {
+        let sc = ord == AtomicOrd::SeqCst;
+        if keep == 1 {
+            let hb = &mut self.hb;
+            self.atomics[a].store_only(val, true, sc, |l| hb.atomic_write(ord, l));
+            return;
+        }
+        let me = self.hb.epoch();
+        let mut sync = self.atomics.peek(a).get(r).sync.clone();
+        self.hb.atomic_write(ord, &mut sync);
+        let st = Store::new(val, sync, me, true);
+        self.atomics[a].store(r + 1, st, sc, keep);
+    }
+
+    /// An atomic read with ordering `ord` of cell `a`'s store `i`, whose access its caller
+    /// recorded: an acquiring one acquires the clock the store carries, another's is heard by
+    /// the strand's next acquire fence (`Hb::fence`).
+    fn read_store(&mut self, a: Id, i: usize, ord: AtomicOrd) {
+        let sync = &self.atomics.peek(a).get(i).sync;
+        if ord.acquires() {
+            self.hb.acquire(sync);
+        } else {
+            self.hb.read_unacquired(sync);
+        }
+    }
+
+    /// `Atomic[T]` built-ins with memory orderings (systems.md §4.2, §4.5): each cell keeps its
+    /// latest stores (`weak::AtomicCell`). A load reads one its strand may still read
+    /// (`weak_load`); an RMW reads the store it goes right after (`rmw_place`), and a failed
+    /// `compare_exchange` the latest. `Acquire`/`AcqRel`/`SeqCst` loads and RMWs
+    /// acquire what the store they read carries; `Release`/`AcqRel`/`SeqCst` stores and RMWs
+    /// carry the strand's clock; `Relaxed` does neither, but a read that does not acquire is
+    /// heard by the strand's next acquire fence, and a write that does not release carries what
+    /// its last release fence knew (`Hb::fence`).
     pub(super) fn atomic_op(
         &mut self,
         op: AtomicOp,
@@ -90,15 +279,19 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 });
                 let raw = vals.pop().expect("v");
                 let av = Self::to_atomic_val(raw, elem)?;
-                let a = self.atomics.push((av, Vec::new()));
+                let me = self.hb.epoch();
+                let a = self.atomics.push(AtomicCell::new(av, me));
                 return Ok(Mode::Ret(Value::Atomic(a)));
             }
-            // The cell is owned, so no other thread reaches it: no ordering, no scheduling point.
+            // The cell is owned, so no other thread reaches it: no ordering, no scheduling point,
+            // and its owner knows every store.
             AtomicOp::IntoInner => {
                 let Some(Value::Atomic(a)) = vals.pop() else {
                     return ill("`atomic_into_inner` takes an owned `Atomic`");
                 };
-                return Ok(Mode::Ret(Self::from_atomic_val(self.atomics[a].0)));
+                return Ok(Mode::Ret(Self::from_atomic_val(
+                    self.atomics[a].latest().val,
+                )));
             }
             AtomicOp::Load => {
                 let ord = self.ord_of(vals.pop().expect("ord"))?;
@@ -106,13 +299,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     return ill(format!("`atomic_load` does not admit ordering `{ord}`"));
                 }
                 let a = self.atomic_of(vals.pop().expect("a"))?;
-                if ord.acquires() {
-                    let l = self.atomics[a].1.clone();
-                    self.hb.acquire(&l);
-                } else {
-                    self.hb.read_unacquired(&self.atomics[a].1);
-                }
-                Self::from_atomic_val(self.atomics[a].0)
+                let i = self.weak_load(a, ord == AtomicOrd::SeqCst);
+                let val = self.atomics.peek(a).get(i).val;
+                self.read_store(a, i, ord);
+                Self::from_atomic_val(val)
             }
             AtomicOp::Store => {
                 let ord = self.ord_of(vals.pop().expect("ord"))?;
@@ -121,14 +311,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 }
                 let raw = vals.pop().expect("v");
                 let a = self.atomic_of(vals.pop().expect("a"))?;
-                let av = Self::to_atomic_val(raw, Some(self.atomics[a].0.elem()))?;
-                let mut l = std::mem::take(&mut self.atomics[a].1);
-                if ord.releases() {
-                    self.hb.release(&mut l);
-                } else {
-                    self.hb.write_unreleased(&mut l);
-                }
-                self.atomics[a] = (av, l);
+                let av = Self::to_atomic_val(raw, Some(self.atomics[a].latest().val.elem()))?;
+                self.weak_store(a, av, ord);
                 Value::Unit
             }
             AtomicOp::Swap
@@ -142,14 +326,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 let ord = self.ord_of(vals.pop().expect("ord"))?;
                 let raw = vals.pop().expect("v");
                 let a = self.atomic_of(vals.pop().expect("a"))?;
-                let cur = self.atomics[a].0;
+                let at = self.rmw_place(a, ord, |_| true);
+                let cur = self.atomics[a].get(at.0).val;
                 let rhs = Self::to_atomic_val(raw, Some(cur.elem()))?;
-                let mut l = std::mem::take(&mut self.atomics[a].1);
-                if ord.acquires() {
-                    self.hb.acquire(&l);
-                } else {
-                    self.hb.read_unacquired(&l);
-                }
+                self.read_store(a, at.0, ord);
                 let next = match (op, cur, rhs) {
                     (AtomicOp::Swap, _, v) => v,
                     (AtomicOp::FetchAdd, AtomicVal::Int(c), AtomicVal::Int(d)) => {
@@ -207,12 +387,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     }
                     _ => return ill(format!("`{}` requires an integer atomic cell", op.name())),
                 };
-                if ord.releases() {
-                    self.hb.release(&mut l);
-                } else {
-                    self.hb.write_unreleased(&mut l);
-                }
-                self.atomics[a] = (next, l);
+                self.rmw_store(a, at, next, ord);
                 Self::from_atomic_val(cur)
             }
             // Never failing spuriously is one behaviour `compare_exchange_weak` allows.
@@ -228,33 +403,28 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 let raw_new = vals.pop().expect("new");
                 let raw_old = vals.pop().expect("old");
                 let a = self.atomic_of(vals.pop().expect("a"))?;
-                let cur = self.atomics[a].0;
-                let old = Self::to_atomic_val(raw_old, Some(cur.elem()))?;
-                let new = Self::to_atomic_val(raw_new, Some(cur.elem()))?;
-                let mut l = std::mem::take(&mut self.atomics[a].1);
+                let elem = self.atomics[a].latest().val.elem();
+                let old = Self::to_atomic_val(raw_old, Some(elem))?;
+                let new = Self::to_atomic_val(raw_new, Some(elem))?;
+                // A successful exchange may read an older store holding `old` (`rmw_place`);
+                // else it reads the latest, as a failed one does.
+                let at = self.rmw_place(a, succ, |v| v == old);
+                let cur = self.atomics[a].get(at.0).val;
                 let cur_val = Self::from_atomic_val(cur);
+                let t = elem.ty();
                 if cur == old {
-                    if succ.acquires() {
-                        self.hb.acquire(&l);
-                    } else {
-                        self.hb.read_unacquired(&l);
-                    }
-                    if succ.releases() {
-                        self.hb.release(&mut l);
-                    } else {
-                        self.hb.write_unreleased(&mut l);
-                    }
-                    self.atomics[a] = (new, l);
-                    let t = cur.elem().ty();
+                    self.read_store(a, at.0, succ);
+                    self.rmw_store(a, at, new, succ);
                     self.result_val([t.clone(), t], Ok(cur_val))
                 } else {
-                    if fail.acquires() {
-                        self.hb.acquire(&l);
-                    } else {
-                        self.hb.read_unacquired(&l);
+                    // A failed exchange reads the latest store: the strand knows it from then
+                    // on, while a load may still read an older one.
+                    let last = at.0;
+                    self.read_store(a, last, fail);
+                    if self.weak() {
+                        let me = self.hb.epoch();
+                        self.atomics[a].see(last, me);
                     }
-                    self.atomics[a].1 = l;
-                    let t = cur.elem().ty();
                     self.result_val([t.clone(), t], Err(cur_val))
                 }
             }
@@ -264,16 +434,28 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     }
 
     /// `fence(ord)` and `compiler_fence(ord)`. A fence is no scheduling point: what it does is
-    /// its strand's own (`Hb::fence`), so it commutes with every other strand's step.
-    /// `compiler_fence` makes no edge: it orders the compiler within the thread, and Weir has
-    /// no signal handlers for it to order against.
+    /// its strand's own (`Hb::fence`), but for a `SeqCst` fence's place in the `SeqCst` order,
+    /// which the next atomic operation's scheduling point bounds: between its acquiring and its
+    /// releasing half, its strand learns and publishes every cell's `SeqCst` store
+    /// (`AtomicCell::sc_fence`), a write of each cell. `compiler_fence` makes no edge: it orders
+    /// the compiler within the thread, and Weir has no signal handlers for it to order against.
     pub(super) fn fence_op(&mut self, b: Builtin, mut vals: Vec<Value<'p>>) -> R<Mode<'p>> {
         let ord = self.ord_of(vals.pop().expect("ord"))?;
         if ord == AtomicOrd::Relaxed {
             return ill(format!("`{b}` does not admit ordering `Relaxed`"));
         }
-        if b == Builtin::Fence {
-            self.hb.fence(ord);
+        match b {
+            Builtin::Fence if ord == AtomicOrd::SeqCst && self.weak() => {
+                self.hb.fence(AtomicOrd::Acquire);
+                let me = self.hb.epoch();
+                for a in 0..self.atomics.len() {
+                    let hb = &self.hb;
+                    self.atomics[a].sc_fence(me, |s, t| hb.knows(s, t));
+                }
+                self.hb.fence(AtomicOrd::Release);
+            }
+            Builtin::Fence => self.hb.fence(ord),
+            _ => {}
         }
         Ok(Mode::Ret(Value::Unit))
     }

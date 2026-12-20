@@ -108,12 +108,13 @@ impl Request {
             "trace" => {
                 let answers = |k: &str| {
                     (req.get(k).and_then(Json::as_arr).unwrap_or(&[]).iter())
-                        .map(|c| c.as_bool().ok_or("`coins` and `pauses` hold booleans"))
+                        .map(|c| c.as_bool().ok_or("`coins`, `pauses` and `weak` hold booleans"))
                         .collect::<Result<Vec<bool>, _>>()
                 };
                 let coins = CoinPath {
                     coins: answers("coins")?,
                     pauses: answers("pauses")?,
+                    weak: answers("weak")?,
                 };
                 run(coins, Some(MAX_TRACE_STEPS))
             }
@@ -359,6 +360,7 @@ fn command(cmd: &Command, an: &Analysis) -> Reply {
             ("label", Json::Str(label)),
             ("coins", bools(&p.coins)),
             ("pauses", bools(&p.pauses)),
+            ("weak", bools(&p.weak)),
         ])
     };
     let mut paths: Vec<Json> = (ex.outcomes.iter())

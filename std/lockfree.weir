@@ -17,15 +17,23 @@ use raw::{alloc_raw, destroy_raw, free_raw, ptr_is_null, ptr_null, ptr_offset, p
 
 // `mask + 1` buckets (a power of two), each a list of nodes linked through `next`; the low bit
 // of a node's `next` marks it removed (Harris–Michael), and a marked node is unlinked by one
-// `compare_exchange`, whose winner stamps it with the epoch it reads then and puts it on
-// `limbo`. A thread reads the map only while pinned: `lfm_pin` claims a free record of `pins`
-// (`state` 0) by storing in it the epoch it read, `2e + 1`, and lends its callback a
-// `MapGuard`, which every reading function takes, so no borrow of a node outlives the pin.
+// `compare_exchange`, whose winner stamps it with the epoch it then reads by a `SeqCst`
+// read-modify-write and puts it on `limbo`. A thread reads the map only while pinned: `lfm_pin`
+// claims a free record of `pins` (`state` 0) by storing in it the epoch it read, `2e + 1`, reads
+// the epoch again and pins again at each newer one until the two agree, and lends its callback
+// a `MapGuard`, which every reading function takes, so no borrow of a node outlives the pin.
 // `lfm_collect` moves the epoch on when every pinned record is pinned at it, then destroys and
-// frees each limbo node stamped two epochs back: a thread still able to reach such a node pinned
-// before it was unlinked, at an epoch that keeps the epoch from passing it. Nodes are written
-// whole only before the `Release` that publishes them and destroyed only after that grace
-// period; between, every write to them is atomic. The fields hold these invariants, so only
+// frees each limbo node stamped two epochs back. A thread pinned at `p` (its last read of the
+// epoch read `p`) keeps the epoch below `p + 2`, so a node freed meanwhile was stamped before
+// `p` was stored; every store of `epoch` being a read-modify-write, that last read acquires
+// the stamp's release sequence and with it the unlink, and the thread reads no link the unlink
+// overwrote. Reading the epoch only before publishing the pin let a record appear pinned two
+// epochs behind; a plain load for the stamp let an advance that never saw the unlink carry the
+// epoch past it: either way a pinned thread could read a link older than the unlink and follow
+// it into a freed node (decision 15376; `weir explore --weak 1` of tests/std/lockfree.weir and
+// tests/std/lockfree_epoch.weir). Nodes are written whole only before the `Release` that
+// publishes them and destroyed only after that grace period; between, every write to them is
+// atomic. The fields hold these invariants, so only
 // `unsafe` code borrows or writes them (R-UnsafeScope clause 6). `insert` stores `k` and `v`
 // in nodes behind `&`, where no caller learns what they borrow (R-UnsafeScope clause 4), so a
 // key and a value hold no borrow (`owned`). A `stores: Mutex<Ptr<…>>` field, as
@@ -151,7 +159,8 @@ pub fn lfm_pin<K, V, r>(
     f: fn(&MapGuard<K, V> in r) within edges {A},
 ) with Alloc in r {
     let c = unsafe { m.collector.get() };
-    let pinned = c.epoch.load(SeqCst) *% 2u64 +% 1u64;
+    let e = c.epoch.load(SeqCst);
+    let pinned = e *% 2u64 +% 1u64;
     let cur = c.pins.load(Acquire);
     let found = loop {
         if ptr_is_null(cur) { break cur };
@@ -173,6 +182,16 @@ pub fn lfm_pin<K, V, r>(
     };
     let g = unsafe { MapGuard { map: m, rec } };
     let held = unsafe { ptr_ref(rec) };
+    // The record is visible now, pinned at `e`, which the epoch may have passed meanwhile: pin
+    // again at the epoch read after it until they agree, so the thread has acquired every
+    // unlink stamped before it (crossbeam-epoch's `Local::pin` orders its pin before its reads
+    // with a `SeqCst` fence for the same reason).
+    let now = c.epoch.load(SeqCst);
+    while now != e {
+        e = now;
+        unsafe { held.state.store(e *% 2u64 +% 1u64, SeqCst) };
+        now = c.epoch.load(SeqCst);
+    };
     f(&g) on_abort { unsafe { held.state.store(0u64, Release) } };
     unsafe { held.state.store(0u64, Release) }
 }
@@ -223,7 +242,10 @@ fn lfm_find<K: Eq, V, r>(
                 let succ = unsafe { ptr_tag(next, 0usize) };
                 match prev.compare_exchange(cur, succ, AcqRel, Acquire) {
                     Ok(_) => {
-                        n.stamp.store(c.epoch.load(SeqCst), Relaxed);
+                        // A read-modify-write, not a load: every later advance continues its
+                        // release sequence, so a thread pinned at a later epoch acquires the
+                        // unlink before it walks.
+                        n.stamp.store(c.epoch.fetch_add(0u64, SeqCst), Relaxed);
                         loop {
                             let head = c.limbo.load(Relaxed);
                             n.limbo.store(head, Relaxed);

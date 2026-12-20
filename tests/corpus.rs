@@ -18,7 +18,8 @@
 //!   requires every path to end in that outcome (scheduler choices included).
 //!   `//~ OUTCOMES <o1 | o2 …>` requires the set of distinct outcomes over every explored path to
 //!   equal the listed set. `//~ IO-FAULTS <n>` gives the explores and runs of that case at most
-//!   `n` injected device faults per path (`Rare::IoFaults`).
+//!   `n` injected device faults per path (`Rare::IoFaults`), `//~ WEAK <n>` at most `n`
+//!   weak-memory deviations (`Rare::Weak`, `weir explore --weak`).
 //!
 //! Cases run in parallel on every core, each on a large stack under `catch_unwind`; a panic fails
 //! that case. Output is in file order.

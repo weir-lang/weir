@@ -299,10 +299,13 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 };
                 let q = self.temp(
                     MirTy::Ptr,
+                    // Wrapping, as Rust's `wrapping_add`: a step out of the block and back, or
+                    // of a null pointer, is defined (std/raw.weir `ptr_offset`).
                     Rvalue::PtrIndex {
                         ty: mt,
                         ptr: p,
                         index: i,
+                        inbounds: false,
                     },
                 );
                 Ok(Lowered::of(Some(q), pty))

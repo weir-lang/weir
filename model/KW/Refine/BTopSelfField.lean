@@ -3,7 +3,8 @@ The leaf `self.f` (slice B, round 3715): weir's `chkKind` of `.read l (.selfFiel
 `check₂`'s (`chk_selfField`). Weir types the field from the unit header (`placeTy`: `selfTy`, else
 the clause's fields), reports a field local `finally` no longer owns (W-Move), and moves a non-copy
 field out of `self` (`takeSelfField`: unowns its field local; a clause owns no field local and
-reports). The read has no abort point and changes nothing else.
+reports), ending the loans of its place first as a write does (a renewal, `RenewSt`; decision
+15421). The read has no abort point and changes nothing else.
 -/
 module
 
@@ -26,14 +27,15 @@ def SelfFieldTy (s : St) (f : String) (t : CTy) : Prop :=
     (s.ctx.selfTy = none ∧ ∃ cl fp, s.ctx.clause = some cl ∧ cl.fields.find? (·.name == f) = some fp ∧
       t = CTy.of fp.ty)
 
-/-- What a quiet `self.f` read leaves: the state, or the field local unowned (a non-copy field
-`finally` owned). -/
+/-- What a quiet `self.f` read leaves: the state, or a renewal of it (the loans of the field's
+place ended) with the field local unowned (a non-copy field `finally` owned). -/
 def SelfFieldPost (s : St) (f : String) (t : CTy) (i : Check.Info) (s' : St) : Prop :=
-  SelfFieldTy s f t ∧ i.ty = t ∧ i.origins = s.ctx.selfDeps.toList ∧
+  SelfFieldTy s f t ∧ i.ty = t ∧ i.origins = s'.ctx.selfDeps.toList ∧
     (∀ id, (s.ctx.selfFields.getD []).lookup f = some id → s.flow.get id = true) ∧
     ((Check.isCopy s.prog t = true ∧ s' = s) ∨
      (Check.isCopy s.prog t = false ∧ ∃ ws, s.ctx.selfFields = some ws ∧
-       ((∃ id, ws.lookup f = some id ∧ s' = { s with flow := s.flow.set id false }) ∨
+       ((∃ id s1, ws.lookup f = some id ∧ RenewSt s s1 ∧
+          s' = { s1 with flow := s1.flow.set id false }) ∨
         (ws.lookup f = none ∧ s' = s))))
 
 theorem noop_ownedPlace' (q : Place) : NoOp (Check.ownedPlace q) := by
@@ -83,7 +85,8 @@ theorem qs_placeTy_selfField {l : Nat} {f : String} {s : St} {P : CTy × Bool �
 set_option maxHeartbeats 4000000 in
 /-- Weir's `self.f` read, quiet. -/
 theorem qs_readSelfField {n l : Nat} {f : String} {s : St} (hm : s.mute = 0)
-    (hprog : Check.usesMut s.prog = false) :
+    (hprog : Check.usesMut s.prog = false)
+    (hk : ∀ q ∈ s.ctx.loans, (s.ctx.locals.getD q.1 default).kind = .loan) :
     QS (Check.chkKind (n + 1) (.read l (.selfField f))) s fun i s' =>
       ∃ t, SelfFieldPost s f t i s' := by
   simp only [Check.chkKind]
@@ -94,10 +97,13 @@ theorem qs_readSelfField {n l : Nat} {f : String} {s : St} (hm : s.mute = 0)
   intro _ _
   unfold Check.takeSelfField
   qs_walk
+  -- the move: the loans of the field's place end, a renewal
+  all_goals try (refine qs_mono (qs_endLoans_renew hk) fun _ s1 hr _ _ => ?_; qs_walk)
   all_goals refine ⟨t, hty, rfl, rfl, hown, ?_⟩
   all_goals first
     | exact .inl ⟨by simpa using ‹¬(!Check.isCopy s.prog (t, b).fst) = true›, rfl⟩
-    | exact .inr ⟨by simpa using ‹(!Check.isCopy s.prog (t, b).fst) = true›, _, ‹_›, .inl ⟨_, ‹_›, rfl⟩⟩
+    | exact .inr ⟨by simpa using ‹(!Check.isCopy s.prog (t, b).fst) = true›, _, ‹_›,
+        .inl ⟨_, _, ‹_›, ‹RenewSt s _›, rfl⟩⟩
     | exact .inr ⟨by simpa using ‹(!Check.isCopy s.prog (t, b).fst) = true›, _, ‹_›,
         .inr ⟨Option.eq_none_iff_forall_ne_some.mpr fun n hn => by simp_all, rfl⟩⟩
 
@@ -126,21 +132,26 @@ theorem selfField_ctl {p : Program} {s s' : St} {t : CTy} {x : String} {i : Chec
     (hw : WInv p s) (hids : SelfIds s) (h : SelfFieldPost s x t i s') :
     Ctl p s s' ∧ WInv p s' ∧ Keep ["self"] s s' ∧ StaleK s s' := by
   obtain ⟨-, -, -, -, hc⟩ := h
-  rcases hc with ⟨-, rfl⟩ | ⟨-, ws, hws, ⟨id, hid, rfl⟩ | ⟨-, rfl⟩⟩
+  rcases hc with ⟨-, rfl⟩ | ⟨-, ws, hws, ⟨id, s1, hid, hr, rfl⟩ | ⟨-, rfl⟩⟩
   · exact ⟨Ctl.refl p _, hw, Keep.refl _ _, StaleK.refl _⟩
   · obtain ⟨hsz, hb, hp, -⟩ := hids ws hws x id (lookup_mem hid)
-    exact ⟨Ctl.setFree hp, with_winv_setFree hw hp hsz,
-      Keep.mono (Keep.setFree hb) (fun _ h => nomatch h), StaleK.setFree s id⟩
+    obtain ⟨L, G, E, R, f1, rfl⟩ := hr.st
+    have hc1 := hr.ctl hw
+    exact ⟨hc1.trans (Ctl.setFree hp), with_winv_setFree (hr.winv hw) hp
+      (Nat.lt_of_lt_of_le hsz hr.ext.size),
+      Keep.trans (hr.keep hw) (Keep.mono (Keep.setFree hb) (fun _ h => nomatch h)) hc1 hw,
+      StaleK.trans (hr.stk hw) hc1 (StaleK.setFree _ id)⟩
   · exact ⟨Ctl.refl p _, hw, Keep.refl _ _, StaleK.refl _⟩
 
 /-- A quiet `self.f` read keeps the frame node owned, its field locals fresh. -/
-theorem selfField_fr {s s' : St} {t : CTy} {x : String} {i : Check.Info}
-    (hids : SelfIds s) (h : SelfFieldPost s x t i s') : FrLive s → FrLive s' := by
+theorem selfField_fr {p : Program} {s s' : St} {t : CTy} {x : String} {i : Check.Info}
+    (hw : WInv p s) (hids : SelfIds s) (h : SelfFieldPost s x t i s') : FrLive s → FrLive s' := by
   obtain ⟨-, -, -, -, hc⟩ := h
-  rcases hc with ⟨-, rfl⟩ | ⟨-, ws, hws, ⟨id, hid, rfl⟩ | ⟨-, rfl⟩⟩
+  rcases hc with ⟨-, rfl⟩ | ⟨-, ws, hws, ⟨id, s1, hid, hr, rfl⟩ | ⟨-, rfl⟩⟩
   · exact id
   · obtain ⟨-, -, -, hfr⟩ := hids ws hws x id (lookup_mem hid)
-    exact FrLive.set fun fr hf e => hfr (e ▸ hf)
+    obtain ⟨L, G, E, R, f1, rfl⟩ := hr.st
+    exact fun h0 => FrLive.set (fun fr hf e => hfr (e ▸ hf)) (hr.frLive hw h0)
   · exact id
 
 /-- Reading a field type at a home adds no error type (`CTy.atHome` only renames regions). -/
@@ -168,18 +179,19 @@ theorem ctlK_selfField' (l : Nat) (f : String) (s : St) (hw : WInv p s) (hids : 
     QS (Check.chkKind (n + 1) (.read l (.selfField f))) s fun _ s' => Ctl p s s' ∧ WInv p s' ∧
       Keep (W2.fv (.read l (.selfField f))) s s' ∧
       (asgs (.read l (.selfField f)) = [] → GuardsQ s → StaleK s s') :=
-  qs_mono (qs_readSelfField hw.mute (hw.prog ▸ hw.mutFree.prog)) fun _ _ ⟨_, h⟩ =>
+  qs_mono (qs_readSelfField hw.mute (hw.prog ▸ hw.mutFree.prog) hw.loanK) fun _ _ ⟨_, h⟩ =>
     let ⟨h1, h2, h3, h4⟩ := selfField_ctl hw hids h
     ⟨h1, h2, by rw [fv_selfField]; exact h3, fun _ _ => h4⟩
 
 theorem frK_selfField' (l : Nat) (f : String) (s : St) (hw : WInv p s) (hids : SelfIds s) :
     QS (Check.chkKind (n + 1) (.read l (.selfField f))) s fun _ s' => FrLive s → FrLive s' :=
-  qs_mono (qs_readSelfField hw.mute (hw.prog ▸ hw.mutFree.prog)) fun _ _ ⟨_, h⟩ => selfField_fr hids h
+  qs_mono (qs_readSelfField hw.mute (hw.prog ▸ hw.mutFree.prog) hw.loanK) fun _ _ ⟨_, h⟩ =>
+    selfField_fr hw hids h
 
 theorem goodK_selfField {C : W2.Cert} (l : Nat) (f : String) :
     GoodAt p C (Check.chkKind (n + 1)) (.read l (.selfField f)) := by
   intro s _ _ _ hw _ _ _ _
-  exact qs_mono (qs_readSelfField hw.mute (hw.prog ▸ hw.mutFree.prog)) fun i _ ⟨t, hty, hi, _⟩ => by
+  exact qs_mono (qs_readSelfField hw.mute (hw.prog ▸ hw.mutFree.prog) hw.loanK) fun i _ ⟨t, hty, hi, _⟩ => by
     rw [hi]; exact selfFieldTy_hasErr hty
 
 theorem nstK_selfField (l : Nat) (f : String) :
@@ -307,7 +319,8 @@ theorem sim_selfField {p : Program} {C : W2.Cert} {n l : Nat} {x : String} {s : 
     {cm : Int} {mk : List Bool} (hi : Inv p C s Γ cm mk) (hsf : SelfFacts p s Γ) :
     QS (Check.chkKind (n + 1) (.read l (.selfField x))) s fun i s' =>
       ∃ o, W2.chk p C Γ (.read l (.selfField x)) = some o ∧ Post p C s Γ cm mk o i s' := by
-  refine qs_mono (qs_readSelfField hi.mute (hi.winv.prog ▸ hi.winv.mutFree.prog)) fun i s' ⟨t, hty, hity, _, hown, hc⟩ => ?_
+  refine qs_mono (qs_readSelfField hi.mute (hi.winv.prog ▸ hi.winv.mutFree.prog) hi.winv.loanK)
+    fun i s' ⟨t, hty, hity, _, hown, hc⟩ => ?_
   rcases hty with ⟨ty, st, ft, amb, -, -, hft, -⟩ | ⟨-, cl, fp, hcl, hfp, rfl⟩
   · -- no struct declares fields (`DeclW3.bare`)
     exfalso
@@ -338,7 +351,7 @@ theorem sim_selfField {p : Program} {C : W2.Cert} {n l : Nat} {x : String} {s : 
       fun r hr => (nomatch hr), fun r hr => (nomatch hr), fun r hr => (nomatch hr),
       fun r hr => (nomatch hr), fun r hr => (nomatch hr), fun r hr => (nomatch hr),
       fun r hr => (nomatch hr), fun r hr => (nomatch hr), fun r hr => (nomatch hr)⟩
-  rcases hc with ⟨hcp, rfl⟩ | ⟨hcp, ws, hws, ⟨id, hid, rfl⟩ | ⟨hnone, -⟩⟩
+  rcases hc with ⟨hcp, rfl⟩ | ⟨hcp, ws, hws, ⟨id, s1, hid, hr, rfl⟩ | ⟨hnone, -⟩⟩
   · -- a copy field, read in place
     have hc2 : W2.copyTy p fp.ty = true := by rw [hcopy]; exact hcp
     have hfo : W2.fieldOwned own x = true := by
@@ -366,9 +379,15 @@ theorem sim_selfField {p : Program} {C : W2.Cert} {n l : Nat} {x : String} {s : 
       subst hbt
       refine ⟨⟨fp.ty, W2.Ctx.setField Γ x false, [], []⟩, by simp [W2.chk, hfind, hft, hc2, hb], ?_⟩
       obtain ⟨hsz, hbd, hp, -⟩ := hsf.ids ws hws x id (lookup_mem hid)
-      have h1 : CorrN p s (s.flow.set id false) (Guarded s) (DeadH p s s.flow)
+      -- the move's renewal first: `Corr` across it (`renew_corr`), the state's shape kept
+      have hcr := renew_corr hi.winv hr (fun j hj => hi.winv.bindSz j hj) hi.corr
+      have hc1 := hr.ctl hi.winv
+      have hw1 := hr.winv hi.winv
+      have hsf1 : s1.ctx.selfFields = s.ctx.selfFields := by rw [hr.ctx_eq]
+      have hp1 : id ∉ s1.ctx.pending := by rw [hr.ctx_eq]; exact hp
+      have h1 : CorrN p s1 (s1.flow.set id false) (Guarded s) (DeadH p s1 s1.flow)
           (nuOf (binds s.ctx) Γ) cm (binds s.ctx) Γ mk :=
-        corr_flow_other hi.corr
+        corr_flow_other hcr
           (fun j hj => by
             rw [Flow.get_set]
             split
@@ -377,14 +396,17 @@ theorem sim_selfField {p : Program} {C : W2.Cert} {n l : Nat} {x : String} {s : 
           (fun _ _ _ h => h) (fun _ _ h => SelfRel.unset id h)
       have h2 := CorrN.setField (x := x)
         (fun ws' hw' j hj => by
-          rw [hws] at hw'; cases hw'; rw [hid] at hj; cases hj
+          rw [hsf1, hws] at hw'; cases hw'; rw [hid] at hj; cases hj
           simp [Flow.get_set]) h1
-      have h4 := corr_ctx (s := s) (s' := { s with flow := s.flow.set id false }) rfl rfl rfl
-        (CorrN.X_mono (X' := fun i => Ex [] { s with flow := s.flow.set id false } (s.flow.set id false) i ∨
-          DeadH p { s with flow := s.flow.set id false } (s.flow.set id false) i)
+      have h4 := corr_ctx (s := s1) (s' := { s1 with flow := s1.flow.set id false }) rfl rfl rfl
+        (CorrN.X_mono (X' := fun i => Ex [] { s1 with flow := s1.flow.set id false } (s1.flow.set id false) i ∨
+          DeadH p { s1 with flow := s1.flow.set id false } (s1.flow.set id false) i)
           (fun _ d => Or.inr (DeadH.set_false d id)) h2)
       rw [← nuOf_names (binds s.ctx) (setField_names Γ x false)] at h4
-      exact post _ _ (Ctl.setFree hp) (with_winv_setFree hi.winv hp hsz) h4 hi.live
+      have hc' := hc1.trans (Ctl.setFree hp1)
+      exact post _ _ hc' (with_winv_setFree hw1 hp1 (Nat.lt_of_lt_of_le hsz hr.ext.size))
+        (corr_G (fun j ⟨g, hg, h⟩ => ⟨g, by rw [hc'.guards] at hg; exact hg, h⟩) h4)
+        (hr.dead.trans hi.live)
   · -- every non-copy field has a field local in `finally` (`SelfOwn`); a clause owns none
     exfalso
     cases own with

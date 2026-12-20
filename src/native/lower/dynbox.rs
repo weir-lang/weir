@@ -300,6 +300,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         span: Span,
     ) -> ExprRes {
         let ExprKind::Closure {
+            rparams,
             caps: clos_caps,
             params,
             ret,
@@ -319,10 +320,13 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             limit: None,
             portable: false,
         };
+        // A position of a region the maker holds a pool of, or of one the literal binds per call
+        // (`for<s: region>`), whose pool the call passes there (decision 15356).
         let regions = dyn_regions(&fty);
         let pools = (regions.iter())
-            .map(|r| self.pool_places.contains_key(r).then(|| r.clone()))
+            .map(|r| (self.pool_places.contains_key(r) || rparams.contains(r)).then(|| r.clone()))
             .collect();
+        let (param_tys, ret_ty) = (fty.params.clone(), fty.ret.clone());
         let ty = Ty::Dyn(reg.clone(), mutability, holds, Box::new(fty));
         let pts: Vec<Ty> = params.iter().map(|p| p.ty.clone()).collect();
         let key = self.dyn_key(clos_caps, regions.len(), &pts, ret, span)?;
@@ -373,7 +377,8 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             caps,
             clos_caps,
             params,
-            ret,
+            param_tys,
+            ret: ret_ty,
             body,
             span,
             ty_subst: self.ty_subst.clone(),

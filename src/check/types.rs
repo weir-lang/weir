@@ -35,6 +35,20 @@ pub(super) fn note_literal(lits: &mut Literals, e: &Expr, ty: &Ty) {
             }
             None
         }
+        // A `ptr_offset` or `ptr_tag` call: its pointee, whose slots a run steps a pointer with
+        // no provenance by, and whose alignment frees a foreign pointer's mark bits, as native
+        // code does (decision 15355).
+        ExprKind::Call { ref callee, .. }
+            if matches!(
+                Builtin::from_name(callee),
+                Some(Builtin::Raw(RawOp::PtrOffset | RawOp::PtrTag))
+            ) =>
+        {
+            if let Ty::Ptr(_, t) = ty {
+                lits.elems.insert(e.id, (**t).clone());
+            }
+            None
+        }
         _ => None,
     };
 }

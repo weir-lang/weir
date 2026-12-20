@@ -1,4 +1,4 @@
-// As outside-with-body-struct-closure-outside, the body moving the pool into a nested `with`'s state.
+// As with-body-struct-closure-outside, the body moving the pool into a nested `with`'s state.
 struct N: forget copy { v: Int }
 fn grow<r: region>(p: Pool[r; N]) -> Pool[r; N] { for i in 0..100 { let h = gen_new(p, N { v: i }); }; p }
 effect Mk<T> { tail op mk(v: Int) -> T; }

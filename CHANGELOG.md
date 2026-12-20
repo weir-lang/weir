@@ -10,6 +10,8 @@ The first public release.
 
 ### Added
 
+- **Weak-memory exploration.** `weir explore --weak <n>` (and `weir run`/`weir test --weak <n>`) lets up to `n` atomic loads read a store their thread does not know was overwritten, and stores and read-modify-writes take an earlier place in their cell's order, as the C++ memory model (RC11) allows; a found path replays with `weir run --coins`. It found a use-after-free in `std::lockfree`'s epoch pinning, now fixed. Off by default.
+- **Checking on several threads.** `weir check`, and every command that checks, runs a large program's instance checks on the cpus the process may use, with the same output at any thread count; `WEIR_CHECK_THREADS=1` checks on one thread. The self-hosted front end checks in under half the wall time.
 - `option ?? fallback` evaluates its right side only for `None`. Unlike a closure, the fallback can return from the enclosing function. Use `(nested?)?` for two successive propagations.
 - Struct fields can have constant defaults, as in `struct Options { retries: usize = 3 }`. `Options {}` uses the default and `Options { retries: 1 }` overrides it.
 - A borrowed buffer can supply a slice like a borrowed array. Where a function asks for `&[T]` or `&mut [T]`, write `&buf` or `&mut buf` for all its initialized elements.
@@ -99,6 +101,9 @@ The first public release.
 
 ### Changed
 
+- `weir check` refuses a recursion that installs a forwarding handler over its own capability around its recursive call and hands it on (W-Type), which `weir build` refused before; install the forwarding handler once outside the recursion.
+- `weir check` refuses storing a short-lived borrow into a `Mutex`, an operation's lent handler state, or a struct's shared field behind an `&mut`, by every route the reviews found, where it accepted some before (see Fixed); a few sound programs near those routes are refused too (docs/roadmap.md, "Checker precision").
+- The checker does about a third fewer instructions on large programs (memoised shape, borrow-position and cell answers; SHA-256 through the CPU's SHA extensions where present).
 - Borrow conflicts now identify the method call that borrowed the receiver and the conflicting call as written, including indexed receivers. The primary error stays at the later use.
 
 - `f"…"` now borrows its inputs instead of allocating a `String`. Write `println(f"{n}")` instead of `println(&f"{n}")`. To keep a snapshot, return owned text or trace a formatted message, use `String::from_fmt(f"{n}")` with `Alloc`; `event` accepts the resulting string's bytes as a single trace entry.
@@ -166,6 +171,10 @@ The first public release.
 
 ### Fixed
 
+- Soundness: six program shapes the checker accepted and a monitor caught at run time are refused: borrows stored into a `Mutex` through a copied or callee-made `&Mutex`, an `Rc` cell, a generic locking callee or a tracked arena; a data race through a handler state's `&Mutex` re-pointed after its `with`; a handler operation's reborrow of its state's `&mut`; a stored borrow taken through a shared borrow of an `&mut` field; and a borrow into a field a `finally` moves out.
+- `std::lockfree::LockFreeMap` could free a node a pinned reader still followed when the epoch advanced twice around a pin; the pin now re-checks the epoch.
+- `weir build` builds programs it refused: a `with` body moving a pool a closure made before it reads, a boxed closure naming a local pool's region (also through a per-call region binder), a destructor needing two allocators for different regions, impls nested hundreds of instances deep, and a function installing a suspending handler beside a closure that calls the function, when the body does not call it.
+- `weir run` and native code agree on `ptr_offset`: backward steps wrap in both, a stepped null pointer is no longer poison natively, and a pointer made from an address keeps the alignment its address implies.
 - **A write through an `&mut` a call handed back out of a local's slot ends the borrows made through it**, a soundness fix. With `let u = pick(&mut m)` (`fn pick(b: &mut &mut Int) -> &mut Int { *b }`) or `let u = *it.next().unwrap()` over `[m].iter_mut()`, a struct holding `u` beside `&*u`, written through `u` directly or by a function handed the struct whole, was accepted and read the new value; it is now refused (R-Loan), as Rust refuses it. So is an `&mut [Option<&T>]` taken out of a returned tuple and stored into by index past what it borrows.
 - **On AArch64 Linux, a linked extern's narrow result is masked by the caller**, a miscompile fix. `extern "C" fn f(x: u32) -> u8 … link "f"` was declared `zeroext`, which told LLVM the C callee had cleared the register's upper bits; AAPCS64 does not promise that, and clang there compiles `return (uint8_t)x;` as a bare `ret`, so `from<u8, Int>(f(511))` read 511 at `-O`. Results of `u8`, `i8`, `u16`, `i16` and `Bool` are now declared without the extension there; arguments, x86-64 and Apple arm64 are unchanged.
 - The Core W parser read `a < (b > c)` as the start of a type argument list closing inside the parentheses ("expected type"); a `<` list now never closes inside a parenthesis or bracket it opened, so the comparison parses.

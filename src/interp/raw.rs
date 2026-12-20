@@ -403,7 +403,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 }))
             }
             // Mark bits (R-Provenance clause 3): the pointer keeps its allocation and slot, and
-            // `t` must fit in the low bits its slots' alignment leaves zero, else `raw`.
+            // `t` must fit in the low bits its slots' alignment leaves zero, else `raw`. A
+            // foreign pointer (one made from an address, or a null one stepped) has those of
+            // its pointee's alignment its address leaves zero, as natively (the pointee the
+            // check recorded, `Index::array_elem`; none known, none).
             RawOp::PtrTag => {
                 let t = raw_index(vals.pop(), name)?;
                 let past = ptr_past(vals.last());
@@ -411,7 +414,13 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 let (alloc, index, _) = ptr_parts(vals.pop(), name)?;
                 let align = match alloc {
                     NO_ALLOC => index,
-                    FOREIGN_ALLOC => 1,
+                    FOREIGN_ALLOC => {
+                        let pointee = (targs.first().map(|(t, _)| t))
+                            .or_else(|| self.point.and_then(|e| self.idx.array_elem(e)));
+                        let of_ty = pointee.map_or(1, |t| self.ty_layout(&subst_ty_env(t, &env)).1);
+                        let of_addr = 1usize.checked_shl(index.trailing_zeros());
+                        of_ty.min(of_addr.unwrap_or(0))
+                    }
                     _ => self.raw[alloc].align,
                 };
                 if t >= align {
@@ -590,10 +599,28 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 let past = ptr_past(p.as_ref());
                 let via = ptr_via(p.as_ref(), 0);
                 let (alloc, index, tag) = ptr_parts(p, name)?;
-                let index = if alloc == NO_ALLOC {
-                    index
-                } else {
-                    index.saturating_add(by)
+                // Wrapping, as Rust's `wrapping_add` and native code's `getelementptr` without
+                // `inbounds` step (decisions 12691, 15355): an offset of `0 -% d` steps `d`
+                // slots back, a step outside the allocation and back is defined, and a step
+                // outside it is met by the access that uses it. A pointer with no provenance
+                // (null, or made from an address) steps its address by whole slots of `T` (the
+                // pointee the check recorded, `Index::array_elem`), so a null pointer stepped
+                // is not null and one stepped back to address 0 is; an unchecked run, knowing
+                // no `T`, keeps a null pointer and steps an address by bytes.
+                let pointee = (targs.first().map(|(t, _)| t))
+                    .or_else(|| self.point.and_then(|e| self.idx.array_elem(e)));
+                let (alloc, index) = match (alloc, pointee) {
+                    (NO_ALLOC | FOREIGN_ALLOC, Some(t)) => {
+                        let (size, align) = self.ty_layout(&subst_ty_env(t, &env));
+                        let addr = if alloc == NO_ALLOC { 0 } else { index };
+                        let stride = size.next_multiple_of(align.max(1));
+                        match addr.wrapping_add(by.wrapping_mul(stride)) {
+                            0 => (NO_ALLOC, align.max(1)),
+                            a => (FOREIGN_ALLOC, a),
+                        }
+                    }
+                    (NO_ALLOC, None) => (alloc, index),
+                    _ => (alloc, index.wrapping_add(by)),
                 };
                 Ok(Mode::Ret(Value::Ptr {
                     alloc,

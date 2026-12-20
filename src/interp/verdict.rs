@@ -380,10 +380,13 @@ pub enum Rare {
     /// `sys_try`s that answer `None` for an enabled op, as a kernel answers `EAGAIN` on a full
     /// send buffer (`Choice::WouldBlock`).
     WouldBlock,
+    /// Weak-memory deviations: an atomic load reading a store older than the latest
+    /// (`Choice::StaleRead`), a store placed before a later one (`Choice::StoreOrder`).
+    Weak,
 }
 
 impl Rare {
-    const N: usize = Rare::WouldBlock as usize + 1;
+    const N: usize = Rare::Weak as usize + 1;
 }
 
 #[derive(Clone, Copy, Debug)]

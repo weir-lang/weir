@@ -35,7 +35,6 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             terminal: false,
         });
         let res = self.lower_block(body, Some(&ret))?;
-        self.refuse_outer_move(body.span, "a binding")?;
         let ret_reach = self.ret_exit.as_ref().is_some_and(|r| r.reach);
         match res {
             Some(op) => {
@@ -1045,7 +1044,6 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     }
                     let lid = self.temp_local(mty, Rvalue::Use(op));
                     self.bind_var(name, lid, var_ty, rid, clos);
-                    self.refuse_outer_move(init.span, &format!("`{name}`"))?;
                 }
                 Stmt::Expr(e) => {
                     let Lowered { op, ty, .. } = self.lower_expr_full(e, None)?;
@@ -1730,7 +1728,6 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                                     .unwrap_or_else(|| self.fresh_region(bname))
                             });
                             self.bind_var(bname, blid, ft, rid, None);
-                            self.refuse_outer_move(a.body.span, &format!("`{bname}`"))?;
                         }
                     }
                 }

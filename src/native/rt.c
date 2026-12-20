@@ -7463,7 +7463,8 @@ static int coins_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c 
 
 // Appends a `--coins` path (`7,13`: the increasing indices of its `true` answers, or `(none)`)
 // to the answers, as `coins::CoinPath::parse` reads one; anything else exits 2, and so does a
-// pause of a world's task (`p0`, systems.md §21.17), which only the interpreter can make.
+// pause of a world's task (`p0`, systems.md §21.17) or a weak-memory choice (`w0`, core.md §4),
+// which only the interpreter can make.
 static void parse_coins(const char *s) {
     while (coins_space(*s)) s++;
     if (strncmp(s, "(none)", 6) == 0) {
@@ -7482,6 +7483,16 @@ static void parse_coins(const char *s) {
                     "weir: `--coins` item `%.*s` pauses a world's task after an atomic operation, "
                     "which only the interpreter replays (`weir run --coins`): natively a task runs "
                     "on between its suspensions\n",
+                    len, item);
+            exit(2);
+        }
+        if (*s == 'w' && s[1] >= '0' && s[1] <= '9') {
+            int len = (int)strcspn(item, ",");
+            while (len > 0 && coins_space(item[len - 1])) len--;
+            fprintf(stderr,
+                    "weir: `--coins` item `%.*s` is a weak-memory choice, which store an atomic "
+                    "load reads or where a store goes, which only the interpreter replays (`weir "
+                    "run --coins`): natively the hardware makes it\n",
                     len, item);
             exit(2);
         }

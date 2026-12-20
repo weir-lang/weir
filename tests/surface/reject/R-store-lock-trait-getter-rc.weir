@@ -1,0 +1,22 @@
+// surface-only R-store-lock-trait-getter-rc ❌ R-Escape: as R-store-lock-trait-getter-generic through an `Rc` clone held in a generic struct: the clone carries the holder among its origins, so the cell's other handle `c` holds the borrow (decision 15315; hole 14888)
+//~ ERROR R-Escape @15
+//~ ERROR R-Store @15
+//~ UNCHECKED violation borrow-liveness
+fn put(m: &Mutex<Option<&Int>>, v: &Int) with Lock { m.with_lock(|o| { *o = Some(v); }); }
+trait Locker { fn lm(&self) -> &Mutex<Option<&Int>>; }
+impl Locker for Rc<Mutex<Option<&Int>>> { fn lm(&self) -> &Mutex<Option<&Int>> { &**self } }
+struct W<T> { t: T, k: Int }
+fn gp<T: Locker>(w: &W<T>, v: &Int) with Lock { put(w.t.lm(), v); }
+fn main() -> Int with Alloc, Lock {
+    let c: Rc<Mutex<Option<&Int>>> = rc(mutex(None));
+    {
+        let x = 5;
+        let w = W { t: rc_clone(&c), k: 1 };
+        gp(&w, &x);
+        destroy w;
+    }
+    let _y = 9;
+    let v = c.with_lock(|o| match *o { Some(r) => *r, None => 0 });
+    destroy c;
+    v
+}

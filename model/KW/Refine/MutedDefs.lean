@@ -1500,6 +1500,9 @@ mut_register mut_opDepsOf
 theorem mut_lentStorage (a) : PS p md (lentStorage a) fun _ => True := by
   unfold lentStorage; mut_tac
 mut_register mut_lentStorage
+theorem mut_storeIntoLent (cs ts oss l) : PS p md (storeIntoLent cs ts oss l) fun _ => True := by
+  unfold storeIntoLent; mut_tac
+mut_register mut_storeIntoLent
 theorem mut_writeBack (ts hs oss ls hd ex l) : PS p md (writeBack ts hs oss ls hd ex l) fun _ => True := by
   unfold writeBack; mut_tac
 mut_register mut_writeBack

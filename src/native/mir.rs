@@ -948,11 +948,15 @@ pub enum Rvalue {
         ty: MirTy,
         count: Operand,
     },
-    /// The address of element `index` of an array of `ty` starting at `ptr`.
+    /// The address of element `index` of an array of `ty` starting at `ptr`: with `inbounds`,
+    /// one lowering knows lies in the array or one past it (a bounds-checked element), else a
+    /// wrapping step that may leave the object and come back (`ptr_offset`, Rust's
+    /// `wrapping_add`), never LLVM's poison.
     PtrIndex {
         ty: MirTy,
         ptr: Operand,
         index: Operand,
+        inbounds: bool,
     },
     /// Load a value of the given type from a pointer (unaligned).
     PtrLoad(MirTy, Operand),

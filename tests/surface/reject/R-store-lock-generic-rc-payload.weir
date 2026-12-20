@@ -1,0 +1,21 @@
+// surface-only R-store-lock-generic-rc-payload ❌ R-Store, R-Escape: R-store-lock-generic-ref-payload through an `Rc<T>` handed by value and handed back: the payload may lie in the `Rc` cell, which takes no borrow
+// A lock's payload past an `Rc` whose payload type is a type parameter may lie in its cell (R-Store clause 2; `check_with_lock`; decision 15315), and the caller's cell holds the borrow of `x` past its block. Borrow-liveness monitor.
+//~ ERROR R-Escape @15
+//~ ERROR R-Store @10
+//~ UNCHECKED violation borrow-liveness
+struct Leaf: destruct { d: u8 } drop { event("leaf") }
+struct Node: destruct { peer: Option<&Leaf> } drop { if let Some(l) = self.peer { if l.d == 1u8 { event("one") } else { event("other") } } }
+trait Lk { fn lm(&self) -> &Mutex<Option<&Int>>; }
+impl Lk for Mutex<Option<&Int>> { fn lm(&self) -> &Mutex<Option<&Int>> { self } }
+fn gq<T: Lk>(c: Rc<T>, l: &Int) -> Rc<T> with Lock { (*c).lm().with_lock(|p| { *p = Some(l); }); c }
+fn main() -> Int with Alloc, Free, Lock {
+    let c = rc(mutex(None));
+    {
+        let x = 5;
+        c = gq(c, &x);
+    }
+    let _y = 9;
+    let v = c.with_lock(|o| match *o { Some(r) => *r, None => 0 });
+    destroy c;
+    v
+}

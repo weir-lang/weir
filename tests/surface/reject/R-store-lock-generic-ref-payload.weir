@@ -1,0 +1,16 @@
+// surface-only R-store-lock-generic-ref-payload ❌ R-Store: generic code locks, through a trait getter, the mutex behind a `Ref<T>` it is handed and stores a borrow of a parameter in it; `T` opens the handle's payload, which may hold the mutex
+// A lock's payload past a handle whose payload type is a type parameter lies in that handle's region storage (R-Store clause 3; `check_with_lock`; decision 15315), and a borrow stored in a region whose owner is not bound here cannot be confined. Object-liveness monitor.
+//~ ERROR R-Store @9
+//~ UNCHECKED violation object-liveness
+struct Leaf: destruct { d: u8 } drop { event("leaf") }
+struct Node: destruct { peer: Option<&Leaf> } drop { if let Some(l) = self.peer { if l.d == 1u8 { event("one") } else { event("other") } } }
+trait Lk { fn lm(&self) -> &Mutex<Node>; }
+impl Lk for Mutex<Node> { fn lm(&self) -> &Mutex<Node> { self } }
+fn gq<T: Lk>(o: Ref<T>, l: &Leaf) with Lock { (*o).lm().with_lock(|p| { p.peer = Some(l); }) }
+fn main() with Alloc, Lock {
+    let t = tracked_arena();
+    let o = alloc_ref(t, mutex(Node { peer: None }));
+    let b = alloc_ref(t, Leaf { d: 1u8 });
+    gq(o, &*b);
+    destroy t
+}

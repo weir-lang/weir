@@ -49,9 +49,9 @@ fn programs(root: &Path) -> Vec<Program> {
     let mut out = Vec::new();
     let mut add = |f: PathBuf, accept: bool, paths: usize| {
         let src = std::fs::read_to_string(&f).expect("read program");
-        let io_faults = match common::annotations(&src, accept) {
-            Ok(common::Expect::Accept(run)) => run.io_faults,
-            Ok(common::Expect::Reject { io_faults, .. }) => io_faults,
+        let (io_faults, weak) = match common::annotations(&src, accept) {
+            Ok(common::Expect::Accept(run)) => (run.io_faults, run.weak),
+            Ok(common::Expect::Reject { io_faults, .. }) => (io_faults, None),
             _ => return,
         };
         let limits = match accept {
@@ -65,7 +65,8 @@ fn programs(root: &Path) -> Vec<Program> {
         out.push(Program {
             path: f,
             checked: accept,
-            limits: limits.with(Rare::IoFaults, io_faults.unwrap_or(0)),
+            limits: (limits.with(Rare::IoFaults, io_faults.unwrap_or(0)))
+                .with(Rare::Weak, weak.unwrap_or(0)),
             paths,
         });
     };

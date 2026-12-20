@@ -45,6 +45,7 @@ use common::incremental::{Shown, same};
 use common::{OutputWithin, Scratch};
 use weir::Analysis;
 use weir::cli::testing::{self, Placement};
+use weir::coins::Space;
 use weir::conform::Walk;
 use weir::diagnostics::Layout;
 use weir::doc::{self, doctest::DocTest, doctest::footer, doctest::same_output};
@@ -1129,11 +1130,15 @@ fn searched_pause_finds_a_lost_update() {
         let failed = explore(entry)
             .failed
             .unwrap_or_else(|| panic!("{entry}: found"));
-        let arms: Vec<(bool, &str, &str)> = (failed.explained.arms.iter())
-            .map(|d| (d.pause, d.kind.as_str(), d.did.as_str()))
+        let arms: Vec<(Space, &str, &str)> = (failed.explained.arms.iter())
+            .map(|d| (d.space, d.kind.as_str(), d.did.as_str()))
             .collect();
         let did = format!("the other ready tasks ran after this {after}");
-        assert_eq!(arms, vec![(true, "preempt", did.as_str())], "{entry}");
+        assert_eq!(
+            arms,
+            vec![(Space::Pauses, "preempt", did.as_str())],
+            "{entry}"
+        );
         assert!(
             failed.coins.pauses.contains(&true),
             "{entry}: {}",

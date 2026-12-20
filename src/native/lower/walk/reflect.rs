@@ -3,14 +3,16 @@
 //! the by-borrow variant `match` a tag test, a reflected literal one copy of its field
 //! expression per field, and `comptime match` a tag switch.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::*;
 use crate::check::{CanonCap, ReflVariant};
 use crate::syntax::{FieldClause, LoopDomain, ReflectQuery};
 
-/// How deep `canon` resolution may nest trait capabilities in one installation.
-const CANON_DEPTH: u32 = 64;
+/// The canonical instances one installation has made, by effect and arguments: a requirement
+/// its trait capabilities name twice is one frame, as the checker resolves it once (`Fuel`).
+type CanonMade = HashMap<(String, Vec<Ty>), (CapId, Operand)>;
 
 impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     fn refl(&self, name: &str, span: Span) -> Res<ReflBind> {
@@ -41,7 +43,8 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         let row = (caps.iter())
             .map(|c| self.resolve_cap_arg(c))
             .collect::<Res<Vec<_>>>()?;
-        let (cid, ptr) = self.canon_instance(effect, &args, &row, span, 0)?;
+        let made = &mut CanonMade::new();
+        let (cid, ptr) = self.canon_instance(effect, &args, (&row, made), span)?;
         self.cap_scopes.push(Vec::new());
         self.bind_cap(cap, cid, ptr, false);
         let res = self.lower_block_typed(body, expected);
@@ -50,21 +53,21 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     }
 
     /// The canonical instance of `effect<args>`: its frame, holding its row capabilities from
-    /// `row` and, recursively, the canonical instances its trait capabilities name.
+    /// `row` and, recursively, the canonical instances its trait capabilities name, each made
+    /// once (`made`). Its recursion ends: the checker resolved the whole chain within
+    /// `CANON_LIMIT` type constructors (R-Canon clause 13), each nesting spending one at least
+    /// (decision 15351).
     fn canon_instance(
         &mut self,
         effect: &str,
         args: &[Ty],
-        row: &[(CapId, Operand)],
+        (row, made): (&[(CapId, Operand)], &mut CanonMade),
         span: Span,
-        depth: u32,
     ) -> Res<(CapId, Operand)> {
         let eff = || crate::syntax::fmt_effect(effect, args);
-        if depth > CANON_DEPTH {
-            return Err(outside(
-                format_args!("`canon {}` nested too deep", eff()),
-                span,
-            ));
+        let key = (effect.to_string(), args.to_vec());
+        if let Some(found) = made.get(&key) {
+            return Ok(found.clone());
         }
         let res = (self.cx.idx.canon_resolve(effect, args))
             .ok_or_else(|| outside(format_args!("no `canon {}` resolves", eff()), span))?;
@@ -103,7 +106,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                         outside(format_args!("`canon {}` without `{e}`", eff()), span)
                     })?
                 }
-                CanonCap::Trait(e, a) => self.canon_instance(&e, &a, row, span, depth + 1)?,
+                CanonCap::Trait(e, a) => self.canon_instance(&e, &a, (row, made), span)?,
             };
             cap_ids.push(cid);
             cap_ptrs.push(ptr);
@@ -145,8 +148,12 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             shielded: Vec::new(),
             isa: 0,
         };
-        let ptr = Operand::local(frame_ptr, MirTy::Ptr);
-        Ok((CapId::User(self.cx.intern(inst)), ptr))
+        let found = (
+            CapId::User(self.cx.intern(inst)),
+            Operand::local(frame_ptr, MirTy::Ptr),
+        );
+        made.insert(key, found.clone());
+        Ok(found)
     }
 
     /// `comptime for var in domain { body }` (W-FieldLoop), unrolled: one copy of `body` per

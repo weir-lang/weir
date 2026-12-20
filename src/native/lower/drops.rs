@@ -354,28 +354,20 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 cap_ops.push(op);
             }
         }
-        // What its fields' glue performs, as the destroy site resolves it: the explicit
-        // capabilities, then the ones in scope, one per effect whether or not a `drop` block
-        // capability has it (`struct_glue_body` puts those behind these).
-        let mut extra_caps: Vec<CapId> = Vec::new();
-        let served = |c: &CapId, eff: &EffectKey| *c.effect() == *eff;
-        for (cid, op) in explicit_caps.into_iter().flatten() {
-            let eff = cid.effect();
-            if !extra_caps.iter().any(|c| served(c, &eff)) {
-                extra_caps.push(cid.clone());
-                call_args.push(op.clone());
+        // What its fields' glue performs, as the destroy site resolves it (`struct_glue_body`
+        // puts the `drop` block's capabilities behind these): one per effect and region a
+        // field's `drop` block names, then one per effect that names none, an explicit one
+        // first (`site_drop_cap`), each moved last when met again, so a lookup in the glue
+        // naming no region finds the innermost the site would (decision 7297).
+        let mut extra: Vec<(CapId, Operand)> = Vec::new();
+        for key in self.drop_cap_keys(&ty, false) {
+            if let Some(found) = self.site_drop_cap(&key, explicit_caps) {
+                extra.retain(|(c, _)| *c != found.0);
+                extra.push(found);
             }
         }
-        let mut nested = Vec::new();
-        self.collect_drop_effects(&ty, false, &mut nested, &mut HashSet::new());
-        for eff in nested {
-            if !extra_caps.iter().any(|c| served(c, &eff))
-                && let Some(cb) = self.lookup_cap_by_effect(&eff)
-            {
-                extra_caps.push(cb.id);
-                call_args.push(cb.ptr);
-            }
-        }
+        let extra_caps: Vec<CapId> = extra.iter().map(|(c, _)| c.clone()).collect();
+        call_args.extend(extra.into_iter().map(|(_, op)| op));
         call_args.extend(cap_ops);
 
         let mut frees = Frees::new();
@@ -426,9 +418,8 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     }
 
     /// The refusal of a glue capability of `want` for a `ty` value destroyed at `span`, which
-    /// none here serves (`serves` the region it must). Where one of `want` serves another
-    /// region, the destruction needs two of one effect, which glue does not take (decision
-    /// 7297): its parts destroyed one by one, each naming its own, build.
+    /// none here serves (`serves` the region it must), where one of `want` may serve another:
+    /// its parts destroyed one by one, each naming its own, build.
     fn no_glue_cap(
         &self,
         want: &EffectKey,
@@ -444,22 +435,64 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         {
             _ = write!(
                 what,
-                ": the one here serves `{o}`, not `{r}`, and drop glue takes one capability \
-                 of an effect; destroy the value's parts one by one, naming the capability \
-                 each needs (`destroy[c] x`)"
+                ": the one here serves `{o}`, not `{r}`; destroy the value's parts one by one, \
+                 naming the capability each needs (`destroy[c] x`)"
             );
         }
         outside(what, span)
     }
 
-    /// The effects whose capabilities the glue of `ty` performs, in first-use order: with
-    /// `own`, a struct's `drop` block's, then what its fields' glue performs.
+    /// The capability glue parameter of effect `eff` serving `region` takes here, as
+    /// `lookup_glue_cap` resolves one naming a region.
+    fn lookup_served_cap(&self, eff: &EffectKey, region: &str) -> Option<(CapId, Operand)> {
+        if *eff == EffectKey::Root(RootEffect::Free) {
+            return self.lookup_glue_free(region);
+        }
+        (self.cap_scopes.iter().rev().flat_map(|s| s.iter().rev()))
+            .find(|(_, b)| *b.id.effect() == *eff && b.id.region().as_deref() == Some(region))
+            .map(|(_, b)| (b.id.clone(), b.reached().ptr.clone()))
+    }
+
+    /// What `collect_drop_effects` gives for `ty`, those naming a region first: a capability
+    /// bound later is the innermost a lookup naming none finds in the glue.
+    fn drop_cap_keys(&self, ty: &Ty, own: bool) -> Vec<(EffectKey, Option<String>)> {
+        let mut keys = Vec::new();
+        self.collect_drop_effects(ty, own, &mut keys, &mut HashSet::new());
+        keys.sort_by_key(|(_, r)| r.is_none());
+        keys
+    }
+
+    /// The capability a glue key of `collect_drop_effects` takes at this destroy site: an
+    /// explicit `destroy[caps]` one of its effect serving its region wins, then the one in
+    /// scope serving its region, then the innermost of its effect (with which a glue naming a
+    /// region refuses, `no_glue_cap`).
+    fn site_drop_cap(
+        &self,
+        (eff, served): &(EffectKey, Option<String>),
+        explicit_caps: Option<&[(CapId, Operand)]>,
+    ) -> Option<(CapId, Operand)> {
+        let explicit = (explicit_caps.into_iter().flatten()).find(|(c, _)| {
+            c.effect().is_one_of(self.cx.idx, eff)
+                && (served.as_deref()).is_none_or(|r| c.region().as_deref() == Some(r))
+        });
+        match explicit {
+            Some(found) => Some(found.clone()),
+            None => (served.as_deref())
+                .and_then(|r| self.lookup_served_cap(eff, r))
+                .or_else(|| self.lookup_cap_by_effect(eff).map(|b| (b.id, b.ptr))),
+        }
+    }
+
+    /// The effects whose capabilities the glue of `ty` performs, in first-use order, each with
+    /// the region the `drop` block's capability serves when it names one (`glue_region`): with
+    /// `own`, a struct's `drop` block's, then what its fields' glue performs. One value's glue
+    /// can need two of an effect serving different regions (decision 7297).
     fn collect_drop_effects(
         &self,
         ty: &Ty,
         own: bool,
-        out: &mut Vec<EffectKey>,
-        seen: &mut HashSet<(String, Vec<Ty>)>,
+        out: &mut Vec<(EffectKey, Option<String>)>,
+        seen: &mut HashSet<Ty>,
     ) {
         match ty {
             Ty::Boxed(_, inner) | Ty::Mutex(inner) | Ty::Rc(_, _, inner) | Ty::Array(_, inner) => {
@@ -472,8 +505,8 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     self.collect_drop_effects(t, true, out, seen);
                 }
             }
-            Ty::Named(n, _, args) => {
-                if !seen.insert((n.to_string(), args.iter().map(Ty::erase_regions).collect())) {
+            Ty::Named(n, h, args) => {
+                if !seen.insert(ty.clone()) {
                     return;
                 }
                 if own
@@ -482,13 +515,19 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 {
                     let sub = subst_for(&s.tparams, args);
                     for cp in &d.caps {
-                        let eff = EffectKey::param(self.cx.idx, cp, &sub);
-                        if !out.contains(&eff) {
-                            out.push(eff);
+                        let key = (
+                            EffectKey::param(self.cx.idx, cp, &sub),
+                            self.glue_region(cp, h.as_deref()),
+                        );
+                        if !out.contains(&key) {
+                            out.push(key);
                         }
                     }
                 }
-                for t in self.cx.idx.fields_at(n, args).into_iter().flatten() {
+                for t in (self.cx.idx.fields_homed(n, h.as_deref(), args))
+                    .into_iter()
+                    .flatten()
+                {
                     self.collect_drop_effects(&t, true, out, seen);
                 }
             }
@@ -602,24 +641,10 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         (home, owned): (&str, bool),
         explicit_caps: Option<&[(CapId, Operand)]>,
     ) -> Vec<(GlueSlot, CapId)> {
-        let mut effs = Vec::new();
-        self.collect_drop_effects(ty, true, &mut effs, &mut HashSet::new());
-        let mut res = Vec::new();
-        for eff in effs {
-            let explicit = explicit_caps
-                .and_then(|exp| {
-                    exp.iter()
-                        .find(|(cid, _)| cid.effect().is_one_of(self.cx.idx, &eff))
-                })
-                .map(|(cid, _)| cid.clone());
-            if let Some(cid) = explicit.or_else(|| self.lookup_cap_by_effect(&eff).map(|c| c.id)) {
-                res.push((GlueSlot::Effect(eff), cid));
-            } else if eff == EffectKey::Root(RootEffect::Free) {
-                res.push((GlueSlot::Effect(eff), CapId::ArenaFree(home.to_string())));
-            }
-        }
         // A tracked or pool release's `home` is the owner's, freeing nothing per value; an `Rc`
         // cell's region is any `Free`'s, whose boxes in it the payload's glue frees through it.
+        // Bound first in the glue (`instantiate_pool_drop`), so an effect's below is innermost.
+        let mut res = Vec::new();
         let mut frees = Frees::new();
         self.collect_ty_frees(ty, &mut frees, &mut HashSet::new());
         for (r, (cid, _)) in frees {
@@ -627,20 +652,33 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 res.push((GlueSlot::Free(r), cid));
             }
         }
+        for (eff, served) in self.drop_cap_keys(ty, true) {
+            let found = self.site_drop_cap(&(eff.clone(), served.clone()), explicit_caps);
+            if let Some((cid, _)) = found {
+                res.push((GlueSlot::Effect(eff, served), cid));
+            } else if eff == EffectKey::Root(RootEffect::Free) {
+                let cid = CapId::ArenaFree(home.to_string());
+                res.push((GlueSlot::Effect(eff, served), cid));
+            }
+        }
         res
     }
 
     /// Packs the caps a tracked release or `Rc` glue call receives for the types `ts`: the
-    /// effects of `ts` (explicit caps win), then extra explicit caps, then the free caps. Also
-    /// returns each slot's role, as `site_glue_caps` names it.
+    /// effects of `ts` (explicit caps win), then the free caps. Also returns each slot's role,
+    /// as `site_glue_caps` names it.
     fn tracked_caps_pack(
         &mut self,
         ts: &[Ty],
         explicit_caps: Option<&[(CapId, Operand)]>,
     ) -> (Operand, Vec<GlueSlot>) {
-        let mut effs = Vec::new();
+        let mut effs: Vec<(EffectKey, Option<String>)> = Vec::new();
         for t in ts {
-            self.collect_drop_effects(t, true, &mut effs, &mut HashSet::new());
+            for key in self.drop_cap_keys(t, true) {
+                if !effs.contains(&key) {
+                    effs.push(key);
+                }
+            }
         }
         let mut frees = Frees::new();
         for t in ts {
@@ -648,28 +686,10 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         }
         let mut ops = Vec::new();
         let mut keys = Vec::new();
-        for eff in &effs {
-            if let Some(exp) = explicit_caps
-                && let Some((_, op)) = exp
-                    .iter()
-                    .find(|(cid, _)| cid.effect().is_one_of(self.cx.idx, eff))
-            {
-                ops.push(op.clone());
-            } else if let Some(cb) = self.lookup_cap_by_effect(eff) {
-                ops.push(cb.ptr);
-            } else {
-                ops.push(Operand::NullPtr);
-            }
-            keys.push(GlueSlot::Effect(eff.clone()));
-        }
-        if let Some(exp) = explicit_caps {
-            for (cid, op) in exp {
-                let eff = cid.effect();
-                if !cid.frees() && !effs.contains(&eff) {
-                    ops.push(op.clone());
-                    keys.push(GlueSlot::Effect(eff.into_owned()));
-                }
-            }
+        for key in effs.iter() {
+            let found = self.site_drop_cap(key, explicit_caps);
+            ops.push(found.map_or(Operand::NullPtr, |(_, op)| op));
+            keys.push(GlueSlot::Effect(key.0.clone(), key.1.clone()));
         }
         for (r, (_, op)) in frees {
             if r != crate::syntax::HOME {
@@ -710,7 +730,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         .map(|(slot, cid)| match keys.iter().position(|k| *k == slot) {
             Some(i) => Ok((cid, i)),
             None => Err(Outside::at(
-                format!("no capability pack slot for `{slot}` in the glue of `{ty}`"),
+                format!("no capability pack slot for `{slot:?}` in the glue of `{ty}`"),
                 span,
             )),
         })
@@ -913,6 +933,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             ty: elem,
             ptr: base,
             index: i,
+            inbounds: true,
         };
         Place::deref(self.temp_local(MirTy::Ptr, rv), elem)
     }

@@ -302,8 +302,6 @@ theorem fr_releaseCheck (p i t l) : Fr (releaseCheck p i t l) := by unfold relea
 fr_register fr_releaseCheck
 theorem fr_checkVar (x l) : Fr (checkVar x l) := by unfold checkVar; fr_tac
 fr_register fr_checkVar
-theorem fr_takeSelfField (f t l) : Fr (takeSelfField f t l) := by unfold takeSelfField; fr_tac
-fr_register fr_takeSelfField
 theorem fr_placeOrigins (q) : Fr (placeOrigins q) := by unfold placeOrigins; fr_tac
 fr_register fr_placeOrigins
 theorem fr_storedIn (r t) : Fr (storedIn r t) := by unfold storedIn; fr_tac
@@ -415,6 +413,8 @@ theorem fr_receiveSelf (p fs) : Fr (receiveSelf p fs) := by unfold receiveSelf; 
 fr_register fr_receiveSelf
 theorem fr_writeEndsLoans (q n) : Fr (writeEndsLoans q n) := by unfold writeEndsLoans; fr_tac
 fr_register fr_writeEndsLoans
+theorem fr_takeSelfField (f t l) : Fr (takeSelfField f t l) := by unfold takeSelfField; fr_tac
+fr_register fr_takeSelfField
 theorem fr_storeEndsLoans (q i n) : Fr (storeEndsLoans q i n) := by
   unfold storeEndsLoans; fr_tac
 fr_register fr_storeEndsLoans
@@ -516,6 +516,9 @@ theorem fr_storedThrough (i o ex l) : Fr (storedThrough i o ex l) := by
 fr_register fr_storedThrough
 theorem fr_opDepsOf (ci r) : Fr (opDepsOf ci r) := by unfold opDepsOf; fr_tac
 fr_register fr_opDepsOf
+theorem fr_storeIntoLent (cs ts oss l) : Fr (storeIntoLent cs ts oss l) := by
+  unfold storeIntoLent; fr_tac
+fr_register fr_storeIntoLent
 theorem fr_scopeEndEscape (b x l i n) : Fr (scopeEndEscape b x l i n) := by
   unfold scopeEndEscape; fr_tac
 fr_register fr_scopeEndEscape

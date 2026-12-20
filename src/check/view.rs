@@ -385,9 +385,9 @@ impl<'p> View<'p> {
     }
 
     /// This view for another check of an instance, at the same state: its drop rows, which a
-    /// walk reads again as it would read them, and its reads left behind. A replayed check is
-    /// compared with such a check under debug assertions (`Driver::replay_last`).
-    #[cfg(debug_assertions)]
+    /// walk reads again as it would read them, and its reads left behind. A worker thread checks
+    /// over such a view (`units::workers`), and a replayed or adopted check is compared with a
+    /// check over one under debug assertions (`Driver::replay_last`, `Driver::fresh_check`).
     pub(super) fn fork(&self) -> View<'p> {
         View {
             ids: self.ids.clone(),
@@ -415,46 +415,93 @@ impl<'p> View<'p> {
         glue: &[GlueRead<N>],
         names: &[&'p str],
     ) -> bool {
-        for (unit, r) in summaries {
-            let now = self.instance_of(unit).and_then(|id| self.summary(id));
-            let same = match now {
-                Some(s) => r.sees(s),
-                None => !r.published,
+        if !self.sees(summaries) {
+            return false;
+        }
+        // The entries the reads so far wrote, each as they left it, over the memo.
+        let mut wrote: Vec<(&'p str, Option<&GlueRegions>)> = Vec::new();
+        for (g, &name) in glue.iter().zip(names) {
+            let now = match wrote.iter().rev().find(|(n, _)| *n == name) {
+                Some(&(_, v)) => Some(v),
+                None => self.glue.get(name).map(Option::as_ref),
             };
-            if !same {
-                return false;
+            match g {
+                GlueRead::Cached(_, v) if now != Some(v.as_ref()) => return false,
+                GlueRead::Start(_) if now.is_some() => return false,
+                GlueRead::Cached(..) => {}
+                GlueRead::Start(_) => wrote.push((name, None)),
+                GlueRead::End(_, v) => wrote.push((name, Some(v))),
             }
         }
-        if glue.is_empty() {
+        if wrote.is_empty() {
             return true;
         }
-        let mut memo = self.glue.clone();
-        for (g, &name) in glue.iter().zip(names) {
-            match g {
-                GlueRead::Cached(_, v) => {
-                    if memo.get(name) != Some(v) {
-                        return false;
-                    }
-                }
-                GlueRead::Start(_) => {
-                    if memo.insert(name, None).is_some() {
-                        return false;
-                    }
-                }
-                GlueRead::End(_, v) => {
-                    memo.insert(name, Some(v.clone()));
-                }
-            }
+        for (name, v) in wrote {
+            self.glue.insert(name, v.cloned());
         }
-        self.glue = memo;
         self.drop_rows.clear();
         true
+    }
+
+    /// Whether each of `summaries` (each read of the unit given beside it) reads the same now,
+    /// as published: the part of `replay` the drop-glue memo plays no part in, the same all
+    /// round.
+    pub(super) fn sees<'r, U: 'r>(
+        &self,
+        summaries: impl IntoIterator<Item = (Unit<'p>, &'r SummaryRead<U>)>,
+    ) -> bool {
+        summaries.into_iter().all(|(unit, r)| {
+            match self.instance_of(unit).and_then(|id| self.summary(id)) {
+                Some(s) => r.sees(s),
+                None => !r.published,
+            }
+        })
+    }
+
+    /// The driver's view made `s`'s entry `g` after this view was forked from it
+    /// (`units::workers`): taken, its drop rows forgotten if it replaces another.
+    pub(super) fn learn(&mut self, s: &'p str, g: GlueRegions) {
+        let g = Some(g);
+        if let Some(old) = self.glue.get(s) {
+            if *old == g {
+                return;
+            }
+            self.drop_rows.clear();
+        }
+        self.glue.insert(s, g);
+    }
+
+    /// Whether a check a worker thread ran this round over a fork of this view
+    /// (`units::workers`), which read `reads`, would read the same now (`replay`): if so, it is
+    /// the check one here would run, and the memo is left as it left it.
+    pub(super) fn adopt(&mut self, reads: &Reads<'p>) -> bool {
+        let units = reads.summaries.iter().map(|r| r.unit);
+        let names: Vec<&'p str> = reads.glue.iter().map(|g| *g.name()).collect();
+        self.replay(units.zip(&reads.summaries), &reads.glue, &names)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fork takes each drop-glue entry the driver's view made after it (`learn`, which a
+    /// worker's view runs before each check, `units::workers`), and an entry learnt again with
+    /// another value replaces the first: the fork's memo is then the driver's.
+    #[test]
+    fn a_fork_learns_the_drivers_glue_entries() {
+        let regions = |get: &str| -> GlueRegions { ([get.to_string()].into(), BTreeSet::new()) };
+        let made = |get| {
+            let mut v = View::default();
+            v.glue.insert("S", Some(regions(get)));
+            v
+        };
+        let mut fork = View::default().fork();
+        fork.learn("S", regions("a"));
+        assert!(fork.same_glue(&made("a")), "the entry was not taken");
+        fork.learn("S", regions("b"));
+        assert!(fork.same_glue(&made("b")), "the entry was not replaced");
+    }
 
     /// A unit's drop row of a type is walked once (`Checker::walked_drop_row`): asked again, it
     /// makes the glue read its walk made, now a cached one; a row whose walk reaches a type

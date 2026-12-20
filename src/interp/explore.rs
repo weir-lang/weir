@@ -1251,6 +1251,7 @@ fn drive(
                     ran,
                     made,
                     paused,
+                    weakly,
                     chained,
                     fixed,
                     classes,
@@ -1299,7 +1300,7 @@ fn drive(
                     let explained =
                         (run_with(r.idx, r.prep, r.limits, setup).explained).unwrap_or_default();
                     ex.failed = Some(Failed {
-                        coins: CoinPath::of(&made, &paused),
+                        coins: CoinPath::of(&made, &paused, &weakly),
                         run,
                         explained,
                     });
@@ -1316,14 +1317,18 @@ fn drive(
                     RunResult::Outcome { outcome, .. } => {
                         match ex.outcomes.iter_mut().find(|(o, ..)| *o == outcome) {
                             Some((_, n, _)) => *n += 1,
-                            None => ex.outcomes.push((outcome, 1, CoinPath::of(&made, &paused))),
+                            None => ex.outcomes.push((
+                                outcome,
+                                1,
+                                CoinPath::of(&made, &paused, &weakly),
+                            )),
                         }
                         None
                     }
                 };
                 if let Some(reason) = stop {
                     ex.stopped = Some(Stopped {
-                        coins: CoinPath::of(&made, &paused),
+                        coins: CoinPath::of(&made, &paused, &weakly),
                         reason,
                     });
                     return ex;

@@ -252,7 +252,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     fn atomic_field(&self, i: Id, name: &str) -> i64 {
         let field = (self.insts.peek(i).fields.iter()).find(|(n, _)| *n == name);
         match field {
-            Some((_, Some(Value::Atomic(a)))) => match self.atomics.peek(*a).0 {
+            Some((_, Some(Value::Atomic(a)))) => match self.atomics.peek(*a).latest().val {
                 AtomicVal::Int(n) => n,
                 _ => 0,
             },
