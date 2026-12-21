@@ -40,6 +40,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             // Native code keeps no simulated thread: a migration observes nothing.
             Builtin::Migrate => Ok(Lowered::of(Some(Operand::Unit), Ty::Unit)),
             Builtin::Replace => self.lower_replace(args, span),
+            Builtin::Swap => self.lower_swap(args, span),
             Builtin::Unbox => self.lower_unbox(caps, &args[0], span),
             Builtin::Coin => {
                 let dst = self.new_local(MirTy::Bool);

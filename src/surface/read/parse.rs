@@ -23,6 +23,13 @@ use crate::syntax::{
 
 pub use build::{build, build_std, build_std_item};
 
+/// `n` when `name` is `_n`, `_` then decimal digits: a tuple struct's field's name (surface.md
+/// §3), which no braced struct, literal, pattern or field access may write.
+pub fn tuple_field_index(name: &str) -> Option<&str> {
+    let digits = name.strip_prefix('_')?;
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(digits)
+}
+
 /// The letter case that sorts names: uppercase a type or variant, lowercase a region or binder.
 pub(super) fn starts_upper(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_uppercase())
@@ -586,6 +593,20 @@ impl<'s> Parser<'s> {
         let name = self.peek().text(self.src);
         self.bump();
         Ok((name, sp))
+    }
+
+    /// `ident` naming a field of a struct written with braces, `what` it is: a name `_` and
+    /// digits is a tuple struct's field, written only by position (`N(a, b)`, `v.0`), so the
+    /// struct has one way to write each of its forms (surface.md §3). Recorded; parsing goes on.
+    fn field_ident(&mut self, what: &str) -> PResult<(&'s str, Span)> {
+        let (name, span) = self.ident()?;
+        if let Some(n) = tuple_field_index(name) {
+            let msg = format!(
+                "`{name}` names a tuple struct's field, which has no name to write in {what}: declare it `struct N(A, …)`, build it `N(a, …)`, match it `N(p, …)` and read it `v.{n}`"
+            );
+            self.errors.push(SurfaceError::new(SRule::Parse, span, msg));
+        }
+        Ok((name, span))
     }
 
     fn decl_name(&mut self, what: &str) -> PResult<()> {

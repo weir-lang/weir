@@ -35,6 +35,8 @@ pub enum SyntaxKind {
     /// `ground [except] {atom, …}`.
     BoundGround,
     Struct,
+    /// `[pub] ty`, one field of a tuple struct, `struct N(pub A, B);`: the field `_i` of its place.
+    TupleField,
     Attr,
     /// `unsafe portable(T, …)` among a struct's attributes (U3): the type parameters it names.
     UnsafePortable,
@@ -393,6 +395,7 @@ impl SyntaxKind {
                 | K::AssocRow
                 | K::Variant
                 | K::Param
+                | K::TupleField
         )
     }
 }

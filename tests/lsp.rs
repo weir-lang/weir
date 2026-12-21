@@ -4990,7 +4990,7 @@ fn main() {}
 }
 
 /// Derived trait impls (`impl Tr for T = H;`) and provided trait methods (both user-defined and
-/// std's `Iterator` / `LendBytes`) show up on values and type paths and type-check across chains.
+/// std's `Iterator` / `LendMut`) show up on values and type paths and type-check across chains.
 #[test]
 fn completion_offers_derived_and_provided_trait_methods() {
     use lsp::completion::complete;
@@ -5816,7 +5816,16 @@ fn f(s: &[Pt], a: [Pt; 2], v: Buf<Pt>, b: &[u8], nested: &[Buf<Int>]) {
     );
     has(
         &labels(None, &chain.replace("s.first()?.$0", "b.lines().$0")),
-        &["next", "filter", "take", "map", "for_each"],
+        &[
+            "next",
+            "filter",
+            "take",
+            "map",
+            "for_each",
+            "enumerate",
+            "zip",
+            "collect",
+        ],
         "b.lines().",
     );
     has(

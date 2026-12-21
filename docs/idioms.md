@@ -17,6 +17,7 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `match o { Some(s) => s, None => String::new() }` | `o ?? String::new()`: an owning or costly default is made only on `None` | 1 |
 | `match r { Ok(_) => { … }, Err(_) => () }`, a payload never read | `if r.is_ok() { … }`; `if send(fd, &b) == Ok(1) { … }` for the one success that counts | 1 |
 | `loop { match c.next() { Some(x) => { … }, None => break } }` | `while let Some(x) = c.next() { … }` | 1 |
+| `Some(x) => *x`, `let y = *r;` after binding a borrow of a `copy` value | `Some(&x) => x`, `while let (Some(&x), Some(&y)) = (a.get(i), b.get(j))`, `for &x in &xs`: the `&` pattern copies through the borrow | 1 |
 | `match op() { Ok(_) => (), Err(f) => abort(…f…) }` | `if let Err(f) = op() { abort(…f…) }` | 1 |
 | `match o { Some(v) => v, None => Panic.panic("m") }` | `o.expect("m")` (`Option` has it too) | 1 |
 | `for i in 0usize..n`, `c.lines +% 1usize` | `for i in 0..n`, `c.lines +% 1` | 2 |
@@ -27,6 +28,7 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `if i +% j < a.len() { a[i +% j] }`, `if f(x) < n { v[f(x)] }`: a test of an expression or call as written, which gives no fact | `let k = i +% j; if k < a.len() { a[k] }`: bind it, then test and index the local | 4 |
 | `if k <= 21 { … &d[k..] … }` at every call of a helper that knows `k <= 21` | `ensures result <= 21` on the helper; no test at its calls | 4 |
 | one struct literal of zeros at every site, three field-by-field `+%` | `const ZERO` and an `add` method on the type | 5 |
+| `struct Meters: copy { v: f64 }` read `m.v`, to give one value a type of its own; a `fn new(x)` only to build one | the newtype `struct Meters(pub f64): copy;`, built `Meters(x)`, read `m.0`, matched `Meters(x)`: no name to invent, and it costs what the `f64` does | 5 |
 | `Options { retries: 3, verbose: false, port: 80 }` at every site, or a `fn new(port: u16) -> Options` only to fill the same settings | field defaults, `retries: usize = 3`, and literals that write what differs, `Options { port: 80 }`; a constructor where the starting value allocates or needs a capability | 5 |
 | `const fn` on a function only its own package's `const`s call; a library's `pub fn` its users' `const`s need, left unmarked | no mark within a package; `pub const fn` on what another package's `const` may call, a promise its next release keeps | 5 |
 | `match r { Ok(v) => v, Err(_) => Panic.panic("m") }` in a test | `r.expect("m")` for a setup step, whose halt shows the error by `Debug` (`m: NotFound`); `assert_ok(r)` for a check | 6 |
@@ -72,6 +74,7 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `perf report` on a build without `-g`, which names only functions | `weir build -O -g`, then `perf record` and `perf annotate`, which shows each instruction under its Weir line | 25 |
 | `const EXAMPLES: Unit = examples();` that nothing reads, to check a puzzle's examples as the program compiles | `const _: Unit = examples();`, which is never reported unused | 26 |
 | `[v] { [f]: f::blank() }` over a trait nothing implements, `[f]: loop { }` or `[f]: Panic.panic(…)`, to build a variant with no fields from its binder | `[v] {}`, over a concrete enum none of whose variants has a payload field | 26 |
+| `match d { Up => 0, Right => 1, Down => 2, Left => 3 }`, an arm a variant, for Rust's `d as usize` | `impl Ordinal for Dir = DeriveOrdinal;` (`std::cmp`) and `d.ordinal()` | 26 |
 | a `Pool` installed per fork-join, or a `Join` per task only to wait for it | `with Scope(open()) { fork(\|\| …); … }` under the executor in scope, its tasks borrowing what is bound outside the `with`; a helper that forks into its caller's scope has `Fork inside(x)` in its row | 27 |
 | a doc comment's code fragment, or an example under every `pub fn` | a whole program (`use`, `fn main() -> T with …`, `//> ` lines) where a run says more than the doc's sentence, run by `weir test` | 28 |
 | `#[inline]` or `#[inline(always)]` written by habit on small functions, `always` on every helper of a kernel | no hint where LLVM already inlines; `#[inline]` on a hot helper a profile shows as a call of its own, kept when `perf stat` says it pays; `always` only where `#[inline]` is not enough | 30 |
@@ -312,6 +315,8 @@ fn main() -> usize {
 ```
 
 A field whose value is the same at most sites declares it as a default (`retries: usize = 3`, reference.md §5.2), and each literal writes only what differs: `Options { port: 80 }`, or `Flags {}` when nothing does. A default is a `const` evaluated in the struct's module, so a starting value that owns memory (`Box`, `String`, `Buf`) or performs an effect stays a constructor function, and a field every literal must think about gets no default, so leaving it out stays an error (`W-Arity`).
+
+A struct of one or two values whose names would say nothing is a tuple struct (reference.md §5.2): a newtype, `struct Meters(pub f64): copy;`, gives a number a type of its own at no cost, is built `Meters(x)` with no `new` to write, and is read `m.0` or taken apart `let Meters(x) = m;`. Name the fields once a reader would ask which is which.
 
 A `copy` struct holding a reference (a view) gives its methods `self`, not `&self`: a `&self` method's answer borrows the receiver local, so a function cannot return it (R-Escape), while a `self` method's answer borrows what the field borrows.
 
@@ -1560,6 +1565,8 @@ fn main() -> Int {
 
 A reflected name is never empty, so `v.name.as_bytes()[0]` needs no test, written in place as here or through a `let` (reference.md §5.11).
 
+The other way, a variant's index, is `std::cmp`'s derive: `impl Ordinal for Colour = DeriveOrdinal;` gives `c.ordinal()`, Rust's `c as usize`, a load of the tag under `-O` for at most 256 variants, and usable in a `const`. It serves an enum with payloads too, ignoring the payload; no fact bounds it by the variant count, so `table[c.ordinal()]` needs `Panic` or a test.
+
 ## 27. A fork-join is a scope over the executor in scope
 
 Tasks that write their results in place, and are all done before the code after them reads those, are a scope: `with Scope(open()) { … }` around the `fork`s, under the caller's executor, never a `Pool` installed for the occasion (§7) and never a `Join` each only to wait. The `with` ends once every task has, so the tasks borrow, even mutably, what is bound outside it. A helper that forks into its caller's scope takes `Fork` in its row, not `Tasks`, and names what its tasks borrow with `inside`: a borrow parameter, or a callback parameter its tasks call (`inside(f)`: what `f` captures outlives the scope). A helper that opens its own scope around its forks (a parallel loop over a callback) names nothing. Either way the callback runs in a task, so, as a task's own code, it may wait or abort only through the executor that task runs under, the caller's `Tasks` however many scopes the helpers nest (a nested loop, a `yield_now`, a send that waits); an op of another handler it performs inside itself, and a helper that installs an executor of its own leaves its callback no edge at all. `Scope` is the one handler a library installs itself: it chooses no policy, it is the block's extent. Code that needs a task's value uses a `Join` (tutorial lesson 15).
@@ -1657,9 +1664,7 @@ fn steps(goal: usize, limit: usize) -> Option<u32> with Seen, Alloc, Panic {
     while !now.is_empty() {
         for p in &now {
             if *p == goal { return Some(d) };
-            for q in [*p + 1, *p * 2].iter().copied() {
-                if q <= limit && improve(q, d + 1) { next.push(q) }
-            }
+            for q in [*p + 1, *p * 2] { if q <= limit && improve(q, d + 1) { next.push(q) } }
         }
         now.clear();
         let t = now;

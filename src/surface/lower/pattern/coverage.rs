@@ -965,9 +965,10 @@ fn show(env: &Env, occ: &mut Occ, path: &HashMap<Occ, Step>) -> String {
         Some(Step::Bool(b)) => b.to_string(),
         Some(Step::Char(c)) => format!("'{}'", encode_char(*c)),
         Some(Step::Int(v)) => v.clone(),
-        // A tuple (its pattern written `(_, _)`) by its components, in order.
-        Some(Step::Struct(name, fields)) if name.starts_with('(') => {
-            format!("({})", parts(occ, fields.len()).join(", "))
+        // A tuple (its pattern written `(_, _)`) or a tuple struct (`N(_, _)`) by its
+        // components, in order.
+        Some(Step::Struct(name, fields)) if let Some((head, _)) = name.split_once('(') => {
+            format!("{head}({})", parts(occ, fields.len()).join(", "))
         }
         // A struct by the fields some arm tests, then `..` for the others.
         Some(Step::Struct(name, fields)) => {

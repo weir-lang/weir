@@ -186,7 +186,8 @@ impl BodyLowerer<'_> {
                 self.insert_local(&b.name, Some(b.span), l.ty.clone(), l.core);
                 l.ty
             } else {
-                let (init, ty) = self.materialize(occ, b.span, em);
+                let value = self.materialize(occ, b.span, em);
+                let (init, ty) = self.bound_value(arm, b, occ, em, value);
                 let name = self.bind_local(&b.name, Some(b.span), ty.clone());
                 stmts.push(Stmt::Let {
                     name,
@@ -403,7 +404,8 @@ impl BodyLowerer<'_> {
             if !hoists(self, occ) {
                 continue;
             }
-            let (init, ty) = self.materialize(occ, b.span, em);
+            let value = self.materialize(occ, b.span, em);
+            let (init, ty) = self.bound_value(arm, b, occ, em, value);
             let core = self.binder_core(&b.name);
             self.bind_local_as(&b.name, Some(b.span), ty, core.clone());
             outer.push(Stmt::Let {
@@ -424,7 +426,9 @@ impl BodyLowerer<'_> {
             if hoists(self, occ) {
                 continue;
             }
-            let (init, ty) = self.guard_view(occ, b.span, em);
+            // A binder under `&p` is a `copy` value read through its borrows, the guard's too.
+            let view = self.guard_view(occ, b.span, em);
+            let (init, ty) = self.bound_value(arm, b, occ, em, view);
             let core = self.binder_core(&b.name);
             self.bind_local_as(&b.name, Some(b.span), ty, core.clone());
             let stmt = Stmt::Let {
@@ -491,6 +495,71 @@ impl BodyLowerer<'_> {
         self.typed(ExprKind::Block(block), span, ty)
     }
 
+    /// What binder `b` of arm `arm`, at `occ`, is bound to, given `value`, what the arm reads
+    /// there (`materialize`, a guard's `guard_view`): under no `&p`, `value`; under one, the
+    /// position's value itself, which must be `copy` (`S-Match` otherwise, naming the borrow to
+    /// bind instead), read through one borrow for each `&` standing at the position (`&x`,
+    /// `&&x`; one around a variant above it, `&Some(x)`, is the borrow that variant is tested
+    /// through) (surface.md §5); `S-Type` where one is no borrow.
+    fn bound_value(
+        &mut self,
+        arm: usize,
+        b: &ast::Ident,
+        occ: &Occ,
+        em: &MatchEmit<'_>,
+        (init, ty): (Expr, ITy),
+    ) -> (Expr, ITy) {
+        let (refs, own) = ref_spans(&em.arms[arm].pattern, b.span);
+        if refs.is_empty() {
+            return (init, ty);
+        }
+        // A borrow of the position the compiler holds (a part tested through a borrow, a
+        // slice's element, a guard's view) is read through first.
+        let mut ty = self.infer.resolve(&ty);
+        let at = em.occs.get(occ).map(|s| self.infer.resolve(&s.ty));
+        let held = matches!((&ty, &at), (ITy::Borrow(_, t, _), Some(a))
+            if ITy::same_up_to_regions(std::slice::from_ref(&**t), std::slice::from_ref(a)));
+        let reads = own + usize::from(held);
+        // Only a read for a `&` at the position fails: the innermost names it.
+        let amp = refs[refs.len() - 1];
+        for _ in 0..reads {
+            ty = match ty {
+                ITy::Borrow(_, inner, _) => self.infer.resolve(&inner),
+                ITy::Error => return self.error_node(b.span),
+                ITy::Var(_) => {
+                    let msg = "the pattern `&…` matches a borrow, and the type matched here is \
+                               not known: annotate it";
+                    self.err(SRule::Type, amp, msg);
+                    return self.error_node(b.span);
+                }
+                t => {
+                    self.err(SRule::Type, amp, pattern::not_a_borrow(&t));
+                    return self.error_node(b.span);
+                }
+            };
+        }
+        if !self.ity_is_copy(&ty) {
+            if ty == ITy::Error {
+                return self.error_node(b.span);
+            }
+            let msg = format!(
+                "`{}` under `&…` copies a `{t}` out of the borrow, and `{t}` is not `copy`: drop \
+                 the `&` to bind the borrow itself",
+                b.name,
+                t = ty.user_shown()
+            );
+            self.err(SRule::Match, b.span, msg);
+            return self.error_node(b.span);
+        }
+        let mut stmts = Vec::new();
+        let init = self.deref_n(init, reads, &mut stmts);
+        if stmts.is_empty() {
+            return (init, ty);
+        }
+        let block = self.mk_block(stmts, Some(Box::new(init)), b.span, b.span);
+        self.typed(ExprKind::Block(block), b.span, ty)
+    }
+
     /// What a guard sees for the binder of `occ`, one that is not a by-value `copy` one (those
     /// `emit_guard` binds once, before the guard): a shared borrow of its part (of the
     /// scrutinee's, in a borrowing `match`; of a `&mut` slice's part, its shared reading).
@@ -530,6 +599,55 @@ impl BodyLowerer<'_> {
             }
         }
     }
+}
+
+/// The `&p` patterns of `p` around the binder at `at`, outermost first, and how many of the
+/// innermost stand at the binder's own position (`&x`, `&&x`) rather than around a pattern
+/// that takes it apart above it (`&Some(x)`) (surface.md §5); none for a binder under none.
+fn ref_spans(p: &ast::Pattern, at: Span) -> (Vec<Span>, usize) {
+    // Below a part's pattern, the `&`s above stand at another position.
+    fn part<'a>(
+        mut qs: impl Iterator<Item = &'a ast::Pattern>,
+        at: Span,
+        refs: &mut Vec<Span>,
+        own: &mut usize,
+    ) -> bool {
+        let saved = std::mem::take(own);
+        let found = qs.any(|q| walk(q, at, refs, own));
+        if !found {
+            *own = saved;
+        }
+        found
+    }
+    fn walk(p: &ast::Pattern, at: Span, refs: &mut Vec<Span>, own: &mut usize) -> bool {
+        match p {
+            // A rest's binder is a view, bound as one under `&` too.
+            ast::Pattern::Binder(id) => id.span == at,
+            ast::Pattern::At(id, q, _) => id.span == at || walk(q, at, refs, own),
+            ast::Pattern::Ref(q, span) => {
+                refs.push(*span);
+                *own += 1;
+                let found = walk(q, at, refs, own);
+                if !found {
+                    refs.pop();
+                    *own -= 1;
+                }
+                found
+            }
+            ast::Pattern::Variant { args, .. } => part(args.iter().flatten(), at, refs, own),
+            ast::Pattern::Struct { fields, .. } => {
+                part(fields.iter().map(|(_, q)| q), at, refs, own)
+            }
+            ast::Pattern::Tuple(qs, _) | ast::Pattern::Array(qs, _) => {
+                part(qs.iter(), at, refs, own)
+            }
+            ast::Pattern::Or(qs, _) => qs.iter().any(|q| walk(q, at, refs, own)),
+            _ => false,
+        }
+    }
+    let (mut refs, mut own) = (Vec::new(), 0);
+    walk(p, at, &mut refs, &mut own);
+    (refs, own)
 }
 
 /// Whether `c` reads local `x` (a Core W `Var` of it), at any depth.

@@ -44,6 +44,36 @@ impl<'p> FnBuilder<'_, '_, 'p> {
         Ok(Lowered::of(Some(Operand::local(old, mt)), pointee))
     }
 
+    /// `swap(a, b)`: both pointees loaded, then each stored through the other pointer.
+    pub(super) fn lower_swap(&mut self, args: &'p [Expr], span: Span) -> ExprRes {
+        let Lowered {
+            op: Some(a),
+            ty: aty,
+            ..
+        } = self.lower_expr_full(&args[0], None)?
+        else {
+            return Ok(Lowered::of(None, Ty::Never));
+        };
+        let Ty::Borrow(Mutability::Mut, pointee, _) = &aty else {
+            return Err("`swap` takes `&mut` borrows".to_string().into());
+        };
+        let Some(b) = self.lower_expr(&args[1], Some(&aty))? else {
+            return Ok(Lowered::of(None, Ty::Never));
+        };
+        let mt = self.cx.mir_ty(pointee, span)?;
+        let va = self.raw_load(a.clone(), &mt);
+        let vb = self.raw_load(b.clone(), &mt);
+        self.push_stmt(MirStmt::PtrStore {
+            ptr: a,
+            val: Operand::local(vb, mt),
+        });
+        self.push_stmt(MirStmt::PtrStore {
+            ptr: b,
+            val: Operand::local(va, mt),
+        });
+        Ok(Lowered::of(Some(Operand::Unit), Ty::Unit))
+    }
+
     /// The raw pointer built-ins, dispatched from `lower_builtin`.
     pub(super) fn lower_raw_builtin(
         &mut self,

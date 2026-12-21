@@ -59,14 +59,14 @@ handler Scope[t: Tasks portable migrates cross](g: Group) for Fork shared cross 
 // A task captures `r: &Mutex[&Int]` and rewrites the payload with a borrow it already held; the parent reads it after the join. A `Mutex` is synchronised, so R-Spawn admits the shared borrow; the stored borrow's lifetime is R-Escape's (decision 3795: decision 659's "R-Spawn rejects `&Mutex[&T]`" did not hold). Ported from a `NurseryOn` child (the `Spawn` stack is gone).
 //~ OUTCOME value 1
 //~ EVERY value 1
-fn swap[l: Lock](m: &Mutex[&Int]) -> Unit { l.with_lock(m, |c: &mut &Int| -> Unit { let t = *c; *c = t }) }
+fn exchange[l: Lock](m: &Mutex[&Int]) -> Unit { l.with_lock(m, |c: &mut &Int| -> Unit { let t = *c; *c = t }) }
 fn main[th: Threads, al: Alloc, l: Lock]() -> Int {
     let a = 1;
     let m = mutex(&a);
     let r = &m;
     with t = Exec[th](slots[al]()) {
         with n = Scope[t](t.open()) {
-            n.fork(|| -> Unit { swap[l](r) })
+            n.fork(|| -> Unit { exchange[l](r) })
         }
     };
     l.with_lock(&m, |c: &mut &Int| -> Int { **c })

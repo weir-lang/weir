@@ -702,6 +702,12 @@ impl InferTable {
     pub fn has_unsolved(&self, ty: &ITy) -> bool {
         self.any_unsolved(ty, &|_| true)
     }
+
+    /// Whether `ty` still holds an unsolved type variable other than an unsuffixed literal's,
+    /// which settles to a number whatever comes later.
+    pub fn has_open(&self, ty: &ITy) -> bool {
+        self.any_unsolved(ty, &|TyVar(i)| self.vars[i as usize].literal.is_none())
+    }
 }
 
 /// Substitutes region map `rmap` in `ty`.

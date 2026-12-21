@@ -162,7 +162,12 @@ impl BodyLowerer<'_> {
         }
         let module = self.env.scope.module_display(vis.file);
         let list = (vis.private.iter())
-            .map(|f| format!("`{f}`"))
+            .map(|f| {
+                format!(
+                    "`{}`",
+                    crate::surface::read::parse::tuple_field_index(f).unwrap_or(f)
+                )
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let mut msg = format!(
@@ -175,6 +180,66 @@ impl BodyLowerer<'_> {
             msg.push_str(&format!("; call `{}::{c}`", vis.name));
         }
         self.err(SRule::Name, at.span, msg);
+    }
+
+    /// `N(a, …)`, `N` (written `path`) the struct `st`: of a tuple struct, the literal
+    /// `N { _0: a, … }` (surface.md §5), its operands evaluated left to right; `S-Type` for
+    /// another number of operands, a capability list, or a struct whose fields have names.
+    pub(super) fn lower_tuple_struct_lit(
+        &mut self,
+        st: &str,
+        path: &[ast::Ident],
+        (targs, caps): (Option<&[ast::Ty]>, Option<&[CapArg]>),
+        args: &[ast::Expr],
+        span: Span,
+        expected: Option<&ITy>,
+    ) -> (Expr, ITy) {
+        let shown = self.env.scope.declared_name(st);
+        let refused = match self.env.decls.tuple_arity(st) {
+            _ if caps.is_some() => Some(format!(
+                "`{shown}(…)` builds a struct, which takes no capability list"
+            )),
+            Some(n) if n != args.len() => Some(format!(
+                "tuple struct `{shown}` has {n} field{}; `{shown}(…)` gives {}",
+                if n == 1 { "" } else { "s" },
+                args.len()
+            )),
+            Some(_) => None,
+            // A struct with fields private here is built by its module's functions: its
+            // fields are not named to a reader who cannot write them.
+            None if self.env.scope.hidden_fields(st, span.file).is_some() => Some(format!(
+                "struct `{shown}` names its fields, so `{shown}(…)` builds none: build it with what its module offers"
+            )),
+            None => {
+                let fields = (self.env.decls.struct_decl(st).into_iter())
+                    .flat_map(|sd| sd.fields.iter().map(|f| format!("{}: …", f.name)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Some(format!(
+                    "struct `{shown}` names its fields, so its value is written with them: `{shown} {{ {fields} }}`"
+                ))
+            }
+        };
+        if let Some(msg) = refused {
+            self.err(SRule::Type, span, msg);
+            for a in args {
+                let _ = self.lower_expr(a, None);
+            }
+            return self.error_node(span);
+        }
+        let fields: Vec<ast::FieldInit> = (args.iter().enumerate())
+            .map(|(i, a)| ast::FieldInit {
+                name: ast::Ident {
+                    name: format!("_{i}"),
+                    span: Span {
+                        hi: a.span.lo,
+                        ..a.span
+                    },
+                },
+                value: a.clone(),
+            })
+            .collect();
+        self.lower_struct_lit(path, targs, &fields, None, span, expected)
     }
 
     pub(super) fn lower_struct_lit(

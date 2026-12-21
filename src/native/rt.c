@@ -1249,18 +1249,24 @@ void weir_rt_heap_free(void *p) {
     free(p);
 }
 
-// `realloc_raw` on the root of a block of more than a page (decision 1241; a smaller one the
-// program moves itself, decision 1422): the block at `p`, `old` bytes, grown or shrunk in place,
-// extended, or moved (glibc `mremap`s a mapped one), counted as one allocation as the `alloc` it
-// replaces is, so `alloc_count` is the same whichever way the block went. glibc's `realloc` keeps
-// only `MALLOC_ALIGN` for a block it moves within the heap, but one it grows in place keeps its
-// address and one it `mremap`s keeps its offset in the page, so a block aligned past
-// `MALLOC_ALIGN` (`realloc_raw`'s alignment operand, decision 9560) is `realloc`ed too and moved
-// to a fresh aligned block, a second copy, only where `realloc` left it misaligned; Rust's
-// `System::realloc` always takes the fresh block, a full copy where `mremap` copies nothing. A
-// count past `PTRDIFF_MAX` fails as in `rt_malloc`. A block of no bytes is no heap block: its
-// growth is a fresh one.
-void *weir_rt_heap_realloc(void *p, uint64_t old, uint64_t size, uint64_t align) {
+// The largest block `weir_rt_heap_realloc` moves itself (`alloc`, copy, `free`) instead of
+// calling `realloc`: a tuning threshold, not the page size (decision 1422 swept 1, 4 and 16 KiB).
+// glibc's `realloc` of a small block costs more than the `malloc`, copy and `free` it would
+// replace (tcache), and its in-place growth saves only a small copy.
+#define HEAP_REALLOC_COPY_MAX 4096
+
+// `weir_rt_heap_realloc` past `HEAP_REALLOC_COPY_MAX`: the block at `p`, `old` bytes, grown or
+// shrunk in place, extended, or moved (glibc `mremap`s a mapped one), counted as one allocation
+// as the `alloc` it replaces is, so `alloc_count` is the same whichever way the block went.
+// glibc's `realloc` keeps only `MALLOC_ALIGN` for a block it moves within the heap, but one it
+// grows in place keeps its address and one it `mremap`s keeps its offset in the page, so a block
+// aligned past `MALLOC_ALIGN` (`realloc_raw`'s alignment operand, decision 9560) is `realloc`ed
+// too and moved to a fresh aligned block, a second copy, only where `realloc` left it misaligned;
+// Rust's `System::realloc` always takes the fresh block, a full copy where `mremap` copies
+// nothing. A count past `PTRDIFF_MAX` fails as in `rt_malloc`. A block of no bytes is no heap
+// block: its growth is a fresh one.
+__attribute__((noinline)) static void *heap_realloc_big(void *p, uint64_t old, uint64_t size,
+                                                        uint64_t align) {
     if (old == 0) {
         if (size > PTRDIFF_MAX) weir_rt_halt("out of memory");
         return rt_alloc_aligned((size_t)size, (size_t)align);
@@ -1274,6 +1280,40 @@ void *weir_rt_heap_realloc(void *p, uint64_t old, uint64_t size, uint64_t align)
         return r;
     }
     alloc_count++;
+    return q;
+}
+
+// `realloc_raw` on the root (decision 1241), one call at the program's growth site. A block of up
+// to `HEAP_REALLOC_COPY_MAX` bytes is moved as `weir_rt_heap_alloc`, a copy and
+// `weir_rt_heap_free` would move it, counted alike, in this one frame: a wrapper calling those
+// two cost 34 instructions a growth against 16 for their calls at the site (decision 1422), so
+// the common case (an alignment `malloc` keeps, a new size above 0) calls only `malloc`, `memcpy`
+// and `free`, and no canary guards a frame that holds no array.
+__attribute__((no_stack_protector))
+void *weir_rt_heap_realloc(void *p, uint64_t old, uint64_t size, uint64_t align) {
+    if (__builtin_expect(size > HEAP_REALLOC_COPY_MAX, 0)) {
+        return heap_realloc_big(p, old, size, align);
+    }
+    void *q;
+    if (__builtin_expect(size != 0 && align <= MALLOC_ALIGN, 1)) {
+        q = rt_malloc((size_t)size);
+    } else if (size == 0) {
+        q = ZERO_BLOCK(align);
+        alloc_count++;
+    } else {
+        q = rt_alloc_aligned((size_t)size, (size_t)align);
+    }
+    // `weir_rt_heap_alloc` counts the new block live and `weir_rt_heap_free` the old one dead,
+    // which only a null `p` leaves unbalanced.
+    if (__builtin_expect(!p, 0) && alloc_count_path) heap_live++;
+    // A growth from no bytes (a fresh `Buf`'s first) copies nothing: no call of `memcpy`.
+    size_t len = (size_t)(old < size ? old : size);
+    if (__builtin_expect(len != 0, 1)) memcpy(q, p, len);
+    if (__builtin_expect(p == frame_freeing, 0) && p
+        && chunk_keep(p, 0, (uint64_t)1 << FRAME_CHUNK_LOG)) {
+        return q;
+    }
+    if (!IS_ZERO_BLOCK(p)) free(p);
     return q;
 }
 

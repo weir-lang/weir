@@ -1242,6 +1242,23 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         Ok(Value::Obj(n))
     }
 
+    /// Exchanges what the whole objects `a` and `b` hold (`swap` of two boxes' contents): `b`'s
+    /// contents stored over `a` (`replace_whole`), whose old contents `b` then holds, so each of
+    /// `b`'s slots, at both layouts, was stored to over what `b` held there (`na_stored`), as
+    /// `a`'s were: the state two `replace`s through a temporary leave.
+    pub(super) fn exchange_whole(&mut self, a: Id, b: Id) -> R<()> {
+        self.replace_whole(a, Value::Obj(b))?;
+        if self.na.watching() {
+            let slots = self.objs[a].fields.len().max(self.objs[b].fields.len());
+            for i in 0..slots {
+                let held = (self.objs[a].fields.get(i).and_then(Option::as_ref))
+                    .is_none_or(|v| v.object().is_some());
+                self.na_stored(Slot::Field(b, i), held);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn cell_val(&self, c: Id) -> R<Value<'p>> {
         self.peek(&Place::at(Root::Cell(c)))
     }

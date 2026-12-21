@@ -174,6 +174,12 @@ fn decode_text(body: &str, braces: bool) -> Result<String, (std::ops::Range<usiz
             i += if b.get(i + 1) == Some(&b[i]) { 2 } else { 1 };
             continue;
         }
+        // A CR before a newline is the line end of a CRLF source, not text (rustc reads CRLF as
+        // LF); a CR elsewhere is a character of the text.
+        if b[i] == b'\r' && b.get(i + 1) == Some(&b'\n') {
+            i += 1;
+            continue;
+        }
         if b[i] != b'\\' {
             let ch = body[i..].chars().next().unwrap_or_default();
             out.push(ch);
@@ -252,9 +258,10 @@ pub fn encode_str(s: &str) -> String {
 }
 
 /// Decodes the body of a byte-string literal `b"…"` (decision 4298): a printable ASCII
-/// character (space to `~`) other than `"` and `\` stands for its byte, and the escapes are a
-/// byte literal's, `\n \r \t \0 \\ \' \"` and `\xHH` with `HH` in `00`–`FF`. Any other character,
-/// a non-ASCII one or a tab included, is an error naming the byte range it spans in `body`, so a
+/// character (space to `~`) other than `"` and `\` stands for its byte, as does a newline of a
+/// literal spanning lines (the surface's; Core W's is one line), and the escapes are a byte
+/// literal's, `\n \r \t \0 \\ \' \"` and `\xHH` with `HH` in `00`–`FF`. Any other character, a
+/// non-ASCII one or a tab included, is an error naming the byte range it spans in `body`, so a
 /// value is exactly the bytes the literal spells.
 pub fn decode_bytes(body: &str) -> Result<Vec<u8>, (std::ops::Range<usize>, String)> {
     let b = body.as_bytes();
@@ -280,7 +287,10 @@ pub fn decode_bytes(body: &str) -> Result<Vec<u8>, (std::ops::Range<usize>, Stri
                 out.push(v);
                 i += len;
             }
-            c @ b' '..=b'~' if c != b'"' => {
+            // A CR before a newline is the source's line end, not a byte (rustc reads CRLF as
+            // LF), so a literal's bytes do not depend on how the file's lines end.
+            b'\r' if b.get(i + 1) == Some(&b'\n') => i += 1,
+            c @ (b' '..=b'~' | b'\n') if c != b'"' => {
                 out.push(c);
                 i += 1;
             }
@@ -291,8 +301,13 @@ pub fn decode_bytes(body: &str) -> Result<Vec<u8>, (std::ops::Range<usize>, Stri
                     .iter()
                     .map(|x| format!("\\x{x:02x}"))
                     .collect();
+                // A control character (a tab, a CR not before a newline) is named, not shown.
+                let shown = match ch.is_control() {
+                    true => format!("the control character U+{:04X}", u32::from(ch)),
+                    false => format!("`{ch}`"),
+                };
                 let msg =
-                    format!("a byte string holds printable ASCII only: write `{ch}` as `{bytes}`");
+                    format!("a byte string holds printable ASCII only: write {shown} as `{bytes}`");
                 return Err((i..i + len, msg));
             }
         }

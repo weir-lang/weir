@@ -2006,6 +2006,7 @@ impl<'p> Checker<'p> {
             dead,
             // Where a pair first arose: the entry's sites stand.
             stores: _,
+            elided_gains,
             // The paths a pass leaves by: the last pass's are the loop's.
             aborted: _,
             unwinding: _,
@@ -2029,6 +2030,9 @@ impl<'p> Checker<'p> {
             .collect();
         let mut grew = (0..n0).any(|id| joined[id] != *head.origins(id));
         next.origins.reset(&ctx.locals, joined);
+        // A cause, not a component of the fixpoint: the back edge's pairs join the head's.
+        let gains = elided_gains.iter().filter(|&&(h, x)| h < n0 && x < n0);
+        next.elided_gains.extend(gains);
         // Only outer capabilities reach a fixpoint: inner ones get fresh uids per iteration.
         let back_stale = (stale.iter())
             .filter(|(uid, _)| outer_caps.contains(uid))
@@ -3918,17 +3922,22 @@ impl<'p> Checker<'p> {
             _ => None,
         };
         match s {
-            // `std::tuple`'s structs, fields `_0`, `_1`, …: the surface's tuple pattern.
+            // A tuple struct, fields `_0`, `_1`, …: the surface's tuple struct pattern, or for
+            // `std::tuple`'s structs, told by their path, its tuple pattern.
             Some(s)
                 if s.drop.is_none()
-                    && s.name.starts_with("Tuple")
                     && (s.fields.iter().enumerate()).all(|(i, g)| g.name == format!("_{i}")) =>
             {
                 let pat: Vec<&str> = (s.fields.iter())
                     .map(|g| if g.name == *f { "v" } else { "_" })
                     .collect();
+                let tuple = (2..=6).any(|n| s.name == format!("Tuple{n}__std__tuple"));
+                let (what, head) = match tuple {
+                    true => ("tuple", ""),
+                    false => ("struct", s.name.as_str()),
+                };
                 format!(
-                    ", or take the tuple apart: `let ({}) = {x};`",
+                    ", or take the {what} apart: `let {head}({}) = {x};`",
                     pat.join(", ")
                 )
             }

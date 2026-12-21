@@ -11,10 +11,6 @@ use crate::prelude::{REPLACED_BLOCK, UNFIT_BLOCK};
 
 /// The prelude's `Layout { size, align }`.
 const LAYOUT: &str = "Layout";
-/// The largest root `realloc_raw` that moves the block itself (`alloc`, copy, `free`) instead
-/// of calling `realloc`: a page (decision 1422).
-const HEAP_REALLOC_COPY_MAX: usize = 4096;
-
 /// The bytes from an `Rc` cell's start to its payload's, for a payload aligned to `align`: the
 /// header (`RC_HDR` bytes, `WeirRcHdr`), padded in front so it ends where the payload starts
 /// (rt.c finds the header just below the payload). The interpreter's `RcAlloced` layout agrees.
@@ -312,11 +308,10 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     }
 
     /// `realloc_raw` through `cid` (operand `cptr`) of the `old` bytes at `ptr` to `n` bytes
-    /// aligned to `align`: the address the allocation is at now (decision 1241). The root
-    /// `realloc`s (`weir_rt_heap_realloc`, one allocation) a block of more than
-    /// `HEAP_REALLOC_COPY_MAX` bytes and moves a smaller one; any other allocator runs
-    /// `resize_raw`'s resize and moves the block where it did not grow. `None` where the
-    /// `alloc` aborts here.
+    /// aligned to `align`: the address the allocation is at now (decision 1241). The root's is
+    /// one call of `weir_rt_heap_realloc`, which moves a block of up to a page itself and
+    /// `realloc`s a larger one (decision 1422); any other allocator runs `resize_raw`'s resize
+    /// and moves the block where it did not grow. `None` where the `alloc` aborts here.
     pub(super) fn emit_realloc_raw(
         &mut self,
         cid: &CapId,
@@ -325,17 +320,20 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         (n, align): (Operand, usize),
         span: Span,
     ) -> Res<Option<Operand>> {
+        if let CapId::Root(RootEffect::Alloc) = cid {
+            // One call, not its `alloc`, copy and `free` at every growth site: the call is
+            // `cold`, so LLVM lays a buffer's growth out of line and leaves it out of the loop's
+            // cost. The site does each of the three ops (and the copy, `cost::block_moves`).
+            for op in ["resize", "alloc", "free"] {
+                self.note_alloc(op, cid, span);
+            }
+            let a = Operand::Fixed(IntTy::Usize, align as i128);
+            let args = vec![ptr, old, n, a];
+            return Ok(Some(self.rt_value(MirTy::Ptr, RtFn::HeapRealloc, args)));
+        }
         let ptr = self.temp(MirTy::Ptr, Rvalue::Use(ptr));
-        let root = matches!(cid, CapId::Root(RootEffect::Alloc));
         let (kept_bb, moved_bb, join_bb) = (self.new_block(), self.new_block(), self.new_block());
-        let cond = if root {
-            // glibc's `realloc` of a small block costs more than the `malloc`, copy and `free`
-            // it would replace (tcache), and its in-place growth saves only a small copy
-            // (decision 1422).
-            let max = Operand::Fixed(IntTy::Usize, HEAP_REALLOC_COPY_MAX as i128);
-            let big = Rvalue::Binary(BinOp::Gt, n.clone(), max);
-            self.temp(MirTy::Bool, big)
-        } else {
+        let cond = {
             if let CapId::ArenaAlloc(_) = cid {
                 // An arena grows no block of no bytes in place (an empty `Buf`'s is the zero
                 // block, in no chunk), so its growth bumps without asking (decision 15263).
@@ -358,15 +356,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         let out = Place::local(self.new_local(MirTy::Ptr), MirTy::Ptr);
         self.branch(cond, kept_bb, moved_bb);
         self.cur = Some(kept_bb);
-        let kept = if root {
-            self.note_alloc("resize", cid, span);
-            let a = Operand::Fixed(IntTy::Usize, align as i128);
-            let args = vec![ptr.clone(), old.clone(), n.clone(), a];
-            self.rt_value(MirTy::Ptr, RtFn::HeapRealloc, args)
-        } else {
-            ptr.clone()
-        };
-        self.assign(out.clone(), Rvalue::Use(kept));
+        self.assign(out.clone(), Rvalue::Use(ptr.clone()));
         self.terminate(Terminator::Goto(join_bb));
         self.cur = Some(moved_bb);
         let a = Operand::Fixed(IntTy::Usize, align as i128);

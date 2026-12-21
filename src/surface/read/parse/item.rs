@@ -392,7 +392,13 @@ impl<'s> Parser<'s> {
         let mut seen = Vec::new();
         let mut has_destr = false;
         let mut has_align = false;
-        while !self.is_sym(Sym::LBrace) && !self.is_kw("invariant") && !self.is_eof() {
+        // A tuple struct's attributes end at its `;` or its drop glue.
+        while !self.is_sym(Sym::LBrace)
+            && !self.is_sym(Sym::Semi)
+            && !self.is_kw("invariant")
+            && !self.is_kw("drop")
+            && !self.is_eof()
+        {
             if self.is_kw("align") && self.is_sym_at(1, Sym::LParen) {
                 if has_align {
                     return self.err_here(format!("duplicate {what} attribute `align`"));
@@ -450,24 +456,50 @@ impl<'s> Parser<'s> {
     fn struct_decl(&mut self) -> PResult<()> {
         self.decl_name("struct")?;
         self.opt_tparams(TpSite::Plain)?;
-        self.type_attrs("struct")?;
-        self.opt_invariant()?;
-        if self.is_sym(Sym::Semi) {
-            return self.err_here(
-                "a struct with no fields is written with braces, `struct Name {}`, and its value `Name {}`",
-            );
+        // `struct N(pub A, B): k;`: a tuple struct, its fields `_0`, `_1`, … (surface.md §3).
+        let tuple = self.is_sym(Sym::LParen);
+        if tuple {
+            if self.is_sym_at(1, Sym::RParen) {
+                return self.err_here(
+                    "a struct with no fields is written with braces, `struct Name {}`, and its value `Name {}`",
+                );
+            }
+            self.comma_list(Sym::LParen, Sym::RParen, |p| {
+                p.doc_sub(SyntaxKind::TupleField, |p| {
+                    p.eat_kw("pub");
+                    p.item_ty()
+                })
+            })?;
         }
-        self.comma_list(Sym::LBrace, Sym::RBrace, |p| {
-            p.doc_sub(SyntaxKind::Param, |p| {
-                p.eat_kw("pub");
-                p.field()?;
-                // `= e`: the field's default, a `const` (surface.md §3).
-                if p.eat_sym(Sym::Assign) {
-                    p.expr()?;
-                }
-                Ok(())
-            })
-        })?;
+        self.type_attrs("struct")?;
+        if tuple {
+            if self.is_kw("invariant") {
+                return self.err_here(
+                    "a tuple struct takes no `invariant`, which names fields: give the fields names, `struct Name { a: A } invariant …`",
+                );
+            }
+            if !self.is_kw("drop") {
+                return self.expect_sym(Sym::Semi);
+            }
+        } else {
+            self.opt_invariant()?;
+            if self.is_sym(Sym::Semi) {
+                return self.err_here(
+                    "a struct with no fields is written with braces, `struct Name {}`, and its value `Name {}`",
+                );
+            }
+            self.comma_list(Sym::LBrace, Sym::RBrace, |p| {
+                p.doc_sub(SyntaxKind::Param, |p| {
+                    p.eat_kw("pub");
+                    p.field_named("a struct field")?;
+                    // `= e`: the field's default, a `const` (surface.md §3).
+                    if p.eat_sym(Sym::Assign) {
+                        p.expr()?;
+                    }
+                    Ok(())
+                })
+            })?;
+        }
         if self.is_kw("drop") {
             self.sub(SyntaxKind::DropGlue, |p| {
                 p.bump_kw();

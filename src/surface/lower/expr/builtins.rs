@@ -491,6 +491,33 @@ impl BodyLowerer<'_> {
                 }
                 old
             }
+            // `swap(a, b)` exchanges `*a` and `*b`: both are `&mut T` of the first's `T`. Each
+            // operand is a place `replace`'s first takes: an element's borrow `&mut v[i]`, a
+            // call, is bound to a temporary before the statement, in order, as `replace(&mut
+            // v[i].f, x)`'s is (`lower_elem_in_place`), so Core W reads an `&mut` local there.
+            Builtin::Swap => {
+                let mut first = None;
+                for a in args.iter().take(2) {
+                    let before = self.before();
+                    let (mut e, t) = self.lower_place_or_expr(a);
+                    if let ast::ExprKind::Borrow(true, elem) = &a.kind
+                        && let ast::ExprKind::Index {
+                            index: ast::IndexArg::Elem(_),
+                            ..
+                        } = &elem.kind
+                    {
+                        e = self.hoist_borrowed_temp(before, e, &t, a.span);
+                    }
+                    match &first {
+                        None => first = Some(t),
+                        Some(f) => {
+                            self.infer.unify(f, &t);
+                        }
+                    }
+                    core_args.push(e);
+                }
+                ITy::Unit
+            }
             // `unbox(b)`, `Box::into_inner(b)`: the payload of the owned box `b`.
             Builtin::Unbox => {
                 let mut payload = ITy::Error;

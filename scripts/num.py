@@ -13,6 +13,7 @@ type's `impl` is this template at that type. Signed-only and unsigned-only metho
 `reverse_bits`), as it has no `leading_zeros` (decision 4305). Edit the template here, run
 `--write`, then `weir fmt --check std/num.weir` and `weir interface --bless`.
 """
+import math
 import sys
 from pathlib import Path
 
@@ -63,27 +64,62 @@ HEADER = """\
 use tuple::{};
 """
 
-HELPERS = """
-// The integer square root of `x`, digit by digit in base 4: `res` is the root of the bits seen
-// so far, `op` the remainder. O(bits), no division, no float.
-fn isqrt64(x: u64) -> u64 ensures result <= x {
-    if x < 2 { return x };
-    let op = x;
-    let res: u64 = 0;
-    let bit: u64 = 1 << ((63 -% x.leading_zeros()) & 62);
-    while bit != 0 {
-        let t = res +% bit;
-        if op >= t {
-            op -%= t;
-            res = (res >> 1) +% bit;
-        } else {
-            res >>= 1;
-        };
-        bit >>= 2;
-    }
-    if res <= x { res } else { x }
-}
+# The roots of 0, 16, 32, … 240, packed four bits each, where `isqrt64` starts.
+ROOTS_BY_16 = sum(math.isqrt(16 * i) << (4 * i) for i in range(16))
 
+
+# One function with one loop, so that a check reaching any width's `isqrt` elaborates little: what
+# a check pays grows with the code of the items it reaches, and a tuple result loads `std::tuple`,
+# which put `weir check` of a program over every width's `isqrt` 2% over its base (decision 15546).
+HELPERS = f"""
+// The integer square root of `x` [from Rust's `isqrt`]: `x` shifted left by an even `sh` until
+// one of its top two bits is set; the root `s` of its top 8 bits `t`, read from the roots of 0,
+// 16, 32, … 240 packed four bits each (root `i` in bits `4i` to `4i + 3`) and corrected once (the
+// roots of `16i` and `16i + 15` differ by at most one for `i` at least 1), with its remainder
+// `r = t - s * s`; then up to three steps of Zimmermann's Karatsuba square root, each doubling
+// the bits of `s` from one division and correcting `s` once by the sign of the new remainder (one
+// of the top two bits being set keeps `s` at least half its range, so the divisor is 0 only for
+// `x = 0`), until they cover `x`'s bits. The root of those bits, shifted right by half the shift
+// they had, is `x`'s. O(1): a division for each doubling of the root's bits past 8 (none below
+// 256, three past 2^32), no float, the same on every target.
+fn isqrt64(x: u64) -> u64 ensures result <= x {{
+    let sh = x.leading_zeros() & 62;
+    let n = x << sh;
+    let t = n >> 56;
+    let s = ({ROOTS_BY_16:#x} >> ((t >> 2) & 60)) & 15;
+    if (s +% 1) *% (s +% 1) <= t {{ s +%= 1 }};
+    let r = t -% s *% s;
+    // Step `i` takes `s` and `r` from the top `w = 2k` bits of `n` to its top `4k`, `k = 4 << i`;
+    // none is taken once the bits below the top `w` are the zeros of the shift.
+    let w: u64 = 8;
+    for i in 0..3u64 {{
+        if 64 -% w <= sh {{ break }};
+        let k = (4 << i) & 31;
+        let lo = (n >> ((64 -% (k << 2)) & 63)) & ((1 << ((k << 1) & 63)) -% 1);
+        let num = (r << k) | (lo >> k);
+        let den = s << 1;
+        if den != 0 {{
+            let q = num / den;
+            let a = ((num % den) << k) | (lo & ((1 << k) -% 1));
+            s = (s << k) +% q;
+            let qq = q *% q;
+            if qq <= a {{
+                r = a -% qq
+            }} else {{
+                r = (a +% (s << 1)) -% 1 -% qq;
+                s -%= 1;
+            }};
+        }};
+        w +%= w;
+    }}
+    // `s` is the root of the top `w` bits of `n`, `x` shifted left by `back` past them.
+    let back = (sh -% (64 -% w)) & 62;
+    let root = s >> (back >> 1);
+    if root <= x {{ root }} else {{ x }}
+}}
+"""
+
+HELPERS += """
 // The number of decimal digits of `x` past the first: `ilog10` of a positive `x`. O(digits).
 fn ilog10_64(x: u64) -> u32 ensures result <= 19 {
     let n: u32 = 0;
@@ -350,25 +386,32 @@ def methods(t, signed, bits, u):
         )
 
     # Roots and logarithms.
+    # Every width's root is `isqrt64`'s of the value widened.
     wide = "u64::from(self)" if not signed else "self.wrap::<u64>()"
     if signed:
         m(
             "The integer square root, the largest `r` with `r * r <= self`. Panics when `self` is\n"
-            "negative, as Rust's does. O(bits).",
+            "negative, as Rust's does. O(1).",
             f"isqrt(self) -> {t} {panic} ensures result >= 0, result <= self",
             f"""        if self < 0 {{ Panic.panic("argument of integer square root cannot be negative") }};
         let r = isqrt64({wide}).wrap::<{t}>();
         if 0 <= r && r <= self {{ r }} else {{ 0 }}""",
         )
         m(
-            "The integer square root, or `None` when `self` is negative. O(bits).",
+            "The integer square root, or `None` when `self` is negative. O(1).",
             f"checked_isqrt(self) -> Option<{t}>",
             f"""        if self < 0 {{ return None }};
         Some(isqrt64({wide}).wrap::<{t}>())""",
         )
+    elif bits == 64:
+        m(
+            "The integer square root, the largest `r` with `r * r <= self`. O(1).",
+            f"isqrt(self) -> {t} ensures result <= self",
+            "        isqrt64(self)",
+        )
     else:
         m(
-            "The integer square root, the largest `r` with `r * r <= self`. O(bits).",
+            "The integer square root, the largest `r` with `r * r <= self`. O(1).",
             f"isqrt(self) -> {t} ensures result <= self",
             f"""        let r = isqrt64({wide}).wrap::<{t}>();
         if r <= self {{ r }} else {{ self }}""",

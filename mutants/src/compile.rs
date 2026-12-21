@@ -105,6 +105,9 @@ pub const TARGETS: &[Target] = &[
     every("lsp"),
     every("fmt"),
     every("copies"),
+    // Each machine-applicable fix and `owned` suggestion over the reject corpora, applied and
+    // checked again: what only a diagnostic's help carries (backlog L64 item 11).
+    every("fixes"),
     Target {
         name: "native",
         only_for: Some("src/native/"),

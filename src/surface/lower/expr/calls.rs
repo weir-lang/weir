@@ -734,6 +734,27 @@ impl BodyLowerer<'_> {
                 expected,
             );
         }
+        // A struct's value: `N(a, …)` of a tuple struct (`Self(a, …)` in its `impl`), `N` a
+        // name in scope. A braced struct's name is refused there, unless it is also a variant's
+        // name, which the message below speaks of (the variant the struct hides).
+        let st = match &callee.kind {
+            ast::ExprKind::Name(id) if id.name == "Self" => self.self_struct(),
+            ast::ExprKind::Name(id)
+                if self.env.decls.tuple_arity(&callee_name).is_none()
+                    && (self.env.decls.variant_names()).any(|(_, vs)| vs.contains(&id.name)) =>
+            {
+                None
+            }
+            _ => (resolved && self.env.decls.is_struct(&callee_name)).then(|| callee_name.clone()),
+        };
+        if let Some(st) = st {
+            let path = match &callee.kind {
+                ast::ExprKind::Path(path) => path.clone(),
+                ast::ExprKind::Name(id) => vec![id.clone()],
+                _ => unreachable!("a name or a path"),
+            };
+            return self.lower_tuple_struct_lit(&st, &path, (targs, caps), args, span, expected);
+        }
         // 3. Built-in: the one a `#[builtin]` declaration the name resolved to declares, or by
         // its bare name one `std::prelude` declares (surface.md §3 "Built-in declarations").
         let builtin = match resolved {

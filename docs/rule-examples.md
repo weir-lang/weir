@@ -290,27 +290,26 @@ error[R-EnsureFact]: `8` returns where the function ensures `result < 8`, and no
 
 ## R-EntryFact
 
-From tests/surface/reject/R-surface-bytes-index-unproved.weir.
+From tests/surface/reject/R-iter-chunks-exact-zero.weir.
 
 ```weir
-pub fn second(b: &[u8]) -> u8 {
-    b[1]
+fn count(v: &[u8]) -> usize {
+    let s: usize = 0;
+    for c in v.chunks_exact(0) { s +%= c.len() }
+    s
 }
 
-fn main() -> u8 {
-    let b = [0u8; 4];
-    second(&b)
-}
+fn main() -> usize { count(b"abcd") }
 ```
 
 ```text
-error[R-EntryFact]: `b[1]` needs `1usize < b.len`
- --> example.weir:2:5
+error[R-EntryFact]: `for c in v.chunks_exact(0) { s +%= c.len() }` needs `0 < 0usize`
+ --> example.weir:3:5
   |
-2 |     b[1]
-  |     ^^^^
-  = `byte_at` requires `i < b.len` at entry, and no fact here proves it; no fact here names `b.len`
-    beyond its type; establish it with a dominating `if`, or call a checked form
+3 |     for c in v.chunks_exact(0) { s +%= c.len() }
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = `std::slice::chunks_exact` requires `0 < n` at entry, and no fact here proves it; it names only
+    literals, and it is false of them; establish it with a dominating `if`, or call a checked form
 ```
 
 ## R-Envelope

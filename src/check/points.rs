@@ -407,6 +407,7 @@ impl<'p> Checker<'p> {
             let exit = Flow {
                 origins: state.origins,
                 stores: state.stores,
+                elided_gains: state.elided_gains,
                 abort_why: why,
                 ..Flow::default()
             };
@@ -536,8 +537,12 @@ impl<'p> Checker<'p> {
                 *e = true;
             }
         }
+        // An element range owns nothing and ends only with the storage or shape it depends on
+        // (R-Disjoint clause 6): a range of storage the abort leaves intact outlives it.
         let outs: Vec<usize> = ctx.nodes.out_refs.values().copied().collect();
-        for id in (0..n).filter(|&id| ending[id] && ctx.locals[id].level > t) {
+        let ends =
+            |id: usize| ctx.locals[id].level > t && ctx.locals[id].kind != LocalKind::Element;
+        for id in (0..n).filter(|&id| ending[id] && ends(id)) {
             if !outs.contains(&id) {
                 let held = self.ends_owing(ctx, &mut state, id, scoped[id]);
                 ended.extend(held.map(|h| (id, h)));

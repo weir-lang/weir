@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use super::resolve::MISSING_CAP;
 use super::types::{Shape, View};
-use super::{BodyLowerer, LoopInfo, OPEN_OPTION_TRY, wrap};
+use super::{BodyLowerer, LoopInfo, OPEN_OPTION_TRY};
 use crate::surface::lower::Made;
 use crate::surface::lower::env::ty_head;
 use crate::surface::lower::ity::ITy;
@@ -14,8 +14,8 @@ use crate::surface::nav::{Target, TryExit};
 use crate::surface::read::ast;
 use crate::surface::{SRule, SurfaceError};
 use crate::syntax::{
-    AMBIENT, ArrayOp, Expr, ExprId, ExprKind, IntTy, MatchArm, MatchMode, Mutability, Span, Stmt,
-    Ty, VariantPat,
+    AMBIENT, ArrayOp, Expr, ExprId, ExprKind, IntTy, MatchArm, MatchMode, Mutability, RootEffect,
+    Span, Stmt, Ty, VariantPat,
 };
 
 /// A conversion `?` makes: wrap the error by `variant` (a Core W name) of enum type `target`.
@@ -976,18 +976,65 @@ impl BodyLowerer<'_> {
         }
         let Some(mutable) = borrowed.or(view.borrow) else {
             match view.shape {
-                // What Rust's by-value loop over an array of `Copy` elements yields, so the
-                // rewrite is machine-applicable.
+                // An array of `copy` elements is iterated by value, as Rust 2021's: the array is
+                // copied once into a local, `{ let c = a; for e in &c { let x = *e; body } }`, so
+                // the body may write `a` and each `x` is the element as it was at entry.
                 Shape::Array {
                     copy_elem: true, ..
                 } => {
-                    let msg = "an array is iterated by reference: `for x in &a` and `a.iter()` give each element as `&T`, `a.iter().copied()` gives its value";
-                    let title = "iterate over the values: `.iter().copied()`".to_string();
-                    let fix = wrap(iter, ("", ".iter().copied()"), title, true);
-                    self.err_fix(SRule::Type, span, msg, fix)
+                    self.next_b += 1;
+                    let (c, e) = (format!("__c{}", self.next_b), format!("__e{}", self.next_b));
+                    self.made.push(Made::Temp {
+                        name: c.clone(),
+                        of: iter.span,
+                    });
+                    let (each_var, each_body) = match var.name.as_str() {
+                        "_" => (var.clone(), body.clone()),
+                        _ => {
+                            let read = mk(
+                                ast::ExprKind::Unary(ast::UnOp::Deref, Box::new(name(&e, span))),
+                                var.span,
+                            );
+                            let bind = ast::Stmt::Let {
+                                name: var.clone(),
+                                ty: None,
+                                init: read,
+                                span: var.span,
+                            };
+                            let inner = mk(ast::ExprKind::Block(body.clone()), body.span);
+                            (
+                                ident(&e, var.span),
+                                block(vec![bind], Some(inner), body.span),
+                            )
+                        }
+                    };
+                    let lent = mk(
+                        ast::ExprKind::Borrow(false, Box::new(name(&c, iter.span))),
+                        iter.span,
+                    );
+                    let each = mk(
+                        ast::ExprKind::ForEach {
+                            label: label.cloned(),
+                            var: each_var,
+                            iter: Box::new(lent),
+                            body: each_body,
+                        },
+                        span,
+                    );
+                    let whole = block(vec![let_(&c, iter.clone(), iter.span)], Some(each), span);
+                    return self.lower_expr(&mk(ast::ExprKind::Block(whole), span), expected);
                 }
+                // An element type still open here (`[None, None]` before the write that fixes
+                // it) does not yet say whether the elements are `copy`: the loop is decided
+                // only from a known type, so the error says to write it.
+                Shape::Array { .. } if self.elem_open(place) => {
+                    let msg = "the element type of this array is not known at the loop, so whether `for x in a` gives each element's value (`copy` elements) or must borrow the array is not decided: write the array's type, `let a: [T; N] = …`";
+                    self.err(SRule::Type, span, msg)
+                }
+                // No by-value iterator moves elements out of an array. Which borrow checks
+                // depends on what the body does with `x`, so the help is words, no edit.
                 Shape::Array { .. } => {
-                    let msg = "an array is iterated by reference: `for x in &a` (or `a.iter()`) gives each element as `&T`";
+                    let msg = "an array of elements that are not `copy` is iterated by reference: `for x in &a` gives each element as `&T`, `for x in &mut a` as `&mut T` to change it";
                     self.err(SRule::Type, span, msg)
                 }
                 _ => self.err(
@@ -1004,6 +1051,15 @@ impl BodyLowerer<'_> {
             view,
         };
         self.lower_for(label, var, source, body, span, expected)
+    }
+
+    /// Whether the element type of array `place` still holds an unsolved variable (an
+    /// unsuffixed literal's aside, which settles to a number).
+    fn elem_open(&mut self, place: &ast::Expr) -> bool {
+        self.peek(place, |s, t| match s.infer.resolve(t) {
+            ITy::Array(_, elem) => s.infer.has_open(&elem),
+            _ => false,
+        })
     }
 
     /// Whether `place`'s type, through every `&`, is indexable: it has inherent methods `len`
@@ -1056,11 +1112,14 @@ impl BodyLowerer<'_> {
         })
     }
 
-    /// `for var in s.chunks_exact(N)` over a `Buf<T>`, a `[T]` or an array `s` (through at
-    /// most one borrow; an array's view, systems.md §18.3), `N` a positive literal: `var` is each
-    /// `&s[i..i + N]` in turn, the last `len % N` elements left, and `N <= var.len()` is a fact
+    /// `for var in s.chunks_exact(n)` over a `Buf<T>`, a `[T]` or an array `s` (through at
+    /// most one borrow; an array's view, systems.md §18.3), `n` a `usize`: `var` is each
+    /// `&s[i..i + n]` in turn, the last `len % n` elements left, and `n <= var.len()` is a fact
     /// in the body. A sub-view's length is no fact of the checker, so the body runs under that
-    /// test, which always holds (`var.len` is `__ci - __lo`).
+    /// test, which always holds (`var.len` is `__ci - __lo`). That is for a positive literal
+    /// `n`; any other `n` pulls std's iterator `chunks_exact_checked(s, n)` (a `panic` when `n`
+    /// is 0) in a function with `Panic`, else `chunks_exact(s, n)`, which requires `0 < n`, and
+    /// gives the body no fact of `var.len()`.
     #[allow(clippy::too_many_arguments)]
     fn lower_for_chunks(
         &mut self,
@@ -1072,18 +1131,19 @@ impl BodyLowerer<'_> {
         span: Span,
         expected: Option<&ITy>,
     ) -> (Expr, ITy) {
-        let n = match args {
+        let width = match args {
             [
                 ast::Expr {
                     kind: ast::ExprKind::Int(n, None | Some(IntTy::Usize)),
                     ..
                 },
-            ] if *n > 0 => *n,
+            ] if *n > 0 => Ok(*n),
+            [n] => Err(n),
             _ => {
                 self.err(
                     SRule::Type,
                     span,
-                    "`chunks_exact` takes the chunk length as a positive integer literal",
+                    "`chunks_exact` takes the chunk length, a `usize`",
                 );
                 return self.error_node(span);
             }
@@ -1105,6 +1165,25 @@ impl BodyLowerer<'_> {
                     "`chunks_exact` splits a `Buf<T>`, a `[T]` or an array",
                 );
                 return self.error_node(span);
+            }
+        };
+        let n = match width {
+            Ok(n) => n,
+            Err(n) => {
+                let callee = match self.caps.has(RootEffect::Panic) {
+                    true => "chunks_exact_checked__std__slice",
+                    false => "chunks_exact__std__slice",
+                };
+                let chunks = Self::prim_ast(ast::Prim::Std(callee), vec![source, n.clone()], span);
+                self.next_b += 1;
+                let it = format!("__it{}", self.next_b);
+                self.made.push(Made::ForIter {
+                    name: it.clone(),
+                    iter: chunks.span,
+                    call: span,
+                });
+                let pull = pull_loop(&it, label, var, &chunks, body, span);
+                return self.lower_expr(&pull, expected);
             }
         };
         let lit = || mk(ast::ExprKind::Int(n, Some(IntTy::Usize)), span);
@@ -1193,18 +1272,9 @@ impl BodyLowerer<'_> {
             },
             span,
         );
-        let whole = block(
-            vec![
-                let_("__cs", source, span),
-                let_(
-                    "__ci",
-                    mk(ast::ExprKind::Int(0, Some(IntTy::Usize)), span),
-                    span,
-                ),
-            ],
-            Some(entered),
-            span,
-        );
+        let zero = mk(ast::ExprKind::Int(0, Some(IntTy::Usize)), span);
+        let lets = vec![let_("__cs", source, span), let_("__ci", zero, span)];
+        let whole = block(lets, Some(entered), span);
         self.lower_expr(&mk(ast::ExprKind::Block(whole), span), expected)
     }
 

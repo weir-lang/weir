@@ -6,14 +6,20 @@
 //! top and sifts it once.
 
 // A binary max-heap in one `Buf`: element `i`'s children are `2i + 1` and `2i + 2`, and no
-// element orders after its parent. Elements move only by `Buf::swap`, so `T` need not be `copy`.
+// element orders after its parent. The sifts are `unsafe` code, so this module is listed in
+// std's manifest: each moves a hole, as Rust's does. The sifted element is read out of its slot,
+// each element it passes moves into the hole, one slot a level, and it is written where the hole
+// stops. While the hole is open its slot is uninitialised and the element is held in a local;
+// nothing between the read and the write can abort, since `Ord::cmp` performs nothing (its row is
+// empty), so no path leaves the hole open. Every slot touched is below the view's length.
 use clone::{Clone};
-use cmp::{Ord, Less, Equal, Greater};
+use cmp::{Ord, Greater};
 use debug::{Debug};
 use default::{Default};
 use string::{Fmt, put_str};
 use buf::{Buf};
 use iter::{Iterator};
+use raw::{ptr_offset, ptr_read, ptr_write, slice_ptr};
 
 /// A max-heap over a growable buffer, as Rust's `BinaryHeap`.
 ///
@@ -25,56 +31,99 @@ pub struct BinaryHeap<T> {
     items: Buf<T>,
 }
 
-// Whether element `i` orders after element `j`; `false` when either is past the end.
-fn after<T: Ord>(v: &Buf<T>, i: usize, j: usize) -> Bool {
-    if i < v.len() && j < v.len() {
-        match (&v[i]).cmp(&v[j]) {
-            Less => false,
-            Equal => false,
-            Greater => true,
+// Whether `a` orders after `b`.
+fn after<T: Ord>(a: &T, b: &T) -> Bool {
+    match a.cmp(b) {
+        Greater => true,
+        _ => false,
+    }
+}
+
+// The greater of the children `l` and `l + 1` in the heap `0..end`; `l` when it is the only one,
+// or the two compare `Equal`.
+fn greater_child<T: Ord>(
+    v: &Buf<T>,
+    l: usize,
+    end: usize,
+) -> usize requires l < end, end <= v.len ensures result < end {
+    let r = l + 1;
+    if r < end && after(&v[r], &v[l]) { r } else { l }
+}
+
+// Moves element `at` up while it orders after its parent; answers where it stops.
+fn sift_up<T: Ord>(v: &mut Buf<T>, at: usize) -> usize {
+    if v.len <= at { return at };
+    unsafe {
+        let p = slice_ptr(v.as_slice());
+        let x = ptr_read(ptr_offset(p, at));
+        let i = at;
+        while 0 < i {
+            let parent = (i -% 1) / 2;
+            // Always true (`parent < i < len`); the facts do not follow `/`.
+            if v.len <= parent { break };
+            if !after(&x, &v[parent]) { break };
+            ptr_write(ptr_offset(p, i), ptr_read(ptr_offset(p, parent)));
+            i = parent;
         }
-    } else {
-        false
+        ptr_write(ptr_offset(p, i), x);
+        i
     }
 }
 
-// Moves element `at` up while it orders after its parent.
-fn sift_up<T: Ord>(v: &mut Buf<T>, at: usize) {
-    let i = at;
-    while 0usize < i {
-        let below = i -% 1;
-        let p = below / 2usize;
-        if !after(v, i, p) { break };
-        if i < v.len() && p < v.len() { v.swap(i, p) };
-        i = p;
-    }
-}
-
-// Moves element `at` of the heap `0..end` down while a child orders after it, swapping with the
-// greater child. A child index past `usize` saturates, so it is past `end`.
+// Moves element `at` of the heap `0..end` down while a child orders after it, into the greater
+// child's place. `end` is at most the length. A child index past `usize` saturates, so it is
+// past `end`.
 fn sift_down_from<T: Ord>(v: &mut Buf<T>, at: usize, end: usize) {
-    let i = at;
-    loop {
-        let l = i.saturating_mul(2usize).saturating_add(1usize);
-        if l >= end { break };
-        let r = l +% 1;
-        let c = if r < end && after(v, r, l) { r } else { l };
-        if !after(v, c, i) { break };
-        if c < v.len() && i < v.len() { v.swap(c, i) };
-        i = c;
+    if v.len < end || end <= at { return };
+    unsafe {
+        let p = slice_ptr(v.as_slice());
+        let x = ptr_read(ptr_offset(p, at));
+        let i = at;
+        loop {
+            let l = i.saturating_mul(2).saturating_add(1);
+            if l >= end { break };
+            let c = greater_child(v, l, end);
+            if !after(&v[c], &x) { break };
+            ptr_write(ptr_offset(p, i), ptr_read(ptr_offset(p, c)));
+            i = c;
+        }
+        ptr_write(ptr_offset(p, i), x);
     }
 }
 
 // Moves the root of the heap `0..end` down.
 fn sift_down<T: Ord>(v: &mut Buf<T>, end: usize) {
-    sift_down_from(v, 0usize, end)
+    sift_down_from(v, 0, end)
+}
+
+// Moves the root down to a leaf through the greater child at each level, with no comparison
+// against the root, then up from there: the root is a former leaf in `pop`, so it belongs near
+// the bottom, and this compares once a level where `sift_down` compares twice [from Rust's
+// `sift_down_to_bottom`].
+fn sift_down_to_bottom<T: Ord>(v: &mut Buf<T>) {
+    let end = v.len;
+    if end == 0 { return };
+    let i: usize = 0;
+    unsafe {
+        let p = slice_ptr(v.as_slice());
+        let x = ptr_read(p);
+        let l: usize = 1;
+        while l < end {
+            let c = greater_child(v, l, end);
+            ptr_write(ptr_offset(p, i), ptr_read(ptr_offset(p, c)));
+            i = c;
+            l = c.saturating_mul(2).saturating_add(1);
+        }
+        ptr_write(ptr_offset(p, i), x);
+    };
+    sift_up(v, i);
 }
 
 // Floyd's heapify: every parent sifted down, last first, O(n) comparisons in all.
 fn heapify<T: Ord>(v: &mut Buf<T>) {
-    let n = v.len();
-    let p = n / 2usize;
-    while 0usize < p {
+    let n = v.len;
+    let p = n / 2;
+    while 0 < p {
         p -%= 1;
         sift_down_from(v, p, n);
     }
@@ -148,11 +197,11 @@ impl<T: Ord, r> BinaryHeap<T> in r {
 
     /// Removes and returns the greatest element; `None` when empty. O(log n).
     pub fn pop(&mut self) -> Option<T> {
-        let n = self.items.len();
-        if 0usize < n { self.items.swap(0usize, n - 1usize) };
-        let x = self.items.pop();
-        sift_down(&mut self.items, self.items.len());
-        x
+        let last = self.items.pop() ?? return None;
+        if self.items.len == 0 { return Some(last) };
+        let top = self.items.replace_at(0, last);
+        sift_down_to_bottom(&mut self.items);
+        Some(top)
     }
 
     /// Puts `x` in place of the greatest element and answers that element, sifting `x` down
@@ -311,7 +360,9 @@ impl<T: Ord + owned + drops {Alloc}, r> BinaryHeap<T> in r {
         o.items.reverse();
         while let Some(x) = o.items.pop() {
             self.items.push(x);
-            if !rebuild { sift_up(&mut self.items, self.items.len() -% 1) };
+            if !rebuild {
+                sift_up(&mut self.items, self.items.len() -% 1);
+            };
         };
         if rebuild { heapify(&mut self.items) };
     }

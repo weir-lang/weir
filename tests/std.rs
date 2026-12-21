@@ -22,7 +22,7 @@
 //! --max-fuel 1000000` reproduce the limit (bisect `--max-fuel`; `--trace-steps` lines are not
 //! steps). Split a long check into `#[test]`s, and give its full-size run to a tests/native.rs
 //! test that builds it with -O2: `btree_long_native` runs programs that take their size from an
-//! argument with `full`, `calendar_full_range_native` and `num_u8_i8_exhaustive_native` swap
+//! argument with `full`, `calendar_full_range_native` and `num_exhaustive_native` swap
 //! another function in as `main`. Footers compare after trimming each line's trailing spaces,
 //! so a padded value is printed between brackets (`[{x:>4}]`); `weir fmt` drops the space after
 //! `//> trace:`. A `net*` or `sim_net*` program that opens a socket names its port as `const

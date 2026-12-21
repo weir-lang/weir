@@ -76,7 +76,7 @@ PATH_TOKEN = re.compile(
 # it runs is a sweep it would run per mutant (decisions 4571, 4753). These targets' tests are the
 # corpus, so their loops are the point: the surface cases and the formatter's run over them pin
 # src/surface since the pass examines it (decision 4877).
-CORPUS_TARGETS = {"corpus", "spec", "examples", "surface", "fmt"}
+CORPUS_TARGETS = {"corpus", "spec", "examples", "surface", "fmt", "fixes"}
 CORPUS_LOOP = re.compile(
     r"common::(?:programs|case_files\w*|example_files|surface_example_files)\(|load_seeds\(|collect_files\(")
 

@@ -180,7 +180,7 @@ impl Uses {
                 }
                 alts.iter().for_each(|a| self.shape(a));
             }
-            ast::Pattern::At(_, q, _) => self.shape(q),
+            ast::Pattern::At(_, q, _) | ast::Pattern::Ref(q, _) => self.shape(q),
             ast::Pattern::Variant { args, .. } => {
                 args.iter().flatten().for_each(|a| self.shape(a));
             }

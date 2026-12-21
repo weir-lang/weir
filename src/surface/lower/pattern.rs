@@ -10,7 +10,7 @@ mod coverage;
 mod resolve;
 
 pub(super) use coverage::{MAX_COVERAGE, coverage};
-pub(super) use resolve::{enums_of, needs_type, resolve};
+pub(super) use resolve::{enums_of, needs_type, not_a_borrow, resolve};
 
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;

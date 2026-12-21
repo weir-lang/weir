@@ -134,6 +134,9 @@ pub enum Builtin {
     /// A fixed-width integer loaded from or stored to a byte window, big- or little-endian.
     Word(WordOp),
     Replace,
+    /// `swap(a, b)`: exchanges `*a` and `*b`, two `&mut T` of one `T`, Rust's `mem::swap`; each
+    /// operand is written as `replace`'s is.
+    Swap,
     /// `unbox[caps](b)`: the payload of the owned box `b`, whose block is released through
     /// `free⟨r⟩` without running the payload's glue (docs/research/unbox.md).
     Unbox,
@@ -1472,6 +1475,7 @@ builtin_names! {
     AllocRef => "alloc_ref",
     LeakRef => "leak_ref",
     Replace => "replace",
+    Swap => "swap",
     Unbox => "unbox",
     Migrate => "migrate",
     Coin => "coin",
@@ -1675,6 +1679,7 @@ impl Builtin {
             Builtin::RcClone(_) | Builtin::Task => s(1, C::None).loud(),
             Builtin::TaskIn => s(2, C::None).loud(),
             Builtin::Replace => s(2, C::None).loud(),
+            Builtin::Swap => s(2, C::None).loud(),
             Builtin::Unbox => s(1, C::Any).loud(),
             Builtin::Gen(op) => match op {
                 GenOp::New => s(2, C::None).lead(1).loud(),

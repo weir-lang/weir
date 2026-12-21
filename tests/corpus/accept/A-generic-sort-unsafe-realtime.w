@@ -24,7 +24,7 @@ struct Item: forget { k: Int }
 handler BoxLt for Lt<Box[heap] Item> shared {
     tail lt(a: &Box[heap] Item, b: &Box[heap] Item) { a.k < b.k }
 }
-fn swap<T>(v: &mut Buf<T>[_], i: usize, j: usize) -> Unit requires i < v.len, j < v.len {
+fn exchange<T>(v: &mut Buf<T>[_], i: usize, j: usize) -> Unit requires i < v.len, j < v.len {
     unsafe {
         let pa = ptr_offset(v.data, i);
         let pb = ptr_offset(v.data, j);
@@ -42,7 +42,7 @@ fn sort<T>[lt: Lt<T> shared](v: &mut Buf<T>[_]) -> Unit within realtime {
                 if j < v.len {
                     let p = sub_proved(j, 1usize);
                     if lt.lt(buf_ref<T>(&*v, j), buf_ref<T>(&*v, p)) {
-                        if j < v.len { swap<T>(v, p, j); j = p } else { () }
+                        if j < v.len { exchange<T>(v, p, j); j = p } else { () }
                     } else { () }
                 } else { () }
             } else { () }

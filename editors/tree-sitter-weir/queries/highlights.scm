@@ -94,7 +94,7 @@
   (#any-of? @function.builtin
     "arena" "tracked_arena" "pool" "alloc_ref" "leak_ref" "gen_new" "gen_get" "gen_set"
     "gen_free" "gen_live" "rc" "rc_clone" "arc" "arc_clone" "queue" "push" "pop" "drop_empty"
-    "migrate" "replace" "unbox" "coin" "choice" "disk_unsynced"
+    "migrate" "replace" "swap" "unbox" "coin" "choice" "disk_unsynced"
     "disk_settle" "disk_lose" "task" "event" "abort" "slots" "slot_new"
     "slot_park" "slot_wake" "slot_push_ready" "slot_next" "slot_take" "slot_done" "slot_parked"
     "slot_take_parked" "slot_drop" "slot_submit" "slot_reap" "slot_cancel" "slot_cancel_all"
@@ -137,7 +137,7 @@
   (#any-of? @function.builtin
     "arena" "tracked_arena" "pool" "alloc_ref" "leak_ref" "gen_new" "gen_get" "gen_set"
     "gen_free" "gen_live" "rc" "rc_clone" "arc" "arc_clone" "queue" "push" "pop" "drop_empty"
-    "migrate" "replace" "unbox" "coin" "choice" "disk_unsynced"
+    "migrate" "replace" "swap" "unbox" "coin" "choice" "disk_unsynced"
     "disk_settle" "disk_lose" "task" "event" "abort" "slots" "slot_new"
     "slot_park" "slot_wake" "slot_push_ready" "slot_next" "slot_take" "slot_done" "slot_parked"
     "slot_take_parked" "slot_drop" "slot_submit" "slot_reap" "slot_cancel" "slot_cancel_all"

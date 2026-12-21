@@ -122,6 +122,14 @@ impl LocalKind {
     pub(super) fn deferred(self) -> bool {
         matches!(self, LocalKind::Child)
     }
+
+    /// Owned past a join if owned on any path into it: a deferred run (`deferred`), and an
+    /// element range (R-Disjoint clause 6), which holds no value and ends only with what it
+    /// depends on (the storage it views and that storage's shape), so a path that never made it
+    /// does not end it: `if c { &mut v[..n] } else { &mut v[n..] }` leaves each arm's view.
+    pub(super) fn joins_any(self) -> bool {
+        matches!(self, LocalKind::Child | LocalKind::Element)
+    }
 }
 
 #[derive(Clone)]
@@ -385,6 +393,12 @@ pub(super) struct Flow {
     pub(super) dead: bool,
     /// Where each `(holder, origin)` pair first arose on this path (R-Escape's primary location).
     pub(super) stores: BTreeMap<(usize, usize), Span>,
+    /// The (holder, origin) pairs a call on this path gave storage of a type parameter's type
+    /// through a trait op's handed-out `Mutex` payload whose borrow that parameter's `owned`
+    /// does not close (`write_back_owned`, R-HandOut clause 7): a missing `owned` did not cause
+    /// the holder to hold them (decision 15525). Joined by union; an assignment resetting the
+    /// holder's origins drops its pairs (`record_stores`).
+    pub(super) elided_gains: BTreeSet<(usize, usize)>,
     /// Per `with` of this function, by level: the state its aborts reach it in, after the
     /// guards and `with` exits they cross have run. Shared with the paths forked from this one
     /// until a path records an abort, as are `unwinding` and `exits`: a join takes a map both
@@ -652,8 +666,9 @@ impl HeadState {
             owned: _,
             maybe: _,
             dead: _,
-            // Diagnostic sites, and the paths a run leaves by: no part of a head.
+            // Diagnostic sites and causes, and the paths a run leaves by: no part of a head.
             stores: _,
+            elided_gains: _,
             aborted: _,
             unwinding: _,
             exits: _,
@@ -1049,6 +1064,7 @@ impl Flow {
             origins,
             dead: _,
             stores,
+            elided_gains,
             aborted: _,
             unwinding: _,
             abort_why: _,
@@ -1063,6 +1079,7 @@ impl Flow {
             maybe: maybe.clone(),
             origins: origins.clone(),
             stores: stores.clone(),
+            elided_gains: elided_gains.clone(),
             stale: stale.clone(),
             owners: owners.clone(),
             uninit: uninit.clone(),
@@ -1102,6 +1119,14 @@ impl Flow {
                 self.stores.entry((h, t)).or_insert(s);
             }
         }
+        let given: Vec<usize> = (self.elided_gains.iter())
+            .filter(|&&(h, o)| o == from && !keep.contains(&h))
+            .map(|&(h, _)| h)
+            .collect();
+        for h in given {
+            self.elided_gains.remove(&(h, from));
+            self.elided_gains.extend(to.iter().map(|&t| (h, t)));
+        }
     }
     /// Records `span` as where `holder` gained each of `origins`; a whole-value store
     /// (`replace`) supersedes earlier sites.
@@ -1120,6 +1145,13 @@ impl Flow {
                 .collect();
             for k in mine {
                 self.stores.remove(&k);
+            }
+            let given: Vec<(usize, usize)> = (self.elided_gains)
+                .range((holder, 0)..=(holder, usize::MAX))
+                .copied()
+                .collect();
+            for k in given {
+                self.elided_gains.remove(&k);
             }
         }
         for &o in origins {
@@ -1692,11 +1724,6 @@ pub(super) struct NodeFacts {
     /// would have been retired with every type parameter closed (`retire_variants_by`): a
     /// missing `owned` did not cause their loss (decision 12610).
     pub(super) retired_anyway: BTreeSet<(usize, usize)>,
-    /// The (holder, origin) pairs a call gave storage of a type parameter's type through a
-    /// trait op's handed-out `Mutex` payload whose borrow that parameter's `owned` does not
-    /// close (`write_back_owned`, R-HandOut clause 7): a missing `owned` did not cause the
-    /// holder to hold them (decision 15525). Recorded through a shared context.
-    pub(super) elided_gains: RefCell<BTreeSet<(usize, usize)>>,
     /// Per variant node, the call whose result a tie took on it only because another type
     /// parameter's `canon` bound lends out of a value of a parameter's type (R-ShapeStable
     /// clause 12), with the note a loss of that shape gives (`Checker::check_fn_call`).
@@ -1726,7 +1753,6 @@ impl NodeFacts {
             // entry an undone pass left names what the next one retires (or hands out) again, or
             // withholds one.
             retired_anyway: _,
-            elided_gains: _,
         } = self;
         gens.retain(|_, &mut g| g < n0);
         loan_gens.retain(|&g, _| g < n0);
@@ -1773,7 +1799,6 @@ impl NodeFacts {
             retired_anyway: _,
             unseen,
             lent_ties,
-            elided_gains,
         } = self;
         fn rekey<T: Clone>(
             m: &BTreeMap<usize, T>,
@@ -1799,12 +1824,6 @@ impl NodeFacts {
             retired_anyway: BTreeSet::new(),
             // A tie made outside is noted at a loss inside of the shape it took.
             lent_ties: rekey(lent_ties, get),
-            // A captured holder keeps inside what a hand-out gave it outside.
-            elided_gains: RefCell::new(
-                (elided_gains.borrow().iter())
-                    .filter_map(|(h, x)| Some((get(h)?, get(x)?)))
-                    .collect(),
-            ),
             // A write inside retires the payload borrows taken outside (R-ShapeStable).
             variants: both(variants),
             // The enclosing function's names for what its `inside` bounds may name (R-Bound).

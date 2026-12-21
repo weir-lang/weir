@@ -1720,6 +1720,8 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **R-spawn-delta-holder-relay** ❌ R-Spawn: R-spawn-delta-holder-later with a fieldless relay `S2` over the instance holding the mutex, serving a copy `Vis0` of the effect, handed to `C`
 
+**A-store-canon-nested-declared-origins** ✅ value 7: a canonical handler's clause hands `put` a borrow of its own local and an `&mut` of another, which `put` stores through the result of its nested trait capability's `mk`, an op declaring that result borrows only its parameter
+
 **R-store-cap-state-callback-capture** ❌ W-ClosureBorrow: a callback literal stores a captured borrow of a block local where its own capability parameter's op lends; `app` calls it with `h`, and `h.rd()` reads it after the block
 
 **R-store-cap-state-callback-param** ❌ W-ClosureBorrow: a callback literal with a capability parameter `d: E` stores its argument where `d`'s op lends (`*d.get() = p`); `run` calls it with `h` and a borrow of a block local, then `h.rd()` reads it after the block
@@ -7613,6 +7615,8 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 
 **R-owner-replace-with-lock** ❌ R-Escape, W-Type
 
+**R-owner-swap-field** ❌ R-Escape, W-Type: R-owner-replace-field with `swap`: the pool a struct's handles live in is swapped for another with a live node in the same slot
+
 **R-rc-of-box** ❌ R-Escape
 
 **R-region-destroy-before-empty-match** ❌ R-Escape: `destroy a` releases region `a` while `b: Box[a] P` is still owed, and the path then ends in an empty `match` on a call that never returns
@@ -7630,6 +7634,16 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 **R-region-sibling-identity** ❌ R-Escape
 
 **A-region-sibling-owners** ✅ R-Escape
+
+**A-swap-locals-and-boxes** ✅ `swap` exchanges two `Int` locals, two owned boxes (no glue run), two fields of one struct and an `Int` field of an `Rc` payload with a local, as `replace` writes in place there
+
+**R-swap-operand-not-place** ❌ W-Type: an element borrow's call `array_mut(&mut arr, 0usize)` written as `swap`'s first operand, then as its second: each operand is what `replace`'s first is, an `&mut` place or an `&mut` local, so the borrow is bound to a local first
+
+**R-swap-unsized-slice** ❌ W-Type: `swap` of two `&mut Slice u8` views of one length, as `swap(a, b)` and as `swap(&mut *a, &mut *b)`: `Slice T` is unsized, so it has no value to move, and `swap` exchanges two values of one sized `T` (hole, found by review)
+
+**A-swap-views-and-elements** ✅ `swap` of two `&mut Slice u8` locals (the views themselves, sized `&mut`s) and of an array element bound to an `&mut` local with an `Int` local, in either position: each operand is what `replace`'s first is, an `&mut` place or an `&mut` local
+
+**A-swap-whole-box-contents-noalias** ✅ `swap(p, q)` of two `noalias` parameters pointing to two boxes' contents, each holding a struct inline, then read through both and handed on as two `&mut` fields: the two places stay disjoint (hole, found by review: the run's `noalias` footprints went stale)
 
 **A-tracked-glue-helper-no-get** ✅ R-RegionRef
 
@@ -11011,6 +11025,8 @@ What shared-reached storage owns is immutable through it: each `R-owned-cell-*` 
 
 **R-owned-cell-rc-box-replace** ❌ W-Type: `replace` of a `Box` field in an `Rc` payload through a second copy while `s` borrows into the box (WriteHunt2 finding 1, decision 7751)
 
+**R-owned-cell-rc-box-swap** ❌ W-Type: R-owned-cell-rc-box-replace with `swap`: the `Box` field of an `Rc` payload is swapped out through a second copy while `s` borrows into the box
+
 **R-owned-cell-ref-box-replace** ❌ W-Type: `replace` of a `Box` field of a tracked-arena object through a copy of its `Ref` while `s` borrows into the box (decision 7751)
 
 **R-owned-cell-shared-state-callee** ❌ W-Type, R-SharedState, R-HandOut: R-owned-cell-shared-state-replace with the `replace` in a callee handed `&mut self.bx` (OwnedCell hunt h28, decision 7752)
@@ -11020,6 +11036,8 @@ What shared-reached storage owns is immutable through it: each `R-owned-cell-*` 
 **R-owned-cell-shared-state-lend-int** ❌ R-SharedState: a `shared` clause lends `&mut` of an `Int` state field to a callee; the `mut` field is a cell no `shared` clause borrows (Kernel W fragment)
 
 **R-owned-cell-shared-state-replace** ❌ W-Type, R-SharedState, R-HandOut: a `shared` handler's `swap` clause replaces its `Box` state field while the `peek` clause's result borrows into it (OwnedCell hunt h01, decision 7752)
+
+**R-owned-cell-shared-state-swap** ❌ W-Type, R-SharedState, R-HandOut: R-owned-cell-shared-state-replace with `swap`: a `shared` handler's clause swaps its `Box` state field out while the `peek` clause's result borrows into it
 
 #### S.6 Handle holders (R-Loan clause 24; decisions 7820-7821)
 

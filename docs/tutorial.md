@@ -2701,7 +2701,8 @@ fn main() -> Int with Alloc, Panic {
 ```
 
 ```text
-error[R-Escape]: `x` depends on `v[..]`, which has been moved or destroyed
+error[R-Escape]: `x` depends on the shape of `v` it was borrowed from (its variant or its elements),
+                 which a write may have changed
   --> main.weir:10:6
    |
 10 |     *x
@@ -3399,6 +3400,8 @@ trace:
 A tuple groups a few values without naming a struct for them: `(Int, Bool)` is a type, `(1, true)` its value, and `t.0`, `t.1` its fields. `div_rem` returns two results at once, and `let (q, r) = …` takes them apart; `println` prints a tuple as it is written. A tuple has two to six components, and it is `copy` when they all are, as `t` is here. `let` and `for` take any pattern that matches every value: `for (i, x) in v.iter().enumerate()` binds both halves of each item. `let Some(x) = o;` is refused, since `None` would match nothing.
 
 A pattern also takes a struct apart. `e.hits` cannot move the box out of `e`, as in Rust, because `e` would be left with a hole in it. The pattern `let Entry { key, hits } = e;` moves every field into a binder of its own and consumes `e`; a field it leaves out with `..` is dropped where the block ends. A struct with a `drop` block keeps its fields: its glue has to run on the whole value, so a pattern may copy a `copy` field out of it but moves none.
+
+A struct whose fields need no names is a *tuple struct*, as in Rust: `struct Meters(pub f64): copy;` is built `Meters(2.5)`, read `m.0` and taken apart `let Meters(x) = m;`, its attributes written after its fields. A pattern `&x` matches a borrow and copies what it points to: `for &x in &xs` binds each element itself, not a `&Int`, and `if let Some(&x) = v.get(i)` the element `get` lends, which must be `copy`.
 
 ```weir
 use std::string::{println};

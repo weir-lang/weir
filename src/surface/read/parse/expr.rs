@@ -428,6 +428,8 @@ impl<'s> Parser<'s> {
                     (SyntaxKind::ExprReflectField, r)
                 } else if member {
                     self.bump();
+                    let field = self.peek();
+                    let (name, at) = (field.text(self.src), field.span(self.file));
                     self.bump();
                     if self.eat_sym(Sym::ColonColon) {
                         let r = self.targs_required().and_then(|()| self.args_node());
@@ -435,6 +437,13 @@ impl<'s> Parser<'s> {
                     } else if self.is_sym(Sym::LParen) {
                         (SyntaxKind::ExprMethodCall, self.args_node())
                     } else {
+                        // `v._0`: a tuple struct's field is read by position, `v.0`.
+                        if let Some(n) = tuple_field_index(name) {
+                            let msg = format!(
+                                "`{name}` names a tuple struct's field, which is read by position: write `.{n}`"
+                            );
+                            self.errors.push(SurfaceError::new(SRule::Parse, at, msg));
+                        }
                         (SyntaxKind::ExprField, Ok(()))
                     }
                 } else if numbered {
@@ -551,7 +560,7 @@ impl<'s> Parser<'s> {
             p.with_range(true, |p| {
                 p.comma_list(Sym::LBrace, Sym::RBrace, |p| {
                     p.sub(SyntaxKind::FieldInit, |p| {
-                        p.ident()?;
+                        p.field_ident("a struct literal")?;
                         if p.eat_sym(Sym::Colon) {
                             p.expr()?;
                         } else if !p.is_sym(Sym::Comma) && !p.is_sym(Sym::RBrace) {
@@ -1066,6 +1075,18 @@ impl<'s> Parser<'s> {
 
     fn pattern_alt(&mut self) -> PResult<()> {
         self.sub(SyntaxKind::PatternAlt, |p| {
+            // `&p` (`&&p` two of them): a borrow, `p` matching what it points to.
+            if p.is_sym(Sym::Amp) || p.is_sym(Sym::AndAnd) {
+                p.bump();
+                if p.is_kw("mut") {
+                    let msg =
+                        "`&p` matches an `&mut T` as it does an `&T`: write `&p`, without `mut`";
+                    p.errors
+                        .push(SurfaceError::new(SRule::Parse, p.span(), msg));
+                    p.bump_kw();
+                }
+                return p.pattern_alt();
+            }
             // `[v](p)`: the variant a variant-loop binder `v` stands for, the place borrowed as `p`.
             if p.is_sym(Sym::LBracket)
                 && p.peek_at(1).kind == TokenKind::Ident
@@ -1199,7 +1220,7 @@ impl<'s> Parser<'s> {
             }
             self.sub(SyntaxKind::PatField, |p| {
                 p.stray_mut("pattern binders");
-                p.ident()?;
+                p.field_ident("a struct pattern")?;
                 if p.eat_sym(Sym::Colon) {
                     p.pattern()?;
                 } else if !p.is_sym(Sym::Comma) && !p.is_sym(Sym::RBrace) {

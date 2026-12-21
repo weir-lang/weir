@@ -158,7 +158,7 @@ impl BodyLowerer<'_> {
             if !matches!(self.infer.shallow_resolve(&occ_ty), ITy::Error) {
                 let msg = format!(
                     "a `{written}` pattern where `{}` is matched",
-                    self.infer.resolve(&occ_ty)
+                    self.infer.resolve(&occ_ty).user_shown()
                 );
                 self.err(SRule::Type, span, msg);
             }
@@ -215,7 +215,7 @@ impl BodyLowerer<'_> {
             if !matches!(self.infer.shallow_resolve(&occ_ty), ITy::Error) {
                 let msg = format!(
                     "a variant of `{en}` where `{}` is matched",
-                    self.infer.resolve(&occ_ty)
+                    self.infer.resolve(&occ_ty).user_shown()
                 );
                 self.err(SRule::Type, span, msg);
             }

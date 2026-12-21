@@ -4,10 +4,10 @@
 //~ ERROR W-Type @7
 //~ UNCHECKED violation region-liveness
 struct P: forget { x: Int }
-fn swap[al: Alloc](m: &mut Arena) -> Unit { *m = arena[al]() }
+fn exchange[al: Alloc](m: &mut Arena) -> Unit { *m = arena[al]() }
 fn main[al: Alloc]() -> Int {
     let a = arena[al]();
     let r = alloc_ref(a, P { x: 1 });
-    swap[al](&mut a);
+    exchange[al](&mut a);
     r.x
 }

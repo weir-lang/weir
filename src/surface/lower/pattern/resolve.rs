@@ -33,7 +33,10 @@ pub(in crate::surface::lower) fn resolve(
     ty: Option<&ITy>,
     errors: &mut Vec<PatError>,
 ) -> Pat {
-    let pat = resolve_inner(env, p, self_head, ty, errors);
+    let pat = match p {
+        ast::Pattern::Ref(q, span) => ref_pat(env, (q, *span), self_head, ty, errors, true),
+        _ => resolve_inner(env, p, self_head, ty, errors),
+    };
     let mut seen = HashSet::new();
     check_binders(&pat, &mut seen, errors);
     pat
@@ -57,7 +60,8 @@ pub(in crate::surface::lower) fn needs_type(env: &Env, p: &ast::Pattern) -> bool
         ast::Pattern::Array(..) | ast::Pattern::Reflect { binder: None, .. } => true,
         ast::Pattern::Or(alts, _) => alts.iter().any(|a| needs_type(env, a)),
         ast::Pattern::At(_, p, _) => needs_type(env, p),
-        ast::Pattern::Int(..) | ast::Pattern::Range { .. } => true,
+        // `&p` checks it stands at a borrow.
+        ast::Pattern::Int(..) | ast::Pattern::Range { .. } | ast::Pattern::Ref(..) => true,
         _ => false,
     }
 }
@@ -190,6 +194,7 @@ fn resolve_inner(
             b.clone(),
             Rc::new(resolve_inner(env, p, self_head, ty, errors)),
         ),
+        ast::Pattern::Ref(p, span) => ref_pat(env, (p, *span), self_head, ty, errors, false),
         ast::Pattern::Char(c, span) => {
             let v = i128::from(u32::from(*c));
             Pat::Char {
@@ -311,6 +316,20 @@ fn resolve_inner(
                 return Pat::Any(None);
             }
             let Some((en, variant)) = resolved else {
+                // `N(p, …)`, `N` a tuple struct: what a variant's lookup reported is not of it.
+                if let Some(parts) = args
+                    && let Some(arity) = tuple_struct(env, path, self_head)
+                {
+                    env.report.drop_errors_since(reported);
+                    return tuple_struct_pat(
+                        env,
+                        (path, parts, *span),
+                        arity,
+                        self_head,
+                        ty,
+                        errors,
+                    );
+                }
                 if env.report.clean_since(reported) {
                     let msg = format!("unknown variant `{written}`{}", env.variant_hint(path));
                     errors.push((SRule::Name, *span, msg));
@@ -542,6 +561,198 @@ pub(super) fn array_pat(
             rest: Some(binder.clone()),
             suffix,
         },
+    }
+}
+
+/// `&p` (`p` and the `&`'s span), the whole pattern when `top`: `p` at what the borrow points
+/// to, no test of its own; each name `p` binds is bound through the borrow (`matches/arms.rs`,
+/// `bound_value`). `p` is a name, `_` or a variant, which the compiler tests through a borrow,
+/// and at the top also a tuple or a struct, which it tests through the scrutinee's borrow;
+/// another `p` is refused (surface.md §5).
+fn ref_pat(
+    env: &mut Env,
+    (p, span): (&ast::Pattern, Span),
+    self_head: Option<&str>,
+    ty: Option<&ITy>,
+    errors: &mut Vec<PatError>,
+    top: bool,
+) -> Pat {
+    let pointee = match ty {
+        Some(ITy::Borrow(_, t, _)) => Some(&**t),
+        Some(t) if !matches!(t, ITy::Var(_) | ITy::Error | ITy::Never) => {
+            errors.push((SRule::Type, span, not_a_borrow(t)));
+            resolve_inner(env, p, self_head, Some(t), errors);
+            return Pat::Any(None);
+        }
+        _ => None,
+    };
+    let inner = resolve_inner(env, p, self_head, pointee, errors);
+    let refused = match &inner {
+        Pat::Struct { .. } if top => None,
+        _ => ref_refused(&inner),
+    };
+    if let Some(kind) = refused {
+        let msg = format!(
+            "`&` takes a name, `_` or a variant (`&x`, `&_`, `&Some(x)`), and at the top of a \
+             pattern a tuple or a struct (`let &(a, b) = r;`), not {kind} here: bind the borrow \
+             (`b`) and test what it points to in the arm (`if *b == …`, `match *b {{ … }}`)"
+        );
+        errors.push((SRule::Match, span, msg));
+        return Pat::Any(None);
+    }
+    through_borrow(inner)
+}
+
+/// `S-Type`'s message for `&p` where a `t` that is no borrow is matched, a borrowing
+/// `match &e`'s value told apart.
+pub(in crate::surface::lower) fn not_a_borrow(t: &ITy) -> String {
+    format!(
+        "the pattern `&…` matches a borrow (`&T`, `&mut T`), not `{}`: drop the `&` (in \
+         `match &e` the patterns match `e`, which the `match` borrows: a name binds a borrow of \
+         its part)",
+        t.user_shown()
+    )
+}
+
+/// What `p` under `&` tests that the compiler does not test through a borrow, as a message
+/// names it: `None` for a name, `_` and a variant, the forms `&p` takes (surface.md §5).
+fn ref_refused(p: &Pat) -> Option<&'static str> {
+    match p {
+        Pat::Any(_) | Pat::Ctor { .. } => None,
+        Pat::At(_, q) => ref_refused(q),
+        Pat::Or(alts) => alts.iter().find_map(|q| ref_refused(q)),
+        Pat::Struct { written, .. } if written.starts_with('(') => Some("a tuple"),
+        Pat::Struct { .. } => Some("a struct"),
+        Pat::Array { .. } | Pat::Slice { .. } => Some("an array or slice"),
+        Pat::Int { .. } | Pat::Char { .. } => Some("a literal or range"),
+        Pat::Bool(..) => Some("a `bool`"),
+        Pat::Str { .. } => Some("a string"),
+    }
+}
+
+/// `p` under `&`, each binder `x` of it made `x @ _`: one the compiler never binds in a tested
+/// variant's own arm (`Field::User`), so the leaf binds it, through the borrow (`bound_value`).
+fn through_borrow(p: Pat) -> Pat {
+    let all = |ps: Vec<Rc<Pat>>| -> Vec<Rc<Pat>> {
+        (ps.into_iter())
+            .map(|q| Rc::new(through_borrow(Rc::unwrap_or_clone(q))))
+            .collect()
+    };
+    match p {
+        Pat::Any(Some(b)) => Pat::At(b, Rc::new(Pat::Any(None))),
+        Pat::At(b, q) => Pat::At(b, Rc::new(through_borrow(Rc::unwrap_or_clone(q)))),
+        Pat::Ctor {
+            en,
+            variant,
+            span,
+            args,
+        } => Pat::Ctor {
+            en,
+            variant,
+            span,
+            args: all(args),
+        },
+        Pat::Struct {
+            st,
+            written,
+            span,
+            fields,
+            args,
+        } => Pat::Struct {
+            st,
+            written,
+            span,
+            fields,
+            args: all(args),
+        },
+        Pat::Array { span, args } => Pat::Array {
+            span,
+            args: all(args),
+        },
+        Pat::Slice {
+            span,
+            prefix,
+            rest,
+            suffix,
+        } => Pat::Slice {
+            span,
+            prefix: all(prefix),
+            rest,
+            suffix: all(suffix),
+        },
+        Pat::Or(alts) => Pat::Or(all(alts)),
+        other => other,
+    }
+}
+
+/// The number of fields of the tuple struct `path` names (`Self` the one `self_head` is), with
+/// no report: `None` when it names none.
+fn tuple_struct(env: &mut Env, path: &[Ident], self_head: Option<&str>) -> Option<usize> {
+    let st = match (path, self_head) {
+        ([one], Some(s)) if one.name == "Self" => s.to_string(),
+        _ => {
+            let reported = env.report.mark();
+            let st = env.resolve_item_path(path).map(|id| id.name);
+            env.report.drop_errors_since(reported);
+            st?
+        }
+    };
+    env.decls.tuple_arity(&st)
+}
+
+/// `N(p, …)`, `N` the tuple struct of `arity` fields `path` names: the struct pattern
+/// `N { _0: p, … }` (surface.md §5), another number of patterns `S-Match`.
+fn tuple_struct_pat(
+    env: &mut Env,
+    (path, parts, span): (&[Ident], &[ast::Pattern], Span),
+    arity: usize,
+    self_head: Option<&str>,
+    ty: Option<&ITy>,
+    errors: &mut Vec<PatError>,
+) -> Pat {
+    let written = written(path);
+    if parts.len() != arity {
+        let msg = format!(
+            "tuple struct `{written}` has {arity} field{}; the pattern gives {}",
+            if arity == 1 { "" } else { "s" },
+            parts.len()
+        );
+        errors.push((SRule::Match, span, msg));
+        return Pat::Any(None);
+    }
+    let fields = (parts.iter().enumerate())
+        .map(|(i, p)| {
+            // As a tuple's component, a field the text does not name: navigation there reaches
+            // its binder.
+            let at = p.span();
+            let name = Ident {
+                name: format!("_{i}"),
+                span: Span { hi: at.lo, ..at },
+            };
+            (name, p.clone())
+        })
+        .collect();
+    let st = ast::Pattern::Struct {
+        path: path.to_vec(),
+        fields,
+        rest: false,
+        span,
+    };
+    match resolve_inner(env, &st, self_head, ty, errors) {
+        Pat::Struct {
+            st,
+            span,
+            fields,
+            args,
+            ..
+        } => Pat::Struct {
+            st,
+            written: format!("{written}({})", vec!["_"; arity].join(", ")),
+            span,
+            fields,
+            args,
+        },
+        other => other,
     }
 }
 

@@ -670,7 +670,8 @@ fn list_style(parent: K, open: &Token) -> Option<Style> {
             | K::Extern
             | K::Handler
             | K::Args
-            | K::Ty,
+            | K::Ty
+            | K::Struct,
         ) => (Breaks::Fit, false),
         (Sym::LBracket, K::ExprArrayList) => (Breaks::Fit, false),
         (Sym::LParen | Sym::LBracket, _) => (Breaks::Never, false),
@@ -813,12 +814,14 @@ fn sep<'a>(src: &str, (a, ak): At<'_>, (b, bk): At<'_>) -> Doc<'a> {
         {
             true
         }
+        // A reference pattern's `&` (`&&` two of them) glues to its pattern.
+        (S(Sym::Amp | Sym::AndAnd), _) if ak == K::PatternAlt => true,
         // A tuple type's or pattern's `(` keeps its space (`for (A, B)`, `= (A, B)`,
-        // `let (a, b)`); an argument list (`Fn(A)`, `fn(A)`, `Some(x)`, `[v](p)`) glues to its
-        // head.
+        // `let (a, b)`, a tuple struct's field `pub (A, B)`); an argument list (`Fn(A)`,
+        // `fn(A)`, `Some(x)`, `[v](p)`) glues to its head.
         (_, S(Sym::LParen)) if matches!(bk, K::Ty | K::PatternAlt) => match a.kind {
             TokenKind::Ident => true,
-            TokenKind::Kw => !matches!(a.text(src), "for" | "let" | "in"),
+            TokenKind::Kw => !matches!(a.text(src), "for" | "let" | "in" | "pub"),
             // `[v](p)` glues; `x @ (a | b)` and a tuple pattern's `, (` keep their space.
             TokenKind::Sym(s) => bk == K::PatternAlt && s == Sym::RBracket,
             _ => false,
@@ -834,6 +837,7 @@ fn sep<'a>(src: &str, (a, ak): At<'_>, (b, bk): At<'_>) -> Doc<'a> {
                 | K::Extern
                 | K::Handler
                 | K::Variant
+                | K::Struct
                 | K::PatternAlt
                 | K::ReflectBound
                 | K::FnBound

@@ -152,7 +152,7 @@ fn state_handout_names_clause_8_only_where_it_refused() {
 /// An array borrow where a byte view is expected (a `&Slice u8` or `&mut Slice u8` parameter,
 /// `event`'s operand) and a call of a retired byte built-in each say what to write and carry
 /// it as the fix (decision 14974); an `&` borrow where an `&mut` view is expected has no view to
-/// suggest. tests/fixes.rs applies these fixes; mutation passes see only this text.
+/// suggest. tests/fixes.rs applies these fixes; this test pins their text.
 #[test]
 fn array_view_and_retired_byte_fixes_name_their_rewrite() {
     let src = "fn len(s: &Slice u8) -> usize { bytes_len(s) }
@@ -862,14 +862,11 @@ fn a_variant_binder_s_bare_use_names_the_reflected_literal() {
             "cond2.weir:4:65: error[S-Parse]: a reflected literal in a `for` head, a condition or a `match` scrutinee is parenthesised, `([v] {})`: there `{` opens the body\n"
         )
     );
-    // An array before an empty body is no literal: the loop is read as written.
-    let empty = "fn main() -> Int {\n    let a = 1;\n    for e in [a] {};\n    0\n}\n";
+    // An array before an empty body is no literal: the loop is read as written, over the
+    // array's values.
+    let empty = "fn main() -> Int {\n    let a = 1;\n    for _e in [a] {};\n    0\n}\n";
     let (code, _, err) = run("empty_body.weir", empty, &["check", "--format", "short"]);
-    assert_eq!(code, 1, "{err}");
-    assert!(
-        err.starts_with("empty_body.weir:3:5: error[S-Type]: an array is iterated by reference"),
-        "{err}"
-    );
+    assert_eq!((code, err.as_str()), (0, ""));
     // `[f] {}` of a field binder: it names a field, so no variant advice.
     let lit = "struct P: copy { x: Int }\n\
                fn first() -> Int {\n    comptime for f in fields::<P>() { let y = [f] {}; };\n    0\n}\n\
@@ -4001,7 +3998,7 @@ fn unknown_rust_type_names_the_type_meant() {
 /// and prints the help at the parameter, once per diagnostic; the two, of one cause, each note
 /// it at the parameter (R-surface-generic-stored-borrow; mutants `replace
 /// Checker::param_stand_in with None`, `replace Diag::owned_bound with None`, which
-/// tests/fixes.rs alone, outside the mutation pass's binaries, saw).
+/// tests/fixes.rs alone saw while it was outside the mutation pass's binaries).
 #[test]
 fn stand_in_loan_names_owned_and_its_help() {
     let src = "use std::buf::{Buf};\n\
@@ -4108,10 +4105,10 @@ fn owned_cause_cases_name_the_bound() {
         (
             "R-owned-cause-lock-self-payload",
             vec![
-                "main.weir:9:7: note: 2 of the errors reported have this cause: `owned` on `T`, declared here, removes each",
+                "main.weir:9:7: note: 3 of the errors reported have this cause: `owned` on `T`, declared here, removes each",
                 "main.weir:9:12: help: declare `T: Ls + owned`: no value of `T` holds a borrow",
             ],
-            2,
+            3,
         ),
         (
             "R-owned-cause-shape-slab",
@@ -4150,7 +4147,7 @@ fn owned_cause_cases_name_the_bound() {
 /// A report names `owned` only where the bound removes it: an ended loan's report merged over
 /// a `T` holder and a `&Int` one names none, nor does a borrow into an enum payload taken
 /// directly (the payload's variant whatever `T` holds), nor a borrow a `T` holds through the
-/// `Mutex` its bound's trait op hands out (R-store-lock-trait-relay-owned), and the note
+/// `Mutex` its bound's trait op hands out (R-store-lock-trait-relay-by-value), and the note
 /// counting what one edit removes counts by the declaration edited, not by method or
 /// parameter name (the R-owned-cause-merged-loan*, -payload-* and -count-items cases).
 #[test]
@@ -4175,8 +4172,10 @@ fn owned_cause_only_where_the_bound_removes() {
     // `t: T` holds `y` through the `Mutex` `T`'s bound hands out, which `owned` leaves holding
     // borrows (R-HandOut clause 7): its R-Escape reports name no cause (decision 15525), for a
     // parameter and for a local.
+    // The store into that `Mutex` names none either: with `owned` an R-Escape of `y` in `t`
+    // stands at its span (decision 15527's review).
     for (case, at) in [
-        ("R-store-lock-trait-relay-owned", "11:59"),
+        ("R-store-lock-trait-relay-by-value", "11:59"),
         ("R-owned-cause-lock-relay-local", "15:9"),
     ] {
         let out = check(case);
@@ -4185,6 +4184,57 @@ fn owned_cause_only_where_the_bound_removes() {
             "{case}: {out}"
         );
         assert!(!out.contains("owned"), "{case}: {out}");
+    }
+    // The hand-out's pairs are the path's: a reassignment drops them, a branch that returns
+    // keeps them to itself, and an argument typed `T` hands what `owned` closes (L64 items 9,
+    // 10): each report but the returning branch's names the cause. Where what `owned` does not
+    // close reaches a local (a concrete `&P` payload handed `&y` or `&z`), no report of that
+    // call names it, the store's included (L64 item 8 as reviewed).
+    let cause =
+        "; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`";
+    let none: &[&str] = &[];
+    for (case, named, unnamed) in [
+        (
+            "R-owned-cause-lock-relay-reassigned",
+            &["17:9", "19:15", "21:1"][..],
+            none,
+        ),
+        (
+            "R-owned-cause-lock-relay-branch",
+            &["22:9", "24:15", "26:1"],
+            &["19:13"],
+        ),
+        (
+            "R-owned-cause-lock-payload-mixed",
+            &["12:18: error[R-Store]", "12:18: error[R-Escape]", "14:5"],
+            none,
+        ),
+        (
+            "R-owned-cause-lock-relay-concrete",
+            &["12:5"],
+            &["11:5: error[R-Store]"],
+        ),
+        (
+            "R-owned-cause-lock-payload-mixed-local",
+            none,
+            &["13:18: error[R-Store]", "13:18: error[R-Escape]"],
+        ),
+    ] {
+        let out = check(case);
+        for at in named {
+            let line = (out.lines()).find(|l| l.starts_with(&format!("main.weir:{at}")));
+            assert!(
+                line.is_some_and(|l| l.contains(cause)),
+                "{case} {at}: {out}"
+            );
+        }
+        for at in unnamed {
+            let line = (out.lines()).find(|l| l.starts_with(&format!("main.weir:{at}")));
+            assert!(
+                line.is_some_and(|l| !l.contains(cause)),
+                "{case} {at}: {out}"
+            );
+        }
     }
     // Ended by a write, the loan the hand-out gave `t` is its dead generation: still no cause.
     let out = check("R-owned-cause-lock-relay-ended");
@@ -4236,6 +4286,189 @@ fn owned_cause_only_where_the_bound_removes() {
         out.contains("main.weir:13:7: help: declare `T: owned`"),
         "{out}"
     );
+}
+
+/// A loop head keeps no hand-out pair of the body's first local: `t`, bound by a call with no
+/// argument under `if c` and handed `r`, is gone at the head, so the other branch's R-Loan
+/// still names `owned` on `T`. A pair kept for it (`head_join`'s `h < n0` as `<=`) withheld
+/// the help: the exclusion the round r15526 triage proposed for that mutant was refuted.
+#[test]
+fn owned_cause_survives_a_loop_whose_first_local_is_a_holder() {
+    let src = "struct P { k: Int }\n\
+        trait Lk { fn lm(&self) -> &Mutex<Option<&P>>; }\n\
+        fn put(m: &Mutex<Option<&P>>, v: &P) with Lock { m.with_lock(|o| { *o = Some(v); }) }\n\
+        fn gq<U: Lk>(u: &U, v: &P) with Lock { put(u.lm(), v); }\n\
+        fn eat2<U>(_u: U, _k: Int) { () }\n\
+        fn wr(p: &mut P) -> Int { p.k = 9; 0 }\n\
+        fn gb<T: Lk>(mk: fn(&P) -> T, mk2: fn() -> T, c: Bool, n: Int) -> Int with Lock {\n\
+        \x20   let i = 0;\n\
+        \x20   let y = P { k: 5 };\n\
+        \x20   let r = &y;\n\
+        \x20   while i < n {\n\
+        \x20       if c {\n\
+        \x20           let t = mk2();\n\
+        \x20           gq(&t, r);\n\
+        \x20       } else {\n\
+        \x20           eat2(mk(r), wr(&mut y));\n\
+        \x20           r = &y;\n\
+        \x20       }\n\
+        \x20       i = i +% 1;\n\
+        \x20   }\n\
+        \x20   0\n\
+        }\n\
+        fn main() -> Int { 0 }\n";
+    let (code, out, err) = run("main.weir", src, &["check", "--format", "short"]);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(
+        err.contains("main.weir:16:13: error[R-Loan]") && err.contains("declare `T: owned`"),
+        "{err}"
+    );
+    assert!(
+        err.contains("main.weir:7:12: help: declare `T: Lk + owned`"),
+        "{err}"
+    );
+}
+
+/// `for _ in a` over a `copy` array reads no element: the loop of three passes runs in 35
+/// units of fuel and not in 34. Bound to a name and discarded, each pass read its element
+/// and the run needed 41: the exclusion the round r15526 triage proposed for the `"_"` arm of
+/// `lower_for_each` was refuted.
+#[test]
+fn a_discarding_by_value_loop_reads_no_element() {
+    let src = "fn main() -> Int {\n    let a = [1, 2, 3];\n    let t = 0;\n    for _ in a { t = t +% 1 }\n    t\n}\n";
+    let (code, out, err) = run("main.weir", src, &["run", "--max-fuel", "35"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("outcome: value 3"), "{out}");
+    let (code, out, err) = run("main.weir", src, &["run", "--max-fuel", "34"]);
+    assert_eq!(code, 4, "{out}{err}");
+    assert!(out.contains("fuel limit exhausted"), "{out}{err}");
+}
+
+/// The hand-out's pairs (`Flow::elided_gains`) follow the path: a loop's head keeps those of
+/// its back edge for the code after the loop (`t` handed `&y` in a loop names no cause), only
+/// of the locals outside the loop (a `continue` past a hand-out of `&w`, `w` the body's own,
+/// leaves the next pass's `st(&mut t, &w)` named), and a payload `with_lock` lent its body
+/// is the lender's storage after it (no cause of `t` holding `m`). Survivors of the round
+/// r15526 mutation pass: `head_join`'s filter and `Flow::rename_into`'s `keep` test.
+#[test]
+fn owned_cause_hand_out_pairs_follow_loops_and_lent_payloads() {
+    let head = "struct P { k: Int }\n\
+        trait Lk { fn lm(&self) -> &Mutex<Option<&P>>; }\n\
+        fn put(m: &Mutex<Option<&P>>, v: &P) with Lock { m.with_lock(|o| { *o = Some(v); }) }\n\
+        fn gq<U: Lk>(u: &U, v: &P) with Lock { put(u.lm(), v); }\n";
+    let check = |body: &str| {
+        let (code, out, err) = run(
+            "main.weir",
+            &format!("{head}{body}fn main() -> Int {{ 0 }}\n"),
+            &["check", "--format", "short"],
+        );
+        assert_eq!(code, 1, "{out}{err}");
+        err
+    };
+    let in_loop = check(
+        "fn ga<T: Lk>(mk: fn(&P) -> T, n: Int) -> Int with Lock {\n\
+        \x20   let z = P { k: 1 };\n\
+        \x20   let t = mk(&z);\n\
+        \x20   let i = 0;\n\
+        \x20   {\n\
+        \x20       let y = P { k: 5 };\n\
+        \x20       while i < n { gq(&t, &y); i = i +% 1; }\n\
+        \x20   }\n\
+        \x20   let _u = &t;\n\
+        \x20   0\n\
+        }\n",
+    );
+    for at in ["12:5", "13:15", "15:1"] {
+        assert!(
+            in_loop.contains(&format!("main.weir:{at}: error[R-Escape]")),
+            "{at}: {in_loop}"
+        );
+    }
+    assert!(!in_loop.contains("owned"), "{in_loop}");
+    let cause =
+        "; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`";
+    let continued = check(
+        "fn st<U>(_u: &mut U, _v: &P) { () }\n\
+        fn gb<T: Lk>(t: T, n: Int) -> T with Lock {\n\
+        \x20   let i = 0;\n\
+        \x20   while i < n {\n\
+        \x20       let w = P { k: 5 };\n\
+        \x20       i = i +% 1;\n\
+        \x20       if i == 2 { gq(&t, &w); continue; }\n\
+        \x20       st(&mut t, &w);\n\
+        \x20   }\n\
+        \x20   t\n\
+        }\n",
+    );
+    let line = |out: &str, at: &str| {
+        let at = format!("main.weir:{at}: error[R-Escape]");
+        (out.lines())
+            .find(|l| l.starts_with(&at))
+            .map(str::to_string)
+    };
+    assert!(
+        line(&continued, "11:21").is_some_and(|l| !l.contains(cause)),
+        "{continued}"
+    );
+    assert!(
+        line(&continued, "12:9").is_some_and(|l| l.contains(cause)),
+        "{continued}"
+    );
+    let lent = check(
+        "fn gc<T: Lk>(t: T) -> T with Lock {\n\
+        \x20   {\n\
+        \x20       let m: Mutex<P> = mutex(P { k: 1 });\n\
+        \x20       m.with_lock(|o| { gq(&t, &*o); });\n\
+        \x20   }\n\
+        \x20   t\n\
+        }\n",
+    );
+    assert!(
+        line(&lent, "10:5").is_some_and(|l| l.contains("`t` depends on `m`")),
+        "{lent}"
+    );
+    assert!(!lent.contains("owned"), "{lent}");
+    // A `Self` payload is closed by `owned` on `T`: what `&t2` hands it (`t2: T` holding `z`)
+    // is no unclosed borrow, so every report names the cause (`write_back_owned`'s `open`).
+    let (code, _, selfish) = run(
+        "main.weir",
+        "struct P { k: Int }\n\
+         trait Ls { fn ls(&self) -> &Mutex<Option<Self>>; }\n\
+         fn gs<U: Ls>(u: &U, v: U) -> U with Lock { u.ls().with_lock(|_o| 0); v }\n\
+         fn g3<U: Ls>(u: &U, v: U, _w: &U) -> U with Lock { u.ls().with_lock(|_o| 0); v }\n\
+         fn gc<T: Ls>(t: T, mk: fn(&P) -> T) -> T with Lock {\n\
+         \x20   let y = P { k: 2 };\n\
+         \x20   {\n\
+         \x20       let z = P { k: 1 };\n\
+         \x20       let t2 = mk(&z);\n\
+         \x20       let _w = g3(&t, mk(&y), &t2);\n\
+         \x20   }\n\
+         \x20   t\n\
+         }\n\
+         fn main() -> Int { 0 }\n",
+        &["check", "--format", "short"],
+    );
+    assert_eq!(code, 1, "{selfish}");
+    assert!(
+        line(&selfish, "10:18")
+            .is_some_and(|l| l.contains("`t` holds a borrow of `z`") && l.contains(cause)),
+        "{selfish}"
+    );
+}
+
+/// `swap` of two `&mut` element borrows of one buffer notes, on each R-Loan it causes, that
+/// `v.swap(i, j)` exchanges them in place (round r15526's survivor: the note's rule test).
+#[test]
+fn swap_of_two_element_borrows_notes_the_slice_swap() {
+    let src = include_str!("surface/reject/R-swap-two-elements-unproved.weir");
+    let (code, _, err) = run("swap.weir", src, &["check", "--format", "short"]);
+    assert_eq!(code, 1, "{err}");
+    let note = "swap.weir:7:5: note: `swap` exchanges two distinct places; two elements of one \
+                buffer, slice or array are exchanged in place by `v.swap(i, j)` (`std::slice`), \
+                which borrows it once";
+    let loans = err.matches("error[R-Loan]").count();
+    assert_eq!(loans, 2, "{err}");
+    assert_eq!(err.matches(note).count(), loans, "{err}");
 }
 
 /// The cause found along what a report's value or holder reaches (`Checker::owned_path`): an
@@ -9625,8 +9858,8 @@ fn query_answers_std_items_from_the_whole_std_load() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         out,
-        "q1.weir:4:5\n<std>/buf.weir:800:25\n<std>/buf.weir:887:13\n<std>/bytes.weir:232:21\n\
-         <std>/bytes.weir:240:21\n<std>/bytes.weir:727:31\n<std>/iter.weir:661:28\n\
+        "q1.weir:4:5\n<std>/buf.weir:800:25\n<std>/buf.weir:907:13\n<std>/bytes.weir:232:21\n\
+         <std>/bytes.weir:240:21\n<std>/bytes.weir:729:31\n<std>/iter.weir:661:28\n\
          <std>/iter.weir:696:41\n<std>/iter.weir:696:62\n<std>/iter.weir:1181:17\n\
          <std>/iter.weir:1182:17\n<std>/iter.weir:1222:24\n<std>/iter.weir:1248:9\n"
     );
@@ -9915,27 +10148,30 @@ fn core_w_imports_name_std_items_as_bound() {
 }
 
 /// The W-Move hint for moving a field out of a local (`take_apart_hint`): a tuple's names the
-/// tuple pattern with `v` at the field, a struct's the struct pattern, with `, ..` only where it
-/// has other fields; a struct with drop glue, and a local a closure captured, get none. The round
+/// tuple pattern with `v` at the field, a tuple struct's its `N(v, _)` pattern, a struct's the
+/// struct pattern, with `, ..` only where it has other fields; a struct with drop glue, and a
+/// local a closure captured, get none. The round
 /// gate's mutants-diff (2026-11-08) found nothing pinning the hint: 18 mutants of it survived.
 #[test]
 fn take_apart_hint_names_the_pattern_that_takes_the_local_apart() {
     let src = "struct Tok: forget { n: Int }\n\
         struct One: forget { a: Tok }\n\
         struct Two: forget { a: Tok, b: Int }\n\
-        struct Pair: forget { _0: Tok, _1: Int }\n\
+        struct Pair(Tok, Int): forget;\n\
         struct Glued: destruct { a: Tok } drop { () }\n\
         fn eat(t: Tok) -> Int { t.n }\n\
         fn tuple(t: (Tok, Tok)) -> Int { eat(t.1) }\n\
         fn one(o: One) -> Int { eat(o.a) }\n\
         fn two(w: Two) -> Int { eat(w.a) }\n\
-        fn pair(p: Pair) -> Int { eat(p._0) }\n\
+        fn pair(p: Pair) -> Int { eat(p.0) }\n\
         fn glued(g: Glued) -> Int { eat(g.a) }\n\
         fn captured(c: Two) -> Int {\n\
         \x20   let f = || eat(c.a);\n\
         \x20   f()\n\
         }\n\
-        fn main() -> Int { 0 }\n";
+        fn main() -> Int { 0 }\n\
+        struct TupleKey(Tok): forget;\n\
+        fn tuple_key(u: TupleKey) -> Int { eat(u.0) }\n";
     let (code, _, err) = run("apart.weir", src, &["check", "--format", "short"]);
     assert_eq!(code, 1);
     let msg = "error[W-Move]: cannot move `Tok` out of a field; borrow it";
@@ -9943,14 +10179,168 @@ fn take_apart_hint_names_the_pattern_that_takes_the_local_apart() {
         format!("apart.weir:7:38: {msg}, or take the tuple apart: `let (_, v) = t;`\n"),
         format!("apart.weir:8:29: {msg}, or take the struct apart: `let One {{ a }} = o;`\n"),
         format!("apart.weir:9:29: {msg}, or take the struct apart: `let Two {{ a, .. }} = w;`\n"),
-        format!(
-            "apart.weir:10:31: {msg}, or take the struct apart: `let Pair {{ _0, .. }} = p;`\n"
-        ),
+        format!("apart.weir:10:31: {msg}, or take the struct apart: `let Pair(v, _) = p;`\n"),
         format!("apart.weir:11:33: {msg}\n"),
         format!("apart.weir:13:20: {msg}\n"),
+        // A tuple struct by its fields, whatever its name: `TupleKey` is no tuple.
+        format!("apart.weir:18:40: {msg}, or take the struct apart: `let TupleKey(v) = u;`\n"),
     ] {
         assert!(err.contains(&line), "missing {line:?} in:\n{err}");
     }
+}
+
+/// A tuple struct is built by calling its name (decision 15586), so `N::new(…)` on one that
+/// declares no `new` says so: `std::cmp::Reverse` lost its `new` to `Reverse(x)`.
+#[test]
+fn tuple_struct_new_points_to_its_constructor() {
+    let src = "use std::cmp::{Reverse};\n\
+        struct Pair(Int, Int): copy;\n\
+        fn main() -> Int { let r = Reverse::new(3); let p = Pair::new(1, 2); r.0 +% p.1 }\n";
+    let (code, _, err) = run("new.weir", src, &["check", "--format", "short"]);
+    assert_eq!(code, 1);
+    for line in [
+        "new.weir:3:37: error[S-Name]: type `Reverse` has no method or const `new`: a tuple \
+         struct is built by calling its name, `Reverse(…)`\n",
+        "new.weir:3:59: error[S-Name]: type `Pair` has no method or const `new`: a tuple struct \
+         is built by calling its name, `Pair(…, …)`\n",
+    ] {
+        assert!(err.contains(line), "missing {line:?} in:\n{err}");
+    }
+}
+
+/// What the surface says where a tuple struct, a `&p` pattern or a loop over an array is
+/// misused: each message names the form written, and a field the text does not name is an
+/// empty span at its operand (round r15526's mutation pass found each unpinned).
+#[test]
+fn tuple_struct_ref_pattern_and_array_loop_messages() {
+    let case = |dir: &str, name: &str| {
+        let path = format!("{ROOT}/tests/surface/{dir}/{name}.weir");
+        let src = std::fs::read_to_string(path).expect("case");
+        let (code, out, err) = run("main.weir", &src, &["check", "--format", "short"]);
+        assert_eq!(code, 1, "{name}: {out}{err}");
+        err
+    };
+    let short = |src: &str| {
+        let (code, out, err) = run("main.weir", src, &["check", "--format", "short"]);
+        assert_eq!(code, 1, "{out}{err}");
+        err
+    };
+    let checks: [(String, &[&str]); 6] = [
+        (
+            case("reject", "R-tuple-struct-misuse"),
+            &[
+                "main.weir:10:13: error[S-Type]: struct `B` names its fields, so its value is \
+               written with them: `B { a: … }`\n",
+            ],
+        ),
+        (
+            case("reject", "S-type-array-for-elem-open"),
+            &[
+                "main.weir:6:5: error[S-Type]: the element type of this array is not known at the \
+               loop, so whether `for x in a` gives each element's value (`copy` elements) or must \
+               borrow the array is not decided: write the array's type, `let a: [T; N] = …`\n",
+            ],
+        ),
+        (
+            case("reject", "R-ref-pattern-refused"),
+            &[
+                "main.weir:16:17: error[S-Match]: `&` takes a name, `_` or a variant (`&x`, `&_`, \
+                 `&Some(x)`), and at the top of a pattern a tuple or a struct (`let &(a, b) = \
+                 r;`), not a tuple here:",
+                "main.weir:21:20: error[S-Match]: `&` takes a name, `_` or a variant (`&x`, `&_`, \
+                 `&Some(x)`), and at the top of a pattern a tuple or a struct (`let &(a, b) = \
+                 r;`), not a struct here:",
+            ],
+        ),
+        (
+            short("fn f<T: copy>(x: T) -> T { let &y = x; y }\nfn main() -> Int { f(3) }\n"),
+            &[
+                "main.weir:1:32: error[S-Type]: the pattern `&…` matches a borrow (`&T`, `&mut \
+               T`), not `T`: drop the `&` (in `match &e` the patterns match `e`, which the \
+               `match` borrows: a name binds a borrow of its part)\n",
+            ],
+        ),
+        (
+            short("fn main() -> Int { let v = None; match v { Some(&x) => x, None => 0 } }\n"),
+            &[
+                "main.weir:1:49: error[S-Type]: the pattern `&…` matches a borrow, and the type \
+               matched here is not known: annotate it\n",
+            ],
+        ),
+        // `&&p` is `& &p`: the inner `&p` starts after the first `&`.
+        (
+            short("fn main() -> Int { let x = 3; let r = &x; let &&y = r; y }\n"),
+            &[
+                "main.weir:1:48: error[S-Type]: the pattern `&…` matches a borrow, and the type \
+               matched here is not known",
+            ],
+        ),
+    ];
+    for (err, lines) in checks {
+        for line in lines {
+            assert!(err.contains(line), "missing {line:?} in:\n{err}");
+        }
+    }
+    let loops = short(
+        "use std::buf::{Buf};\n\
+        fn f(b: &mut Buf<u8>, n: usize, m: usize) -> usize with Panic, Alloc {\n\
+        \x20   let s: usize = 0;\n\
+        \x20   for c in b.chunks_exact(n) { s += c.len() }\n\
+        \x20   for d in b.chunks_exact(m) { b.push(1u8); s += d.len() }\n\
+        \x20   s\n\
+        }\n\
+        fn main() -> usize with Panic, Alloc { let b: Buf<u8> = Buf::new(); \
+        b.push(1u8); f(&mut b, 1usize, 1usize) }\n",
+    );
+    // Two `chunks_exact` loops of one function have iterators of their own: the second's
+    // report names its own line, and only it.
+    assert!(
+        loops.contains("main.weir:5:5: error[R-Escape]: the iterator of the `for` loop at line 5"),
+        "{loops}"
+    );
+    assert!(!loops.contains("loop at line 4"), "{loops}");
+    // A tuple struct's field private to its module: the literal's and the pattern's report
+    // is an empty span at the operand, where `_0` would stand.
+    let dir = Scratch::new("tuple-vis");
+    std::fs::create_dir_all(dir.join("pm")).expect("module directory");
+    std::fs::write(
+        dir.join("pm/v.weir"),
+        "pub struct V(Int, pub Int): copy;\npub fn mk() -> V { V(1, 2) }\n",
+    )
+    .expect("write module");
+    std::fs::write(
+        dir.join("main.weir"),
+        "use pm::v::{V, mk};\nfn main() -> Int {\n    let a = V(10, 20);\n    \
+         let V(xy, y) = mk();\n    0\n}\n",
+    )
+    .expect("write entry");
+    let (code, out, err) = weir_in(dir.path(), &["check", "--format", "json", "main.weir"]);
+    assert_eq!(code, 1, "{err}");
+    for (line, col) in [(3, 15), (4, 11)] {
+        let span = format!("\"line\":{line},\"col\":{col},\"end_line\":{line},\"end_col\":{col}}}");
+        assert!(out.contains(&span), "missing {span} in:\n{out}");
+    }
+}
+
+/// A surface program's messages name a tuple struct's field as it writes it, `t.0` and `.9`,
+/// never by its Core W name `_0`, which no surface program can write (decision 15587).
+#[test]
+fn messages_name_a_tuple_field_as_written() {
+    let src = "struct Out(pub Int, pub Int): copy;\n\
+        fn get(t: Out) -> Int requires t.0 < 4 { t.0 }\n\
+        fn main() -> Int { let o = Out(9, 1); o.9 +% get(o) }\n";
+    let (code, _, err) = run("field.weir", src, &["check", "--format", "short"]);
+    assert_eq!(code, 1);
+    for part in [
+        "error[W-Name]: `Out` has no field `.9`",
+        "requires `t.0 < 4` at entry",
+    ] {
+        assert!(err.contains(part), "missing {part:?} in:\n{err}");
+    }
+    assert!(
+        !err.contains("_0") && !err.contains("_9"),
+        "a Core W field name in:\n{err}"
+    );
 }
 
 /// R-HandOut clause 7 drops only the body's own nodes from a parametric clause's value: what
@@ -11104,6 +11494,42 @@ fn an_escape_error_ends_past_a_multibyte_character() {
     }
 }
 
+/// A string or byte string spanning lines of a CRLF source holds `\n` at each line end, as
+/// rustc reads CRLF as LF, so a literal's bytes do not depend on how the checkout ends its lines;
+/// a CR elsewhere is a `"…"` literal's character and a byte string's S-Parse; and `weir fmt` of
+/// such a file is a fixed point that keeps that meaning.
+#[test]
+fn a_crlf_line_end_in_a_literal_is_a_newline() {
+    let src = "use std::string::{println};\r\n\r\nconst EX: &[u8] = b\"ab\r\ncd\";\r\n\
+               const SX: Str = \"ab\r\ncd\";\r\n\r\n\
+               fn main() -> () with Stdout {\r\n    \
+               println(f\"{EX.len()} {SX.len()}\");\r\n}\r\n";
+    let (code, out, err) = run("crlf.weir", src, &["run"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("5 5\n"), "{out}");
+    let (code, once, err) = run("crlf.weir", src, &["fmt"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, twice, err) = run("crlf.weir", &once, &["fmt"]);
+    assert_eq!((code, twice.as_str()), (0, once.as_str()), "{err}");
+    let (code, out, err) = run("crlf.weir", &once, &["run"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("5 5\n"), "{out}");
+    let bare = "fn main() -> usize { let s = \"a\rb\"; let b = b\"a\rb\"; s.len() + b.len() }\n";
+    let (code, _, err) = run("bare_cr.weir", bare, &["check", "--format", "short"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.starts_with(
+            "bare_cr.weir:1:48: error[S-Parse]: a byte string holds printable ASCII only: \
+             write the control character U+000D as `\\x0d`"
+        ),
+        "{err}"
+    );
+    let text = "fn main() -> usize { \"a\rb\".len() }\n";
+    let (code, out, err) = run("text_cr.weir", text, &["run"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("outcome: value 3\n"), "{out}");
+}
+
 /// A local named `par` read as `par[…]` fails to parse as the `par` expression it starts: the
 /// S-Parse, where the parse failed, carries a note at `par` saying the local needs another name
 /// (the agent benchmark's grep-t1, r10817: `par-name.weir`); an error later in a `par`
@@ -11177,8 +11603,8 @@ fn canon_on_an_associated_borrow_names_the_referent_bound() {
 }
 
 /// The suggestions and notes this round's message fixes add, by `--format json` (backlog L36
-/// items 2, 6, 18, 19, 21, 22; tests/fixes.rs applies each, outside the mutation pass's
-/// binaries): per program, each text with the number of times the output holds it.
+/// items 2, 6, 18, 19, 21, 22; tests/fixes.rs applies each): per program, each text with the
+/// number of times the output holds it.
 #[test]
 fn message_fixes_name_what_to_write() {
     let owned = |b: &str| format!("\"title\":\"declare `{b}`: no value of `T` holds a borrow\"");
@@ -16335,13 +16761,13 @@ fn messages_name_what_the_author_writes() {
     let held = "use std::task::{Pool};\n\n\
                 fn count(xs: &[Int]) -> Int { let t = 0; for x in xs { t +%= *x }; t }\n\n\
                 fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {\n    \
-                let input: [Int; 4] = [1, 2, 3, 4];\n    \
                 let total = mutex(0);\n    \
                 with Pool(slots(), 2, atomic(false)) {\n        \
                 for k in 0..2usize {\n            \
                 let lo = k *% 2;\n            \
                 let hi = lo +% 2;\n            \
                 if lo < hi && hi <= 4 {\n                \
+                let input: [Int; 4] = [1, 2, 3, 4];\n                \
                 let chunk = &input[lo..hi];\n                \
                 let shared = &total;\n                \
                 spawn(|| {\n                    \
@@ -16350,8 +16776,8 @@ fn messages_name_what_the_author_writes() {
                 })\n            }\n        }\n    };\n    \
                 let r = total.with_lock(|t| *t);\n    destroy total;\n    r\n}\n";
     let (code, _, err) = run("held.weir", held, &["check", "--format", "short"]);
-    let want = "held.weir:21:5: error[R-Escape]: `<held task capturing chunk>` depends on `input[..]`, which has been moved or destroyed\n\
-                held.weir:15:23: note: held from here until the `with` that runs it ends\n";
+    let want = "held.weir:15:23: error[R-Escape]: `<held task capturing chunk>` holds a borrow of `input`, which ends with this block\n\
+                held.weir:19:13: note: `input` ends here\n";
     assert_eq!((code, err.as_str()), (1, want));
 }
 
@@ -16722,8 +17148,8 @@ fn unknown_bare_trait_names_a_std_trait_import_only() {
 
 /// std's `use` hint follows one rule at every use that reports an unknown name (`Env::unresolved`,
 /// defect D3): given only when nothing of that name is in the file's scope in any namespace. A
-/// type (`Duration`, two enums' variant), a call (`Reverse`, the program's enum; `Buf`, an
-/// imported struct; `log`, an imported module), a value (`Log`, its effect) and a path's prefix
+/// type (`Duration`, two enums' variant), a call (`Reverse`, the program's enum; `log`, an
+/// imported module; `Buf`, an imported struct, is the S-Type of a braced struct called), a value (`Log`, its effect) and a path's prefix
 /// (`Parser`, its function; `Debug`, an imported enum's variant) naming another kind of thing
 /// get none, since the `use` would collide; `String`, `max`, `Instant` and `Date`, which nothing
 /// in scope binds, each get std's. A name std has no item of (`nope`) is reported at each call.
@@ -16741,9 +17167,9 @@ fn std_use_hint_only_for_names_nothing_in_scope_binds() {
         S-name-std-hint-in-scope.weir:15:13: error[S-Name]: `Instant` is not in scope; it is `std::time::Instant`: add `use std::time::{Instant};`\n\
         S-name-std-hint-in-scope.weir:16:13: error[S-Name]: unknown enum, type, or module `Parser`\n\
         S-name-std-hint-in-scope.weir:17:13: error[S-Name]: unknown enum, type, or module `Date`; it is `std::calendar::Date`: add `use std::calendar::{Date};`\n\
-        S-name-std-hint-in-scope.weir:18:13: error[S-Name]: unknown function `Buf`\n\
         S-name-std-hint-in-scope.weir:19:13: error[S-Name]: unknown function `log`\n\
         S-name-std-hint-in-scope.weir:20:13: error[S-Name]: unknown enum, type, or module `Debug`\n\
+        S-name-std-hint-in-scope.weir:18:13: error[S-Type]: struct `Buf` names its fields, so `Buf(…)` builds none: build it with what its module offers\n\
         S-name-std-hint-in-scope.weir:21:13: error[S-Name]: unknown function `nope`\n\
         S-name-std-hint-in-scope.weir:22:13: error[S-Name]: unknown function `nope`\n";
     let (code, _, err) = weir_in(&dir, &["check", "--format", "short", f]);

@@ -526,6 +526,16 @@ impl Decls {
         self.taken(name, self.structs.get(name))
     }
 
+    /// The number of fields of struct `name` when it is a tuple struct, `struct N(A, B);`: its
+    /// fields are `_0` … `_{n-1}` in order, n ≥ 1, names no other source can write
+    /// (`parse::tuple_field_index`).
+    pub fn tuple_arity(&self, name: &str) -> Option<usize> {
+        let fields = &self.struct_decl(name)?.fields;
+        let positional = (fields.iter().enumerate())
+            .all(|(i, f)| f.name.strip_prefix('_').is_some_and(|n| n.parse() == Ok(i)));
+        (!fields.is_empty() && positional).then_some(fields.len())
+    }
+
     #[inline]
     pub fn is_struct(&self, name: &str) -> bool {
         self.taken(name, self.structs.get(name)).is_some()

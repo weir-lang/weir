@@ -314,6 +314,19 @@ impl ITy {
         })
     }
 
+    /// `self` (resolved) as a message shows it to the user: its regions and a borrow's origin
+    /// erased, and a part not inferred yet `_`, as the user writes it, never its variable (`_2`).
+    pub fn user_shown(&self) -> String {
+        fn plain(t: &ITy) -> ITy {
+            match t {
+                ITy::Var(_) => ITy::Param("_".to_string()),
+                ITy::Borrow(m, inner, _) => ITy::Borrow(*m, Box::new(plain(inner)), None),
+                t => t.map_children(plain, Clone::clone),
+            }
+        }
+        plain(&self.erase_regions()).to_string()
+    }
+
     /// Whether `f` holds of a type directly inside `self`: an argument, a pointee, a payload,
     /// a capability's effect argument, a parameter or a result.
     pub fn any_child(&self, mut f: impl FnMut(&ITy) -> bool) -> bool {

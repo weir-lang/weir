@@ -11,7 +11,7 @@
 // bytes (`as_bytes`) all take these. Equality, order and hashing are `std::cmp`'s impls for
 // `&[u8]`. No row here has `Panic`: a range out of bounds is `None`, never a trap.
 use buf::{Buf};
-use lend::{LendBytes};
+use iter::{Iterator};
 use option::{};
 use scan;
 use utf8;
@@ -359,15 +359,13 @@ fn cut(b: &[u8], i: usize, m: usize) -> Option<(&[u8], &[u8])> {
     if i <= j && j <= b.len() { Some((&b[..i], &b[j..])) } else { None }
 }
 
-// A lending cursor (`std::lend::LendBytes`), not a `std::iter::Iterator`: a trait op's result
-// may borrow only what its signature names (R-HandOut), and `Self::Item` names nothing, so
-// each field borrows the cursor (`&{self}`), there being no origin for what a field borrows
-// (decision 4412).
+// An `Iterator` whose item borrows the bytes split, not the cursor, as `std::slice`'s `Chunks`
+// does (R-HandOut clause 7): `next` hands out views of `rest`, which the cursor only copies.
 /// The fields of a byte string, from [`split`], [`splitn`], [`split_str`] or [`splitn_str`]:
-/// `for f in split(b, sep) { … }` visits each, and `LendBytes`'s `map`, `filter` and `take`
-/// adapt it. A field is a view of the bytes split, good until the cursor's next pull; fields
-/// to hold side by side come from [`split_once`].
-pub struct Split {
+/// an `Iterator` of views of the bytes split, each borrowing those bytes and not the iterator,
+/// so fields are kept side by side (`collect`ed, or two `next()`s held at once) and every
+/// `std::iter` adapter (`enumerate`, `zip`, `map`, …) applies.
+pub struct Split: copy forget {
     rest: &[u8],
     // The separator: the bytes `seq` when `multi`, else the byte `one`.
     one: u8,
@@ -416,9 +414,11 @@ pub fn splitn_utf8(b: &[u8], n: usize, sep: &[u8]) -> Split {
     Split { rest: b, one: 0, seq: sep, multi: true, fresh: true, text: true, left: n }
 }
 
-impl LendBytes for Split {
+impl Iterator for Split {
+    type Item = &[u8];
+
     /// The next field, or `None` after the last.
-    fn next(&mut self) -> Option<&{self} [u8]> {
+    fn next(&mut self) -> Option<&[u8]> {
         let left = self.left;
         if left == 0 { return None };
         if left != usize::MAX { self.left = left -% 1 };
@@ -454,10 +454,10 @@ impl LendBytes for Split {
     }
 }
 
-/// The lines of a byte string, from [`lines`]: `for l in lines(b) { … }` visits each, and
-/// `LendBytes`'s `map`, `filter` and `take` adapt it. A line is a view of the bytes split,
-/// good until the cursor's next pull.
-pub struct Lines {
+/// The lines of a byte string, from [`lines`]: an `Iterator` of views of the bytes split, each
+/// borrowing those bytes and not the iterator, so `for (i, l) in b.lines().enumerate()`, two
+/// lines held at once and `collect` all work.
+pub struct Lines: copy forget {
     b: &[u8],
     // Where the next line starts.
     at: usize,
@@ -474,9 +474,11 @@ pub fn lines(b: &[u8]) -> Lines {
     Lines { b, at: 0, nl: scan::find_all(b, 0, b'\n') }
 }
 
-impl LendBytes for Lines {
+impl Iterator for Lines {
+    type Item = &[u8];
+
     /// The next line, or `None` after the last.
-    fn next(&mut self) -> Option<&{self} [u8]> {
+    fn next(&mut self) -> Option<&[u8]> {
         let b = self.b;
         let at = self.at;
         if b.len() <= at { return None };

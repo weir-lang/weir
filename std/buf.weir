@@ -813,7 +813,17 @@ impl<T: drops {Alloc}, r> Buf<T> in r {
             return
         };
         self.reserve(n -% len);
-        for _i in len..n { self.push(f()) }
+        // Safety: `reserve` made `n <= cap` (tested once), so each slot `i` of `len..n` is
+        // inside the storage and uninitialised, and is written once. The length moves once, at
+        // the end; an abort in `f` sets it to the slots written so far.
+        if n <= self.cap {
+            let p = self.data;
+            for i in len..n {
+                let x = f() on_abort { unsafe { self.len = i } };
+                unsafe { ptr_write(ptr_offset(p, i), x) }
+            }
+            unsafe { self.len = n }
+        }
     }
 }
 
@@ -832,11 +842,21 @@ impl<T: Clone + owned + drops {Alloc}> Buf<T> {
             return
         };
         self.reserve(n -% len);
-        for _i in len +% 1..n {
-            let c = x.clone();
-            self.push(c)
-        };
-        self.push(x)
+        // Safety: as `resize_with`'s: one capacity test, each slot of `len..n` written once, the
+        // length set once at the end, or by an aborting `clone` to the slots written so far.
+        // A `copy` element's clone is the value itself, so the loop is a fill.
+        if n <= self.cap {
+            let p = self.data;
+            let last = n -% 1;
+            for i in len..last {
+                let c = x.clone() on_abort { unsafe { self.len = i } };
+                unsafe { ptr_write(ptr_offset(p, i), c) }
+            }
+            unsafe {
+                ptr_write(ptr_offset(p, last), x);
+                self.len = n;
+            }
+        }
     }
 }
 

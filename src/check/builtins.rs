@@ -233,6 +233,7 @@ impl<'p> Checker<'p> {
                 }
             }
             Builtin::Replace => self.check_replace(ctx, flow, args, span),
+            Builtin::Swap => self.check_swap(ctx, flow, args, span),
             Builtin::Unbox => self.check_unbox(ctx, flow, caps, &args[0], span),
             Builtin::Push => {
                 let queue = ctx.held_place(flow, &args[0]);
@@ -1996,17 +1997,7 @@ impl<'p> Checker<'p> {
         args: &[Expr],
         span: Span,
     ) -> ExprInfo {
-        // `T` is what the first argument points to: `&mut place`, or an `&mut` local.
-        let t = match &args[0].kind {
-            ExprKind::Borrow(Mutability::Mut, place) => {
-                self.pure_place(ctx, place).map(|p| p.ty.into_owned())
-            }
-            _ => match self.pure_place(ctx, &args[0]).as_ref().map(|p| &*p.ty) {
-                Some(Ty::Borrow(Mutability::Mut, t, _)) => Some((**t).clone()),
-                _ => None,
-            },
-        };
-        let Some(t) = t else {
+        let Some(t) = self.written_pointee(ctx, &args[0]) else {
             let msg = "`replace` takes `&mut place` or an `&mut` local as its first argument";
             self.err(Rule::Type, args[0].span, msg);
             return ExprInfo::of(Ty::Error);
@@ -2021,6 +2012,84 @@ impl<'p> Checker<'p> {
         // It returns what `p` pointed to: what the arguments reach here (R-Escape clause 1).
         let origins = ctx.reach_atoms(flow, &a.all_origins());
         ExprInfo::new(t, a.eff).with_origins(origins)
+    }
+
+    /// What `replace`'s first operand, or either of `swap`'s, points to: the type of the place
+    /// `p` of `&mut p`, or `T` of an `&mut T` local (a place of its own); `None` for any other
+    /// operand, which W-Type refuses.
+    fn written_pointee(&self, ctx: &Ctx, arg: &Expr) -> Option<Ty> {
+        match &arg.kind {
+            ExprKind::Borrow(Mutability::Mut, place) => {
+                self.pure_place(ctx, place).map(|p| p.ty.into_owned())
+            }
+            _ => match self.pure_place(ctx, arg).as_ref().map(|p| &*p.ty) {
+                Some(Ty::Borrow(Mutability::Mut, t, _)) => Some((**t).clone()),
+                _ => None,
+            },
+        }
+    }
+
+    /// `swap(a, b)`: two `replace`s at once, `*b`'s value stored through `a` and `*a`'s through
+    /// `b`. Each operand is what `replace`'s first is, an `&mut place` or an `&mut` local, and
+    /// `T`, what the first points to, is sized: a `Slice` has no value to move (W-Type, as
+    /// R-UnsafeScope clause 7 keeps one behind a borrow). The second is checked against
+    /// `&mut T`. Both are a built-in's write operands (`mark_builtin`), so each is judged as
+    /// `replace`'s place is (W-Type clauses 19-21, R-SharedState clause 8), and the handing
+    /// check keeps them apart (R-Loan). Each place forgets what its facts said.
+    fn check_swap(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        args: &[Expr],
+        span: Span,
+    ) -> ExprInfo {
+        let mut t = None;
+        for arg in args {
+            let Some(p) = self.written_pointee(ctx, arg) else {
+                let msg = "`swap` takes `&mut place` or an `&mut` local as each argument";
+                self.err(Rule::Type, arg.span, msg);
+                return ExprInfo::of(Ty::Error);
+            };
+            t.get_or_insert(p);
+        }
+        let t = t.expect("`swap` has two operands (W-Arity)");
+        if let Ty::Slice(_) = t {
+            let msg = format!(
+                "`swap` exchanges two values of a sized type, and `{t}` is unsized: swap the views themselves (`swap(&mut a, &mut b)` of two `&mut` locals), or their elements one by one"
+            );
+            self.err(Rule::Type, span, msg);
+            return ExprInfo::of(Ty::Error);
+        }
+        let pt = Ty::Borrow(Mutability::Mut, Box::new(t), None);
+        let pts = [pt.clone(), pt];
+        let reported = self.diags.len();
+        let a = self.check_args(
+            ctx,
+            flow,
+            &pts,
+            ArgTypes::Checked,
+            args,
+            span,
+            "`swap`",
+            &[],
+        );
+        // Two `&mut` locals, as two element borrows of one buffer lower to: where R-Loan finds
+        // them one place, its in-place exchange needs only the buffer's one borrow.
+        if args.iter().all(|a| matches!(a.kind, ExprKind::Var(_))) {
+            for d in self.diags.iter_mut().skip(reported) {
+                if d.rule == Rule::Loan {
+                    d.notes.push(Note {
+                        span,
+                        msg: "`swap` exchanges two distinct places; two elements of one buffer, slice or array are exchanged in place by `v.swap(i, j)` (`std::slice`), which borrows it once".to_string(),
+                        surface: None,
+                    });
+                }
+            }
+        }
+        for (arg, ty) in args.iter().zip(&pts) {
+            self.forget_handed(ctx, flow, (arg, ty), &Footprint::All);
+        }
+        ExprInfo::new(Ty::Unit, a.eff)
     }
 
     /// `unbox[caps](b)` (docs/research/unbox.md): the payload of the owned box `b`, moved out.

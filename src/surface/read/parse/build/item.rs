@@ -297,26 +297,43 @@ impl<'s> Builder<'s> {
         let tparams = self.tparams_in(n);
         let attrs = self.attrs_in(n);
         let mut seen = std::collections::HashSet::new();
-        let fields: Vec<Param> = n
-            .child_nodes_of(SyntaxKind::Param)
-            .map(|p| {
-                let mut f = self.param(p);
-                // Only defaults need a unique lifted name. Core W diagnoses duplicate fields.
-                let default = p.child_nodes().find(|c| c.kind != SyntaxKind::Ty);
-                if let Some(e) = default.filter(|_| seen.insert(f.name.name.clone())) {
-                    let ty = p.child_node(SyntaxKind::Ty);
-                    match ty.and_then(|t| self.names_tparam(t, &tparams)) {
-                        Some(tp) => self.refuse_default(&name, &f, &tp),
-                        None => {
-                            let e = self.expr(e);
-                            let default = self.field_default(&name, &f.name, f.ty.clone(), e);
-                            f.default = Some(default);
-                        }
+        // `struct N(pub A, B);`: the fields `_0`, `_1`, … (surface.md §3), each named where its
+        // type starts, so a field's uses reach its declaration.
+        let positional = (n.child_nodes_of(SyntaxKind::TupleField).enumerate()).map(|(i, f)| {
+            let ty = f.child_node(SyntaxKind::Ty).map(|t| self.ty(t));
+            let at = ty.as_ref().map_or(f.span(self.file), |t| t.span);
+            Param {
+                name: Ident {
+                    name: format!("_{i}"),
+                    span: at,
+                },
+                ty,
+                out: false,
+                mutable: false,
+                public: self.has_kw(f, "pub"),
+                default: None,
+                span: f.span(self.file),
+            }
+        });
+        let named = n.child_nodes_of(SyntaxKind::Param).map(|p| {
+            let mut f = self.param(p);
+            // Only defaults need a unique lifted name. Core W diagnoses duplicate fields.
+            let default = p.child_nodes().find(|c| c.kind != SyntaxKind::Ty);
+            if let Some(e) = default.filter(|_| seen.insert(f.name.name.clone())) {
+                let ty = p.child_node(SyntaxKind::Ty);
+                match ty.and_then(|t| self.names_tparam(t, &tparams)) {
+                    Some(tp) => self.refuse_default(&name, &f, &tp),
+                    None => {
+                        let e = self.expr(e);
+                        let default = self.field_default(&name, &f.name, f.ty.clone(), e);
+                        f.default = Some(default);
                     }
                 }
-                f
-            })
-            .collect();
+            }
+            f
+        });
+        // A struct's fields are all positional or all named (`parse::struct_decl`).
+        let fields: Vec<Param> = positional.chain(named).collect();
         let drop = n.child_node(SyntaxKind::DropGlue).map(|d| DropGlue {
             within: self.within_in(d),
             row: self.row_in(d),

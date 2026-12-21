@@ -651,14 +651,31 @@ fn trait_consts<'u, 'a>(
     (n.child_nodes_of(K::Const)).filter_map(|c| member(c, unit.src()))
 }
 
-/// The fields of struct `n` that `unit`'s readers reach.
+/// What a tuple struct's fields are read as, `v.0` to `v.15`: completion offers those.
+const POSITIONS: [&str; 16] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
+];
+
+/// The fields of struct `n` that `unit`'s readers reach: by name, or a tuple struct's by
+/// position, each detailed by its type.
 fn fields<'u, 'a>(
     unit: &'u Unit<'a>,
     n: &'u Node,
 ) -> impl Iterator<Item = CompletionItem<'a>> + 'u {
+    let positional = (n.child_nodes_of(K::TupleField).zip(POSITIONS))
+        .filter(|(f, _)| unit.visible(f))
+        .filter_map(|(f, at)| {
+            let ty = f.child_node(K::Ty)?;
+            Some(item(
+                at,
+                Kind::Field,
+                unit.src().get(ty.lo as usize..ty.hi as usize)?,
+            ))
+        });
     (n.child_nodes_of(K::Param))
         .filter(|f| unit.visible(f))
         .filter_map(|f| member(f, unit.src()))
+        .chain(positional)
 }
 
 /// A method of a view or array with no `impl` declaration.

@@ -502,3 +502,29 @@ fn cost_report_with_emit_llvm_needs_o() {
     assert_eq!(code, 2, "{err}");
     assert!(err.contains("`--cost-report` prints on stdout"), "{err}");
 }
+
+/// A root buffer's growth is one runtime call that copies the block (rt.c
+/// `weir_rt_heap_realloc`): `Buf::push` reports it as a block move of a length known only at
+/// run time, and the totals count it (round r15526's survivor: `block_moves`' realloc arm).
+#[test]
+fn cost_report_counts_a_root_realloc_as_a_block_move() {
+    let report = report_of(
+        "use std::buf::{Buf};\n\
+         fn main() -> usize with Alloc {\n    let b: Buf<Int> = Buf::new();\n    \
+         let i = 0;\n    while i < 100 { b.push(i); i = i +% 1; }\n    b.len()\n}\n",
+    );
+    assert!(
+        report.lines().any(|l| l == "std::buf::Buf::push copies: 1"),
+        "{report}"
+    );
+    assert!(
+        (report.lines()).any(|l| l
+            .starts_with("std::buf::Buf::push copy: memmove at <std>/buf.weir:")
+            && l.ends_with(", a run-time length")),
+        "{report}"
+    );
+    let totals = (report.lines())
+        .find(|l| l.starts_with("totals: "))
+        .expect("a totals line");
+    assert!(totals.ends_with(", 1 block move"), "{report}");
+}

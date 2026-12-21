@@ -1066,6 +1066,12 @@ fn block_moves(prog: &MirProgram, f: &MirFn, sources: &SourceMap, vec_mem: bool)
                 };
                 push(at, n, "memmove");
             }
+            // The root's `realloc_raw` copies the block inside the runtime (rt.c
+            // `weir_rt_heap_realloc`): a move of a length known only at run time.
+            Stmt::RtCall {
+                func: RtFn::HeapRealloc,
+                ..
+            } => push(at, None, "memmove"),
             Stmt::StepStart { args, .. } => {
                 for a in args.iter().filter(|a| in_mem(a.ty())) {
                     push(at, Some(size(a.ty())), "frame argument");

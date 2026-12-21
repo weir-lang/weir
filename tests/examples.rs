@@ -851,6 +851,10 @@ const MEANT_UNUSED: &[(&str, &[&str])] = &[
         &["S-UnusedItem: function `exhaustive`"],
     ),
     (
+        "tests/std/num_isqrt.weir",
+        &["S-UnusedItem: function `exhaustive`"],
+    ),
+    (
         "tests/std/num_u8.weir",
         &["S-UnusedItem: function `exhaustive`"],
     ),

@@ -61,7 +61,8 @@ of zeroes under writer `bset`) at the end of the chain:
           the holder (a shared handle to it: W-Type clause 15 below it); `op` the clause of an
           instance `HW(&mut P)`; `fin` a handler's `finally`; `glue` drop glue of
           `DG { q: &mut P }`; `clon` a closure called by name; `cloh` a closure handed to
-          `run0`; `spawn` a `Nursery` child; `rep` `replace(&mut P, 5)`; `swap` (refused);
+          `run0`; `spawn` a `Nursery` child; `rep` `replace(&mut P, 5)`; `swap` the built-in
+          `swap(&mut P, &mut sw)` with a local `sw` of 5 (round r15526);
           `arep` `array_replace` of the chain's last `arr`; `bset` `byte_set` of a `Array[1] u8`
           storage; `rpt` the holder re-pointed under a pending operand (decision 8080):
           `wp(E, { E = &mut c2; 0 })` writing through the reserved `E`; the guard-repoint
@@ -141,7 +142,8 @@ combinations, 21,235,280 are refused, each counted once by its first reason: `ge
 `own-seat` 3,013,920 (the storage's own local is `main`'s, outside `par`/`st`/`sst`);
 `cst-noncopy` 2,059,680 (a `copy` struct holds no `Box`, `Rc` or non-`copy` struct);
 `ref-owned` 1,800,960 (an arena holds no value needing destroy, R-RegionRef); `swap` 1,180,960
-(Core W has no built-in `swap`; a user's is `cal1`); `state-region` 479,808 (handler state names
+(until round r15526 Core W had no built-in `swap`; these counts predate its writer, whose rows
+`just matrices-diff` then classed 816 gained, 0 HOLE); `state-region` 479,808 (handler state names
 no region); `own-route` 455,616 (no borrow step: the own place is the route's); `rpt-chain`
 452,160 (`rpt`/`grp`: the re-point target is an `&mut Int`, a final `M`); `par-owned` 411,936 (a
 by-value root owning storage); `ref-borrow-owned` 349,440 (the arena outlives `main`'s
@@ -342,8 +344,8 @@ XFAM = {"opt": "variant", "enm": "variant", "orep": "variant", "mtx": "mutex", "
         "free": "free"}
 # The writers that name the storage's place (`&mut P`, `replace`, an instance or glue over it):
 # past a lock the storage is the `with_lock` callback's parameter, no place a route names.
-PLACED = ("reb", "cal1", "cal2", "op", "fin", "glue", "rep", "arep", "bset", "rpt", "grp", "orep", "fab", "rse",
-          "dyn")
+PLACED = ("reb", "cal1", "cal2", "op", "fin", "glue", "rep", "swap", "arep", "bset", "rpt", "grp", "orep",
+          "fab", "rse", "dyn")
 CATCH = "handler Catch for Throw { raise throw(m: Str) { () } }"
 PS = "effect Ps { tail op set() -> Unit; tail op get() -> Int; }"
 PWH = "handler PW(mut q: &mut Int) for Ps { tail set() { *self.q = 5 } tail get() { *self.q } }"
@@ -405,8 +407,6 @@ def refuse_chain(chain):
 
 def refuse(seat, chain, src, keep, writer):
     """The reason Core W cannot write the combination, or None."""
-    if writer == "swap":
-        return "swap: Core W has no built-in `swap` (a user `fn swap` is a callee, `cal1`)"
     why = refuse_chain(chain)
     if why:
         return why
@@ -589,6 +589,8 @@ def program(seat, chain, src, keep, writer, read):
         wr = f"run0(|| -> Unit {{ {W(PW, chain)} }});"
     elif writer == "rep":
         wr = f"{pre(PW)}let o = replace(&mut {PW[1]}, 5);"
+    elif writer == "swap":
+        wr = f"{pre(PW)}let sw = 5; swap(&mut {PW[1]}, &mut sw);"
     elif writer == "arep":
         e = access(chain[:-1], root, "w")
         wr = f"{pre(e)}let o = array_replace(&mut {e[1]}, 0usize, 5);"

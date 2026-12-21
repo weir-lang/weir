@@ -576,6 +576,27 @@ impl Builder<'_> {
     /// has others (surface.md §11, §15), cut before its drop glue.
     fn struct_decl(&self, n: &Node) -> String {
         let whole = decl_text(n, self.src, self.cut(n));
+        // A tuple struct's private field is `_`, as rustdoc shows it: `struct N(pub A, _);`.
+        let positional: Vec<&Node> = n.child_nodes_of(K::TupleField).collect();
+        if !positional.is_empty() {
+            let parens = |s| (n.tokens()).find(|t| t.kind == TokenKind::Sym(s));
+            let (Some(open), Some(close)) = (parens(Sym::LParen), parens(Sym::RParen)) else {
+                return whole;
+            };
+            if positional.iter().all(|f| self.public(f)) {
+                return whole;
+            }
+            let shown: Vec<String> = (positional.iter())
+                .map(|f| match self.public(f) {
+                    true => decl_text(f, self.src, None),
+                    false => "_".to_string(),
+                })
+                .collect();
+            let end = self.cut(n).unwrap_or(n.hi) as usize;
+            let tail = self.src[close.hi as usize..end].trim_end();
+            let head = decl_text(n, self.src, Some(open.lo));
+            return format!("{head}({}){tail}", shown.join(", "));
+        }
         let fields: Vec<&Node> = n.child_nodes_of(K::Param).collect();
         let Some(open) = (n.tokens()).find(|t| t.kind == TokenKind::Sym(Sym::LBrace)) else {
             return whole;

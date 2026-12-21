@@ -1,11 +1,12 @@
 //! The fixes of `--format json` (surface.md §12): over the surface reject corpus and the
 //! surface accept cases that pin a warning, applying a machine-applicable fix removes its
 //! diagnostic (its rule at its line) and adds no `S-` error; over both reject corpora, every
-//! suggestion leaves the file parsing. No mutation pass runs this file (mutants/src/compile.rs
-//! `TARGETS`): a fix's text a mutant should not change is pinned in tests/cli.rs.
+//! suggestion leaves the file parsing. The mutation pass runs this file (mutants/src/compile.rs
+//! `TARGETS`); a fix's exact text is pinned in tests/cli.rs.
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use weir::Analysis;
@@ -294,31 +295,40 @@ fn check_owned(path: &Path) -> Result<usize, String> {
         out
     };
     let before = at(&ds);
-    let mut groups: Vec<(&Fix, Vec<String>, usize)> = Vec::new();
+    // Per named diagnostic, its line and what it says holds the borrow (`holder`): a report the
+    // edit leaves at that line naming the same holder is the same problem under another rule.
+    type Group<'d> = (&'d Fix, Vec<String>, Vec<(u32, Holder)>, usize);
+    let mut groups: Vec<Group> = Vec::new();
     for d in ds.iter().filter(|d| d.is_error()) {
         let Some(f) = d.fixes.iter().find(|f| is_owned(f)) else {
             continue;
         };
-        match groups.iter_mut().find(|(g, _, _)| g.edits == f.edits) {
-            Some((_, ks, n)) => {
+        let here = (d.primary.line, holder(&d.message));
+        match groups.iter_mut().find(|(g, ..)| g.edits == f.edits) {
+            Some((_, ks, ls, n)) => {
                 ks.extend(keys(d));
+                ls.push(here);
                 *n += 1;
             }
-            None => groups.push((f, keys(d), 1)),
+            None => groups.push((f, keys(d), vec![here], 1)),
         }
     }
     let mut named = 0;
-    for (fix, keys, n) in groups {
+    for (fix, keys, lines, n) in groups {
         let mut fixed = apply(path, &src, fix);
         let mut demanded: Vec<String> = Vec::new();
         let after = loop {
             let after = diagnostics::collect(&analyse(path, &fixed), Scope::Check);
+            // A demand on a concrete type (`Mutex<Option<&P>>`, which the message tells to hand
+            // a value holding none) has no declaration to bound: the edit stops there, and the
+            // (rule, line) pairs it named are still counted below.
             let more: Vec<String> = (after.iter())
                 .filter(|d| d.code.name() == "R-TypeBound")
                 .filter_map(|d| {
                     let (p, rest) = d.message.strip_prefix('`')?.split_once('`')?;
-                    rest.starts_with(" may hold a borrow, which `")
-                        .then(|| p.to_string())
+                    (rest.starts_with(" may hold a borrow, which `")
+                        && !rest.contains(": hand it a value that holds none"))
+                    .then(|| p.to_string())
                 })
                 .filter(|p| !demanded.contains(p))
                 .collect();
@@ -331,6 +341,19 @@ fn check_owned(path: &Path) -> Result<usize, String> {
                 demanded.push(p);
             }
         };
+        for d in after.iter().filter(|d| d.is_error()) {
+            let left = holder(&d.message);
+            let same = (lines.iter()).any(|(l, h)| *l == d.primary.line && h.same(&left));
+            if same {
+                return Err(format!(
+                    "`{}` leaves {} at line {}: {}",
+                    fix.title,
+                    d.code.name(),
+                    d.primary.line,
+                    d.message
+                ));
+            }
+        }
         let after = at(&after);
         for k in &keys {
             let m = keys.iter().filter(|j| *j == k).count();
@@ -342,6 +365,63 @@ fn check_owned(path: &Path) -> Result<usize, String> {
         named += n;
     }
     Ok(named)
+}
+
+/// What a report says holds a borrow: the locals or parameters it names as holders (`t`
+/// holds, `y` and `t` hold, `t` depends on, what parameter `p` points to, through parameter
+/// `p`), and the storage borrowed (a borrow of `y`, the loan `&y`, borrows `y`).
+#[derive(Debug)]
+struct Holder {
+    holders: BTreeSet<String>,
+    origin: Option<String>,
+}
+
+impl Holder {
+    /// The same holder; where `self` names none (a store into a `Mutex` a trait op hands out),
+    /// the same storage borrowed.
+    fn same(&self, o: &Holder) -> bool {
+        match self.holders.is_empty() {
+            false => !self.holders.is_disjoint(&o.holders),
+            true => self.origin.is_some() && self.origin == o.origin,
+        }
+    }
+}
+
+fn holder(msg: &str) -> Holder {
+    let msg = msg
+        .split("; a value of type parameter `")
+        .next()
+        .unwrap_or(msg);
+    let ticked = |s: &str| -> BTreeSet<String> {
+        (s.split('`').skip(1).step_by(2))
+            .map(str::to_string)
+            .collect()
+    };
+    let after = |key: &str| {
+        let (_, rest) = msg.split_once(key)?;
+        Some(rest.split('`').next()?.trim_start_matches('&').to_string())
+    };
+    let mut holders = BTreeSet::new();
+    if msg.starts_with('`') {
+        let end = [" hold", " depends on"]
+            .iter()
+            .filter_map(|k| msg.find(k))
+            .min();
+        if let Some(end) = end.filter(|&e| !msg[..e].contains(" may ")) {
+            holders = ticked(&msg[..end]);
+        }
+    }
+    holders.extend(after("what parameter `"));
+    holders.extend(after("through parameter `"));
+    let origin = [
+        "a borrow of `",
+        "the shared loan `",
+        "borrows `",
+        "depends on `",
+    ]
+    .iter()
+    .find_map(|k| after(k));
+    Holder { holders, origin }
 }
 
 /// `src` with `owned` added to the first declaration of type parameter `p` (`<p`, `, p` before

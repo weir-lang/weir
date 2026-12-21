@@ -802,7 +802,7 @@ impl BodyLowerer<'_> {
             let what = if chars { "a `char`" } else { "an integer" };
             let msg = format!(
                 "{what} pattern where `{}` is matched",
-                self.infer.resolve(&ty)
+                self.infer.resolve(&ty).user_shown()
             );
             self.err(SRule::Type, span, msg);
         }
@@ -834,7 +834,7 @@ impl BodyLowerer<'_> {
             let msg = format!(
                 "{} pattern where `{}` is matched",
                 pattern::str_shown(bytes),
-                self.infer.resolve(&ty)
+                self.infer.resolve(&ty).user_shown()
             );
             self.err(SRule::Type, span, msg);
         }
@@ -928,7 +928,7 @@ impl BodyLowerer<'_> {
             if !matches!(self.infer.shallow_resolve(&occ_ty), ITy::Error) {
                 let msg = format!(
                     "a `{written}` pattern where `{}` is matched",
-                    self.infer.resolve(&occ_ty)
+                    self.infer.resolve(&occ_ty).user_shown()
                 );
                 self.err(SRule::Type, span, msg);
             }
@@ -1018,7 +1018,7 @@ impl BodyLowerer<'_> {
                     ),
                     _ => format!(
                         "an array pattern where `{}` is matched",
-                        self.infer.resolve(&other)
+                        self.infer.resolve(&other).user_shown()
                     ),
                 };
                 self.err(SRule::Type, span, msg);
@@ -1300,7 +1300,7 @@ impl BodyLowerer<'_> {
             if !self.infer.unify(&ty, &ITy::Bool) {
                 let msg = format!(
                     "a `Bool` pattern where `{}` is matched",
-                    self.infer.resolve(&ty)
+                    self.infer.resolve(&ty).user_shown()
                 );
                 self.err(SRule::Type, span, msg);
             }
@@ -1364,7 +1364,7 @@ impl BodyLowerer<'_> {
             if !matches!(self.infer.shallow_resolve(&occ_ty), ITy::Error) {
                 let msg = format!(
                     "a variant of `{en}` where `{}` is matched",
-                    self.infer.resolve(&occ_ty)
+                    self.infer.resolve(&occ_ty).user_shown()
                 );
                 self.err(SRule::Type, span, msg);
             }

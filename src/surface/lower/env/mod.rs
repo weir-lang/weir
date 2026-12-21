@@ -880,7 +880,9 @@ impl Env {
         let accessor = (self.decls.inherent_methods(strukt))
             .and_then(|ms| ms.get(field))
             .is_some_and(|m| m.public && m.recv.is_some());
-        let mut msg = format!("field `{field}` of `{name}` is private to module `{module}`");
+        // A tuple struct's field `_0` is written `0` (`v.0`).
+        let shown = crate::surface::read::parse::tuple_field_index(field).unwrap_or(field);
+        let mut msg = format!("field `{shown}` of `{name}` is private to module `{module}`");
         if accessor {
             msg.push_str(&format!("; its accessor is the method `{field}()`"));
         }
@@ -1356,10 +1358,21 @@ impl Env {
             (Some(m), _) => (m.core_fn.clone(), m.file, m.public),
             (None, Some(c)) => (c.core.clone(), c.file, c.public),
             (None, None) => {
+                // A tuple struct's value is its name called, as Rust's (decision 15586).
+                let fix = match (self.decls.tuple_arity(head), last.name.as_str()) {
+                    (Some(n), "new") => format!(
+                        ": a tuple struct is built by calling its name, `{ty_name}({})`",
+                        vec!["…"; n].join(", ")
+                    ),
+                    _ => String::new(),
+                };
                 self.err(
                     SRule::Name,
                     last.span,
-                    format!("type `{ty_name}` has no method or const `{}`", last.name),
+                    format!(
+                        "type `{ty_name}` has no method or const `{}`{fix}",
+                        last.name
+                    ),
                 );
                 return None;
             }
@@ -1387,10 +1400,9 @@ impl Env {
     pub fn resolve_variant_path(&mut self, path: &[ast::Ident]) -> Option<(String, String)> {
         let from_file = path.first()?.span.file;
         if let [v] = path {
-            if let Some(core) = self.lookup_in_file(from_file, v)
-                && let Some((en, _)) = self.decls.variant(&core)
-            {
-                return Some((en.clone(), core));
+            // An item that is no variant (an import, surface.md §11 step 2) takes the name.
+            if let Some(core) = self.lookup_in_file(from_file, v) {
+                return (self.decls.variant(&core)).map(|(en, _)| (en.clone(), core));
             }
             if self.report.ambiguous_at(v.span) {
                 return None;

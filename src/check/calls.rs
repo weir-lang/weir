@@ -2068,33 +2068,58 @@ impl<'p> Checker<'p> {
                 let kept: BTreeSet<usize> = (payloads.iter())
                     .flat_map(|p| takes(self, p, &held, sources))
                     .collect();
+                // What an elided payload whose borrow `owned` on the holder's parameter does
+                // not close keeps, the holder holds whatever that bound says: no `owned` cause
+                // of it (`Flow::elided_gains`, decision 15525). What an argument holding a
+                // borrow only inside values of that parameter hands (`mk(&y)` as a `T`),
+                // `owned` closes, whatever else the payload holds.
+                let param = self.borrow_only_in_param(&held_ty).map(|(q, _)| q);
+                let open = |t: &Ty| self.borrow_only_in_param(t).map(|(q, _)| q) != param;
+                let unclosed_held: BTreeSet<usize> = (held.iter().copied())
+                    .filter(|x| {
+                        param.is_none()
+                            || extra.contains(x)
+                            || (handed.iter().zip(tys)).any(|(s, t)| s.contains(x) && open(t))
+                    })
+                    .collect();
+                let unclosed: BTreeSet<usize> = (elided.iter())
+                    .filter(|p| self.carries_borrow(p) && open(p))
+                    .flat_map(|p| takes(self, p, &unclosed_held, sources))
+                    .collect();
+                // Where what `owned` does not close reaches storage of this code, the holder
+                // stays reported at this call whatever the bound says: no `owned` cause of
+                // anything this call gives it (review of decision 15527: `gq(&t, &y)` with a
+                // payload `Option<&P>`).
+                let none = OpResult::default();
+                let unclosed_reach = flow.reach(&unclosed);
+                let unclosed_left =
+                    (ctx.left_behind(flow, unclosed_reach.iter().copied(), none)).is_some();
                 // A received opaque value's elided payload is the caller's storage, which only
                 // gains and which no exit check sees through the `&` it came by: judged here,
-                // as handler storage is (R-Store clause 6).
+                // as handler storage is (R-Store clause 6). Where that storage is a value whose
+                // type holds borrows only inside a type parameter's values (`t: T`, `W<T>`, not
+                // what a `&T` points to), `owned` on it leaves its bound's op no borrow to hand,
+                // unless what it does not close reaches storage of this code.
                 if !elided.is_empty() && ctx.locals[h].kind == LocalKind::Referent {
                     let reached = flow.reach(&kept);
-                    let none = OpResult::default();
                     if let Some(o) = ctx.left_behind(flow, reached.iter().copied(), none) {
                         let msg = format!(
                             "this call may store a borrow of {} into a `Mutex` that a trait op of the bound of `{}` hands out, storage that outlives this code",
                             ctx.storage_label(o),
                             ctx.locals[h].ty()
                         );
-                        self.err(Rule::Store, span, msg);
+                        let owned = (self.borrow_only_in_param(ctx.locals[h].ty()))
+                            .filter(|_| !unclosed_left);
+                        let blame = (Vec::new(), Blame::new());
+                        self.err_owned((Rule::Store, span), msg, blame, owned);
                     }
                 }
                 if !kept.is_empty() {
-                    // What an elided payload whose borrow `owned` on the holder's parameter does
-                    // not close keeps, the holder holds whatever that bound says: no `owned`
-                    // cause of it (`NodeFacts::elided_gains`, decision 15525).
-                    let param = self.borrow_only_in_param(&held_ty).map(|(q, _)| q);
-                    let unclosed = (elided.iter())
-                        .filter(|p| {
-                            self.carries_borrow(p)
-                                && self.borrow_only_in_param(p).map(|(q, _)| q) != param
-                        })
-                        .flat_map(|p| takes(self, p, &held, sources));
-                    (ctx.nodes.elided_gains.borrow_mut()).extend(unclosed.map(|x| (h, x)));
+                    let gains = match unclosed_left {
+                        true => unclosed.union(&kept).copied().collect(),
+                        false => unclosed,
+                    };
+                    flow.elided_gains.extend(gains.into_iter().map(|x| (h, x)));
                     self.gain_origins(ctx, flow, h, &kept, span);
                 }
             }
@@ -2395,6 +2420,12 @@ impl<'p> Checker<'p> {
             for (&(_, o), &s) in flow.stores.range((id, 0)..=(id, usize::MAX)) {
                 if let Some(o) = cap.inner(o) {
                     iflow.stores.insert((nid, o), s);
+                }
+            }
+            // A captured holder keeps inside what a hand-out gave it outside.
+            for &(_, x) in flow.elided_gains.range((id, 0)..=(id, usize::MAX)) {
+                if let Some(x) = cap.inner(x) {
+                    iflow.elided_gains.insert((nid, x));
                 }
             }
             // A capture is read by reference where the closure runs, after code here may have

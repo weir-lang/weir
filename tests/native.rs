@@ -1164,13 +1164,13 @@ fn iter_mut_differential() {
     });
 }
 
-/// `std::lend` (decisions 5360–5362): `lines` and `iter_mut()` cursors under `map`, `filter`,
-/// `take` and `for_each`, alone and chained, match the interpreter at both opt levels.
+/// `lines`' `Iterator` and `std::lend`'s `iter_mut()` cursor (decisions 5360–5362) under `map`,
+/// `filter`, `take` and `for_each`, alone and chained, match the interpreter at both opt levels.
 #[test]
 fn lend_differential() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/surface/accept");
     let names = [
-        "A-lend-lines-adapters.weir",
+        "A-lines-iter-adapters.weir",
         "A-lend-iter-mut-adapters.weir",
     ];
     common::par_map(&names, |name| {
@@ -2122,12 +2122,13 @@ fn calendar_full_range_native() {
     assert_eq!(got, "outcome: value 1\ntrace: \n");
 }
 
-/// std::num's methods on every `u8` and `i8` value and pair against their naive definitions:
-/// tests/std/num_u8.weir and num_i8.weir with their `exhaustive` as `main`, built with -O2
-/// (65 536 pairs are past a test's step budget), answer 0 differences and print none.
+/// std::num's methods on every `u8` and `i8` value and pair against their naive definitions, and
+/// `isqrt` at every width on every `u16` and a million drawn values against the digit-by-digit
+/// loop: tests/std/num_u8.weir, num_i8.weir and num_isqrt.weir with their `exhaustive` as `main`,
+/// built with -O2 (past a test's step budget), answer 0 differences and print none.
 #[test]
-fn num_u8_i8_exhaustive_native() {
-    for name in ["num_u8", "num_i8"] {
+fn num_exhaustive_native() {
+    for name in ["num_u8", "num_i8", "num_isqrt"] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/std/{name}.weir"));
         let src = std::fs::read_to_string(&path).expect("read the program");
         let main = "fn main() -> Int with Stdout, Panic {";
@@ -11122,7 +11123,7 @@ fn remarks_name_weir_lines() {
         .expect("builds")
         .clang;
     let line =
-        "bytes_search.weir:42:18: remark: loop not vectorized [-Rpass-missed=loop-vectorize]";
+        "bytes_search.weir:41:18: remark: loop not vectorized [-Rpass-missed=loop-vectorize]";
     assert!(missed.lines().any(|l| l.ends_with(line)), "{missed}");
 }
 

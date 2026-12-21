@@ -279,6 +279,19 @@ fn rename_names<'a>(sm: &SourceMap, at: Span, text: &'a str) -> Cow<'a, str> {
             .map(|(_, s)| Cow::Borrowed(s.as_str()));
         let operator = ProvedOp::from_name(word).filter(|_| surface);
         let mut after = start + len;
+        // A tuple's or tuple struct's field reads as written, `t.0` and `` field `.0` ``, never
+        // as its Core W name `_0`, which no surface program can write (decision 15587).
+        let index = (word.strip_prefix('_'))
+            .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+        if surface && let Some(index) = index {
+            let field = out.ends_with("field `");
+            if field || out.ends_with('.') {
+                out.push_str(if field { "." } else { "" });
+                out.push_str(index);
+                rest = &rest[after..];
+                continue;
+            }
+        }
         // A tuple prints as written, `(Int, Bool)`, not as `std::tuple`'s struct.
         let tuple =
             surface && (word.strip_suffix("__std__tuple")).is_some_and(|h| h.starts_with("Tuple"));

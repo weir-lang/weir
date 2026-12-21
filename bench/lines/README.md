@@ -208,7 +208,7 @@ The tests/std programs that pull lines, least fuel, base against the branch:
 | program | base | branch |
 |---|---|---|
 | tests/std/bytes_split.weir | 26 347 | 25 316 |
-| tests/std/lend_lines.weir | 19 241 | 16 190 |
+| tests/std/lend_lines.weir (now lines_iter.weir) | 19 241 | 16 190 |
 | tests/std/regex_long.weir | 412 424 | 412 148 |
 | tests/std/float_parse.weir, `main` | 299 161 | 298 806 |
 | tests/std/float_parse.weir, largest test | 772 445 | 772 290 |

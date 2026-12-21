@@ -4,7 +4,7 @@
 use crate::surface::{SRule, SurfaceError};
 use crate::syntax::{
     BOM, FileId, FloatTy, IntTy, ItemId, Span, block_comment_end, escape_byte, int_value,
-    number_end, sigil_name_end, string_end, word_end, word_start,
+    number_end, sigil_name_end, word_end, word_start,
 };
 
 /// A symbol token.
@@ -459,7 +459,8 @@ pub fn lex(file: FileId, src: &str) -> (Vec<Token>, Vec<SurfaceError>) {
                 }
             }
         } else if c == b'b' && bytes.get(i + 1) == Some(&b'"') {
-            match string_end(bytes, i + 1) {
+            // As a string literal, a byte string may span lines, each newline a byte `\n`.
+            match str_end(bytes, i + 1) {
                 Err(stop) => {
                     i = stop;
                     let msg = "unterminated byte string literal";
@@ -713,9 +714,9 @@ fn interp_piece(
     })
 }
 
-/// The closing `"` of the string literal opening at `start`: as in Rust, the literal may span
-/// lines, its newlines part of its text (Core W prints them as `\n`). `Err` holds the end of the
-/// file, where an unterminated literal stops.
+/// The closing `"` of the string (or byte string) literal opening at `start`: as in Rust, the
+/// literal may span lines, its newlines part of its text (Core W prints them as `\n`). `Err`
+/// holds the end of the file, where an unterminated literal stops.
 fn str_end(b: &[u8], start: usize) -> Result<usize, usize> {
     let mut i = start + 1;
     while i < b.len() {

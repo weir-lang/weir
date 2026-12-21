@@ -463,11 +463,25 @@ module.exports = grammar({
       'struct',
       field('name', alias($.identifier, $.type_identifier)),
       optional(field('type_parameters', $.type_parameters)),
-      optional($.type_attributes),
-      optional($.invariant_clause),
-      field('body', $.field_declaration_list),
-      optional($.drop_glue),
+      choice(
+        seq(
+          optional($.type_attributes),
+          optional($.invariant_clause),
+          field('body', $.field_declaration_list),
+          optional($.drop_glue),
+        ),
+        // `struct N(pub A, B): copy;`: a tuple struct, its attributes after its fields.
+        seq(
+          field('body', $.ordered_field_declaration_list),
+          optional($.type_attributes),
+          choice(';', $.drop_glue),
+        ),
+      ),
     ),
+
+    ordered_field_declaration_list: $ => seq('(', sepTrailing1($.ordered_field_declaration, ','), ')'),
+
+    ordered_field_declaration: $ => seq(optional($.visibility_modifier), field('type', $._type)),
 
     type_attributes: $ => seq(':', repeat1(choice(
       alias(choice(...TYPE_ATTRS), $.type_attribute),
@@ -1435,7 +1449,11 @@ module.exports = grammar({
       $.tuple_struct_pattern,
       $.struct_pattern,
       $.reflect_pattern,
+      $.reference_pattern,
     ),
+
+    // `&p` (`&&p`, two): a borrow, `p` matching what it points to.
+    reference_pattern: $ => seq(choice('&', '&&'), field('pattern', $._pattern_alt)),
 
     negative_literal: $ => seq('-', $.integer_literal),
 

@@ -36,9 +36,11 @@ fn cut(n: &Node) -> Option<u32> {
             .filter(|b| matches!(b.kind, K::Block | K::Skipped))
             .last()
             .map(|b| b.lo),
+        // A tuple struct (`struct N(A);`) is shown whole, but for its drop glue.
         K::Struct | K::Enum | K::Effect | K::Trait | K::Handler | K::Impl => (n.tokens())
             .find(|t| t.kind == TokenKind::Sym(Sym::LBrace))
-            .map(|t| t.lo),
+            .map(|t| t.lo)
+            .or_else(|| n.child_node(K::DropGlue).map(|g| g.lo)),
         _ => None,
     }
 }

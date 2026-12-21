@@ -605,6 +605,7 @@ impl<'p> Checker<'p> {
             origins: a_origins,
             dead: a_dead,
             stores: a_stores,
+            elided_gains: a_gains,
             mut aborted,
             mut unwinding,
             abort_why: a_why,
@@ -620,6 +621,7 @@ impl<'p> Checker<'p> {
             origins: b_origins,
             dead: b_dead,
             stores: b_stores,
+            elided_gains: b_gains,
             aborted: b_aborted,
             unwinding: b_unwinding,
             abort_why: b_why,
@@ -654,6 +656,7 @@ impl<'p> Checker<'p> {
                 origins: b_origins,
                 dead: b_dead,
                 stores: b_stores,
+                elided_gains: b_gains,
                 aborted,
                 unwinding,
                 abort_why: b_why,
@@ -671,6 +674,7 @@ impl<'p> Checker<'p> {
                 origins: a_origins,
                 dead: false,
                 stores: a_stores,
+                elided_gains: a_gains,
                 aborted,
                 unwinding,
                 abort_why: a_why,
@@ -690,6 +694,8 @@ impl<'p> Checker<'p> {
         for (k, s) in b_stores {
             stores.entry(k).or_insert(s);
         }
+        let mut elided_gains = a_gains;
+        elided_gains.extend(b_gains);
         let mut abort_why = a_why;
         abort_why.union(b_why);
         let mut stale = a_stale;
@@ -704,6 +710,7 @@ impl<'p> Checker<'p> {
             origins,
             dead: false,
             stores,
+            elided_gains,
             abort_why,
             stale,
             owners,
@@ -800,8 +807,9 @@ impl<'p> Checker<'p> {
     }
 
     /// Ownership where two live paths join: a local owned on only one is reported if it is
-    /// owed (W-ExplicitDrop, R-Linear); a deferred run is still ahead if any path holds it;
-    /// any other local is owned only if every path owns it, and maybe owned if some path may.
+    /// owed (W-ExplicitDrop, R-Linear); a deferred run or an element range is still there if
+    /// any path holds it (`LocalKind::joins_any`); any other local is owned only if every path
+    /// owns it, and maybe owned if some path may.
     fn join_owned(
         &mut self,
         ctx: &Ctx,
@@ -836,8 +844,8 @@ impl<'p> Checker<'p> {
                 let forget = vec![answer_cause(l.ty(), IfaceStep::AnswerForget)];
                 self.err_blamed(rule, span, msg, notes, forget);
             }
-            let deferred = id < ctx.locals.len() && ctx.locals[id].kind.deferred();
-            owned[id] = if deferred { x || y } else { x && y };
+            let any = id < ctx.locals.len() && ctx.locals[id].kind.joins_any();
+            owned[id] = if any { x || y } else { x && y };
             if owned[id] {
                 maybe.remove(&id);
             } else if x || y {

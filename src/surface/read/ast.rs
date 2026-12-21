@@ -1018,6 +1018,9 @@ pub enum Pattern {
     },
     /// `x @ p`: binds the value `p` matches.
     At(Ident, Box<Pattern>, Span),
+    /// `&p`: matches a borrow (`&T` or `&mut T`), `p` the `T` it points to; each name `p` binds
+    /// is bound to its value read through the borrow, which must be `copy` (surface.md §5).
+    Ref(Box<Pattern>, Span),
 }
 
 impl Pattern {
@@ -1034,6 +1037,7 @@ impl Pattern {
             | Pattern::Array(_, s)
             | Pattern::Range { span: s, .. }
             | Pattern::At(_, _, s)
+            | Pattern::Ref(_, s)
             | Pattern::Variant { span: s, .. }
             | Pattern::Struct { span: s, .. }
             | Pattern::Reflect { span: s, .. }
@@ -1050,6 +1054,7 @@ impl Pattern {
                 out.push(id);
                 p.binders(out);
             }
+            Pattern::Ref(p, _) => p.binders(out),
             Pattern::Variant { args, .. } => args.iter().flatten().for_each(|a| a.binders(out)),
             Pattern::Struct { fields, .. } => fields.iter().for_each(|(_, a)| a.binders(out)),
             Pattern::Or(alts, _) | Pattern::Tuple(alts, _) | Pattern::Array(alts, _) => {

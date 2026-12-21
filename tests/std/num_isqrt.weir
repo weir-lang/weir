@@ -1,0 +1,151 @@
+// `isqrt` and `checked_isqrt` at every integer width against the digit-by-digit loop std computed
+// them with before its Karatsuba steps, kept here as the reference. `main` checks every
+// `u8`, the edges of each width (squares of the powers of two and their neighbours, the largest
+// square of each width and `MAX`), the signed types' negative arguments and a seeded sample;
+// `exhaustive`, which tests/native.rs `num_exhaustive_native` runs compiled, checks every `u16`,
+// every square below 2^32 with its neighbours and a seeded sample of a million values.
+use std::panic::{catch_panic};
+use std::string::{println};
+use std::test::{assert_eq};
+
+// The root digit by digit in base 4: `res` is the root of the bits seen so far, `op` the
+// remainder. O(bits), no division.
+fn reference(x: u64) -> u64 {
+    if x < 2 { return x };
+    let op = x;
+    let res: u64 = 0;
+    let bit: u64 = 1 << ((63 -% x.leading_zeros()) & 62);
+    while bit != 0 {
+        let t = res +% bit;
+        if op >= t {
+            op -%= t;
+            res = (res >> 1) +% bit;
+        } else {
+            res >>= 1;
+        };
+        bit >>= 2;
+    }
+    res
+}
+
+// How many of the widths `x` fits disagree with the reference, unsigned and signed.
+fn wrong(x: u64) -> Int with Panic {
+    let want = reference(x);
+    let n = 0;
+    if let Some(v) = u8::try_from(x) { if u64::from(v.isqrt()) != want { n += 1 } };
+    if let Some(v) = u16::try_from(x) { if u64::from(v.isqrt()) != want { n += 1 } };
+    if let Some(v) = u32::try_from(x) { if u64::from(v.isqrt()) != want { n += 1 } };
+    if x.isqrt() != want { n += 1 };
+    if let Some(v) = usize::try_from(x) { if u64::try_from(v.isqrt()) != Some(want) { n += 1 } };
+    if let Some(v) = i8::try_from(x) {
+        if u64::try_from(v.isqrt()) != Some(want) || v.checked_isqrt() != Some(v.isqrt()) { n += 1 }
+    };
+    if let Some(v) = i16::try_from(x) {
+        if u64::try_from(v.isqrt()) != Some(want) || v.checked_isqrt() != Some(v.isqrt()) { n += 1 }
+    };
+    if let Some(v) = i32::try_from(x) {
+        if u64::try_from(v.isqrt()) != Some(want) || v.checked_isqrt() != Some(v.isqrt()) { n += 1 }
+    };
+    if let Some(v) = i64::try_from(x) {
+        if u64::try_from(v.isqrt()) != Some(want) || v.checked_isqrt() != Some(v.isqrt()) { n += 1 }
+    };
+    if let Some(v) = isize::try_from(x) {
+        if u64::try_from(v.isqrt()) != Some(want) || v.checked_isqrt() != Some(v.isqrt()) { n += 1 }
+    };
+    if let Some(v) = Int::try_from(x) {
+        if u64::try_from(v.isqrt()) != Some(want) || v.checked_isqrt() != Some(v.isqrt()) { n += 1 }
+    };
+    n
+}
+
+// `x` and its neighbours `x - 1` and `x + 1`, wrapping.
+fn around(x: u64) -> Int with Panic {
+    wrong(x -% 1) + wrong(x) + wrong(x +% 1)
+}
+
+// The powers of two `2^k` for `k` in `lo..hi`, their squares and the squares of the next
+// integers, with their neighbours.
+fn powers(lo: u64, hi: u64) -> Int with Panic {
+    let n = 0;
+    for k in lo..hi {
+        let p: u64 = 1 << (k & 31);
+        n += around(p *% p) + around(p) + around((p +% 1) *% (p +% 1));
+    }
+    n
+}
+
+// The squares of the largest root of each width, `MAX` of each, and their neighbours.
+fn extremes() -> Int with Panic {
+    let n = 0;
+    let roots: [u64; 4] = [15, 255, 65535, 4294967295];
+    for r in &roots { n += around(*r *% *r) };
+    let maxes: [u64; 7] = [127, 255, 32767, 65535, 2147483647, 4294967295, 9223372036854775807];
+    for m in &maxes { n += around(*m) };
+    n + wrong(u64::MAX) + wrong(u64::MAX -% 1)
+}
+
+// The negative arguments: `isqrt` panics, `checked_isqrt` answers `None`.
+fn negatives() -> Int with Panic {
+    let n = 0;
+    if catch_panic(|| -> i8 with Panic { (-1i8).isqrt() }).is_ok() { n += 1 };
+    if catch_panic(|| -> i16 with Panic { i16::MIN.isqrt() }).is_ok() { n += 1 };
+    if catch_panic(|| -> i32 with Panic { (-4i32).isqrt() }).is_ok() { n += 1 };
+    if catch_panic(|| -> i64 with Panic { i64::MIN.isqrt() }).is_ok() { n += 1 };
+    if catch_panic(|| -> isize with Panic { (-9isize).isqrt() }).is_ok() { n += 1 };
+    if catch_panic(|| -> Int with Panic { (-2).isqrt() }).is_ok() { n += 1 };
+    if (-1i8).checked_isqrt() != None || i64::MIN.checked_isqrt() != None { n += 1 };
+    n
+}
+
+// `count` values of a xorshift sequence from `seed`, each also shifted right by its own low six
+// bits so every width is drawn from.
+fn sample(seed: u64, count: Int) -> Int with Panic {
+    let n = 0;
+    let s = seed;
+    for _ in 0..count {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        n += wrong(s) + wrong(s >> (s & 63));
+    }
+    n
+}
+
+// Every `u8`, the negatives and a sample as `main`; the edges in the `#[test]`s below, each
+// under a test's step budget.
+fn main() -> Int with Stdout, Panic {
+    let every = 0;
+    for x in 0..256u64 { every += wrong(x) };
+    let neg = negatives();
+    let s = sample(0x9e3779b97f4a7c15, 60);
+    println(f"every u8: {every} wrong; negatives: {neg} wrong; sample: {s} wrong");
+    every + neg + s
+}
+
+#[test]
+fn low_powers_of_two() with Panic, Free {
+    assert_eq(powers(0, 16), 0)
+}
+
+#[test]
+fn high_powers_of_two() with Panic, Free {
+    assert_eq(powers(16, 32), 0)
+}
+
+#[test]
+fn largest_squares_and_maxima() with Panic, Free {
+    assert_eq(extremes(), 0)
+}
+
+// Every `u16`, the squares below 2^32 and their neighbours, and a million values drawn: past a
+// test's step budget, so tests/native.rs runs it natively.
+fn exhaustive() -> Int with Stdout, Panic {
+    let n = powers(0, 32) + extremes() + negatives() + sample(0x9e3779b97f4a7c15, 500000);
+    for x in 0..65536u64 { n += wrong(x) };
+    for r in 0..65536u64 { n += around(r * r) };
+    if n != 0 { println(f"{n} wrong") };
+    n
+}
+//> every u8: 0 wrong; negatives: 0 wrong; sample: 0 wrong
+//> outcome: value 0
+//> trace:

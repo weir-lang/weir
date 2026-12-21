@@ -163,7 +163,7 @@ impl BodyLowerer<'_> {
 
     /// `*…*e`: `e` read through `n` borrows; `*&x` is `x`, and a borrow that is no place is
     /// bound to a temporary of `stmts` first.
-    fn deref_n(&mut self, mut e: Expr, n: usize, stmts: &mut Vec<Stmt>) -> Expr {
+    pub(super) fn deref_n(&mut self, mut e: Expr, n: usize, stmts: &mut Vec<Stmt>) -> Expr {
         for _ in 0..n {
             if let ExprKind::Borrow(_, inner) = e.kind {
                 e = *inner;

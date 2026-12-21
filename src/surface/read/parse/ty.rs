@@ -919,6 +919,13 @@ impl<'s> Parser<'s> {
         self.item_ty()
     }
 
+    /// `field` of a braced struct, its name no tuple field's (`tuple_field_name`).
+    pub(super) fn field_named(&mut self, what: &str) -> PResult<()> {
+        self.field_ident(what)?;
+        self.expect_sym(Sym::Colon)?;
+        self.item_ty()
+    }
+
     /// A clause parameter: `name`, its type the op's, or `name: T`, checked against it.
     pub(super) fn clause_param(&mut self) -> PResult<()> {
         self.sub(SyntaxKind::Param, |p| {

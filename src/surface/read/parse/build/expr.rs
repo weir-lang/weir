@@ -927,6 +927,23 @@ impl<'s> Builder<'s> {
     fn pattern_alt(&self, n: &Node) -> Pattern {
         let span = n.span(self.file);
         let first = n.tokens().next().unwrap();
+        // `&p`, and `&&p` as `& &p`.
+        if let TokenKind::Sym(amp @ (Sym::Amp | Sym::AndAnd)) = first.kind
+            && let Some(alt) = n.child_node(SyntaxKind::PatternAlt)
+        {
+            let inner = Box::new(self.pattern_alt(alt));
+            let once = match amp {
+                Sym::AndAnd => Pattern::Ref(
+                    inner,
+                    Span {
+                        lo: span.lo + 1,
+                        ..span
+                    },
+                ),
+                _ => return Pattern::Ref(inner, span),
+            };
+            return Pattern::Ref(Box::new(once), span);
+        }
         if first.kind == TokenKind::Sym(Sym::LParen) {
             let mut parts: Vec<Pattern> = n
                 .child_nodes_of(SyntaxKind::Pattern)

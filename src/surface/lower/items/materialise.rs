@@ -66,6 +66,8 @@ const SUGAR: &[(&str, &[&str])] = &[
             "range_inclusive",
             "as_slice",
             "as_bytes",
+            // `for c in s.chunks_exact(n)` of an `n` that is no literal.
+            "chunks_exact",
         ],
     ),
     // A closure-trait bound `F: Fn(A) -> R` (ty.rs), which names `Fn` alone. A closure literal

@@ -921,8 +921,15 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
             return None;
         };
         let u = &self.units[*i];
-        let f = (s.child_nodes_of(K::Param))
-            .find(|f| u.visible(f) && decl::name(f, u.src()) == Some(name))?;
+        // `t.0`: a tuple struct's field by position (`struct N(A, B);`, a tuple's `TupleN`).
+        let f = match name.parse::<usize>() {
+            Ok(at) => s
+                .child_nodes_of(K::TupleField)
+                .nth(at)
+                .filter(|f| u.visible(f))?,
+            Err(_) => (s.child_nodes_of(K::Param))
+                .find(|f| u.visible(f) && decl::name(f, u.src()) == Some(name))?,
+        };
         let types = tparams(s, u.src()).filter(|p| p.starts_with(|c: char| c.is_ascii_uppercase()));
         let env = Env {
             params: types.zip(args.iter().cloned()).collect(),
@@ -1319,8 +1326,15 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
                 self.method_call(&recv, name, &args(), deeper)
             }
             K::ExprField => {
-                let name = n.tokens().find(|t| t.kind == TokenKind::Ident)?.text(src);
-                self.field(&self.typed(first()?, deeper)?, name)
+                let recv = self.typed(first()?, deeper)?;
+                let named = n.tokens().find(|t| t.kind == TokenKind::Ident);
+                if let Some(name) = named {
+                    return self.field(&recv, name.text(src));
+                }
+                // `t.0`, `t.0.1` (one float token): fields by position.
+                let numbered = (n.tokens())
+                    .find(|t| matches!(t.kind, TokenKind::Int(_, None) | TokenKind::Float(None)))?;
+                (numbered.text(src).split('.')).try_fold(recv, |ty, at| self.field(&ty, at))
             }
             K::ExprTry => match self.typed(first()?, deeper)? {
                 Ty::Named {

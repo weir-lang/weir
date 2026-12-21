@@ -36,7 +36,7 @@ handler Less__Box<T>[Less: Less<T>] for Less<Box[_] T> {
 
 canon<T: canon(Less)> Less<Box[_] T> = Less__Box<T>;
 
-fn swap<T: drops {Alloc}>[Alloc: Alloc, Panic: Panic](v: &mut Buf<T>[_], i: usize, j: usize) -> Unit {
+fn exchange<T: drops {Alloc}>[Alloc: Alloc, Panic: Panic](v: &mut Buf<T>[_], i: usize, j: usize) -> Unit {
     match buf_pop<T>(v) {
         Some(last) => {
             let z = if i < v.len {
@@ -59,7 +59,7 @@ fn sort<T: drops {Alloc}>[Alloc: Alloc, Panic: Panic, Less: Less<T>](v: &mut Buf
             if if 0usize < j {
                 Less.less(buf_ref_checked<T>[Panic](&*v, j), buf_ref_checked<T>[Panic](&*v, sub[Panic](j, 1usize)))
             } else { false } {
-                swap<T>[Alloc, Panic](v, sub[Panic](j, 1usize), j);
+                exchange<T>[Alloc, Panic](v, sub[Panic](j, 1usize), j);
                 j = sub[Panic](j, 1usize);
             } else { () }
         }

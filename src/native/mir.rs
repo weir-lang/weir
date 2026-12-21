@@ -1477,7 +1477,8 @@ rt_fns! {
     /// The root `Alloc`'s `alloc` (only the root's ops reach the heap).
     HeapAlloc = "weir_rt_heap_alloc" (I64, I64) -> Ptr;
     /// `realloc_raw` on the root: the block grown or shrunk in place or moved (decision 1241).
-    HeapRealloc = "weir_rt_heap_realloc" (Ptr, I64, I64, I64) -> Ptr;
+    /// `cold`: a buffer grows by doubling, so its growth is the rare path where it is reached.
+    HeapRealloc = "weir_rt_heap_realloc" (Ptr, I64, I64, I64) -> Ptr " cold";
     /// A task or recursive call's frame from the root heap, through the thread's frame
     /// magazine (decision 1742).
     FrameAlloc = "weir_rt_frame_alloc" (I64, I64) -> Ptr;

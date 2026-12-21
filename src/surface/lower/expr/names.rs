@@ -110,9 +110,13 @@ impl<'a> BodyLowerer<'a> {
             );
         }
         // A function item named as a value is the closure `|a…| f(a…)` over its parameters
-        // (surface.md §5, decision 9274): Core W has no function values.
-        if let Some(core) = resolved_item.as_deref()
-            && let Some(n) = self.env.decls.fn_sig(core).map(|sig| sig.params.len())
+        // (surface.md §5, decision 9274): Core W has no function values. A tuple struct's name
+        // is the closure `|a…| N(a…)` over its fields, as Rust's constructor is a function;
+        // `Self` in its `impl` too, as `Self(a…)` is.
+        let self_struct = (id.name == "Self").then(|| self.self_struct()).flatten();
+        if let Some(core) = resolved_item.as_deref().or(self_struct.as_deref())
+            && let Some(n) = (self.env.decls.fn_sig(core).map(|sig| sig.params.len()))
+                .or_else(|| self.env.decls.tuple_arity(core))
         {
             let at = |name: String| ast::Ident {
                 name,

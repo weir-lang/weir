@@ -244,6 +244,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 self.owner_alloc(r, layout, Got::Ref(of))
             }
             Builtin::Replace => self.replace_op(vals.into_vec()),
+            Builtin::Swap => self.swap_op(vals.into_vec()),
             Builtin::Unbox => self.unbox(vals.into_vec(), destroy_caps(env, Some(caps.to_vec()))),
             Builtin::Proved(_) => self.proved_arith_op(name, vals),
             Builtin::Add
@@ -412,16 +413,22 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let (Some(Value::Ref(p, _)), Some(v)) = (vals.next(), vals.next()) else {
             return ill("`replace` takes a `&mut` borrow and a value");
         };
-        let (s, deeper) = self.walk(&p)?;
+        Ok(Mode::Ret(self.replace_at(&p, v, true)?))
+    }
+
+    /// Stores `v` at `p` and answers the old value, read (moved out) first when `read`; else the
+    /// slot was moved out already and `Unit` is answered.
+    fn replace_at(&mut self, p: &Place<'p>, v: Value<'p>, read: bool) -> R<Value<'p>> {
+        let (s, deeper) = self.walk(p)?;
         if let Slot::Whole(o) = s {
             let old = self.replace_whole(o, v)?;
             self.stamp_write(&Place::at(Root::Obj(o)))?;
-            return Ok(Mode::Ret(old));
+            return Ok(old);
         }
-        let old = self.read(&p)?;
+        let old = if read { self.read(p)? } else { Value::Unit };
         self.race(s, Acc::Write)?;
         let via = self.via.get();
-        self.stamp_write(deeper.as_ref().unwrap_or(&*p))?;
+        self.stamp_write(deeper.as_ref().unwrap_or(p))?;
         // A copy value was read as a copy: the one overwritten ends, as an assigned-over one.
         if let Some(Value::Obj(o)) = self.set_slot(s, Some(v)) {
             self.end_inline(o);
@@ -429,7 +436,49 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         // What the slot now holds is read field by field through a borrow (decision 2281).
         self.via.set(via);
         self.held_access(s, Acc::Write)?;
-        Ok(Mode::Ret(old))
+        Ok(old)
+    }
+
+    /// `swap(a, b)`: `*b` read (moved out, or copied), stored at `a` as `replace` stores, and
+    /// `a`'s old value stored where `b`'s was. Two whole objects (a box's contents) exchange
+    /// their contents in place (`exchange_whole`); with one whole, it is the one `replace`
+    /// writes, so its old contents come back as an object for the other place. Either way the
+    /// monitors' state is what `let t = replace(a, *b); replace(b, t)` leaves: both places
+    /// stamped written (frozen-referent), each written through its own operand's route, and
+    /// every slot of both told to `noalias` as stored over what it held, so each footprint is
+    /// recomputed from the objects now held in place.
+    fn swap_op(&mut self, vals: Vec<Value<'p>>) -> R<Mode<'p>> {
+        let mut vals = vals.into_iter();
+        let (Some(Value::Ref(a, _)), Some(Value::Ref(b, _))) = (vals.next(), vals.next()) else {
+            return ill("`swap` takes two `&mut` borrows");
+        };
+        // Each walk leaves the route its place was reached by (`Na::via`), through which the
+        // writes of what it reaches go.
+        let whole = |m: &mut Self, p: &Place<'p>| -> R<(Option<Id>, u64)> {
+            let w = match m.walk(p)?.0 {
+                Slot::Whole(o) => Some(o),
+                _ => None,
+            };
+            Ok((w, m.via.get()))
+        };
+        let ((wa, via_a), (wb, via_b)) = (whole(self, &a)?, whole(self, &b)?);
+        if let (Some(oa), Some(ob)) = (wa, wb) {
+            if oa != ob {
+                self.whole_access(ob, Acc::Write)?;
+                self.via.set(via_a);
+                self.exchange_whole(oa, ob)?;
+                self.via.set(via_b);
+            }
+            self.stamp_write(&Place::at(Root::Obj(oa)))?;
+            self.stamp_write(&Place::at(Root::Obj(ob)))?;
+            return Ok(Mode::Ret(Value::Unit));
+        }
+        // The whole one, if any, is written by `replace_at`; the other is read first.
+        let (to, from) = if wb.is_some() { (&b, &a) } else { (&a, &b) };
+        let moved = self.read(from)?;
+        let old = self.replace_at(to, moved, true)?;
+        self.replace_at(from, old, false)?;
+        Ok(Mode::Ret(Value::Unit))
     }
 
     /// `panic(m)` through `[p]`, or, when `p` is the root's, a halt reading `m: <detail>`: the
