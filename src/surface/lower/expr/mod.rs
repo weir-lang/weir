@@ -1459,7 +1459,9 @@ impl<'a> BodyLowerer<'a> {
         if written_ity.is_none() && self.infer.is_literal(&var_ty) {
             self.literal_lets.insert(span);
         }
-        let core = self.bind_local(&name.name, Some(name.span), var_ty);
+        // A synthetic let shares its initializer's span; it must not shadow that use in Nav.
+        let binder = (!name.name.starts_with("__") && name.name != "_").then_some(name.span);
+        let core = self.bind_local(&name.name, binder, var_ty);
         stmts.push(Stmt::Let {
             name: core,
             ty: written_ty,
@@ -1964,6 +1966,11 @@ impl<'a> BodyLowerer<'a> {
                 iter,
                 body,
             } => self.lower_for_each(label.as_ref(), var, iter, body, span, expected),
+            ast::ExprKind::ForZip {
+                label,
+                clauses,
+                body,
+            } => self.lower_for_zip(label.as_ref(), clauses, body, span, expected),
             ast::ExprKind::Range { lo, hi, inclusive } => {
                 self.lower_range_value(lo, hi, *inclusive, span, expected)
             }

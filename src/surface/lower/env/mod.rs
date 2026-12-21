@@ -473,6 +473,10 @@ pub enum Made {
     /// The `wrapping { … }` block at `block`, inside which `+`, `-` and `*` are the wrapping
     /// operators: a message about an operand there does not offer the trapping form.
     Wrapping { block: Span },
+    /// The counter `name` of the lockstep `for` at `at`: the index of the round.
+    Index { name: String, at: Span },
+    /// The reads of a later source of a lockstep `for`.
+    Lockstep(Box<crate::syntax::Lockstep>),
 }
 
 /// An effect-generic handler `handler H<E: effect>` (surface.md §3): its clause `_` is the

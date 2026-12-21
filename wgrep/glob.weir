@@ -336,8 +336,7 @@ fn grown(slots: &Buf<u64>) -> Buf<u64> with Alloc, Panic {
 // the next (itself for a `Run`), and those are closed. Whether any position is left.
 fn step(prog: &Buf<Op>, live: &mut Buf<u64>, c: u8, next: &mut Buf<u64>) -> Bool with Panic {
     for w in 0..next.len() { next[w] = 0 };
-    for w in 0..live.len() {
-        let bits = live[w];
+    for w in 0.., &bits in &*live {
         while bits != 0 {
             let p = w * 64 + bits.trailing_zeros().wrap::<usize>();
             bits &= bits -% 1;
@@ -350,9 +349,9 @@ fn step(prog: &Buf<Op>, live: &mut Buf<u64>, c: u8, next: &mut Buf<u64>) -> Bool
     };
     close(prog, next);
     let any = false;
-    for w in 0..live.len() {
-        live[w] = next[w];
-        any = any || next[w] != 0
+    for word in live, moved in &*next {
+        *word = *moved;
+        any = any || *moved != 0
     };
     any
 }
@@ -475,7 +474,7 @@ fn posix_end(p: &[u8], i: usize) -> Option<usize> with Panic {
         if p.len() <= k { return None };
         let c = p[k];
         if c == b':' && k + 1 < p.len() && p[k + 1] == b']' { return Some(k) };
-        if !(b'a' <= c && c <= b'z') || 8 <= k - i { return None };
+        if !(c in b'a'..=b'z') || 8 <= k - i { return None };
         k += 1
     }
 }
@@ -766,15 +765,15 @@ impl Parser {
     fn emit_group(&self, g: usize, empty: &[Bool], ops: &mut Buf<Op>) with Alloc, Panic {
         let alts = &self.groups[g];
         let last = alts.len();
-        for k in 0..alts.len() { if !self.stands_for_nothing(alts[k], empty) { last = k } };
+        for k in 0.., &b in alts { if !self.stands_for_nothing(b, empty) { last = k } };
         let jumps: Buf<usize> = Buf::new();
-        for k in 0..alts.len() {
+        for k in 0.., &b in alts {
             if k == last {
-                self.emit_branch(alts[k], empty, ops)
-            } else if !self.stands_for_nothing(alts[k], empty) {
+                self.emit_branch(b, empty, ops)
+            } else if !self.stands_for_nothing(b, empty) {
                 let fork = ops.len();
                 ops.push(Fork(0));
-                self.emit_branch(alts[k], empty, ops);
+                self.emit_branch(b, empty, ops);
                 jumps.push(ops.len());
                 ops.push(Jump(0));
                 let next = ops.len();
@@ -976,8 +975,7 @@ impl Rules {
         };
         for _ in 0..257 { from.push(0) };
         let (open, paths): (Buf<usize>, Buf<Buf<usize>>) = (Buf::new(), Buf::new());
-        for i in 0..rules.len() {
-            let r = &rules[i];
+        for i in 0.., r in &rules {
             match (r.scope, last_byte(&r.tail[..])) {
                 (Whole, _) => {
                     while paths.len() <= r.parts { paths.push(Buf::new()) };
@@ -991,8 +989,7 @@ impl Rules {
         let (by_end, fill): (Buf<usize>, Buf<usize>) = (Buf::new(), Buf::new());
         for b in 0..256 { fill.push(from[b]) };
         for _ in 0..from[256] { by_end.push(0) };
-        for i in 0..rules.len() {
-            let r = &rules[i];
+        for i in 0.., r in &rules {
             if let (Base, Some(b)) = (r.scope, last_byte(&r.tail[..])) {
                 let at = fill[usize::from(b)];
                 by_end[at] = i;
@@ -1588,9 +1585,9 @@ fn short_lines(from: usize, to: usize) -> Buf<u8> with Alloc, Panic {
         line.clear();
         line.extend_from_slice(ATOMS[a].as_bytes());
         compare_line(&line[..], a, &mut bad);
-        for b in 0..ATOMS.len() {
+        for b in 0.., atom in &ATOMS {
             line.truncate(ATOMS[a].len());
-            line.extend_from_slice(ATOMS[b].as_bytes());
+            line.extend_from_slice(atom.as_bytes());
             compare_line(&line[..], a + b + 1, &mut bad)
         }
     };

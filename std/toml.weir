@@ -632,13 +632,8 @@ impl Eq for Value {
 /// Arrays are equal when their values are, in order (spans ignored).
 impl Eq for Array {
     fn eq(&self, o: &Array) -> Bool {
-        let n = self.items.len();
-        if n != o.items.len() { return false }
-        for i in 0..n {
-            if i < o.items.len() && !(self.items.get_ref(i).value == o.items.get_ref(i).value) {
-                return false
-            }
-        }
+        if self.items.len() != o.items.len() { return false }
+        for x in &self.items, y in &o.items { if !(x.value == y.value) { return false } }
         true
     }
 }
@@ -661,9 +656,9 @@ impl Eq for Table {
 impl Debug for Array {
     fn debug(&self) with Fmt {
         put_char('[');
-        for i in 0..self.items.len() {
+        for i in 0.., item in &self.items {
             if i > 0 { put_str(", ") }
-            self.items.get_ref(i).value.debug();
+            item.value.debug();
         }
         put_char(']')
     }
@@ -673,9 +668,8 @@ impl Debug for Array {
 impl Debug for Table {
     fn debug(&self) with Fmt {
         put_char('{');
-        for i in 0..self.entries.len() {
+        for i in 0.., e in &self.entries {
             if i > 0 { put_str(", ") }
-            let e = self.entries.get_ref(i);
             e.key.debug();
             put_str(": ");
             e.value.debug();
@@ -816,7 +810,7 @@ fn decimal_width(n: usize) -> usize {
 
 // `b[lo..hi]`, empty when the range is not inside `b`.
 fn slice(b: &[u8], lo: usize, hi: usize) -> &[u8] {
-    if lo <= hi && hi <= b.len() { &b[lo..hi] } else { &b[0..0] }
+    if lo <= hi <= b.len() { &b[lo..hi] } else { &b[0..0] }
 }
 
 // Line `n` (0-based) of `input`, split at `\n` (a `\r` before it stays, as the crate's does).
@@ -899,7 +893,7 @@ fn dt_next(s: &[u8], i: &mut usize) -> Option<Dtok> {
     let (kind, end) = match c {
         b'0'..=b'9' => {
             let e = at;
-            while e < s.len() && b'0' <= s[e] && s[e] <= b'9' { e +%= 1 }
+            while e < s.len() && s[e] in b'0'..=b'9' { e +%= 1 }
             (Dk::Digits, e)
         },
         b'-' => (Dk::Dash, at +% 1),
@@ -1504,7 +1498,7 @@ impl<r> P in r {
     fn comment(&mut self, src: &[u8], t: Tok) with Throw<Fail>, Alloc in r {
         for i in t.start..t.end {
             let c = byte(src, i);
-            if !(c == 0x09 || 0x20 <= c && c <= 0x7E || 0x80 <= c) {
+            if !(c == 0x09 || c in 0x20..=0x7E || 0x80 <= c) {
                 throw(fail("invalid comment character", "printable characters", sp(i, i)))
             }
         }
@@ -1955,17 +1949,12 @@ const KEY_CHARS: Str = "letters, numbers, `-`, `_`";
 
 // `literal-char`: tab, and every visible character but `'`.
 fn is_literal_char(c: u8) -> Bool {
-    c == 0x09 || 0x20 <= c && c <= 0x26 || 0x28 <= c && c <= 0x7E || 0x80 <= c
+    c == 0x09 || c in 0x20..=0x26 || c in 0x28..=0x7E || 0x80 <= c
 }
 
 // `basic-unescaped`: space, tab, and every visible character but `"` and `\`.
 fn is_basic_unescaped(c: u8) -> Bool {
-    c == b' '
-        || c == b'\t'
-        || c == 0x21
-        || 0x23 <= c && c <= 0x5B
-        || 0x5D <= c && c <= 0x7E
-        || 0x80 <= c
+    c == b' ' || c == b'\t' || c == 0x21 || c in 0x23..=0x5B || c in 0x5D..=0x7E || 0x80 <= c
 }
 
 fn is_bare_key_byte(c: u8) -> Bool {
@@ -2512,7 +2501,7 @@ fn ensure_radixed_value(raw: &[u8], base: usize, s: usize, radix: u32) with Thro
         let c = raw[i];
         let ok = match radix {
             16 => is_hex(c),
-            8 => b'0' <= c && c <= b'7',
+            8 => c in b'0'..=b'7',
             2 => c == b'0' || c == b'1',
             _ => is_ascii_digit(c),
         };
@@ -3239,8 +3228,7 @@ fn push_escaped<r>(out: &mut String in r, s: &[u8], ml: Bool) with Alloc in r {
     let max_quotes: usize = if ml { 2 } else { 0 };
     let quotes: usize = 0;
     let start: usize = 0;
-    for i in 0..s.len() {
-        let b = s[i];
+    for i in 0.., &b in s {
         let esc: Str = "";
         let hex = false;
         if b == b'"' {
@@ -3445,13 +3433,13 @@ fn push_value_pretty<r>(out: &mut String in r, v: &Value) with Alloc in r {
         Value::Array(a) => {
             let multiline = a.items.len() >= 2;
             out.push('[');
-            for k in 0..a.items.len() {
+            for k in 0.., item in &a.items {
                 if multiline {
                     out.push_str("\n    ");
                 } else if k > 0 {
                     out.push_str(", ");
                 }
-                push_value_pretty(out, &a.items.get_ref(k).value);
+                push_value_pretty(out, &item.value);
                 if multiline { out.push(',') }
             }
             if multiline { out.push('\n') }
@@ -3460,8 +3448,7 @@ fn push_value_pretty<r>(out: &mut String in r, v: &Value) with Alloc in r {
         Value::Table(t) => {
             out.push('{');
             let order: Buf<usize> in r = t.sorted();
-            for k in 0..order.len() {
-                let j = order.get(k);
+            for k in 0.., &j in &order {
                 if j < t.entries.len() {
                     let e = t.entries.get_ref(j);
                     if k > 0 { out.push(',') }
@@ -3672,16 +3659,15 @@ fn push_edit_value<r>(out: &mut String in r, v: &Value) with Alloc in r {
     match v {
         Value::Array(a) => {
             out.push('[');
-            for k in 0..a.items.len() {
+            for k in 0.., item in &a.items {
                 if k > 0 { out.push_str(", ") }
-                push_edit_value(out, &a.items.get_ref(k).value);
+                push_edit_value(out, &item.value);
             }
             out.push(']');
         },
         Value::Table(t) => {
             out.push('{');
-            for k in 0..t.entries.len() {
-                let e = t.entries.get_ref(k);
+            for k in 0.., e in &t.entries {
                 if k > 0 { out.push(',') }
                 out.push(' ');
                 push_key(out, e.key.as_bytes());

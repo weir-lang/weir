@@ -166,7 +166,9 @@ handler Default(port: Int) for Throw<ConfigError> -> Int {
 }
 
 fn main() -> Int {
-    with Trace { with Default(8080) { port(None) } }
+    with Trace;
+    with Default(8080);
+    port(None)
 }
 ```
 
@@ -175,7 +177,7 @@ outcome: value 8080
 trace: no port set
 ```
 
-The row `with Log, Throw<ConfigError>` lists everything `port` may do, and the checker holds it to that: `port` cannot allocate, open a socket, or even perform arithmetic that might overflow, because it has no `Panic`. `with H { … }` installs a handler for a block. Each operation inside the block binds lexically to the innermost handler of its effect, so no stack is searched at run time. `Default` turns the throw into a value. `main` handles both effects, so its own row is empty, and an empty row is checked, not assumed.
+The row `with Log, Throw<ConfigError>` lists everything `port` may do, and the checker holds it to that: `port` cannot allocate, open a socket, or even perform arithmetic that might overflow, because it has no `Panic`. `with H;` installs a handler for the rest of the block, and `with H { … }` for a block of its own. Each operation there binds lexically to the innermost handler of its effect, so no stack is searched at run time. `Default` turns the throw into a value. `main` handles both effects, so its own row is empty, and an empty row is checked, not assumed.
 
 ### Linear types
 
@@ -186,11 +188,10 @@ The row `with Log, Throw<ConfigError>` lists everything `port` may do, and the c
 struct Tx: linear {}
 
 fn pay(amount: Int) {
-    with Declined {
-        let tx = begin();
-        charge(amount);
-        commit(tx)
-    }
+    with Declined;
+    let tx = begin();
+    charge(amount);
+    commit(tx)
 }
 
 fn main() {
@@ -210,11 +211,10 @@ A `linear` type has no destructor to fall back on: every value of it must be con
 
 ```rust tests/readme/linear_leak.weir
 fn pay(amount: Int) {
-    with Declined {
-        let tx = begin();
-        charge(amount);
-        commit(tx)
-    }
+    with Declined;
+    let tx = begin();
+    charge(amount);
+    commit(tx)
 }
 
 fn refund(amount: Int) {
@@ -225,20 +225,20 @@ fn refund(amount: Int) {
 
 ```text
 error[R-Edge]: `charge` may abort, and linear value `tx: Tx` is live and unguarded
- --> tests/readme/linear_leak.weir:7:9
+ --> tests/readme/linear_leak.weir:7:5
   |
-7 |         charge(amount);
-  |         ^^^^^^^^^^^^^^
+7 |     charge(amount);
+  |     ^^^^^^^^^^^^^^
 
 error[R-Linear]: `tx: Tx` is consumed on only one of the paths that join here
-  --> tests/readme/linear_leak.weir:14:5
-   |
-14 |     if amount > 0 { commit(tx) }
-   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-note: `tx` is bound here
   --> tests/readme/linear_leak.weir:13:5
    |
-13 |     let tx = begin();
+13 |     if amount > 0 { commit(tx) }
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: `tx` is bound here
+  --> tests/readme/linear_leak.weir:12:5
+   |
+12 |     let tx = begin();
    |     ^^^^^^^^^^^^^^^^^
 ```
 
@@ -414,10 +414,9 @@ struct Voice {
 
 // No heap, no lock, no blocking call: `realtime` limits everything `start` does.
 fn start(scratch: &mut [u8]) -> Int within realtime with Process {
-    with pool = FixedBuffer(scratch, 0) {
-        let v = new[pool] Voice { pitch: 440 };
-        v.pitch
-    }
+    with pool = FixedBuffer(scratch, 0);
+    let v = new[pool] Voice { pitch: 440 };
+    v.pitch
 }
 
 fn main() -> Int with Process {

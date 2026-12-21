@@ -14,8 +14,8 @@ use crate::surface::nav::{Target, TryExit};
 use crate::surface::read::ast;
 use crate::surface::{SRule, SurfaceError};
 use crate::syntax::{
-    AMBIENT, ArrayOp, Expr, ExprId, ExprKind, IntTy, MatchArm, MatchMode, Mutability, RootEffect,
-    Span, Stmt, Ty, VariantPat,
+    AMBIENT, ArrayOp, Expr, ExprId, ExprKind, IntTy, Lockstep, MatchArm, MatchMode, Mutability,
+    RootEffect, Span, Stmt, Ty, VariantPat,
 };
 
 /// A conversion `?` makes: wrap the error by `variant` (a Core W name) of enum type `target`.
@@ -852,7 +852,9 @@ impl BodyLowerer<'_> {
             });
             (counter, span)
         } else {
-            let name = self.bind_local(&var.name, Some(var.span), resolved_elem);
+            // A synthetic counter spans the loop; its reads must not capture source identifiers.
+            let at = (var.span != span).then_some(var.span);
+            let name = self.bind_local(&var.name, at, resolved_elem);
             (name, var.span)
         };
         let (mut user_block, user_ty) = self.lower_block_in_current_scope(body, Some(&ITy::Unit));
@@ -898,10 +900,7 @@ impl BodyLowerer<'_> {
         {
             return self.lower_for_chunks(label, var, recv, args, body, span, expected);
         }
-        let (place, borrowed) = match &iter.kind {
-            ast::ExprKind::Borrow(mutable, inner) => (&**inner, Some(*mutable)),
-            _ => (iter, None),
-        };
+        let (place, borrowed) = loop_source(iter);
         let view = self.view_of(place);
         let array = view.is_array();
         if !view.is_view() && !array {
@@ -952,10 +951,8 @@ impl BodyLowerer<'_> {
             let pull = pull_loop(&it, label, var, source, body, span);
             return self.lower_expr(&pull, expected);
         }
-        // A source that runs code (`for x in f.items()`, `for x in &g(i).body`) is evaluated
-        // once into a local the counted loop then iterates, as `let s = f.items(); for x in s`
-        // does: its length and every element borrow read that one value.
-        if (borrowed.is_some() || view.borrow.is_some()) && runs_code(place) {
+        // An index can change in the body; read the source once, even for `&rows[i]`.
+        if (borrowed.is_some() || view.borrow.is_some()) && !stable_path(place) {
             self.next_b += 1;
             let c = format!("__c{}", self.next_b);
             self.made.push(Made::Temp {
@@ -1051,6 +1048,246 @@ impl BodyLowerer<'_> {
             view,
         };
         self.lower_for(label, var, source, body, span, expected)
+    }
+
+    /// One counted loop. Bind all its elements before introducing any pattern names: a
+    /// binder may shadow a later source, never another binder in the same header.
+    pub(super) fn lower_for_zip(
+        &mut self,
+        label: Option<&ast::Ident>,
+        clauses: &[ast::ZipClause],
+        body: &ast::Block,
+        span: Span,
+        expected: Option<&ITy>,
+    ) -> (Expr, ITy) {
+        self.next_b += 1;
+        let b = self.next_b;
+        let i = format!("__z{b}");
+        self.made.push(Made::Index {
+            name: i.clone(),
+            at: span,
+        });
+        let mut lets = Vec::new();
+        let mut binds = Vec::new();
+        let mut patterns = Vec::new();
+        let mut names = std::collections::HashMap::new();
+        let mut ids = Vec::new();
+        let mut sized = Vec::new();
+        let panics = self.caps.has(RootEffect::Panic);
+        for (k, c) in clauses.iter().enumerate() {
+            c.pattern.binders(&mut ids);
+            for id in ids.drain(..) {
+                if id.name != "_" && names.insert(&id.name, k).is_some_and(|prior| prior != k) {
+                    self.err(
+                        SRule::Match,
+                        id.span,
+                        format!("`{}` is bound twice in one `for` header", id.name),
+                    );
+                    return self.error_node(span);
+                }
+            }
+            let local = format!("__z{b}_{k}");
+            let init = match &c.source {
+                ast::ZipSource::Range { hi: Some(hi), .. } => {
+                    let msg = "a counter of a lockstep `for` is `lo..`, with no end: the loop runs as long as its other sources, whose lengths must be equal";
+                    self.err(SRule::Type, hi.span, msg);
+                    return self.error_node(span);
+                }
+                ast::ZipSource::Range { lo, hi: None } => {
+                    if let ast::ExprKind::Int(0, None | Some(IntTy::Usize)) = lo.kind {
+                        name(&i, lo.span)
+                    } else {
+                        lets.push(let_(&local, (**lo).clone(), lo.span));
+                        self.made.push(Made::Temp {
+                            name: local.clone(),
+                            of: lo.span,
+                        });
+                        let sum = ast::ExprKind::Binary(
+                            ast::BinOp::Add,
+                            Box::new(name(&local, lo.span)),
+                            Box::new(name(&i, lo.span)),
+                        );
+                        mk(sum, lo.span)
+                    }
+                }
+                ast::ZipSource::Items(e) => {
+                    let (place, borrowed) = loop_source(e);
+                    let view = self.view_of(place);
+                    let indexed = view.is_view() || view.is_array();
+                    let Some(mutable) = borrowed.or(view.borrow).filter(|_| indexed) else {
+                        // A source in error (`&m[1..]` of a map, `&nope`) reports that error
+                        // alone.
+                        let error = self.peek(place, |s, t| {
+                            let mut t = s.infer.shallow_resolve(t);
+                            while let ITy::Borrow(_, inner, _) = t {
+                                t = s.infer.shallow_resolve(inner);
+                            }
+                            *t == ITy::Error
+                        });
+                        if error {
+                            self.lower_expr(e, None);
+                            return self.error_node(span);
+                        }
+                        let msg = "a source of a lockstep `for` is a borrow of a `Buf<T>`, a `[T]` or an array (`&a`, `&mut a`, or an `a` of borrow type), or a counter `lo..`";
+                        self.err(SRule::Type, e.span, msg);
+                        return self.error_node(span);
+                    };
+                    // A Buf's length facts name its place, not another borrow of that place.
+                    let base =
+                        if !panics && matches!(view.shape, Shape::Buf { .. }) && stable_path(place)
+                        {
+                            place.clone()
+                        } else {
+                            let held = if view.borrow.is_some()
+                                && (mutable || borrowed.is_some())
+                                && !borrows_range(e)
+                            {
+                                let deref =
+                                    ast::ExprKind::Unary(ast::UnOp::Deref, Box::new(place.clone()));
+                                mk(
+                                    ast::ExprKind::Borrow(mutable, Box::new(mk(deref, e.span))),
+                                    e.span,
+                                )
+                            } else {
+                                (**e).clone()
+                            };
+                            lets.push(let_(&local, held, e.span));
+                            self.made.push(Made::Temp {
+                                name: local.clone(),
+                                of: e.span,
+                            });
+                            name(&local, e.span)
+                        };
+                    let at = ast::ExprKind::Index {
+                        base: Box::new(base.clone()),
+                        index: ast::IndexArg::Elem(Box::new(name(&i, e.span))),
+                    };
+                    // A later source's reads are at its clause, apart from the calls `e` makes.
+                    let site = match sized.is_empty() {
+                        true => e.span,
+                        false => Span {
+                            lo: c.pattern.span().lo,
+                            ..e.span
+                        },
+                    };
+                    let len = Self::array_len_ast(&view, e.span);
+                    // `(*out).len()` is `out.len()`.
+                    let place = match &place.kind {
+                        ast::ExprKind::Unary(ast::UnOp::Deref, p) => p,
+                        _ => place,
+                    };
+                    sized.push((base, len, e.span, site, place));
+                    mk(ast::ExprKind::Borrow(mutable, Box::new(mk(at, site))), site)
+                }
+            };
+            let at = c.pattern.span();
+            let temp = format!("__item{b}_{k}");
+            self.made.push(Made::Temp {
+                name: temp.clone(),
+                of: at,
+            });
+            binds.push(let_(&temp, init, at));
+            let value = name(&temp, at);
+            patterns.push(match &c.pattern {
+                ast::Pattern::Binder(id) => let_(&id.name, value, id.span),
+                pattern => ast::Stmt::LetPat {
+                    pattern: pattern.clone(),
+                    ty: None,
+                    init: value,
+                    els: None,
+                    span: at,
+                },
+            });
+        }
+        let Some(((first, first_len, .., first_place), rest)) = sized.split_first() else {
+            let msg = "a lockstep `for` of counters alone has no end: give it a source with a length, a borrow of a `Buf<T>`, a `[T]` or an array";
+            self.err(SRule::Type, span, msg);
+            return self.error_node(span);
+        };
+        let len = |of: &ast::Expr, at: Span| method(of.clone(), "len", Vec::new(), at);
+        for (local, written, at, site, place) in rest {
+            let postfix = |p: &ast::Expr| {
+                let call = matches!(
+                    p.kind,
+                    ast::ExprKind::Call { .. } | ast::ExprKind::MethodCall { .. }
+                );
+                (stable_path(p) || call).then_some(p.span)
+            };
+            self.made.push(Made::Lockstep(Box::new(Lockstep {
+                site: *site,
+                source: *at,
+                places: [postfix(first_place), postfix(place)],
+                named: stable_path(first_place) && stable_path(place),
+                arrays: first_len.is_some() && written.is_some(),
+            })));
+            match (first_len, written) {
+                (Some(a), Some(b)) if a.kind == b.kind => continue,
+                (Some(a), Some(b))
+                    if matches!(
+                        (&a.kind, &b.kind),
+                        (ast::ExprKind::Int(..), ast::ExprKind::Int(..))
+                    ) =>
+                {
+                    let msg = "this array's length differs from the first source's: a lockstep `for` runs its sources together, so their lengths must be equal";
+                    self.err(SRule::Type, *at, msg);
+                    return self.error_node(span);
+                }
+                _ if panics => {
+                    let differ = ast::ExprKind::Binary(
+                        ast::BinOp::Ne,
+                        Box::new(len(local, *at)),
+                        Box::new(len(first, *at)),
+                    );
+                    // A local or function named `panic` must not intercept the length check.
+                    let cap = self.perform_cap("Panic", &[], *at);
+                    let msg = self.mk(
+                        ExprKind::Str("lockstep `for` sources differ in length".into()),
+                        *at,
+                        ITy::Str,
+                    );
+                    let call = self.mk(
+                        ExprKind::Perform {
+                            cap,
+                            op: "panic".into(),
+                            args: vec![msg],
+                        },
+                        *at,
+                        ITy::Never,
+                    );
+                    let test = ast::ExprKind::If {
+                        cond: Box::new(mk(differ, *at)),
+                        then: block(Vec::new(), Some(self.lowered_ast(call)), *at),
+                        els: None,
+                    };
+                    lets.push(ast::Stmt::Expr(mk(test, *at)));
+                }
+                _ => {
+                    // Indexing proves first.len <= other.len. The reverse prefix must fit too.
+                    let prefix = ast::ExprKind::Index {
+                        base: Box::new(first.clone()),
+                        index: ast::IndexArg::Range {
+                            lo: None,
+                            hi: Some(Box::new(len(local, *at))),
+                        },
+                    };
+                    let prefix = Box::new(mk(prefix, *site));
+                    let proof = mk(ast::ExprKind::Borrow(false, prefix), *site);
+                    lets.push(let_("_", proof, *at));
+                }
+            }
+        }
+        binds.extend(patterns);
+        let user = mk(ast::ExprKind::Block(body.clone()), body.span);
+        let each = ast::ExprKind::For {
+            label: label.cloned(),
+            var: ident(&i, span),
+            lo: Box::new(mk(ast::ExprKind::Int(0, Some(IntTy::Usize)), span)),
+            hi: Box::new(len(first, span)),
+            inclusive: false,
+            body: block(binds, Some(user), body.span),
+        };
+        let whole = block(lets, Some(mk(each, span)), span);
+        self.lower_expr(&mk(ast::ExprKind::Block(whole), span), expected)
     }
 
     /// Whether the element type of array `place` still holds an unsolved variable (an
@@ -1413,12 +1650,34 @@ fn ident(name: &str, span: Span) -> ast::Ident {
     }
 }
 
-/// Whether evaluating place `e` runs code: a call on its spine of fields, derefs and indexes.
-fn runs_code(e: &ast::Expr) -> bool {
+/// What a loop over `e` iterates: the place `p` of `&p` (`&mut p`) and whether that borrow is
+/// `&mut`, else `e` itself, a borrowed range among them: `&v[lo..hi]` is the view, a value,
+/// and `v[lo..hi]` no place of its own.
+fn loop_source(e: &ast::Expr) -> (&ast::Expr, Option<bool>) {
     match &e.kind {
-        ast::ExprKind::Call { .. } | ast::ExprKind::MethodCall { .. } => true,
-        ast::ExprKind::Field(b, _) | ast::ExprKind::Unary(ast::UnOp::Deref, b) => runs_code(b),
-        ast::ExprKind::Index { base, .. } => runs_code(base),
+        ast::ExprKind::Borrow(mutable, place) if !borrows_range(e) => (place, Some(*mutable)),
+        _ => (e, None),
+    }
+}
+
+/// Whether `e` is `&v[lo..hi]` or `&mut v[lo..hi]`, either bound left out or not.
+fn borrows_range(e: &ast::Expr) -> bool {
+    let ast::ExprKind::Borrow(_, place) = &e.kind else {
+        return false;
+    };
+    matches!(
+        place.kind,
+        ast::ExprKind::Index {
+            index: ast::IndexArg::Range { .. },
+            ..
+        }
+    )
+}
+
+fn stable_path(e: &ast::Expr) -> bool {
+    match &e.kind {
+        ast::ExprKind::Name(_) => true,
+        ast::ExprKind::Field(base, _) => stable_path(base),
         _ => false,
     }
 }

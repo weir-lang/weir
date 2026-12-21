@@ -240,7 +240,8 @@ impl BodyLowerer<'_> {
     /// element and rest `then` reads (`index_ref`/`index_mut` of `std::slice`, or for a byte no
     /// binder takes `byte_at`, at an
     /// index from the start or `__pL - j` from the end; `range`/`range_mut`, or `slice`/
-    /// `slice_mut`, from `k` to the length less `m`), each element reached as a borrowing
+    /// `slice_mut`, from `k` to the length less `m`, or a segment's bounds, each counted from
+    /// the start or from the end), each element reached as a borrowing
     /// `match` reaches one, then `then`. Of a `&mut` view, whose borrows of two arms may overlap
     /// (`[x, ..]` and `[.., r @ ..]`), a part only binders read is borrowed where each binds it
     /// (`MatchEmit::lazy`), and a tested `copy` element is read by value through a shared
@@ -274,7 +275,7 @@ impl BodyLowerer<'_> {
             .map(|step| {
                 let mut child = occ.clone();
                 child.push(step);
-                let elem = !matches!(SliceStep::of(step), SliceStep::Rest(..));
+                let elem = SliceStep::of(step).is_elem();
                 let eager = sv.mutable
                     && elem
                     && ((pattern::binds_under(then, &child)
@@ -286,11 +287,17 @@ impl BodyLowerer<'_> {
             })
             .collect();
         steps.sort_by_key(|&(_, _, eager, _)| eager);
+        // A `&mut` byte view's views, where a segment is among them, are `std::slice`'s ranges,
+        // each borrowing only its elements: `slice_mut` lends the whole view, so a second view
+        // would end the first's loan (`[a @ ..[4], .., c @ ..[2]]` writing `a` after `c`).
+        let segment =
+            |s: u32| matches!(SliceStep::of(s), SliceStep::Front(..) | SliceStep::Back(..));
+        let byte_views = sv.bytes && !(sv.mutable && steps.iter().any(|(s, ..)| segment(*s)));
         for (step, child, eager, byte) in steps {
             let index = match SliceStep::of(step) {
                 SliceStep::Elem(i) => Some(usize_ast(i as usize, span)),
                 SliceStep::FromEnd(j) => Some(minus(sv.len(span), j, span)),
-                SliceStep::Rest(..) => None,
+                SliceStep::Rest(..) | SliceStep::Front(..) | SliceStep::Back(..) => None,
             };
             let elem_call = |f: &'static str, mutable: bool, index: ast::Expr| {
                 Self::prim_ast(
@@ -324,20 +331,30 @@ impl BodyLowerer<'_> {
                     let e = elem_call("index_mut__std__slice", true, index);
                     (Some(e), Some(sv.elem.clone()), Some(lend), None)
                 }
-                (SliceStep::Rest(k, m), None) => {
-                    let hi = match len {
-                        SliceLen::Exactly(n) => usize_ast(n - m as usize, span),
-                        SliceLen::AtLeast(..) => minus(sv.len(span), m, span),
+                (view, None) => {
+                    // An index `j` from the end: under the class's length when it is exact.
+                    let from_end = |j: u32| match len {
+                        SliceLen::Exactly(n) => usize_ast(n - j as usize, span),
+                        SliceLen::AtLeast(..) => minus(sv.len(span), j, span),
                     };
-                    let lo = usize_ast(k as usize, span);
+                    let (lo, hi) = match view {
+                        SliceStep::Rest(k, m) => (usize_ast(k as usize, span), from_end(m)),
+                        SliceStep::Front(lo, hi) => {
+                            (usize_ast(lo as usize, span), usize_ast(hi as usize, span))
+                        }
+                        SliceStep::Back(j, e) => (from_end(j), from_end(e)),
+                        SliceStep::Elem(_) | SliceStep::FromEnd(_) => {
+                            unreachable!("an element step has an index")
+                        }
+                    };
                     let call = |mutable: bool| {
-                        let callee = match (sv.bytes, mutable) {
+                        let callee = match (byte_views, mutable) {
                             (true, false) => ast::Prim::Proved(Builtin::Bytes(BytesOp::Slice)),
                             (true, true) => ast::Prim::Proved(Builtin::Bytes(BytesOp::SliceMut)),
                             (false, false) => ast::Prim::Std("range__std__slice"),
                             (false, true) => ast::Prim::Std("range_mut__std__slice"),
                         };
-                        let args = vec![sv.arg(mutable, sv.bytes, span), lo.clone(), hi.clone()];
+                        let args = vec![sv.arg(mutable, byte_views, span), lo.clone(), hi.clone()];
                         Self::prim_ast(callee, args, span)
                     };
                     match sv.mutable {
@@ -348,7 +365,6 @@ impl BodyLowerer<'_> {
                         false => (Some(call(false)), None, None, None),
                     }
                 }
-                (_, None) => unreachable!("an element step has an index"),
             };
             let local = match init {
                 Some(init) => {

@@ -88,6 +88,22 @@ fn enter<'a>(n: &Node, src: &'a str, offset: u32, scope: &mut Scope<'a>) {
         K::Fn | K::ImplMethod | K::TraitMethod | K::Clause | K::ExprClosure
     );
     let locals = &mut scope.locals;
+    // Every input is evaluated outside the scope of all of the loop bindings.
+    if n.kind == K::ExprWith
+        && n.tokens().any(|t| t.kind == TokenKind::Sym(Sym::Assign))
+        && let Some(body) = n.child_node(K::Block).filter(|body| body.lo < offset)
+        && let Some(name) = decl::name(n, src)
+    {
+        bind(locals, name, Binder::Unknown, body.lo, "with");
+    }
+    if n.kind == K::ExprFor {
+        let Some(body) = n.child_node(K::Block).filter(|body| body.lo < offset) else {
+            return;
+        };
+        for t in n.tokens().filter(|t| t.kind == TokenKind::Ident) {
+            bind(locals, t.text(src), Binder::Unknown, body.lo, "for");
+        }
+    }
     for c in n.child_nodes().filter(|c| c.hi <= offset) {
         match c.kind {
             K::Param if binds_params => {
@@ -98,6 +114,11 @@ fn enter<'a>(n: &Node, src: &'a str, offset: u32, scope: &mut Scope<'a>) {
             K::Recv => {
                 let recv = decl::written(c, src);
                 bind(locals, "self", Binder::Recv(c.lo, c.hi), c.hi, recv);
+            }
+            K::StmtWith if c.tokens().any(|t| t.kind == TokenKind::Sym(Sym::Assign)) => {
+                if let Some(t) = c.tokens().find(|t| t.kind == TokenKind::Ident) {
+                    bind(locals, t.text(src), Binder::Unknown, c.hi, "with");
+                }
             }
             K::StmtLet => match c.child_node(K::Pattern) {
                 Some(pattern) => pattern_binders(pattern, src, c.hi, locals),
@@ -111,13 +132,6 @@ fn enter<'a>(n: &Node, src: &'a str, offset: u32, scope: &mut Scope<'a>) {
             K::Pattern | K::LetCond => pattern_binders(c, src, c.hi, locals),
             _ => {}
         }
-    }
-    // `for x in …`: the loop's name is a token of its node.
-    if n.kind == K::ExprFor
-        && let Some(t) = n.tokens().find(|t| t.kind == TokenKind::Ident)
-        && t.hi <= offset
-    {
-        bind(locals, t.text(src), Binder::Unknown, t.hi, "for");
     }
     if n.kind == K::Error {
         broken_lets(n, src, locals);
@@ -155,6 +169,13 @@ fn broken_lets<'a>(n: &Node, src: &'a str, locals: &mut Vec<Local<'a>>) {
 fn pattern_binders<'a>(pattern: &Node, src: &'a str, from: u32, locals: &mut Vec<Local<'a>>) {
     for c in pattern.child_nodes() {
         pattern_binders(c, src, from, locals);
+    }
+    if pattern.kind == K::PatternAlt
+        && pattern.child_node(K::PatRest).is_some()
+        && let Some(t) = pattern.tokens().find(|t| t.kind == TokenKind::Ident)
+    {
+        bind(locals, t.text(src), Binder::Unknown, from, "slice pattern");
+        return;
     }
     if !matches!(pattern.kind, K::PatternAlt | K::PatField) || pattern.child_nodes().count() > 0 {
         return;

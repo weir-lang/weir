@@ -147,7 +147,7 @@ module.exports = grammar({
   // What parse.rs decides by looking past the next token, GLR decides by trying both.
   conflicts: $ => [
     // `|x| with A { … }`: a closure's row, or a `with` as its body.
-    [$.row_atom, $.with_expression],
+    [$.row_atom, $._with_head],
     // A row atom's `{op: kind}` bound, or the body block after the row.
     [$.row_atom],
     // `if x == S { … }`: a struct literal, or `S` and the body (parse.rs `allow_struct_lit`).
@@ -155,6 +155,9 @@ module.exports = grammar({
     // `a < b && …` in a fact clause: a fact and the next, or `&&` of two comparisons (parse.rs
     // `fact_term` reads at `+`'s precedence).
     [$.fact, $.binary_expression],
+    [$.fact, $._expression],
+    // In the last lockstep clause, the block after `..` can also start a range end.
+    [$._blocklike_expression, $.for_expression],
     // `ensures V(…) =>`: a guard's pattern, or a call in a fact term until `=>` (parse.rs
     // `at_guard` looks past the `)`).
     [$._struct_name, $.struct_pattern],
@@ -611,11 +614,14 @@ module.exports = grammar({
 
     // `a.len() <= N * 2 + 1`: a comparison of two terms at `+`'s precedence (surface.md §3
     // "Fact terms").
-    fact: $ => prec.left(PREC.compare, seq(
-      field('left', $._expression),
-      field('operator', choice('<', '<=', '>', '>=', '==', '!=')),
-      field('right', $._expression),
-    )),
+    fact: $ => choice(
+      prec.left(PREC.compare, seq(
+        field('left', $._expression),
+        field('operator', choice('<', '<=', '>', '>=', '==', '!=')),
+        field('right', $._expression),
+      )),
+      $.membership_expression,
+    ),
 
     // An origin range's bound: `path ± int` or an integer.
     origin_term: $ => choice(
@@ -993,6 +999,7 @@ module.exports = grammar({
 
     _statement: $ => choice(
       $.let_declaration,
+      $.with_declaration,
       $.expression_statement,
     ),
 
@@ -1051,6 +1058,7 @@ module.exports = grammar({
       $.unary_expression,
       $.reference_expression,
       $.binary_expression,
+      $.membership_expression,
       $.range_expression,
       $.on_abort_expression,
       $.closure_expression,
@@ -1252,6 +1260,14 @@ module.exports = grammar({
       ))));
     },
 
+    membership_expression: $ => prec.left(PREC.compare, seq(
+      field('value', $._expression),
+      'in',
+      field('start', $._expression),
+      field('operator', choice('..', '..=')),
+      field('end', $._expression),
+    )),
+
     range_expression: $ => prec.left(PREC.range, seq(
       field('start', $._expression),
       field('operator', choice('..', '..=')),
@@ -1352,14 +1368,15 @@ module.exports = grammar({
       field('body', $.block),
     ),
 
-    for_expression: $ => seq(
-      optional(seq($.label, ':')),
-      'for',
-      field('pattern', $._pattern),
-      'in',
-      field('value', $._expression),
-      field('body', $.block),
-    ),
+    for_expression: $ => {
+      const input = seq(field('pattern', $._pattern), 'in', field('value', $._expression));
+      return seq(
+        optional(seq($.label, ':')),
+        'for',
+        choice(input, seq(repeat1(seq(input, optional('..'), ',')), input, optional('..'))),
+        field('body', $.block),
+      );
+    },
 
     // `comptime for f in fields::<T>() { … }`, `comptime for v in x.fields() { … }`.
     comptime_for_expression: $ => seq(
@@ -1391,13 +1408,14 @@ module.exports = grammar({
     ),
 
     // `with H { … }`, `with h = H::<T>[c](args) { … }`, `with r { … }`.
-    with_expression: $ => seq(
+    with_expression: $ => seq($._with_head, field('body', $.block)),
+    with_declaration: $ => seq($._with_head, ';'),
+    _with_head: $ => seq(
       'with',
       optional(seq(field('name', $.identifier), '=')),
       field('handler', choice($._path, $.generic_function)),
       optional(field('capabilities', $.cap_arguments)),
       optional(field('arguments', $.arguments)),
-      field('body', $.block),
     ),
 
     shield_expression: $ => seq('shield', $.block),
@@ -1480,7 +1498,13 @@ module.exports = grammar({
     // `[a, b, c]`: an array's elements, or a slice's with one rest among them (`[a, .., z]`,
     // `[head, tail @ ..]`); `[v]` alone is this whatever `v` is (parse.rs reads it as a variant
     // binder's pattern where `v` is one).
-    array_pattern: $ => seq('[', commaSep(choice($._pattern, $.rest_pattern)), ']'),
+    array_pattern: $ => seq('[', commaSep(choice(
+      $._pattern, $.rest_pattern, $.segment_pattern,
+    )), ']'),
+
+    segment_pattern: $ => seq(
+      optional(seq(field('name', $.identifier), '@')), '..', '[', field('width', $.integer_literal), ']',
+    ),
 
     // `..` or `name @ ..` among an array pattern's elements: the elements between those before
     // and after it, `name` binding them as a view. A `..` before a literal is a range.

@@ -319,6 +319,8 @@ pub(super) struct FactDecl {
     pub(super) body: Span,
     pub(super) after: Option<Span>,
     pub(super) text: String,
+    /// The atom's two sides (`Diag::equality_decl`).
+    pub(super) sides: [FactTerm; 2],
     pub(super) recursive: bool,
 }
 
@@ -548,8 +550,29 @@ impl Diag {
     /// the author writes them, whether it extends a written `requires`, and whether the function
     /// lies on a call cycle.
     pub fn fact_decl(&self, sm: &SourceMap) -> Option<(Span, String, String, bool, bool)> {
+        self.written_decl(sm, &self.fact_decl.as_deref()?.text)
+    }
+
+    /// `fact_decl`, its atom asking for the equality of its two sides, a constant on the right.
+    pub fn equality_decl(&self, sm: &SourceMap) -> Option<(Span, String, String, bool, bool)> {
+        let [a, b] = &self.fact_decl.as_deref()?.sides;
+        let (lhs, rhs) = if b.path.is_empty() { (a, b) } else { (b, a) };
+        let equal = Require {
+            lhs: lhs.clone(),
+            op: FactOp::Eq,
+            rhs: rhs.clone(),
+            span: Span::default(),
+        };
+        self.written_decl(sm, &crate::print::require_text(&equal))
+    }
+
+    fn written_decl(
+        &self,
+        sm: &SourceMap,
+        atom: &str,
+    ) -> Option<(Span, String, String, bool, bool)> {
         let d = self.fact_decl.as_deref()?;
-        let atom = rename(sm, self.span, &d.text).into_owned();
+        let atom = rename(sm, self.span, atom).into_owned();
         let function = rename(sm, self.span, &format!("`{}`", d.function)).into_owned();
         if let Some(after) = d.after {
             sm.slice(after).filter(|t| !t.is_empty())?;

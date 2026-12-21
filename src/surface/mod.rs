@@ -1192,6 +1192,12 @@ fn generated_names(sources: &SourceMap, made: &[lower::Made]) -> Vec<Generated> 
                 callee: text(*callee).map_or("the callee".to_string(), |t| format!("`{t}`")),
             }),
             lower::Made::Wrapping { block } => out.push(Generated::Wrapping { at: *block }),
+            lower::Made::Lockstep(l) => out.push(Generated::Lockstep(l.clone())),
+            lower::Made::Index { name, at } => out.push(Generated::Local {
+                name: name.clone(),
+                alone: format!("the index of the `for` loop at line {}", line(*at)),
+                inline: "index".to_string(),
+            }),
         }
     }
     out
@@ -1936,6 +1942,25 @@ mod tests {
                 }
                 assert!(own.iter().any(|o| o.header) == headers, "{path}");
             }
+        }
+    }
+
+    #[test]
+    fn chain_reports_one_error_for_one_unknown_name() {
+        for src in [
+            "fn main() -> Bool { 0 <= missing < 5 }",
+            "fn main() -> Bool { missing in 0..5 }",
+            "fn main() requires 0 <= missing < 5 {}",
+        ] {
+            let an = crate::Analysis::new_surface("t.weir", src, &NoFiles);
+            let Err(crate::Failure::Surface(errors)) = an.program() else {
+                panic!("expected an unknown name in {src}");
+            };
+            assert_eq!(
+                errors.iter().filter(|e| e.rule == SRule::Name).count(),
+                1,
+                "{errors:?}"
+            );
         }
     }
 

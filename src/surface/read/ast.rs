@@ -1008,6 +1008,13 @@ pub enum Pattern {
     /// `..` or `x @ ..`, an element of an array pattern: the elements between those before it
     /// and those after it, `x` binding them as a view (`&[T]`).
     Rest(Option<Ident>, Span),
+    /// `..[n]` or `x @ ..[n]`, an element of an array pattern: the next `width` elements, `x`
+    /// binding them as a view (`&[T]`), each matched as `_` (surface.md §5 "Patterns").
+    Segment {
+        binder: Option<Ident>,
+        width: u64,
+        span: Span,
+    },
     /// `lo..=hi` (`inclusive`) or `lo..hi`, either end left open (`lo..`, `..=hi`, `..hi`):
     /// each endpoint an `Int` or a `Char` pattern.
     Range {
@@ -1041,6 +1048,7 @@ impl Pattern {
             | Pattern::Variant { span: s, .. }
             | Pattern::Struct { span: s, .. }
             | Pattern::Reflect { span: s, .. }
+            | Pattern::Segment { span: s, .. }
             | Pattern::Rest(_, s) => *s,
             Pattern::Binder(id) => id.span,
         }
@@ -1049,7 +1057,11 @@ impl Pattern {
     /// The names `p` binds, in written order, each where it is bound.
     pub fn binders<'p>(&'p self, out: &mut Vec<&'p Ident>) {
         match self {
-            Pattern::Binder(id) | Pattern::Rest(Some(id), _) => out.push(id),
+            Pattern::Binder(id)
+            | Pattern::Rest(Some(id), _)
+            | Pattern::Segment {
+                binder: Some(id), ..
+            } => out.push(id),
             Pattern::At(id, p, _) => {
                 out.push(id);
                 p.binders(out);
@@ -1074,6 +1086,7 @@ impl Pattern {
             | Pattern::ByteStr(..)
             | Pattern::Range { .. }
             | Pattern::Rest(None, _)
+            | Pattern::Segment { binder: None, .. }
             | Pattern::Reflect {
                 binder: Some(_), ..
             } => {}
@@ -1283,6 +1296,13 @@ pub enum ExprKind {
         iter: Box<Expr>,
         body: Block,
     },
+    /// `for x in a, i in 0.., y in &mut b { body }` (lockstep): one counted loop over the
+    /// sources together, each evaluated once, left to right.
+    ForZip {
+        label: Option<Ident>,
+        clauses: Vec<ZipClause>,
+        body: Block,
+    },
     Block(Block),
     Wrapping(Block),
     Shield(Block),
@@ -1350,6 +1370,25 @@ pub enum ExprKind {
     /// a method call's receiver, lowered once and handed to the built-in its type picks. Its
     /// index among the body lowerer's `lowered` operands.
     Lowered(usize),
+}
+
+/// One clause `var in source` of a lockstep `for`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ZipClause {
+    pub pattern: Pattern,
+    pub source: ZipSource,
+}
+
+/// What a lockstep `for` clause iterates.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ZipSource {
+    /// A `Buf<T>`, `[T]` or array borrow: each element's borrow.
+    Items(Box<Expr>),
+    /// `lo..` counts from `lo`; a bounded range (`hi`) is refused when lowered.
+    Range {
+        lo: Box<Expr>,
+        hi: Option<Box<Expr>>,
+    },
 }
 
 /// A part of an interpolated literal.

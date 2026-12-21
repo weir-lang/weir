@@ -282,7 +282,8 @@ fn greet() with Console {
 
 fn main() {
     with Screen { greet() };
-    with Mute { greet() };
+    with Mute;
+    greet();
 }
 ```
 
@@ -292,6 +293,8 @@ trace: hello
 ```
 
 `greet` runs twice, unchanged; only the first run prints, because the handler around each call chose what `print` does. A row names the effect, `Console`; the body performs its operation, `print`. A clause's parameters have the types the effect declared, so a clause may leave them unwritten: `Mute`, which never reads its parameter, writes only `_`; `Screen` writes `m: Str`, and a written type is checked.
+
+The braces around the first call end `Screen` there. The semicolon after `Mute` puts the rest of the block under `Mute`, just as if you had written `with Mute { greet(); }`. A second `greet();` below the first muted call would be silent too.
 
 Try it: remove `with Console` from `greet`. A function may only perform what its row lists:
 
@@ -621,11 +624,10 @@ handler Declined for Throw {
 }
 
 fn pay(amount: Int) {
-    with Declined {
-        let tx = begin();
-        charge(amount);
-        commit(tx);
-    }
+    with Declined;
+    let tx = begin();
+    charge(amount);
+    commit(tx);
 }
 
 fn main() {
@@ -799,7 +801,7 @@ trace:
 
 Try it: change `main`'s row to `with Free`. `main` can still destroy `n`, but `make(42)` needs an allocator: ``error[S-Cap]: no `Alloc` capability in scope, which `make` needs`` (at `main.weir:10:13`). `Free` alone is for code that only reclaims.
 
-`arena()` creates a scratch region; `with scratch { … }` makes it the place `new` allocates. `make` is unchanged: `Box<Node>` means a box in the caller's region. A box in an arena is freed with the arena, so no `Free` is needed, and the checker rejects any value that would outlive its region (R-Escape, the rule that nothing outlives what it points into).
+`arena()` creates a scratch region; `with scratch { … }`, or `with scratch;` for the rest of the block, makes it the place `new` allocates. `make` is unchanged: `Box<Node>` means a box in the caller's region. A box in an arena is freed with the arena, so no `Free` is needed, and the checker rejects any value that would outlive its region (R-Escape, the rule that nothing outlives what it points into).
 
 ```weir
 struct Node {
@@ -859,10 +861,9 @@ fn three_nodes() with Alloc {
 
 fn main() with Panic, Alloc {
     let scratch = arena();
-    with scratch {
-        with Quota(3) { three_nodes() };
-        with Quota(2) { three_nodes() };
-    }
+    with scratch;
+    with Quota(3) { three_nodes() };
+    with Quota(2) { three_nodes() };
 }
 ```
 
@@ -1141,12 +1142,11 @@ fn serve(handle: for<r> fn(&Box<Req> in r) -> Box<Reply> in r with Alloc in r) -
     let total = 0;
     for i in 1..3 {
         let frame = arena();
-        with frame {
-            let req = new Req { n: i };
-            let reply = handle(&req);
-            event("reply");
-            total += reply.code
-        }
+        with frame;
+        let req = new Req { n: i };
+        let reply = handle(&req);
+        event("reply");
+        total += reply.code
     }
     total
 }
@@ -1334,6 +1334,33 @@ error[R-EntryFact]: `at(&v, 2)` needs `2usize < v.len`
 ```
 
 What the checker knows at a point is a set of facts, each comparing a value (a local, a field, a length such as `v.len`, or one of those plus or minus a literal) with a constant or with another value. A comparison proves exactly what it says, with one step of slack: under `if i < n`, `i + 1` cannot overflow, since `i + 1 <= n`, but `i + 4` can, so a loop that reads four elements at a time tests `n >= 4 && i <= n - 4` itself (`if i + 4 <= n` computes the very sum it means to guard, unproved). Only a comparison the code makes establishes a fact. A `Bool` a function returns says nothing the checker can use: after `if is_digit(c)`, nothing is known about `c`, so test the value itself (`if c >= b'0' && c <= b'9'`). Inside `while c { … }` the condition `c` holds; after the loop only its negation does: after `while i < n` that is `n <= i`, and a loop that exits by a flag (`while i < n && !done`) leaves nothing known of `i`, since `n <= i || done` is no fact. Where the loop must leave with a fact, leave it by `break` at the point where the fact holds. Finally, facts are about places whose values the checker can follow. A call that takes `&mut v` ends the facts about what it may write through `v`: after a call that may push to or clear `v`, `v.len()` is unknown again and an index into `v` needs a new test, while a fact about a field the call never writes survives it.
+
+A tag and two columns of digits arrive in one packet. The pattern borrows two bytes for the tag, two for the first column and the remaining bytes for the second. A short packet fails the pattern. The length test before the loop rules out an extra or missing digit: a lockstep loop needs equal lengths, unlike `zip`. The range test includes both ends; the chain spells out the same test on the other column.
+
+```weir
+fn score(packet: &[u8]) -> Option<u8> {
+    let [tag @ ..[2], left @ ..[2], right @ ..] = packet else { return None };
+    if tag != b"ID" { return None };
+    if left.len() != right.len() { return None };
+    let total = 0u8;
+    for a in left, b in right {
+        let x = *a;
+        let y = *b;
+        if !(x in b'0'..=b'9' && b'0' <= y <= b'9') { return None };
+        if x == y { total +%= 1 }
+    }
+    Some(total)
+}
+
+fn main() -> u8 {
+    score(b"ID1232") ?? 0
+}
+```
+
+```text
+outcome: value 1
+trace:
+```
 
 A generic type's kinds and what destroying it needs come from its type arguments, so buffers nest wherever a type is written: in a signature, a `let` or a struct field. Here `Table` owns a `Buf<Buf<u8>>`; destroying `t` at the end of `main` destroys each row, then the outer storage, with the `Free` in scope. `&t.rows[i]` borrows a row, since a `Buf<u8>` is not `copy` and cannot be read out by value.
 
@@ -1781,10 +1808,9 @@ struct Voice: forget {
 }
 
 fn audio_ok(buf: &mut [u8]) within realtime with Process {
-    with pool = FixedBuffer(buf, 0) {
-        let v = new[pool] Voice { id: 1 };
-        forget v
-    }
+    with pool = FixedBuffer(buf, 0);
+    let v = new[pool] Voice { id: 1 };
+    forget v
 }
 
 fn audio_bad() within realtime with Alloc {
@@ -1802,9 +1828,9 @@ fn main() with Alloc, Process {
 ```text
 error[R-BoundSupply]: `audio_bad` runs within `realtime`, but the `Alloc` capability supplied for
                       `Alloc` has clause row {heap, block, halt}
-  --> main.weir:22:5
+  --> main.weir:21:5
    |
-22 |     audio_bad()
+21 |     audio_bad()
    |     ^^^^^^^^^^^
    = {heap, block} is not within `realtime`
 ```
@@ -1843,25 +1869,23 @@ handler Counted for Alloc in up with up: Alloc {
 }
 
 fn audio(buf: &mut [u8]) -> Int within realtime with Process {
-    with pool = FixedBuffer(buf, 0) {
-        let a = new[pool] Voice { id: 1 };
-        let b = new[pool] Voice { id: 2 };
-        event("two voices");
-        let n = b.id;
-        forget a;
-        forget b;
-        n
-    }
+    with pool = FixedBuffer(buf, 0);
+    let a = new[pool] Voice { id: 1 };
+    let b = new[pool] Voice { id: 2 };
+    event("two voices");
+    let n = b.id;
+    forget a;
+    forget b;
+    n
 }
 
 fn main() -> Int with Alloc, Process {
-    with h = Counted {
-        let tag = new[h] Voice { id: 10 };
-        let buf = [0u8; 16];
-        let n = audio(&mut buf);
-        destroy tag;
-        n
-    }
+    with h = Counted;
+    let tag = new[h] Voice { id: 10 };
+    let buf = [0u8; 16];
+    let n = audio(&mut buf);
+    destroy tag;
+    n
 }
 ```
 
@@ -2262,12 +2286,11 @@ The scheduler of lesson 9 was a handler for one `once` operation. An *executor* 
 
 ```weir
 fn main() with Alloc {
-    with io = LocalExecutor {
-        let name = rc("conn 1");
-        event("waiting");
-        io.readable();
-        event(*name)
-    }
+    with io = LocalExecutor;
+    let name = rc("conn 1");
+    event("waiting");
+    io.readable();
+    event(*name)
 }
 ```
 
@@ -2284,25 +2307,24 @@ Run it as a task of `Pool`, and its suspension, here a `yield_now()`, becomes a 
 use std::task::{Pool};
 
 fn main() with Alloc, Reactor, Sys, Threads {
-    with Pool(slots(), 2, atomic(false)) {
-        spawn(|| {
-            let name = rc("conn 1");
-            event("waiting");
-            yield_now();
-            event(*name);
-            destroy name
-        })
-    }
+    with Pool(slots(), 2, atomic(false));
+    spawn(|| {
+        let name = rc("conn 1");
+        event("waiting");
+        yield_now();
+        event(*name);
+        destroy name
+    })
 }
 ```
 
 ```text
 error[R-Migrate]: `Pool.yield_now` may suspend under the `strict` migrating handler of `Pool`, and
                   the suspension state holds non-portable `name: Rc<Str> in heap`
- --> main.weir:8:13
+ --> main.weir:8:9
   |
-8 |             yield_now();
-  |             ^^^^^^^^^^^
+8 |         yield_now();
+  |         ^^^^^^^^^^^
 ```
 
 Without the checker, the program runs until the bug happens: `weir explore --unchecked main.weir` finds the schedule where the other worker takes the task up, and reports ``violation[migration]: non-portable `<rc>` created on thread 0 is accessed on thread 1 at 9:19``. `Pool` is declared `strict`, and that is what makes every suspension on it a migration point. What moves is the task, the frames between the suspension and the pool's `with`: the code around the `with` stays on its thread.
@@ -2457,9 +2479,7 @@ fn main() -> Int with Alloc, Panic, Reactor, Sys, Threads {
     let v = Buf::with_capacity(8);
     for i in 0..8 { v.push(i) }
     with Pool(slots(), 2, atomic(false)) {
-        if 8 <= v.len() {
-            let lo = &mut v[0..4];
-            let hi = &mut v[4..8];
+        if let [lo @ ..[4], hi @ ..[4], ..] = &mut v[..] {
             with Scope(open()) {
                 fork(|| square(lo));
                 square_in(hi)
@@ -2477,7 +2497,7 @@ trace: joined
 ```
 
 - `open()` is an operation of `Tasks`: it makes a group of the executor's tasks, which `Scope` holds and waits for in its `finally`. The program never holds the group itself.
-- The two views are disjoint ranges of `v`, so each task writes its own; two tasks writing one view, or the body writing `lo` before the `with` ends, are errors (R-Spawn), and a task may read nothing bound inside the body, which ends before the tasks do (R-Escape).
+- The pattern borrows two disjoint views of `v`, four elements each, so each task writes its own; two tasks writing one view, or the body writing `lo` before the `with` ends, are errors (R-Spawn), and a task may read nothing bound inside the body, which ends before the tasks do (R-Escape).
 - `square_in` forks into whichever scope its caller is in: `Fork` in its row, and `inside(q)` says its task may borrow `q`'s referent, which its caller's scope outlives. A private function's bound is inferred, so it may leave `inside(q)` out; a `pub` one must write it (`Fork inside(q)`). `Fork`'s default is `cross`, so a `pub` row admits a `Pool`'s scope, whose tasks may start on another thread (R-Bound).
 - Every exit of the `with` waits, an abort's too: a `throw` crossing it waits for the tasks, then goes on, and what it carries must be portable, since the wait may move the task to another thread. The exit cancels nothing. `cancel_scope()`, from the body or one of the tasks, cancels the scope's tasks, each at its next suspension, and the tasks of every scope they wait at the exit of; the `with` still waits for them. `stop()` cancels every task of the executor, and the executor's sweep of a task parked under a key no task wakes cancels a task of a scope whose wait is parked first. A task cancelled while parked under a key is readied as by a wake and cancelled where it next suspends, so a wait written on `park` looks again at what it waits for, as `std::sync`'s waits do.
 - A task may log through a capability it captures, `with Tasks, Log portable` in a `pub` function's row: a `tail` op suspends nothing. A task waits only through the executor's own operations (`Tasks`, and `std::sync`, built on them): one that waits through another capability's `once` op is refused wherever that capability is installed (R-Escape, R-Bound), and a task catches its own `throw` (`fork(|| { let r = with Catch { work() }; … })`), since no abort leaves a task.
@@ -2522,18 +2542,17 @@ handler Loop(s: Slots<Unit, once>): shared cross for Exec with Reactor {
 }
 
 fn main() with Alloc, Reactor {
-    with Loop(slots()) {
-        spawn(|| {
-            event("a: wait on 1");
-            readable(1);
-            event("a: 1 is ready")
-        });
-        spawn(|| {
-            event("b: wait on 2");
-            readable(2);
-            event("b: 2 is ready")
-        })
-    }
+    with Loop(slots());
+    spawn(|| {
+        event("a: wait on 1");
+        readable(1);
+        event("a: 1 is ready")
+    });
+    spawn(|| {
+        event("b: wait on 2");
+        readable(2);
+        event("b: 2 is ready")
+    })
 }
 ```
 
@@ -3278,13 +3297,12 @@ handler Catch for Throw {
 }
 
 fn main() -> Int {
-    with Catch {
-        let s = Shape::decode(1);
-        let c = s.clone();
-        match c {
-            Dot => 0,
-            Seg(_, k) => k,
-        }
+    with Catch;
+    let s = Shape::decode(1);
+    let c = s.clone();
+    match c {
+        Dot => 0,
+        Seg(_, k) => k,
     }
 }
 ```
@@ -3345,11 +3363,10 @@ handler Catch for Throw {
 }
 
 fn main() -> Int {
-    with Catch {
-        match Shape::decode(1) {
-            Dot => 0,
-            Seg(_, k) => k,
-        }
+    with Catch;
+    match Shape::decode(1) {
+        Dot => 0,
+        Seg(_, k) => k,
     }
 }
 ```
@@ -4066,19 +4083,18 @@ handler CatchPanic for Panic {
 }
 
 fn main() -> Int {
-    with CatchPanic {
-        for_each(4, |i: Int| visit(i));
-        0
-    }
+    with CatchPanic;
+    for_each(4, |i: Int| visit(i));
+    0
 }
 ```
 
 ```text
 error[R-FFI-Unwind]: callback `f` passed to extern "C" `for_each` may abort
-  --> main.weir:21:9
+  --> main.weir:21:5
    |
-21 |         for_each(4, |i: Int| visit(i));
-   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+21 |     for_each(4, |i: Int| visit(i));
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    = an A edge cannot cross a plain "C" frame (declare "C-unwind")
 ```
 
@@ -4111,10 +4127,9 @@ handler CatchPanic for Panic {
 }
 
 fn main() -> Int {
-    with CatchPanic {
-        for_each(4, |i: Int| visit(i));
-        0
-    }
+    with CatchPanic;
+    for_each(4, |i: Int| visit(i));
+    0
 }
 ```
 
@@ -4376,13 +4391,13 @@ struct Request: copy {
 
 // Whether b[at..end) begins with s.
 fn starts_at(b: &[u8], at: usize, end: usize, s: Str) -> Bool {
-    at <= end && end <= b.len() && b[at..end].starts_with(s.as_bytes())
+    at <= end <= b.len() && b[at..end].starts_with(s.as_bytes())
 }
 
 // Whether b[lo..hi) is the lowercase text s, ignoring ASCII case: header names are
 // case-insensitive (RFC 9110 §5.1).
 fn eq_nocase(b: &[u8], lo: usize, hi: usize, s: Str) -> Bool {
-    lo <= hi && hi <= b.len() && b[lo..hi].eq_ignore_ascii_case(s.as_bytes())
+    lo <= hi <= b.len() && b[lo..hi].eq_ignore_ascii_case(s.as_bytes())
 }
 
 // The end (after CRLF CRLF) of the header block in b[0..n), or 0 while the
@@ -4404,7 +4419,7 @@ fn find(b: &[u8], lo: usize, hi: usize, c: u8) -> usize {
 
 // The end of the line b[at..nl) without its trailing '\r'.
 fn line_end(b: &[u8], at: usize, nl: usize) -> usize {
-    if nl > at && nl <= b.len() && b[nl - 1] == b'\r' { nl - 1 } else { nl }
+    if at < nl <= b.len() && b[nl - 1] == b'\r' { nl - 1 } else { nl }
 }
 
 // The first index of b[lo..hi) past spaces and tabs, or hi.
@@ -4461,11 +4476,7 @@ fn decimal(b: &[u8], lo: usize, hi: usize) -> Option<usize> with Panic {
         let ok = true;
         while ok && i < hi {
             let c = b[i];
-            if c >= b'0' && c <= b'9' {
-                v = v * 10 + (c - b'0').wrap::<usize>()
-            } else {
-                ok = false
-            };
+            if c in b'0'..=b'9' { v = v * 10 + (c - b'0').wrap::<usize>() } else { ok = false };
             i += 1
         };
         if ok && v <= BODY_MAX { Some(v) } else { None }
@@ -4675,10 +4686,9 @@ handler ClientPanic: shared for Panic {
 
 // Sends the request text and prints label when the reply contains want.
 fn check(port: u16, text: Str, want: Str, label: Str) with Net {
-    with ClientPanic {
-        let reply = [0u8; REPLY_MAX];
-        if fetch(port, text.as_bytes(), &mut reply, want) { event(label) } else { event("FAILED") }
-    }
+    with ClientPanic;
+    let reply = [0u8; REPLY_MAX];
+    if fetch(port, text.as_bytes(), &mut reply, want) { event(label) } else { event("FAILED") }
 }
 
 // The connections spawn_clients makes: the admissions the closed world needs.
@@ -6284,7 +6294,7 @@ fn holds_prefix(s: &Store) -> Bool {
         want.set(key(i).wrap::<usize>(), value(i));
     };
     let same = len(s) <= PUTS;
-    for k in 0..want.len() { if want[k] != get(s, k.wrap::<u8>()) { same = false } };
+    for w in &want, k in 0.. { if *w != get(s, k.wrap::<u8>()) { same = false } };
     same
 }
 
@@ -6448,7 +6458,7 @@ fn charged(card: Int, cents: Int) -> Option<Int> with Shop, Backoff {
 
 ### A handler for any effect
 
-Journaling `Shop` by hand is a handler with one clause per operation, each doing the same thing: look in the journal, else perform the operation and record its answer. An *effect-generic handler* writes that once. `handler H<E: effect>` takes the effect as a parameter; its one clause, `_`, stands for every operation of `E`: `op` says which (`op.name`; its type `Op` comes from `std::effect`), `args` is its arguments (one value, or a tuple), `R` its result, and `forward(args)` performs it at the next handler of `E` out. `with H::<Shop> { … }` installs it for `Shop`:
+Journaling `Shop` by hand is a handler with one clause per operation, each doing the same thing: look in the journal, else perform the operation and record its answer. An *effect-generic handler* writes that once. `handler H<E: effect>` takes the effect as a parameter; its one clause, `_`, stands for every operation of `E`: `op` says which (`op.name`; its type `Op` comes from `std::effect`), `args` is its arguments (one value, or a tuple), `R` its result, and `forward(args)` performs it at the next handler of `E` out. `with H::<Shop>;` installs it for `Shop`:
 
 ```weir
 use std::effect::{Op};
@@ -6478,7 +6488,10 @@ handler NoWait: shared for Backoff {
 }
 
 fn main() -> Int {
-    with NoWait { with Fixed { with Traced::<Shop> { checkout(17) } } }
+    with NoWait;
+    with Fixed;
+    with Traced::<Shop>;
+    checkout(17)
 }
 ```
 
@@ -6611,10 +6624,12 @@ fn run_order(order: Int, l: &Ledger, keyed: Bool) -> Int with
 {
     let Ok(d) = root() else { return -1 };
     let Ok(f) = open_journal(&d, Workflow { id: order.wrap::<u64>() }) else { return -1 };
-    let r = with Waits(l) {
-        with JournalFile(&f) {
-            with Services(l, keyed) { with Durable::<Shop> { checkout(order) } }
-        }
+    let r = {
+        with Waits(l);
+        with JournalFile(&f);
+        with Services(l, keyed);
+        with Durable::<Shop>;
+        checkout(order)
     };
     // Each record was synced as it was written: the close has nothing to add.
     let _ = f.close();
@@ -6831,9 +6846,9 @@ fn weight<K, V: Weigh>(c: &Lru<K, V>) -> usize {
 // The slot used least recently.
 fn oldest<K, V>(c: &Lru<K, V>) -> Option<usize> {
     let best: Option<usize> = None;
-    for i in 0..c.slots.len() {
+    for s in &c.slots, i in 0.. {
         best = match best {
-            Some(b) => if b < c.slots.len() && c.slots[b].used <= c.slots[i].used {
+            Some(b) => if b < c.slots.len() && c.slots[b].used <= s.used {
                 Some(b)
             } else {
                 Some(i)

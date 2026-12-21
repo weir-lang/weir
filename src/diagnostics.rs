@@ -8,7 +8,7 @@ use crate::check::{Diag, Rule, Unguarded};
 use crate::json::Json;
 use crate::surface::read::ast::AttrAt;
 use crate::surface::{EditFix, Names, SRule, SurfaceError, Tag, Verdict};
-use crate::syntax::{FileId, HandlerDecl, ItemId, Program, SourceMap, Span, Ty, rename};
+use crate::syntax::{FileId, HandlerDecl, ItemId, Lockstep, Program, SourceMap, Span, Ty, rename};
 use crate::{Analysis, Failure};
 
 mod render;
@@ -280,10 +280,24 @@ fn checked(
 ) -> Vec<Diagnostic> {
     // Two failures the checker tells apart by a generated name (a `for` loop's iterator and its
     // `next` call's argument) read alike once renamed: one is shown.
-    let all: Vec<Diagnostic> = diags.iter().map(|d| check(sm, prog, names, d)).collect();
+    // The two directions of one lockstep source's length, each its own proof, are one failure,
+    // shown by the one whose `requires` the checker found, if any.
+    let mut sources = std::collections::HashSet::new();
+    let declared: std::collections::HashSet<Span> = (diags.iter())
+        .filter(|d| unequal(sm, d).is_some() && d.fact_decl(sm).is_some())
+        .map(|d| d.span)
+        .collect();
+    let all: Vec<(Diagnostic, &Diag)> = (diags.iter())
+        .filter(|d| {
+            unequal(sm, d).is_none()
+                || (d.fact_decl(sm).is_some() || !declared.contains(&d.span))
+                    && sources.insert(d.span)
+        })
+        .map(|d| (check(sm, prog, names, d), d))
+        .collect();
     let mut seen = std::collections::HashSet::with_capacity(all.len());
-    let first: Vec<bool> = all.iter().map(|d| seen.insert(d)).collect();
-    let out: Vec<(Diagnostic, &Diag)> = (all.into_iter().zip(diags).zip(first))
+    let first: Vec<bool> = all.iter().map(|(d, _)| seen.insert(d)).collect();
+    let out: Vec<(Diagnostic, &Diag)> = (all.into_iter().zip(first))
         .filter_map(|(d, first)| first.then_some(d))
         .collect();
     let out = one_requires(sm, out);
@@ -317,7 +331,63 @@ fn requires_text(atoms: &[&str], extend: bool) -> String {
     }
 }
 
-/// One function's `requires` fixes (`Diag::fact_decl`) as one edit: each inserts at the same
+/// The `requires` that discharges `d` (`Diag::fact_decl`), a lockstep source's asking for the
+/// lengths' equality. None in a copy of a row-generic item, whose every span is the site
+/// instantiating it: its header is not there, and the item's own report offers it.
+fn requires_of(sm: &SourceMap, d: &Diag) -> Option<(Span, String, String, bool, bool)> {
+    if sm.copy_note(d.span).is_some() {
+        return None;
+    }
+    match unequal(sm, d) {
+        Some(_) => d.equality_decl(sm),
+        None => d.fact_decl(sm),
+    }
+}
+
+/// The lockstep source whose length `d` says is not proved equal to the first's.
+fn unequal<'s>(sm: &'s SourceMap, d: &Diag) -> Option<&'s Lockstep> {
+    match d.rule {
+        Rule::EntryFact => sm.lockstep(d.span),
+        _ => None,
+    }
+}
+
+/// What is said of a lockstep source whose length no fact proves equal to the first's; `write`,
+/// the atom and the function (quoted) whose `requires` proves it, if one does.
+fn unequal_message(sm: &SourceMap, l: &Lockstep, write: Option<(&str, &str)>) -> String {
+    let [first, later] = l.places.map(|p| {
+        let words: Vec<&str> = sm.slice(p?)?.split_whitespace().collect();
+        Some(words.join(" ")).filter(|t| !t.is_empty() && t.chars().count() <= 40)
+    });
+    let (of, equal) = match (first, later) {
+        (Some(a), Some(b)) => (
+            format!("`{a}` and `{b}`"),
+            format!("`{a}.len() == {b}.len()`"),
+        ),
+        _ => (
+            "this source and the first".into(),
+            "their `len()`s equal".into(),
+        ),
+    };
+    let requires = write.map_or_else(String::new, |(atom, function)| {
+        format!("write `requires {atom}` on {function} so its callers establish it, ")
+    });
+    let bind = match l.named {
+        true => "",
+        false => "bind a source that is no local or field with `let` and ",
+    };
+    let remedy = match l.arrays {
+        true => "give both arrays one length".to_string(),
+        false => format!(
+            "{requires}{bind}run the loop under an `if` that tests it, or put `Panic` in the row and the loop halts when they differ"
+        ),
+    };
+    format!(
+        "the lengths of {of} must be equal: a lockstep `for` reads every element of each source, and no fact here proves {equal}; {remedy}"
+    )
+}
+
+/// One function's `requires` fixes (`requires_of`) as one edit: each inserts at the same
 /// place, so applied together they would write two clauses. The first diagnostic's fix writes
 /// every distinct atom; each later one's becomes a suggestion, applied by the first. Once one
 /// atom is written, each diagnostic left extends that clause with its own.
@@ -325,7 +395,7 @@ fn one_requires<'d>(
     sm: &SourceMap,
     out: Vec<(Diagnostic, &'d Diag)>,
 ) -> Vec<(Diagnostic, &'d Diag)> {
-    let decls: Vec<_> = out.iter().map(|(_, c)| c.fact_decl(sm)).collect();
+    let decls: Vec<_> = out.iter().map(|(_, c)| requires_of(sm, c)).collect();
     let mut atoms: HashMap<Location, Vec<&str>> = HashMap::new();
     for (at, atom, ..) in decls.iter().flatten() {
         let v = atoms.entry(location(sm, *at)).or_default();
@@ -481,10 +551,12 @@ fn located<'k>(at: &Location, fields: impl IntoIterator<Item = (&'k str, Json)>)
     Json::obj(std::iter::once(("location", at.json())).chain(fields))
 }
 
-/// Where `span` renders, resolved through origins as `SourceMap::range` resolves it. A span
-/// with no position (`Span::default()`: the program as a whole, as for a missing `main`) is
-/// line 1 of the file the user gave.
+/// Where `span` renders, resolved through origins as `SourceMap::range` resolves it, a generated
+/// read of a lockstep source at that source (`SourceMap::shown_span`). A span with no position
+/// (`Span::default()`: the program as a whole, as for a missing `main`) is line 1 of the file the
+/// user gave.
 fn location(sm: &SourceMap, span: Span) -> Location {
+    let span = sm.shown_span(span);
     if span == Span::default() {
         let file = match sm.surface() {
             true => FileId::ENTRY,
@@ -619,7 +691,16 @@ fn edit_fix(sm: &SourceMap, f: &EditFix) -> Fix {
 }
 
 fn check(sm: &SourceMap, prog: &Program, names: Option<&Names>, d: &Diag) -> Diagnostic {
-    let mut out = bare(sm, Code::Check(d.rule), d.span, &d.message(sm));
+    let unequal = unequal(sm, d);
+    let requires = requires_of(sm, d);
+    let message = match unequal {
+        Some(l) => {
+            let write = requires.as_ref().map(|(_, a, f, ..)| (&**a, &**f));
+            unequal_message(sm, l, write)
+        }
+        None => d.message(sm),
+    };
+    let mut out = bare(sm, Code::Check(d.rule), d.span, &message);
     out.notes = (d.notes.iter())
         .map(|n| Note {
             location: location(sm, n.span),
@@ -771,7 +852,7 @@ fn check(sm: &SourceMap, prog: &Program, names: Option<&Names>, d: &Diag) -> Dia
     // (decision 12742), which moves the obligation to the function's callers. On a call cycle
     // it may leave a recursive call unproved, so it is a suggestion there; one function's
     // several are merged (`one_requires`).
-    if let Some((at, atom, function, extend, recursive)) = d.fact_decl(sm) {
+    if let Some((at, atom, function, extend, recursive)) = requires {
         out.fixes.push(Fix {
             class: match recursive {
                 true => FixClass::Suggestion,
@@ -785,7 +866,9 @@ fn check(sm: &SourceMap, prog: &Program, names: Option<&Names>, d: &Diag) -> Dia
         });
     }
     // The rewrite the message names (`Diag::rewrite`), which preserves behaviour.
-    if let Some((title, edits, machine)) = d.rewrite(sm) {
+    if unequal.is_none()
+        && let Some((title, edits, machine)) = d.rewrite(sm)
+    {
         out.fixes.push(Fix {
             class: match machine {
                 true => FixClass::MachineApplicable,

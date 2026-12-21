@@ -15,6 +15,7 @@ impl<'s> Builder<'s> {
     }
 
     pub(super) fn block(&self, n: &Node) -> Block {
+        let mut scopes = Vec::new();
         let mut stmts = Vec::new();
         let mut tail = None;
         for ch in n.child_nodes() {
@@ -59,6 +60,7 @@ impl<'s> Builder<'s> {
                         },
                     });
                 }
+                SyntaxKind::StmtWith => scopes.push((ch, std::mem::take(&mut stmts))),
                 SyntaxKind::StmtExpr => {
                     let e_node = ch.child_nodes().next().unwrap();
                     stmts.push(Stmt::Expr(self.expr(e_node)));
@@ -74,11 +76,46 @@ impl<'s> Builder<'s> {
             .find(|t| t.kind == TokenKind::Sym(Sym::RBrace))
             .map(|t| t.span(self.file))
             .unwrap_or_else(|| n.span(self.file));
-        Block {
+        // Fold inside out so no suffix is cloned or walked twice.
+        let span = n.span(self.file);
+        let mut body = Block {
             stmts,
             tail,
-            span: n.span(self.file),
+            span,
             end,
+        };
+        for (head, prefix) in scopes.into_iter().rev() {
+            body.span.lo = head.hi;
+            let scope = Expr {
+                kind: self.with_body(head, body),
+                span: Span {
+                    lo: head.lo,
+                    ..span
+                },
+            };
+            body = Block {
+                stmts: prefix,
+                tail: Some(Box::new(scope)),
+                span,
+                end,
+            };
+        }
+        body
+    }
+
+    fn with_body(&self, n: &Node, body: Block) -> ExprKind {
+        let has_eq = n.tokens().any(|t| t.kind == TokenKind::Sym(Sym::Assign));
+        let mut target = self.ident_toks(n);
+        let binder = has_eq.then(|| target.remove(0));
+        ExprKind::With {
+            binder,
+            target,
+            targs: self.targs_in(n),
+            caps: n
+                .child_node(SyntaxKind::CapArgs)
+                .map(|ca| self.cap_args(ca)),
+            args: n.child_node(SyntaxKind::Args).map(|a| self.args(a)),
+            body,
         }
     }
 
@@ -343,6 +380,8 @@ impl<'s> Builder<'s> {
                 let inclusive = n.tokens().any(|t| t.kind == TokenKind::Sym(Sym::DotDotEq));
                 ExprKind::Range { lo, hi, inclusive }
             }
+            SyntaxKind::ExprBinary if super::chain::is_chain(n) => return self.chain(n),
+            SyntaxKind::ExprIn => return self.membership(n),
             SyntaxKind::ExprBinary => {
                 let mut exprs = n.child_nodes().map(|c| self.expr(c));
                 let lhs = exprs.next().unwrap();
@@ -446,11 +485,26 @@ impl<'s> Builder<'s> {
                             form: MatchForm::IfLet,
                         }
                     }
-                    _ => ExprKind::If {
-                        cond: Box::new(self.expr(cond)),
-                        then,
-                        els: els.map(Box::new),
-                    },
+                    _ => {
+                        let mut cond = self.expr(cond);
+                        let lets = super::chain::hoist(&mut cond);
+                        let kind = ExprKind::If {
+                            cond: Box::new(cond),
+                            then,
+                            els: els.map(Box::new),
+                        };
+                        if lets.is_empty() {
+                            kind
+                        } else {
+                            // `if { lets; c } …` is `{ lets; if c … }` (chain.rs `hoist`).
+                            ExprKind::Block(Block {
+                                stmts: lets,
+                                tail: Some(Box::new(Expr { kind, span })),
+                                span,
+                                end: super::chain::span_end(span),
+                            })
+                        }
+                    }
                 }
             }
             SyntaxKind::ExprMatch => {
@@ -502,6 +556,9 @@ impl<'s> Builder<'s> {
                         body,
                     },
                 }
+            }
+            SyntaxKind::ExprFor if n.tokens().any(|t| t.kind == TokenKind::Sym(Sym::Comma)) => {
+                self.for_zip(n)
             }
             SyntaxKind::ExprFor => {
                 let label = self.label_in(n);
@@ -618,26 +675,7 @@ impl<'s> Builder<'s> {
                 ExprKind::Within(bound, self.block_in(n))
             }
             SyntaxKind::ExprUnsafe => ExprKind::Unsafe(self.block_in(n)),
-            SyntaxKind::ExprWith => {
-                let has_eq = n.tokens().any(|t| t.kind == TokenKind::Sym(Sym::Assign));
-                let mut idents = self.ident_toks(n);
-                let binder = if has_eq { Some(idents.remove(0)) } else { None };
-                let target = idents;
-                let targs = self.targs_in(n);
-                let caps = n
-                    .child_node(SyntaxKind::CapArgs)
-                    .map(|ca| self.cap_args(ca));
-                let args = n.child_node(SyntaxKind::Args).map(|a| self.args(a));
-                let body = self.block_in(n);
-                ExprKind::With {
-                    binder,
-                    target,
-                    targs,
-                    caps,
-                    args,
-                    body,
-                }
-            }
+            SyntaxKind::ExprWith => self.with_body(n, self.block_in(n)),
             SyntaxKind::ExprClosure => {
                 let rparams = self.rparams_in(n);
                 let params = n
@@ -784,6 +822,34 @@ impl<'s> Builder<'s> {
         }
     }
 
+    /// Commas inside a pattern or source belong to its own node.
+    fn for_zip(&self, n: &Node) -> ExprKind {
+        let clauses = n.children.split(|c| matches!(c, Child::Token(t) if t.kind == TokenKind::Sym(Sym::Comma)))
+            .map(|part| {
+                let pattern = part.iter().find_map(|c| match c {
+                    Child::Token(t) if t.kind == TokenKind::Ident => Some(Pattern::Binder(self.ident_tok(t))),
+                    Child::Node(p) if p.kind == SyntaxKind::Pattern => Some(self.pattern(p)),
+                    _ => None,
+                }).expect("a parsed loop binding");
+                let mut operands = part.iter().filter_map(|c| match c {
+                    Child::Node(e) if !matches!(e.kind, SyntaxKind::Pattern | SyntaxKind::Block | SyntaxKind::Skipped) => Some(Box::new(self.expr(e))),
+                    _ => None,
+                });
+                let lo = operands.next().expect("a parsed loop source");
+                let source = if part.iter().any(|c| matches!(c, Child::Token(t) if matches!(t.kind, TokenKind::Sym(Sym::DotDot | Sym::DotDotEq)))) {
+                    ZipSource::Range { lo, hi: operands.next() }
+                } else {
+                    ZipSource::Items(lo)
+                };
+                ZipClause { pattern, source }
+            }).collect();
+        ExprKind::ForZip {
+            label: self.label_in(n),
+            clauses,
+            body: self.block_in(n),
+        }
+    }
+
     fn cap_args(&self, n: &Node) -> Vec<CapArg> {
         n.child_nodes_of(SyntaxKind::CapArg)
             .map(|c| self.cap_arg(c))
@@ -896,7 +962,7 @@ impl<'s> Builder<'s> {
 
     pub(super) fn pattern(&self, n: &Node) -> Pattern {
         if let Some(rest) = n.child_node(SyntaxKind::PatRest) {
-            return Pattern::Rest(None, rest.span(self.file));
+            return Self::rest_pattern(None, rest, rest.span(self.file));
         }
         let mut alts: Vec<Pattern> = n
             .child_nodes_of(SyntaxKind::PatternAlt)
@@ -906,6 +972,23 @@ impl<'s> Builder<'s> {
             alts.pop().unwrap()
         } else {
             Pattern::Or(alts, n.span(self.file))
+        }
+    }
+
+    /// An array pattern's `..` (`rest`), bound by `binder`: a segment of `n` elements when it
+    /// writes `[n]`, else the rest.
+    fn rest_pattern(binder: Option<Ident>, rest: &Node, span: Span) -> Pattern {
+        let width = rest.tokens().find_map(|t| match t.kind {
+            TokenKind::Int(n, _) => Some(n),
+            _ => None,
+        });
+        match width {
+            Some(width) => Pattern::Segment {
+                binder,
+                width,
+                span,
+            },
+            None => Pattern::Rest(binder, span),
         }
     }
 
@@ -986,9 +1069,9 @@ impl<'s> Builder<'s> {
             }
             return Pattern::Array(parts, span);
         }
-        // `x @ ..`, an array pattern's rest bound (`array_elem`).
-        if n.child_node(SyntaxKind::PatRest).is_some() {
-            return Pattern::Rest(Some(self.first_ident(n)), span);
+        // `x @ ..` or `x @ ..[n]`, an array pattern's rest or segment bound (`array_elem`).
+        if let Some(rest) = n.child_node(SyntaxKind::PatRest) {
+            return Self::rest_pattern(Some(self.first_ident(n)), rest, span);
         }
         if let Some(dots) = n
             .tokens()

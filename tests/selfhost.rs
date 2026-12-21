@@ -237,6 +237,16 @@ fn grammar_edges(exe: &Path, dir: &Scratch) {
         assert_eq!(run(&first.printed), first, "reparse of {src}");
         String::from_utf8(first.printed).unwrap()
     };
+    stable(
+        "effect A { } effect X { } effect B : A { } effect C : B + X { } fn main() -> Unit { () }",
+    );
+    let forward = run(b"effect C : B { } effect B { } fn main() -> Unit { () }");
+    assert_eq!(forward.code, Some(1));
+    assert!(
+        String::from_utf8(forward.printed)
+            .unwrap()
+            .contains("`B` is not an earlier effect")
+    );
     for expr in [
         "{ longer_than_the_indentation }",
         "dyn[c] mut & |x: Int| -> Int { x }",

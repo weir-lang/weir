@@ -40,7 +40,7 @@ fn rename_resolved<'a>(sm: &SourceMap, at: Span, text: &'a str) -> Cow<'a, str> 
     }
     // The expression as written, on one line; a long one is named, not quoted.
     let quoted = (sm
-        .slice(at)
+        .slice(sm.shown_span(at))
         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")))
     .filter(|s| !s.is_empty() && s.chars().count() <= 60);
     Cow::Owned(match quoted {
@@ -73,7 +73,8 @@ fn rename_args(sm: &SourceMap, at: Span, text: &str) -> Option<String> {
         Generated::Local { .. }
         | Generated::Method { .. }
         | Generated::Callee { .. }
-        | Generated::Wrapping { .. } => None,
+        | Generated::Wrapping { .. }
+        | Generated::Lockstep(_) => None,
     })
 }
 
@@ -183,7 +184,7 @@ fn resolve_written(sm: &SourceMap, text: &str) -> Option<String> {
                 "for" | "while" | "loop" | "if" | "match" | "with" | "unsafe"
             )
         };
-        let text = (sm.slice(at))
+        let text = (sm.slice(sm.shown_span(at)))
             .map(str::trim)
             .filter(|s| !s.is_empty() && !construct(s));
         if let Some(t) = text {
@@ -363,7 +364,7 @@ fn generated_kind(word: &str) -> Option<(&'static str, &'static str)> {
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     };
     let temps = [
-        "__b", "__bc", "__ab", "__bv", "__bp", "__bo", "__bi", "__ba", "__bx",
+        "__b", "__bc", "__ab", "__bv", "__bp", "__bo", "__bi", "__ba", "__bx", "__cmp",
     ];
     Some(if numbered("__it") {
         ("the iterator of a `for` loop", "_")

@@ -14,8 +14,8 @@ use std::rc::Rc;
 
 use super::super::resolve::array_pat;
 use super::super::{
-    CHAR_DOM, Compiler, Enums, MAX_SIDE, MAX_WORK, Occ, Pat, Row, SliceStep, Tree, U8_DOM, compile,
-    exact_budget, str_written,
+    CHAR_DOM, Compiler, Enums, MAX_SEGMENTS, MAX_SIDE, MAX_WORK, Occ, Pat, Row, SliceStep, Tree,
+    U8_DOM, compile, exact_budget, str_written,
 };
 use super::{Row as CovRow, Search, coverage, erase};
 use crate::surface::lower::env::Env;
@@ -294,6 +294,7 @@ impl Univ {
                     prefix,
                     rest,
                     suffix,
+                    parts: Vec::new(),
                 }
             }
             Ty::Byte => {
@@ -1087,7 +1088,9 @@ fn at<'v>(v: &'v Val, occ: &Occ) -> &'v Val {
         Val::Seq(xs) => match SliceStep::of(i) {
             SliceStep::Elem(k) => &xs[k as usize],
             SliceStep::FromEnd(j) => &xs[xs.len() - j as usize],
-            SliceStep::Rest(..) => panic!("a rest is bound, never tested"),
+            SliceStep::Rest(..) | SliceStep::Front(..) | SliceStep::Back(..) => {
+                panic!("a view is bound, never tested")
+            }
         },
         _ => panic!("no field {i} in {v:?}"),
     })
@@ -1338,6 +1341,53 @@ fn a_match_past_its_tree_budget_is_a_chain() {
     let (whole, work) = tree(pairs(6, &[1]), usize::MAX);
     assert_eq!(tree(pairs(6, &[1]), work), (whole.clone(), work));
     assert_ne!(tree(pairs(6, &[1]), work - 1).0, whole);
+}
+
+/// A segment's view step survives its code at the bounds a pattern can write (`Front` and
+/// `Back` told apart by their counts' order), and a pattern's segments stand for at most
+/// `MAX_SEGMENTS` elements: that many make a slice pattern with the view bound, one more is
+/// refused before any `_` is made.
+#[test]
+fn segment_steps_and_bound() {
+    let m = MAX_SIDE as u32;
+    for step in [
+        SliceStep::Front(0, 1),
+        SliceStep::Front(m - 1, m),
+        SliceStep::Back(1, 0),
+        SliceStep::Back(m, m - 1),
+        SliceStep::Back(m, 0),
+        SliceStep::Rest(m, m),
+        SliceStep::FromEnd(1),
+        SliceStep::Elem(m),
+    ] {
+        assert_eq!(SliceStep::of(step.code()), step);
+    }
+    let mut env = Env::new(&Program::default());
+    let seg = |width: u64| ast::Pattern::Segment {
+        binder: Some(ident("s")),
+        width,
+        span: Span::default(),
+    };
+    let rest = ast::Pattern::Rest(None, Span::default());
+    for (n, refused) in [(MAX_SEGMENTS, false), (MAX_SEGMENTS + 1, true)] {
+        let parts = [
+            ast::Pattern::Wildcard(Span::default()),
+            rest.clone(),
+            seg(n),
+        ];
+        let mut errors = Vec::new();
+        let pat = array_pat(&mut env, (&parts, Span::default()), None, None, &mut errors);
+        assert_eq!(errors.is_empty(), !refused, "{n} elements: {errors:?}");
+        if refused {
+            continue;
+        }
+        let Pat::Slice { suffix, parts, .. } = pat else {
+            panic!("a slice pattern: {pat:?}")
+        };
+        let n = n as u32;
+        assert_eq!(suffix.len() as u32, n);
+        assert_eq!(parts, vec![(ident("s"), SliceStep::Back(n, 0))]);
+    }
 }
 
 /// A slice pattern writes at most `MAX_SIDE` elements on one side of its `..`, as many as a

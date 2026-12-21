@@ -395,7 +395,7 @@ def methods(t, signed, bits, u):
             f"isqrt(self) -> {t} {panic} ensures result >= 0, result <= self",
             f"""        if self < 0 {{ Panic.panic("argument of integer square root cannot be negative") }};
         let r = isqrt64({wide}).wrap::<{t}>();
-        if 0 <= r && r <= self {{ r }} else {{ 0 }}""",
+        if 0 <= r <= self {{ r }} else {{ 0 }}""",
         )
         m(
             "The integer square root, or `None` when `self` is negative. O(1).",

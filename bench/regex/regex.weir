@@ -83,36 +83,33 @@ fn main() -> ExitCode with Sys, Env, Alloc, Stdout, Stderr {
     if n == 0 { return fail("n is not a positive number") };
     let Some(pp) = arg(2) else { return fail("no pattern file") };
     let Some(hp) = arg(3) else { return fail("no haystack file") };
-    with Blocking {
-        let Ok(d) = cwd() else { return fail("cannot open the working directory") };
-        let Ok(pat) = d.read_all(pp.as_bytes()) else { return fail("cannot read the pattern") };
-        let Ok(hay) = d.read_all(hp.as_bytes()) else { return fail("cannot read the haystack") };
-        let Ok(re) = Regex::new(pat.as_bytes()) else {
-            return fail("the pattern does not compile")
+    with Blocking;
+    let Ok(d) = cwd() else { return fail("cannot open the working directory") };
+    let Ok(pat) = d.read_all(pp.as_bytes()) else { return fail("cannot read the pattern") };
+    let Ok(hay) = d.read_all(hp.as_bytes()) else { return fail("cannot read the haystack") };
+    let Ok(re) = Regex::new(pat.as_bytes()) else { return fail("the pattern does not compile") };
+    let cache = re.cache();
+    let locs: CaptureLocations = re.capture_locations();
+    let first: usize = 0;
+    for k in 0..n {
+        let c = match m {
+            Count => count(&re, &mut cache, hay.as_bytes()),
+            CountSpans => count_spans(&re, &mut cache, hay.as_bytes()),
+            Grep => grep(&re, &mut cache, hay.as_bytes()),
+            GrepCaptures => grep_captures(&re, &mut cache, &mut locs, hay.as_bytes()),
+            Compile => {
+                let Ok(fresh) = Regex::new(pat.as_bytes()) else {
+                    return fail("the pattern does not compile")
+                };
+                count(&fresh, &mut fresh.cache(), hay.as_bytes())
+            },
         };
-        let cache = re.cache();
-        let locs: CaptureLocations = re.capture_locations();
-        let first: usize = 0;
-        for k in 0..n {
-            let c = match m {
-                Count => count(&re, &mut cache, hay.as_bytes()),
-                CountSpans => count_spans(&re, &mut cache, hay.as_bytes()),
-                Grep => grep(&re, &mut cache, hay.as_bytes()),
-                GrepCaptures => grep_captures(&re, &mut cache, &mut locs, hay.as_bytes()),
-                Compile => {
-                    let Ok(fresh) = Regex::new(pat.as_bytes()) else {
-                        return fail("the pattern does not compile")
-                    };
-                    count(&fresh, &mut fresh.cache(), hay.as_bytes())
-                },
-            };
-            if k == 0 {
-                first = c
-            } else if c != first {
-                return fail("two rounds counted differently")
-            };
-        }
-        println(f"count {first}");
-        ExitCode::SUCCESS
+        if k == 0 {
+            first = c
+        } else if c != first {
+            return fail("two rounds counted differently")
+        };
     }
+    println(f"count {first}");
+    ExitCode::SUCCESS
 }

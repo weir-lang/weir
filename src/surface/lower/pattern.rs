@@ -47,12 +47,14 @@ pub(super) enum Pat {
     },
     /// A slice pattern over a view (`&[T]`, `&[u8]`): exactly the elements `prefix` when `rest`
     /// is `None`; else `prefix`, any number of elements (bound as a view by the rest's binder,
-    /// when it has one), then `suffix`.
+    /// when it has one), then `suffix`. `parts` binds the segments (`x @ ..[n]`), each its
+    /// elements `_` in `prefix` or `suffix`, by the step to its view (`Front` or `Back`).
     Slice {
         span: Span,
         prefix: Vec<Rc<Pat>>,
         rest: Option<Option<Ident>>,
         suffix: Vec<Rc<Pat>>,
+        parts: Vec<(Ident, SliceStep)>,
     },
     /// An integer interval `lo..=hi`, one value for a literal; `dom` is the values of the
     /// position's type, when known.
@@ -127,7 +129,7 @@ pub(super) fn str_written(value: &[u8], bytes: bool) -> String {
 pub(super) type Occ = Vec<u32>;
 
 /// A step from a slice to a part of it (`Tree::Slice`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum SliceStep {
     /// Element `i` from the start.
     Elem(u32),
@@ -135,30 +137,53 @@ pub(super) enum SliceStep {
     FromEnd(u32),
     /// The view of the elements after the first `k` and before the last `m`.
     Rest(u32, u32),
+    /// A segment's view, of the elements from `lo` to `hi` from the start, `lo < hi`.
+    Front(u32, u32),
+    /// A segment's view, of the elements from `len - j` to `len - e`, `j > e`.
+    Back(u32, u32),
 }
 
+const PART: u32 = 1 << 30;
 const FROM_END: u32 = 2 << 30;
 const REST: u32 = 3 << 30;
 
-/// The most elements a slice pattern writes on one side of its rest: `SliceStep::Rest` holds
-/// both counts in one step.
+/// The most elements a slice pattern writes on one side of its rest, a segment's elements
+/// included: `SliceStep::Rest`, `Front` and `Back` each hold two such counts in one step.
 pub(super) const MAX_SIDE: usize = (1 << 15) - 1;
 
+/// The most elements a slice pattern's segments (`x @ ..[n]`) stand for together. Each is a
+/// `_` to coverage and the tree, whose cost grows with the square of a pattern's elements
+/// times the arms beside it; a count costs a few bytes where the `_`s it replaces cost three
+/// each, so the count is bounded: 2,000 arms beside `[x @ ..[256], ..]` take 19.5 s in a
+/// debug build, beside `..[1024]` 225 s.
+pub(super) const MAX_SEGMENTS: u64 = 256;
+
 impl SliceStep {
+    /// The step's code in an `Occ`. `Front` and `Back` share a tag, told apart by the order of
+    /// their two counts, which a segment of at least one element makes unequal.
     pub(super) fn code(self) -> u32 {
         match self {
             SliceStep::Elem(i) => i,
             SliceStep::FromEnd(j) => FROM_END | j,
             SliceStep::Rest(k, m) => REST | k << 15 | m,
+            SliceStep::Front(a, b) | SliceStep::Back(a, b) => PART | a << 15 | b,
         }
     }
 
     pub(super) fn of(code: u32) -> SliceStep {
+        let (a, b) = ((code >> 15) & MAX_SIDE as u32, code & MAX_SIDE as u32);
         match code >> 30 {
-            3 => SliceStep::Rest((code >> 15) & MAX_SIDE as u32, code & MAX_SIDE as u32),
+            3 => SliceStep::Rest(a, b),
             2 => SliceStep::FromEnd(code & !FROM_END),
+            1 if a < b => SliceStep::Front(a, b),
+            1 => SliceStep::Back(a, b),
             _ => SliceStep::Elem(code),
         }
+    }
+
+    /// Whether the step reaches one element, not a view.
+    pub(super) fn is_elem(self) -> bool {
+        matches!(self, SliceStep::Elem(_) | SliceStep::FromEnd(_))
     }
 }
 
@@ -198,6 +223,7 @@ pub(super) struct SliceCell {
     prefix: Vec<Rc<Pat>>,
     rest: Option<Option<Ident>>,
     suffix: Vec<Rc<Pat>>,
+    parts: Vec<(Ident, SliceStep)>,
 }
 
 /// The values of `u8`, the elements of a byte view.
@@ -211,11 +237,13 @@ pub(super) fn slice_cell(p: &Pat, byte: &mut dyn FnMut(u8, Span) -> Rc<Pat>) -> 
             prefix,
             rest,
             suffix,
+            parts,
             ..
         } => Some(SliceCell {
             prefix: prefix.clone(),
             rest: rest.clone(),
             suffix: suffix.clone(),
+            parts: parts.clone(),
         }),
         Pat::Str {
             value,
@@ -225,6 +253,7 @@ pub(super) fn slice_cell(p: &Pat, byte: &mut dyn FnMut(u8, Span) -> Rc<Pat>) -> 
             prefix: value.iter().map(|b| byte(*b, *span)).collect(),
             rest: None,
             suffix: Vec::new(),
+            parts: Vec::new(),
         }),
         _ => None,
     }
@@ -259,11 +288,14 @@ impl SliceCell {
         Some(out)
     }
 
-    /// The rest's binder, if it has one, and the step to the view it binds.
-    pub(super) fn rest_bind(&self) -> Option<(Ident, u32)> {
-        let b = self.rest.clone()??;
+    /// The binders of views, each with the step to the view it binds: the segments', then
+    /// the rest's, if it has one.
+    pub(super) fn view_binds(&self) -> impl Iterator<Item = (Ident, u32)> + '_ {
         let (k, m) = (self.prefix.len() as u32, self.suffix.len() as u32);
-        Some((b, SliceStep::Rest(k, m).code()))
+        let rest = self.rest.clone().flatten();
+        (self.parts.iter())
+            .map(|(b, step)| (b.clone(), step.code()))
+            .chain(rest.map(|b| (b, SliceStep::Rest(k, m).code())))
     }
 }
 
@@ -525,6 +557,7 @@ pub(super) fn binds(p: &Pat) -> bool {
             rest: Some(Some(_)),
             ..
         } => true,
+        Pat::Slice { parts, .. } if !parts.is_empty() => true,
         Pat::Int { .. } | Pat::Char { .. } | Pat::Bool(..) | Pat::Str { .. } => false,
         Pat::Ctor { args, .. } | Pat::Struct { args, .. } | Pat::Array { args, .. } => {
             args.iter().any(|a| binds(a))
@@ -1179,6 +1212,11 @@ impl Compiler<'_> {
         let cells: Vec<&SliceCell> = kept.iter().filter_map(|(_, cell)| cell.as_ref()).collect();
         let split = split_lengths(&cells);
         let class = |this: &mut Self, len: SliceLen| {
+            // Past the limit, `compile` answers `Fail` at once: the class's rows, as many cells
+            // as its arity a row, are not made (a segment `..[n]` writes `n` in a few bytes).
+            if this.work > this.limit {
+                return Tree::Fail;
+            }
             let mut srows = Vec::new();
             for (r, cell) in &kept {
                 let row = match cell {
@@ -1188,7 +1226,7 @@ impl Compiler<'_> {
                             continue;
                         };
                         let mut row = replace(r, c, &elems, occ);
-                        if let Some((name, step)) = cell.rest_bind() {
+                        for (name, step) in cell.view_binds() {
                             let mut at = occ.clone();
                             at.push(step);
                             row.binds = Some(Rc::new(Binds {

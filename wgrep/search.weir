@@ -69,7 +69,7 @@ fn search(
                 // so its line is the one around that end, the first line with a match, and the
                 // search need not run back for where the match starts.
                 let Some(at) = re.shortest_match_at(cache, text, pos) else { break };
-                if lines_end <= at || at < pos || n < at { break };
+                if lines_end <= at || !(pos <= at <= n) { break };
                 let start = match rfind_byte(&text[pos..at], b'\n') {
                     Some(i) => pos +% i +% 1,
                     None => pos,
@@ -78,7 +78,7 @@ fn search(
             },
             EachLine => {
                 let end = find(text, pos, b'\n');
-                if end < pos || n < end { break };
+                if !(pos <= end <= n) { break };
                 if !re.is_match(cache, &text[pos..end]) {
                     pos = end +% 1;
                     continue
@@ -86,7 +86,7 @@ fn search(
                 (pos, end)
             },
         };
-        if end < start || n < end || start < numbered_to { break };
+        if !(numbered_to <= start <= end <= n) { break };
         matched +%= 1;
         match c.show {
             Lines => put_line(out, c, path, 0, &text[start..end]),
@@ -177,12 +177,12 @@ fn matching_lines(
         let end = match reach {
             Blocks => {
                 let Some(at) = re.shortest_match_at(cache, text, pos) else { break };
-                if lines_end <= at || at < pos || n < at { break };
+                if lines_end <= at || !(pos <= at <= n) { break };
                 find(text, at, b'\n')
             },
             EachLine => {
                 let end = find(text, pos, b'\n');
-                if end < pos || n < end { break };
+                if !(pos <= end <= n) { break };
                 if !re.is_match(cache, &text[pos..end]) {
                     pos = end +% 1;
                     continue
@@ -260,7 +260,7 @@ fn search_cut(
                     return (matched +% k, nul)
                 };
                 let Some(at) = cut.shortest_match_at(re, cache, block, pos) else { break };
-                if at < pos || n < at { break };
+                if !(pos <= at <= n) { break };
                 // A match at the cut text's end after its last `\n` is on no line (`search`'s
                 // `lines_end`), but where a named file's NUL ends that empty line.
                 if (at == 0 || block[at - 1] == b'\n') && (at == n || block[at] == 0) {
@@ -282,7 +282,7 @@ fn search_cut(
             },
             EachLine => {
                 let end = find2(block, pos, b'\n', 0);
-                if end < pos || n < end { break };
+                if !(pos <= end <= n) { break };
                 if named && end < n && block[end] == 0 {
                     matched +%= nul_line(re, cache, &block[pos..end]);
                     pos = end;
@@ -302,7 +302,7 @@ fn search_cut(
                 (pos, end)
             },
         };
-        if end < start || n < end || start < numbered_to { break };
+        if !(numbered_to <= start <= end <= n) { break };
         matched +%= 1;
         match c.show {
             Lines => put_line(out, c, path, 0, &block[start..end]),
@@ -458,7 +458,7 @@ fn scan(
 
 // `b[lo..hi]` where it is a part of `b`.
 fn piece(b: &[u8], lo: usize, hi: usize) -> &[u8] {
-    if lo <= hi && hi <= b.len() { &b[lo..hi] } else { &b[0..0] }
+    if lo <= hi <= b.len() { &b[lo..hi] } else { &b[0..0] }
 }
 
 // The mapping of the file `name` of `dir` when it is the file `f` is open on, else `None`: the
@@ -828,14 +828,13 @@ fn expect_output(
     show: Show,
     want: &[u8],
 ) with Alloc, Loopback, Panic, Free, Stdout {
-    with MemFs(slots()) {
-        let d = root().expect("no root");
-        d.write_all(b"bin", text).expect("cannot write bin");
-        let (c, re, s) = tiny(pattern, map_least);
-        c.show = show;
-        let _ = s.search_file(&c, &re, &d, b"bin", b"bin", met).expect("cannot search");
-        assert_eq(debug_str(&s.out[..]), debug_str(want))
-    }
+    with MemFs(slots());
+    let d = root().expect("no root");
+    d.write_all(b"bin", text).expect("cannot write bin");
+    let (c, re, s) = tiny(pattern, map_least);
+    c.show = show;
+    let _ = s.search_file(&c, &re, &d, b"bin", b"bin", met).expect("cannot search");
+    assert_eq(debug_str(&s.out[..]), debug_str(want))
 }
 
 // Checks that `expect_output` prints `lines`, then, where `at` is not empty, ripgrep's words
@@ -945,30 +944,29 @@ fn a_named_binary_file_is_counted_and_listed() with Alloc, Loopback, Panic, Free
 // root, as a walk searches each file of a directory it opened, beside a text file: met as `met`
 // says, the rest of a read file mapped once `map_least` bytes are searched.
 fn expect_binary_cut(met: Met, map_least: usize) with Alloc, Loopback, Panic, Free, Stdout {
-    with MemFs(slots()) {
-        let top = root().expect("no root");
-        // The simulated tree outlives the `with`, so a later call finds `sub` made.
-        let _ = top.mkdir(b"sub");
-        let d = top.open_dir(b"sub").expect("cannot open sub");
-        d.write_all(b"bin", b"one\ntwo\n\x00two\n").expect("cannot write bin");
-        d.write_all(b"txt", b"one\ntwo\n").expect("cannot write txt");
-        let (c, re, s) = tiny(b"two", map_least);
-        let searched = |s: &mut Searcher, c: &Config, name: &[u8]| -> Bool {
-            s.search_file(c, &re, &d, name, name, met).expect("cannot search")
-        };
-        let (lines, count, counted): (&[u8], &[u8], Bool) = match met {
-            Walk => (b"bin:two\nbin: WARNING: stopped searching binary file after match (found \"\\0\" byte around offset 8)\ntxt:two\n", b"txt:1\n", false),
-            Argument(_) => (b"bin:two\nbin: binary file matches (found \"\\0\" byte around offset 8)\ntxt:two\n", b"bin:2\ntxt:1\n", true),
-        };
-        assert_eq(searched(&mut s, &c, b"bin"), true);
-        assert_eq(searched(&mut s, &c, b"txt"), true);
-        assert_eq(debug_str(&s.out[..]), debug_str(lines));
-        c.show = Count;
-        s.out.clear();
-        assert_eq(searched(&mut s, &c, b"bin"), counted);
-        assert_eq(searched(&mut s, &c, b"txt"), true);
-        assert_eq(debug_str(&s.out[..]), debug_str(count))
-    }
+    with MemFs(slots());
+    let top = root().expect("no root");
+    // The simulated tree outlives the `with`, so a later call finds `sub` made.
+    let _ = top.mkdir(b"sub");
+    let d = top.open_dir(b"sub").expect("cannot open sub");
+    d.write_all(b"bin", b"one\ntwo\n\x00two\n").expect("cannot write bin");
+    d.write_all(b"txt", b"one\ntwo\n").expect("cannot write txt");
+    let (c, re, s) = tiny(b"two", map_least);
+    let searched = |s: &mut Searcher, c: &Config, name: &[u8]| -> Bool {
+        s.search_file(c, &re, &d, name, name, met).expect("cannot search")
+    };
+    let (lines, count, counted): (&[u8], &[u8], Bool) = match met {
+        Walk => (b"bin:two\nbin: WARNING: stopped searching binary file after match (found \"\\0\" byte around offset 8)\ntxt:two\n", b"txt:1\n", false),
+        Argument(_) => (b"bin:two\nbin: binary file matches (found \"\\0\" byte around offset 8)\ntxt:two\n", b"bin:2\ntxt:1\n", true),
+    };
+    assert_eq(searched(&mut s, &c, b"bin"), true);
+    assert_eq(searched(&mut s, &c, b"txt"), true);
+    assert_eq(debug_str(&s.out[..]), debug_str(lines));
+    c.show = Count;
+    s.out.clear();
+    assert_eq(searched(&mut s, &c, b"bin"), counted);
+    assert_eq(searched(&mut s, &c, b"txt"), true);
+    assert_eq(debug_str(&s.out[..]), debug_str(count))
 }
 
 #[test]
@@ -1222,9 +1220,8 @@ fn expect_changed_at_map(
         d.write_all(b"f", OLD).expect("cannot write f");
         d.write_all(at, now).expect("cannot write the changed file");
         let maps = atomic(0usize);
-        with ChangedAtMap(change, &maps) {
-            s.search_file(&c, &re, &d, b"f", b"f", Argument(reading)).expect("cannot search")
-        };
+        with ChangedAtMap(change, &maps);
+        s.search_file(&c, &re, &d, b"f", b"f", Argument(reading)).expect("cannot search");
     };
     assert_eq(debug_str(&s.out[..]), debug_str(want))
 }

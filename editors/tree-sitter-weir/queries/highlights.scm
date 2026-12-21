@@ -62,6 +62,9 @@
 (with_expression handler: (identifier) @type (#match? @type "^[A-Z]"))
 (with_expression handler: (scoped_identifier name: (identifier) @type))
 (with_expression handler: (generic_function function: (identifier) @type))
+(with_declaration handler: (identifier) @type (#match? @type "^[A-Z]"))
+(with_declaration handler: (scoped_identifier name: (identifier) @type))
+(with_declaration handler: (generic_function function: (identifier) @type))
 
 ; ---------------------------------------------------------------- definitions and calls
 
@@ -203,6 +206,8 @@
   "for"
   "in"
 ] @keyword.control.repeat
+
+(membership_expression "in" @keyword.operator)
 
 [
   "return"

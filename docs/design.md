@@ -101,7 +101,7 @@ fn render(gain: Int, out: &mut [Int]) within realtime {
 }
 ```
 
-`parse` may allocate and throw a `ParseError`; `render` runs within `realtime`, a limit on what its body and every capability it is handed may do (§7). `checksum`'s empty row is checked, not assumed: it cannot allocate, free, block, suspend or panic. Trapping arithmetic and an unproved index perform `panic` (systems.md §2, R-PanicSite), so its body wraps (`+%`) and indexes only under the loop's bound: a slice's length is a fact term, so `buf[i]` under `for i in 0..buf.len()` is proved and performs nothing, as it is over a `Buf` (R-EntryFact; decisions 15, 45), while `for b in buf` is `S-Cap` (a `&[u8]` is not an iterator). Panic-free rows suit iterator-style bodies: on ten real kernels, most functions that index keep `panic` (research/facts-spike.md). Corpus: A-int-wrap-sum.
+`parse` may allocate and throw a `ParseError`; `render` runs within `realtime`, a limit on what its body and every capability it is handed may do (§7). `checksum`'s empty row is checked, not assumed: it cannot allocate, free, block, suspend or panic. Trapping arithmetic and an unproved index perform `panic` (systems.md §2, R-PanicSite), so its body wraps (`+%`) and indexes only under the loop's bound: a slice's length is a fact term, so `buf[i]` under `for i in 0..buf.len()` is proved and performs nothing, as it is over a `Buf` (R-EntryFact; decisions 15, 45), and `for b in buf` borrows each byte under that same bound without an iterator. Panic-free rows suit iterator-style bodies: on ten real kernels, most functions that index keep `panic` (research/facts-spike.md). Corpus: A-int-wrap-sum.
 
 ### 1.2 Scratch arena, result in the caller's region
 
@@ -284,6 +284,8 @@ with StderrLogger { work() }               // `with lg = StderrLogger { … }` n
 ```
 
 Installing a handler creates a **capability**: a second-class, `copy`, lexically scoped token `Cap<E>`. Operations bind to the innermost handler visible *where the call is written*, which rules out accidental handling (the abstraction guarantees of Helium and Effekt).
+
+The surface statement `with H;` **[from Koka]** puts the rest of the block under `H`. It keeps a stack of policies at the same indentation as the work they govern. A handler whose `finally` must run before that work is over uses braces instead. Both forms have a lexical end; neither puts a handler value into a local.
 
 A capability is **not** an `&mut` borrow of the handler:
 - **Evidence** (the token) can be held by many closures and callees at once. A `map` whose callback and body both allocate uses the same `alloc` token twice (corpus A-cap-1).

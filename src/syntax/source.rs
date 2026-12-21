@@ -260,6 +260,25 @@ pub enum Generated {
     /// The `wrapping { … }` block at span `at`, inside which the surface's `+`, `-` and `*`
     /// wrap.
     Wrapping { at: Span },
+    /// The reads of a later source of a lockstep `for`.
+    Lockstep(Box<Lockstep>),
+}
+
+/// A later source of a lockstep `for`, whose length must equal the first's (surface.md §5): what
+/// elaboration generated to read it, and the two sources.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lockstep {
+    /// The span of each call generated to read the source or prove its length: its whole clause
+    /// `y in b`, which no expression of the program has.
+    pub site: Span,
+    /// The source as written, `b`, which messages about `site` show.
+    pub source: Span,
+    /// The places the first source and this one iterate, each where `.len()` may follow it.
+    pub places: [Option<Span>; 2],
+    /// Whether both are locals or fields, whose lengths a test before the loop names.
+    pub named: bool,
+    /// Whether both are arrays, whose lengths no test changes.
+    pub arrays: bool,
 }
 
 impl SourceMap {
@@ -424,6 +443,18 @@ impl SourceMap {
             Generated::Callee { at: call, callee } if self.same(*call, at) => Some(callee.as_str()),
             _ => None,
         })
+    }
+    /// The lockstep `for` source whose generated reads are at `at` (`Generated::Lockstep`).
+    pub fn lockstep(&self, at: Span) -> Option<&Lockstep> {
+        (self.generated.get(&at.item).into_iter().flatten()).find_map(|g| match g {
+            Generated::Lockstep(l) if self.same(l.site, at) => Some(&**l),
+            _ => None,
+        })
+    }
+    /// The expression messages show for `at`: the source a generated read at `at` reads, else
+    /// `at` itself.
+    pub fn shown_span(&self, at: Span) -> Span {
+        self.lockstep(at).map_or(at, |l| l.source)
     }
     /// Whether `a` and `b` cover the same text: a span lowering recorded is file-absolute, the
     /// checker's is from its item's anchor.

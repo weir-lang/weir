@@ -9,7 +9,7 @@ use super::super::super::SRule;
 use super::super::super::read::ast::{self, Ident};
 use super::super::env::{Env, first_index, subst_for};
 use super::super::ity::{ITy, subst_ty_to_ity};
-use super::{Enums, IntDom, MAX_SIDE, Pat, PatError};
+use super::{Enums, IntDom, MAX_SEGMENTS, MAX_SIDE, Pat, PatError, SliceStep};
 use crate::surface::nav::Target;
 use crate::syntax::{IntTy, Len, Span, encode_char};
 
@@ -234,8 +234,8 @@ fn resolve_inner(
             Pat::Any(None)
         }
         ast::Pattern::Array(parts, span) => array_pat(env, (parts, *span), self_head, ty, errors),
-        ast::Pattern::Rest(..) => {
-            unreachable!("the parser makes a rest an array pattern's element")
+        ast::Pattern::Rest(..) | ast::Pattern::Segment { .. } => {
+            unreachable!("the parser makes a rest or a segment an array pattern's element")
         }
         // `()`: the one value of `()`, so it tests nothing (decision 9275); against a known
         // type other than `()` it is S-Type (decision 9440).
@@ -476,8 +476,10 @@ fn resolve_inner(
 
 /// `[p, …]` at a position of type `ty`: an array pattern at an array (a rest standing for the
 /// elements the length leaves, as Rust's does), a slice pattern at a view (`&[T]`, `&[u8]`)
-/// or with a rest where the type is not known; `S-Match` for two rests, a rest binder over an
-/// array (not in this version) and a side of a rest past `MAX_SIDE`, `S-Type` for more
+/// or with a rest or a segment binder where the type is not known; a segment `..[n]` is `n`
+/// `_`s, its binder bound to their view (`Pat::Slice`'s `parts`). `S-Match` for two rests, a
+/// rest or segment binder over an array (not in this version), a segment of no element and
+/// a side of a rest, or a pattern with a segment, past `MAX_SIDE` elements; `S-Type` for more
 /// elements than the array has.
 pub(super) fn array_pat(
     env: &mut Env,
@@ -495,25 +497,101 @@ pub(super) fn array_pat(
         errors.push((SRule::Match, parts[*second].span(), msg.to_string()));
         return Pat::Any(None);
     }
+    // The elements each side writes, a segment's counted; checked before any is made.
+    let mut segmented = false;
+    let mut count = |ps: &[ast::Pattern]| -> u64 {
+        (ps.iter())
+            .map(|p| match p {
+                ast::Pattern::Segment { width, .. } => {
+                    segmented = true;
+                    *width
+                }
+                _ => 1,
+            })
+            .fold(0u64, u64::saturating_add)
+    };
+    let sides = match rests.first() {
+        Some(&at) => [count(&parts[..at]), count(&parts[at + 1..])],
+        None => [count(parts), 0],
+    };
+    if segmented {
+        if let Some(p) =
+            (parts.iter()).find(|p| matches!(p, ast::Pattern::Segment { width: 0, .. }))
+        {
+            let msg = "a segment `..[0]` holds no element: its count is at least 1";
+            errors.push((SRule::Match, p.span(), msg.to_string()));
+            return Pat::Any(None);
+        }
+        let total = (parts.iter())
+            .filter_map(|p| match p {
+                ast::Pattern::Segment { width, .. } => Some(*width),
+                _ => None,
+            })
+            .fold(0u64, u64::saturating_add);
+        if total > MAX_SEGMENTS {
+            let msg = format!(
+                "a slice pattern's segments stand for at most {MAX_SEGMENTS} elements together, \
+                 not {total}: match the rest as a view, `[head @ ..[4], rest @ ..]`, and take it \
+                 apart in the arm"
+            );
+            errors.push((SRule::Match, span, msg));
+            return Pat::Any(None);
+        }
+        if sides.iter().any(|&s| s > MAX_SIDE as u64) {
+            let msg = format!(
+                "a slice pattern with a segment holds at most {MAX_SIDE} elements on each side \
+                 of its `..`, a segment's counted"
+            );
+            errors.push((SRule::Match, span, msg));
+            return Pat::Any(None);
+        }
+    }
     let shape = ty.map(strip_borrows);
     let elem = match shape {
         Some(ITy::Array(_, t) | ITy::Slice(t)) => Some(&**t),
         _ => None,
     };
-    let mut resolved = |ps: &[ast::Pattern]| -> Vec<Rc<Pat>> {
-        (ps.iter())
-            .map(|p| Rc::new(resolve_inner(env, p, self_head, elem, errors)))
-            .collect()
+    // Each side's elements, a segment's as `_`s, and its segments' binders with their first
+    // element's index there and their count.
+    let wild = Rc::new(Pat::Any(None));
+    let mut segments: [Vec<(Ident, u32, u32, Span)>; 2] = Default::default();
+    let mut resolved = |ps: &[ast::Pattern], side: usize| -> Vec<Rc<Pat>> {
+        let mut out = Vec::with_capacity(sides[side] as usize);
+        for p in ps {
+            match p {
+                ast::Pattern::Segment {
+                    binder,
+                    width,
+                    span,
+                } => {
+                    if let Some(b) = binder {
+                        segments[side].push((b.clone(), out.len() as u32, *width as u32, *span));
+                    }
+                    out.extend(std::iter::repeat_n(wild.clone(), *width as usize));
+                }
+                _ => out.push(Rc::new(resolve_inner(env, p, self_head, elem, errors))),
+            }
+        }
+        out
     };
     let view = matches!(shape, Some(ITy::Slice(_)));
+    let array = matches!(shape, Some(ITy::Array(..)));
     let Some(&at) = rests.first() else {
-        let args = resolved(parts);
-        return match view {
+        let args = resolved(parts, 0);
+        let [front, _] = segments;
+        if array && let Some(seg) = front.first() {
+            errors.push(segment_over_array(seg));
+            return Pat::Any(None);
+        }
+        return match view || !front.is_empty() {
             true => Pat::Slice {
                 span,
                 prefix: args,
                 rest: None,
                 suffix: Vec::new(),
+                parts: (front.into_iter())
+                    .map(|(b, lo, w, _)| (b, SliceStep::Front(lo, lo + w)))
+                    .collect(),
             },
             false => Pat::Array { span, args },
         };
@@ -521,7 +599,8 @@ pub(super) fn array_pat(
     let ast::Pattern::Rest(binder, rest_span) = &parts[at] else {
         unreachable!("a rest")
     };
-    let (prefix, suffix) = (resolved(&parts[..at]), resolved(&parts[at + 1..]));
+    let (prefix, suffix) = (resolved(&parts[..at], 0), resolved(&parts[at + 1..], 1));
+    let [front, back] = segments;
     let written = prefix.len() + suffix.len();
     match shape {
         Some(ITy::Array(Len::Lit(n), _)) => {
@@ -531,6 +610,10 @@ pub(super) fn array_pat(
                     "a pattern of at least {written} elements where an array of {n} is matched"
                 );
                 errors.push((SRule::Type, span, msg));
+                return Pat::Any(None);
+            }
+            if let Some(seg) = front.first().or(back.first()) {
+                errors.push(segment_over_array(seg));
                 return Pat::Any(None);
             }
             if let Some(b) = binder {
@@ -555,13 +638,31 @@ pub(super) fn array_pat(
             errors.push((SRule::Match, span, msg));
             Pat::Any(None)
         }
-        _ => Pat::Slice {
-            span,
-            prefix,
-            rest: Some(binder.clone()),
-            suffix,
-        },
+        _ => {
+            let s = suffix.len() as u32;
+            let front = (front.into_iter()).map(|(b, lo, w, _)| (b, SliceStep::Front(lo, lo + w)));
+            let back =
+                (back.into_iter()).map(|(b, o, w, _)| (b, SliceStep::Back(s - o, s - o - w)));
+            Pat::Slice {
+                span,
+                prefix,
+                rest: Some(binder.clone()),
+                suffix,
+                parts: front.chain(back).collect(),
+            }
+        }
     }
+}
+
+/// A segment's binder over an array, refused as a rest's is: its view is a slice's.
+fn segment_over_array((b, _, w, at): &(Ident, u32, u32, Span)) -> PatError {
+    let msg = format!(
+        "a segment binder `{b} @ ..[{w}]` over an array is not supported in this version: match \
+         a view of the array, `match &arr[..] {{ [{b} @ ..[{w}], ..] => … }}`, where it binds a \
+         slice",
+        b = b.name
+    );
+    (SRule::Match, *at, msg)
 }
 
 /// `&p` (`p` and the `&`'s span), the whole pattern when `top`: `p` at what the borrow points
@@ -674,11 +775,13 @@ fn through_borrow(p: Pat) -> Pat {
             prefix,
             rest,
             suffix,
+            parts,
         } => Pat::Slice {
             span,
             prefix: all(prefix),
             rest,
             suffix: all(suffix),
+            parts,
         },
         Pat::Or(alts) => Pat::Or(all(alts)),
         other => other,
@@ -800,10 +903,14 @@ fn check_binders(p: &Pat, seen: &mut HashSet<String>, errors: &mut Vec<PatError>
             prefix,
             rest,
             suffix,
+            parts,
             ..
         } => {
             for a in prefix {
                 check_binders(a, seen, errors);
+            }
+            for (b, _) in parts {
+                bind(b, seen, errors);
             }
             if let Some(Some(b)) = rest {
                 bind(b, seen, errors);

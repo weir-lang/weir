@@ -4597,26 +4597,20 @@ fn missing_debug_impl_names_the_derive() {
     );
 }
 
-/// S-Cap at a `for` whose header borrows a slice (`for x in &v[..]`) says to bind it or iterate
-/// the `Buf`, and prints the unfixed item type as `_`; over a struct value no `Iterator` serves,
-/// the plain message (R-surface-for-slice-header; mutants of `resolve_cap_param`'s match guard);
+/// S-Cap at `next` on a slice says to loop over it or call `iter()`, and prints the unfixed item
+/// type as `_`; at a `for` over a struct value no `Iterator` serves, the plain message (mutants
+/// of `resolve_cap_param`'s match guard);
 /// over a borrow of a struct with neither an indexed form nor an `iter(&self)`, `S-Type` naming
 /// both (S-surface-for-ref-no-iter).
 #[test]
-fn for_over_header_slice_says_to_bind_it() {
-    let src = "use std::buf::{Buf};\n\
-               fn main() -> Int with Alloc {\n    \
-                   let v: Buf<Int> = Buf::new();\n    \
-                   let t = 0;\n    \
-                   for x in &v[..] { t +%= *x }\n    \
-                   destroy v;\n    \
-                   t\n\
-               }\n";
+fn slice_as_an_iterator_says_to_make_one() {
+    let src = "fn first(s: &[Int]) { let _ = s.next(); }\n\
+               fn main() { first(&[1]) }\n";
     let (code, _, err) = run("slice.weir", src, &["check", "--format", "short"]);
     assert_eq!(code, 1, "{err}");
     assert_eq!(
         err,
-        "slice.weir:5:5: error[S-Cap]: no `std::iter::Iterator<&{self[lo..hi]} [Int], _>` capability in scope: a slice borrowed in the `for` header (`for x in &v[..]`) is no iterator; bind it first, `let s = &v[..]; for x in s`, or iterate a `Buf` whole, `for x in &v`\n"
+        "slice.weir:1:31: error[S-Cap]: no `std::iter::Iterator<&[Int], _>` capability in scope: a slice is no iterator; loop over it, `for x in s`, or make an iterator of it, `s.iter()`: `next` here is trait `Iterator`'s method, which `&[Int]` does not implement\n"
     );
     let src = "struct S { a: Int }\n\
                fn main() -> Int {\n    \
@@ -5970,6 +5964,139 @@ fn requires_fixes_compose_and_name_what_the_author_writes() {
     let (_, json, _) = run("before.weir", before, &["check", "--format", "json"]);
     let at = r#""line":3,"col":80,"end_line":3,"end_col":80"#;
     assert!(json.contains(at), "{json}");
+}
+
+/// A lockstep `for` without `Panic` whose lengths nothing proves equal is one error a source,
+/// asking for the equality, not for one of the two bounds its lowering proves; the `requires` it
+/// offers, where the checker names both lengths by parameters, makes the function check.
+#[test]
+fn unproved_lockstep_lengths_ask_for_their_equality() {
+    use weir::json::Json;
+    // Per diagnostic: its message, and its `requires` fix's class, text and `line:col`.
+    type Found = Vec<(String, Option<(String, String, (usize, usize))>)>;
+    let check = |src: &str| -> Found {
+        let (_, json, _) = run("lockstep.weir", src, &["check", "--format", "json"]);
+        let doc = Json::parse(&json).expect("json");
+        let ds = doc.get("diagnostics").and_then(Json::as_arr);
+        let errors = (ds.unwrap_or_default().iter())
+            .filter(|d| d.get("severity").and_then(Json::as_str) == Some("error"));
+        let str = |j: &Json, k: &str| j.get(k).and_then(Json::as_str).expect("str").to_string();
+        errors
+            .map(|d| {
+                let fixes = d.get("fixes").and_then(Json::as_arr).unwrap_or_default();
+                assert!(fixes.len() <= 1, "{json}");
+                let fix = fixes.first().map(|f| {
+                    let edits = f.get("edits").and_then(Json::as_arr).expect("edits");
+                    let at = edits[0].get("location").expect("location");
+                    let n = |k| at.get(k).and_then(Json::as_i64).expect("int") as usize;
+                    let place = (n("line"), n("col"));
+                    (str(f, "class"), str(&edits[0], "new_text"), place)
+                });
+                (str(d, "message"), fix)
+            })
+            .collect()
+    };
+    let main = "\nfn main() {}\n";
+    // The one error's fix, applied, leaves the function checking.
+    let machine = "machine-applicable";
+    let fixed = |f: &str, equal: &str, text: &str| {
+        let src = format!("{f}{main}");
+        let found = check(&src);
+        let [(msg, Some((c, t, (line, col))))] = &found[..] else {
+            panic!("{f}: {found:?}");
+        };
+        assert!(msg.contains("must be equal: "), "{msg}");
+        assert!(msg.contains(&format!("proves `{equal}`; ")), "{msg}");
+        assert!(!msg.contains("<="), "{msg}");
+        assert_eq!((c.as_str(), t.as_str(), *line), (machine, text, 1), "{f}");
+        let mut out = src.clone();
+        out.insert_str(col - 1, t);
+        assert_eq!(check(&out), [], "{out}");
+    };
+    let both = "a.len() == b.len()";
+    let run_ab = "{ for _ in a, _ in b { event(\"x\") } }";
+    let ab = "fn f(a: &[i32], b: &[i32])";
+    let new = "requires a.len == b.len ";
+    fixed(&format!("{ab} {run_ab}"), both, new);
+    let half = format!("{ab} requires a.len() <= b.len() {run_ab}");
+    fixed(&half, both, ", a.len == b.len");
+    let clause = format!("fn f<T>(a: &[T], b: &[T]) where T: copy {run_ab}");
+    fixed(&clause, both, new);
+    let ensures = format!("{ab} -> usize ensures result <= 3 {{ {run_ab}; 2 }}");
+    fixed(&ensures, both, new);
+    let array = format!("fn f(a: &[i32; 2], b: &[i32]) {run_ab}");
+    fixed(&array, both, "requires b.len == 2 ");
+    let array = format!("fn f(a: &[i32], b: &[i32; 2]) {run_ab}");
+    fixed(&array, both, "requires a.len == 2 ");
+    let alias = format!("fn f(a: &[i32], c: &[i32]) {{ let b = c; {run_ab} }}");
+    fixed(&alias, both, "requires a.len == c.len ");
+    let by_value = "struct S: copy { xs: &[i32] }\nfn f(s: S, b: &[i32]) { for _ in s.xs, _ in b { event(\"x\") } }";
+    let found = check(&format!("{by_value}{main}"));
+    let [(_, Some((_, t, (2, _))))] = &found[..] else {
+        panic!("{found:?}");
+    };
+    assert_eq!(t, "requires s.xs.len == b.len ");
+    // A name bound in several scopes is the one the loop reads.
+    let three = "fn f(a: &[i32], b: &[i32], c: &[i32])";
+    let siblings = "{ { let d = b; for _ in a, _ in d { event(\"x\") } } { let d = c; for _ in d { event(\"y\") } } }";
+    fixed(&format!("{three} {siblings}"), "a.len() == d.len()", new);
+    let cycle = "{ { let d = b; let e = d; for _ in a, _ in e { event(\"x\") } } { let e = id(b); let d = e; for _ in d { event(\"y\") } } } fn id(x: &[i32]) -> &[i32] { x }";
+    fixed(&format!("{ab} {cycle}"), "a.len() == e.len()", new);
+    // Without the checker's word on which parameters' lengths these are, only the guard: one
+    // bound known, a slice behind `&mut`, a parameter written, callers not in view.
+    let unfixed = |f: &str, equal: &str| {
+        let found = check(&format!("{f}{main}"));
+        let [(msg, None)] = &found[..] else {
+            panic!("{f}: {found:?}");
+        };
+        assert!(msg.contains(equal) && !msg.contains("requires"), "{msg}");
+        assert!(msg.contains("run the loop under an `if`"), "{msg}");
+    };
+    let half = format!("{ab} requires b.len() <= a.len() {run_ab}");
+    unfixed(&half, both);
+    let written = "fn f(a: &[i32], out: &mut [i32]) { for x in a, y in &mut *out { *y = *x } }";
+    unfixed(written, "`a.len() == out.len()`");
+    unfixed(&format!("pub {ab} {run_ab}"), both);
+    unfixed(&format!("{three} {{ loop {{ {run_ab}; a = c; }} }}"), both);
+    // A closure's parameters are not the function's of the same names.
+    let closure = format!(
+        "{ab} {{ let g = |a: &[i32], b: &[i32]| {run_ab}; if b.len() == 3 {{ g(b, &[1i32, 2]) }} }}{main}"
+    );
+    for (msg, fix) in check(&closure) {
+        assert!(msg.contains(both), "{msg}");
+        assert_eq!(fix, None);
+    }
+    // Each later source is its own error, their atoms one edit.
+    let src = format!("{three} {{ for _ in a, _ in b, _ in c {{ event(\"x\") }} }}{main}");
+    let texts: Vec<_> = (check(&src).into_iter())
+        .map(|(_, f)| f.map(|(c, t, _)| (c, t)))
+        .collect();
+    let some = |c: &str, t: &str| Some((c.to_string(), t.to_string()));
+    let want = [
+        some(machine, "requires a.len == b.len, a.len == c.len "),
+        some("suggestion", "requires a.len == c.len "),
+    ];
+    assert_eq!(texts, want);
+    // A call written as the source keeps its own failure, at the same place.
+    let src = format!(
+        "fn tail(b: &[i32], n: usize) -> &[i32] requires n <= b.len() {{ &b[n..] }}\nfn f(a: &[i32], b: &[i32], n: usize) {{ for _ in a, _ in tail(b, n) {{ event(\"x\") }} }}{main}"
+    );
+    let found = check(&src);
+    let [(own, Some((_, atom, _))), (msg, None)] = &found[..] else {
+        panic!("{found:?}");
+    };
+    assert!(own.contains("which requires `n <= b.len`"), "{own}");
+    assert_eq!(atom, "requires n <= b.len ");
+    assert!(msg.contains("a.len() == tail(b, n).len()"), "{msg}");
+    // A copy of a row-generic function has no header where it is instantiated: only the
+    // function's own report offers an edit.
+    let src = format!(
+        "use std::iter::{{Iterator}};\nfn drain<I: Iterator<Item = i32>>(it: I, a: &[i32], b: &[i32]) with I::E {{ {run_ab} for x in it {{ event(\"y\") }} }}\nfn main() {{ let xs = [1i32, 2]; drain((&xs).iter(), &xs, &xs); }}\n"
+    );
+    let lines: Vec<_> = (check(&src).into_iter())
+        .filter_map(|(_, f)| f.map(|(_, t, (line, _))| (t, line)))
+        .collect();
+    assert_eq!(lines, [("requires a.len == b.len ".to_string(), 2)]);
 }
 
 /// `ensures result …` of an `Option` result is refused, and its message names the guard that
@@ -9372,6 +9499,23 @@ fn pinning_clause_against_an_any_bound_names_any() {
     );
 }
 
+#[test]
+fn lockstep_loan_names_the_written_binding() {
+    let src = "use std::buf::{Buf};
+struct Pair { keys: Buf<u64>, vals: Buf<u64> }
+fn main() with Alloc, Panic {
+    let r = Pair { keys: Buf::new(), vals: Buf::new() };
+    for key in &r.keys, value in &mut r.vals { *value += *key }
+}";
+    let (code, _, err) = run("columns.weir", src, &["check", "--format", "short"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("the temporary holding `key` holds the shared loan `&r.keys`")
+            && !err.contains("__item"),
+        "{err}"
+    );
+}
+
 /// Each counted `for x in &mut e` gets borrow and counter names of its own (`__cN`, `__iN`):
 /// shared by a nested pair, the inner loop's R-Loan would also be reported naming the outer
 /// loop's line. The loan the push ends is reported once, at its first use (decision 7207).
@@ -9920,8 +10064,8 @@ fn query_answers_std_items_from_the_whole_std_load() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         out,
-        "q1.weir:4:5\n<std>/buf.weir:800:25\n<std>/buf.weir:907:13\n<std>/bytes.weir:232:21\n\
-         <std>/bytes.weir:240:21\n<std>/bytes.weir:729:31\n<std>/iter.weir:661:28\n\
+        "q1.weir:4:5\n<std>/buf.weir:800:25\n<std>/buf.weir:907:13\n<std>/bytes.weir:231:21\n\
+         <std>/bytes.weir:239:21\n<std>/bytes.weir:727:31\n<std>/iter.weir:661:28\n\
          <std>/iter.weir:696:41\n<std>/iter.weir:696:62\n<std>/iter.weir:1181:17\n\
          <std>/iter.weir:1182:17\n<std>/iter.weir:1222:24\n<std>/iter.weir:1248:9\n"
     );
@@ -9932,7 +10076,7 @@ fn query_answers_std_items_from_the_whole_std_load() {
         (code, out.as_str()),
         (
             0,
-            "<std>/bytes.weir:129:5\n<std>/bytes.weir:142:23\n<std>/bytes.weir:345:19\n<std>/bytes.weir:442:19\n"
+            "<std>/bytes.weir:129:5\n<std>/bytes.weir:142:23\n<std>/bytes.weir:343:19\n<std>/bytes.weir:440:19\n"
         ),
         "{err}"
     );

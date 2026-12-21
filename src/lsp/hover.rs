@@ -40,12 +40,7 @@ pub(super) fn hover_on(
     } else {
         let (sm, nav) = (an.sources(), an.nav());
         let named = match nav.target_at(file, offset) {
-            Some(Target::Local(binder)) => {
-                let name = sm.text(binder.file);
-                let name = name.and_then(|t| t.get(binder.lo as usize..binder.hi as usize));
-                let ty = local_type(an, file, offset, *binder, watch)?;
-                name.zip(ty).map(|(name, ty)| format!("{name}: {ty}"))
-            }
+            Some(Target::Local(binder)) => local_hover(an, file, offset, *binder, watch)?,
             // A use elaboration recorded where no such name is written (a tuple element is a
             // field of `std::tuple`'s struct) shows the expression's type instead.
             Some(t @ (Target::Item(_) | Target::Op(..) | Target::Field(..))) => (nav.decl(t))
@@ -111,22 +106,24 @@ fn type_at(
     query::editor_type(an, file, lo, hi, Some(watch))
 }
 
-/// The type of the local whose binder is `binder`, hovered at byte `offset` of `file`: the one
-/// its declaration is written with, else its `let`'s initializer's (a surface file's binder:
-/// `decl::binder_at`), else its first use's, else the hovered expression's, else what the
-/// declarations its initializer calls say (`typing::init_type`). The outer `None` once
-/// `watch` cancels.
-fn local_type(
+/// Show a local by its binding before trying the first use: dereferencing it or
+/// indexing a loop source can give a different type at the use site.
+fn local_hover(
     an: &Analysis,
     file: FileId,
     offset: u32,
     binder: Span,
     watch: Watch<'_>,
 ) -> Option<Option<String>> {
+    let Some(text) = an.sources().text(binder.file) else {
+        return Some(None);
+    };
+    let Some(name) = text.get(binder.lo as usize..binder.hi as usize) else {
+        return Some(None);
+    };
+    let show = |ty: String| format!("{name}: {ty}");
     let mut declared = None;
-    if an.elaboration().is_some()
-        && let Some(text) = an.sources().text(binder.file)
-    {
+    if an.elaboration().is_some() {
         let (root, _) = parse::parse(FileId::ENTRY, text);
         let ty = match decl::binder_at(&root, binder.lo) {
             Binder::Typed(lo, hi) => {
@@ -139,10 +136,16 @@ fn local_type(
                 }
                 checked
             }
-            Binder::Recv(..) | Binder::Unknown => None,
+            Binder::Unknown => {
+                if let Some(head) = decl::installation(&root, text, binder.lo) {
+                    return Some(Some(head));
+                }
+                None
+            }
+            Binder::Recv(..) => None,
         };
         if ty.is_some() {
-            return Some(ty);
+            return Some(ty.map(show));
         }
     }
     let target = Target::Local(binder);
@@ -155,9 +158,13 @@ fn local_type(
     if let Some(first) = read
         && let Some(ty) = type_at(an, first.file, first.lo, None, watch)?
     {
-        return Some(Some(ty));
+        return Some(Some(show(ty)));
     }
-    Some(type_at(an, file, offset, None, watch)?.or(declared))
+    Some(
+        type_at(an, file, offset, None, watch)?
+            .or(declared)
+            .map(show),
+    )
 }
 
 /// The `W-Hole` diagnostic of the hole at byte `offset` of `file`, as the diagnostic list carries

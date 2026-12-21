@@ -24,6 +24,9 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `+%` to quiet R-OverflowFact on a sum that can overflow | `+` with `Panic` in the row, or `checked_add` | 3 |
 | a total by `wrapping_sum()`, a checksum by `sum()` | a total is `sum()` (or `product()`), with `Panic` in the row: it traps as `+` does; a checksum or hash is `wrapping_sum()`, the `+%` form | 3 |
 | `Panic` in a row only for `b[i]` | `for i in 0..b.len()`, or a dominating `if n <= b.len()` | 4 |
+| `lo <= i && i < hi`, `c < b'0' \|\| b'9' < c` | `lo <= i < hi` or `i in lo..hi`, `!(c in b'0'..=b'9')`: each operand written and evaluated once, the same facts | 4 |
+| `for i in 0..a.len() { … a[i] … b[i] … }` over two slices of one length, a `zip` whose leftover would be a bug; an index loop, or `iter().enumerate()`, that wants each element of a slice and its index | `for x in a, y in b { … }`, which checks the lengths; `for x in a, i in 0.. { … }` | 4 |
+| `let tag = &p[..4]; let body = &p[4..];` after a length test | `let [tag @ ..[4], body @ ..] = p else { return None };` | 4 |
 | `if 0 < n { s[n -% 1] }`: a wrapping index, which no fact follows | `if 0 < n { s[n - 1] }`: the facts follow `-`, and here keep it from overflowing | 4 |
 | `if i +% j < a.len() { a[i +% j] }`, `if f(x) < n { v[f(x)] }`: a test of an expression or call as written, which gives no fact | `let k = i +% j; if k < a.len() { a[k] }`: bind it, then test and index the local | 4 |
 | `if k <= 21 { … &d[k..] … }` at every call of a helper that knows `k <= 21` | `ensures result <= 21` on the helper; no test at its calls | 4 |
@@ -47,6 +50,7 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `v.as_bytes()` or `&v[..]` to pass a `Buf`'s elements for a `&[T]` (a `Buf<u8>`'s for a `&[u8]`) | `&v` (`&mut v` for a `&mut [T]`), `b` itself for a `b: &Buf<T>`; `&v[a..b]` for a range | 8 |
 | a hand-written `Simd` loop where `std::scan` has the kernel; `v >> Simd::splat(4)` with `Panic` in the row; a table as a `load` from a view | `std::scan`; `v >> 4`; `const T: [u8; 16] = […]` and `Simd::from_array(T)` | 9 |
 | a handler installed inside library code | the effect in the function's row; the handler in `main` or the test | 7 |
+| `with A { with B { with C { … } } }` where all three last to the end of the block | `with A; with B; with C;`, a line each, then the work; braces where a handler must finish earlier, or around one short call | 7 |
 | an `enum` of policies matched at every use in a hot loop, or a policy handed down as a parameter, where one choice holds for the whole run | an effect with one handler per policy, installed where the choice is made: `if dense { with Table(&mut t) { search() } } else { with Sparse(&mut m) { search() } }`; each handler gets its own instance, with no branch per operation | 29 |
 | `replace(&mut c.cur, b)` with `cur: Box<T>` behind an `Rc`, an `&` or a `shared` receiver | `cur: Mutex<Box<T>>` changed in `with_lock`, the value kept inline, or an exclusive receiver | 10 |
 | an op answering `&*self.h` or `&mut *self.h` with `h: &mut T`, `&self.n` of a `mut` field, `&self.v` with `v: T` a handler's type parameter | `h: &T` and `self.h` where the handler only reads; `peek(f: fn(&T) -> R)` answering `f(self.h)`, `poke(f: fn(&mut T) -> R)`, where it writes; `self.n` by copy where the value is small | 11 |
@@ -89,7 +93,7 @@ Keep `match` when two or more arms do work (as `count` in `main` of examples/wc.
 use std::buf::{Buf};
 
 fn digit(c: u8) -> Option<Int> {
-    if b'0' <= c && c <= b'9' { Some(Int::from(c -% b'0')) } else { None }
+    if c in b'0'..=b'9' { Some(Int::from(c -% b'0')) } else { None }
 }
 
 fn pair(a: u8, b: u8) -> Option<Int> {
@@ -187,6 +191,10 @@ fn main() -> u64 with Panic {
 
 ## 4. Index and slice under the facts the code has
 
+Borrow a subrange directly in a loop header when you need part of a collection: `for i in 0.., &byte in &packet[2..]` counts from zero at the first payload byte. When all elements are wanted, pass the original view rather than slicing it again: the checker can use facts about that view's length directly.
+
+For a bounded index use `lo <= i < hi` or `i in lo..hi`. For two slices that must have the same length use `for x in a, y in b`, not a `zip` that ignores the longer slice's tail. When a field of a packet is several elements wide, bind a view in the pattern: `let [tag @ ..[4], body @ ..] = packet else { return None };`.
+
 `b[i]` and `&b[..n]` need `Panic` or a fact that puts the index in range (reference.md §3.7). Loop over `0..b.len()`, so the loop bound is the fact; pass the view of exactly the bytes a callee should see, `&chunk[..n]`, rather than a buffer and a length; and where `n` comes from outside, one `if n <= chunk.len()` proves the slice. A table indexed by a byte's nibble needs no guard: `t[usize::from(b & 15)]` and `t[usize::from(b >> 4)]` into 16 entries are proved, as `t[c & 31]` into 32 is; clamp with `if i < N { i } else { N - 1 }`, which proves `i < N` after it. Iterate a slice or `Buf` by element (`for x in xs`), a byte view `&[u8]` among them.
 Some values carry no fact into the index, and are tested again where they are used: an `if` that picks an index on another condition (`let hi = if c { lo } else { n };`, even with `lo` and `n` each in range: `if hi <= b.len() { &b[..hi] }`), and the index a call answers when the callee takes an `Ord` bound (`v.binary_search(&x)`, `binary_search_by_key`), whose call keeps none of the callee's facts; `v.binary_search_by(by)` with `let by = |e| e.cmp(&x);` keeps them.
 
@@ -237,7 +245,7 @@ fn main() -> u32 {
 //> trace:
 ```
 
-Write the bound as the program knows it: a fact term is a parameter's path plus a constant expression, so `ensures Some(i) => i < TABLE.len()`, `requires n <= CAP * 2` and `ensures result <= b.len() - HEADER` need no `const` of their own, and a guard destructures a tuple or struct payload, `ensures Some((_, w)) => w <= 4` (std's `utf8::char_at`), with `&&` for two facts of one payload (`Some((i, j)) => i < j && j < N`).
+Write the bound as the program knows it: a fact term is a parameter's path plus a constant expression, so `ensures Some(i) => i < TABLE.len()`, `requires n <= CAP * 2` and `ensures result <= b.len() - HEADER` need no `const` of their own, and a guard destructures a tuple or struct payload, `ensures Some((_, w)) => w <= 4` (std's `utf8::char_at`), whose facts chain or join with `&&` (`Some((i, j)) => i < j < N`).
 
 A `with` expression's answer is no value of the fact fragment, so `ensures` is not established by returning `with H { f(x) }`, even when `f` promises it. The facts do combine `i <= n` and `i != n` into `i < n`: after `while i <= t.len()`, `if i == t.len() || t[i] == b' '` indexes `t[i]` with no other test.
 
@@ -333,7 +341,7 @@ fn parse(b: &[u8]) -> Result<usize, Str> {
     let n: usize = 0;
     for i in 0..b.len() {
         let c = b[i];
-        if c < b'0' || b'9' < c { return Err("not a digit") };
+        if !(c in b'0'..=b'9') { return Err("not a digit") };
         n = n *% 10 +% usize::from(c -% b'0');
     }
     Ok(n)
@@ -361,6 +369,8 @@ fn unwrap_of_an_error_panics() with Panic {
 `weir test` interprets each test as a run of its own, under the interpreter's monitors and a fuel of one million steps (`--max-fuel <n>` raises it); a loop pays a step an iteration, so a test over a full-size input runs out and ends `inconclusive`, its line naming `weir test --native`. `weir test --native` builds each test at `-O0` and runs it compiled, with no fuel, none of the interpreter's monitors (a failed bounds check or an overflow still panics) and on the host's files rather than the interpreter's overlay, so a test that writes leaves its files behind: keep a full-size test full-size and run it there, rather than shrinking it to fit, and keep small cases under `weir test`, where the monitors watch every step.
 
 ## 7. Rows name effects; the top chooses handlers
+
+Use `with H;` when the rest of the block runs under `H`. Keep braces where a handler must finish before the next statement: `with Scope(open()) { fork(|| work()) }; joined()` waits before `joined()`, whereas `with Scope(open()); fork(|| work()); joined()` does not.
 
 A function lists in its row the effects it performs (`with Fs`, `with Log`), never the handler that will serve them, and it installs no handler for its caller's sake. The handler is chosen once, where the policy is known: `main` (`with Blocking { … }` in examples/wc.weir), a test (`with MemFs(slots()) { … }` in the same file), a server's setup. The same function then runs under each.
 
@@ -669,11 +679,10 @@ handler Count(mut n: Int) for Tally {
 }
 
 fn main() -> Int {
-    with t = Count(1) {
-        let a = t.get();
-        t.bump();
-        a +% t.get()
-    }
+    with t = Count(1);
+    let a = t.get();
+    t.bump();
+    a +% t.get()
 }
 
 //> outcome: value 3
@@ -767,11 +776,10 @@ handler Tracker(cap: Int, mut span: Span): shared for Track {
 }
 
 fn main() -> Int {
-    with Tracker(10, Span { lo: 1, hi: 2 }) {
-        let c = limit();
-        let w = widen(3);
-        *c +% w +% widen(1)
-    }
+    with Tracker(10, Span { lo: 1, hi: 2 });
+    let c = limit();
+    let w = widen(3);
+    *c +% w +% widen(1)
 }
 
 //> outcome: value 19
@@ -1293,9 +1301,8 @@ impl Display for BadLine {
 fn number(b: &[u8]) -> Result<u64, BadLine> {
     if b.len() == 0 { return Err(Empty) };
     let n: u64 = 0;
-    for x in 0..b.len() {
-        let c = b[x];
-        if c < b'0' || b'9' < c { return Err(NotDigit(x, c)) };
+    for &c in b, x in 0.. {
+        if !(c in b'0'..=b'9') { return Err(NotDigit(x, c)) };
         n = n *% 10 +% u64::from(c -% b'0');
     }
     Ok(n)
@@ -1396,7 +1403,7 @@ fn number(s: Str) -> Result<u64, Str> {
     let n: u64 = 0;
     for i in 0..b.len() {
         let c = b[i];
-        if c < b'0' || b'9' < c { return Err("a byte that is no digit") };
+        if !(c in b'0'..=b'9') { return Err("a byte that is no digit") };
         n = n *% 10 +% u64::from(c -% b'0');
     }
     Ok(n)

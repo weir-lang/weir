@@ -317,6 +317,9 @@ impl BodyLowerer<'_> {
         let body_exp = handler_answer.as_ref().or(expected);
 
         self.push_scope();
+        if let Some(b) = binder {
+            self.env.nav.record_decl(Target::Local(b.span), b.span);
+        }
         self.caps.bind(
             self.env,
             CapEntry {

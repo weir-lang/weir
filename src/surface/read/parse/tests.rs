@@ -901,9 +901,23 @@ fn radix_literals_separators_and_nested_block_comments() {
     assert_eq!(text, src, "lossless");
 }
 #[test]
-fn comparison_non_associative_and_struct_disambiguation() {
-    let (_, errs) = parse(FILE, "fn f() -> Bool { 1 < 2 < 3 }");
-    assert!(!errs.is_empty(), "chained `<` must be a parse error");
+fn comparison_chains_and_struct_disambiguation() {
+    // A chain of one direction parses; directions, `==` and `in` do not mix (surface.md §5).
+    parse_ok("fn f() -> Bool { 1 < 2 <= 3 && 3 >= 2 > 1 && 1 in 0..2 && 1 in 0..=1 }");
+    for (src, msg) in [
+        ("1 < 2 > 3", "runs one way"),
+        ("1 >= 2 <= 3", "runs one way"),
+        ("1 == 2 == 3", "do not chain"),
+        ("1 < 2 != 3", "do not chain"),
+        ("1 < 2 in 0..3", "`in` does not chain"),
+        ("1 in 0..3 < 2", "does not chain"),
+        ("1 in 0..3 in 0..2", "does not chain"),
+        ("1 in r", "`in` tests a range"),
+    ] {
+        let (_, errs) = parse(FILE, &format!("fn f(r: Int) -> Bool {{ {src} }}"));
+        assert_eq!(errs.len(), 1, "{src}: {errs:?}");
+        assert!(errs[0].msg.contains(msg), "{src}: {errs:?}");
+    }
 
     // In `if Cond { ... }`, `Cond` is a variable, `{ ... }` is the `then` block.
     let ast = parse_ok("fn f() { if Cond { 1; } }");
@@ -921,15 +935,24 @@ fn max_nesting_is_bounded() {
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(|| {
-            let open = "{ ".repeat((crate::syntax::MAX_NESTING as usize) + 10);
-            let close = "}".repeat((crate::syntax::MAX_NESTING as usize) + 10);
-            let src = format!("fn f() {open}{close}");
-            let (cst, errs) = parse(FILE, &src);
-            assert_eq!(cst.text(&src), src);
-            assert!(
-                errs.iter().any(|e| e.msg.contains("nesting too deep")),
-                "expected nesting too deep error, got {errs:#?}"
-            );
+            let depth = crate::syntax::MAX_NESTING as usize + 10;
+            for (open, close) in [("{ ", "}"), ("with H; ", "")] {
+                let src = format!(
+                    "fn f() {{ {}{} }} fn g() {{ let y = ; }}",
+                    open.repeat(depth),
+                    close.repeat(depth)
+                );
+                let (cst, errs) = parse(FILE, &src);
+                assert_eq!(cst.text(&src), src);
+                assert_eq!(
+                    errs.iter()
+                        .filter(|e| e.msg.contains("nesting too deep"))
+                        .count(),
+                    1,
+                    "{errs:#?}"
+                );
+                assert!(errs.last().unwrap().span.lo as usize > src.find("fn g").unwrap());
+            }
         })
         .unwrap()
         .join()
@@ -986,6 +1009,43 @@ fn a_doc_line_inside_a_member_is_not_its_doc() {
     let f = root.child_nodes().next().expect("fn");
     assert_eq!(f.doc(src), None);
     assert_eq!(f.doc_tokens().count(), 0);
+}
+
+/// A chain is a fact per adjacent pair, at that pair's text; a membership two, at its own.
+#[test]
+fn fact_chains_and_memberships_split_into_facts_at_their_pairs() {
+    let src = "fn f(i: usize, j: usize, n: usize) requires 0 <= i < j <= n, j in 1..=n ensures result in 0..N { 0 }\n";
+    let file = parse_ok(src);
+    let ItemKind::Fn(f) = &file.items[0].kind else {
+        panic!("a function first")
+    };
+    let shown = |fs: &[Fact]| -> Vec<String> {
+        (fs.iter())
+            .map(|x| {
+                format!(
+                    "{:?} {}",
+                    x.op,
+                    &src[x.span.lo as usize..x.span.hi as usize]
+                )
+            })
+            .collect()
+    };
+    let want = [
+        "Le 0 <= i",
+        "Lt i < j",
+        "Le j <= n",
+        "Ge j in 1..=n",
+        "Le j in 1..=n",
+    ];
+    assert_eq!(shown(&f.requires), want);
+    assert_eq!(
+        f.requires[2].lhs, f.requires[1].rhs,
+        "a middle term is both pairs'"
+    );
+    assert_eq!(
+        shown(&f.ensures[0].facts),
+        ["Ge result in 0..N", "Lt result in 0..N"]
+    );
 }
 
 /// A fact term splits once at its `+`, `-` and unary `-`, parenthesised or not: one place read

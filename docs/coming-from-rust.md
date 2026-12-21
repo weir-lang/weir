@@ -32,6 +32,8 @@ fn main() -> Int {
 | `#[derive(Clone, Copy)] struct Meters(pub f64);` | `struct Meters(pub f64): copy;`: a tuple struct's kinds follow its fields; built `Meters(1.5)`, read `m.0`, matched `Meters(x)`, and `Meters` alone is a function value, as in Rust |
 | `rng.u64()`, `fn f64(…)` | `rng.next_u64()`, `next_f64()`: a built-in type's name cannot name a function (`S-Name`) |
 | `struct Marker;` | `struct Marker {}`: a struct with no fields keeps its braces |
+| `lo <= x && x < hi`, `(lo..hi).contains(&x)` | `lo <= x < hi`, `x in lo..hi`; include the upper end with `..=` |
+| `for (x, y) in a.iter().zip(b)` | `for x in a, y in b` on slices of equal length; keep `zip` to stop at the shorter input |
 
 **Compound assignment follows the operator.** `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=` and `>>=` exist as in Rust, each computing `x = x op e` with `e` evaluated before the place, as Rust does on primitives, so the arithmetic ones trap as their operator does (see Numbers). The wrapping and saturating operators have their compound forms too, `+%=`, `-%=`, `*%=`, `+|=`, `-|=` and `*|=`, where Rust writes `x = x.wrapping_add(e)`.
 
@@ -226,7 +228,7 @@ let s = (f64::PI / 2.0).sin();   // 1.0
 
 ```weir
 fn mean(a: Int, b: Int) -> Int {
-    if a >= 0 && a < 1000 && b >= 0 && b < 1000 {
+    if 0 <= a < 1000 && 0 <= b < 1000 {
         let sum = a + b;
         sum / 2
     } else {
@@ -241,7 +243,9 @@ fn mean_trap(a: Int, b: Int) -> Int with Panic {
 
 ## Bytes, slices and text
 
-**`&[u8]` is a slice of `u8`, as in Rust.** `&[u8]` (a string literal's `as_bytes()`, a `Buf<u8>`'s `&v[..]`, a borrowed `[u8; N]`) is the one byte view: it is indexed and measured, iterated (`for x in b` and `b.iter()` yield `&u8`), taken by any function or impl over `&[T]`, and has Rust's slice methods by Rust's meanings, `b.get(i)` an `Option<&u8>` and `b.contains(&x)` the element test, beside Rust's `[u8]` methods, which `std::bytes` writes: `b.find(p)`, `b.lines()`, `b.trim()`, `b.strip_prefix(p)`, `b.split(sep)`, `b.parse_u64()`, on a `[u8; N]`, a range `b[lo..hi]` and a `Buf<u8>` alike (the subsequence search is `b.find(p).is_some()`). `Buf::from_slice(b)` copies one, `&v[..] == b` compares a `Buf<u8>` with one, and `v.starts_with(b"GET")` works on a `Buf<u8>`. The byte operations stay specialized underneath: indexing, ranges and copies of a byte view cost what Rust's do. Every `&[T]` (`&[i32]`, `&[(u8, u8)]`, `&[Str]` for Rust's `&[&str]`) is Rust's slice: `for x in xs` yields `&T`, and `xs[i]` and `xs.len()` work. A view, which `&v[..]` or `&v[a..b]` of a `Buf<T>` gives, is what `for` iterates once it is bound (`let s = &v[a..b]; for x in s`) or received as a parameter; written in the `for` header itself, `for x in &v[..]` is ``error[S-Cap]``, whose message says to bind it. `for x in &v` iterates a whole `Buf`. A byte array `[u8; N]` is `copy`, as Rust's is `Copy` and as every array of `copy` elements: a by-value use copies its `N` bytes. Byte views compare and order bytewise, `b == b"put"` and `a.cmp(&b)`, and so do `Str`s, `"ab" != "ac"` and `"ab".cmp(&"ac") == Order::Less` (with `use std::cmp::{Order};`).
+**A slice pattern can borrow a fixed-width part.** In `[tag @ ..[4], body @ ..]` the first four elements bind together as a slice, not a copied array. A shorter input doesn't match. The brackets after `..` give the width; `tag @ [..4]` instead tests a nested pattern.
+
+**`&[u8]` is a slice of `u8`, as in Rust.** `&[u8]` (a string literal's `as_bytes()`, a `Buf<u8>`'s `&v[..]`, a borrowed `[u8; N]`) is the one byte view: it is indexed and measured, iterated (`for x in b` and `b.iter()` yield `&u8`), taken by any function or impl over `&[T]`, and has Rust's slice methods by Rust's meanings, `b.get(i)` an `Option<&u8>` and `b.contains(&x)` the element test, beside Rust's `[u8]` methods, which `std::bytes` writes: `b.find(p)`, `b.lines()`, `b.trim()`, `b.strip_prefix(p)`, `b.split(sep)`, `b.parse_u64()`, on a `[u8; N]`, a range `b[lo..hi]` and a `Buf<u8>` alike (the subsequence search is `b.find(p).is_some()`). `Buf::from_slice(b)` copies one, `&v[..] == b` compares a `Buf<u8>` with one, and `v.starts_with(b"GET")` works on a `Buf<u8>`. The byte operations stay specialized underneath: indexing, ranges and copies of a byte view cost what Rust's do. Every `&[T]` (`&[i32]`, `&[(u8, u8)]`, `&[Str]` for Rust's `&[&str]`) is Rust's slice: `for x in xs` yields `&T`, and `xs[i]` and `xs.len()` work. Write `for x in &v[a..b]` to borrow just those elements or `for x in &v` to walk the whole buffer. The loop takes the view once. A byte array `[u8; N]` is `copy`, as Rust's is `Copy` and as every array of `copy` elements: a by-value use copies its `N` bytes. Byte views compare and order bytewise, `b == b"put"` and `a.cmp(&b)`, and so do `Str`s, `"ab" != "ac"` and `"ab".cmp(&"ac") == Order::Less` (with `use std::cmp::{Order};`).
 
 ```weir
 fn sum_bytes(b: &[u8]) -> Int {

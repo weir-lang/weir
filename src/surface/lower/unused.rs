@@ -196,6 +196,7 @@ impl Uses {
             | ast::Pattern::ByteStr(..)
             | ast::Pattern::Range { .. }
             | ast::Pattern::Reflect { .. }
+            | ast::Pattern::Segment { .. }
             | ast::Pattern::Rest(..) => {}
         }
     }

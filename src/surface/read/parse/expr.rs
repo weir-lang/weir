@@ -6,7 +6,10 @@ use super::*;
 
 impl<'s> Parser<'s> {
     pub(super) fn block(&mut self) -> PResult<()> {
-        self.nested(|p| p.sub(SyntaxKind::Block, Self::block_body))
+        let depth = self.depth;
+        let r = self.nested(|p| p.sub(SyntaxKind::Block, Self::block_body));
+        self.depth = depth;
+        r
     }
 
     /// `{ stmt… [tail] }`. A declaration never starts inside a block: one there means the
@@ -17,7 +20,16 @@ impl<'s> Parser<'s> {
             if self.is_eof() || self.at_decl_start() {
                 return self.expected("`}`");
             }
+            // Recover the block once, not every remaining statement, at the nesting limit.
+            if self.depth == MAX_NESTING {
+                return self.err_here(format!("nesting too deep: more than {MAX_NESTING} levels"));
+            }
             self.block_member();
+            // A flat sequence of installs builds a nested expression, just like braced ones.
+            if matches!(self.children.last(), Some(Child::Node(n)) if n.kind == SyntaxKind::StmtWith)
+            {
+                self.descend()?;
+            }
         }
         Ok(())
     }
@@ -33,7 +45,21 @@ impl<'s> Parser<'s> {
         let before = self.pos;
         let depth = self.brace_depth;
         let m = self.begin();
-        let parsed = if self.starts_blocklike() {
+        let parsed = if self.is_kw("with") {
+            match self.nested(Self::with_head) {
+                Ok(()) if self.eat_sym(Sym::Semi) => {
+                    self.end(m, SyntaxKind::StmtWith);
+                    return;
+                }
+                Ok(()) => self.nested(|p| {
+                    p.body_block()?;
+                    p.end(m, SyntaxKind::ExprWith);
+                    p.postfix_tail(m)?;
+                    p.on_abort_tail(m)
+                }),
+                Err(e) => Err(e),
+            }
+        } else if self.starts_blocklike() {
             self.blocklike_stmt_expr()
         } else {
             self.expr_or_assign()
@@ -235,6 +261,10 @@ impl<'s> Parser<'s> {
     fn on_abort_chain(&mut self, operand: fn(&mut Self) -> PResult<()>) -> PResult<()> {
         let m = self.begin();
         operand(self)?;
+        self.on_abort_tail(m)
+    }
+
+    fn on_abort_tail(&mut self, m: Mark) -> PResult<()> {
         let depth = self.depth;
         let r = (|| {
             while self.is_kw("on_abort") {
@@ -263,22 +293,83 @@ impl<'s> Parser<'s> {
         self.bin_level(Self::cmp_expr, |p| usize::from(p.is_sym(Sym::AndAnd)))
     }
 
-    /// `a < b`: comparisons do not chain.
+    /// `a < b`; a chain `lo <= i < hi` of one direction, left-nested `ExprBinary`s the build
+    /// reads as one chain; or a membership `x in lo..hi` (`ExprIn`). Neither chains with the
+    /// other (surface.md §5).
     fn cmp_expr(&mut self) -> PResult<()> {
         let m = self.begin();
         self.bit_or_expr()?;
-        if self.assign_op_len() == 2
-            || !matches!(
-                self.peek().kind,
-                TokenKind::Sym(Sym::Lt | Sym::Gt | Sym::Le | Sym::Ge | Sym::EqEq | Sym::Ne)
-            )
-        {
+        if self.is_kw("in") {
+            self.bump_kw();
+            let r = self.nested(|p| {
+                p.bit_or_expr()?;
+                if !p.eat_sym(Sym::DotDot) && !p.eat_sym(Sym::DotDotEq) {
+                    return p.expected("`..` or `..=`: `in` tests a range `lo..hi` or `lo..=hi`");
+                }
+                p.bit_or_expr()
+            });
+            self.end(m, SyntaxKind::ExprIn);
+            r?;
+            if self.cmp_op().is_some() || self.is_kw("in") {
+                return self.err_here("`x in lo..hi` does not chain: join it with `&&`");
+            }
             return Ok(());
         }
-        self.bump();
-        let r = self.nested(Self::bit_or_expr);
-        self.end(m, SyntaxKind::ExprBinary);
+        let Some(first) = self.cmp_op() else {
+            return Ok(());
+        };
+        let depth = self.depth;
+        let r = (|| {
+            let mut chained = false;
+            while let Some(op) = self.cmp_op() {
+                if chained {
+                    self.chain_step(first, op);
+                }
+                chained = true;
+                self.descend()?;
+                self.bump();
+                let r = self.bit_or_expr();
+                self.end(m, SyntaxKind::ExprBinary);
+                r?;
+            }
+            if self.is_kw("in") {
+                return self.err_here("`in` does not chain with a comparison: join them with `&&`");
+            }
+            Ok(())
+        })();
+        self.depth = depth;
         r
+    }
+
+    /// The comparison operator at the cursor, if one starts there (`<<=` and `>>=` do not).
+    pub(super) fn cmp_op(&self) -> Option<Sym> {
+        match self.peek().kind {
+            TokenKind::Sym(s @ (Sym::Lt | Sym::Gt | Sym::Le | Sym::Ge | Sym::EqEq | Sym::Ne))
+                if self.assign_op_len() != 2 =>
+            {
+                Some(s)
+            }
+            _ => None,
+        }
+    }
+
+    /// Records the `S-Parse` of comparison `op`, at the cursor, continuing a chain that `first`
+    /// started, unless both go one way: `<` and `<=`, or `>` and `>=` (surface.md §5). Parsing
+    /// goes on, so the chain's every operand is read.
+    pub(super) fn chain_step(&mut self, first: Sym, op: Sym) {
+        let msg = match (first, op) {
+            (Sym::Lt | Sym::Le, Sym::Lt | Sym::Le) | (Sym::Gt | Sym::Ge, Sym::Gt | Sym::Ge) => {
+                return;
+            }
+            (Sym::EqEq | Sym::Ne, _) | (_, Sym::EqEq | Sym::Ne) => {
+                "`==` and `!=` do not chain: join the comparisons with `&&`, or parenthesise one to compare its `Bool`"
+            }
+            _ => {
+                "a comparison chain runs one way, `<` and `<=` or `>` and `>=`: join comparisons of two directions with `&&`"
+            }
+        };
+        let e = SurfaceError::new(SRule::Parse, self.span(), msg);
+        self.errors.push(e);
     }
 
     /// One left-associative binary level: `operand (op operand)*`. `op_len` is the token count of
@@ -396,6 +487,10 @@ impl<'s> Parser<'s> {
     fn postfix_expr(&mut self) -> PResult<()> {
         let m = self.begin();
         self.primary_expr()?;
+        self.postfix_tail(m)
+    }
+
+    fn postfix_tail(&mut self, m: Mark) -> PResult<()> {
         let depth = self.depth;
         let r = (|| {
             loop {
@@ -755,7 +850,10 @@ impl<'s> Parser<'s> {
                 "comptime" if self.word_at(1) == "match" => {
                     self.sub(SyntaxKind::ExprReflectMatch, Self::reflect_match_expr)
                 }
-                "with" => self.with_expr(),
+                "with" => self.sub(SyntaxKind::ExprWith, |p| {
+                    p.with_head()?;
+                    p.body_block()
+                }),
                 "new" => self.sub(SyntaxKind::ExprNew, |p| {
                     p.bump_kw();
                     if p.eat_sym(Sym::LBracket) {
@@ -1163,12 +1261,16 @@ impl<'s> Parser<'s> {
         })
     }
 
-    /// One element of an array pattern: a pattern, or the rest `..` or `x @ ..`, a `..` that
-    /// the element's `,` or the closing `]` ends. `..` followed by a literal is a range open
-    /// below (`..=b`, `..b`), and `a..` one open above, whose `a` comes first.
+    /// One element of an array pattern: a pattern, the rest `..` or `x @ ..`, a `..` that the
+    /// element's `,` or the closing `]` ends, or the segment `..[n]` or `x @ ..[n]`. `..`
+    /// followed by a literal is a range open below (`..=b`, `..b`), and `a..` one open above,
+    /// whose `a` comes first.
     fn array_elem(&mut self) -> PResult<()> {
-        let ends_at =
-            |p: &Self, k: usize| p.is_sym_at(k, Sym::Comma) || p.is_sym_at(k, Sym::RBracket);
+        let ends_at = |p: &Self, k: usize| {
+            p.is_sym_at(k, Sym::Comma)
+                || p.is_sym_at(k, Sym::RBracket)
+                || p.is_sym_at(k, Sym::LBracket)
+        };
         let named = self.peek().kind == TokenKind::Ident && self.is_sym_at(1, Sym::At);
         let dots = if named { 2 } else { 0 };
         if !(self.is_sym_at(dots, Sym::DotDot) && ends_at(self, dots + 1)) {
@@ -1178,6 +1280,9 @@ impl<'s> Parser<'s> {
             let rest = |p: &mut Self| {
                 p.sub(SyntaxKind::PatRest, |p| {
                     p.bump();
+                    if p.is_sym(Sym::LBracket) {
+                        p.segment_width()?;
+                    }
                     Ok(())
                 })
             };
@@ -1191,6 +1296,32 @@ impl<'s> Parser<'s> {
                 rest(p)
             })
         })
+    }
+
+    /// `[n]` of a segment `..[n]`: `n` an integer literal without a suffix, not a byte
+    /// literal; a count of 0, or past what a slice pattern holds, is the resolver's
+    /// (`pattern/resolve.rs`).
+    fn segment_width(&mut self) -> PResult<()> {
+        self.expect_sym(Sym::LBracket)?;
+        let tok = self.peek();
+        let digits = tok.text(self.src).starts_with(|c: char| c.is_ascii_digit());
+        match tok.kind {
+            TokenKind::Int(_, None) if digits => {
+                self.bump();
+            }
+            TokenKind::Int(n, _) => {
+                let msg =
+                    format!("a segment's count is a plain integer literal, no suffix: `..[{n}]`");
+                self.errors
+                    .push(SurfaceError::new(SRule::Parse, self.span(), msg));
+                self.bump();
+            }
+            _ => {
+                return self
+                    .expected("a segment's count of elements, an integer literal: `x @ ..[4]`");
+            }
+        }
+        self.expect_sym(Sym::RBracket)
     }
 
     /// Whether a literal pattern or range endpoint starts `k` tokens on: an integer, byte or
@@ -1273,39 +1404,45 @@ impl<'s> Parser<'s> {
 
     fn for_expr(&mut self) -> PResult<()> {
         self.bump_kw();
-        // `for x in …`, or `for (i, x) in …` with a pattern.
-        if self.peek().kind == TokenKind::Ident && self.word_at(1) == "in" {
-            self.ident()?;
-        } else {
-            self.pattern()?;
-        }
-        self.expect_kw("in")?;
-        self.with_range(false, Self::expr_no_struct)?;
-        if self.eat_sym(Sym::DotDotEq) || self.eat_sym(Sym::DotDot) {
-            self.expr_no_struct()?;
+        // `for x in …`, or `for (i, x) in …` with a pattern; `, y in …` clauses after the first
+        // make it a lockstep loop, where `lo..` with no end counts.
+        let mut lockstep = false;
+        loop {
+            if self.peek().kind == TokenKind::Ident && self.word_at(1) == "in" {
+                self.ident()?;
+            } else {
+                self.pattern()?;
+            }
+            self.expect_kw("in")?;
+            self.with_range(false, Self::expr_no_struct)?;
+            if self.eat_sym(Sym::DotDotEq)
+                || (self.eat_sym(Sym::DotDot)
+                    && !(self.is_sym(Sym::Comma) || lockstep && self.is_sym(Sym::LBrace)))
+            {
+                self.expr_no_struct()?;
+            }
+            if !self.eat_sym(Sym::Comma) {
+                break;
+            }
+            lockstep = true;
         }
         self.body_block()
     }
 
-    fn with_expr(&mut self) -> PResult<()> {
-        let m = self.begin();
+    fn with_head(&mut self) -> PResult<()> {
         self.bump_kw();
         if self.peek().kind == TokenKind::Ident && self.is_sym_at(1, Sym::Assign) {
             self.bump();
             self.bump();
         }
-        let r = (|| {
-            self.generic_path()?;
-            if self.is_sym(Sym::LBracket) {
-                self.cap_args_node()?;
-            }
-            if self.is_sym(Sym::LParen) {
-                self.args_node()?;
-            }
-            self.body_block()
-        })();
-        self.end(m, SyntaxKind::ExprWith);
-        r
+        self.generic_path()?;
+        if self.is_sym(Sym::LBracket) {
+            self.cap_args_node()?;
+        }
+        if self.is_sym(Sym::LParen) {
+            self.args_node()?;
+        }
+        Ok(())
     }
 
     fn closure_expr(&mut self) -> PResult<()> {

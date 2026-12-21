@@ -459,41 +459,40 @@ fn left(ig: &mut Ignore, paths: &[Str]) -> Buf<u8> with Alloc, Panic {
 // `.git/info/exclude`; a nearer file before a farther one, and a `!` rule keeps a hidden name.
 #[test]
 fn the_nearest_and_strongest_ignore_file_decides() with Alloc, Loopback, Lock, Panic, Free {
-    with MemFs(slots()) {
-        let d = root().expect("no root");
-        d.write_all(b".gitignore", b"*.log\n!.keep\n").expect("cannot write .gitignore");
-        d.create_dir_all(b".git/info").expect("cannot make .git/info");
-        d.write_all(b".git/info/exclude", b"plain\n!x.log\n").expect("cannot write the exclude");
-        d.mkdir(b"logs").expect("cannot make logs");
-        d.write_all(b"logs/.gitignore", b"!a.log\n!c.log\n").expect("cannot write logs/.gitignore");
-        d.write_all(b"logs/.ignore", b"b.log\nc.log\n").expect("cannot write logs/.ignore");
-        d.write_all(b"logs/.rgignore", b"!b.log\n").expect("cannot write logs/.rgignore");
-        let texts: Mutex<Buf<Text>> = mutex(Buf::new());
-        let ig = Ignore::new(InRepository);
-        let top = Listing::new();
-        d.list(&mut top).expect("cannot list the root");
-        assert_eq(ig.enter(&texts, &d, &d, &top, b""), true);
-        let logs = d.open_dir(b"logs").expect("cannot open logs");
-        let below = Listing::new();
-        logs.list(&mut below).expect("cannot list logs");
-        assert_eq(ig.enter(&texts, &d, &logs, &below, b"logs"), true);
-        let paths = [
-            "x.log",
-            "logs/x.log",
-            "logs/a.log",
-            "logs/b.log",
-            "logs/c.log",
-            ".keep",
-            ".other",
-            "plain",
-        ];
-        let other = Ignore::new(InRepository);
-        other.adopt(&texts, &ig.chain[..]);
-        let mine = left(&mut ig, &paths);
-        assert_eq(debug_str(&mine[..]), debug_str(b"nnyynynny"));
-        let theirs = left(&mut other, &paths);
-        assert_eq(debug_str(&theirs[..]), debug_str(b"nnyynynny"))
-    }
+    with MemFs(slots());
+    let d = root().expect("no root");
+    d.write_all(b".gitignore", b"*.log\n!.keep\n").expect("cannot write .gitignore");
+    d.create_dir_all(b".git/info").expect("cannot make .git/info");
+    d.write_all(b".git/info/exclude", b"plain\n!x.log\n").expect("cannot write the exclude");
+    d.mkdir(b"logs").expect("cannot make logs");
+    d.write_all(b"logs/.gitignore", b"!a.log\n!c.log\n").expect("cannot write logs/.gitignore");
+    d.write_all(b"logs/.ignore", b"b.log\nc.log\n").expect("cannot write logs/.ignore");
+    d.write_all(b"logs/.rgignore", b"!b.log\n").expect("cannot write logs/.rgignore");
+    let texts: Mutex<Buf<Text>> = mutex(Buf::new());
+    let ig = Ignore::new(InRepository);
+    let top = Listing::new();
+    d.list(&mut top).expect("cannot list the root");
+    assert_eq(ig.enter(&texts, &d, &d, &top, b""), true);
+    let logs = d.open_dir(b"logs").expect("cannot open logs");
+    let below = Listing::new();
+    logs.list(&mut below).expect("cannot list logs");
+    assert_eq(ig.enter(&texts, &d, &logs, &below, b"logs"), true);
+    let paths = [
+        "x.log",
+        "logs/x.log",
+        "logs/a.log",
+        "logs/b.log",
+        "logs/c.log",
+        ".keep",
+        ".other",
+        "plain",
+    ];
+    let other = Ignore::new(InRepository);
+    other.adopt(&texts, &ig.chain[..]);
+    let mine = left(&mut ig, &paths);
+    assert_eq(debug_str(&mine[..]), debug_str(b"nnyynynny"));
+    let theirs = left(&mut other, &paths);
+    assert_eq(debug_str(&theirs[..]), debug_str(b"nnyynynny"))
 }
 
 // Enters the directory `path` of `d`, the working directory when it is empty, as the walk does
@@ -522,34 +521,33 @@ fn enter_at(ig: &mut Ignore, texts: &Mutex<Buf<Text>>, d: &Dir, path: Str) -> Bo
 // without (`rg --files --no-ignore-global --no-ignore-parent`).
 #[test]
 fn a_gitignore_counts_only_in_its_repository() with Alloc, Loopback, Lock, Panic, Free {
-    with MemFs(slots()) {
-        let d = root().expect("no root");
-        d.write_all(b".gitignore", b"g*\n").expect("cannot write .gitignore");
-        d.write_all(b".ignore", b"i*\n").expect("cannot write .ignore");
-        d.create_dir_all(b"a/.git/info").expect("cannot make a/.git/info");
-        d.write_all(b"a/.git/info/exclude", b"x*\n").expect("cannot write the exclude");
-        d.write_all(b"a/.gitignore", b"h*\n").expect("cannot write a/.gitignore");
-        d.create_dir_all(b"a/in").expect("cannot make a/in");
-        d.write_all(b"a/in/.jj", b"").expect("cannot write a/in/.jj");
-        d.write_all(b"a/in/.gitignore", b"k*\n").expect("cannot write a/in/.gitignore");
-        d.mkdir(b"b").expect("cannot make b");
-        d.write_all(b"b/.gitignore", b"h*\n").expect("cannot write b/.gitignore");
-        let modes = [(InRepository, b"yny ynn yyn yyn"), (Everywhere, b"nny nnn nnn nnn")];
-        for (mode, want) in modes.iter().copied() {
-            let texts: Mutex<Buf<Text>> = mutex(Buf::new());
-            let ig = Ignore::new(mode);
-            let got: Buf<u8> = Buf::new();
-            let _ = enter_at(&mut ig, &texts, &d, "");
-            kept(&mut ig, &["g0", "i0", "h0"], &mut got);
-            let _ = enter_at(&mut ig, &texts, &d, "a");
-            kept(&mut ig, &["a/g1", "a/h1", "a/x1"], &mut got);
-            let _ = enter_at(&mut ig, &texts, &d, "a/in");
-            kept(&mut ig, &["a/in/h2", "a/in/x2", "a/in/k2"], &mut got);
-            ig.chain.truncate(1);
-            let _ = enter_at(&mut ig, &texts, &d, "b");
-            kept(&mut ig, &["b/h3", "b/g3", "b/i3"], &mut got);
-            assert_eq(debug_str(&got[..trim(&got[..])]), debug_str(want))
-        }
+    with MemFs(slots());
+    let d = root().expect("no root");
+    d.write_all(b".gitignore", b"g*\n").expect("cannot write .gitignore");
+    d.write_all(b".ignore", b"i*\n").expect("cannot write .ignore");
+    d.create_dir_all(b"a/.git/info").expect("cannot make a/.git/info");
+    d.write_all(b"a/.git/info/exclude", b"x*\n").expect("cannot write the exclude");
+    d.write_all(b"a/.gitignore", b"h*\n").expect("cannot write a/.gitignore");
+    d.create_dir_all(b"a/in").expect("cannot make a/in");
+    d.write_all(b"a/in/.jj", b"").expect("cannot write a/in/.jj");
+    d.write_all(b"a/in/.gitignore", b"k*\n").expect("cannot write a/in/.gitignore");
+    d.mkdir(b"b").expect("cannot make b");
+    d.write_all(b"b/.gitignore", b"h*\n").expect("cannot write b/.gitignore");
+    let modes = [(InRepository, b"yny ynn yyn yyn"), (Everywhere, b"nny nnn nnn nnn")];
+    for (mode, want) in modes.iter().copied() {
+        let texts: Mutex<Buf<Text>> = mutex(Buf::new());
+        let ig = Ignore::new(mode);
+        let got: Buf<u8> = Buf::new();
+        let _ = enter_at(&mut ig, &texts, &d, "");
+        kept(&mut ig, &["g0", "i0", "h0"], &mut got);
+        let _ = enter_at(&mut ig, &texts, &d, "a");
+        kept(&mut ig, &["a/g1", "a/h1", "a/x1"], &mut got);
+        let _ = enter_at(&mut ig, &texts, &d, "a/in");
+        kept(&mut ig, &["a/in/h2", "a/in/x2", "a/in/k2"], &mut got);
+        ig.chain.truncate(1);
+        let _ = enter_at(&mut ig, &texts, &d, "b");
+        kept(&mut ig, &["b/h3", "b/g3", "b/i3"], &mut got);
+        assert_eq(debug_str(&got[..trim(&got[..])]), debug_str(want))
     }
 }
 
@@ -574,52 +572,49 @@ fn trim(b: &[u8]) -> usize {
 // between them (`above`), which no `--no-require-git` search asks.
 #[test]
 fn what_marks_a_repository() with Alloc, Loopback, Lock, Panic, Free {
-    with MemFs(slots()) {
-        let d = root().expect("no root");
-        for dir in ["f", "e/.git", "j/.jj", "l", "p/q/r"].iter().copied() {
-            d.create_dir_all(dir.as_bytes()).expect("cannot make a directory")
-        };
-        d.write_all(b"f/.git", b"gitdir: /elsewhere\n").expect("cannot write f/.git");
-        d.symlink(b"nowhere", b"l/.git").expect("cannot link l/.git");
-        d.write_all(b"p/.jj", b"").expect("cannot write p/.jj");
-        let ignores = [
-            "f/.gitignore",
-            "e/.gitignore",
-            "j/.gitignore",
-            "l/.gitignore",
-            "p/q/r/.gitignore",
-        ];
-        for g in ignores.iter().copied() {
-            d.write_all(g.as_bytes(), b"g*\n").expect("cannot write a .gitignore")
-        };
-        let texts: Mutex<Buf<Text>> = mutex(Buf::new());
-        let ig = Ignore::new(InRepository);
-        let got: Buf<u8> = Buf::new();
-        for dir in ["f", "e", "j", "l"].iter().copied() {
-            ig.chain.truncate(0);
-            let _ = enter_at(&mut ig, &texts, &d, dir);
-            let path: Buf<u8> = Buf::new();
-            path.extend_from_slice(dir.as_bytes());
-            path.extend_from_slice(b"/g1");
-            got.push(if ig.wanted(Skipped, b"g1", &path[..], FileType::File) { b'y' } else { b'n' })
-        };
-        let starts = [
-            ("p/q/r", InRepository),
-            ("./p//q/./r/", InRepository),
-            ("p/q/r", Everywhere),
-            ("q", InRepository),
-        ];
-        for (at, mode) in starts.iter().copied() {
-            ig.mode = mode;
-            let chain = above(&texts, &d, at.as_bytes(), mode);
-            ig.adopt(&texts, &chain[..]);
-            let _ = enter_at(&mut ig, &texts, &d, "p/q/r");
-            got.push(
-                if ig.wanted(Skipped, b"g1", b"p/q/r/g1", FileType::File) { b'y' } else { b'n' },
-            )
-        };
-        assert_eq(debug_str(&got[..]), debug_str(b"nnnynnny"))
-    }
+    with MemFs(slots());
+    let d = root().expect("no root");
+    for dir in ["f", "e/.git", "j/.jj", "l", "p/q/r"].iter().copied() {
+        d.create_dir_all(dir.as_bytes()).expect("cannot make a directory")
+    };
+    d.write_all(b"f/.git", b"gitdir: /elsewhere\n").expect("cannot write f/.git");
+    d.symlink(b"nowhere", b"l/.git").expect("cannot link l/.git");
+    d.write_all(b"p/.jj", b"").expect("cannot write p/.jj");
+    let ignores = [
+        "f/.gitignore",
+        "e/.gitignore",
+        "j/.gitignore",
+        "l/.gitignore",
+        "p/q/r/.gitignore",
+    ];
+    for g in ignores.iter().copied() {
+        d.write_all(g.as_bytes(), b"g*\n").expect("cannot write a .gitignore")
+    };
+    let texts: Mutex<Buf<Text>> = mutex(Buf::new());
+    let ig = Ignore::new(InRepository);
+    let got: Buf<u8> = Buf::new();
+    for dir in ["f", "e", "j", "l"].iter().copied() {
+        ig.chain.truncate(0);
+        let _ = enter_at(&mut ig, &texts, &d, dir);
+        let path: Buf<u8> = Buf::new();
+        path.extend_from_slice(dir.as_bytes());
+        path.extend_from_slice(b"/g1");
+        got.push(if ig.wanted(Skipped, b"g1", &path[..], FileType::File) { b'y' } else { b'n' })
+    };
+    let starts = [
+        ("p/q/r", InRepository),
+        ("./p//q/./r/", InRepository),
+        ("p/q/r", Everywhere),
+        ("q", InRepository),
+    ];
+    for (at, mode) in starts.iter().copied() {
+        ig.mode = mode;
+        let chain = above(&texts, &d, at.as_bytes(), mode);
+        ig.adopt(&texts, &chain[..]);
+        let _ = enter_at(&mut ig, &texts, &d, "p/q/r");
+        got.push(if ig.wanted(Skipped, b"g1", b"p/q/r/g1", FileType::File) { b'y' } else { b'n' })
+    };
+    assert_eq(debug_str(&got[..]), debug_str(b"nnnynnny"))
 }
 
 // Links that climb out of their directory, followed from the working directory as ripgrep
@@ -635,36 +630,35 @@ fn a_link_that_climbs_is_followed_from_the_working_directory() with
     Panic,
     Free,
 {
-    with MemFs(slots()) {
-        let d = root().expect("no root");
-        for dir in ["a", "b/c", "real/info", "s/.git", "s/r"].iter().copied() {
-            d.create_dir_all(dir.as_bytes()).expect("cannot make a directory")
-        };
-        d.symlink(b"../nowhere", b"a/.git").expect("cannot link a/.git");
-        d.symlink(b"../real", b"b/.git").expect("cannot link b/.git");
-        d.symlink(b"../../rules", b"b/c/.gitignore").expect("cannot link b/c/.gitignore");
-        d.symlink(b"../nowhere", b"s/r/.git").expect("cannot link s/r/.git");
-        d.write_all(b"a/.gitignore", b"g*\n").expect("cannot write a/.gitignore");
-        d.write_all(b"b/.gitignore", b"g*\n").expect("cannot write b/.gitignore");
-        d.write_all(b"real/info/exclude", b"x*\n").expect("cannot write the exclude");
-        d.write_all(b"rules", b"k3\n").expect("cannot write rules");
-        d.write_all(b"s/.gitignore", b"a\n").expect("cannot write s/.gitignore");
-        let texts: Mutex<Buf<Text>> = mutex(Buf::new());
-        let ig = Ignore::new(InRepository);
-        let got: Buf<u8> = Buf::new();
-        let _ = enter_at(&mut ig, &texts, &d, "a");
-        kept(&mut ig, &["a/g1"], &mut got);
-        ig.chain.truncate(0);
-        let _ = enter_at(&mut ig, &texts, &d, "b");
-        kept(&mut ig, &["b/g2", "b/x2", "b/k2"], &mut got);
-        let _ = enter_at(&mut ig, &texts, &d, "b/c");
-        kept(&mut ig, &["b/c/k3"], &mut got);
-        ig.chain.truncate(0);
-        let _ = enter_at(&mut ig, &texts, &d, "s");
-        let _ = enter_at(&mut ig, &texts, &d, "s/r");
-        kept(&mut ig, &["s/r/a"], &mut got);
-        assert_eq(debug_str(&got[..trim(&got[..])]), debug_str(b"y nny n n"))
-    }
+    with MemFs(slots());
+    let d = root().expect("no root");
+    for dir in ["a", "b/c", "real/info", "s/.git", "s/r"].iter().copied() {
+        d.create_dir_all(dir.as_bytes()).expect("cannot make a directory")
+    };
+    d.symlink(b"../nowhere", b"a/.git").expect("cannot link a/.git");
+    d.symlink(b"../real", b"b/.git").expect("cannot link b/.git");
+    d.symlink(b"../../rules", b"b/c/.gitignore").expect("cannot link b/c/.gitignore");
+    d.symlink(b"../nowhere", b"s/r/.git").expect("cannot link s/r/.git");
+    d.write_all(b"a/.gitignore", b"g*\n").expect("cannot write a/.gitignore");
+    d.write_all(b"b/.gitignore", b"g*\n").expect("cannot write b/.gitignore");
+    d.write_all(b"real/info/exclude", b"x*\n").expect("cannot write the exclude");
+    d.write_all(b"rules", b"k3\n").expect("cannot write rules");
+    d.write_all(b"s/.gitignore", b"a\n").expect("cannot write s/.gitignore");
+    let texts: Mutex<Buf<Text>> = mutex(Buf::new());
+    let ig = Ignore::new(InRepository);
+    let got: Buf<u8> = Buf::new();
+    let _ = enter_at(&mut ig, &texts, &d, "a");
+    kept(&mut ig, &["a/g1"], &mut got);
+    ig.chain.truncate(0);
+    let _ = enter_at(&mut ig, &texts, &d, "b");
+    kept(&mut ig, &["b/g2", "b/x2", "b/k2"], &mut got);
+    let _ = enter_at(&mut ig, &texts, &d, "b/c");
+    kept(&mut ig, &["b/c/k3"], &mut got);
+    ig.chain.truncate(0);
+    let _ = enter_at(&mut ig, &texts, &d, "s");
+    let _ = enter_at(&mut ig, &texts, &d, "s/r");
+    kept(&mut ig, &["s/r/a"], &mut got);
+    assert_eq(debug_str(&got[..trim(&got[..])]), debug_str(b"y nny n n"))
 }
 
 // A PATH's directories are those `canonicalize` gives (the tree `paths` of bench/grep/parity.sh):
@@ -673,39 +667,32 @@ fn a_link_that_climbs_is_followed_from_the_working_directory() with
 // `a/../b` is `b`, in no repository, though `a/b` is in `a`'s.
 #[test]
 fn a_path_resolves_as_canonicalize_resolves_it() with Alloc, Loopback, Lock, Panic, Free {
-    with MemFs(slots()) {
-        let d = root().expect("no root");
-        for dir in [
-            "a/.git",
-            "a/b",
-            "b",
-            "repo/.git",
-            "repo/sub",
-            "plain",
-            "r/.git",
-        ].iter().copied() { d.create_dir_all(dir.as_bytes()).expect("cannot make a directory") };
-        let ignores = [".gitignore", "repo/sub/.gitignore", "plain/.gitignore", "b/.gitignore"];
-        for g in ignores.iter().copied() {
-            d.write_all(g.as_bytes(), b"g\n").expect("cannot write a .gitignore")
-        };
-        d.symlink(b"repo/sub", b"lnk").expect("cannot link lnk");
-        d.symlink(b"../plain", b"r/lnk").expect("cannot link r/lnk");
-        let texts: Mutex<Buf<Text>> = mutex(Buf::new());
-        let ig = Ignore::new(InRepository);
-        let got: Buf<u8> = Buf::new();
-        for (at, file) in [
-            ("a/..", "a/../g"),
-            ("lnk", "lnk/g"),
-            ("r/lnk", "r/lnk/g"),
-            ("a/../b", "a/../b/g"),
-        ].iter().copied() {
-            let chain = above(&texts, &d, at.as_bytes(), InRepository);
-            ig.adopt(&texts, &chain[..]);
-            let _ = enter_at(&mut ig, &texts, &d, at);
-            kept(&mut ig, &[file], &mut got)
-        };
-        assert_eq(debug_str(&got[..trim(&got[..])]), debug_str(b"y n y y"))
-    }
+    with MemFs(slots());
+    let d = root().expect("no root");
+    for dir in ["a/.git", "a/b", "b", "repo/.git", "repo/sub", "plain", "r/.git"].iter().copied() {
+        d.create_dir_all(dir.as_bytes()).expect("cannot make a directory")
+    };
+    let ignores = [".gitignore", "repo/sub/.gitignore", "plain/.gitignore", "b/.gitignore"];
+    for g in ignores.iter().copied() {
+        d.write_all(g.as_bytes(), b"g\n").expect("cannot write a .gitignore")
+    };
+    d.symlink(b"repo/sub", b"lnk").expect("cannot link lnk");
+    d.symlink(b"../plain", b"r/lnk").expect("cannot link r/lnk");
+    let texts: Mutex<Buf<Text>> = mutex(Buf::new());
+    let ig = Ignore::new(InRepository);
+    let got: Buf<u8> = Buf::new();
+    for (at, file) in [
+        ("a/..", "a/../g"),
+        ("lnk", "lnk/g"),
+        ("r/lnk", "r/lnk/g"),
+        ("a/../b", "a/../b/g"),
+    ].iter().copied() {
+        let chain = above(&texts, &d, at.as_bytes(), InRepository);
+        ig.adopt(&texts, &chain[..]);
+        let _ = enter_at(&mut ig, &texts, &d, at);
+        kept(&mut ig, &[file], &mut got)
+    };
+    assert_eq(debug_str(&got[..trim(&got[..])]), debug_str(b"y n y y"))
 }
 
 // A PATH through a chain of links (the tree `hops` of bench/grep/parity.sh): the reference
@@ -713,33 +700,32 @@ fn a_path_resolves_as_canonicalize_resolves_it() with Alloc, Loopback, Lock, Pan
 // `c/l38` the repository `c` counts and beneath `c/l39` none does, though both are searched.
 #[test]
 fn a_path_resolves_through_39_links_and_not_40() with Alloc, Loopback, Lock, Panic, Free {
-    with MemFs(slots()) {
-        let d = root().expect("no root");
-        d.create_dir_all(b"c/.git").expect("cannot make c/.git");
-        d.create_dir_all(b"c/d").expect("cannot make c/d");
-        d.write_all(b"c/d/.gitignore", b"g\n").expect("cannot write c/d/.gitignore");
-        for i in 0..40 {
-            let (target, link): (Buf<u8>, Buf<u8>) = (Buf::new(), to_buf(b"c/l"));
-            if i == 0 {
-                target.push(b'd')
-            } else {
-                target.push(b'l');
-                put_uint(&mut target, (i - 1).wrap::<u64>())
-            };
-            put_uint(&mut link, i.wrap::<u64>());
-            d.symlink(&target[..], &link[..]).expect("cannot link")
+    with MemFs(slots());
+    let d = root().expect("no root");
+    d.create_dir_all(b"c/.git").expect("cannot make c/.git");
+    d.create_dir_all(b"c/d").expect("cannot make c/d");
+    d.write_all(b"c/d/.gitignore", b"g\n").expect("cannot write c/d/.gitignore");
+    for i in 0..40 {
+        let (target, link): (Buf<u8>, Buf<u8>) = (Buf::new(), to_buf(b"c/l"));
+        if i == 0 {
+            target.push(b'd')
+        } else {
+            target.push(b'l');
+            put_uint(&mut target, (i - 1).wrap::<u64>())
         };
-        let texts: Mutex<Buf<Text>> = mutex(Buf::new());
-        let ig = Ignore::new(InRepository);
-        let got: Buf<u8> = Buf::new();
-        for (at, file) in [("c/l38", "c/l38/g"), ("c/l39", "c/l39/g")].iter().copied() {
-            let chain = above(&texts, &d, at.as_bytes(), InRepository);
-            ig.adopt(&texts, &chain[..]);
-            let _ = enter_at(&mut ig, &texts, &d, at);
-            kept(&mut ig, &[file], &mut got)
-        };
-        assert_eq(debug_str(&got[..trim(&got[..])]), debug_str(b"n y"))
-    }
+        put_uint(&mut link, i.wrap::<u64>());
+        d.symlink(&target[..], &link[..]).expect("cannot link")
+    };
+    let texts: Mutex<Buf<Text>> = mutex(Buf::new());
+    let ig = Ignore::new(InRepository);
+    let got: Buf<u8> = Buf::new();
+    for (at, file) in [("c/l38", "c/l38/g"), ("c/l39", "c/l39/g")].iter().copied() {
+        let chain = above(&texts, &d, at.as_bytes(), InRepository);
+        ig.adopt(&texts, &chain[..]);
+        let _ = enter_at(&mut ig, &texts, &d, at);
+        kept(&mut ig, &[file], &mut got)
+    };
+    assert_eq(debug_str(&got[..trim(&got[..])]), debug_str(b"n y"))
 }
 
 // What `ig`'s files of kind `s` say of each of `paths`, by `judge` or by `judge_fenced`, a byte
@@ -768,37 +754,34 @@ fn judged(ig: &mut Ignore, s: Source, fenced: Bool, paths: &[Str]) -> Buf<u8> wi
 // `--no-require-git` keep the plain one.
 #[test]
 fn the_two_loops_read_each_level_alike() with Alloc, Loopback, Lock, Panic, Free {
-    with MemFs(slots()) {
-        let d = root().expect("no root");
-        d.create_dir_all(b"repo/.git").expect("cannot make repo/.git");
-        d.create_dir_all(b"repo/sub/d").expect("cannot make repo/sub/d");
-        d.write_all(b"repo/sub/.gitignore", b"/x\n").expect("cannot write repo/sub/.gitignore");
-        d.create_dir_all(b"t/a/b").expect("cannot make t/a/b");
-        d.write_all(b"t/.gitignore", b"*.o\n/top\n").expect("cannot write t/.gitignore");
-        d.write_all(b"t/a/.gitignore", b"!keep.o\n/x\nb/*.t\n").expect(
-            "cannot write t/a/.gitignore",
-        );
-        d.write_all(b"t/a/b/.gitignore", b"y\n").expect("cannot write t/a/b/.gitignore");
-        let texts: Mutex<Buf<Text>> = mutex(Buf::new());
-        let ig = Ignore::new(InRepository);
-        let got: Buf<u8> = Buf::new();
-        let _ = enter_at(&mut ig, &texts, &d, "repo");
-        let _ = enter_at(&mut ig, &texts, &d, "repo/sub");
-        kept(&mut ig, &["repo/sub/x", "repo/sub/y", "repo/sub/d/x"], &mut got);
-        assert_eq(debug_str(&got[..trim(&got[..])]), debug_str(b"nyy"));
-        let plain = Ignore::new(Everywhere);
-        let (fenced, unfenced): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
-        let levels = [
-            ("t", ["t/x.o", "t/top", "t/y"]),
-            ("t/a", ["t/a/top", "t/a/keep.o", "t/a/x"]),
-            ("t/a/b", ["t/a/b/x", "t/a/b/c.t", "t/a/b/y"]),
-        ];
-        for (dir, paths) in levels.iter().copied() {
-            let _ = enter_at(&mut plain, &texts, &d, dir);
-            fenced.append(&mut judged(&mut plain, Git, true, &paths));
-            unfenced.append(&mut judged(&mut plain, Git, false, &paths))
-        };
-        assert_eq(debug_str(&fenced[..]), debug_str(&unfenced[..]));
-        assert_eq(debug_str(&fenced[..]), debug_str(b"ii--ki-ii"))
-    }
+    with MemFs(slots());
+    let d = root().expect("no root");
+    d.create_dir_all(b"repo/.git").expect("cannot make repo/.git");
+    d.create_dir_all(b"repo/sub/d").expect("cannot make repo/sub/d");
+    d.write_all(b"repo/sub/.gitignore", b"/x\n").expect("cannot write repo/sub/.gitignore");
+    d.create_dir_all(b"t/a/b").expect("cannot make t/a/b");
+    d.write_all(b"t/.gitignore", b"*.o\n/top\n").expect("cannot write t/.gitignore");
+    d.write_all(b"t/a/.gitignore", b"!keep.o\n/x\nb/*.t\n").expect("cannot write t/a/.gitignore");
+    d.write_all(b"t/a/b/.gitignore", b"y\n").expect("cannot write t/a/b/.gitignore");
+    let texts: Mutex<Buf<Text>> = mutex(Buf::new());
+    let ig = Ignore::new(InRepository);
+    let got: Buf<u8> = Buf::new();
+    let _ = enter_at(&mut ig, &texts, &d, "repo");
+    let _ = enter_at(&mut ig, &texts, &d, "repo/sub");
+    kept(&mut ig, &["repo/sub/x", "repo/sub/y", "repo/sub/d/x"], &mut got);
+    assert_eq(debug_str(&got[..trim(&got[..])]), debug_str(b"nyy"));
+    let plain = Ignore::new(Everywhere);
+    let (fenced, unfenced): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
+    let levels = [
+        ("t", ["t/x.o", "t/top", "t/y"]),
+        ("t/a", ["t/a/top", "t/a/keep.o", "t/a/x"]),
+        ("t/a/b", ["t/a/b/x", "t/a/b/c.t", "t/a/b/y"]),
+    ];
+    for (dir, paths) in levels.iter().copied() {
+        let _ = enter_at(&mut plain, &texts, &d, dir);
+        fenced.append(&mut judged(&mut plain, Git, true, &paths));
+        unfenced.append(&mut judged(&mut plain, Git, false, &paths))
+    };
+    assert_eq(debug_str(&fenced[..]), debug_str(&unfenced[..]));
+    assert_eq(debug_str(&fenced[..]), debug_str(b"ii--ki-ii"))
 }

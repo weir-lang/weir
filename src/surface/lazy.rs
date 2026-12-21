@@ -257,6 +257,9 @@ pub(crate) fn trigger(node: &Node, token: TokenKind, text: &str) -> Option<&'sta
         {
             "<"
         }
+        // `x in lo..hi` compares `x` with each end (parse/build/chain.rs) and makes no range.
+        (K::ExprIn, TokenKind::Kw) if !builtin_comparison(node, false) => "<",
+        (K::ExprIn, TokenKind::Sym(Sym::DotDot | Sym::DotDotEq)) => return None,
         (
             K::IndexArg | K::ExprIndex | K::ExprArray | K::ExprArrayList | K::Pattern,
             TokenKind::Sym(Sym::LBracket),
@@ -264,7 +267,7 @@ pub(crate) fn trigger(node: &Node, token: TokenKind, text: &str) -> Option<&'sta
         // A counted `for` over a range is a Core W loop (control.rs `lower_for`), which calls
         // nothing of std, and its `..` is its own separator, no range value.
         (K::ExprFor, TokenKind::Sym(Sym::DotDot | Sym::DotDotEq)) => return None,
-        (K::ExprFor, TokenKind::Kw) if counted(node) => return None,
+        (K::ExprFor, TokenKind::Kw) if text != "for" || counted(node) => return None,
         (_, TokenKind::Sym(Sym::DotDot | Sym::DotDotEq)) => "..",
         (K::ExprFor, TokenKind::Kw) => "for",
         // A closure-trait bound `F: Fn(A) -> R`, whose one keyword is a `Fn` no identifier writes.
@@ -296,13 +299,25 @@ fn builtin_comparison(node: &Node, eq: bool) -> bool {
             _ => false,
         }
     }
-    node.child_nodes().any(|operand| literal(operand, eq))
+    let mut operands = node.child_nodes();
+    if node.kind == K::ExprIn {
+        // `x` meets each end: a literal `x`, or two literal ends.
+        return operands.next().is_some_and(|x| literal(x, eq)) || operands.all(|e| literal(e, eq));
+    }
+    operands.any(|operand| literal(operand, eq))
 }
 
-/// Whether `for` loop `node` iterates a range, `for i in lo..hi` (`..=`), whose `..` the
-/// parser keeps as the loop's own token (`allow_range`).
+/// A lockstep counter also has `..`, but its companion still needs std's element borrow.
 fn counted(node: &Node) -> bool {
-    (node.tokens()).any(|t| matches!(t.kind, TokenKind::Sym(Sym::DotDot | Sym::DotDotEq)))
+    let mut range = false;
+    for t in node.tokens() {
+        match t.kind {
+            TokenKind::Sym(Sym::Comma) => return false,
+            TokenKind::Sym(Sym::DotDot | Sym::DotDotEq) => range = true,
+            _ => {}
+        }
+    }
+    range
 }
 
 /// Whether expression, type or pattern `node`, whose own tokens hold a `(`, is a tuple

@@ -3,6 +3,7 @@
 //! terms); the items (`item.rs`) call them and the expressions (`expr.rs`), which call them too.
 //! A type reaches an expression (an array's length written in place) through `expr`.
 
+mod chain;
 mod expr;
 mod item;
 
@@ -71,6 +72,8 @@ struct Builder<'s> {
     lifted: std::cell::RefCell<Vec<Item>>,
     /// The `S-Inline` errors of the hints met (`hint`).
     refused: std::cell::RefCell<Vec<SurfaceError>>,
+    /// The comparison chains' locals named so far (`__cmpN`, chain.rs).
+    cmp_temps: std::cell::Cell<usize>,
 }
 
 /// What the roots of a clause's fact terms may name (surface.md §2); any other root starts the
@@ -141,6 +144,7 @@ impl<'s> Builder<'s> {
             src,
             lifted: Default::default(),
             refused: Default::default(),
+            cmp_temps: Default::default(),
         }
     }
 
@@ -401,7 +405,7 @@ impl<'s> Builder<'s> {
     fn facts(&self, clause: Option<&Node>, scope: &FactScope) -> Vec<Fact> {
         (clause.into_iter())
             .flat_map(|c| c.child_nodes_of(SyntaxKind::FactAtom))
-            .map(|a| self.fact(a, scope))
+            .flat_map(|a| self.fact(a, scope))
             .collect()
     }
 
@@ -430,35 +434,61 @@ impl<'s> Builder<'s> {
                     tparam,
                 };
                 let facts = (ch.child_nodes_of(SyntaxKind::FactAtom))
-                    .map(|a| self.fact(a, &scope))
+                    .flat_map(|a| self.fact(a, &scope))
                     .collect();
                 EnsureChain { guard, facts }
             })
             .collect()
     }
 
-    fn fact(&self, n: &Node, scope: &FactScope) -> Fact {
-        let mut terms = n.child_nodes_of(SyntaxKind::FactTerm);
-        let lhs = self.term(terms.next().unwrap(), scope);
-        let rhs = self.term(terms.next().unwrap(), scope);
-        let op = n
-            .tokens()
-            .find_map(|t| match t.kind {
-                TokenKind::Sym(Sym::Lt) => Some(FactOp::Lt),
-                TokenKind::Sym(Sym::Le) => Some(FactOp::Le),
-                TokenKind::Sym(Sym::Gt) => Some(FactOp::Gt),
-                TokenKind::Sym(Sym::Ge) => Some(FactOp::Ge),
-                TokenKind::Sym(Sym::EqEq) => Some(FactOp::Eq),
-                TokenKind::Sym(Sym::Ne) => Some(FactOp::Ne),
-                _ => None,
-            })
-            .unwrap();
-        Fact {
-            lhs,
-            op,
-            rhs,
-            span: n.span(self.file),
+    /// The facts of atom `n`: `a op b`; one per adjacent pair of a chain `a op b op c …`, each
+    /// at its pair's span; `x >= lo` and `x < hi` (`x <= hi` for `..=`) of `x in lo..hi`, both
+    /// at the atom's span.
+    fn fact(&self, n: &Node, scope: &FactScope) -> Vec<Fact> {
+        let nodes: Vec<&Node> = n.child_nodes_of(SyntaxKind::FactTerm).collect();
+        // Each term once: a term may lift a `const` (`lift_const`).
+        let terms: Vec<Term> = nodes.iter().map(|t| self.term(t, scope)).collect();
+        let mut ops = n.tokens().filter_map(|t| match t.kind {
+            TokenKind::Sym(Sym::Lt) => Some(FactOp::Lt),
+            TokenKind::Sym(Sym::Le) => Some(FactOp::Le),
+            TokenKind::Sym(Sym::Gt) => Some(FactOp::Gt),
+            TokenKind::Sym(Sym::Ge) => Some(FactOp::Ge),
+            TokenKind::Sym(Sym::EqEq) => Some(FactOp::Eq),
+            TokenKind::Sym(Sym::Ne) => Some(FactOp::Ne),
+            // `x in lo..=hi`'s upper bound is inclusive.
+            TokenKind::Sym(Sym::DotDot) => Some(FactOp::Lt),
+            TokenKind::Sym(Sym::DotDotEq) => Some(FactOp::Le),
+            _ => None,
+        });
+        if n.tokens().any(|t| t.kind == TokenKind::Kw) {
+            let span = n.span(self.file);
+            let [x, lo, hi] = <[Term; 3]>::try_from(terms).unwrap();
+            return vec![
+                Fact {
+                    lhs: x.clone(),
+                    op: FactOp::Ge,
+                    rhs: lo,
+                    span,
+                },
+                Fact {
+                    lhs: x,
+                    op: ops.next().unwrap(),
+                    rhs: hi,
+                    span,
+                },
+            ];
         }
+        (ops.enumerate())
+            .map(|(i, op)| Fact {
+                lhs: terms[i].clone(),
+                op,
+                rhs: terms[i + 1].clone(),
+                span: Span {
+                    hi: nodes[i + 1].span(self.file).hi,
+                    ..nodes[i].span(self.file)
+                },
+            })
+            .collect()
     }
 
     /// An origin range's bound: `path + offset`, or an integer literal alone (negative with a

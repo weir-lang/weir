@@ -126,6 +126,7 @@ pub enum SyntaxKind {
     Edges,
     Block,
     StmtLet,
+    StmtWith,
     StmtExpr,
     Expr,
     ExprUnit,
@@ -144,6 +145,8 @@ pub enum SyntaxKind {
     ExprBinary,
     /// `a..b` or `a..=b`, a range value.
     ExprRange,
+    /// `x in lo..hi` or `x in lo..=hi`: whether `x` lies in the range (its `..` is its own token).
+    ExprIn,
     /// `a ?? b`: the payload of an `Option`, else `b`.
     ExprCoalesce,
     ExprTry,
@@ -214,8 +217,8 @@ pub enum SyntaxKind {
     PatternAlt,
     /// `f` or `f: p` of a struct pattern.
     PatField,
-    /// `..` of an array pattern, its rest: a `Pattern` of its own, or under the `PatternAlt` of
-    /// `x @ ..`.
+    /// `..` of an array pattern, its rest, or `..[n]`, a segment of `n` elements: a `Pattern`
+    /// of its own, or under the `PatternAlt` of `x @ ..` or `x @ ..[n]`.
     PatRest,
     Guard,
     /// A body a declarations parse (`parse::Bodies::Skip`) keeps unparsed: its tokens, `{`

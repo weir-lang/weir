@@ -4156,6 +4156,16 @@ fn completion_is_a_function_of_the_buffer_and_an_analysis() {
         items.into_iter().map(|i| i.label.to_string()).collect()
     };
 
+    let packet =
+        "fn f() { with sink = Log; let [tag @ ..[2], rest @ ..] = s else { return }; here }";
+    let names = labels(None, packet, "; here");
+    for name in ["sink", "tag", "rest"] {
+        assert!(names.iter().any(|l| l == name), "{name}: {names:?}");
+    }
+    let zipped = "fn f() { for lhs in xs, rhs in ys { here } }";
+    let inside = labels(None, zipped, "{ here");
+    assert!(inside.iter().any(|l| l == "lhs") && inside.iter().any(|l| l == "rhs"));
+    assert!(!labels(None, zipped, "in ys").iter().any(|l| l == "lhs"));
     let broken = editing("    let k = (1 + ;\n    wi");
     let names = complete(None, &broken, at(&broken, "    wi"));
     let sq = names.iter().find(|i| i.label == "sq").expect("sq");
@@ -8426,6 +8436,62 @@ fn main() -> Int with Alloc, Panic {
         let res = client.request("textDocument/hover", doc_pos(uri, line, col));
         let shown = hover_value(&res);
         assert!(shown.contains(want), "{needle}: {shown}");
+    }
+    assert_eq!(client.shutdown_and_exit(), 0);
+}
+
+#[test]
+fn scoped_installs_and_lockstep_views_over_the_protocol() {
+    let src = "effect Log { fn put(x: u8); }
+handler Sink for Log { fn put(_x) {} }
+fn emit(s: &[u8]) {
+    let [tag @ ..[1], data @ ..] = s else { return };
+    with log = Sink;
+    for i in 0.., byte in data {
+        if *byte in 0..=9 && i < tag.len() { log.put(*byte) }
+    }
+    with inner = Sink { inner.put(0) }
+}
+fn main() { emit(b\"ID\") }
+";
+    let mut client = LspClient::start(&NAV_CAPS);
+    let uri = "file:///tmp/weir_lsp_header.weir";
+    client.open(uri, src);
+    for (needle, want) in [
+        ("log =", "with log = Sink"),
+        ("log.put", "with log = Sink"),
+        ("inner.put", "with inner = Sink"),
+        ("data @", "data: &[u8]"),
+        ("data {", "data: &[u8]"),
+        ("byte in 0", "byte: &{s[i]} u8"),
+        ("tag.len", "tag: &[u8]"),
+    ] {
+        let (line, col) = needle_pos(src, needle, 0, 0);
+        let res = client.request("textDocument/hover", doc_pos(uri, line, col));
+        assert_eq!(
+            hover_value(&res),
+            format!("```weir\n{want}\n```"),
+            "{needle}"
+        );
+    }
+    for (i, (name, use_site)) in [
+        ("log", "log.put"),
+        ("inner", "inner.put"),
+        ("data", "data {"),
+        ("byte", "byte in 0"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_renames(
+            &mut client,
+            &format!("file:///tmp/weir_lsp_install_{i}.weir"),
+            src,
+            (use_site, 0),
+            "output",
+            &src.replace(name, "output"),
+            "output",
+        );
     }
     assert_eq!(client.shutdown_and_exit(), 0);
 }

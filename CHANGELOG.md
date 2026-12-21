@@ -10,6 +10,14 @@ The first public release.
 
 ### Added
 
+- **Scoped handlers.** `with H;` installs `H` for the rest of the block. Named installs (`with c = H;`) and region activations (`with scratch;`) work too. Keep braces for a shorter scope.
+- **Slice segments.** `[header @ ..[4], rest @ ..]` borrows the first four elements together and the rest separately. A short input fails the pattern.
+- **Bounds.** Write `lo <= i < hi` or `i in lo..hi`. Use `..=` for an inclusive upper bound.
+- **Lockstep loops.** `for x in a, y in b` walks equal-length slices together. `for i in 0.., x in a` gives each element its index.
+- **Borrowed loop sources.** Write `for x in &mut buf[lo..hi]` directly, including in a lockstep header. A loop over `&rows[i]` selects its row once, even if the body changes `i`.
+- **Editor navigation.** Hover over a named capability to see its installation. Go to definition and rename work on both scoped and braced installs.
+- **Playground.** Run `websocket` to see a masked frame split into fields and unmasked in a single loop.
+
 - **Tuple structs.** `struct Meters(pub f64): copy;` is built `Meters(3.0)`, matched `Meters(m)` and read `.0`, and its name is a function value (`xs.map(Meters)`). A newtype costs nothing in a compiled program. std's `Reverse` and tuples are tuple structs: write `Reverse(x)` and `Reverse(key)` where `Reverse::new(x)` and `Reverse { _0: key }` stood.
 - **`&` in patterns.** `Some(&x)` over the `Option<&Int>` a `get` answers binds the `Int`, and `for &x in &xs` copies each element. The value must be `copy`. `&` takes a name, `_` or a variant, and a tuple or struct at the top of a pattern.
 - **`swap(&mut a, &mut b)`** exchanges two places of any sized type, with no `use`, as Rust's `mem::swap` does. Two elements of one buffer are `v.swap(i, j)`.
@@ -181,6 +189,8 @@ The first public release.
 - **Behaviour bounds are limits.** `limit steady = …;` declares one, where `bound` did, and `within steady` before the row applies it to a function, a method or a `fn` type (`fn gain(x: Int) -> Int within steady with Panic`, `f: fn(T) -> U within edges {A} with Alloc`), where the name went in the row and a `fn` type wrote `env B` after it; a function's limit may be any limit expression (`within loose + steady`). `weir check` reports each old form with a fix that rewrites it. A `fn` type's own `portable` now comes before its row, so in `fn() -> fn() -> Int portable with Tick`, which no old form flags, `Tick` is now the inner type's: write `fn() -> (fn() -> Int portable) with Tick` to keep it the outer's.
 
 ### Fixed
+
+- A lockstep counter no longer hides the slice operations its loop needs. When equal lengths are unproved, the diagnostic asks for equality instead of suggesting an insufficient one-sided bound.
 
 - Soundness: where a borrow may be stored past a function, closure, operation or handler boundary is read from that boundary's types (one walk finds every `&mut` target, lockable mutex payload and tracked handle target behind its parameters, results and capabilities' operations), closing the routes the checker missed: an operation lending its handler's state through an `&mut` parameter; a callback or boxed closure called with such a capability, or storing through its own capability parameter; a trait operation declaring no origins in generic code; a call handing one capability's state, or a borrow it holds, to where another lends; a generic callee reaching a mutex through a trait method; and a function storing a borrow of one capability's state where another lends, then using the first.
 - Soundness: six program shapes the checker accepted and a monitor caught at run time are refused: borrows stored into a `Mutex` through a copied or callee-made `&Mutex`, an `Rc` cell, a generic locking callee or a tracked arena; a data race through a handler state's `&Mutex` re-pointed after its `with`; a handler operation's reborrow of its state's `&mut`; a stored borrow taken through a shared borrow of an `&mut` field; and a borrow into a field a `finally` moves out.

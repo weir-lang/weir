@@ -3832,6 +3832,7 @@ impl Ctx {
             body: et.body,
             after: et.after,
             text: crate::print::require_text(&r),
+            sides: [r.lhs, r.rhs],
             recursive: et.recursive,
         })
     }

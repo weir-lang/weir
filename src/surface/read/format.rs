@@ -756,6 +756,8 @@ fn sep<'a>(src: &str, (a, ak): At<'_>, (b, bk): At<'_>) -> Doc<'a> {
         (_, S(Sym::Colon)) if bk == K::Effect => false,
         // An array pattern's rest keeps its space (`[a, ..]`, `[x @ ..]`); a range's `..` glues.
         (_, S(Sym::DotDot)) if bk == K::PatRest => false,
+        // A lockstep `for`'s last counter `lo..` keeps its space before the body.
+        (S(Sym::DotDot), S(Sym::LBrace)) if ak == K::ExprFor => false,
         // An empty pair is `{}`, `[v] {}` as an empty block or struct literal.
         (S(Sym::LBrace), S(Sym::RBrace)) => true,
         (
@@ -1410,7 +1412,7 @@ impl<'a> Fmt<'a> {
         let has_stmt = members
             .iter()
             .flatten()
-            .any(|e| matches!(e, El::Node(m) if matches!(m.kind, K::StmtLet | K::StmtExpr)));
+            .any(|e| matches!(e, El::Node(m) if matches!(m.kind, K::StmtLet | K::StmtWith | K::StmtExpr)));
         let broken = always || has_stmt || members.len() > 1;
         let lead = if grouped { self.leading(open) } else { NIL };
         let open_d = self.tok(open);

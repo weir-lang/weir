@@ -817,17 +817,28 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// `term op term`, the op one of `< <= > >= == !=`.
+    /// `term op term`, the op one of `< <= > >= == !=`; a chain `term op term op term …` of
+    /// one direction, a fact per adjacent pair; or `term in term..term` (`..=`), two facts.
     fn fact_atom(&mut self) -> PResult<()> {
         self.fact_term()?;
-        if !matches!(
-            self.peek().kind,
-            TokenKind::Sym(Sym::Lt | Sym::Le | Sym::Gt | Sym::Ge | Sym::EqEq | Sym::Ne)
-        ) {
-            return self.expected("a comparison `<`, `<=`, `>`, `>=`, `==` or `!=`");
+        if self.eat_kw("in") {
+            self.fact_term()?;
+            if !self.eat_sym(Sym::DotDot) && !self.eat_sym(Sym::DotDotEq) {
+                return self.expected("`..` or `..=`: `in` tests a range `lo..hi` or `lo..=hi`");
+            }
+            return self.fact_term();
         }
+        let Some(first) = self.cmp_op() else {
+            return self.expected("a comparison `<`, `<=`, `>`, `>=`, `==` or `!=`, or `in`");
+        };
         self.bump();
-        self.fact_term()
+        self.fact_term()?;
+        while let Some(op) = self.cmp_op() {
+            self.chain_step(first, op);
+            self.bump();
+            self.fact_term()?;
+        }
+        Ok(())
     }
 
     /// An expression at additive precedence, with no struct literal or range: a comparison,

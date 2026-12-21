@@ -223,6 +223,8 @@ impl Report {
         } else if self.errors.is_empty() {
             Ok(())
         } else {
+            // A shared operand of two comparisons is one written use of an unknown name.
+            self.errors.dedup_by(|a, b| a.rule == SRule::Name && a == b);
             Err(crate::surface::fold_lacks(std::mem::take(&mut self.errors)))
         };
         let mut seen = HashSet::new();

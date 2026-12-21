@@ -32,10 +32,11 @@ pub(super) fn written<'s>(n: &Node, src: &'s str) -> &'s str {
 /// Where a declaration's text is cut: before a function's body or a type's members.
 fn cut(n: &Node) -> Option<u32> {
     match n.kind {
-        K::Fn | K::ImplMethod | K::TraitMethod | K::Extern | K::Clause => (n.child_nodes())
-            .filter(|b| matches!(b.kind, K::Block | K::Skipped))
-            .last()
-            .map(|b| b.lo),
+        K::Fn | K::ImplMethod | K::TraitMethod | K::Extern | K::Clause | K::ExprWith => (n
+            .child_nodes())
+        .filter(|b| matches!(b.kind, K::Block | K::Skipped))
+        .last()
+        .map(|b| b.lo),
         // A tuple struct (`struct N(A);`) is shown whole, but for its drop glue.
         K::Struct | K::Enum | K::Effect | K::Trait | K::Handler | K::Impl => (n.tokens())
             .find(|t| t.kind == TokenKind::Sym(Sym::LBrace))
@@ -231,14 +232,34 @@ pub(in crate::lsp) fn self_type(root: &Node, src: &str, offset: u32) -> Option<S
     ))
 }
 
+/// A capability is not a value: show its installation, not the result of its first operation.
+pub(in crate::lsp) fn installation(root: &Node, src: &str, offset: u32) -> Option<String> {
+    let path = path_to(root, offset);
+    let n = path.last()?;
+    (matches!(n.kind, K::StmtWith | K::ExprWith)
+        && n.tokens()
+            .find(|t| t.kind == TokenKind::Ident)
+            .is_some_and(|t| t.lo == offset)
+        && n.tokens().any(|t| t.kind == TokenKind::Sym(Sym::Assign)))
+    .then(|| decl_text(n, src))
+}
+
 /// How the binder whose identifier is at byte `offset` of `root` is typed.
 pub(in crate::lsp) fn binder_at(root: &Node, offset: u32) -> Binder {
     let path = path_to(root, offset);
     let Some(n) = path.last() else {
         return Binder::Unknown;
     };
+    // A view or lockstep binding has a generated initializer at the identifier itself.
+    let at_name = || {
+        n.tokens()
+            .find(|t| t.lo == offset && t.kind == TokenKind::Ident)
+            .map_or(Binder::Unknown, |t| Binder::Init(t.lo, t.hi))
+    };
     match n.kind {
         K::Param => param_binder(n),
+        K::PatternAlt if n.child_node(K::PatRest).is_some() => at_name(),
+        K::ExprFor if n.tokens().any(|t| t.kind == TokenKind::Sym(Sym::Comma)) => at_name(),
         K::StmtLet => match let_binder(n) {
             Some((name, binder)) if name.lo == offset => binder,
             _ => Binder::Unknown,

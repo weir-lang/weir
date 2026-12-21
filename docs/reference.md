@@ -368,8 +368,8 @@ fn main() -> Int with Alloc {
 use std::string::{println};
 
 fn find(xs: &[Int], want: Int) -> Option<usize> {
-    for i in 0..xs.len() {
-        if xs[i] == want {
+    for x in xs, i in 0.. {
+        if *x == want {
             return Some(i);
         }
     }
@@ -457,7 +457,7 @@ Blocks, `if` and `match` are expressions. Operands are evaluated left to right. 
 
 ### 3.1 Operators
 
-From the tightest binding to the loosest. All binary operators but `??`, the comparisons and ranges associate to the left; `??` associates to the right, and comparisons do not chain.
+From the tightest binding to the loosest. All binary operators but `??`, the comparisons and ranges associate to the left; `??` associates to the right, and comparisons chain (below).
 
 | level | operators | on | behaviour |
 |---|---|---|---|
@@ -474,7 +474,8 @@ From the tightest binding to the loosest. All binary operators but `??`, the com
 | 6 | `&` | integers | bitwise and |
 | 7 | `^` | integers | bitwise exclusive or |
 | 8 | `\|` | integers | bitwise or |
-| 9 | `==` `!=` `<` `<=` `>` `>=` | both operands of one type | numbers and `Bool` directly; any other type through its `Eq` or `Ord` impl (§5.8) |
+| 9 | `==` `!=` `<` `<=` `>` `>=` | both operands of one type | numbers and `Bool` directly; any other type through its `Eq` or `Ord` impl (§5.8); `lo <= i < hi` chains |
+| 9 | `x in lo..hi` `x in lo..=hi` | `x` and the ends of one type | `lo <= x < hi` (`x <= hi` for `..=`), `x` evaluated first; makes no range |
 | 10 | `&&` | `Bool` | evaluates its right side only if the left is `true` |
 | 11 | `\|\|` | `Bool` | evaluates its right side only if the left is `false` |
 | 12 | `??` | `Option<T>` on the left, `T` on the right | the payload of a `Some`, else the right side, evaluated only on `None` (§3.6) |
@@ -482,6 +483,31 @@ From the tightest binding to the loosest. All binary operators but `??`, the com
 | 14 | `e on_abort { … }` | | a guard (§3.12) |
 
 The bitwise operators bind tighter than the comparisons, unlike C: `a & m == 0` is `(a & m) == 0`. A closure after a binary operator takes a space, `a + |x| x`, because `+|` is one operator.
+
+**Comparison chains and `in`** [from Python]. `a < b <= c` is `a < b && b <= c`, with each operand evaluated once, left to right, and the chain stops at the first comparison that is `false`, before the next operand is evaluated: `0 <= i < v.len()` tests both bounds. A chain may be as long as you like, and runs one way: all of its operators are `<` and `<=`, or all `>` and `>=`. A chain mixing directions (`a < b > c`), and `==` or `!=` with any other comparison (`a == b == c`), is an error that says to join the comparisons with `&&`; `(a == b) == c` compares a `Bool`. `x in lo..hi` asks whether `x` lies in the range, `lo <= x && x < hi`, and `x in lo..=hi` includes `hi`; `x` is evaluated first, then `lo`, then `hi` only if `x >= lo`. The range is written there, both ends (`x in r` for a range value `r` is an error), and its ends sit at the comparisons' level, so `x in 0..n + 1 && ok` is `(x in 0..(n + 1)) && ok`. `in` does not chain with a comparison or another `in`. A chain or `in` gives the same facts as the comparisons written out (§3.7): `if i in 0..v.len() { v[i] }` needs no `Panic`, and a `requires` or `ensures` may write `requires 0 <= i < n` or `requires i in 0..n`. An operand compared twice that calls a function is bound to a local first, so in `if lo < f() < hi` the facts that pass through `f()`'s value (`lo < hi`) hold in the branch, but not after a `&&`, in a `while` condition or anywhere else a condition is no `if`'s first. Each operand keeps the value it had where it is written, even when a later operand's call writes it through a borrow or a closure: in `x < bump() < y` and `x in lo()..hi`, `x` is copied into a local before the call runs. That moves a value that is not `copy`, so compare `String`s around a call by reference, `&lo <= &name() < &hi`.
+
+```weir
+fn is_digit(c: u8) -> Bool {
+    c in b'0'..=b'9'
+}
+
+fn digits(a: u8, b: u8) -> Bool {
+    a in b'0'..=b'9' && b'0' <= b <= b'9'
+}
+
+fn get(v: &[Int], i: usize) -> Int {
+    if 0 <= i < v.len() { v[i] } else { 0 }
+}
+
+fn main() -> Int with Panic {
+    let xs = [4, 5, 6];
+    let n = if is_digit(b'7') && digits(b'1', b'9') && !digits(b'1', b'x') { 1 } else { 0 };
+    n + get(&xs[..], 2) + get(&xs[..], 3)
+}
+
+//> outcome: value 7
+//> trace:
+```
 
 **What "trap" means.** A trapping operator performs the `Panic` effect when it fails, so the function needs `Panic` in its row (§5.4). In a function *without* `Panic`, `+`, `-`, `/`, `%`, `<<` and `>>` are accepted only where the checker can prove, from the comparisons that dominate the operation, that it cannot fail, and `*` is not accepted at all: write `*%`, `*|` or `checked_mul`. A division or remainder by a divisor proved neither `0` nor `-1` (a literal such as `2` or `-3`, a `const`) needs nothing of its dividend, so `(a +% 5) % 11` and `g(x) / 2` are accepted as `a % 11` is, and a shift needs facts of its amount alone. An unproved `a + b` on two `u8` is ``R-OverflowFact: `+` may overflow: no fact bounds `a + b` within `u8`; put `Panic` in the row to trap instead, use a wrapping or `checked_` form, or establish it with a dominating `if` ``; in a body whose row its trait fixes (the method of an impl of a trait with no associated row), where no `Panic` can be added, it names the trait and offers the wrapping and `checked_` forms instead. A closure literal's row is its own (§3.8), so `.map(|x| x + 1)` traps where `Panic` is in scope. Inside `wrapping { … }`, `+`, `-` and `*` on integers wrap. Every integer type also has the methods `checked_add`, `checked_sub`, `checked_mul`, `checked_div` and `checked_rem`, which answer `None` where the operator would trap, and `saturating_add`, `saturating_sub` and `saturating_mul`.
 
@@ -1006,21 +1032,20 @@ handler Report for Throw<Str> {
 }
 
 fn run(fail: Bool) {
-    with Report {
-        let tx = Tx {};
-        let seat = Seat {};
-        risky(false) on_abort {
-            event("release");
-            discard seat
-        };
-        risky(fail) on_abort {
-            event("release");
-            discard seat
-        };
-        event("commit");
-        discard tx;
+    with Report;
+    let tx = Tx {};
+    let seat = Seat {};
+    risky(false) on_abort {
+        event("release");
         discard seat
-    }
+    };
+    risky(fail) on_abort {
+        event("release");
+        discard seat
+    };
+    event("commit");
+    discard tx;
+    discard seat
 }
 
 fn main() {
@@ -1035,7 +1060,7 @@ fn main() {
 ## 4. Statements and patterns
 
 ```ebnf
-stmt = let | assign | expr ";" | blocklike ;                     (* `assign`: §3.2 *)
+stmt = let | assign | with_head ";" | expr ";" | blocklike ;    (* `assign`: §3.2 *)
 blocklike = if | match | loop | while | for | with | block ;    (* as a statement, needs no `;` *)
 ```
 
@@ -1131,8 +1156,9 @@ alt     = "_" | name                                         (* matches anything
         | "&" alt                                            (* a borrow; `alt` matches what it points to *)
         | ( Name | "Self" ) "{" ( name [ ":" pattern ] ),* [ ".." ] "}"    (* a struct; `..` skips the rest *)
         | "(" pattern "," pattern,* ")" | "(" pattern ")"     (* a tuple; a pattern grouped *)
-        | "[" ( pattern | rest ),* "]" ;                       (* an array's elements, or a slice's; one `rest` at most *)
-rest    = ".." | name "@" ".." ;                             (* the elements between, `name` binding them as a view *)
+        | "[" ( pattern | rest | segment ),* "]" ;            (* one `rest` at most *)
+rest    = [ name "@" ] ".." ;                                (* the elements between, `name` binding them as a view *)
+segment = [ name "@" ] ".." "[" int "]" ;                    (* a fixed number of elements *)
 lit     = [ "-" ] int | byte | char ;
 ```
 
@@ -1249,6 +1275,8 @@ fn main() -> usize with Panic {
 //> outcome: value 735
 //> trace:
 ```
+
+A *segment* `x @ ..[n]` among a slice pattern's elements, `n` an integer literal of at least 1, stands for the next `n` elements and binds `x` to them as a view of the slice's kind (`&[T]`, `&mut [T]`, `&[u8]`), not as an array [new]; `..[n]` alone skips them. Its elements count as `n` `_`s toward the length the pattern matches and its coverage, before or after a rest and with none: `let [tag @ ..[2], len @ ..[2], body @ ..] = packet else { return None };` matches every packet of at least four bytes, and `[a @ ..[2], .., z @ ..[3]]` every slice of at least five elements. Several segments of a `&mut` view are borrowed apart, each its own elements, beside the rest's view. The match proves the length it tests. A leading segment of a shared byte slice can justify a fixed-width read. A mutable byte segment or a generic slice segment may still need a length check on the new view: index it under a test (`if x.len() > 1`), take it apart with a slice pattern of its own, or compare it whole (`tag == b"ok"`). A segment binder over an array is refused (match a view, `&arr[..]`), as a count of 0 is, and a pattern's segments stand for 256 elements together at most (`S-Match`).
 
 A `char` literal matches that character, alone or among alternatives; a `match` on a `char` compares scalar values, and one over many characters is a binary search, not a chain of tests. A range `a..=b` matches the integers, bytes or `char`s from `a` to `b` included, `a..b` those below `b`; both ends are literals of one kind, and a range holding no value is an error. One end may be left open [from Rust]: `a..` runs to the type's largest value, `..=b` and `..b` from its least, so the matched type must be known.
 
@@ -1374,11 +1402,16 @@ fn main() -> Int {
 ```ebnf
 loop  = [ label ":" ] "loop" block ;
 while = [ label ":" ] "while" cond block ;                      (* `cond`: §3 *)
-for   = [ label ":" ] "for" ( name | pattern ) "in" expr [ ( ".." | "..=" ) expr ] block ;
+for   = [ label ":" ] "for" ( ( name | pattern ) "in" expr [ ( ".." | "..=" ) expr ] | input "," input ( "," input )* ) block ;
+input = ( name | pattern ) "in" expr [ ".." ] ;
 label = "'" name ;
 ```
 
 `loop` repeats until a `break`; `break v` makes `v` the value of the `loop` expression. `while c { … }` tests before each round. `while let pattern = e { … }` evaluates `e` before each round, runs the block with the pattern's names bound while `e` matches, and ends the loop the first time it does not: it is `loop { match e { pattern => { … }, _ => break } }`, so `e` is a `match` subject as an `if let`'s is (§3.4), and `break`, `continue` and a label mean this loop. `for` has three forms: over an integer range (`for i in a..b`, `a..=b`), where the checker knows `i` lies in the range, so `v[i]` under `for i in 0..v.len()` needs no `Panic`; over a borrow of a collection (`for x in &v`, `for x in &mut v`), where `x` is a reference to each element, counted over its indices, so `realtime` code may write it: a `Buf`, a slice, an array, and any type with `len()` and `get(i)`/`get_mut(i)` taking a `usize`, such as `Deque`; and over any iterator or cursor (`for x in it`), which pulls each item. A borrow of a collection with no indices is pulled through its own `iter()` (`iter_mut()`), as in Rust: `for (k, v) in &m` pulls a `HashMap`'s `m.iter()` and `for (k, v) in &mut m` its `m.iter_mut()`, and likewise for `BTreeMap`, `HashSet`, `BTreeSet`, `BinaryHeap` and any type with an inherent `iter(&self)`; the loop borrows the collection as the `iter()` loop does, so its body reads it and does not change it. `for x in &e` over a type with neither form is an error naming the type. An array value of `copy` elements is iterated by value, as in Rust 2021: `for k in [1, 2]` and `for x in a` give each element, the array copied once at entry, so the body may write `a`; over an array of other elements `for x in a` is an error naming `&a` and `&mut a`, since nothing moves an element out of an array, and so is one whose element type is not yet known at the loop (`let a = [None, None];` written to only after it), which says to write the array's type. `for c in s.chunks_exact(n)` gives each whole chunk of `n` elements of a `Buf`, slice or array, leaving the last `len % n`: a positive literal `n` makes `n <= c.len()` a fact in the body, and any other `usize` expression `n` is a `panic` when it is 0 in a function with `Panic`, and must be proved above 0 without one. `continue` starts the next round. A label names a loop so that `break 'l` and `continue 'l` reach it from an inner one. `return e` leaves the enclosing function or closure with `e`; a function's last expression is its result, so `return` is for early exits. Every owned local is destroyed on the way out of a loop or function, as at the end of its scope.
+
+A lockstep `for` runs several sources in one counted loop: `for x in a, y in b, z in &mut out { … }` binds the elements at one index of each borrow of a `Buf`, a slice or an array, and a clause `i in 0..` (or `lo..`, with no end) binds that index; each source is evaluated once, left to right, and held for the whole loop. Its sources' lengths must be equal, never cut to the shortest: in a function with `Panic` the loop tests them first and halts when they differ; without `Panic` a fact must prove them equal (`requires a.len() == b.len()`, or a guard such as `if a.len() != b.len() { return None }`), or arrays have one written length.
+
+A borrowed range can go directly in a loop header. `for x in &mut buf[lo..hi]` takes the view once, as if it were bound just before the loop. The same holds in `for i in 0.., x in &bytes[start..]`: the counter starts at zero even when `start` is nonzero. Changing a bound or a row index in the body does not change the source. Bounds on the slice itself still have to be proved or checked.
 
 `for x in it` asks only that `it` have a `next` method answering an `Option`. `std::iter`'s `Iterator`s do (a byte view's `b.split(sep)` and `b.lines()`, `std::bytes`, among them: their views borrow `b`, not the iterator, so they live side by side), and so do the lending cursors of `std::lend`, whose items borrow the cursor: `v.iter_mut()` on a `Buf`, a slice or an array lends `&mut` borrows of its elements (`LendMut`), `d.iter_mut()` on a `Deque` its elements too, and `m.iter_mut()` on a `HashMap` its entries as `(&K, &mut V)` pairs, each good until the next is pulled, so `for (k, v) in &mut m { *v = *v +% *k }` changes a map's values in place. The `LendMut` cursors' adapters (the `Deque`'s too, since decision 6932; not yet the `HashMap`'s, whose `next` is inherent) keep that order: `filter(p)` and `take(n)` lend on, `map(f)` makes a value of each item and is an `Iterator`, so `v.iter_mut().filter(|x| 0 < *x).take(3usize).map(|x| *x).sum()` reads as in Rust, and `for_each(f)` visits each. An item cannot be kept past the next pull, so there is no `collect`, `last` or `max` of the items themselves: `map` them to values first. A cursor's pull loop is not `realtime`: `for x in &mut v` is the same visit, counted. `HashMap` and `Deque` also take a callback, `m.for_each_mut(|k, v| …)` and `d.for_each_mut(|x| …)`.
 
@@ -1462,7 +1495,8 @@ param = name ":" ty ;
 requires = "requires" fact ( ( "," | "&&" ) fact )* ;
 ensures  = "ensures" efact ( "," efact )* ;    (* facts naming `result`, or a guard's names *)
 efact = [ Name "(" pattern ")" "=>" ] fact ( "&&" fact )* ;    (* `Some((i, j)) =>`: of the payload of a `Some` result *)
-fact  = term ( "<" | "<=" | ">" | ">=" | "==" | "!=" ) term ;
+fact  = term cmp term ( cmp term )* | term "in" term ( ".." | "..=" ) term ;    (* a chain runs one way (§3.1); `i in 0..n` is `0 <= i` and `i < n` *)
+cmp   = "<" | "<=" | ">" | ">=" | "==" | "!=" ;
 term  = expr ;    (* at `+`'s precedence: a parameter's path (`v.len()`, `p.0`) plus or minus constants *)
 ```
 
@@ -1766,7 +1800,7 @@ ratom = [ "reserve" ] [ name ":" ] qname [ targs ] [ "in" region ] cattr*   (* a
       | qname ;                                               (* a bound, §6.7 *)
 ```
 
-A row is written after the result type of a function, method, closure type, handler or `drop` block. Each entry names an effect the body may perform, and is a hidden parameter: the caller passes a *capability* for it, the handler instance that answers the effect's operations, taken from its own row or from a `with` block around the call. Rows are never inferred: what a function may do is in its signature. Inside the body an operation is called by its name (`print("x")`), or through the capability, which is named after its effect (`Console.print("x")`) unless the row names it (`out: Console`); two entries for one effect need names. Performing an operation the row does not list is ``S-Cap: no capability in scope provides op `print` ``.
+A row is written after the result type of a function, method, closure type, handler or `drop` block. Each entry names an effect the body may perform, and is a hidden parameter: the caller passes a *capability* for it, the handler instance that answers the effect's operations, taken from its own row or from a `with` in force at the call (§6.4). Rows are never inferred: what a function may do is in its signature. Inside the body an operation is called by its name (`print("x")`), or through the capability, which is named after its effect (`Console.print("x")`) unless the row names it (`out: Console`); two entries for one effect need names. Performing an operation the row does not list is ``S-Cap: no capability in scope provides op `print` ``.
 
 A row declares what the body uses, and nothing more: an entry the body never performs on, passes on or captures, and the signature does not need (a bound naming it, a trait's canonical handler), is ``R-UnusedCap``, whose fix deletes it, since every caller would otherwise have to supply it and every limit hold it. A `pub fn` that means to use an effect later writes `reserve E`: `pub fn fetch(id: Int) -> Int with Alloc, reserve Net`. Its `.iface` entry then carries what a use of `Net` could add, so the release that starts using it changes nothing its callers depend on (`weir interface --diff` reports it `Same`). Only a `pub fn` may reserve.
 
@@ -1801,7 +1835,9 @@ fn both() with out: Console, log: Console {
 
 fn main() {
     with Loud { greet() };
-    with a = Loud { with b = Quiet { both[a, b]() } }
+    with a = Loud;
+    with b = Quiet;
+    both[a, b]()
 }
 
 //> outcome: value ()
@@ -1875,15 +1911,14 @@ fn fail() with Throw<Str> {
 }
 
 fn main() {
-    with Trace {
-        let _a = Conn { name: "close a" };
-        with Ignore {
-            let _b = Conn { name: "close b" };
-            fail();
-            event("not reached");
-        };
-        event("end of block");
-    }
+    with Trace;
+    let _a = Conn { name: "close a" };
+    with Ignore {
+        let _b = Conn { name: "close b" };
+        fail();
+        event("not reached");
+    };
+    event("end of block");
 }
 
 //> outcome: value ()
@@ -2370,11 +2405,14 @@ A `shared` handler's `mut` fields are cells, as Rust's `Cell<T>` (rule R-SharedS
 ### 6.4 Installing a handler: `with`
 
 ```ebnf
-with = "with" [ name "=" ] Name [ "::" targs ] [ "(" expr,* ")" ] block
-     | "with" name block ;    (* a region owner, §7 *)
+with = with_head block ;
+with_head = "with" [ name "=" ] Name [ "::" targs ] [ "[" cap,* "]" ] [ "(" expr,* ")" ]
+          | "with" name ;    (* a region owner, §7 *)
 ```
 
 `with H(args) { body }` builds an instance of `H`, runs `body` with it as the innermost handler of its effect, runs the handler's `finally`, and has the body's value (or the value of the clause that ended it). Operations bind to the innermost handler of their effect in the code *as written*: a function's row entries are the capabilities its caller passed, whatever is installed elsewhere. `with c = H { … }` names the capability, so that code can pick between two handlers of one effect (`c.op(…)`, `f[c](…)`); §5.4 has an example.
+
+As a statement, `with H;` installs the handler from here through the end of this block, including its tail expression. Thus `{ setup(); with a = A; with B; f() }` means `{ setup(); with a = A { with B { f() } } }`: `B` can use `a`, and its `finally` runs before `A`'s. With nothing left in the block the body is `()`. This works for a region activation too (`with scratch;`). Inside an expression, including a `let` initialiser, write the braces.
 
 ### 6.5 Clause forms: `cont`, `resume`, `cancel`, `abort`, `finally`
 
@@ -2557,11 +2595,10 @@ fn checkout(order: Int) -> Int with Shop {
 }
 
 fn main() -> Int {
-    with Print {
-        with Stripe(atomic(100)) {
-            with Logged::<Shop> { checkout(17) }
-        }
-    }
+    with Print;
+    with Stripe(atomic(100));
+    with Logged::<Shop>;
+    checkout(17)
 }
 
 //> outcome: value 100
@@ -2596,12 +2633,11 @@ fn compile<r>(src: Int) -> Box<Ir> in r with Alloc in r {
 }
 
 fn fixed(buf: &mut [u8]) -> Int within realtime with Process {
-    with pool = FixedBuffer(buf, 0) {
-        let ir = new[pool] Ir { ops: 2 };
-        let ops = ir.ops;
-        forget ir;
-        ops
-    }
+    with pool = FixedBuffer(buf, 0);
+    let ir = new[pool] Ir { ops: 2 };
+    let ops = ir.ops;
+    forget ir;
+    ops
 }
 
 fn main() -> Int with Alloc, Process {
@@ -3221,12 +3257,11 @@ fn main() with Alloc, Stdout, Panic {
     let back: Buf<u8> = Buf::new();
     decode(q.as_bytes(), &mut back).expect("an encoding decodes");
     println(f"{q} {back}");
-    with XoshiroRandom(Xoshiro::seed(42)) {
-        let deck: Buf<Int> = Buf::new();
-        for i in 0..5 { deck.push(i) };
-        shuffle(&mut deck);
-        println(f"die {1 + below(6)}, deck {deck[0]} {deck[1]} {deck[2]} {deck[3]} {deck[4]}");
-    }
+    with XoshiroRandom(Xoshiro::seed(42));
+    let deck: Buf<Int> = Buf::new();
+    for i in 0..5 { deck.push(i) };
+    shuffle(&mut deck);
+    println(f"die {1 + below(6)}, deck {deck[0]} {deck[1]} {deck[2]} {deck[3]} {deck[4]}");
 }
 
 //> sha256 ba7816bf8f01cfea… crc32 3421780262
@@ -3251,13 +3286,11 @@ fn stamp() with WallClock, Stdout {
 
 fn main() with Stdout, Panic {
     let t = Timestamp::parse_rfc3339(b"2026-11-26T18:20:41Z").expect("a timestamp");
-    with SimClock(0) {
-        with SimWallClock(t) {
-            stamp();
-            sleep(Duration::from_secs(90));
-            stamp()
-        }
-    }
+    with SimClock(0);
+    with SimWallClock(t);
+    stamp();
+    sleep(Duration::from_secs(90));
+    stamp()
 }
 
 //> 2026-11-26T18:20:41Z

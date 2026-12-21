@@ -130,6 +130,7 @@ fn erase(p: &Pat, interned: &mut HashSet<Rc<Pat>>) -> Rc<Pat> {
             prefix: all(prefix),
             rest: rest.as_ref().map(|_| None),
             suffix: all(suffix),
+            parts: Vec::new(),
         },
         Pat::Int { lo, hi, dom, .. } => Pat::Int {
             lo: *lo,
@@ -509,6 +510,10 @@ impl Search<'_> {
         let with = |row: &[Rc<Pat>], cells: &[Rc<Pat>]| [&row[..c], cells, &row[c + 1..]].concat();
         let classes = (split.exact.iter().map(|&n| SliceLen::Exactly(n))).chain(split.var);
         for len in classes {
+            // Past the bound the answer is not read (`too_large`): the class is not made.
+            if self.steps > MAX_COVERAGE {
+                return false;
+            }
             let fill = vec![wild.clone(); len.arity()];
             let qc = match &qcell {
                 None => fill.clone(),
@@ -763,6 +768,10 @@ impl Search<'_> {
         classes.sort_by_key(|class| class.0);
         let wild = self.wild.clone();
         for (least, class) in classes {
+            // Past the bound nothing more is searched (`explore`): the class is not made.
+            if self.steps > MAX_COVERAGE {
+                return;
+            }
             let Some(len) = class else {
                 let drows = (rows.iter())
                     .filter(|r| r.pats[c].is_any())

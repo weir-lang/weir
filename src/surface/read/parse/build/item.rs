@@ -88,6 +88,8 @@ impl<'s> Builder<'s> {
     }
 
     pub(super) fn item(&self, n: &Node, index: usize) -> Item {
+        // A reached std item must elaborate identically when built without its siblings.
+        self.cmp_temps.set(0);
         let public = self.has_kw(n, "pub");
         let builtin = n.has_attr(self.src, ItemAttr::Builtin);
         let refusal = match n.kind {

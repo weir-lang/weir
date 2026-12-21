@@ -1,0 +1,60 @@
+// websocket: one short text frame from a browser, checked and unmasked.
+//
+// A browser masks what it sends: each payload byte is xored with one of a key's four bytes, in turn.
+// This reads a small part of RFC 6455, a whole text frame of at most 125 bytes. There is no
+// handshake, no fragment, no longer length, no close or ping, and the text's UTF-8 is not checked.
+
+use std::string::{println};
+
+// Unmasks the payload of `frame` into `out`; answers its length.
+fn read(frame: &[u8], out: &mut [u8]) -> usize with Throw<Str>, Panic {
+    // An unmasked frame has no key, even if its payload is long enough to look like one.
+    let [first, second, rest @ ..] = frame else { throw("cut short") };
+    let opcode = *first & 0xf;
+    if opcode in 0x3..=0x7 || opcode in 0xb..=0xf { throw("reserved opcode") };
+    if *first != 0x81 { throw("not a whole text frame") };
+    // The top bit says masked, the rest is the length; 126 and 127 there announce a longer one.
+    if !(0x80 <= *second <= 0x80 + 125) { throw("unmasked, or over 125 bytes") };
+    let size = usize::from(*second & 0x7f);
+    let [key @ ..[4], body @ ..] = rest else { throw("cut short") };
+    if body.len() < size { throw("cut short") };
+    unmask(key, &body[..size], &mut out[..size]);
+    size
+}
+
+// `masked` and `out` are of one length: were they not, the loop would halt before its first round.
+fn unmask(key: &[u8], masked: &[u8], out: &mut [u8]) with Panic {
+    for i in 0.., m in masked, o in out { *o = *m ^ key[i & 3] }
+}
+
+handler Refuse for Throw<Str> with Stdout {
+    fn throw(why: Str) {
+        println(f"refused: {why}")
+    }
+}
+
+// `Refuse` covers the rest of the block: a refused frame skips the two writes.
+fn show(frame: &[u8]) with Stdout, Panic {
+    with Refuse;
+    let out = [0u8; 125];
+    let n = read(frame, &mut out);
+    Stdout.write_bytes(&out[..n]);
+    Stdout.write("\n")
+}
+
+fn main() with Stdout, Panic {
+    // The RFC's own example (section 5.7), then the same frame cut short, unmasked and
+    // with an opcode the RFC reserves.
+    show(b"\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58");
+    show(b"\x81\x85\x37\xfa\x21\x3d\x7f\x9f");
+    show(b"\x81\x02Hi");
+    show(b"\x83\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58");
+}
+
+// `weir run examples/websocket.weir` prints:
+//> Hello
+//> refused: cut short
+//> refused: unmasked, or over 125 bytes
+//> refused: reserved opcode
+//> outcome: value ()
+//> trace:
