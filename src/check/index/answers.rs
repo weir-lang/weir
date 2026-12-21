@@ -165,8 +165,6 @@ pub(super) struct Answers {
     shapes: crate::fxhash::FxMap<(u32, u32), Vec<ShapeAnswer>>,
     /// `Checker::borrow_positions`' lists, by the number of the type.
     positions: crate::fxhash::FxMap<u32, Arc<[Ty]>>,
-    /// `Checker::written_cells`' lists asked under no type parameter, by the number of the type.
-    cells: crate::fxhash::FxMap<u32, Arc<[(Ty, Ty)]>>,
     /// The walks `asked` made to keep an answer, for the tests that pin what is kept.
     #[cfg(test)]
     walked: usize,
@@ -188,7 +186,6 @@ impl Answers {
         self.kept.clear();
         self.shapes.clear();
         self.positions.clear();
-        self.cells.clear();
     }
     /// The drop glue kept for `ty` (`Index::glue_of`).
     fn glue(&self, ty: &Ty) -> Option<&Arc<GlueOf>> {
@@ -1550,26 +1547,6 @@ impl<'p> Index<'p> {
             }
         };
         out.extend(list.iter().cloned());
-    }
-    /// The handles and mutex payloads storage of type `ty` holds in place
-    /// (`Checker::written_cells`) asked under no type parameter: `walk`'s list, kept by the
-    /// type's number. Under none, the walk reads the type and what the index fixes alone.
-    pub(in crate::check) fn cells(
-        &self,
-        ty: &Ty,
-        walk: impl FnOnce(&Ty) -> Vec<(Ty, Ty)>,
-    ) -> Arc<[(Ty, Ty)]> {
-        {
-            let a = self.answers.read().expect("walk memo");
-            if let Some(l) = (a.tys.get(ty)).and_then(|t| a.cells.get(t)) {
-                return Arc::clone(l);
-            }
-        }
-        let l: Arc<[(Ty, Ty)]> = walk(ty).into();
-        let mut a = self.answers.write().expect("walk memo");
-        let t = a.ty_id(ty);
-        a.cells.insert(t, Arc::clone(&l));
-        l
     }
     /// `may_borrow_into_shape`, walked.
     fn borrows_into_shape(&self, result: &Ty, storage: &Ty, closed: &[&str]) -> bool {

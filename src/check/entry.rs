@@ -407,7 +407,67 @@ impl Checker<'_> {
             }
             out.reached.push((id, found.reached));
         }
+        if let Leave::Fn(_) | Leave::Clause(_) = unit {
+            self.leave_caps(ctx, exits, &who);
+        }
         out
+    }
+
+    /// R-Store clause 6 and R-Loan at the exits of a function or clause (`who`) for the state
+    /// of each capability it was handed that has holder positions (a capability parameter's, a
+    /// Δ_inst one's; `Ctx::seam_position`): storage outside the unit, keeping what was stored
+    /// there to every exit, so it may hold no loan a write in the unit ended, no loan of
+    /// itself, and no borrow into an enum payload (R-ShapeStable clause 6). What it may borrow
+    /// is judged where a store lands (`gain_origins`), as for handler storage. Each is
+    /// reported where the borrow was stored.
+    fn leave_caps(&mut self, ctx: &Ctx, exits: &[(&Flow, Fact)], who: &str) {
+        let caps: Vec<(String, CapInfo)> = (ctx.scoped_caps())
+            .filter(|(_, c)| c.state.is_some_and(|s| ctx.seam_position(s)))
+            .map(|(n, c)| (n.to_string(), c.clone()))
+            .collect();
+        for (name, c) in caps {
+            let Some(s) = c.state else { continue };
+            let Some(handed) = self.op_handouts(&c).into_iter().next().map(|(_, t)| t) else {
+                continue;
+            };
+            let own = BTreeSet::from([s]);
+            let found = ctx.left_in(exits, s, &own);
+            // Where `o` was stored there, else (a generation a later write renamed) where the
+            // first store into it was made.
+            let site = |o: usize| {
+                (exits.iter()).find_map(|(st, _)| {
+                    (st.store_site(s, o)).or_else(|| {
+                        st.stores
+                            .range((s, 0)..(s + 1, 0))
+                            .next()
+                            .map(|(_, &at)| at)
+                    })
+                })
+            };
+            let what = format!("what {who} stores where capability `{name}` lends");
+            if let Some(o) = found.ended
+                && let Some(at) = site(o)
+            {
+                self.report_ended_loan(ctx, (&what, None), o, at, None);
+            }
+            let all: BTreeSet<usize> = found.reached.iter().flatten().copied().collect();
+            let of_itself =
+                |o: &usize| (ctx.nodes.loans.get(o)).is_some_and(|l| l.base.contains(&s));
+            if found.looped
+                && let Some(at) = (all.iter().copied()).filter(of_itself).find_map(site)
+            {
+                let msg = format!(
+                    "{who} may leave a borrow of what capability `{name}` lends stored there: a later use of it outside could not end the loan"
+                );
+                self.err(Rule::Loan, at, msg);
+            }
+            if let Some(at) = (all.iter().copied())
+                .find(|&x| ctx.shape_node(x))
+                .and_then(site)
+            {
+                self.shape_exit(ctx, (&handed, Leaving::Value), &all, &what, at);
+            }
+        }
     }
 
     /// R-Store clause 6 for what handler code or drop glue (`who`) leaves behind its fields

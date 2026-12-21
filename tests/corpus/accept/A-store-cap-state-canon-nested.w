@@ -1,5 +1,5 @@
 // corpus.md §5.K A-store-cap-state-canon-nested ✅ value 0: a canonical handler's clause hands a borrow of its own local to `put`, which stores it through the result of its nested trait capability's `mk`, an op taking no borrow
-// A canonical handler's nested trait capability is a canonical installation of a handler without fields, and `Mk`'s row is stateless, so the op's result borrows neither a state nor what the instance depends on, and nothing lands there (R-Canon clauses 1, 10; `op_lent_storage`; decision 15320).
+// A canonical handler's nested trait capability is a canonical installation of a handler without fields, and `Mk`'s row is stateless, so the op's result borrows neither a state nor what the instance depends on, and nothing lands there (R-Canon clauses 1, 10; `write_back_owned`'s capability stage; decision 15320).
 //~ OUTCOME value 0
 // --- shared setup ---
 effect Mk<Self_> { tail op mk(o: Option<&mut &Int>) -> &mut &Int row {}; }

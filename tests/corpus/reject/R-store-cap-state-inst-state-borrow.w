@@ -1,5 +1,5 @@
 // corpus.md §5.K R-store-cap-state-inst-state-borrow ❌ R-Bound: R-store-cap-state-outer-state-borrow in a clause of handler `G`, `rd` its Δ_inst capability: the clause stores a borrow of `rd`'s state where `h` lends, then enters `rd.bump()` and reads `*r`
-// A Δ_inst capability's state is kept by what a call lands where a supplied capability lends, as a capability parameter's is (`store_into_lent`; decision 15320), so `G` needs `rd: shared`. Receiver-loan monitor.
+// A Δ_inst capability's state is kept by what a call lands where a supplied capability lends, as a capability parameter's is (`write_back_owned`'s capability stage; decision 15320), so `G` needs `rd: shared`. Receiver-loan monitor.
 //~ ERROR R-Bound @23
 //~ UNCHECKED violation receiver-loan
 // --- shared setup ---

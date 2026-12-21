@@ -1678,6 +1678,8 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **R-const-cycle-through-canon** ❌ W-Const: `N`'s initialiser calls `f`, whose limit names `Eq`, whose `canon` for `B` needs `N`
 
+**R-escape-trait-canon-result-beside-param-known** ❌ R-Escape: R-store-trait-canon-result-beside-param with the canonical installation in view, the store in `main`'s block, where `h`'s lent storage gains the borrow and outlives it
+
 **R-handout-state-lend-handle-target** ❌ R-HandOut, R-Loan: a field not declared `mut` that holds a `Ref` handle is not plain through shared borrows: `bump` writes the handle's target through a copy of the handle, so `peek`'s `&self.h.v` is not exempt (R-HandOut clause 8, decision 12629's gate; review of round r14852)
 
 **A-handout-state-lend-inward** ✅ R-handout-state-store-op-result's handler lends its `mut` field inward: `peek` hands `&self.r` to the perform site's callback, whose type keeps the borrow inside the clause (R-HandOut clause 8; decision 12679's form)
@@ -1706,21 +1708,73 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **R-handout-state-store-resume** ❌ R-HandOut: R-handout-state-store-op-result through a `once` clause's `resume` value, `&mut self.r` handed to the resumed body, which stores `&x` into the state (R-HandOut clause 8)
 
+**R-handout-trait-fielded-lends-field** ❌ R-HandOut: a user handler with a field for a trait effect hands out, from an op declaring no origins, the `&mut` its `Box` field holds; `g`, handed it as a capability parameter, stores a borrow of its own local through the result
+
+**R-loan-lock-cap-op-self-loan** ❌ R-Loan: a function locks the `&Mutex` its capability's op hands out and stores a borrow of the payload into the payload; `main` destroys the mutex, whose glue reads it
+
 **A-shape-result-payload-two-hops** ✅ R-ShapeStable: a result with no declared origins may borrow into the payload of `**p`, two borrows down from parameter `p` (decision 5340): the caller ties it to its own variant node of `e`. Formerly R-ShapeStable at `get`.
 
 **R-shape-result-payload-two-hops-written** ❌ R-Loan: as A-shape-result-payload-two-hops, but the caller writes `*q = Empty` while the result is live. The result holds two top loans, `&mut q` and `&d`, so its own loan refines the exclusive one and covers `e`, which `q` points to (decision 7354's `result_sources`): the write ends it, and `*r` is R-Loan. Formerly R-Escape: the result depends on the variant node of `e` the call tied it to, which the write retires (decision 7363)
 
 **R-spawn-delta-holder-param-referent** ❌ R-Spawn: R-spawn-delta-holder-later with the instance built inside a helper over a parameter's `&Mutex[&Node]`, so the holder is reached through the parameter's referent
 
+**R-spawn-delta-holder-relay** ❌ R-Spawn: R-spawn-delta-holder-later with a fieldless relay `S2` over the instance holding the mutex, serving a copy `Vis0` of the effect, handed to `C`
+
+**R-store-cap-state-callback-capture** ❌ W-ClosureBorrow: a callback literal stores a captured borrow of a block local where its own capability parameter's op lends; `app` calls it with `h`, and `h.rd()` reads it after the block
+
+**R-store-cap-state-callback-param** ❌ W-ClosureBorrow: a callback literal with a capability parameter `d: E` stores its argument where `d`'s op lends (`*d.get() = p`); `run` calls it with `h` and a borrow of a block local, then `h.rd()` reads it after the block
+
+**R-store-cap-state-callback-param-received** ❌ W-ClosureBorrow: `app`, handed a capability `e` and a callback with a capability parameter, calls it with `e` and a borrow of its own block local; the literal stores its argument where its parameter's op lends, and `e.rd()` reads it after the block
+
 **R-store-cap-state-callee** ❌ R-Escape: as R-store-cap-state-op-result, but `put` stores the borrow it is handed, which `g`'s outer set admits; the caller handing `put` the capability and `&x` of a block local lands `&x` where `h`'s `get` lends, `r`
+
+**R-store-cap-state-caller-bumps** ❌ R-Escape, R-Loan: N4 with the write in the caller: `f` stores a loan of `rd`'s state where `e` lends (`r`), returns; `main` bumps `s` and reads `*r`.
+
+**R-store-cap-state-caller-outlives-lender** ❌ R-Escape, R-Loan: c03 with no entry: `f` stores a borrow of `rd`'s state where `e` lends (main's `r`); main reads `*r` after `s`'s `with` ended.
 
 **A-store-cap-state-canon-nested** ✅ value 0: a canonical handler's clause hands a borrow of its own local to `put`, which stores it through the result of its nested trait capability's `mk`, an op taking no borrow
 
+**R-store-cap-state-dyn-param** ❌ R-Dyn: a `dyn` box whose closure takes a capability parameter `d: E` stores its argument where `d`'s op lends; called with `h` and a borrow of a block local, `h.rd()` reads it after the block
+
+**R-store-cap-state-ended-loan** ❌ R-Loan: `f` stores a shared borrow of its `&mut` parameter's referent where its capability lends, then writes through the `&mut`; `rd` reads the stored borrow after the call
+
 **R-store-cap-state-inst-state-borrow** ❌ R-Bound: R-store-cap-state-outer-state-borrow in a clause of handler `G`, `rd` its Δ_inst capability: the clause stores a borrow of `rd`'s state where `h` lends, then enters `rd.bump()` and reads `*r`
+
+**R-store-cap-state-kept-loan-entered** ❌ R-Bound, R-Escape, R-Loan: `f` stores a borrow of capability parameter `rd`'s state where `e` lends, then enters `rd.bump()`; `main` reads the lent storage after
+
+**R-store-cap-state-lent-behind-box** ❌ R-Escape: R-store-cap-state-lent-behind-ref with `S`'s field a `Box` of the borrow of `w` and `peek` handing out `&Box[_] &Int`.
+
+**R-store-cap-state-lent-behind-generic** ❌ R-Escape: R-store-cap-state-lent-behind-ref through a generic effect at `T = &Int`: `Rd<&Int>.peek` hands out `&&Int`, a borrow of `S`'s field.
+
+**R-store-cap-state-lent-behind-option** ❌ R-Escape: R-store-cap-state-lent-behind-ref with `peek` handing out `&Option<&Int>`, a borrow of a field holding an `Option` of a borrow of `w`.
+
+**R-store-cap-state-lent-behind-ref** ❌ R-Escape: `peek` hands out `&&Int`, a borrow of `S`'s field `p`, which borrows main's `w`; `f` copies the inner borrow where `E` lends (`r`), and `w` ends before `*r`.
+
+**R-store-cap-state-lent-declared-empty** ❌ R-Escape, R-Loan: `peek` declares `-> &{} Int` and returns `S`'s field, a borrow of main's `w`; `f` stores it where `E` lends (`r`), and `w` ends before `*r`.
+
+**R-store-cap-state-lent-declared-self** ❌ R-Escape, R-Loan: R-store-cap-state-caller-bumps with `peek` declaring `-> &{self} Int`: `f` stores a borrow of `S`'s state where `E` lends, and `s.bump()` runs before `*r`.
+
+**R-store-cap-state-lent-lock** ❌ R-Escape, R-Loan: `G` lends `&Mutex[Option<&Int>]` of main's `m`; `f` locks it and stores `rd.peek()`, a borrow of `S`'s state, in its payload; main reads the payload after `s` ended.
+
+**R-store-cap-state-lent-option** ❌ R-Escape, R-Loan: c06 with `peek` handing its state out inside an `Option`.
+
+**R-store-cap-state-once-out-param** ❌ R-Escape: A `once` op writes its handler's lent `&mut &Int` into an out-parameter, then resumes; `put` stores its argument there.
 
 **R-store-cap-state-op-borrow-param** ❌ R-Store: R-store-cap-state-op-result with `get` taking a borrow parameter: `g` stores a borrow of its block local through `e.get(&w)`'s result, which reborrows the `&mut` a `Box` field holds
 
 **R-store-cap-state-op-result** ❌ R-Store: `get` reborrows the `&mut` a `Box` field holds (`reb(*self.k)`), and `g`, handed only the capability, stores a borrow of its own block local through the op result; `rd` reads it after the block
+
+**R-store-cap-state-out-param** ❌ R-Store: `fill` hands out the `&mut` a `Box` field holds through an out-parameter (`*o = Some(reb(*self.k))`), and `g`, handed only the capability, stores a borrow of its own block local through it; `rd` reads it after the block
+
+**R-store-cap-state-out-param-nested** ❌ R-Escape: out-parameter channel: &mut &mut Option<&mut &Int>
+
+**A-store-cap-state-out-param-outlives** ✅ value 5: `put`, handed the capability, stores the borrow it is given through the `&mut` `fill` hands out by an out-parameter; `main`'s `x` outlives the `with` and every read of it
+
+**R-store-cap-state-out-param-second** ❌ R-Escape: out-parameter channel: second &mut parameter
+
+**R-store-cap-state-out-param-struct** ❌ R-Escape: out-parameter channel: &mut of a struct holding Option<&mut &Int>
+
+**R-store-cap-state-out-param-two** ❌ R-Escape: out-parameter channel: second &mut parameter, the first one also borrow-carrying
 
 **R-store-cap-state-outer-state-borrow** ❌ R-Bound: `g` stores a borrow of its capability parameter `rd`'s state through `h`'s lent `&mut` into `r`, then enters `rd.bump()` and reads `*r`; `S` is not `shared`
 
@@ -1728,9 +1782,31 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **R-store-cap-state-relay** ❌ R-Escape: R-store-cap-state-callee through a relay `W[e]` whose `get` hands out its Δ_inst capability's result; `x` outlives both `with`s but not `r`, which `main` reads after them
 
+**R-store-cap-state-relay-handed-literal** ❌ W-ClosureBorrow: A relay W[d] installed inside a handed-on literal over the literal's own capability parameter; the literal stores its argument via put[w].
+
+**R-store-cap-state-result-beside-param** ❌ R-Store: an op takes an `&mut &Int` parameter and hands out the `&mut` its handler's `Box` field holds; `g`, handed the capability, stores a borrow of its own block local through the result, which also borrows `s0`; `main` reads after
+
+**A-store-cap-state-shared-view** ✅ value 6: `peek` hands out `&Option<&Int>`, a shared view of main's `o`, which `s`'s field borrows `&mut`; `f` is handed `&x` and `s`, and `x` ends before `o` is read.
+
+**A-store-cap-state-shared-view-inst** ✅ value 6: A-store-cap-state-shared-view with the shared view taken of what a Δ_inst capability `I` lends `&mut` (main's `o`); `f` is handed `&x` and `o2`.
+
+**A-store-cap-state-two-lenders** ✅ value 5: two capabilities whose ops each lend an `&mut Option<&Int>` are supplied to one call, which stores the borrow it is given through each; `x` outlives both handlers and every read
+
 **R-store-cap-state-with-field** ❌ R-Escape: a handler `V[e]`'s clause stores its field's borrow through its Δ_inst capability's `&mut` op result; `main` installs `V[h]` over `&x` of a block local, and `h`'s `rd` reads it after the block
 
 **R-store-iter-param-held-element** ❌ R-Store: `nx` stores a borrow of its by-value parameter `u` into the iterator it is handed, beside returning an element borrow of the list the iterator holds
+
+**R-store-lock-generic-rc-beside-ref** ❌ R-Store: generic code's local holds an `Rc` cell and a `Ref` handle, each with a `Mutex[Option<T>]` in place; a callee locking the cell's is handed a borrow of a local of type `T`
+
+**R-store-lock-opaque-holder-generic** ❌ R-Store: A generic callee stores a borrow of its own local into the mutex an op of its `Lk<T>` capability hands out of its `&T` parameter: in `gp` the mutex lies inside an opaque `T` (decision 14888's trait-method route); only `Positions::holds_lock`'s "a type parameter's value may hold one" makes `t`'s referent a holder there.
+
+**A-store-lock-rc-beside** ✅ value 0: `w` holds a mutex in place and, beside it, an `Rc` cell of a mutex-free `Option<&Int>`; `with_lock` through `mx = &w.a` stores a borrow of `x`, which outlives `w`, in the in-place mutex's payload.
+
+**R-store-trait-canon-result-beside-param** ❌ R-Store: R-store-trait-canon-row-lends with the trait op's receiver an `&mut &Int` local of `g`, which the result may also borrow; the local and the stored borrow's referent end together
+
+**R-store-trait-canon-result-beside-param-outer** ❌ R-Store: R-store-trait-canon-result-beside-param with the stored borrow's referent `g`'s own local, outliving the receiver's local but not `g`
+
+**R-store-trait-canon-row-lends** ❌ R-Store: a canonical handler of a trait effect whose clause row names a lending effect hands out its Δ_inst capability's lent `&mut &Int` from an op declaring no origins; `g`, handed the trait capability, stores a borrow of its own local through the result
 
 #### K.1 Move and initialisation flow, places, well-formedness
 
@@ -6427,6 +6503,8 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **A-store-keep-generic-owned** ✅ R-store-keep-generic-mutex-grow's `tie` with `T: owned`, the `keep` clause storing the element's value, not a borrow of it, into the other's `Mutex[Int]`: nothing behind `&T` can be handed a borrow, so `tie` leaves none in `*xs`
 
+**A-store-lock-arg-other-type** ✅ value 0: a callee that may lock `m`, a `Mutex[Option<&Int>]`, is handed a borrow of a block-local `Bool` beside it; `main` reads the payload after the block
+
 **R-store-lock-buf-callee** ❌ R-Store, R-Escape: a callee storing through its `&Mutex` parameter is handed `&**q` of an `Rc` clone held in a `Buf` and a borrow of a block local; the original handle outlives the block
 
 **R-store-lock-generic-arg-reaches-holder** ❌ R-Loan, R-Escape: a generic callee locks `m` through an op of its `Lk<T>` capability and stores a borrow of `x`, a block local whose `P` value itself borrows `m`; `main` reads the payload after the block
@@ -6476,6 +6554,8 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 **R-store-lock-ref-shared-param** ❌ R-Store, R-Escape: a callee locks the `Mutex` behind its `&Ref[r]` parameter and stores a borrow there; its caller hands a copied handle and a borrow of a block local
 
 **R-store-lock-struct-handle-copy** ❌ R-Store, R-Escape: `mx = &*h.r` copies the `&Mutex` of an `Rc` clone held in a struct, and the program's own `with_lock` on it stores a borrow of a block local; the original handle outlives the block
+
+**A-store-lock-trait-op-names-no-param** ✅ value 4: generic code hands its `&T` beside a borrow of a local to a callee of the trait `Lk<T>`, whose op without declared origins hands out a `Mutex` from an `&Mutex` parameter naming no `T`
 
 **A-store-lock-two-arenas** ✅ value 5: R-store-lock-two-arenas-p with the stored local declared before both arenas: every arena the payload may lie in outlives the borrow
 

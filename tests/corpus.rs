@@ -34,7 +34,8 @@
 //!   only the cases whose `accept/<file>` or `reject/<file>` name contains one of the patterns
 //!   (equals one, with `--exact`, which then reads those case files alone, never listing the
 //!   directories); `--list` lists them, so cargo-nextest and cargo-gamma run cases one by one.
-//!   Without patterns, finding no case fails. `--fail-fast` starts no case after one has failed.
+//!   Without patterns, finding no case fails. `--fail-fast` prints the first failure and ends the
+//!   process there, as libtest's does, not waiting for the cases in flight.
 
 mod common;
 

@@ -514,6 +514,9 @@ fr_register fr_mutOperands
 theorem fr_storedThrough (i o ex l) : Fr (storedThrough i o ex l) := by
   unfold storedThrough; fr_tac
 fr_register fr_storedThrough
+theorem fr_capsThrough (p) : Fr (capsThrough p) := by
+  unfold capsThrough; fr_tac
+fr_register fr_capsThrough
 theorem fr_opDepsOf (ci r) : Fr (opDepsOf ci r) := by unfold opDepsOf; fr_tac
 fr_register fr_opDepsOf
 theorem fr_storeIntoLent (cs ts oss l) : Fr (storeIntoLent cs ts oss l) := by

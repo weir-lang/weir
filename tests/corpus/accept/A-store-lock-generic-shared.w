@@ -1,5 +1,5 @@
 // corpus.md §5.L.4 A-store-lock-generic-shared ✅ value 3: a generic struct holding `Rc<Mutex<Buf<T>>>` is handed by `&mut`, with a borrow of a `Str`, to a method writing another field: no `T` is handed, so nothing it is handed can be stored under the lock
-// The payload holds a borrow only inside values of `T`, opaque to the callee, which makes one only out of a value it is handed whose type names `T` (`payload_takes`, decision 14885), as the same call with a `Buf<T>` field in place of the handle stores nothing that outlives it.
+// The payload holds a borrow only inside values of `T`, opaque to the callee, which makes one only out of a value it is handed whose type names `T` (`write_back_owned`'s `takes`, decision 14885), as the same call with a `Buf<T>` field in place of the handle stores nothing that outlives it.
 //~ OUTCOME value 3
 use std::buf::{Buf, Buf::new as buf_new};
 

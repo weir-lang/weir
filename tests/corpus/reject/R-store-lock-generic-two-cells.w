@@ -1,5 +1,5 @@
 // corpus.md §5.L.4 R-store-lock-generic-two-cells ❌ R-Store: generic code's local holds two `Rc` cells, each with a `Mutex[Option<T>]` in place; a callee locking one is handed a borrow of a local of type `T`
-// What the callee may store into either cell is a borrow only inside a `T` value, so declaring `T: owned` would keep both cells borrow-free: the report suggests it (`store_past_handles`, R-Store clause 2).
+// What the callee may store into either cell is a borrow only inside a `T` value, so declaring `T: owned` would keep both cells borrow-free: the report suggests it (`write_back_owned`'s `cells`, R-Store clause 2).
 //~ ERROR R-Store @11
 struct Two<A, B>: destruct { a: A, b: B }
 fn put<T: copy>[Lock: Lock](m: &Mutex[Option<T>], r: &T) -> Unit {

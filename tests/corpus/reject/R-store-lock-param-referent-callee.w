@@ -1,5 +1,5 @@
 // corpus.md §5.L.4 R-store-lock-param-referent-callee ❌ R-Store, R-Escape: R-store-lock-rc-clone-callee one call down: `via` hands `put` its parameter `v` and `&**c`, the mutex in the `Rc` cell behind its `&Rc` parameter `c`
-// The cell lies past the handle in `c`'s referent, which every copy of the handle reaches (`store_past_handles`, R-Store clause 2): `via`'s call of `put` is refused as its caller's call of `via` is. Unchecked, the read after the block fires.
+// The cell lies past the handle in `c`'s referent, which every copy of the handle reaches (`write_back_owned`'s `cells`, R-Store clause 2): `via`'s call of `put` is refused as its caller's call of `via` is. Unchecked, the read after the block fires.
 //~ ERROR R-Store @14
 //~ ERROR R-Store @21
 //~ ERROR R-Escape @21

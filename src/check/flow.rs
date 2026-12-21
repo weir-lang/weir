@@ -1692,6 +1692,11 @@ pub(super) struct NodeFacts {
     /// would have been retired with every type parameter closed (`retire_variants_by`): a
     /// missing `owned` did not cause their loss (decision 12610).
     pub(super) retired_anyway: BTreeSet<(usize, usize)>,
+    /// The (holder, origin) pairs a call gave storage of a type parameter's type through a
+    /// trait op's handed-out `Mutex` payload whose borrow that parameter's `owned` does not
+    /// close (`write_back_owned`, R-HandOut clause 7): a missing `owned` did not cause the
+    /// holder to hold them (decision 15525). Recorded through a shared context.
+    pub(super) elided_gains: RefCell<BTreeSet<(usize, usize)>>,
     /// Per variant node, the call whose result a tie took on it only because another type
     /// parameter's `canon` bound lends out of a value of a parameter's type (R-ShapeStable
     /// clause 12), with the note a loss of that shape gives (`Checker::check_fn_call`).
@@ -1718,8 +1723,10 @@ impl NodeFacts {
             // By uid: the passes name the same stand-in (`stand_in`), readers skip dropped nodes.
             unseen: _,
             // Only ever withholds a cause: a pass makes its nodes again in the same order, so an
-            // entry an undone pass left names what the next one retires again, or withholds one.
+            // entry an undone pass left names what the next one retires (or hands out) again, or
+            // withholds one.
             retired_anyway: _,
+            elided_gains: _,
         } = self;
         gens.retain(|_, &mut g| g < n0);
         loan_gens.retain(|&g, _| g < n0);
@@ -1766,6 +1773,7 @@ impl NodeFacts {
             retired_anyway: _,
             unseen,
             lent_ties,
+            elided_gains,
         } = self;
         fn rekey<T: Clone>(
             m: &BTreeMap<usize, T>,
@@ -1791,6 +1799,12 @@ impl NodeFacts {
             retired_anyway: BTreeSet::new(),
             // A tie made outside is noted at a loss inside of the shape it took.
             lent_ties: rekey(lent_ties, get),
+            // A captured holder keeps inside what a hand-out gave it outside.
+            elided_gains: RefCell::new(
+                (elided_gains.borrow().iter())
+                    .filter_map(|(h, x)| Some((get(h)?, get(x)?)))
+                    .collect(),
+            ),
             // A write inside retires the payload borrows taken outside (R-ShapeStable).
             variants: both(variants),
             // The enclosing function's names for what its `inside` bounds may name (R-Bound).
@@ -2832,12 +2846,17 @@ impl Ctx {
         self.self_deps == Some(x) || self.self_state == Some(x)
     }
 
-    /// The state of a capability this code was handed (a capability parameter's, or a Δ_inst
-    /// one's in handler code): it stands for what that capability's op results lend, storage
-    /// that outlives this code (R-Store clause 6).
-    pub(super) fn outer_state(&self, x: usize) -> bool {
-        self.locals[x].kind == LocalKind::State
-            && (self.outer_nodes.contains(&x) || self.inst_states.contains(&x))
+    /// A holder position of this unit's seam (R-Store clauses 6, 14): storage outside the
+    /// unit that keeps what is stored there to every exit. A received value's stand-in (a
+    /// parameter's referent and those below it), handler storage, or the state of a capability
+    /// this code was handed (a capability parameter's, a Δ_inst one's in handler code), which
+    /// stands for that capability's positions (clause 15).
+    pub(super) fn seam_position(&self, x: usize) -> bool {
+        let l = &self.locals[x];
+        l.kind == LocalKind::Referent
+            || self.handler_storage(x)
+            || l.kind == LocalKind::State
+                && (self.outer_nodes.contains(&x) || self.inst_states.contains(&x))
     }
 
     /// The local the variable `e` names, if `e` is one.

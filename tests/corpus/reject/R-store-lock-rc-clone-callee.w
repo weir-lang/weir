@@ -1,5 +1,5 @@
 // corpus.md §5.L.4 R-store-lock-rc-clone-callee ❌ R-Store, R-Escape: a callee storing through its `&Mutex` parameter is handed `&*h` of an `Rc` clone and a borrow of a block local; the original handle outlives the block
-// At the call the payload lies past the handle `h` holds in place, in the `Rc` cell every copy reaches (`store_past_handles`, R-Store clause 2; decision 14881). Unchecked, the read after the block fires.
+// At the call the payload lies past the handle `h` holds in place, in the `Rc` cell every copy reaches (`write_back_owned`'s `cells`, R-Store clause 2; decision 14881). Unchecked, the read after the block fires.
 //~ ERROR R-Escape @17
 //~ ERROR R-Store @17
 //~ UNCHECKED violation borrow-liveness

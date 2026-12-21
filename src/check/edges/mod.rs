@@ -585,7 +585,10 @@ impl<'p> Checker<'p> {
 
     /// What storage of type `ty` holding `origins` holds only inside values of a type parameter
     /// not bound `owned` (that parameter, `borrow_only_in_param`), and the origins it holds
-    /// otherwise: none where its type holds a borrow only inside such values; for an `&mut`
+    /// otherwise: where its type holds a borrow only inside such values, those a trait op's
+    /// handed-out `Mutex` payload gave `holder` (any holder for a value no local holds) that
+    /// `owned` leaves holding borrows (`NodeFacts::elided_gains`), a loan's dead generation
+    /// standing for its loan; for an `&mut`
     /// parameter `holder` of such a pointee (`self: &mut List<T>`), its referents
     /// (`out_referents`), which the walk leaves through, and what they do not hold: a store
     /// into a referent gave what it holds to it and to every borrow of it, as `self.head = n`
@@ -597,7 +600,14 @@ impl<'p> Checker<'p> {
         holder: Option<usize>,
     ) -> (Option<(String, Span)>, Vec<usize>) {
         if let Some(p) = self.borrow_only_in_param(ty) {
-            return ((!origins.is_empty()).then_some(p), Vec::new());
+            let gains = ctx.nodes.elided_gains.borrow();
+            let (uncut, cut): (Vec<usize>, Vec<usize>) =
+                (origins.iter().copied()).partition(|&o| {
+                    // A write re-points a holder of a loan to the loan's dead generation.
+                    let o = ctx.ended_loan(o).unwrap_or(o);
+                    (gains.iter()).any(|&(h, x)| x == o && holder.is_none_or(|g| g == h))
+                });
+            return ((!cut.is_empty()).then_some(p), uncut);
         }
         let content = match ty {
             Ty::Borrow(_, pointee, _) => self.borrow_only_in_param(pointee).is_some(),

@@ -1004,9 +1004,9 @@ impl<'p> Checker<'p> {
         let groups = (h.fields.iter().zip(args)).filter(|(p, _)| p.ty == Ty::Group);
         self.group_spots.extend(groups.map(|(_, a)| a.id));
         let ctor_args = self.check_args_footed(ctx, flow, footed, types, args, span, &what, &nodes);
-        self.cross_args(ctx, flow, &ctor_args, span);
-        // Its clauses may store what the fields borrow through a Δ_inst op's `&mut` result.
-        self.store_into_lent(ctx, flow, &inst, &ctor_args, span);
+        // Its clauses may store what the fields borrow at a Δ_inst capability's holder
+        // positions.
+        self.cross_args(ctx, flow, &ctor_args, &inst, span);
         self.forget_ran(ctx, flow, &nodes);
         self.moving_home = saved_home;
         // The fields fix the slots the capabilities left as a call's arguments do (R-Home
@@ -2846,7 +2846,14 @@ impl<'p> Checker<'p> {
                 // capability fixes it (R-Home); a canonical handler names none it serves
                 // (R-Canon). A borrow comes from elsewhere.
                 let builds = has_inst && self.idx.carry(&op.ret).owned;
-                let fields_borrow = h.fields.iter().any(|f| self.idx.carries_borrow(&f.ty));
+                // A trait effect's op without declared origins lends only what its
+                // borrow-carrying parameters reach and, where Δ_inst lends, the Δ_inst states
+                // (R-HandOut clause 7): what a caller not knowing the handler assumes.
+                let elided =
+                    self.idx.is_trait_effect(effect) && op.ret.declared_origins().is_none();
+                let fields_borrow =
+                    !elided && h.fields.iter().any(|f| self.idx.carries_borrow(&f.ty));
+                r.state &= !elided;
                 r.deps &= lends || builds || fields_borrow;
                 r.inst &= lends;
             }
@@ -3348,8 +3355,12 @@ impl<'p> Checker<'p> {
         if got.state && !declared.state {
             what.push(format!("a borrow of `{}`'s state", h.name));
         }
+        let fields_borrow = h.fields.iter().any(|f| self.idx.carries_borrow(&f.ty));
         if got.deps && !declared.deps {
-            what.push("what an outer capability's op result borrows".to_string());
+            what.push(match fields_borrow {
+                true => format!("what `{}`'s fields borrow", h.name),
+                false => "what an outer capability's op result borrows".to_string(),
+            });
         }
         if got.inst && !declared.inst {
             what.push("a borrow of a capability's state".to_string());
@@ -3363,6 +3374,9 @@ impl<'p> Checker<'p> {
                 ": add `self` to its result's declared origins"
             }
             _ if declares && got.inst => ": declared origins name no other capability's state",
+            _ if !declares && got.deps && fields_borrow && self.idx.is_trait_effect(&h.effect) => {
+                ": a trait effect's op declaring no origins lends only what its borrow-carrying parameters reach and, where its row names a lending effect, the state of the capabilities its handler is given"
+            }
             _ if got.state => ": its result holds no borrow of a type the handler's fields hold",
             _ => "",
         };

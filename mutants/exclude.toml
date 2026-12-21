@@ -5162,7 +5162,7 @@ at = "if !names_decl(ty) {"
 [[exclude]]
 what = "^replace && with \\|\\| in M<'a, 'p, 't>::keep$"
 # Decision 15325, equivalent. `store_reach` walks a known instance's state into what its instance
-# node depends on only where the state's capability lends (`state_lends_mut`); `-> true` walks a
+# node depends on only where the state's capability has a holder position (`state_holds`); `-> true` walks a
 # state no op lends too. A store carrying a borrow can reach such a state, but the mutant then only
 # adds loan nodes to the landing set, and the storage behind them is reached by the unmutated walk
 # already, so no rule or line moves (round r15312's exclusion review: one program of a 9,872-program
@@ -5170,7 +5170,7 @@ what = "^replace && with \\|\\| in M<'a, 'p, 't>::keep$"
 # against arm 0, `weir check`'s rules and lines on 3,479 programs (both round hunts, HolderT's, the
 # three reviews', this triage's) and the 6,450 matrix programs naming an `&mut` result: none differs.
 [[exclude]]
-what = "^replace match guard self\\.state_lends_mut\\(ctx, o\\) with true in Checker<'p>::store_reach$"
+what = "^replace match guard self\\.state_holds\\(ctx, o\\) with true in Checker<'p>::store_reach$"
 
 # Decision 15401, equivalent. `check_instance` takes a check back from the pool only where it
 # offered it (`offered`); with the guard `true` it asks for every check, and the pool finds one
@@ -5182,3 +5182,87 @@ what = "^replace match guard self\\.state_lends_mut\\(ctx, o\\) with true in Che
 # and exits as the unmutated build on every one.
 [[exclude]]
 what = "^replace match guard offered with true in Driver<'p>::check_instance$"
+
+# Decision 15463, equivalent. Past an `Rc` the walk stays writable and past an `Arc` frozen; `==` ->
+# `!=` swaps them. The frozen flag decides only `Mut` positions, and no handed-out or argument type
+# of a handle with an `&mut` in its payload reaches a reader that lands by it: `Lock` and `Cell`
+# positions ignore it. Probe: arm 98 against arm 0 over 3,265 programs: none differs. Re-probed at
+# 060003ed7 (decision 15466) with spikes/r15433-b1review2/tools/review-mutants.patch's switch, cache
+# off, over 10,103 programs (the tree's corpus, surface, tests/std and examples, every
+# spikes/r15433-* program, both branch reviews' programs): switch 2, none differs.
+[[exclude]]
+what = "^replace == with != in Checker<'p>::holder_positions$"
+at = "let frozen = *count == Count::Atomic;"
+
+# Decision 15463, equivalent. A type parameter's value is opaque only in place; `&&` -> `||` also
+# marks one past a borrow or a handle. `holds_lock` then makes `lock_holders` take storage of a
+# borrow or handle type over a type parameter, whose own type holds no mutex in place, so the lock
+# stage skips it, and `check_with_lock` lands in such storage only what its other holders already
+# take. Probe: arm 100 against arm 0 over 3,265 programs: none differs. Re-probed at 060003ed7
+# (decision 15466) with spikes/r15433-b1review2/tools/review-mutants.patch's switch, cache off, over
+# 10,103 programs (the tree's corpus, surface, tests/std and examples, every spikes/r15433-*
+# program, both branch reviews' programs): switch 3, none differs.
+[[exclude]]
+what = "^replace && with \\|\\| in Checker<'p>::holder_positions$"
+at = "Ty::Param(_) | Ty::Answer(_) => out.opaque |= !lent && handle.is_none(),"
+
+# Decision 15463, equivalent. `lends_position`'s `&&` -> `||` counts every `Mut` and lent `Lock`
+# position, carrying a borrow or not, and any position whose type can hold one, a handle's payload
+# too (`get() -> Ref[r] Mutex<…>`); that payload is judged at its cell, by its region (R-Store
+# clause 3), and the landing frontiers each by `may_write_into`. Probe: arm 104 against arm 0 over
+# 3,265 programs: only Build1Review's probe/g.weir and g2.weir differ (an extra R-Escape), both
+# refused at both arms by W-Name and W-TypeArity. Re-probed at 060003ed7 (decision 15466) with
+# spikes/r15433-b1review2/tools/review-mutants.patch's switch, cache off, over 10,103 programs (the
+# tree's corpus, surface, tests/std and examples, every spikes/r15433-* program, both branch
+# reviews' programs): switch 4, the same two only.
+[[exclude]]
+what = "^replace && with \\|\\| in Checker<'p>::lends_position$"
+at = "&& self.carries_borrow(&p.ty)"
+
+# Decision 15463, equivalent. The capability stage frontiers each handed-out type also at `&mut P`
+# of its carrying `Mut` positions; `&&` -> `||` adds its non-carrying `Mut` positions and its
+# carrying `Lock` and `Cell` ones, whose frontier (`may_write_into`) is a subset of the handed-out
+# type's own. Probe: arm 43 against arm 0 over 3,265 programs: none differs. Re-probed at 060003ed7
+# (decision 15466) with spikes/r15433-b1review2/tools/review-mutants.patch's switch, cache off, over
+# 10,103 programs (the tree's corpus, surface, tests/std and examples, every spikes/r15433-*
+# program, both branch reviews' programs): switch 6, none differs.
+[[exclude]]
+what = "^replace && with \\|\\| in Checker<'p>::write_back_owned$"
+at = ".filter(|p| p.kind == PosKind::Mut && self.carries_borrow(&p.ty))"
+
+# Decision 15463, equivalent. `delete !` on `!owners.iter().all(…)` skips the argument stages when
+# the arguments' regions have owners but the call hands nothing else; an argument whose type lives
+# in a region with an owner here has origins, whose reach `handed` holds, so the stages run anyway.
+# Probe: the pass's build of 1d28a5788 (arm 1 against arm 0) over 3,275 programs: none differs. Re-
+# probed at 060003ed7 (decision 15466) with spikes/r15433-b1review2/tools/review-mutants.patch's
+# switch, cache off, over 10,103 programs (the tree's corpus, surface, tests/std and examples, every
+# spikes/r15433-* program, both branch reviews' programs): switch 7, none differs.
+[[exclude]]
+what = "^delete ! in Checker<'p>::write_back_owned$"
+at = "|| !owners.iter().all(BTreeSet::is_empty);"
+
+# Decision 15463, equivalent. The capability stage's lent positions (`held`) are a handed-out type's
+# `Mut` and lent `Lock` positions; `&&` -> `||` (`Mut || Lock || lent`) adds its unlent `Lock` and
+# lent `Cell` positions. Only `fits` reads them, which decides whether a supplied capability's
+# instance and state are handed there (what its fields borrow is handed to every lent position,
+# decision 15465): an unlent `Lock` position's type is a payload a lent position already holds, and
+# a `Cell` payload lies under a handle that `may_borrow_into` already answers true for. Probe: arm 2
+# against arm 0 over 3,275 programs: none differs. Re-probed at 060003ed7 (decision 15466) with
+# spikes/r15433-b1review2/tools/review-mutants.patch's switch, cache off, over 10,103 programs (the
+# tree's corpus, surface, tests/std and examples, every spikes/r15433-* program, both branch
+# reviews' programs): switch 8, none differs.
+[[exclude]]
+what = "^replace && with \\|\\| in Checker<'p>::write_back_owned$"
+at = ".filter(|p| p.kind == PosKind::Mut || p.kind == PosKind::Lock && p.lent)"
+
+# Decision 15463, equivalent. `lends_position`'s `Lock && lent` -> `||` counts a mutex a handed-out
+# value owns, and any lent handle payload: a by-value mutex moves with the value and a handle's
+# payload is judged at its cell (R-Store clauses 2, 3), and the landing frontiers by
+# `may_write_into`. Probe: arm 10 against arm 0 over 3,275 programs: only Build1Review's
+# probe/g.weir and g2.weir differ, both ill-formed at both arms (W-Name, W-TypeArity). Re-probed at
+# 060003ed7 (decision 15466) with spikes/r15433-b1review2/tools/review-mutants.patch's switch, cache
+# off, over 10,103 programs (the tree's corpus, surface, tests/std and examples, every
+# spikes/r15433-* program, both branch reviews' programs): switch 10, the same two only.
+[[exclude]]
+what = "^replace && with \\|\\| in Checker<'p>::lends_position$"
+at = "(p.kind == PosKind::Mut || p.kind == PosKind::Lock && p.lent)"

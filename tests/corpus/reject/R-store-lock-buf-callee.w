@@ -1,5 +1,5 @@
 // corpus.md §5.L.4 R-store-lock-buf-callee ❌ R-Store, R-Escape: a callee storing through its `&Mutex` parameter is handed `&**q` of an `Rc` clone held in a `Buf` and a borrow of a block local; the original handle outlives the block
-// A `Buf`'s elements lie in place in it, behind its raw pointer: the handle there is one the argument's storage holds, and the payload lies in its `Rc` cell (`written_cells`, R-Store clause 2; decision 14883). Unchecked, the read after the block fires.
+// A `Buf`'s elements lie in place in it, behind its raw pointer: the handle there is one the argument's storage holds, and the payload lies in its `Rc` cell (`write_back_owned`'s `cells`, R-Store clause 2; decision 14883). Unchecked, the read after the block fires.
 //~ ERROR R-Store @20
 //~ ERROR R-Escape @22
 //~ ERROR R-Store @22

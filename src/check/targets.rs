@@ -296,9 +296,14 @@ impl<'p> Checker<'p> {
             .filter(|&b| points(b))
             .flat_map(|b| flow.reach(flow.origins(b)))
             .collect();
+        // A capability's state with holder positions stands for storage its ops hand out
+        // (R-Store clause 15): an op result may point into it directly beside a borrow
+        // parameter's place, whose storage the same perform may have made reach it.
+        let lent_state =
+            |x: usize| ctx.locals[x].kind == LocalKind::State && self.state_holds(ctx, x);
         (origins.iter().copied())
             .filter(|&x| !lent.contains(&x) && !(behind.contains(&x) && ctx.loan_marker(x)))
-            .filter(|&x| (own.contains(&x) || !under.contains(&x)) && points(x))
+            .filter(|&x| (own.contains(&x) || !under.contains(&x) || lent_state(x)) && points(x))
             .filter(|&x| ctx.locals[x].kind != LocalKind::Instance)
             .collect()
     }
@@ -440,7 +445,7 @@ impl<'p> Checker<'p> {
                 let held = ctx.held_in(flow, o);
                 // A known instance's state lends what its fields borrow (`op_deps`).
                 let held = match ctx.locals[o].kind {
-                    LocalKind::State if self.state_lends_mut(ctx, o) => std::borrow::Cow::Owned(
+                    LocalKind::State if self.state_holds(ctx, o) => std::borrow::Cow::Owned(
                         (held.iter().copied())
                             .flat_map(|x| match ctx.locals[x].kind {
                                 LocalKind::Instance => flow.origins(x).clone(),

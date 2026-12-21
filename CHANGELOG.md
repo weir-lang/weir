@@ -101,6 +101,7 @@ The first public release.
 
 ### Changed
 
+- `weir check` refuses a callback or boxed closure that stores, through its own capability parameter, a borrow where that capability's handler keeps it, and a handler written for a trait and installed with `with` handing out its own field's borrow from an operation that declares no origins, even where safe (docs/roadmap.md, "Checker precision").
 - `weir check` refuses a recursion that installs a forwarding handler over its own capability around its recursive call and hands it on (W-Type), which `weir build` refused before; install the forwarding handler once outside the recursion.
 - `weir check` refuses storing a short-lived borrow into a `Mutex`, an operation's lent handler state, or a struct's shared field behind an `&mut`, by every route the reviews found, where it accepted some before (see Fixed); a few sound programs near those routes are refused too (docs/roadmap.md, "Checker precision").
 - The checker does about a third fewer instructions on large programs (memoised shape, borrow-position and cell answers; SHA-256 through the CPU's SHA extensions where present).
@@ -171,6 +172,7 @@ The first public release.
 
 ### Fixed
 
+- Soundness: where a borrow may be stored past a function, closure, operation or handler boundary is read from that boundary's types (one walk finds every `&mut` target, lockable mutex payload and tracked handle target behind its parameters, results and capabilities' operations), closing the routes the checker missed: an operation lending its handler's state through an `&mut` parameter; a callback or boxed closure called with such a capability, or storing through its own capability parameter; a trait operation declaring no origins in generic code; a call handing one capability's state, or a borrow it holds, to where another lends; a generic callee reaching a mutex through a trait method; and a function storing a borrow of one capability's state where another lends, then using the first.
 - Soundness: six program shapes the checker accepted and a monitor caught at run time are refused: borrows stored into a `Mutex` through a copied or callee-made `&Mutex`, an `Rc` cell, a generic locking callee or a tracked arena; a data race through a handler state's `&Mutex` re-pointed after its `with`; a handler operation's reborrow of its state's `&mut`; a stored borrow taken through a shared borrow of an `&mut` field; and a borrow into a field a `finally` moves out.
 - `std::lockfree::LockFreeMap` could free a node a pinned reader still followed when the epoch advanced twice around a pin; the pin now re-checks the epoch.
 - `weir build` builds programs it refused: a `with` body moving a pool a closure made before it reads, a boxed closure naming a local pool's region (also through a per-call region binder), a destructor needing two allocators for different regions, impls nested hundreds of instances deep, and a function installing a suspending handler beside a closure that calls the function, when the body does not call it.

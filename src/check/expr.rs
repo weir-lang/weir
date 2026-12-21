@@ -3141,7 +3141,7 @@ impl<'p> Checker<'p> {
             // pointee: behind an `&mut Int` no borrow can be stored.
             let l = &ctx.locals[h];
             let held = match (&l.kind, l.ty()) {
-                (LocalKind::State, _) if !self.state_lends_mut(ctx, h) => Some(&Ty::Unit),
+                (LocalKind::State, _) if !self.state_holds(ctx, h) => Some(&Ty::Unit),
                 _ if ctx.handler_storage(h) || l.kind == LocalKind::State => into,
                 (LocalKind::Referent, Ty::Borrow(_, t, _)) => Some(&**t),
                 (_, t) => Some(t),
@@ -3166,13 +3166,12 @@ impl<'p> Checker<'p> {
         }
     }
 
-    /// Whether capability state `s` stands for storage a borrow may be stored into: one of its
-    /// capability's ops lends an `&mut` to such storage (`lending_ops`). A state no capability
-    /// in scope names is any capability's.
-    pub(super) fn state_lends_mut(&self, ctx: &Ctx, s: usize) -> bool {
+    /// Whether capability state `s` stands for holder positions: its capability's
+    /// (`cap_holds`). A state no capability in scope names is any capability's.
+    pub(super) fn state_holds(&self, ctx: &Ctx, s: usize) -> bool {
         let mut caps = ctx.scoped_caps().map(|(_, c)| c);
         caps.find(|c| c.state == Some(s))
-            .is_none_or(|c| !self.lending_ops(c).is_empty())
+            .is_none_or(|c| self.cap_holds(c))
     }
 
     /// Whether storage node `h` may come to hold a borrow of node `o`, by its type. Only a
@@ -3221,8 +3220,12 @@ impl<'p> Checker<'p> {
             }
         }
         let answer = Some(h) == ctx.answer;
-        let cap_state = ctx.outer_state(h);
-        let outer = ctx.handler_storage(h) || cap_state;
+        // A parameter's stand-in is judged at the exits alone, whatever its value points to
+        // there (`leave_unit`); the rest of the seam (handler storage, capability state) only
+        // gains, judged where it lands.
+        let outer = ctx.handler_storage(h)
+            || ctx.seam_position(h) && ctx.locals[h].kind != LocalKind::Referent;
+        let cap_state = outer && ctx.locals[h].kind == LocalKind::State;
         if (answer || outer) && !ctx.locals[h].captured && !origins.is_empty() {
             let bad = if answer {
                 (origins.iter().copied()).find(|&o| !ctx.loan_marker(o) && !ctx.shape_node(o))

@@ -1,5 +1,5 @@
 // corpus.md §5.L.4 R-store-lock-generic-arg-reaches-holder ❌ R-Loan, R-Escape: a generic callee locks `m` through an op of its `Lk<T>` capability and stores a borrow of `x`, a block local whose `P` value itself borrows `m`; `main` reads the payload after the block
-// What an argument hands that leads to the holder is stored there unless only that argument hands it on its way (`store_into_holders`, R-Store clause 14; decision 15321): `&x` is handed beside `&m`, so the payload gains it. Borrow-liveness monitor.
+// What an argument hands that leads to the holder is stored there unless only that argument hands it on its way (`write_back_owned`'s lock stage, R-Store clause 14; decision 15321): `&x` is handed beside `&m`, so the payload gains it. Borrow-liveness monitor.
 //~ ERROR R-Escape @20
 //~ ERROR R-Escape @23
 //~ ERROR R-Loan @20

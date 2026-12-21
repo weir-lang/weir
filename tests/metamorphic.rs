@@ -1762,6 +1762,8 @@ struct Decls<'p> {
     effects: BTreeMap<&'p str, &'p EffectDecl>,
     fns: BTreeMap<&'p str, &'p FnDecl>,
     handlers: BTreeMap<&'p str, &'p HandlerDecl>,
+    /// Each trait effect's bound handler (`Program::canon_bounds`), by the effect's name.
+    bounds: BTreeMap<&'p str, &'p HandlerDecl>,
 }
 
 impl<'p> Decls<'p> {
@@ -1778,6 +1780,9 @@ impl<'p> Decls<'p> {
             effects: p.effects.iter().map(|e| (e.name.as_str(), e)).collect(),
             fns: p.fns.iter().map(|f| (f.name.as_str(), f)).collect(),
             handlers: p.handlers.iter().map(|h| (h.name.as_str(), h)).collect(),
+            bounds: (p.canon_bounds.iter())
+                .map(|h| (h.effect.as_str(), h))
+                .collect(),
         }
     }
 
@@ -2533,6 +2538,9 @@ impl Collector<'_> {
                             span: o.span,
                         })
                         .collect();
+                    // A trait effect's copy is a trait effect: its bound is the bound's copy
+                    // (`copy_bound`).
+                    self.copy_bound(&name, &args, out);
                     out.effects.push(EffectDecl {
                         name: inst,
                         tparams: Vec::new(),
@@ -2616,50 +2624,8 @@ impl Collector<'_> {
                     let Some(decl) = self.d.handlers.get(name.as_str()).copied() else {
                         continue;
                     };
-                    let sub = subst_for(&decl.tparams, &args);
-                    let caps = (decl.caps.iter())
-                        .map(|c| self.visit_cap_param(c, &sub))
-                        .collect();
-                    let effect = self.visit_eff(&decl.effect, &decl.effect_args, &sub);
-                    let mut locals = Locals::new();
-                    let fields = self.bind_params(&decl.fields, &sub, &mut locals);
-                    let clauses = (decl.clauses.iter())
-                        .map(|cl| {
-                            let mut locals = locals.clone();
-                            let params = self.bind_params(&cl.params, &sub, &mut locals);
-                            let mut body = self.visit_block(&cl.body, &sub, &mut locals);
-                            renumber(&mut body, out);
-                            Clause {
-                                kind: cl.kind,
-                                inline: cl.inline,
-                                op: cl.op.clone(),
-                                params,
-                                cont: cl.cont.clone(),
-                                body,
-                                span: cl.span,
-                            }
-                        })
-                        .collect();
-                    let finally = decl.finally.as_ref().map(|fb| {
-                        let mut b = self.visit_block(fb, &sub, &mut locals);
-                        renumber(&mut b, out);
-                        b
-                    });
-                    out.handlers.push(HandlerDecl {
-                        name: inst,
-                        tparams: region_params(&decl.tparams),
-                        caps,
-                        fields,
-                        effect,
-                        effect_args: Vec::new(),
-                        attrs: decl.attrs.clone(),
-                        foreign: decl.foreign,
-                        clauses,
-                        finally_cap: decl.finally_cap.clone(),
-                        finally,
-                        span: decl.span,
-                        open: decl.open,
-                    });
+                    let h = self.copy_handler(decl, &args, out);
+                    out.handlers.push(h);
                 }
                 Of::Fn => {
                     let Some(decl) = self.d.fns.get(name.as_str()).copied() else {
@@ -2694,6 +2660,70 @@ impl Collector<'_> {
                     });
                 }
             }
+        }
+    }
+}
+
+impl Collector<'_> {
+    /// Handler `decl`'s copy at type arguments `args`, named as its instance, its clause and
+    /// `finally` nodes numbered afresh in `out`.
+    fn copy_handler(&mut self, decl: &HandlerDecl, args: &[Ty], out: &mut Program) -> HandlerDecl {
+        let sub = subst_for(&decl.tparams, args);
+        let caps = (decl.caps.iter())
+            .map(|c| self.visit_cap_param(c, &sub))
+            .collect();
+        let effect = self.visit_eff(&decl.effect, &decl.effect_args, &sub);
+        let mut locals = Locals::new();
+        let fields = self.bind_params(&decl.fields, &sub, &mut locals);
+        let clauses = (decl.clauses.iter())
+            .map(|cl| {
+                let mut locals = locals.clone();
+                let params = self.bind_params(&cl.params, &sub, &mut locals);
+                let mut body = self.visit_block(&cl.body, &sub, &mut locals);
+                renumber(&mut body, out);
+                Clause {
+                    kind: cl.kind,
+                    inline: cl.inline,
+                    op: cl.op.clone(),
+                    params,
+                    cont: cl.cont.clone(),
+                    body,
+                    span: cl.span,
+                }
+            })
+            .collect();
+        let finally = decl.finally.as_ref().map(|fb| {
+            let mut b = self.visit_block(fb, &sub, &mut locals);
+            renumber(&mut b, out);
+            b
+        });
+        HandlerDecl {
+            name: mangle_inst(&decl.name, args),
+            tparams: region_params(&decl.tparams),
+            caps,
+            fields,
+            effect,
+            effect_args: Vec::new(),
+            attrs: decl.attrs.clone(),
+            foreign: decl.foreign,
+            clauses,
+            finally_cap: decl.finally_cap.clone(),
+            finally,
+            span: decl.span,
+            open: decl.open,
+        }
+    }
+
+    /// The copy of trait effect `effect`'s bound handler at `args` into `out.canon_bounds`, if
+    /// `effect` is a trait effect. Its copy must stay one, since what the checker admits of a
+    /// trait effect's op differs from an ordinary op's (R-HandOut clauses 5, 7): the bounds are
+    /// derived at parse (`syntax::derive_canon_bounds`), and a copy built in memory is parsed by
+    /// nothing, so without this an instance of a trait effect checks as an ordinary effect,
+    /// which its printed source does not (decision 15520).
+    fn copy_bound(&mut self, effect: &str, args: &[Ty], out: &mut Program) {
+        if let Some(b) = self.d.bounds.get(effect).copied() {
+            let h = self.copy_handler(b, args, out);
+            out.canon_bounds.push(h);
         }
     }
 }
@@ -2927,6 +2957,7 @@ fn hand_instantiate(orig: &Program) -> Option<Program> {
                 op.params = op.params.iter().map(|p| col.visit_param(p, &[])).collect();
                 op.ret = col.visit_ty(&op.ret, &[]);
             }
+            col.copy_bound(&e.name, &[], &mut out);
             out.effects.push(e);
         }
     }

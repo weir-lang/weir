@@ -37,13 +37,13 @@ impl<'p> Checker<'p> {
                 ..self.borrower_excl(ctx, flow, (&None, l.ty(), o), self.local_has_mut_borrow(l))
             });
         }
-        // A parameter's referent, `*self` and a closure's capture outlive the unit: what it
+        // A position of the unit's seam and a closure's capture outlive the unit: what it
         // stored into them is held after it returns, whatever its own code uses later.
         let mut kept: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         let live_set: crate::fxhash::FxSet<usize> = live.iter().copied().collect();
         for &(h, o) in flow.stores.keys() {
             let l = &ctx.locals[h];
-            if (l.kind == LocalKind::Referent || l.captured) && !live_set.contains(&h) {
+            if (ctx.seam_position(h) || l.captured) && !live_set.contains(&h) {
                 kept.entry(h).or_default().insert(o);
             }
         }
@@ -90,8 +90,7 @@ impl<'p> Checker<'p> {
             }
         }
         for &(h, o) in flow.stores.keys() {
-            let l = &ctx.locals[h];
-            if l.kind == LocalKind::Referent || l.captured {
+            if ctx.seam_position(h) || ctx.locals[h].captured {
                 work.push(o);
             }
         }

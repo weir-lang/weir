@@ -1566,6 +1566,9 @@ mut_register mut_mutOperands
 theorem mut_storedThrough (i o ex l) : PS p md (storedThrough i o ex l) fun _ => True := by
   unfold storedThrough; mut_tac
 mut_register mut_storedThrough
+theorem mut_capsThrough (q) : PS p md (capsThrough q) fun _ => True := by
+  unfold capsThrough; mut_tac
+mut_register mut_capsThrough
 theorem mut_callFooting (q as) : PS p md (callFooting q as) fun _ => True := by
   unfold callFooting; mut_tac
 mut_register mut_callFooting

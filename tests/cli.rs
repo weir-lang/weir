@@ -211,10 +211,10 @@ fn main() -> usize {
     assert_eq!(err, want);
 }
 
-/// The handle cells a type holds (`written_cells`) depend on the bounds of the type parameters
-/// in scope: two functions over one `Rc` cell type, each storing a value of the parameter the
-/// other bounds `owned`, are each R-Store at their own store, whichever is checked first (a
-/// list kept across their scopes dropped the second).
+/// The handle cells a type holds (`holder_positions`' `Cell` positions) depend on the bounds of
+/// the type parameters in scope: two functions over one `Rc` cell type, each storing a value of
+/// the parameter the other bounds `owned`, are each R-Store at their own store, whichever is
+/// checked first (a list kept across their scopes dropped the second).
 #[test]
 fn rc_cell_stores_under_crossed_owned_bounds_are_each_reported() {
     let src = "struct Two<A, B>: forget { a: A, b: B }
@@ -275,6 +275,41 @@ fn main() -> Unit {
     assert_eq!(code, 1, "{err}");
     assert!(
         err.contains("main.w:12:9: error[R-Bound]: the `A` capability supplied for `c` does not satisfy the drop glue of `G2`'s bound: it supplies `park: once`; `c.park: linear` required"),
+        "{err}"
+    );
+}
+
+/// A fielded handler of a trait effect handing out what its field borrows, from an op declaring
+/// no origins, is told so: the handler's fields, not an outer capability (R-HandOut clause 5).
+#[test]
+fn trait_handler_field_hand_out_names_the_fields() {
+    let src = std::fs::read_to_string(format!(
+        "{ROOT}/tests/corpus/reject/R-handout-trait-fielded-lends-field.w"
+    ))
+    .expect("case");
+    let (code, _, err) = run("main.w", &src, &["check", "--format", "short"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("error[R-HandOut]: clause `slot` may hand out what `TH`'s fields borrow")
+            && err.contains("a trait effect's op declaring no origins lends only"),
+        "{err}"
+    );
+}
+
+/// A store of a borrow of glue's own local into a field of `*self` names handler storage, not a
+/// capability's lent state: the two messages of R-Store at a store into the seam (`gain_origins`).
+#[test]
+fn self_store_names_self_not_a_capability() {
+    let src = std::fs::read_to_string(format!(
+        "{ROOT}/tests/corpus/reject/R-glue-replace-field-local-borrow.w"
+    ))
+    .expect("case");
+    let (code, _, err) = run("main.w", &src, &["check", "--format", "short"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains(
+            "error[R-Store]: this may store a borrow of `x` into `self` or what its fields borrow, which outlive this code"
+        ) && !err.contains("a capability this code was handed"),
         "{err}"
     );
 }
@@ -4055,6 +4090,30 @@ fn owned_cause_cases_name_the_bound() {
             1,
         ),
         (
+            "R-owned-cause-escape-lock-bound",
+            vec![
+                "main.weir:10:7: note: 2 of the errors reported have this cause: `owned` on `T`, declared here, removes each",
+                "main.weir:10:12: help: declare `T: Lk + owned`: no value of `T` holds a borrow",
+            ],
+            2,
+        ),
+        (
+            "R-owned-cause-lock-relay-loan",
+            vec![
+                "main.weir:14:15: error[R-Loan]: `t` holds the shared loan `&z`, ended by the write to `z.k`",
+                "main.weir:8:12: help: declare `T: Lk + owned`: no value of `T` holds a borrow",
+            ],
+            1,
+        ),
+        (
+            "R-owned-cause-lock-self-payload",
+            vec![
+                "main.weir:9:7: note: 2 of the errors reported have this cause: `owned` on `T`, declared here, removes each",
+                "main.weir:9:12: help: declare `T: Ls + owned`: no value of `T` holds a borrow",
+            ],
+            2,
+        ),
+        (
             "R-owned-cause-shape-slab",
             vec![
                 "main.weir:16:14: error[R-ShapeStable]: what `Slab::alloc` stores through parameter `self` borrows into an enum payload of `*self`: no write outside this code would end it when the variant changes",
@@ -4090,9 +4149,10 @@ fn owned_cause_cases_name_the_bound() {
 
 /// A report names `owned` only where the bound removes it: an ended loan's report merged over
 /// a `T` holder and a `&Int` one names none, nor does a borrow into an enum payload taken
-/// directly (the payload's variant whatever `T` holds), and the note counting what one edit
-/// removes counts by the declaration edited, not by method or parameter name (the
-/// R-owned-cause-merged-loan*, -payload-* and -count-items cases).
+/// directly (the payload's variant whatever `T` holds), nor a borrow a `T` holds through the
+/// `Mutex` its bound's trait op hands out (R-store-lock-trait-relay-owned), and the note
+/// counting what one edit removes counts by the declaration edited, not by method or
+/// parameter name (the R-owned-cause-merged-loan*, -payload-* and -count-items cases).
 #[test]
 fn owned_cause_only_where_the_bound_removes() {
     let check = |n: &str| {
@@ -4112,6 +4172,27 @@ fn owned_cause_only_where_the_bound_removes() {
         assert!(out.contains(&format!("{at}{ended}")), "{case}: {out}");
         assert!(out.contains("error[R-Store]: `Cell::fill` may store a borrow of `a` through parameter `self`, into storage that outlives the call; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`"), "{case}: {out}");
     }
+    // `t: T` holds `y` through the `Mutex` `T`'s bound hands out, which `owned` leaves holding
+    // borrows (R-HandOut clause 7): its R-Escape reports name no cause (decision 15525), for a
+    // parameter and for a local.
+    for (case, at) in [
+        ("R-store-lock-trait-relay-owned", "11:59"),
+        ("R-owned-cause-lock-relay-local", "15:9"),
+    ] {
+        let out = check(case);
+        assert!(
+            out.contains(&format!("main.weir:{at}: error[R-Escape]: `t` holds a borrow of `y`, which ends with this block\n")),
+            "{case}: {out}"
+        );
+        assert!(!out.contains("owned"), "{case}: {out}");
+    }
+    // Ended by a write, the loan the hand-out gave `t` is its dead generation: still no cause.
+    let out = check("R-owned-cause-lock-relay-ended");
+    assert!(
+        out.contains("main.weir:14:15: error[R-Loan]: `t` holds the shared loan `&y`, ended by the write to `y.k`: while a borrow is live, nothing else borrows its place `&mut` or writes it\n"),
+        "{out}"
+    );
+    assert!(!out.contains("owned"), "{out}");
     for case in [
         "R-owned-cause-payload-int",
         "R-owned-cause-payload-out",

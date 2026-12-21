@@ -1,5 +1,5 @@
 // corpus.md §5.L.4 A-store-lock-read-out-reader ✅ value 0: a callee handed only `&h`, where `h` is the `&Mutex` of an `Rc` clone, locks it to read: what it is handed is what `h` already points at, so no store lands in the cell
-// What only that argument hands and its own storage already points at is no new store (decision 724), past a handle as into the argument's storage (`store_past_handles`, decision 14884).
+// What only that argument hands and its own storage already points at is no new store (decision 724), past a handle as into the argument's storage (`write_back_owned`'s `cells`, decision 14884).
 //~ OUTCOME value 0
 fn peek[Lock: Lock](s: &&Mutex[Option<&Int>]) -> Int {
     Lock.with_lock(*s, |o: &mut Option<&Int>| -> Int {

@@ -4,11 +4,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, Once};
 use std::time::{Duration, Instant};
 
@@ -1105,46 +1105,48 @@ pub fn blessing() -> bool {
 /// then `run` checks it; a panic fails only its case. Prints each case's `ok`/`FAIL` line in
 /// order and, when blessing, the files changed grouped by rule move (the list a decisions.md
 /// entry gives per cause); returns (passed, failed). With `--fail-fast` (libtest's flag, so one
-/// `cargo test -- -Zunstable-options --fail-fast` reaches both kinds of harness) no case starts
-/// after one has failed: `cargo mutants` needs one failure, not the full list.
+/// `cargo test -- -Zunstable-options --fail-fast` reaches both kinds of harness) the first
+/// failure is printed at once and ends the process, as libtest's does, without waiting for the
+/// cases in flight: `weir-mutants` needs one failure, and a case its mutant makes diverge would
+/// otherwise hold back every line until the timeout killed the process unprinted.
 pub fn run_cases<C: Sync>(
     cases: &[C],
-    name: impl Fn(&C) -> &str,
+    name: impl Fn(&C) -> &str + Sync,
     bless: Option<impl Fn(&C) -> Result<Option<Move>, String> + Sync>,
     run: impl Fn(&C) -> Result<(), String> + Sync,
 ) -> (usize, usize) {
     let fail_fast = std::env::args().any(|a| a == "--fail-fast");
-    let failed = AtomicBool::new(false);
+    let fail_line =
+        |name: &str, e: &str| format!("FAIL {name}\n     {}", e.replace('\n', "\n     "));
     let results = par_map(cases, |c| {
-        if fail_fast && failed.load(Ordering::Relaxed) {
-            return None;
-        }
         let moved = match &bless {
             Some(b) => guarded(|| b(c)),
             None => Ok(None),
         };
         let r = moved.and_then(|moved| guarded(|| run(c)).map(|()| moved));
-        if r.is_err() {
-            failed.store(true, Ordering::Relaxed);
+        if fail_fast && let Err(e) = &r {
+            let mut out = io::stdout().lock();
+            let _ = writeln!(out, "{}", fail_line(name(c), e));
+            let _ = out.flush();
+            std::process::exit(1);
         }
-        Some(r)
+        r
     });
     let (mut pass, mut fail) = (0, 0);
     let mut moves: BTreeMap<Move, Vec<String>> = BTreeMap::new();
     for (c, r) in cases.iter().zip(results) {
         let name = name(c);
         match r {
-            None => {}
-            Some(Ok(moved)) => {
+            Ok(moved) => {
                 if let Some(m) = moved {
                     moves.entry(m).or_default().push(name.to_string());
                 }
                 pass += 1;
                 println!("ok   {name}");
             }
-            Some(Err(e)) => {
+            Err(e) => {
                 fail += 1;
-                println!("FAIL {name}\n     {}", e.replace('\n', "\n     "));
+                println!("{}", fail_line(name, &e));
             }
         }
     }

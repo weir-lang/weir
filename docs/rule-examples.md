@@ -426,27 +426,24 @@ error[R-Forget]: `discard` consumes only a linear value
 
 ## R-HandOut
 
-From tests/surface/reject/R-clause-param-to-with.weir.
+From tests/surface/reject/R-handout-trait-handler-field-precision.weir.
 
 ```weir
-// The `once` clause parks the body and returns its borrow parameter as the `with`'s value, which outlives the body's frames.
-use std::sched::{drop_empty, pop, push, queue};
-
-effect P { once fn park(x: &Int); }
-handler H(mut q: Queue<Unit, once>) for P {
-    once fn park(x: &Int) cont k { push(self.q, k); x }
-    finally { let k = pop(self.q); cancel k; drop_empty(self.q) }
-}
-fn main() -> Int { let w = 7; let r = with H(queue()) { let z = 5; park(&z); &w }; *r }
+trait Tr { fn slot(&mut self) -> &mut &Int; }
+fn reb<T>(p: &mut T) -> &mut T { p }
+handler TH(k: Box<&mut &Int>) for Tr<Int> with Free { fn slot(_s: &mut Int) { reb(*self.k) } finally { let b = self.k; destroy b } }
+fn main() -> Int with Alloc, Free { let z = 1; let x = 7; let r = &z; let s = 0; with TH(Box::new(&mut r)) { let q = s.slot(); *q = &x; 0 }; *r }
 ```
 
 ```text
-error[R-HandOut]: the value of `once` clause `park`, the `with`'s, outlives this code, and it
-                  borrows the perform site's frame, which ends first
- --> example.weir:6:53
+error[R-HandOut]: clause `slot` may hand out what `TH`'s fields borrow, which `slot`'s signature
+                  does not admit
+ --> example.weir:3:55
   |
-6 |     once fn park(x: &Int) cont k { push(self.q, k); x }
-  |                                                     ^
+3 | ...nt> with Free { fn slot(_s: &mut Int) { reb(*self.k) } finally { let b = self.k; destroy b...
+  |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = a trait effect's op declaring no origins lends only what its borrow-carrying parameters reach
+    and, where its row names a lending effect, the state of the capabilities its handler is given
 ```
 
 ## R-Held
@@ -1064,27 +1061,24 @@ error[R-Spawn]: the child may start on another thread, and it captures `ctr`, a 
 
 ## R-Store
 
-From tests/surface/reject/R-clause-store-local.weir.
+From tests/surface/reject/R-store-out-param-lend.weir.
 
 ```weir
-// The clause stores a borrow of its by-value parameter through its `&mut` parameter.
-struct S: forget { r: &Int }
-effect Put { fn put(dst: &mut S, v: Int); }
-handler H for Put { fn put(dst: &mut S, v: Int) { dst.r = &v; } }
-fn main() -> Int {
-    let z = 0;
-    let s = S { r: &z };
-    with H { put(&mut s, 5); *s.r }
-}
+// A capability's holder positions include what its ops hand out through `&mut` parameters, which its state, outer storage of `g`, stands for (R-Store clauses 6, 14, 15). Borrow-liveness monitor.
+effect E { fn fill(o: &mut Option<&mut &Int>); fn rd() -> Int; }
+fn reb(p: &mut &Int) -> &mut &Int { p }
+handler H(k: Box<&mut &Int>) for E with Free { fn fill(o: &mut Option<&mut &Int>) { *o = Some(reb(*self.k)); } fn rd() { ***self.k } finally { let b = self.k; destroy b } }
+fn g() -> Int with E { { let x = 5; let o: Option<&mut &Int> = None; fill(&mut o); if let Some(q) = o { *q = &x; }; 0 }; let _y = 9; rd() }
+fn main() -> Int with Alloc, Free { let z = 1; let r = &z; with H(Box::new(&mut r)) { g() } }
 ```
 
 ```text
-error[R-Store]: clause `put` may store a borrow of `v` through parameter `dst`, into storage that
-                outlives the clause
- --> example.weir:4:51
+error[R-Store]: this may store a borrow of `x` into what an op of a capability this code was handed
+                lends, which outlives it
+ --> example.weir:5:105
   |
-4 | handler H for Put { fn put(dst: &mut S, v: Int) { dst.r = &v; } }
-  |                                                   ^^^^^^^^^^
+5 | ...t Some(q) = o { *q = &x; }; 0 }; let _y = 9; rd() }
+  |                    ^^^^^^^
 ```
 
 ## R-TypeBound
