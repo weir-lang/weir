@@ -8,7 +8,6 @@ use std::fmt::{self, Display, Write as _};
 use crate::check::Alias;
 use crate::fxhash::FxMap;
 use crate::layout::{StoredTag, Tag};
-use crate::native::Locations;
 use crate::native::mir::{
     AtomicRmwOp, BitOp, BlockId, BranchHint, CPass, Callee, CasStrength, ConstData, ConvertKind,
     DONE, Direct, FnRoles, FnShape, ForeignDecl, Inline, IrFn, LayoutId, LayoutKind, Layouts,
@@ -16,7 +15,7 @@ use crate::native::mir::{
     RetShape, RtFn, RtTy, Rvalue, STEP_START, SaturatingOp, SimdRv, Stmt, Terminator,
 };
 use crate::native::visit;
-use crate::native::{ClaimMode, Feature, Isa, Sanitizer};
+use crate::native::{ClaimMode, EmitOpts, Isa, OptLevel, Sanitizer};
 use crate::prelude::Feature as CpuFeature;
 use crate::syntax::{AtomicOrd, BinOp, BitsOp, FloatOp, FloatTy, IntTy, Lane, SimdOp};
 use debug::{Meta, Sub};
@@ -39,38 +38,47 @@ mod simd;
 
 use claims::{RangeAttr, load_range, tag_range};
 
-pub fn emit(
-    prog: &MirProgram,
-    sanitizer: Option<Sanitizer>,
-    locs: Option<Locations<'_>>,
-    isa: Isa,
-    target_features: &[Feature],
-    confine: bool,
-    claims: ClaimMode,
-) -> String {
-    let mut e = emitter(prog, sanitizer);
-    e.meta = locs.map(Meta::new);
-    e.isa = isa;
-    e.target_features = (target_features.iter())
+pub fn emit(prog: &MirProgram, opts: EmitOpts<'_>) -> String {
+    let mut e = emitter(prog, opts.sanitizer, opts.opt);
+    e.meta = opts.locations.map(Meta::new);
+    e.isa = opts.isa;
+    e.target_features = (opts.target_features.iter())
         .map(|f| format!("{}{}", if f.on { '+' } else { '-' }, f.name))
         .collect();
-    e.confine = confine;
-    e.claim_mode = claims;
+    e.confine = opts.confine;
+    e.claim_mode = opts.claims;
     e.vec_mem = (prog.fns.iter()).any(|f| e.extra_features(f) != 0);
     e.emit_program()
 }
 
+/// Every function's attributes. Probed a page at a time, a megabyte frame faults in a stack's
+/// guard, never past it. `clang -fsanitize=thread` instruments only `.ll` functions carrying the
+/// attribute, and `-Os` and `-Oz` shrink only those carrying `optsize` and `minsize`, which
+/// clang's C front end writes and its pipeline does not: without them `-Os` compiles `.ll` to
+/// `-O2`'s bytes.
+fn fn_attrs(sanitizer: Option<Sanitizer>, opt: OptLevel) -> &'static str {
+    macro_rules! attrs {
+        ($($more:literal)?) => {
+            concat!("nounwind \"probe-stack\"=\"inline-asm\"", $($more)?)
+        };
+    }
+    use OptLevel::{O0, O1, O2, O3, Os, Oz};
+    match (sanitizer, opt) {
+        (None, O0 | O1 | O2 | O3) => attrs!(),
+        (None, Os) => attrs!(" optsize"),
+        (None, Oz) => attrs!(" minsize optsize"),
+        (Some(Sanitizer::Thread), O0 | O1 | O2 | O3) => attrs!(" sanitize_thread"),
+        (Some(Sanitizer::Thread), Os) => attrs!(" optsize sanitize_thread"),
+        (Some(Sanitizer::Thread), Oz) => attrs!(" minsize optsize sanitize_thread"),
+    }
+}
+
 /// The emitter of `prog`, for generic IR.
-fn emitter(prog: &MirProgram, sanitizer: Option<Sanitizer>) -> Emitter<'_> {
+fn emitter(prog: &MirProgram, sanitizer: Option<Sanitizer>, opt: OptLevel) -> Emitter<'_> {
     Emitter {
         prog,
         layouts: &prog.layouts,
-        // Probed a page at a time, a megabyte frame faults in a stack's guard, never past it.
-        // `clang -fsanitize=thread` instruments only `.ll` functions carrying the attribute.
-        fn_attrs: match sanitizer {
-            Some(Sanitizer::Thread) => "nounwind \"probe-stack\"=\"inline-asm\" sanitize_thread",
-            None => "nounwind \"probe-stack\"=\"inline-asm\"",
-        },
+        fn_attrs: fn_attrs(sanitizer, opt),
         fn_index: (prog.fns.iter().enumerate())
             .map(|(i, f)| (f.name.as_str(), i))
             .collect(),

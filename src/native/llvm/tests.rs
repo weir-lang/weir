@@ -102,7 +102,7 @@ fn layouts_and_field_alignments_are_llvms() {
     ] {
         id(name);
     }
-    let e = emitter(&prog, None);
+    let e = emitter(&prog, None, OptLevel::O2);
     // Each probe folds to one constant: its expression, and the model's value for it.
     let mut probes: Vec<(String, usize)> = Vec::new();
     let offset = |ty: &str, k: usize| format!("getelementptr ({ty}, ptr null, i32 0, i32 {k})");
@@ -170,15 +170,7 @@ fn layouts_and_field_alignments_are_llvms() {
         let row = (l.get(&LayoutKey::Array(m, n))).unwrap_or_else(|| panic!("`{ty}` laid out"));
         assert_eq!(idx.layout(&ty), l.type_layout(MirTy::Struct(row)), "`{ty}`");
     }
-    let mut ir = emit(
-        &prog,
-        None,
-        None,
-        Isa::default(),
-        &[],
-        false,
-        ClaimMode::Stated,
-    );
+    let mut ir = emit(&prog, EmitOpts::new(an.sources()));
     for (i, (expr, _)) in probes.iter().enumerate() {
         ir!(
             ir,

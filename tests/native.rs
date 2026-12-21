@@ -414,10 +414,7 @@ fn differential_linked(
             target,
             ..BuildOpts::O0
         };
-        let ir = match opt {
-            OptLevel::O0 => &ir,
-            OptLevel::O2 => &located,
-        };
+        let ir = if opt.optimising() { &located } else { &ir };
         native::compile_llvm(ir, &bin, opts)
             .map_err(|e| format!("{label} ({opt:?}): compile failed: {e:?}\nIR:\n{ir}"))?;
         for (i, (coins, wants, _)) in runs.iter().enumerate() {
@@ -473,27 +470,24 @@ fn differential_linked(
             let (allocs, left) = (text.split_once(' '))
                 .and_then(|(a, l)| Some((a.parse::<u64>().ok()?, l.trim().parse::<i64>().ok()?)))
                 .ok_or_else(|| format!("{at}: no allocation count written"))?;
-            match opt {
-                OptLevel::O0 => {
-                    counts.push(allocs);
-                    live.push(left);
-                    halts.push((got.lines()).any(|l| {
-                        l.starts_with("outcome: halt") || l.starts_with("outcome: inconclusive")
-                    }));
-                }
-                OptLevel::O2 if counts[i] != allocs => {
-                    return Err(format!(
-                        "{label} (coins={carg}): allocation count differs by profile: -O0 {}, -O2 {allocs}",
-                        counts[i]
-                    ));
-                }
-                OptLevel::O2 if live[i] != left => {
-                    return Err(format!(
-                        "{label} (coins={carg}): root-heap blocks left differ by profile: -O0 {}, -O2 {left}",
-                        live[i]
-                    ));
-                }
-                OptLevel::O2 => {}
+            if !opt.optimising() {
+                counts.push(allocs);
+                live.push(left);
+                halts.push((got.lines()).any(|l| {
+                    l.starts_with("outcome: halt") || l.starts_with("outcome: inconclusive")
+                }));
+            } else if counts[i] != allocs {
+                return Err(format!(
+                    "{label} (coins={carg}): allocation count differs by profile: -O0 {}, {} {allocs}",
+                    counts[i],
+                    opt.flag()
+                ));
+            } else if live[i] != left {
+                return Err(format!(
+                    "{label} (coins={carg}): root-heap blocks left differ by profile: -O0 {}, {} {left}",
+                    live[i],
+                    opt.flag()
+                ));
             }
         }
     }

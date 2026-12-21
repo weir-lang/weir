@@ -126,10 +126,58 @@ impl From<cache::Error> for BuildError {
     }
 }
 
+/// The level clang compiles the program and the runtime at, named as clang names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptLevel {
     O0,
+    O1,
     O2,
+    O3,
+    Os,
+    Oz,
+}
+
+impl OptLevel {
+    pub const ALL: [OptLevel; 6] = [
+        OptLevel::O0,
+        OptLevel::O1,
+        OptLevel::O2,
+        OptLevel::O3,
+        OptLevel::Os,
+        OptLevel::Oz,
+    ];
+
+    /// What `weir build -O` compiles at: `-O3` measured and not taken (decision 15568).
+    pub const OPTIMISED: OptLevel = OptLevel::O2;
+
+    /// clang's option for the level, which `weir build` takes under the same name.
+    pub fn flag(self) -> &'static str {
+        match self {
+            OptLevel::O0 => "-O0",
+            OptLevel::O1 => "-O1",
+            OptLevel::O2 => "-O2",
+            OptLevel::O3 => "-O3",
+            OptLevel::Os => "-Os",
+            OptLevel::Oz => "-Oz",
+        }
+    }
+
+    /// The level `weir build`'s option `flag` names: clang's six, and `-O` for
+    /// [`OptLevel::OPTIMISED`].
+    pub fn from_flag(flag: &str) -> Option<OptLevel> {
+        if flag == "-O" {
+            return Some(OptLevel::OPTIMISED);
+        }
+        OptLevel::ALL.into_iter().find(|l| l.flag() == flag)
+    }
+
+    /// Whether LLVM's inliner and simplifications run: every level but `-O0`.
+    pub fn optimising(self) -> bool {
+        match self {
+            OptLevel::O0 => false,
+            OptLevel::O1 | OptLevel::O2 | OptLevel::O3 | OptLevel::Os | OptLevel::Oz => true,
+        }
+    }
 }
 
 /// What a build does with what the checker proved of a function's values (`Index::fn_claims`)
@@ -580,13 +628,13 @@ pub fn emit_llvm(prog: &Index<'_>, opts: EmitOpts<'_>) -> Result<Emitted, Outsid
     }
     // At `-O0` the user's hints go with lowering's own marks; else the user's `always` marks
     // are held to the budget.
-    let demoted = if opts.opt == OptLevel::O0 {
+    let demoted = if opts.opt.optimising() {
+        budget::apply(&mut mir, budget::BUDGET)
+    } else {
         for f in &mut mir.fns {
             f.inline = mir::Inline::Auto;
         }
         Vec::new()
-    } else {
-        budget::apply(&mut mir, budget::BUDGET)
     };
     let mut always = Vec::new();
     if (mir.origins.iter()).any(|o| o.hint == Some(crate::syntax::InlineHint::Always)) {
@@ -609,15 +657,7 @@ pub fn emit_llvm(prog: &Index<'_>, opts: EmitOpts<'_>) -> Result<Emitted, Outsid
     let instances = std::mem::take(&mut mir.instances);
     let reached = std::mem::take(&mut mir.reached);
     Ok(Emitted {
-        ir: llvm::emit(
-            &mir,
-            opts.sanitizer,
-            opts.locations,
-            opts.isa,
-            opts.target_features,
-            opts.confine,
-            opts.claims,
-        ),
+        ir: llvm::emit(&mir, opts),
         pars,
         instances,
         reached,
@@ -878,14 +918,18 @@ fn compile_with(
     let mut cmd = Command::new(&clang.cmd);
     cmd.args(flags(clang, opts).iter().map(|f| f.as_ref()));
     let clang = clang.cmd.as_str();
-    if opts.opt == OptLevel::O2 {
+    match opts.opt {
         // The program's loops start on a 64-byte boundary, so the fetch windows a loop spans
         // follow from its own size, not from how much code the linker put before it: at clang's
         // default 16 bytes, a runtime importing more libc functions (a longer `.plt`) moved
         // ring_audio's 98-byte vector loop across a third window, +23% cycles (decision 4400).
         // The runtime's cached objects keep the default: aligning theirs too added 8–9% to a
         // binary's text.
-        cmd.arg("-falign-loops=64");
+        OptLevel::O1 | OptLevel::O2 | OptLevel::O3 => {
+            cmd.arg("-falign-loops=64");
+        }
+        // A level that asks for size pads no loop, and `-O0` lays none out.
+        OptLevel::O0 | OptLevel::Os | OptLevel::Oz => {}
     }
     if opts.remarks != Remarks::Off {
         // The runtime's objects are cached, so only the program's own loops and calls are
@@ -1110,11 +1154,7 @@ impl Clang {
 /// The flags both the program and the runtime are compiled and linked with by `clang`.
 fn flags<'a>(clang: &'a Clang, opts: BuildOpts<'a>) -> Vec<Cow<'a, str>> {
     let mut f: Vec<Cow<'a, str>> = vec![
-        match opts.opt {
-            OptLevel::O0 => "-O0",
-            OptLevel::O2 => "-O2",
-        }
-        .into(),
+        opts.opt.flag().into(),
         "-pthread".into(),
         "-Wno-override-module".into(),
         // With the link's `--gc-sections`: the runtime's objects are linked whole, so without

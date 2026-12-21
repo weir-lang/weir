@@ -8498,6 +8498,68 @@ fn manifest_of(file: &str, args: &[&str]) -> String {
         .collect()
 }
 
+/// `weir build` takes clang's levels under clang's names, `-O` being `-O2`: each builds
+/// examples/hello.weir to a binary printing the same line, whose manifest names the level, the
+/// last level given winning. The IR's functions carry `optsize` at `-Os` and `minsize` at `-Oz`
+/// alone, without which clang compiles `.ll` at either as `-O2` does. Another `-O…` is refused.
+#[test]
+fn build_takes_clangs_levels_by_name() {
+    let dir = Scratch::new("cli-opt-levels");
+    let (bin, at) = (dir.join("hello"), dir.join("manifest.txt"));
+    let built = |flags: &[&str]| {
+        let (bin_arg, at_arg) = (bin.to_string_lossy(), at.to_string_lossy());
+        let mut args = vec!["build", "-o", &bin_arg, "--manifest", &at_arg];
+        args.extend(flags);
+        args.push("examples/hello.weir");
+        let (code, _, err) = weir_in(Path::new(ROOT), &args);
+        assert_eq!(code, 0, "{flags:?}: {err}");
+        let manifest = std::fs::read_to_string(&at).expect("the manifest is written");
+        let profile = (manifest.lines())
+            .find_map(|l| l.strip_prefix("  profile "))
+            .expect("a profile line")
+            .to_string();
+        let run = Command::new(&bin).output().expect("runs the binary");
+        assert!(run.status.success(), "{flags:?}: {:?}", run.status);
+        (profile, String::from_utf8_lossy(&run.stdout).into_owned())
+    };
+    let (profile, hello) = built(&[]);
+    assert_eq!(profile, "-O0");
+    assert!(!hello.is_empty());
+    assert_eq!(built(&["-O"]), ("-O2".to_string(), hello.clone()));
+    for level in ["-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"] {
+        assert_eq!(built(&[level]), (level.to_string(), hello.clone()));
+        let (code, ir, err) = weir_root(&["build", level, "--emit-llvm", "examples/hello.weir"]);
+        assert_eq!(code, 0, "{level}: {err}");
+        let sized = |attr: &str| {
+            (ir.lines().filter(|l| l.starts_with("define ")))
+                .filter(|l| l.split(' ').any(|w| w == attr))
+                .count()
+        };
+        let want = match level {
+            "-Os" => (true, false),
+            "-Oz" => (true, true),
+            _ => (false, false),
+        };
+        assert_eq!(
+            (sized("optsize") > 0, sized("minsize") > 0),
+            want,
+            "{level}"
+        );
+        // `main` and what it calls, beyond the emitter's own always-inlined helpers.
+        assert!(!want.0 || sized("optsize") > 1, "{level}: {ir}");
+    }
+    assert_eq!(built(&["-O3", "-O", "-Os"]).0, "-Os");
+    assert_eq!(built(&["-Os", "-O0"]).0, "-O0");
+    for bad in ["-O4", "-Ofast", "-Og", "-O22"] {
+        let (code, _, err) = weir_root(&["build", bad, "examples/hello.weir"]);
+        assert_eq!(code, 2, "{bad}: {err}");
+        assert!(
+            err.contains(&format!("has no optimisation level `{bad}`")) && err.contains("`-Oz`"),
+            "{bad}: {err}"
+        );
+    }
+}
+
 /// `weir build --manifest` of a program with no trusted surface: every trusted section `none`,
 /// no device class, nothing enforced; `--manifest` describes a binary, so `--emit-llvm` refuses it.
 #[test]

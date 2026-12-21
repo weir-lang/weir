@@ -301,7 +301,7 @@ In order.
 - A concurrent ordered map as the driving program for systems-language parity: validated racing reads (seqlocks, optimistic lock coupling), batched lookups, a node's size computed from its key type.
 - Explicit SIMD's remainder: CPU features for closures, tasks and std's own callers; halves and joins of a vector, a mask cast.
 - Trapping reductions that vectorize.
-- What `-O` means. `weir build -O` runs clang's `-O2` pipeline where rustc's release profile runs `-O3`, whose inliner takes a small function with several overflow checks that `-O2` leaves a call. Measured on twelve programs written in both languages, `-O3` made the one that trailed Rust most 15% faster and three others 3% to 9%, one 9% slower, for 6% more compile time.
+- What `-O` means. `weir build` takes clang's levels by name, and `-O` is `-O2` where rustc's release profile runs `-O3`, whose inliner takes a small function with several overflow checks that `-O2` leaves a call. Measured on twelve programs written in both languages, `-O3` made the one that trailed Rust most 15% faster and three others 3% to 9%, one 9% slower, for 6% more compile time. Which level `-O` names is open.
 - Checking only the trait impls a program reaches: a `for` over an `Iterator` makes the check expand every `Iterator` impl of the modules it loads, a tenth of the check of a small program.
 - A shared verdict store, and the language server's std elaboration cached once std's items are numbered first (checking is keyed by the declarations each check reads, decisions 11780–11784).
 - `dyn Trait` objects, when the standard library needs one.

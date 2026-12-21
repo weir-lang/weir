@@ -317,7 +317,7 @@ weir explore --stop-on-failure --max-fuel 50000000 --grow 1 --deviations 2 examp
 ### weir build
 
 ```text
-usage: weir build [-O] [-g] [--remarks[=all]] [--target-cpu <cpu>]
+usage: weir build [-O[0|1|2|3|s|z]] [-g] [--remarks[=all]] [--target-cpu <cpu>]
                   [--target-feature +<f>|-<f>,..].. [--tsan] [--confine]
                   [--assume-claims | --check-claims] [--link-lib <name>].. [--emit-llvm]
                   [--instances] [--cost-report[=json]] [--manifest <path>] [-o <out>]
@@ -329,8 +329,9 @@ Checks the program and compiles it, inside the native slice, to a native binary 
 | Option | Effect |
 |---|---|
 | `-O` | clang's `-O2`, the program's loops aligned to 64 bytes |
+| `-O0`, `-O1`, `-O2`, `-O3`, `-Os`, `-Oz` | clang's level of that name, for the program and the runtime; `-O0` with none, and the last one given wins. `-O1` and `-O3` align loops as `-O` does; at `-Os` and `-Oz` every function of the program carries `optsize` (and `minsize` at `-Oz`), as clang's C front end marks C's, and no loop is padded. No level changes what a program prints or allocates (design.md §10.3): `-Ofast`, which changes floating-point results, is not taken, and `-Og` is clang's `-O1` |
 | `-g` | DWARF 4 line tables in Weir lines (the runtime's C at DWARF 5), code `-O` inlines keeping its own lines: C `main` is an artificial function at the first line of the entry it calls (`tests/native/debug.rs`). `addr2line`, `llvm-symbolizer` and `perf report --sort srcline` read them; where perf's default line lookup names no line, `--addr2line-style addr2line` does |
-| `--remarks[=all]` | with `-O` only: each loop of the program's own files the vectorizer met, at its Weir line, and each direct call of an `#[inline(always)]` function LLVM kept as a call (its callee compiled with CPU features the caller lacks, or a recursion), at the call's Weir line with the reason; `=all` adds std's. A call through a function value or `dyn` is never listed |
+| `--remarks[=all]` | above `-O0` only, and what LLVM did at the level given (clang's `-O1` vectorizes only a loop that asks for it): each loop of the program's own files the vectorizer met, at its Weir line, and each direct call of an `#[inline(always)]` function LLVM kept as a call (its callee compiled with CPU features the caller lacks, or a recursion), at the call's Weir line with the reason; `=all` adds std's. A call through a function value or `dyn` is never listed |
 | `--target-cpu <cpu>`, `--target-feature +<f>\|-<f>,..` | clang's `-march`/`-mcpu` and target features, for program and runtime; `--target-cpu` once, `--target-feature` repeatable. (below) |
 | `--tsan` | build with ThreadSanitizer |
 | `--confine` | the binary has the kernel refuse what the program's root authority lacks (below); Linux on x86_64 and aarch64, not with `--tsan` (exit 2) |

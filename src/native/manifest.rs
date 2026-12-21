@@ -17,7 +17,7 @@ use crate::prelude::Feature as CpuFeature;
 use crate::sha256::Sha256;
 use crate::syntax::{Block, ExprKind, FileId, SourceMap, Span};
 
-use super::{BuildOpts, Built, ClaimMode, DebugInfo, OptLevel};
+use super::{BuildOpts, Built, ClaimMode, DebugInfo};
 
 /// The source items a lowered program instantiates, by name (`lower::reached_items`): its
 /// functions, handlers (a clause, `finally` or backing of an instance), types with drop glue,
@@ -82,11 +82,7 @@ pub fn text(prog: &Index<'_>, about: &About<'_>, opts: BuildOpts<'_>, built: &Bu
             &format!("{} sha256 {}", sm.name(file), h.hex()),
         );
     }
-    let profile = match opts.opt {
-        OptLevel::O0 => "-O0",
-        OptLevel::O2 => "-O2",
-    };
-    line(&mut out, "profile", profile);
+    line(&mut out, "profile", opts.opt.flag());
     let debug = match opts.debug {
         DebugInfo::None => "none",
         DebugInfo::LineTables => "line tables (-g)",

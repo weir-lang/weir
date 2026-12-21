@@ -356,17 +356,20 @@ const COMMANDS: &[Help] = &[
     Help {
         name: "build",
         about: "compile a program to a native binary",
-        usage: "usage: weir build [-O] [-g] [--remarks[=all]] [--target-cpu <cpu>]
+        usage: "usage: weir build [-O[0|1|2|3|s|z]] [-g] [--remarks[=all]] [--target-cpu <cpu>]
                   [--target-feature +<f>|-<f>,..].. [--tsan] [--confine]
                   [--assume-claims | --check-claims] [--link-lib <name>].. [--emit-llvm]
                   [--instances] [--cost-report[=json]] [--manifest <path>] [-o <out>]
                   [--format human|short] <file.w|file.weir>",
         options: &[
-            ("-O", "optimize (clang's -O2)"),
+            (
+                "-O[0|1|2|3|s|z]",
+                "optimize at clang's level of that name, -O at its -O2; the last one given wins",
+            ),
             ("-g", "DWARF line tables, in Weir lines"),
             (
                 "--remarks[=all]",
-                "with -O: each loop the vectorizer met (=all: std's loops too)",
+                "above -O0: each loop the vectorizer met (=all: std's loops too)",
             ),
             ("--target-cpu <cpu>", "the CPU to compile for"),
             (
@@ -1048,6 +1051,12 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                 }
                 *mode = next;
             }
+            (_, Some(Command::Build { args, .. }), flag) if flag.starts_with("-O") => {
+                args.opt = OptLevel::from_flag(flag).ok_or_else(|| {
+                    let levels = OptLevel::ALL.map(|l| format!("`{}`", l.flag())).join(", ");
+                    format!("`weir build` has no optimisation level `{flag}`: `-O`, {levels}")
+                })?;
+            }
             (
                 _,
                 Some(Command::Build {
@@ -1058,12 +1067,11 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                     out,
                     manifest,
                 }),
-                flag @ ("-O" | "--tsan" | "--confine" | "--assume-claims" | "--check-claims" | "-g"
+                flag @ ("--tsan" | "--confine" | "--assume-claims" | "--check-claims" | "-g"
                 | "--remarks" | "--remarks=all" | "--target-cpu" | "--target-feature"
                 | "--link-lib" | "--emit-llvm" | "--instances" | "--cost-report"
                 | "--cost-report=json" | "--manifest" | "-o"),
             ) => match flag {
-                "-O" => args.opt = OptLevel::O2,
                 "--tsan" => args.sanitizer = Some(Sanitizer::Thread),
                 "--confine" => args.confine = true,
                 "--assume-claims" | "--check-claims" => {
@@ -1195,10 +1203,10 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             }),
         ) if !coins.is_empty() => return Err("`--explore` and `--coins` exclude each other".into()),
         (_, Some(Command::Build { args, .. }))
-            if args.remarks != Remarks::Off && args.opt == OptLevel::O0 =>
+            if args.remarks != Remarks::Off && !args.opt.optimising() =>
         {
             return Err(
-                "`--remarks` reports LLVM's loop vectorizer and inliner, which run only under `-O`"
+                "`--remarks` reports LLVM's loop vectorizer and inliner, which do not run at `-O0`"
                     .into(),
             );
         }

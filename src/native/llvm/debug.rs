@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use super::write_llvm_bytes;
-use crate::native::{LocKind, Locations, OptLevel};
+use crate::native::{LocKind, Locations};
 use crate::syntax::{FileId, Span};
 
 /// The metadata ids below this one are the branch weights (`!0`, `!1`) and `!unpredictable`'s
@@ -54,7 +54,7 @@ impl<'a> Meta<'a> {
         let producer = concat!("weir ", env!("CARGO_PKG_VERSION"));
         m.cu = m.node(format_args!(
             "distinct !DICompileUnit(language: DW_LANG_C, file: !{file}, producer: \"{producer}\", isOptimized: {}, runtimeVersion: 0, emissionKind: {kind})",
-            locs.opt == OptLevel::O2
+            locs.opt.optimising()
         ));
         m.routine = m.node(format_args!("!DISubroutineType(types: !{{}})"));
         m
@@ -123,9 +123,10 @@ impl<'a> Meta<'a> {
         local: &str,
     ) -> Sub {
         let file = self.file(file_id);
-        let optimized = match self.locs.opt {
-            OptLevel::O0 => "",
-            OptLevel::O2 => " | DISPFlagOptimized",
+        let optimized = if self.locs.opt.optimising() {
+            " | DISPFlagOptimized"
+        } else {
+            ""
         };
         let (cu, routine) = (self.cu, self.routine);
         let id = self.node(format_args!(

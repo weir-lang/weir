@@ -13,7 +13,7 @@ const UNIT_BYTES: usize = 1024 * 1024;
 const MAX_UNITS: usize = 16;
 
 pub(super) fn splittable(opts: BuildOpts<'_>) -> bool {
-    opts.opt == OptLevel::O2
+    opts.opt.optimising()
         && opts.debug == DebugInfo::None
         && opts.remarks == Remarks::Off
         && opts.sanitizer.is_none()

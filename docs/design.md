@@ -787,7 +787,7 @@ Measured in the cost and instance spikes (research/cost-spike.md, research/insta
 
 ### 10.3 Build profiles change dispatch, never kinds or acceptance
 
-In 0.1 the two profiles are clang's `-O0` and `-O2` over the same instances, so they differ in nothing the language defines. The designed dynamic profile (not built) would dispatch handler *identity* through evidence for faster compiles. Any profile must preserve:
+In 0.1 the profiles are clang's levels, `-O0` to `-O3`, `-Os` and `-Oz`, over the same instances, so they differ in nothing the language defines. The designed dynamic profile (not built) would dispatch handler *identity* through evidence for faster compiles. Any profile must preserve:
 - control kinds, and the storage instances selected by kind;
 - which storage strategy each continuation uses (state machine vs stack segment);
 - declared infallibility;
