@@ -3,10 +3,13 @@
 //! backend; `std::io::StdoutWrite` answers the stream's error through the root's `try_write`; a
 //! failure nothing answered fails a run that would end 0 as a halt naming it, while any other
 //! status stands; a closed stderr neither recurses nor masks the program's status; and
-//! `examples/wc.weir` and `wgrep` stop with coreutils' and ripgrep's statuses.
+//! `examples/wc.weir` and `wgrep` stop with coreutils' and ripgrep's statuses. And when stdout is
+//! a terminal: the root's `Terminal` says so, and `wgrep` prints for a reader as ripgrep does.
 
+use std::ffi::{CStr, c_char, c_int};
 use std::fs::File;
 use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -490,4 +493,113 @@ fn wc_and_wgrep_stop_on_a_failed_stdout_real_backends() {
         let (status, err) = into_closed_pipe(&mut run(&wgrep, &["line", "big.txt"]), &what);
         assert_eq!((status.code(), err.as_str()), (Some(1), ""), "{what}");
     }
+}
+
+/// Runs `cmd` with its stdout a new terminal, stdin and stderr none: the status, and what the
+/// terminal was sent, its line ends as the program wrote them.
+fn into_terminal(cmd: &mut Command, what: &str) -> (Option<i32>, String) {
+    unsafe extern "C" {
+        fn posix_openpt(flags: c_int) -> c_int;
+        fn grantpt(fd: c_int) -> c_int;
+        fn unlockpt(fd: c_int) -> c_int;
+        fn ptsname(fd: c_int) -> *const c_char;
+    }
+    const O_RDWR: c_int = 2;
+    // SAFETY: the descriptor is new and owned by `master` alone; `ptsname`'s static buffer is
+    // copied before any other call, and this is the only caller in the process.
+    let (mut master, name) = unsafe {
+        let fd = posix_openpt(O_RDWR);
+        assert!(fd >= 0, "posix_openpt: {}", std::io::Error::last_os_error());
+        let master = File::from_raw_fd(fd);
+        assert_eq!((grantpt(fd), unlockpt(fd)), (0, 0), "grantpt, unlockpt");
+        let name = CStr::from_ptr(ptsname(master.as_raw_fd()));
+        (master, name.to_str().expect("UTF-8").to_owned())
+    };
+    let slave = (File::options().read(true).write(true).open(&name)).expect("open the terminal");
+    let mut child = (cmd.stdin(Stdio::null()).stdout(slave).stderr(Stdio::null()))
+        .spawn()
+        .expect("spawn");
+    // The command holds the slave: a read of the master ends once every holder has gone.
+    cmd.stdout(Stdio::null());
+    let reader = std::thread::spawn(move || {
+        let (mut sent, mut buf) = (Vec::new(), [0u8; 4096]);
+        while let Ok(n @ 1..) = master.read(&mut buf) {
+            sent.extend_from_slice(&buf[..n]);
+        }
+        sent
+    });
+    let status = ended(&mut child, RUN_LIMIT, what);
+    let sent = String::from_utf8(reader.join().expect("terminal reader")).expect("UTF-8");
+    (status.code(), sent.replace("\r\n", "\n"))
+}
+
+/// The root's `Terminal` answers for each stream apart, and not under `--report`, whose streams
+/// are the interpreter's; `wgrep` on a terminal colours, numbers and groups its lines byte for
+/// byte as ripgrep 16 does, without colour where `NO_COLOR` or `TERM=dumb` asks, and into a pipe
+/// prints none of it.
+#[test]
+fn a_terminal_is_told_from_a_pipe() {
+    let src = "fn main() -> ExitCode with Terminal {
+    let (i, o, e) = (Terminal.stdin(), Terminal.stdout(), Terminal.stderr());
+    ExitCode { code: if i { 1 } else { 0 } +% if o { 2 } else { 0 } +% if e { 4 } else { 0 } }
+}
+";
+    let bin = surface(src, O2);
+    let (code, _) = into_terminal(&mut Command::new(&bin.path), "Terminal");
+    assert_eq!(code, Some(2));
+    let (code, _) = into_terminal(
+        Command::new(&bin.path).env("WEIR_RT", "--report"),
+        "Terminal --report",
+    );
+    assert_eq!(code, Some(0));
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = Scratch::new("native-terminal");
+    std::fs::write(dir.join("a"), "fn x fn\nno\nfn\n").expect("write a");
+    std::fs::write(dir.join("b"), "no\nfn\n").expect("write b");
+    let wgrep = dir.join("wgrep");
+    let out = Command::new(env!("CARGO_BIN_EXE_weir"))
+        .args([
+            "build",
+            root.join("wgrep/main.weir").to_str().expect("UTF-8"),
+            "-o",
+        ])
+        .arg(&wgrep)
+        .output_within(TOOL_LIMIT)
+        .expect("weir build");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run = |term: &str| {
+        let mut c = Command::new(&wgrep);
+        (c.current_dir(dir.path()).args(["fn", "a", "b"]))
+            .env_remove("NO_COLOR")
+            .env("TERM", term);
+        c
+    };
+    let plain = "a\n1:fn x fn\n3:fn\n\nb\n2:fn\n";
+    let fun = "\x1b[0m\x1b[1m\x1b[31mfn\x1b[0m";
+    let number = |n: u32| format!("\x1b[0m\x1b[32m{n}\x1b[0m:");
+    let path = |p: &str| format!("\x1b[0m\x1b[35m{p}\x1b[0m\n");
+    let coloured = format!(
+        "{}{}{fun} x {fun}\n{}{fun}\n\n{}{}{fun}\n",
+        path("a"),
+        number(1),
+        number(3),
+        path("b"),
+        number(2)
+    );
+    let got = into_terminal(&mut run("xterm"), "wgrep");
+    assert_eq!(got, (Some(0), coloured));
+    let got = into_terminal(&mut run("dumb"), "wgrep TERM=dumb");
+    assert_eq!(got, (Some(0), plain.to_string()));
+    let got = into_terminal(run("xterm").env("NO_COLOR", "1"), "wgrep NO_COLOR");
+    assert_eq!(got, (Some(0), plain.to_string()));
+    let piped = run("xterm").output_within(RUN_LIMIT).expect("run wgrep");
+    assert_eq!(
+        String::from_utf8_lossy(&piped.stdout),
+        "a:fn x fn\na:fn\nb:fn\n"
+    );
 }

@@ -80,19 +80,56 @@ impl Level {
     }
 }
 
+// The globs of a command line, `-g`'s or those of its types: each rule keeps what it matches, or
+// after a `!` leaves it out, the last that matches deciding.
+struct Picks {
+    rules: Rules,
+    // Whether one keeps what it matches: a file none matches is then left out.
+    keeps: Bool,
+}
+
+impl Picks {
+    fn parse(globs: &[u8]) -> Picks with Alloc, Panic {
+        let keeps = false;
+        for line in globs.lines() { keeps = keeps || !line.starts_with(b"!") };
+        Picks { rules: Rules::parse(globs), keeps }
+    }
+
+    // What they say of the entry `name` at `path` from the working directory. An ignore file's
+    // `Ignored` is what matches a rule with no `!`, which here keeps it.
+    fn decide(&mut self, name: &[u8], path: &[u8], kind: FileType) -> Option<Verdict> with
+        Alloc,
+        Panic,
+    {
+        if self.rules.is_empty() { return None };
+        let at = if path.starts_with(b"./") { &path[2..] } else { path };
+        match self.rules.decide(name, at, kind) {
+            Some(Ignored) => Some(Kept),
+            Some(Kept) => Some(Ignored),
+            None => if self.keeps && !kind.is_dir() { Some(Ignored) } else { None },
+        }
+    }
+}
+
 // A thread's ignore rules: which files it reads, the levels it has compiled, by their number in
 // `Shared::texts`, and the numbers of those over the directory it searches, the working
 // directory's first.
 pub struct Ignore {
     mode: Ignores,
+    globs: Picks,
+    types: Picks,
+    // Whether there is one of either: a walk with none asks neither, an entry.
+    picky: Bool,
     known: Buf<Option<Level>>,
     chain: Buf<usize>,
 }
 
 impl Ignore {
-    // A thread's rules before it has met any.
-    pub fn new(mode: Ignores) -> Ignore with Alloc {
-        Ignore { mode, known: Buf::new(), chain: Buf::new() }
+    // A thread's rules before it has met any: those of the command line's `globs` and `types`.
+    pub fn new(mode: Ignores, globs: &[u8], types: &[u8]) -> Ignore with Alloc, Panic {
+        let (globs, types) = (Picks::parse(globs), Picks::parse(types));
+        let picky = !globs.rules.is_empty() || !types.rules.is_empty();
+        Ignore { mode, globs, types, picky, known: Buf::new(), chain: Buf::new() }
     }
 
     // What the files of kind `s` say of the entry `name` at `path`: the nearest with a rule
@@ -149,14 +186,36 @@ impl Ignore {
         }
     }
 
-    // Whether the entry `name` at `path` is searched: what the ignore files over it say, else
-    // whether it is hidden.
+    // Whether the entry `name` at `path` is searched: what `-g` says, else it is left out when an
+    // ignore file over it or its type says so, kept when one names it, else whether it is hidden.
     pub fn wanted(&mut self, hidden: Hidden, name: &[u8], path: &[u8], kind: FileType) -> Bool with
         Alloc,
         Panic,
     {
-        if self.chain.len() == 0 { return hidden_kept(hidden, name) };
-        let verdict = match self.judge(Rg, name, path, kind) {
+        let named = if self.picky { self.globs.decide(name, path, kind) } else { None };
+        if named.is_none() {
+            named = self.judged(name, path, kind);
+            if self.picky && !kind.is_dir() {
+                if let Some(Ignored) = named {} else {
+                    let typed = self.types.decide(name, path, kind);
+                    if typed.is_some() { named = typed }
+                }
+            }
+        };
+        match named {
+            Some(Ignored) => false,
+            Some(Kept) => true,
+            None => hidden_kept(hidden, name),
+        }
+    }
+
+    // What the ignore files over the entry `name` at `path` say of it.
+    fn judged(&mut self, name: &[u8], path: &[u8], kind: FileType) -> Option<Verdict> with
+        Alloc,
+        Panic,
+    {
+        if self.chain.len() == 0 { return None };
+        match self.judge(Rg, name, path, kind) {
             Some(v) => Some(v),
             None => match self.judge(Dot, name, path, kind) {
                 Some(v) => Some(v),
@@ -171,11 +230,6 @@ impl Ignore {
                     },
                 },
             },
-        };
-        match verdict {
-            Some(Ignored) => false,
-            Some(Kept) => true,
-            None => hidden_kept(hidden, name),
         }
     }
 
@@ -469,7 +523,7 @@ fn the_nearest_and_strongest_ignore_file_decides() with Alloc, Loopback, Lock, P
     d.write_all(b"logs/.ignore", b"b.log\nc.log\n").expect("cannot write logs/.ignore");
     d.write_all(b"logs/.rgignore", b"!b.log\n").expect("cannot write logs/.rgignore");
     let texts: Mutex<Buf<Text>> = mutex(Buf::new());
-    let ig = Ignore::new(InRepository);
+    let ig = Ignore::new(InRepository, b"", b"");
     let top = Listing::new();
     d.list(&mut top).expect("cannot list the root");
     assert_eq(ig.enter(&texts, &d, &d, &top, b""), true);
@@ -487,7 +541,7 @@ fn the_nearest_and_strongest_ignore_file_decides() with Alloc, Loopback, Lock, P
         ".other",
         "plain",
     ];
-    let other = Ignore::new(InRepository);
+    let other = Ignore::new(InRepository, b"", b"");
     other.adopt(&texts, &ig.chain[..]);
     let mine = left(&mut ig, &paths);
     assert_eq(debug_str(&mine[..]), debug_str(b"nnyynynny"));
@@ -536,7 +590,7 @@ fn a_gitignore_counts_only_in_its_repository() with Alloc, Loopback, Lock, Panic
     let modes = [(InRepository, b"yny ynn yyn yyn"), (Everywhere, b"nny nnn nnn nnn")];
     for (mode, want) in modes.iter().copied() {
         let texts: Mutex<Buf<Text>> = mutex(Buf::new());
-        let ig = Ignore::new(mode);
+        let ig = Ignore::new(mode, b"", b"");
         let got: Buf<u8> = Buf::new();
         let _ = enter_at(&mut ig, &texts, &d, "");
         kept(&mut ig, &["g0", "i0", "h0"], &mut got);
@@ -591,7 +645,7 @@ fn what_marks_a_repository() with Alloc, Loopback, Lock, Panic, Free {
         d.write_all(g.as_bytes(), b"g*\n").expect("cannot write a .gitignore")
     };
     let texts: Mutex<Buf<Text>> = mutex(Buf::new());
-    let ig = Ignore::new(InRepository);
+    let ig = Ignore::new(InRepository, b"", b"");
     let got: Buf<u8> = Buf::new();
     for dir in ["f", "e", "j", "l"].iter().copied() {
         ig.chain.truncate(0);
@@ -645,7 +699,7 @@ fn a_link_that_climbs_is_followed_from_the_working_directory() with
     d.write_all(b"rules", b"k3\n").expect("cannot write rules");
     d.write_all(b"s/.gitignore", b"a\n").expect("cannot write s/.gitignore");
     let texts: Mutex<Buf<Text>> = mutex(Buf::new());
-    let ig = Ignore::new(InRepository);
+    let ig = Ignore::new(InRepository, b"", b"");
     let got: Buf<u8> = Buf::new();
     let _ = enter_at(&mut ig, &texts, &d, "a");
     kept(&mut ig, &["a/g1"], &mut got);
@@ -679,7 +733,7 @@ fn a_path_resolves_as_canonicalize_resolves_it() with Alloc, Loopback, Lock, Pan
     d.symlink(b"repo/sub", b"lnk").expect("cannot link lnk");
     d.symlink(b"../plain", b"r/lnk").expect("cannot link r/lnk");
     let texts: Mutex<Buf<Text>> = mutex(Buf::new());
-    let ig = Ignore::new(InRepository);
+    let ig = Ignore::new(InRepository, b"", b"");
     let got: Buf<u8> = Buf::new();
     for (at, file) in [
         ("a/..", "a/../g"),
@@ -717,7 +771,7 @@ fn a_path_resolves_through_39_links_and_not_40() with Alloc, Loopback, Lock, Pan
         d.symlink(&target[..], &link[..]).expect("cannot link")
     };
     let texts: Mutex<Buf<Text>> = mutex(Buf::new());
-    let ig = Ignore::new(InRepository);
+    let ig = Ignore::new(InRepository, b"", b"");
     let got: Buf<u8> = Buf::new();
     for (at, file) in [("c/l38", "c/l38/g"), ("c/l39", "c/l39/g")].iter().copied() {
         let chain = above(&texts, &d, at.as_bytes(), InRepository);
@@ -764,13 +818,13 @@ fn the_two_loops_read_each_level_alike() with Alloc, Loopback, Lock, Panic, Free
     d.write_all(b"t/a/.gitignore", b"!keep.o\n/x\nb/*.t\n").expect("cannot write t/a/.gitignore");
     d.write_all(b"t/a/b/.gitignore", b"y\n").expect("cannot write t/a/b/.gitignore");
     let texts: Mutex<Buf<Text>> = mutex(Buf::new());
-    let ig = Ignore::new(InRepository);
+    let ig = Ignore::new(InRepository, b"", b"");
     let got: Buf<u8> = Buf::new();
     let _ = enter_at(&mut ig, &texts, &d, "repo");
     let _ = enter_at(&mut ig, &texts, &d, "repo/sub");
     kept(&mut ig, &["repo/sub/x", "repo/sub/y", "repo/sub/d/x"], &mut got);
     assert_eq(debug_str(&got[..trim(&got[..])]), debug_str(b"nyy"));
-    let plain = Ignore::new(Everywhere);
+    let plain = Ignore::new(Everywhere, b"", b"");
     let (fenced, unfenced): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
     let levels = [
         ("t", ["t/x.o", "t/top", "t/y"]),
@@ -784,4 +838,36 @@ fn the_two_loops_read_each_level_alike() with Alloc, Loopback, Lock, Panic, Free
     };
     assert_eq(debug_str(&fenced[..]), debug_str(&unfenced[..]));
     assert_eq(debug_str(&fenced[..]), debug_str(b"ii--ki-ii"))
+}
+
+// Checks which of `PICKED`, files but for one ending in `/`, a walk under `-g globs` and types of
+// globs `types` leaves, `y` or `n`, hidden names skipped.
+fn expect_picked(globs: &[u8], types: &[u8], want: &[u8]) with Alloc, Panic {
+    let ig = Ignore::new(InRepository, globs, types);
+    let got: Buf<u8> = Buf::new();
+    for p in &PICKED {
+        let path = p.as_bytes();
+        let (at, kind) = if path.ends_with(b"/") {
+            (&path[..path.len() - 1], FileType::Directory)
+        } else {
+            (path, FileType::File)
+        };
+        got.push(if ig.wanted(Skipped, base(at), at, kind) { b'y' } else { b'n' })
+    };
+    assert_eq(debug_str(&got[..]), debug_str(want))
+}
+
+const PICKED: [Str; 6] = ["a.rs", "./b/a.rs", "a.c", ".h.rs", "b/", "b/x"];
+
+// A glob that keeps leaves out every other file, no directory, and keeps a hidden name; a `!`
+// glob leaves out what it matches alone; `-g` decides before a type.
+#[test]
+fn the_command_lines_globs_choose_files() with Alloc, Panic {
+    expect_picked(b"*.rs\n", b"", b"yynyyn");
+    expect_picked(b"!*.rs\n", b"", b"nnynyy");
+    expect_picked(b"/b/*\n", b"", b"nynnyy");
+    expect_picked(b"!b\n", b"", b"yyynny");
+    expect_picked(b"", b"*.rs\n", b"yynyyn");
+    expect_picked(b"", b"*.rs\n!*.rs\n", b"nnnnyn");
+    expect_picked(b"*.c\n", b"*.rs\n", b"nnynyn")
 }

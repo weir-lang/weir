@@ -3857,6 +3857,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 RootEffect::Lock => self.lock_op(op, args, env),
                 RootEffect::Env => Ok(Mode::Ret(self.env_op(op, &args)?)),
                 RootEffect::Stdin => Ok(Mode::Ret(self.stdin_op(op, &args)?)),
+                // The run's streams are captured, so none is a terminal (W-Root clause 5).
+                RootEffect::Terminal => match op {
+                    "stdin" | "stdout" | "stderr" => Ok(Mode::Ret(Value::Bool(false))),
+                    _ => ill(format!("`Terminal` has no op `{op}`")),
+                },
                 RootEffect::Cpu => match Feature::of_op(op) {
                     Some(f) => Ok(Mode::Ret(Value::Bool(self.left.cpu.has(f)))),
                     None => ill(format!("`Cpu` has no op `{op}`")),

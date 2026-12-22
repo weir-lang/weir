@@ -1,12 +1,14 @@
-// wgrep's command line: the options and arguments a search runs with, and the refusal of one it
-// cannot take.
-use std::args::{Arg, Error, Long, Parser, Value};
+// wgrep's command line: the options and arguments a search runs with, ripgrep's names for them and
+// its defaults, and the refusal of one it cannot take.
+use glob::{Rules};
+use std::args::{Arg, Error, Long, Opt, Parser, Value};
 use std::buf::{Buf};
 use std::debug::{debug_str};
 use std::regex::{escape};
 use std::scan::{find};
-use std::string::{Display, Fmt, put_str};
+use std::string::{Display, Fmt, Utf8View, put_str};
 use std::test::{assert_eq};
+use types::{globs_of, type_at};
 
 // What is printed for a file with a matching line.
 pub enum Show: copy {
@@ -16,16 +18,135 @@ pub enum Show: copy {
     Numbered,
     // How many lines matched.
     Count,
+    // How many matches its lines hold (`--count-matches`).
+    CountMatches,
     // The file's path.
     Path,
+    // The path of a file with none (`--files-without-match`).
+    Without,
     // The path of every file, searched or not.
     Files,
 }
 
-// Whether a file's path goes before what is printed for it: not for one PATH that is a file.
+// Whether anything is printed: `-q` answers by the status alone, at the first file `Show` would
+// print something of.
+pub enum Voice: copy {
+    Aloud,
+    Silent,
+}
+
+// Whether a file's path goes before what is printed for it.
 pub enum Naming: copy {
     Named,
     Bare,
+    // Named, but for one PATH that is a file.
+    ByPaths,
+}
+
+// What standard output is, which decides whether results are coloured, grouped by file and
+// numbered when no option says.
+pub enum Screen: copy {
+    // A pipe or a file: none of the three.
+    Captured,
+    // A terminal whose user wants no colour (`NO_COLOR`, `TERM` unset or `dumb`).
+    Mono,
+    // A terminal.
+    Coloured,
+}
+
+pub enum Paint: copy {
+    Unpainted,
+    // ripgrep's default colours, as ANSI escapes.
+    Ansi,
+}
+
+// Where a file's path goes: before each of its lines, or on a line of its own above them, files
+// a blank line apart (`--heading`).
+pub enum Heading: copy {
+    Inline,
+    Above,
+}
+
+// What is printed of a line that matches.
+pub enum Each: copy {
+    // The line.
+    Whole,
+    // Each match in it, a line of its own (`-o`).
+    Match,
+    // The line once for each match in it (`--vimgrep`).
+    PerMatch,
+}
+
+// Whether the column of a line's first match goes before it.
+pub enum Columns: copy {
+    Uncounted,
+    Counted,
+}
+
+// What ends a path: the `:` or line end its place asks for, or a NUL byte (`-0`).
+pub enum PathEnd: copy {
+    Mark,
+    Nul,
+}
+
+// What stands between the output of one file and of the next.
+pub enum Between: copy {
+    Nothing,
+    // `--`, as between lines apart in one file under `-A`, `-B` and `-C`.
+    Dashes,
+    // A blank line (`Heading::Above`).
+    Blank,
+}
+
+pub struct Style: copy {
+    pub paint: Paint,
+    pub heading: Heading,
+    pub each: Each,
+    pub columns: Columns,
+    pub path_end: PathEnd,
+    pub between: Between,
+}
+
+// How a line is printed: `path:number:line`, or as a style says.
+pub enum Print: copy {
+    Plain,
+    Styled(Style),
+}
+
+pub enum Select: copy {
+    Matching,
+    // The lines with no match (`-v`).
+    Others,
+}
+
+// Which lines of a file are taken and which around them are printed too: those `select` names,
+// the first `most` of them, with the `before` lines before and the `after` lines after each.
+pub struct Take: copy {
+    pub select: Select,
+    pub before: usize,
+    pub after: usize,
+    pub most: usize,
+}
+
+// Whether a file's lines are the matching ones and nothing else, which a block is searched whole
+// for, or chosen one by one.
+pub enum Taken: copy {
+    EveryMatch,
+    Chosen(Take),
+}
+
+// Whether `-c` prints a file with no match (`--include-zero`).
+pub enum Zeros: copy {
+    Omitted,
+    Printed,
+}
+
+// What a NUL byte in a file a walk finds does: ends its search (ripgrep's quit mode), ends a line
+// as in a file named on the command line (`--binary`), or nothing, there too (`--text`).
+pub enum Nuls: copy {
+    Quit,
+    Searched,
+    Text,
 }
 
 // Which ignore files beneath a searched directory are read. `.ignore` and `.rgignore` are read
@@ -67,15 +188,43 @@ pub enum Stats: copy {
 
 pub struct Config {
     pub show: Show,
+    pub voice: Voice,
     pub naming: Naming,
-    // The pattern as it is compiled: PATTERN after the flags' prefix, escaped for `-F`.
+    pub print: Print,
+    pub taken: Taken,
+    pub zeros: Zeros,
+    // The pattern as it is compiled: every PATTERN after the flags' prefix, escaped for `-F`.
     pub pattern: Buf<u8>,
     pub jobs: usize,
     pub ignores: Ignores,
     pub hidden: Hidden,
+    pub nuls: Nuls,
     pub stats: Stats,
     pub maps: Maps,
+    // The globs of `-g`, and those of the types `-t` and `-T` name, a line each as an ignore
+    // file's: a glob that keeps what it matches bare, one that leaves it out after a `!`.
+    pub globs: Buf<u8>,
+    pub types: Buf<u8>,
     pub paths: Buf<Buf<u8>>,
+}
+
+impl Config {
+    // What goes between the output of two files.
+    pub fn between(&self) -> Between {
+        match (self.show, self.print) {
+            (Lines | Numbered, Styled(s)) => s.between,
+            _ => Nothing,
+        }
+    }
+}
+
+// What a command line asks for.
+pub enum Request {
+    Search(Config),
+    // `--help`.
+    Usage,
+    // `--type-list`.
+    TypeList,
 }
 
 // Why a command line is refused.
@@ -85,6 +234,8 @@ pub enum Refusal: copy {
     // A pattern holding a `\n`, with `-F` or not: no match is on a line (ripgrep's words and
     // status 2, which asks for `--multiline` there).
     LineEnd,
+    // A `-g` glob no rule can be made of.
+    BadGlob,
 }
 
 impl Display for Refusal {
@@ -93,8 +244,143 @@ impl Display for Refusal {
             Arguments(e) => e.fmt(),
             NoPattern => put_str("no pattern given"),
             LineEnd => put_str("the literal \"\\n\" is not allowed in a regex"),
+            BadGlob => put_str("error parsing glob"),
         }
     }
+}
+
+pub const USAGE: Str = "wgrep [OPTIONS] PATTERN [PATH...]\n       wgrep [OPTIONS] -e PATTERN... [PATH...]\n       wgrep [OPTIONS] --files [PATH...]";
+
+const fn opt(short: char, long: Str, value: Str, help: Str) -> Opt {
+    Opt { short, long, value, help }
+}
+
+pub const OPTIONS: [Opt; 47] = [
+    opt('e', "regexp", "PATTERN", "a pattern to search for; may be repeated"),
+    opt('F', "fixed-strings", "", "take each PATTERN as text"),
+    opt('i', "ignore-case", "", "ignore case"),
+    opt('S', "smart-case", "", "ignore case unless a PATTERN holds an uppercase letter"),
+    opt('s', "case-sensitive", "", "heed case (the default)"),
+    opt('w', "word-regexp", "", "match whole words only"),
+    opt('x', "line-regexp", "", "match whole lines only"),
+    opt('v', "invert-match", "", "take the lines that do not match"),
+    opt('m', "max-count", "N", "take at most N lines of a file"),
+    opt('A', "after-context", "N", "print the N lines after each line taken"),
+    opt('B', "before-context", "N", "print the N lines before each line taken"),
+    opt('C', "context", "N", "print the N lines before and after each line taken"),
+    opt('n', "line-number", "", "print line numbers (the default on a terminal)"),
+    opt('N', "no-line-number", "", "print no line numbers"),
+    opt(' ', "column", "", "print the column of each line's first match"),
+    opt('H', "with-filename", "", "print each file's path"),
+    opt('I', "no-filename", "", "print no paths"),
+    opt(' ', "heading", "", "print a file's path above its lines (the default on a terminal)"),
+    opt(' ', "no-heading", "", "print a file's path before each of its lines"),
+    opt(' ', "color", "WHEN", "auto (the default), always, ansi or never"),
+    opt('p', "pretty", "", "--color=always --heading --line-number"),
+    opt('o', "only-matching", "", "print only what matched"),
+    opt(' ', "vimgrep", "", "print a line for each match, with its column"),
+    opt('0', "null", "", "end each path with a NUL byte"),
+    opt('c', "count", "", "print how many lines of each file match"),
+    opt(' ', "count-matches", "", "print how many matches each file holds"),
+    opt(' ', "include-zero", "", "with -c, print the files with no match too"),
+    opt('l', "files-with-matches", "", "print the paths of the files that match"),
+    opt(' ', "files-without-match", "", "print the paths of the files that do not"),
+    opt('q', "quiet", "", "print nothing; the status says whether a line matched"),
+    opt(' ', "files", "", "print the path of every file that would be searched"),
+    opt('g', "glob", "GLOB", "search only what GLOB names, or not what !GLOB names"),
+    opt('t', "type", "TYPE", "search only files of TYPE"),
+    opt('T', "type-not", "TYPE", "search no file of TYPE"),
+    opt(' ', "type-list", "", "print the types and their globs"),
+    opt('.', "hidden", "", "search hidden files and directories"),
+    opt(' ', "no-ignore", "", "read no ignore file"),
+    opt(' ', "no-require-git", "", "read .gitignore outside a repository too"),
+    opt('u', "unrestricted", "", "--no-ignore; twice --hidden too, three times --binary too"),
+    opt(' ', "binary", "", "search binary files a walk finds to their end"),
+    opt('a', "text", "", "search binary files as text"),
+    opt('j', "threads", "N", "search on N threads (1 unless given)"),
+    opt(' ', "mmap", "", "map large files a walk finds"),
+    opt(' ', "no-mmap", "", "map no file"),
+    opt(' ', "stats", "", "end with the waits for work and the jobs handed over"),
+    opt('h', "help", "", "print this"),
+    opt(' ', "no-config", "", "nothing: wgrep reads no configuration file"),
+];
+
+// An option with an opposite: neither given, or the last of the two.
+enum Asked: copy {
+    Unsaid,
+    Yes,
+    No,
+}
+
+impl Asked {
+    fn or(self, default: Bool) -> Bool {
+        match self {
+            Unsaid => default,
+            Yes => true,
+            No => false,
+        }
+    }
+}
+
+enum Colour: copy {
+    Auto,
+    Always,
+    Off,
+}
+
+enum Case: copy {
+    Heeded,
+    Ignored,
+    // Heeded when a pattern holds an uppercase letter.
+    Smart,
+}
+
+enum Bounds: copy {
+    Anywhere,
+    Word,
+    Line,
+}
+
+// The options as they are written, before their defaults and what one says of another.
+struct Flags {
+    show: Show,
+    files: Bool,
+    voice: Voice,
+    colour: Colour,
+    heading: Asked,
+    numbers: Asked,
+    columns: Asked,
+    named: Asked,
+    only: Bool,
+    vimgrep: Bool,
+    path_end: PathEnd,
+    select: Select,
+    before: Option<usize>,
+    after: Option<usize>,
+    around: usize,
+    most: usize,
+    zeros: Zeros,
+    fixed: Bool,
+    case: Case,
+    bounds: Bounds,
+    jobs: usize,
+    ignores: Ignores,
+    hidden: Hidden,
+    nuls: Nuls,
+    unrestricted: usize,
+    stats: Stats,
+    maps: Maps,
+    globs: Buf<u8>,
+    types: Buf<u8>,
+    patterns: Buf<Buf<u8>>,
+    values: Buf<Buf<u8>>,
+}
+
+// What reading an option came to.
+enum Read: copy {
+    Took,
+    // It is not one of those asked about.
+    Other,
 }
 
 // Whether `arg` is the long option `--name`, which has no short form.
@@ -105,77 +391,378 @@ fn is_long<B>(arg: &Arg<B>, name: Str) -> Bool {
     }
 }
 
-// The options and arguments of a command line.
-pub fn config(p: &mut Parser) -> Result<Config, Refusal> with Alloc {
-    let (show, insensitive, fixed, jobs) = (Lines, false, false, 1usize);
-    let (ignores, hidden, stats, maps) = (InRepository, Skipped, Quiet, Given);
-    let pattern: Option<Buf<u8>> = None;
-    let paths: Buf<Buf<u8>> = Buf::new();
+fn colour_of(v: &[u8]) -> Result<Colour, Str> {
+    match v {
+        b"auto" => Ok(Auto),
+        b"always" | b"ansi" => Ok(Always),
+        b"never" => Ok(Off),
+        _ => Err("the choices are never, auto, always and ansi"),
+    }
+}
+
+fn known_type(v: &[u8]) -> Result<usize, Str> {
+    match type_at(v) {
+        Some(at) => Ok(at),
+        None => Err("unrecognized file type"),
+    }
+}
+
+impl Flags {
+    fn new() -> Flags with Alloc {
+        Flags {
+            show: Lines,
+            files: false,
+            voice: Aloud,
+            colour: Auto,
+            heading: Unsaid,
+            numbers: Unsaid,
+            columns: Unsaid,
+            named: Unsaid,
+            only: false,
+            vimgrep: false,
+            path_end: Mark,
+            select: Matching,
+            before: None,
+            after: None,
+            around: 0,
+            most: usize::MAX,
+            zeros: Omitted,
+            fixed: false,
+            case: Heeded,
+            bounds: Anywhere,
+            jobs: 1,
+            ignores: InRepository,
+            hidden: Skipped,
+            nuls: Quit,
+            unrestricted: 0,
+            stats: Quiet,
+            maps: Given,
+            globs: Buf::new(),
+            types: Buf::new(),
+            patterns: Buf::new(),
+            values: Buf::new(),
+        }
+    }
+
+    // Reads an option that says which files are searched, and how.
+    fn read_files(&mut self, arg: &Arg<Buf<u8>>, p: &mut Parser) -> Result<Read, Error> with Alloc {
+        if is_long(arg, "no-ignore") {
+            self.ignores = Unread
+        } else if is_long(arg, "no-require-git") {
+            if let InRepository = self.ignores { self.ignores = Everywhere }
+        } else if arg.is('.', "hidden") {
+            self.hidden = Hidden::Searched
+        } else if arg.is('u', "unrestricted") {
+            self.unrestricted +|= 1;
+            self.ignores = Unread;
+            if 2 <= self.unrestricted { self.hidden = Hidden::Searched };
+            if 3 <= self.unrestricted { self.nuls = Nuls::Searched }
+        } else if is_long(arg, "binary") {
+            self.nuls = Nuls::Searched
+        } else if arg.is('a', "text") {
+            self.nuls = Text
+        } else if arg.is('g', "glob") {
+            let glob = p.value()?;
+            self.globs.extend_from_slice(&glob[..]);
+            self.globs.push(b'\n')
+        } else if arg.is('t', "type") {
+            globs_of(p.value_with(known_type)?, b"", &mut self.types)
+        } else if arg.is('T', "type-not") {
+            globs_of(p.value_with(known_type)?, b"!", &mut self.types)
+        } else if arg.is('j', "threads") {
+            let n = p.value_usize()?;
+            self.jobs = if n == 0 { 1 } else { n }
+        } else if is_long(arg, "stats") {
+            self.stats = Shown
+        } else if is_long(arg, "mmap") {
+            self.maps = Walked
+        } else if is_long(arg, "no-mmap") {
+            self.maps = Never
+        } else if is_long(arg, "no-config") {} else {
+            return Ok(Other)
+        };
+        Ok(Took)
+    }
+
+    // Reads an option that says which lines are taken.
+    fn read_lines(&mut self, arg: &Arg<Buf<u8>>, p: &mut Parser) -> Result<Read, Error> with Alloc {
+        if arg.is('e', "regexp") {
+            self.patterns.push(p.value()?)
+        } else if arg.is('F', "fixed-strings") {
+            self.fixed = true
+        } else if arg.is('i', "ignore-case") {
+            self.case = Ignored
+        } else if arg.is('S', "smart-case") {
+            self.case = Smart
+        } else if arg.is('s', "case-sensitive") {
+            self.case = Heeded
+        } else if arg.is('w', "word-regexp") {
+            self.bounds = Word
+        } else if arg.is('x', "line-regexp") {
+            self.bounds = Line
+        } else if arg.is('v', "invert-match") {
+            self.select = Others
+        } else if arg.is('m', "max-count") {
+            self.most = p.value_usize()?
+        } else if arg.is('A', "after-context") {
+            self.after = Some(p.value_usize()?)
+        } else if arg.is('B', "before-context") {
+            self.before = Some(p.value_usize()?)
+        } else if arg.is('C', "context") {
+            self.around = p.value_usize()?
+        } else {
+            return Ok(Other)
+        };
+        Ok(Took)
+    }
+
+    // Reads an option that says what is printed.
+    fn read_output(&mut self, arg: &Arg<Buf<u8>>, p: &mut Parser) -> Result<Read, Error> with Free {
+        if arg.is('c', "count") {
+            self.show = Count
+        } else if is_long(arg, "count-matches") {
+            self.show = CountMatches
+        } else if arg.is('l', "files-with-matches") {
+            self.show = Path
+        } else if is_long(arg, "files-without-match") {
+            self.show = Without
+        } else if is_long(arg, "files") {
+            self.files = true
+        } else if arg.is('q', "quiet") {
+            self.voice = Silent
+        } else if is_long(arg, "include-zero") {
+            self.zeros = Printed
+        } else if arg.is('n', "line-number") {
+            self.numbers = Yes
+        } else if arg.is('N', "no-line-number") {
+            self.numbers = No
+        } else if is_long(arg, "column") {
+            self.columns = Yes
+        } else if arg.is('H', "with-filename") {
+            self.named = Yes
+        } else if arg.is('I', "no-filename") {
+            self.named = No
+        } else if is_long(arg, "heading") {
+            self.heading = Yes
+        } else if is_long(arg, "no-heading") {
+            self.heading = No
+        } else if is_long(arg, "color") {
+            self.colour = p.value_with(colour_of)?
+        } else if arg.is('p', "pretty") {
+            self.colour = Always;
+            self.heading = Yes;
+            self.numbers = Yes
+        } else if arg.is('o', "only-matching") {
+            self.only = true
+        } else if is_long(arg, "vimgrep") {
+            self.vimgrep = true
+        } else if arg.is('0', "null") {
+            self.path_end = Nul
+        } else {
+            return Ok(Other)
+        };
+        Ok(Took)
+    }
+
+    // What is printed, once the options that say it are put together.
+    fn shown(&self, screen: Screen) -> Show {
+        if self.files { return Files };
+        if let Silent = self.voice { return if let Without = self.show { Without } else { Path } };
+        match self.show {
+            Lines => {
+                let person = if let Captured = screen { false } else { true };
+                let numbered = person || self.vimgrep || self.columns.or(false);
+                if self.numbers.or(numbered) { Numbered } else { Lines }
+            },
+            Count if self.only => CountMatches,
+            other => other,
+        }
+    }
+
+    // Which lines are taken: the lines around them only where lines are printed.
+    fn taken(&self, show: Show) -> Taken {
+        let (before, after) = match show {
+            Lines | Numbered => (self.before ?? self.around, self.after ?? self.around),
+            _ => (0, 0),
+        };
+        let by_line = match (show, self.select) {
+            (CountMatches, _) | (_, Others) => true,
+            _ => 0 < before || 0 < after || self.most != usize::MAX,
+        };
+        if by_line {
+            Chosen(Take { select: self.select, before, after, most: self.most })
+        } else {
+            EveryMatch
+        }
+    }
+
+    fn print(&self, taken: Taken, screen: Screen) -> Print {
+        let paint = match (self.colour, screen) {
+            (Always, _) | (Auto, Coloured) => Ansi,
+            _ => Unpainted,
+        };
+        let person = if let Captured = screen { false } else { true };
+        let heading = if !self.vimgrep && self.heading.or(person) { Above } else { Inline };
+        let each = if self.only { Match } else if self.vimgrep { PerMatch } else { Whole };
+        let columns = if self.columns.or(self.vimgrep) { Counted } else { Uncounted };
+        let between = match (heading, taken) {
+            (Above, _) => Blank,
+            (Inline, Chosen(t)) if 0 < t.before || 0 < t.after => Dashes,
+            _ => Nothing,
+        };
+        match (paint, each, columns, self.path_end, between) {
+            (Unpainted, Whole, Uncounted, Mark, Nothing) => Plain,
+            _ => Styled(Style { paint, heading, each, columns, path_end: self.path_end, between }),
+        }
+    }
+
+    // The patterns as one: each escaped for `-F`, held to a word's or a line's ends by `-w` and
+    // `-x`, any of them matching. `^` and `$` are a line's, since a block holds many.
+    fn pattern(&self) -> Buf<u8> with Alloc {
+        let source: Buf<u8> = Buf::new();
+        let ignored = match self.case {
+            Heeded => false,
+            Ignored => true,
+            Smart => {
+                let upper = false;
+                for q in &self.patterns { upper = upper || holds_uppercase(&q[..], self.fixed) };
+                !upper
+            },
+        };
+        source.extend_from_slice(if ignored { b"(?mi)" } else { b"(?m)" });
+        let (open, close): (&[u8], &[u8]) = match self.bounds {
+            Anywhere => if self.patterns.len() == 1 { (b"", b"") } else { (b"(?:", b")") },
+            Word => (b"\\b{start-half}(?:", b")\\b{end-half}"),
+            Line => (b"^(?:", b")$"),
+        };
+        for i in 0.., q in &self.patterns {
+            if 0 < i { source.push(b'|') };
+            source.extend_from_slice(open);
+            if self.fixed { escape(&q[..], &mut source) } else { source.extend_from_slice(&q[..]) };
+            source.extend_from_slice(close)
+        };
+        source
+    }
+}
+
+// Whether the pattern `q` holds an uppercase letter that stands for itself, as ripgrep's
+// `--smart-case` reads one: not an escape's (`\S`, `\pL`, `\p{Lu}`), nor a group's flags or name.
+fn holds_uppercase(q: &[u8], fixed: Bool) -> Bool {
+    let Ok(text) = Utf8View::new(q) else { return false };
+    let at = Plainly;
+    for c in text.chars() {
+        at = match (at, c) {
+            _ if fixed => { if c.is_uppercase() { return true } else { Plainly } },
+            (Plainly, '\\') => Escape,
+            (Plainly, '(') => Group,
+            (Plainly, _) => { if c.is_uppercase() { return true } else { Plainly } },
+            (Escape, 'p' | 'P') => Property,
+            (Escape, _) => Plainly,
+            (Property, '{') => Braces,
+            (Property, _) => Plainly,
+            (Braces, '}') => Plainly,
+            (Braces, _) => Braces,
+            (Group, '?') => Flagged,
+            (Group, '\\') => Escape,
+            (Group, '(') => Group,
+            (Group, _) => { if c.is_uppercase() { return true } else { Plainly } },
+            (Flagged, ':' | ')' | '>') => Plainly,
+            (Flagged, _) => Flagged,
+        }
+    };
+    false
+}
+
+// Where `holds_uppercase` is in a pattern.
+enum At: copy {
+    Plainly,
+    // After a `\`.
+    Escape,
+    // After a `\p`, and in its braces.
+    Property,
+    Braces,
+    // After a `(`, and in the flags or the name after its `?`.
+    Group,
+    Flagged,
+}
+
+// Whether each line of `globs` is a rule, or a line an ignore file may hold beside its rules.
+fn are_globs(globs: &[u8]) -> Bool with Alloc, Panic {
+    for line in globs.lines() {
+        if line.len() == 0 || line[0] == b'#' { continue };
+        if Rules::parse(line).is_empty() { return false }
+    };
+    true
+}
+
+// What the command line asks for, its results printed to `screen`.
+pub fn config(p: &mut Parser, screen: Screen) -> Result<Request, Refusal> with Alloc, Panic {
+    let f = Flags::new();
     loop {
         let arg = match p.next() {
             Ok(Some(arg)) => arg,
             Ok(None) => break,
             Err(e) => return Err(Arguments(e)),
         };
-        if is_long(&arg, "files") {
-            show = Files
-        } else if is_long(&arg, "no-ignore") {
-            ignores = Unread
-        } else if is_long(&arg, "no-require-git") {
-            if let InRepository = ignores { ignores = Everywhere }
-        } else if is_long(&arg, "stats") {
-            stats = Shown
-        } else if is_long(&arg, "mmap") {
-            maps = Walked
-        } else if is_long(&arg, "no-mmap") {
-            maps = Never
-        } else if arg.is('.', "hidden") {
-            hidden = Searched
-        } else if arg.is('c', "count") {
-            show = Count
-        } else if arg.is('l', "files-with-matches") {
-            show = Path
-        } else if arg.is('n', "line-number") {
-            show = Numbered
-        } else if arg.is('i', "ignore-case") {
-            insensitive = true
-        } else if arg.is('F', "fixed-strings") {
-            fixed = true
-        } else if arg.is('j', "threads") {
-            match p.value_usize() {
-                Ok(n) => jobs = if n == 0 { 1 } else { n },
-                Err(e) => return Err(Arguments(e)),
-            }
-        } else {
-            match arg {
-                Value(v) => if pattern.is_none() { pattern = Some(v) } else { paths.push(v) },
-                other => return Err(Arguments(other.unexpected())),
-            }
+        if arg.is('h', "help") { return Ok(Usage) };
+        if is_long(&arg, "type-list") { return Ok(TypeList) };
+        match f.read_files(&arg, p) {
+            Ok(Took) => continue,
+            Ok(Other) => {},
+            Err(e) => return Err(Arguments(e)),
+        };
+        match f.read_lines(&arg, p) {
+            Ok(Took) => continue,
+            Ok(Other) => {},
+            Err(e) => return Err(Arguments(e)),
+        };
+        match f.read_output(&arg, p) {
+            Ok(Took) => continue,
+            Ok(Other) => {},
+            Err(e) => return Err(Arguments(e)),
+        };
+        match arg {
+            Value(v) => f.values.push(v),
+            other => return Err(Arguments(other.unexpected())),
         }
-    }
-    let given = match (show, pattern) {
-        (Files, Some(p)) => {
-            paths.insert(0, p);
-            Buf::new()
-        },
-        (Files, None) => Buf::new(),
-        (_, Some(p)) => p,
-        (_, None) => return Err(NoPattern),
     };
-    if find(&given[..], 0, b'\n') < given.len() { return Err(LineEnd) };
-    let source: Buf<u8> = Buf::new();
-    // `^` and `$` are a line's, since a block holds many.
-    if insensitive {
-        source.extend_from_slice(b"(?mi)")
-    } else {
-        source.extend_from_slice(b"(?m)")
+    if !f.files && f.patterns.len() == 0 {
+        if f.values.len() == 0 { return Err(NoPattern) };
+        f.patterns.push(f.values.remove(0))
     };
-    if fixed { escape(&given[..], &mut source) } else { source.extend_from_slice(&given[..]) };
-    Ok(Config { show, naming: Named, pattern: source, jobs, ignores, hidden, stats, maps, paths })
+    for q in &f.patterns { if find(&q[..], 0, b'\n') < q.len() { return Err(LineEnd) } };
+    if !are_globs(&f.globs[..]) { return Err(BadGlob) };
+    let show = f.shown(screen);
+    let taken = f.taken(show);
+    let naming = match f.named {
+        Yes => Named,
+        No => Bare,
+        Unsaid => if f.vimgrep { Named } else { ByPaths },
+    };
+    Ok(
+        Search(Config {
+            show,
+            voice: f.voice,
+            naming,
+            print: f.print(taken, screen),
+            taken,
+            zeros: f.zeros,
+            pattern: if f.files { Buf::new() } else { f.pattern() },
+            jobs: f.jobs,
+            ignores: f.ignores,
+            hidden: f.hidden,
+            nuls: f.nuls,
+            stats: f.stats,
+            maps: f.maps,
+            globs: replace(&mut f.globs, Buf::new()),
+            types: replace(&mut f.types, Buf::new()),
+            paths: replace(&mut f.values, Buf::new()),
+        }),
+    )
 }
 
-// The paths `words` parse to, each followed by a `,`, and whether they ask for `Files`.
-fn parsed(words: &[Str]) -> (Buf<u8>, Bool) with Alloc, Panic {
+// The search the arguments `words` ask for, its results printed to `screen`.
+pub fn asked(words: &[Str], screen: Screen) -> Result<Config, Refusal> with Alloc, Panic {
     let args: Buf<Buf<u8>> = Buf::new();
     for w in words {
         let a: Buf<u8> = Buf::new();
@@ -183,7 +770,15 @@ fn parsed(words: &[Str]) -> (Buf<u8>, Bool) with Alloc, Panic {
         args.push(a)
     };
     let p = Parser::new(args);
-    let Ok(c) = config(&mut p) else { panic("the arguments do not parse") };
+    match config(&mut p, screen)? {
+        Search(c) => Ok(c),
+        _ => panic("the arguments ask for no search"),
+    }
+}
+
+// The paths `words` parse to, each followed by a `,`, and whether they ask for `Files`.
+fn parsed(words: &[Str]) -> (Buf<u8>, Bool) with Alloc, Panic {
+    let Ok(c) = asked(words, Captured) else { panic("the arguments do not parse") };
     let out: Buf<u8> = Buf::new();
     for path in &c.paths {
         out.extend_from_slice(&path[..]);
@@ -195,14 +790,7 @@ fn parsed(words: &[Str]) -> (Buf<u8>, Bool) with Alloc, Panic {
 // Appends which ignore files the flags `words` read, a byte: `r` in a repository, `e`
 // everywhere, `u` none.
 fn ignores_of(words: &[Str], out: &mut Buf<u8>) with Alloc, Panic {
-    let args: Buf<Buf<u8>> = Buf::new();
-    for w in words {
-        let a: Buf<u8> = Buf::new();
-        a.extend_from_slice(w.as_bytes());
-        args.push(a)
-    };
-    let p = Parser::new(args);
-    let Ok(c) = config(&mut p) else { panic("the arguments do not parse") };
+    let Ok(c) = asked(words, Captured) else { panic("the arguments do not parse") };
     out.push(match c.ignores {
         InRepository => b'r',
         Everywhere => b'e',
@@ -225,14 +813,7 @@ fn no_ignore_wins_over_no_require_git() with Alloc, Panic {
 // Appends which files the flags `words` map, a byte: `g` given ones, `w` walked ones too, `-`
 // none.
 fn maps_of(words: &[Str], out: &mut Buf<u8>) with Alloc, Panic {
-    let args: Buf<Buf<u8>> = Buf::new();
-    for w in words {
-        let a: Buf<u8> = Buf::new();
-        a.extend_from_slice(w.as_bytes());
-        args.push(a)
-    };
-    let p = Parser::new(args);
-    let Ok(c) = config(&mut p) else { panic("the arguments do not parse") };
+    let Ok(c) = asked(words, Captured) else { panic("the arguments do not parse") };
     out.push(match c.maps {
         Given => b'g',
         Walked => b'w',
@@ -254,14 +835,7 @@ fn the_last_of_mmap_and_no_mmap_decides() with Alloc, Panic {
 
 // Whether the arguments `words` are refused for a `\n` in the pattern.
 fn refused_for_a_line_end(words: &[Str]) -> Bool with Alloc, Panic {
-    let args: Buf<Buf<u8>> = Buf::new();
-    for w in words {
-        let a: Buf<u8> = Buf::new();
-        a.extend_from_slice(w.as_bytes());
-        args.push(a)
-    };
-    let p = Parser::new(args);
-    match config(&mut p) {
+    match asked(words, Captured) {
         Err(LineEnd) => true,
         _ => false,
     }
@@ -286,4 +860,78 @@ fn files_takes_every_value_as_a_path() with Alloc, Panic {
     let (paths, files) = parsed(&["-c", "fn", "a"]);
     assert_eq(debug_str(&paths[..]), debug_str(b"a,"));
     assert_eq(files, false)
+}
+
+// The pattern `words` compile.
+fn pattern_of(words: &[Str]) -> Buf<u8> with Alloc, Panic {
+    let Ok(c) = asked(words, Captured) else { panic("the arguments do not parse") };
+    replace(&mut c.pattern, Buf::new())
+}
+
+fn expect_pattern(words: &[Str], want: &[u8]) with Alloc, Panic {
+    let got = pattern_of(words);
+    assert_eq(debug_str(&got[..]), debug_str(want))
+}
+
+#[test]
+fn patterns_are_joined_and_bounded() with Alloc, Panic {
+    expect_pattern(&["a|b"], b"(?m)a|b");
+    expect_pattern(&["-e", "a", "-e", "b", "f"], b"(?m)(?:a)|(?:b)");
+    expect_pattern(&["-xF", "a.b"], b"(?m)^(?:a\\.b)$");
+    expect_pattern(&["-wi", "a|b"], b"(?mi)\\b{start-half}(?:a|b)\\b{end-half}")
+}
+
+// Whether `-S` ignores the case of each of `patterns`, `y` or `n`.
+fn smart(patterns: &[Str]) -> Buf<u8> with Alloc, Panic {
+    let got: Buf<u8> = Buf::new();
+    for q in patterns {
+        let source = pattern_of(&["-S", *q]);
+        got.push(if source.starts_with(b"(?mi)") { b'y' } else { b'n' })
+    };
+    got
+}
+
+#[test]
+fn smart_case_reads_only_letters_that_stand_for_themselves() with Alloc, Panic {
+    let got = smart(
+        &["fn", "Fn", "\\Sn", "\\p{Lu}n", "\\PLn", "(?P<Name>n)", "(N)", "\\(N", "é", "É"],
+    );
+    assert_eq(debug_str(&got[..]), debug_str(b"ynyyyynnyn"))
+}
+
+// Appends how `words` print to `screen`: `c` for colours, `h` for a heading, `n` for numbers.
+fn look_of(words: &[Str], screen: Screen, out: &mut Buf<u8>) with Alloc, Panic {
+    let Ok(c) = asked(words, screen) else { panic("the arguments do not parse") };
+    if let Styled(s) = c.print {
+        if let Ansi = s.paint { out.push(b'c') };
+        if let Above = s.heading { out.push(b'h') }
+    };
+    if let Numbered = c.show { out.push(b'n') };
+    out.push(b',')
+}
+
+// A terminal gets colours, headings and numbers, as ripgrep's does, and an option overrides each.
+#[test]
+fn the_screen_decides_what_no_option_says() with Alloc, Panic {
+    let got: Buf<u8> = Buf::new();
+    look_of(&["fn"], Captured, &mut got);
+    look_of(&["fn"], Mono, &mut got);
+    look_of(&["fn"], Coloured, &mut got);
+    look_of(&["--color=never", "fn"], Coloured, &mut got);
+    look_of(&["--no-heading", "-N", "fn"], Coloured, &mut got);
+    look_of(&["-p", "fn"], Captured, &mut got);
+    look_of(&["-pN", "fn"], Captured, &mut got);
+    look_of(&["--vimgrep", "fn"], Mono, &mut got);
+    look_of(&["-c", "fn"], Coloured, &mut got);
+    assert_eq(debug_str(&got[..]), debug_str(b",hn,chn,hn,c,chn,ch,n,ch,"))
+}
+
+#[test]
+fn a_glob_no_rule_can_be_made_of_is_refused() with Alloc, Panic {
+    let bad = match asked(&["-g", "{a", "fn"], Captured) {
+        Err(BadGlob) => true,
+        _ => false,
+    };
+    assert_eq(bad, true);
+    assert_eq(asked(&["-g", "!*.{c,h}", "-g", "a", "fn"], Captured).is_ok(), true)
 }

@@ -2,13 +2,12 @@
 // directories it opened, each by its name in the one above, held open on a stack of its own; a
 // thread waiting for work is handed the latter half of what is left in the shallowest of
 // another's, the directory with it, so every file and directory is opened by its name alone.
-use config::{Config, Ignores, Naming, Show, Stats, config};
+use config::{Between, Config, Ignores, Naming, Screen, Show, Stats, Voice, asked};
 use ignore::{Ignore, Text, above};
-use search::{Hold, MAP_LEAST, Met, Reading, Searcher};
+use search::{Crew, Hold, MAP_LEAST, Met, Reading, Searcher};
 use std::buf::{Buf};
 use std::bytes::{to_buf};
 use std::error::{ErrorKind};
-use std::args::{Parser};
 use std::fs::{Blocking, Dir, Fs, LineBlocks, Listing, cwd};
 use std::memfs::{MemFs, root};
 use std::regex::{Regex};
@@ -30,12 +29,28 @@ const PART: usize = 1048576;
 // parts come out in the order one write would give them. Beside other threads, a read file's
 // whole, so no other file's lines come between its lines, and a mapped file's `PART`, so its
 // output stays bounded beside its copy: another thread's files may then be written between two
-// of its parts, each of whole lines.
-fn hold(jobs: usize) -> Hold {
-    if jobs == 1 {
-        Hold { read: PART, mapped: PART }
-    } else {
-        Hold { read: usize::MAX, mapped: PART }
+// of its parts, each of whole lines, unless a file's lines are to stand together (`Between`).
+fn hold(c: &Config) -> Hold {
+    match (c.jobs, c.between()) {
+        (1, _) => Hold { read: PART, mapped: PART },
+        (_, Between::Nothing) => Hold { read: usize::MAX, mapped: PART },
+        _ => Hold { read: usize::MAX, mapped: usize::MAX },
+    }
+}
+
+// Whether a thread of `c.jobs` writes beside others, in an order only the shared `begun` knows.
+fn crew(c: &Config) -> Crew {
+    match (c.jobs, c.between()) {
+        (1, _) | (_, Between::Nothing) => Alone,
+        _ => Beside,
+    }
+}
+
+// Writes what `s` holds once it is `least` bytes.
+fn flush(s: &mut Searcher, c: &Config, sh: &Shared, least: usize) with Stdout, Lock, Free {
+    match crew(c) {
+        Alone => s.flush(least),
+        Beside => s.flush_beside(c, &sh.begun, least),
     }
 }
 
@@ -103,6 +118,8 @@ struct Shared {
     // that is a file: a file whose output was lost still counts as matched, as ripgrep's parallel
     // search stores a match before printing it, while its single-threaded search does not.
     parallel: Atomic<usize>,
+    // Whether a file's output was written, for what goes between two.
+    begun: Mutex<Bool>,
 }
 
 impl Shared {
@@ -123,6 +140,11 @@ impl Shared {
             let _ = self.lost.compare_exchange(0, e.errno() ?? 5, SeqCst, SeqCst);
         };
         self.lost.load(SeqCst) != 0
+    }
+
+    // Whether `-q` has its answer.
+    fn answered(&self, c: &Config) -> Bool {
+        if let Silent = c.voice { 0 < self.matched.load(SeqCst) } else { false }
     }
 
     // Whether a thread waits with no job queued for it.
@@ -421,7 +443,7 @@ fn step(
         }
     };
     let found = s.search_file(c, re, &*f.dir, name, &path[..], Walk);
-    s.flush(FLUSH);
+    flush(s, c, sh, FLUSH);
     match found {
         Ok(true) => sh.found(s),
         // A match says a file was searched; this says it of one with none, set once and then
@@ -450,7 +472,7 @@ fn walk(
 ) with Sys, Fs, Tasks, Lock, Alloc, Panic, Stdout, Stderr {
     let work = file_work(c);
     loop {
-        if sh.stopped(s) { break };
+        if sh.stopped(s) || sh.answered(c) { break };
         if sh.hungry() {
             if let Some(job) = stack.cut(work, &path[..], ig.chain()) { sh.hand(job) }
         } else if sh.started.load(SeqCst) < c.jobs {
@@ -492,8 +514,8 @@ fn work(c: &Config, re: &Regex, sh: &Shared) with
         Reads => LineBlocks::new(),
         Lists => LineBlocks::with_block(2),
     };
-    let s = Searcher::new(re, blocks, hold(c.jobs));
-    let ig = Ignore::new(c.ignores);
+    let s = Searcher::new(re, blocks, hold(c), crew(c));
+    let ig = Ignore::new(c.ignores, &c.globs[..], &c.types[..]);
     let path: Buf<u8> = Buf::new();
     let stack = Stack { top: None, spare: Buf::new() };
     loop {
@@ -534,9 +556,10 @@ fn work(c: &Config, re: &Regex, sh: &Shared) with
                 let levels = ig.chain();
                 stack.push(dir, entries, at.len(), levels.len(), 0)
             },
+            File(_) if sh.answered(c) => {},
             File(reading) => {
                 let found = s.search_file(c, re, &*sh.top, &at[..], &at[..], Argument(reading));
-                s.flush(FLUSH);
+                flush(&mut s, c, sh, FLUSH);
                 match found {
                     Ok(true) => sh.found(&s),
                     Ok(false) => {},
@@ -553,7 +576,7 @@ fn work(c: &Config, re: &Regex, sh: &Shared) with
         // itself, so no other end of a job wakes a thread to find nothing.
         if ended { sh.idle.notify_one() }
     };
-    s.flush(0);
+    flush(&mut s, c, sh, 0);
     let _ = sh.stopped(&s);
     // The end is passed on, so every waiting thread sees it.
     sh.idle.notify_one()
@@ -582,7 +605,7 @@ fn first_jobs(c: &mut Config, sh: &Shared) with Fs, Lock, Alloc, Panic, Stderr {
             Ok((work, chain)) => {
                 if one {
                     if let File(_) = &work {
-                        c.naming = Bare;
+                        if let ByPaths = c.naming { c.naming = Bare };
                         sh.parallel.store(0, SeqCst)
                     }
                 };
@@ -625,7 +648,7 @@ pub fn search_all(c: Config, re: &Regex, top: Dir) -> ExitCode with
     Reactor portable,
     Threads portable,
     Panic portable quiet,
-    Stdout portable,
+    Stdout portable quiet,
     Stderr portable,
 {
     let sh = Shared {
@@ -643,12 +666,17 @@ pub fn search_all(c: Config, re: &Regex, top: Dir) -> ExitCode with
         handed: atomic(0),
         lost: atomic(0),
         parallel: atomic(0),
+        begun: mutex(false),
     };
     // ripgrep's heuristic: a search of the working directory, no PATH given, that searched no
     // file says so and ends with status 2; one given a PATH, or `--files`, does not.
     let unsearched = match c.show {
         Files => false,
         _ => c.paths.len() == 0,
+    };
+    // `-m 0` takes no line, so no file is searched and none is missed (ripgrep's status 1).
+    if let (Lines | Numbered | Count | CountMatches | Path | Without, Chosen(t)) = (c.show, c.taken) {
+        if t.most == 0 { return ExitCode::FAILURE }
     };
     first_jobs(&mut c, &sh);
     with Pool(slots(), c.jobs, atomic(false)) { spawn(|| thread(&c, re, &sh)) };
@@ -662,7 +690,9 @@ pub fn search_all(c: Config, re: &Regex, top: Dir) -> ExitCode with
     // it: 2 once a message was printed, else by the files counted as matched (`Shared::found`);
     // any other failure is ripgrep's status 2 with one message, where ripgrep names each file it
     // searched on and the errno.
-    if lost != 0 && lost != 32 {
+    if sh.answered(&c) {
+        ExitCode::SUCCESS
+    } else if lost != 0 && lost != 32 {
         eprintln(f"wgrep: {ErrorKind::from_errno(lost)}");
         ExitCode { code: 2 }
     } else if unsearched && none {
@@ -689,7 +719,7 @@ fn listed(top: Dir, path: Str) -> usize with Fs, Alloc, Lock, Panic {
     let Ok((_work, chain)) = job_of(&texts, &top, path.as_bytes(), InRepository) else {
         panic("no job")
     };
-    let ig = Ignore::new(InRepository);
+    let ig = Ignore::new(InRepository, b"", b"");
     ig.adopt(&texts, &chain[..]);
     let at = path.as_bytes();
     let dir = top.open_dir(at).expect("cannot open the PATH");
@@ -721,11 +751,9 @@ fn a_path_that_is_not_there_ends_with_status_2() with
     Stdout,
     Stderr,
 {
-    let args: Buf<Buf<u8>> = Buf::new();
-    args.push(to_buf(b"--files"));
-    args.push(to_buf(b"wgrep-test-no-such-path"));
-    let p = Parser::new(args);
-    let Ok(c) = config(&mut p) else { panic("the arguments do not parse") };
+    let Ok(c) = asked(&["--files", "wgrep-test-no-such-path"], Captured) else {
+        panic("the arguments do not parse")
+    };
     let Ok(re) = Regex::new(&c.pattern[..]) else { panic("the pattern does not compile") };
     let status = with Blocking {
         let Ok(top) = cwd() else { panic("no working directory") };

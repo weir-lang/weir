@@ -7719,6 +7719,12 @@ void weir_rt_stdin_read(uint8_t *b, uint64_t cap, int8_t line, WeirResult *out) 
     pthread_mutex_unlock(&stdin_lock);
 }
 
+// The root's `Terminal` ops (systems.md §28.2): whether fd `fd` is a terminal. Never under
+// `WEIR_DEVICE=sim` or `--report`, whose answers are the interpreter's.
+uint8_t weir_rt_is_terminal(int8_t fd) {
+    return dev_real && !report && isatty(fd);
+}
+
 // The run ends `exit <code>` (W-Root clause 4): `main` returned `ExitCode { code }`, or the root's
 // `Exit.exit(code)` unwound all of it. The process exits with `code`, printing nothing more
 // without `--report`.

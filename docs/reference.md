@@ -2786,6 +2786,7 @@ Also loaded for every program, though they are std modules: `Option`'s, `Result`
 | `Free` | `free(m: Mem)` | yes |
 | `Stdout`, `Stderr` | `write(s: Str)`, `write_bytes(b: &[u8])`, `try_write(b: &[u8]) -> Result<Unit, Int>` (pushes, and answers the errno of a failed write) | yes |
 | `Stdin` | `read(b: &mut [u8]) -> Result<usize, Int>`, `read_line(…)` | yes |
+| `Terminal` | `stdin()`, `stdout()`, `stderr()`, each `-> Bool` | yes: whether that stream is a terminal; never where the interpreter captures it |
 | `Env` | `arg(i, b)`, `var(name, b)`, `var_at(i, b)`, `program(b)`, each `-> Result<usize, Int>` | yes |
 | `Exit` | `raise exit(code: u8) -> !` | yes: ends the run with that status, unwinding |
 | `Fatal` | `terminal fatal(m: Str) -> !` | yes |
@@ -2821,7 +2822,7 @@ The built-ins that serve executors (`std::sched`: `queue`, `push`, `task`, the `
 
 ### 9.4 What the root supplies to `main`
 
-`fn main()` takes no parameters and returns a value, which `weir run` prints, or an `ExitCode`. Its row may name only the effects marked "from the root" above: `Panic`, `Throw` (as `Throw<Str>`), `Alloc`, `Free`, `Stdout`, `Stderr`, `Stdin`, `Env`, `Exit`, `Fatal`, `Process`, `Signal`, `Threads`, `Lock`, `Sys`, `Reactor`, `Loopback` and `Cpu`. Anything else is an error (``W-Root: the root supplies no handler for `Io` ``) and is obtained by installing a handler: your own effects, `Io`, `Throw<E>` for another `E`, a CPU feature such as `Avx2`, and std's `Clock`, `Random`, `Tasks`, `Net` and `Fs`, whose handlers are built over the root's. Nothing reaches the outside world except through these, so `main`'s row is the list of what the whole program can do.
+`fn main()` takes no parameters and returns a value, which `weir run` prints, or an `ExitCode`. Its row may name only the effects marked "from the root" above: `Panic`, `Throw` (as `Throw<Str>`), `Alloc`, `Free`, `Stdout`, `Stderr`, `Stdin`, `Terminal`, `Env`, `Exit`, `Fatal`, `Process`, `Signal`, `Threads`, `Lock`, `Sys`, `Reactor`, `Loopback` and `Cpu`. Anything else is an error (``W-Root: the root supplies no handler for `Io` ``) and is obtained by installing a handler: your own effects, `Io`, `Throw<E>` for another `E`, a CPU feature such as `Avx2`, and std's `Clock`, `Random`, `Tasks`, `Net` and `Fs`, whose handlers are built over the root's. Nothing reaches the outside world except through these, so `main`'s row is the list of what the whole program can do.
 
 ```weir
 fn main() -> ExitCode with Stdout, Stderr, Exit {

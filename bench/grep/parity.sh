@@ -10,8 +10,9 @@
 # then compares what each tool prints, sorted, in eight modes (four, each with ripgrep's default,
 # `.gitignore` read only in a repository, and with `--no-require-git`), from the root and from the
 # starting points a tree names; that a pattern holding a `\n` is refused as ripgrep refuses it;
-# and that binary files named on the command line print what ripgrep's binary mode prints. Prints
-# each difference and exits 1 when there is one.
+# that binary files named on the command line print what ripgrep's binary mode prints; and, by
+# parity_flags.py, that random sets of the other options do. Prints each difference and exits 1
+# when there is one.
 #   bench/grep/parity.sh WGREP RG [DIR]    DIR: where the trees are built (default a new temporary
 #   one, removed at the end), outside any repository, which ripgrep would take each tree to be in
 set -euo pipefail
@@ -430,6 +431,8 @@ for args in "-j2 d2" "-j1 d2" "-j2 many" "-j2 many d2" "-j1 many d2" "-j2 no-suc
         status=1
     fi
 done
+
+TMPDIR=$DIR "$(dirname "${BASH_SOURCE[0]}")/parity_flags.py" "$WGREP" "$RG" || status=1
 
 [ "$status" = 0 ] && echo "parity: wgrep prints what rg prints on every tree, start and mode"
 exit "$status"

@@ -574,6 +574,17 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     self.rt(None, RtFn::StdinRead, vec![b, cap, line, out]);
                     Ok((Some(Operand::local(dst, rm)), op_ret))
                 }
+                RootEffect::Terminal => {
+                    let fd = match op_name {
+                        "stdin" => 0,
+                        "stdout" => 1,
+                        "stderr" => 2,
+                        _ => return Err(outside(format_args!("`Terminal.{op_name}`"), span)),
+                    };
+                    let fd = Operand::Fixed(IntTy::I8, fd);
+                    let is = self.rt_value(MirTy::Bool, RtFn::IsTerminal, vec![fd]);
+                    Ok((Some(is), Ty::Bool))
+                }
                 RootEffect::Exit => {
                     // As the root `Throw`: the code goes in `main`'s exit slot, which the unwind
                     // names, and every guard on the way out runs (W-Root clause 4).

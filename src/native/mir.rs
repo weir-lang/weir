@@ -1460,6 +1460,8 @@ rt_fns! {
     /// The root `Stdin.read(b)` (line 0) or `Stdin.read_line(b)` (line 1): the buffer, its
     /// length, whether to stop after a `\n`, the result's (tag, value).
     StdinRead = "weir_rt_stdin_read" (Ptr, I64, S8, Ptr) -> Void;
+    /// The root `Terminal`'s ops: whether the standard stream of this descriptor is a terminal.
+    IsTerminal = "weir_rt_is_terminal" (S8) -> I8;
     OutUnit = "weir_rt_out_unit" () -> Void;
     OutInt = "weir_rt_out_int" (I64) -> Void;
     OutUint = "weir_rt_out_uint" (I64) -> Void;

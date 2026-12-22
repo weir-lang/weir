@@ -1,22 +1,18 @@
 // wgrep: prints the lines of files that a regular expression matches, as ripgrep prints them.
 //
-//   wgrep [-c] [-l] [-n] [-i] [-F] [-j N] [--no-ignore] [--no-require-git] [--hidden] [--stats]
-//         [--mmap | --no-mmap] PATTERN [PATH…]
-//   wgrep --files [-j N] [--no-ignore] [--no-require-git] [--hidden] [--stats] [PATH…]
+//   wgrep [OPTIONS] PATTERN [PATH…]
+//   wgrep [OPTIONS] -e PATTERN… [PATH…]
+//   wgrep [OPTIONS] --files [PATH…]
 //
-// A PATH that is a directory is searched with everything beneath it (links not followed, as
-// ripgrep leaves them), and no PATH is the working directory. A matching line is printed as
-// `path:line`, `-n` puts its number between the two, `-c` prints `path:count` for each file with
-// a match and `-l` its path alone; one PATH that is a file is printed without its path. `-i`
-// ignores case, `-F` takes PATTERN as text, `-j N` searches on N threads (1 unless given).
-// `--files` takes no PATTERN and prints the path of every file it would search, opening none.
-// Beneath a directory, an entry an ignore file names (`.ignore`, `.rgignore`, and in a
-// repository, a directory with a `.git` or `.jj` and what is beneath it, `.gitignore` and
-// `.git/info/exclude`, read as ripgrep reads them) is left out, and so is a hidden one (its name
-// starts with `.`) unless an ignore file's `!` rule names it; `--no-ignore` reads no ignore
-// file, `--no-require-git` reads `.gitignore` and `.git/info/exclude` outside a repository too,
-// `--hidden` keeps hidden entries, `--stats` ends by printing to stderr how often a thread
-// waited for work and how many jobs were handed over. A file given as a PATH of 16 MiB or more
+// `wgrep --help` lists the options (`config::OPTIONS`), each ripgrep's with ripgrep's meaning. A
+// PATH that is a directory is searched with everything beneath it (links not followed, as ripgrep
+// leaves them), and no PATH is the working directory. On a terminal the results are coloured,
+// numbered and grouped under each file's path, as ripgrep's are; into a pipe or a file a matching
+// line is `path:line`. `-j N` searches on N threads (1 unless given). Beneath a directory, an
+// entry an ignore file names (`.ignore`, `.rgignore`, and in a repository, a directory with a
+// `.git` or `.jj` and what is beneath it, `.gitignore` and `.git/info/exclude`, read as ripgrep
+// reads them) is left out, and so is a hidden one (its name starts with `.`) unless an ignore
+// file's `!` rule, a `-g` glob or a `-t` type names it. A file given as a PATH of 16 MiB or more
 // is mapped rather than read (`std::fs::Dir::map`), which copies nothing out of the page cache
 // but holds a read lease that makes a process opening the file for writing wait while it is
 // copied; `--mmap` maps a file a walk finds too, its rest once 16 MiB of it are read, and
@@ -26,34 +22,52 @@
 // the same flags, in another order, run where no `.git` or `.jj` is above the working directory:
 // bench/grep/README.md says where the two differ.
 //
-// The package's modules: `config` reads the command line, `search` searches one file, `glob`
-// compiles and matches the rules of one ignore file, `ignore` decides by the ignore files over
-// an entry, and `walk` searches the trees on the threads; `bytes` holds what several share. The
-// pattern is compiled once, here, and every thread searches with that one `Regex` and a cache
-// of its own.
+// The package's modules: `config` reads the command line, `types` holds the file types, `search`
+// searches one file and prints it, `glob` compiles and matches the rules of one ignore file,
+// `ignore` decides by the ignore files over an entry, and `walk` searches the trees on the
+// threads; `bytes` holds what several share. The pattern is compiled once, here, and every thread
+// searches with that one `Regex` and a cache of its own.
 //
 //   weir build -O wgrep/main.weir -o wgrep && ./wgrep -n 'fn main' examples
 //   weir test wgrep/main.weir       the searches against files made in memory
 //
 // A program reaches only the files beneath the directory it runs in (`std::fs`), so a PATH is
 // relative and stays beneath it.
-use config::{Config, config};
-use std::args::{Parser};
+use config::{Config, OPTIONS, Request, Screen, USAGE, config};
+use std::args::{Parser, help};
+use std::env::{var};
 use std::fs::{Blocking, cwd};
 use std::regex::{Regex};
-use std::string::{eprintln};
+use std::string::{eprintln, print, println};
+use types::{TYPES};
 use walk::{search_all};
 
-const USAGE: Str = "usage: wgrep [-c] [-l] [-n] [-i] [-F] [-j N] [--no-ignore] [--no-require-git] [--hidden] [--stats] [--mmap | --no-mmap] PATTERN [PATH...]\n       wgrep --files [-j N] [--no-ignore] [--no-require-git] [--hidden] [--stats] [PATH...]";
+// What standard output is, colours refused by `NO_COLOR` and by a terminal that has none.
+fn screen() -> Screen with Terminal, Env, Alloc {
+    if !Terminal.stdout() { return Captured };
+    let dumb = match var(b"TERM") {
+        Some(term) => &term[..] == b"dumb",
+        None => true,
+    };
+    if dumb || var(b"NO_COLOR").is_some() { Mono } else { Coloured }
+}
 
 // The command line as a search to run and its compiled pattern, or the status to end with once
-// the refusal is printed.
-fn setup() -> Result<(Config, Regex), ExitCode> with Env, Alloc, Stderr {
+// what it asked for, or why it is refused, is printed.
+fn setup() -> Result<(Config, Regex), ExitCode> with Terminal, Env, Alloc, Panic, Stdout, Stderr {
     let parser = Parser::from_env();
-    let c = match config(&mut parser) {
-        Ok(c) => c,
+    let c = match config(&mut parser, screen()) {
+        Ok(Search(c)) => c,
+        Ok(Usage) => {
+            println(&help(USAGE, &OPTIONS));
+            return Err(ExitCode::SUCCESS)
+        },
+        Ok(TypeList) => {
+            print(&TYPES);
+            return Err(ExitCode::SUCCESS)
+        },
         Err(e) => {
-            eprintln(f"wgrep: {e}\n{USAGE}");
+            eprintln(f"wgrep: {e}\nusage: {USAGE}\n`wgrep --help` lists the options");
             return Err(ExitCode { code: 2 })
         },
     };
@@ -66,7 +80,18 @@ fn setup() -> Result<(Config, Regex), ExitCode> with Env, Alloc, Stderr {
     }
 }
 
-fn main() -> ExitCode with Sys, Env, Alloc, Lock, Reactor, Threads, Panic, Stdout, Stderr {
+fn main() -> ExitCode with
+    Sys,
+    Terminal,
+    Env,
+    Alloc,
+    Lock,
+    Reactor,
+    Threads,
+    Panic,
+    Stdout,
+    Stderr,
+{
     let (c, re) = match setup() {
         Ok(search) => search,
         Err(status) => return status,

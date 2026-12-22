@@ -7295,6 +7295,8 @@ A parse rejection is written `❌ PARSE (<rule>)`, naming the W- rule (or the gr
 
 **A-stdout-root-kernel** ✅ The root supplies `Stdout` to `main`, as it supplies `Stderr`; inside Kernel W, whose root serves `write` as `tail` and runs it to `()` (decision 9222)
 
+**A-terminal-root** ✅ The root supplies `Terminal`: no stream of a captured run is a terminal, and a program's own handler answers otherwise, since the effect is not root-only (W-Root clause 5)
+
 ### O. Soundness holes found by the §8 audit
 
 Writing §8 found programs that `weir check` accepted and `weir explore` ran into a monitor (decision 107). Each entry below the subsection headings was first one root cause with its smallest witness, the §8 entry it broke named in brackets; decisions 108-114 fixed them in M1 WP0, transcribed each program with its `//~ UNCHECKED violation <monitor>` line, and added the variants and the accepted neighbours each fix must not reject. An entry marked *decision needed* names the alternative the fix chose against.

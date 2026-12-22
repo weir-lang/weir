@@ -211,6 +211,7 @@ pub fn rt_mem(f: RtFn) -> RtMem {
         | RtFn::EnvVarAt
         | RtFn::EnvProgram
         | RtFn::StdinRead
+        | RtFn::IsTerminal
         | RtFn::OutUnit
         | RtFn::OutInt
         | RtFn::OutUint

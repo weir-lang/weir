@@ -79,6 +79,15 @@ effect Stdin {
     tail op read_line(b: &mut Slice u8) -> Result<usize, Int>;
 }
 
+// Whether each standard stream is a terminal (systems.md §28.2): a program that colours or lays
+// out what it prints for a reader asks `stdout`. False for a pipe, a file or a closed stream, and
+// in every run whose streams the interpreter or `--report` captures.
+effect Terminal {
+    tail op stdin() -> Bool;
+    tail op stdout() -> Bool;
+    tail op stderr() -> Bool;
+}
+
 // CPU features as capabilities (systems.md §18.4, decision 9460). The root's `Cpu` answers
 // whether the CPU running the program has a feature, an answer fixed for the run. A capability
 // of a feature effect is the proof that the CPU has the feature, and a function taking one is
@@ -471,6 +480,8 @@ const ROOT: &[RootHandler] = &[
     handler(RootEffect::Stdout, &[("write", Kind::Tail), ("write_bytes", Kind::Tail), ("try_write", Kind::Tail)], (IO, &[])),
     // A read waits for the input on the calling thread.
     handler(RootEffect::Stdin, &[("read", Kind::Tail), ("read_line", Kind::Tail)], (IO, &[])),
+    // Asking a descriptor what it is waits for nothing.
+    handler(RootEffect::Terminal, &[("stdin", Kind::Tail), ("stdout", Kind::Tail), ("stderr", Kind::Tail)], (NONE, &[])),
     // The heap with the process-abort default declares `alloc` at kind `fn` (design §4.8).
     handler(RootEffect::Alloc, ALLOC_KINDS, (HEAP_ROW, &[])),
     handler(RootEffect::Free, &[("free", Kind::Tail)], (HEAP_ROW, &[])),
@@ -570,6 +581,7 @@ mod tests {
                     RootEffect::Signal,
                     RootEffect::Env,
                     RootEffect::Cpu,
+                    RootEffect::Terminal,
                 ],
                 &[],
             ),

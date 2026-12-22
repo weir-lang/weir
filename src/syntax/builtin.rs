@@ -1976,6 +1976,7 @@ pub enum RootEffect {
     Stderr,
     Stdout,
     Stdin,
+    Terminal,
     Alloc,
     Free,
     Reactor,
@@ -1990,7 +1991,7 @@ pub enum RootEffect {
 
 impl RootEffect {
     /// Every root effect, in the order of `prelude::ROOT`'s handlers.
-    pub const ALL: [RootEffect; 18] = [
+    pub const ALL: [RootEffect; 19] = [
         RootEffect::Panic,
         RootEffect::Fatal,
         RootEffect::Process,
@@ -1999,6 +2000,7 @@ impl RootEffect {
         RootEffect::Stderr,
         RootEffect::Stdout,
         RootEffect::Stdin,
+        RootEffect::Terminal,
         RootEffect::Alloc,
         RootEffect::Free,
         RootEffect::Reactor,
@@ -2021,6 +2023,7 @@ impl RootEffect {
             RootEffect::Stderr => "Stderr",
             RootEffect::Stdout => "Stdout",
             RootEffect::Stdin => "Stdin",
+            RootEffect::Terminal => "Terminal",
             RootEffect::Alloc => "Alloc",
             RootEffect::Free => "Free",
             RootEffect::Reactor => "Reactor",
