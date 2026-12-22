@@ -6467,6 +6467,45 @@ body      pub fn fill<r: region>(a: &mut Arena[r]) -> Int
     assert_eq!((code, out.as_str()), (6, want), "{err}");
 }
 
+/// `--diff` reads the words of an item's text to find what a `pub` item reaches, each name
+/// plain: a struct named as a built-in type, which source text writes `r#Group`, reaches no
+/// private struct named `r`, and is shown under its own name.
+#[test]
+fn interface_diff_names_items_plainly() {
+    let base = "\
+use std::cmp::{Eq};
+pub struct Group { x: Int }
+struct r(Int);
+impl Eq for Group { fn eq(&self, o: &Group) -> Bool { self.x == o.x } }
+pub fn f(g: &Group) -> Int { let q = r(1); g.x +% q.0 }
+fn main() -> Int { f(&Group { x: 1 }) }
+";
+    let dir = Scratch::new("cli-diff-plain");
+    let widened =
+        (base.replace("struct r(Int);", "struct r(Int, Int);")).replace("r(1)", "r(1, 2)");
+    let without = base.replace("use std::cmp::{Eq};\n", "");
+    let without: String = (without.split_inclusive('\n'))
+        .filter(|l| !l.starts_with("impl"))
+        .collect();
+    for (name, text) in [("base", base), ("widened", &widened), ("without", &without)] {
+        std::fs::write(dir.join(format!("{name}.weir")), text).expect("write program");
+    }
+    let diff = |a: &str, b: &str| {
+        let args = ["interface", "--format", "short", "--diff", a, b];
+        weir_in(dir.path(), &args)
+    };
+    let (code, out, err) = diff("base.weir", "widened.weir");
+    assert!(
+        code == 0 && out.contains("decl      struct r\n"),
+        "{code} {out}{err}"
+    );
+    let (_, out, err) = diff("without.weir", "base.weir");
+    assert!(
+        out.contains("added     canon Eq<Group> = ") && !out.contains("r#"),
+        "{out}{err}"
+    );
+}
+
 /// The order is R-Interface's, read both ways: the base calling the callback last makes the
 /// fixture's `twice` wider, which a caller may not survive (exit 6), while a private function
 /// that performs less is narrowed and breaks nobody (exit 0).

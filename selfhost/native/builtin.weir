@@ -1,0 +1,213 @@
+// The built-ins, by family; those of a family of one are here.
+use native::types::{TyId, Ty, INT, STR, BOOL, USIZE, NEVER};
+use native::index::{Index, ExprId, Call};
+use native::op::{Op};
+use native::lower::{Cx};
+use native::arith::{arith, bits, convert, float};
+use native::bytes::{view, array, word};
+use native::raw::{raw};
+use native::lanes::{lanes};
+use native::device::{sys_run, sys_try};
+use native::counted::{counted, cloned};
+use native::atomic::{cell, mutex, ordering};
+use native::drop::{free_block};
+use native::tracked::{owner};
+use native::expr::{Out, To, DEAD, expr, deliver, read_at};
+use native::value::{arg, type_arg, view_arg, given, store, unit, prelude_ty};
+use native::value::{is_variant, panic_with, panic_bounds, panic_detail, SOME};
+use native::mir::{Code, Val, Rep, Rt, Test, Inst as Do, past, first, second, select, test};
+use native::refuse::{Refuse};
+
+// `op<τ̄>[c̄](ā)`.
+pub fn builtin(cx: &mut Cx, idx: &Index, o: Op, c: Call, want: Option<TyId>, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let r = match o {
+        Op::Arith(a, how) => return arith(cx, idx, a, how, c, want, to),
+        Op::Bits(b) => return bits(cx, idx, b, c, want, to),
+        Op::Convert(k) => return convert(cx, idx, k, c, to),
+        Op::Float(f) => return float(cx, idx, f, c, want, to),
+        Op::View(v) => return view(cx, idx, v, c, to),
+        Op::Array(a) => return array(cx, idx, a, c, want, to),
+        Op::Word(w) => return word(cx, idx, w, c, to),
+        Op::Raw(r) => return raw(cx, idx, r, c, want, to),
+        Op::Lanes(l) => return lanes(cx, idx, l, c, to),
+        Op::SysRun => return sys_run(cx, idx, c, to),
+        Op::SysTry => return sys_try(cx, idx, c, to),
+        Op::SpinLoop => return unit(cx, idx, to),
+        Op::Coin => {
+            let r = reg();
+            runtime(Rt::Coin, &[Val::Null; 0], Some(r));
+            let v = test(Test::Ne, Rep::I8, Val::Reg(r), Val::Bits(0));
+            return deliver(cx, idx, BOOL, v, to)
+        },
+        Op::Choice => chosen(cx, idx, c, to),
+        Op::Cell(o) => cell(cx, idx, o, c, want, to),
+        Op::Mutex => mutex(cx, idx, c, want, to),
+        Op::Fence(alone) => {
+            put(Do::Fence(ordering(cx, idx, c, 0), alone));
+            return unit(cx, idx, to)
+        },
+        Op::Prefetch(w) => {
+            let Some(p) = arg(cx, idx, c, 0, None) else { return DEAD };
+            put(Do::Prefetch(p.val, w));
+            return unit(cx, idx, to)
+        },
+        Op::Device(_) => cx.refuse(idx, "a device op outside `sys_run`, in", cx.here.unit),
+        Op::Arena => owner(cx, idx, false, c, to),
+        Op::Tracked => owner(cx, idx, true, c, to),
+        Op::Replace => replaced(cx, idx, c, to),
+        Op::Swap => swapped(cx, idx, c, to),
+        Op::Unbox => unboxed(cx, idx, c, to),
+        Op::Counted(k) => counted(cx, idx, k, c, want, to),
+        Op::Clone => cloned(cx, idx, c, to),
+        Op::Unwrap | Op::Expect => unwrapped(cx, idx, o, c, to),
+        Op::PanicBounds | Op::PanicDetail => panics(cx, idx, o, c),
+        Op::SelectUnpredictable => selected(cx, idx, c, want, to),
+    };
+    r ?? DEAD
+}
+
+// `replace(p, v)`: what `*p` was.
+fn replaced(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let p = arg(cx, idx, c, 0, None)?;
+    let t = cx.types.pointee(p.ty).expect("`replace` takes a borrow");
+    let v = arg(cx, idx, c, 1, Some(t))?.val;
+    let old = read_at(cx, idx, t, p.val, to);
+    store(cx, idx, t, v, p.val);
+    Some(old)
+}
+
+// `swap(a, b)`.
+fn swapped(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let a = arg(cx, idx, c, 0, None)?;
+    let b = arg(cx, idx, c, 1, Some(a.ty))?;
+    let t = cx.types.pointee(a.ty).expect("`swap` takes borrows");
+    let x = read_at(cx, idx, t, a.val, To::Value).val;
+    let y = read_at(cx, idx, t, b.val, To::Value).val;
+    store(cx, idx, t, y, a.val);
+    store(cx, idx, t, x, b.val);
+    Some(unit(cx, idx, to))
+}
+
+// `unbox[c̄](b)`: the value out of its block, which is given back.
+fn unboxed(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let b = arg(cx, idx, c, 0, None)?;
+    let Ty::Boxed(r, t) = cx.types.get(b.ty) else { Panic.panic("`unbox` takes a box") };
+    let v = read_at(cx, idx, t, b.val, to);
+    let caps = given(cx, idx, c);
+    let size = cx.layout(idx, t).size;
+    free_block(cx, idx, b.ty, r, b.val, size, &caps[..]);
+    Some(v)
+}
+
+// `unwrap<T>[p](o)` and `expect<T>[p](o, m)`.
+fn unwrapped(cx: &mut Cx, idx: &Index, o: Op, c: Call, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let p = given(cx, idx, c)[0];
+    let t = type_arg(cx, idx, c, 0);
+    let want = prelude_ty(cx, idx, b"Option", &[t]);
+    let v = arg(cx, idx, c, 0, Some(want))?;
+    let m = match o {
+        Op::Expect => arg(cx, idx, c, 1, Some(STR))?.val,
+        _ => Val::Text(text(b"called `Option::unwrap()` on a `None` value")),
+    };
+    cx.layout(idx, v.ty);
+    let (full, empty) = (label(), label());
+    put(Do::Branch(is_variant(cx, v.ty, SOME, v.val), full, empty));
+    put(Do::Label(empty));
+    panic_with(cx, idx, p, m);
+    put(Do::Label(full));
+    let f = cx.layouts.part(idx, &mut cx.types, v.ty, SOME, 0);
+    Some(read_at(cx, idx, f.ty, past(v.val, f.at), to))
+}
+
+// `panic_bounds[p](i, n)` and `panic_detail[p](m, b)`.
+fn panics(cx: &mut Cx, idx: &Index, o: Op, c: Call) -> Option<Out> with Alloc, Panic, Code, Refuse {
+    let p = given(cx, idx, c)[0];
+    match o {
+        Op::PanicBounds => {
+            let i = arg(cx, idx, c, 0, Some(USIZE))?.val;
+            let n = arg(cx, idx, c, 1, Some(USIZE))?.val;
+            panic_bounds(cx, idx, p, i, n)
+        },
+        _ => {
+            let m = arg(cx, idx, c, 0, Some(STR))?.val;
+            let (b, n) = view_arg(cx, idx, c, 1)?;
+            panic_detail(cx, idx, p, m, b, n)
+        },
+    };
+    None
+}
+
+// `choice(n)`.
+fn chosen(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let n = arg(cx, idx, c, 0, Some(INT))?.val;
+    let r = reg();
+    runtime(Rt::Choice, &[n], Some(r));
+    Some(deliver(cx, idx, INT, Val::Reg(r), to))
+}
+
+// `select_unpredictable(c, a, b)`: both operands, then one `select`, of their addresses where
+// they are in memory.
+fn selected(cx: &mut Cx, idx: &Index, c: Call, want: Option<TyId>, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let k = arg(cx, idx, c, 0, Some(BOOL))?.val;
+    let a = arg(cx, idx, c, 1, want)?;
+    let b = arg(cx, idx, c, 2, Some(a.ty))?.val;
+    Some(match cx.layout(idx, a.ty).rep {
+        Rep::Memory => read_at(cx, idx, a.ty, select(Rep::Ptr, k, a.val, b), to),
+        Rep::Lanes(_, _) | Rep::Truths(_, _) => cx.refuse(
+            idx,
+            "`select_unpredictable` of vectors, in",
+            cx.here.unit,
+        ),
+        r => {
+            let v = select(r, k, a.val, b);
+            deliver(cx, idx, a.ty, v, to)
+        },
+    })
+}
+
+// `event(e)`: a `Str` or bytes, to the trace.
+pub fn trace(cx: &mut Cx, idx: &Index, e: ExprId, to: To) -> Out with Alloc, Panic, Code, Refuse {
+    let v = expr(cx, idx, e, None, To::Value);
+    if v.ty == NEVER || !live() { return DEAD };
+    if v.ty == STR {
+        runtime(Rt::Event, &[v.val], None)
+    } else {
+        runtime(Rt::EventBytes, &[first(v.val), second(v.val)], None)
+    };
+    unit(cx, idx, to)
+}

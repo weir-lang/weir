@@ -5,14 +5,16 @@ use std::map::{HashMap};
 use std::string::{String};
 use ast::{Program, Item, Use, UseItem, Destr, Abi, Block, StructDecl, DropDecl, EnumDecl};
 use ast::{VariantDecl, HandlerDecl, HandlerAttrs, Clause, EffectDecl, OpDecl, CanonDecl, LimitItem};
+use ast::{BoundExpr};
 use ast::{FnDecl, ExternDecl, ConstDecl, Require, ends_in_fn, Recv, Policy, Dispatch, Foreign};
-use ast::{InlineHint};
-use parse::{Parser, Earlier, Diag, reject, once, comma_list, opt_list};
+use ast::{InlineHint, Evaluable};
+use parse::{Parser, Earlier, Import, Diag, reject, once, comma_list, opt_list};
 use parse_ty::{kind, ty, type_args, type_params, field_param, fn_param, param, param_held};
-use parse_ty::{item_cap_param, cap_param, bound_expr, requires_clause, fact_list};
+use parse_ty::{item_cap_param, cap_param, bound_expr, requires_clause, ensures_clause, fact_list};
 use parse_expr::{block, expr};
 use token::{Sym, Tok, Punct};
 use lex::{str_value};
+use std_names::{PRELUDE, STD_EFFECTS};
 
 // A struct's or enum's `fix`, `affine`, `copy` and `align(N)` attributes, while they parse.
 struct Shape: forget copy {
@@ -22,34 +24,16 @@ struct Shape: forget copy {
     align: Option<u64>,
 }
 
-// The prelude's effects (src/prelude.rs), in its order: the effects every file's may extend.
-pub const PRELUDE: [Str; 20] = [
-    "Panic",
-    "Fatal",
-    "Process",
-    "Throw",
-    "Signal",
-    "Stderr",
-    "Free",
-    "Alloc",
-    "Io",
-    "Spawn",
-    "Reactor",
-    "Sys",
-    "Loopback",
-    "Threads",
-    "Lock",
-    "Retire",
-    "Env",
-    "Exit",
-    "Stdout",
-    "Stdin",
-];
-
-// `PRELUDE` as earlier effects, `Throw` and `Retire` generic.
-fn prelude_effects(out: &mut Buf<Earlier>) with Alloc {
-    for n in &PRELUDE {
-        out.push(Earlier { name: String::from_str(*n), generic: *n == "Throw" || *n == "Retire" })
+// The effects declared before the file's: the prelude's, and those its `use` lines import.
+fn loaded_effects(p: &mut Parser) with Alloc {
+    for e in &PRELUDE {
+        p.effects.push(Earlier { name: String::from_str(e.name), generic: e.generic })
+    };
+    if p.binds.is_empty() { return };
+    for e in &STD_EFFECTS {
+        if imported(&p.binds, e.name) {
+            p.effects.push(Earlier { name: String::from_str(e.name), generic: e.generic })
+        }
     }
 }
 
@@ -79,6 +63,101 @@ fn at_eof(p: &Parser) -> Bool with Panic {
         Tok::Eof => true,
         _ => false,
     }
+}
+
+// An attribute `#[…]` before an item or a handler's clause; where each may stand is its
+// caller's check.
+enum Attr {
+    Test,
+    OnAbort(String),
+    Inline(InlineHint),
+}
+
+// Whether two attributes are of one kind.
+fn same_kind(a: &Attr, b: &Attr) -> Bool {
+    match a {
+        Test => if let Test = b { true } else { false },
+        OnAbort(_) => if let OnAbort(_) = b { true } else { false },
+        Inline(_) => if let Inline(_) = b { true } else { false },
+    }
+}
+
+// An attribute and the byte range it was written at.
+struct AttrAt {
+    attr: Attr,
+    lo: usize,
+    hi: usize,
+}
+
+// The attributes before an item or a clause, each kind at most once (`Parser::attrs`).
+fn attrs(p: &mut Parser) -> Buf<AttrAt> with Alloc, Panic, Diag {
+    let out: Buf<AttrAt> = Buf::new();
+    while p.is_sym(Sym::Hash) {
+        let lo = p.lo();
+        p.bump();
+        p.expect_sym(Sym::LBracket);
+        let attr = if p.eat_kw(b"test") {
+            Test
+        } else if p.eat_kw(b"on_abort") {
+            p.expect_sym(Sym::Assign);
+            OnAbort(p.ident())
+        } else if p.eat_kw(b"inline") {
+            Inline(inline_arg(p))
+        } else {
+            p.expected(
+                "an attribute: `test`, `inline`, `inline(always)`, `inline(never)` or `on_abort = f`",
+            )
+        };
+        p.expect_sym(Sym::RBracket);
+        let hi = p.prev_hi;
+        for a in &out {
+            if same_kind(&a.attr, &attr) {
+                reject(
+                    lo,
+                    hi,
+                    String::from_str(match attr {
+                        Test => "`#[test]` is written twice: remove one",
+                        OnAbort(_) => "`#[on_abort = …]` is written twice: remove one",
+                        Inline(_) => "a second inline hint: an item or clause takes one of `#[inline]`, `#[inline(always)]` and `#[inline(never)]`; keep the one you mean",
+                    }),
+                )
+            }
+        };
+        out.push(AttrAt { attr, lo, hi })
+    };
+    out
+}
+
+// Why hint `h`, before the item at the current token, is in the wrong place, if it is
+// (`misplaced_hint`): a hint marks a function native code compiles, or a clause.
+fn misplaced_hint(p: &Parser, h: InlineHint) -> Option<String> with Alloc, Panic {
+    let at = if p.is_kw(b"pub") { 1usize } else { 0 };
+    if p.is_kw_at(at, b"const") && p.is_kw_at(at + 1, b"fn") { at += 1 };
+    if let Tok::Eof = p.peek_at(at) {
+        return Some(
+            String::from_fmt(
+                f"an inline hint marks the function after it, and none follows: remove `#[{h.name()}]`",
+            ),
+        )
+    };
+    if p.is_kw_at(at, b"extern") {
+        return Some(
+            String::from_fmt(
+                f"an `extern` function takes no inline hint: its body is the interpreter's model, which a linked build replaces with the foreign function, so a hint would hold in one build and not in another; remove `#[{h.name()}]`",
+            ),
+        )
+    };
+    for w in ["effect", "limit", "struct", "enum", "handler", "const", "canon"] {
+        if p.is_kw_at(at, w.as_bytes()) {
+            let article = if w == "effect" || w == "enum" { "an" } else { "a" };
+            return Some(
+                String::from_fmt(
+                    f"an inline hint marks a function or a handler clause, not {article} `{w}` item: remove `#[{h.name()}]`",
+                ),
+            )
+        }
+    };
+    None
 }
 
 fn struct_decl(p: &mut Parser, on_abort: Option<String>) -> StructDecl with Alloc, Panic, Diag {
@@ -273,20 +352,8 @@ fn handler_decl(p: &mut Parser) -> HandlerDecl with Alloc, Panic, Diag {
             if !p.is_sym(Sym::RBrace) { p.expected("`}` (`finally` comes after every clause)") };
             continue
         };
-        let inline: Option<InlineHint> = None;
-        while p.eat_sym(Sym::Hash) {
-            p.expect_sym(Sym::LBracket);
-            if !p.eat_kw(b"inline") {
-                p.fail_str("a handler clause takes no attribute but an inline hint")
-            };
-            if inline.is_some() { p.fail_str("a second inline hint") };
-            inline = Some(inline_arg(p));
-            p.expect_sym(Sym::RBracket)
-        };
-        if inline.is_some() && p.is_kw(b"finally") {
-            p.fail_str("an inline hint marks a handler clause, not a `finally` block")
-        };
-        if !p.is_ident_at(0) { p.expected("a clause, `finally` or `}`") };
+        let inline = clause_hint(p);
+        if p.word().len() == 0 { p.expected("a clause, `finally` or `}`") };
         let kind = kind(p);
         let op = p.ident();
         let params = comma_list(p, Sym::LParen, Sym::RParen, param);
@@ -309,12 +376,49 @@ fn handler_decl(p: &mut Parser) -> HandlerDecl with Alloc, Panic, Diag {
     }
 }
 
+// The inline hint before a clause, the one attribute it takes, if written.
+fn clause_hint(p: &mut Parser) -> Option<InlineHint> with Alloc, Panic, Diag {
+    let hint: Option<InlineHint> = None;
+    for a in attrs(p).into_iter() {
+        let AttrAt { attr, lo, hi } = a;
+        let Inline(h) = attr else {
+            reject(
+                lo,
+                hi,
+                String::from_str(
+                    "a handler clause takes no attribute but an inline hint: `#[inline]`, `#[inline(always)]` or `#[inline(never)]`",
+                ),
+            )
+        };
+        if p.is_kw(b"finally") {
+            reject(
+                lo,
+                hi,
+                String::from_fmt(
+                    f"an inline hint marks a handler clause, not a `finally` block: remove `#[{h.name()}]`",
+                ),
+            )
+        };
+        if p.is_sym(Sym::RBrace) {
+            reject(
+                lo,
+                hi,
+                String::from_fmt(
+                    f"an inline hint marks the clause after it, and none follows: remove `#[{h.name()}]`",
+                ),
+            )
+        };
+        hint = Some(h)
+    };
+    hint
+}
+
 // `use std::m::{A, A::f as g};` lines, before every item: each binds a name to each item it
 // lists. The names are not resolved against std: each item's Core W name is the name it binds.
 fn uses(p: &mut Parser) -> Buf<Use> with Alloc, Panic, Diag {
     let uses: Buf<Use> = Buf::new();
     // Imports do not rewrite names in later `use` lines.
-    let binds: HashMap<String, String> = HashMap::new();
+    let binds: HashMap<String, Import> = HashMap::new();
     while p.is_kw(b"use") {
         let start_lo = p.lo();
         let start_hi = p.hi();
@@ -339,13 +443,15 @@ fn uses(p: &mut Parser) -> Buf<Use> with Alloc, Panic, Diag {
         while !p.eat_sym(Sym::RBrace) {
             let at = p.lo();
             let item: Buf<String> = Buf::new();
+            let raw = p.is_raw();
             item.push(p.ident());
             while p.eat_sym(Sym::Colon) {
                 p.expect_sym(Sym::Colon);
+                raw = p.is_raw();
                 item.push(p.ident())
             };
-            let name = if p.is_kw(b"as") {
-                p.bump();
+            let name = if p.eat_kw(b"as") {
+                raw = p.is_raw();
                 p.ident()
             } else {
                 item.get_ref_checked(item.len() - 1).clone()
@@ -363,8 +469,8 @@ fn uses(p: &mut Parser) -> Buf<Use> with Alloc, Panic, Diag {
                 reject(at, hi, m)
             };
             let core = core_name(&path, &item);
-            binds.insert(name.clone(), core.clone());
-            items.push(UseItem { path: item, name, core });
+            binds.insert(name.clone(), Import { core: core.clone(), raw });
+            items.push(UseItem { path: item, name, raw, core });
             if !p.eat_sym(Sym::Comma) {
                 p.expect_sym(Sym::RBrace);
                 break
@@ -385,8 +491,8 @@ fn bound_by(uses: &Buf<Use>, items: &Buf<UseItem>, name: &String) -> Option<&Buf
 }
 
 // Whether a `use` line binds the item whose Core W name is `core`.
-fn imported(binds: &HashMap<String, String>, core: &String) -> Bool {
-    for b in binds.values() { if *b == *core { return true } };
+fn imported(binds: &HashMap<String, Import>, core: Str) -> Bool {
+    for b in binds.values() { if b.core.eq_str(core) { return true } };
     false
 }
 
@@ -410,43 +516,45 @@ fn core_name(module: &Buf<String>, item: &Buf<String>) -> String with Alloc, Pan
 pub fn program(p: &mut Parser) -> Program with Alloc, Panic, Diag {
     let uses = uses(p);
     let items: Buf<Item> = Buf::new();
-    prelude_effects(&mut p.effects);
+    loaded_effects(p);
     while !at_eof(p) {
         let on_abort: Option<String> = None;
         let test = false;
-        let inline: Option<InlineHint> = None;
-        // Several attributes, each kind once (`Parser::attrs`).
-        while p.eat_sym(Sym::Hash) {
-            p.expect_sym(Sym::LBracket);
-            if p.eat_kw(b"test") {
-                if test { p.fail_str("`#[test]` is written twice: remove one") };
-                test = true
-            } else if p.eat_kw(b"inline") {
-                if inline.is_some() { p.fail_str("a second inline hint") };
-                inline = Some(inline_arg(p))
-            } else if p.eat_kw(b"on_abort") {
-                if on_abort.is_some() {
-                    p.fail_str("`#[on_abort = …]` is written twice: remove one")
-                };
-                p.expect_sym(Sym::Assign);
-                on_abort = Some(p.ident())
-            } else {
-                p.expected(
-                    "an attribute: `test`, `inline`, `inline(always)`, `inline(never)` or `on_abort = f`",
-                )
-            };
-            p.expect_sym(Sym::RBracket)
+        let hint: Option<(InlineHint, usize, usize)> = None;
+        for a in attrs(p).into_iter() {
+            let AttrAt { attr, lo, hi } = a;
+            match attr {
+                Test => {
+                    if !p.is_kw(b"fn") {
+                        p.fail_str("`#[test]` applies only to non-`pub` functions")
+                    };
+                    test = true
+                },
+                OnAbort(g) => {
+                    if !p.is_kw(b"struct") {
+                        p.fail_str("`#[on_abort = …]` applies only to struct declarations")
+                    };
+                    on_abort = Some(g)
+                },
+                Inline(h) => hint = Some((h, lo, hi)),
+            }
         };
-        if test && !p.is_kw(b"fn") { p.fail_str("`#[test]` applies only to non-`pub` functions") };
-        if on_abort.is_some() && !p.is_kw(b"struct") {
-            p.fail_str("`#[on_abort = …]` applies only to struct declarations")
+        let inline: Option<InlineHint> = None;
+        if let Some((h, lo, hi)) = hint {
+            if let Some(msg) = misplaced_hint(p, h) { reject(lo, hi, msg) };
+            inline = Some(h)
         };
         let public = p.eat_kw(b"pub");
+        if public && p.is_sym(Sym::Hash) {
+            p.fail_str("an attribute comes before `pub`, not after it: move it before `pub`")
+        };
+        let marked = p.is_kw(b"const") && p.is_kw_at(1, b"fn");
+        let evaluable = if p.eat(marked) { Evaluable::Declared } else { Evaluable::Implied };
         if public && !p.is_kw(b"fn") && !p.is_kw(b"const") {
             p.fail_str("`pub` applies only to functions and `const`s")
         };
-        if inline.is_some() && !p.is_kw(b"fn") {
-            p.fail_str("an inline hint marks a function or a clause")
+        if p.is_kw(b"bound") {
+            p.fail_str("a limit is declared `limit NAME = …;`: `bound` is its old keyword")
         };
         let w = p.word();
         let item = if w == b"effect" {
@@ -485,7 +593,11 @@ pub fn program(p: &mut Parser) -> Program with Alloc, Panic, Diag {
             KwLimit => Item::Limit(limit_item(p)),
             KwStruct => Item::Struct(struct_decl(p, on_abort)),
             KwEnum => Item::Enum(enum_decl(p)),
-            KwFn => Item::Fn(fn_decl(p, public, test, inline)),
+            KwFn => {
+                let f = fn_decl(p, public, evaluable, test);
+                f.inline = inline;
+                Item::Fn(f)
+            },
             KwExtern => Item::Extern(extern_decl(p)),
             KwHandler => Item::Handler(handler_decl(p)),
             KwCanon => Item::Canon(canon_decl(p)),
@@ -531,11 +643,7 @@ fn effect_decl(p: &mut Parser) -> EffectDecl with Alloc, Panic, Diag {
             let lo = p.lo();
             let hi = p.hi();
             let parent = p.ident();
-            let ok = match find_earlier(&p.effects, &parent) {
-                Some(generic) => !generic && tparams.len() == 0,
-                None => imported(&p.binds, &parent) && tparams.len() == 0,
-            };
-            if !ok {
+            if tparams.len() != 0 || find_earlier(&p.effects, &parent) != Some(false) {
                 reject(
                     lo,
                     hi,
@@ -563,8 +671,9 @@ fn effect_decl(p: &mut Parser) -> EffectDecl with Alloc, Panic, Diag {
             None
         };
         let terminates = p.eat_kw(b"terminates");
+        let ensures = ensures_clause(p);
         p.expect_sym(Sym::Semi);
-        ops.push(OpDecl { kind, name: op, params, ret, row, terminates })
+        ops.push(OpDecl { kind, name: op, params, ret, row, terminates, ensures })
     };
     EffectDecl { name, parents, ops, tparams }
 }
@@ -618,13 +727,15 @@ fn inline_arg(p: &mut Parser) -> InlineHint with Alloc, Panic, Diag {
     } else if p.eat_kw(b"never") {
         InlineHint::Never
     } else {
-        p.fail_str("`inline` takes `always` or `never` in parentheses")
+        p.fail_str(
+            "`inline` takes `always` or `never` in parentheses: write `#[inline]`, `#[inline(always)]` or `#[inline(never)]`",
+        )
     };
     p.expect_sym(Sym::RParen);
     hint
 }
 
-fn fn_decl(p: &mut Parser, public: Bool, test: Bool, inline: Option<InlineHint>) -> FnDecl with
+fn fn_decl(p: &mut Parser, public: Bool, evaluable: Evaluable, test: Bool) -> FnDecl with
     Alloc,
     Panic,
     Diag,
@@ -635,15 +746,42 @@ fn fn_decl(p: &mut Parser, public: Bool, test: Bool, inline: Option<InlineHint>)
     let params = comma_list(p, Sym::LParen, Sym::RParen, fn_param);
     p.expect_sym(Sym::Arrow);
     let ret = ty(p);
-    // A `within` left after a return type ending in a `fn` type would be the function's: the
-    // type is parenthesised for that (`Parser::fn_limit`).
-    if p.is_kw(b"within") && ends_in_fn(&ret) && !after_paren(p) {
-        p.fail_str("parenthesise the return type to give the function a limit")
-    };
-    let limit = if p.eat_kw(b"within") { Some(bound_expr(p)) } else { None };
+    let open = ends_in_fn(&ret) && !after_paren(p);
+    let limit = fn_limit(p, open);
     let requires = requires_clause(p);
+    let ensures = ensures_clause(p);
     let body = block(p);
-    FnDecl { public, test, inline, name, caps, params, ret, limit, requires, body, tparams }
+    FnDecl {
+        public,
+        evaluable,
+        test,
+        inline: None,
+        name,
+        caps,
+        params,
+        ret,
+        limit,
+        requires,
+        ensures,
+        body,
+        tparams,
+    }
+}
+
+// `within B` after a function's return type, if written. One left after a type `open` to a
+// limit, which ends in a `fn` type outside parentheses, is refused: that type's own is written.
+fn fn_limit(p: &mut Parser, open: Bool) -> Option<BoundExpr> with Alloc, Panic, Diag {
+    if p.is_kw(b"with") {
+        p.fail_str("a function's limit is written `within B`: `with B` is its old form")
+    };
+    if !p.is_kw(b"within") { return None };
+    if open {
+        p.fail_str(
+            "this `within` follows a `fn` type whose limit is already written: parenthesise the return type to give the function a limit",
+        )
+    };
+    p.bump();
+    Some(bound_expr(p))
 }
 
 fn extern_decl(p: &mut Parser) -> ExternDecl with Alloc, Panic, Diag {

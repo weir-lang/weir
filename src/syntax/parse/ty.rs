@@ -117,7 +117,7 @@ impl Parser {
     /// empty, `[r;]`), `[T, …]` or nothing unbranded.
     fn owner_ty(&mut self, class: RegionClass) -> PResult<Ty> {
         let branded = self.is_sym(Sym::LBracket)
-            && matches!(self.toks.get(self.pos + 1), Some((Tok::Ident(_), _)))
+            && self.name_at(1)
             && matches!(self.toks.get(self.pos + 2), Some((Tok::Sym(Sym::Semi), _)));
         if !branded {
             let ts = self.opt_list(Sym::LBracket, Sym::RBracket, Self::ty)?;
@@ -174,11 +174,15 @@ impl Parser {
             self.expect_sym(Sym::RParen)?;
             return Ok(t);
         }
-        if !matches!(self.peek(), Tok::Ident(_)) {
+        if !self.name_at(0) {
             return self.expected("type");
         }
         let start = self.span();
+        let raw = self.is_raw();
         let n = self.named(NameRole::Type)?;
+        if raw {
+            return self.named_ty(n);
+        }
         if let Some(it) = IntTy::from_name(&n) {
             return Ok(Ty::Fixed(it));
         }
@@ -294,26 +298,28 @@ impl Parser {
             "Gen" => self.region_ty(Ty::Gen)?,
             "Rc" => self.region_ty(|r, t| Ty::Rc(Count::Plain, r, t))?,
             "Arc" => self.region_ty(|r, t| Ty::Rc(Count::Atomic, r, t))?,
-            _ => {
-                let args = self.type_args_plain()?;
-                let home = self
-                    .is_sym(Sym::LBracket)
-                    .then(|| self.bracketed_name(NameRole::Type))
-                    .transpose()?;
-                Ty::Named(n.into(), home.map(Into::into), args)
-            }
+            _ => self.named_ty(n)?,
         })
+    }
+
+    /// A declared type or a type parameter `n`, after its name: `[<τ̄>] [[r]]`.
+    fn named_ty(&mut self, n: String) -> PResult<Ty> {
+        let args = self.type_args_plain()?;
+        let home = self
+            .is_sym(Sym::LBracket)
+            .then(|| self.bracketed_name(NameRole::Type))
+            .transpose()?;
+        Ok(Ty::Named(n.into(), home.map(Into::into), args))
     }
 
     /// A length written in a type: an integer literal, or a `const`'s name (W-Const clause 3).
     fn len_lit_or_const(&mut self, what: &str) -> PResult<Len> {
-        let len = match self.peek().clone() {
+        let len = match *self.peek() {
             Tok::Int(n) if n >= 0 => Len::Lit(n as u64),
             Tok::IntLit(n, None) => Len::Lit(n),
-            Tok::Ident(c) => {
-                let at = self.toks[self.pos].1;
-                self.record(at, NameRole::Type);
-                Len::Const(c.as_str().into(), None)
+            Tok::Ident(_) | Tok::Raw(_) => {
+                let c = self.named(NameRole::Type)?;
+                return Ok(Len::Const(c.into(), None));
             }
             _ => return self.expected(what),
         };
@@ -603,7 +609,7 @@ impl Parser {
     /// (R-UnusedCap clause 4).
     pub(super) fn item_cap_param(&mut self) -> PResult<CapParam> {
         let reserve = self.is_kw("reserve")
-            && matches!(self.peek_at(1), Tok::Ident(_))
+            && self.name_at(1)
             && matches!(self.peek_at(2), Tok::Sym(Sym::Colon));
         if reserve {
             self.bump();
@@ -657,7 +663,10 @@ impl Parser {
             }
             if a == "inside" {
                 b.inside = self.comma_list(Sym::LParen, Sym::RParen, |p| {
-                    p.ident().map(|n| Inside::of(&n))
+                    Ok(match p.is_raw() {
+                        true => Inside::Name(p.ident()?),
+                        false => Inside::of(&p.ident()?),
+                    })
                 })?;
                 continue;
             }
@@ -752,7 +761,7 @@ impl Parser {
                     });
                 } else if head && sign == Sign::Plus {
                     t.path.push(name);
-                    while self.is_sym(Sym::Dot) && matches!(self.peek_at(1), Tok::Ident(_)) {
+                    while self.is_sym(Sym::Dot) && self.name_at(1) {
                         self.bump();
                         t.path.push(self.named(NameRole::Fact)?);
                     }

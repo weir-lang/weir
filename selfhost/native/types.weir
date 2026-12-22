@@ -1,0 +1,551 @@
+// The backend's types: Core W's, interned, so a type is a `TyId` and equality is of numbers.
+//
+// A declaration's types name its own parameters (`Ty::Param`, `Region::Param`); an instance's
+// environment (`Env`) says what each stands for, and `Types::subst` reads one through the other,
+// once per pair. A region says only which `Free` gives storage back: the heap's, none for an
+// arena's, or that of an allocator one of the instance's own capability parameters is.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::cmp::{Eq, Hash, DeriveEq, DeriveHash};
+use ast::{Count};
+use token::{IntTy, FloatTy};
+use native::intern::{Interned, List, Lists};
+
+pub struct TyId(pub u32): forget copy;
+
+// A struct or enum of the program, by its row in `Index::datas`.
+pub struct DataId(pub u32): forget copy;
+
+// Where storage lives, as far as giving it back goes.
+pub enum Region: forget copy {
+    // The caller's region, `_`, until an instance binds it.
+    Ambient,
+    // The struct's or enum's own region, until its type's home replaces it.
+    Home,
+    // The declaration's `i`th region parameter, until an instance binds it.
+    Param(u32),
+    Heap,
+    // Some arena's: a `free` there does nothing.
+    Arena,
+    // The region of the allocator that is the unit's `i`th capability, until an instance binds it.
+    Cap(u32),
+    // Handler instance `i`'s own. Two installations of one instance share it, so a destroy that
+    // finds both is refused (`native::drop::answering`).
+    Own(u32),
+    // One no capability of the instance frees; destroying a box there is refused.
+    Elsewhere,
+}
+
+pub enum Access: forget copy {
+    Shared,
+    Mut,
+}
+
+// What a construct outside the slice is, in the words its refusal uses.
+pub enum Beyond: forget copy {
+    Suspension,
+    Task,
+    Pool,
+    // An array or vector whose length is no literal and no `const` of one.
+    Length,
+}
+
+// What a tracked arena stores.
+pub enum Stored: forget copy {
+    // The types its type writes.
+    Written(List<TyId>),
+    // What the code that made it put in it: a row of `native::tracked::Owners`.
+    Here(u32),
+}
+
+impl Eq for Stored = DeriveEq;
+impl Hash for Stored = DeriveHash;
+
+pub enum Ty: forget copy {
+    Unit,
+    Int,
+    Bool,
+    Char,
+    Str,
+    Never,
+    Fixed(IntTy),
+    Float(FloatTy),
+    // A struct or enum in its home, at its type arguments.
+    Named(DataId, Region, List<TyId>),
+    Boxed(Region, TyId),
+    // `Rc` or `Arc`.
+    Counted(Count, Region, TyId),
+    // `Box[r] dyn f`, `f` a `Sig`.
+    Dyn(Region, TyId),
+    // A boxed closure's signature: whether a call may write its captures, its capabilities, each
+    // a `Needs`, its parameters and its result.
+    Sig(Access, List<TyId>, List<TyId>, TyId),
+    // A capability of a `Sig`: its effect's number, the region it serves and the arguments.
+    Needs(u32, Region, List<TyId>),
+    // A borrow; of a `Slice`, a view.
+    Borrow(Access, TyId),
+    Ptr(Region, TyId),
+    // `Ref[r] T`.
+    InRegion(Region, TyId),
+    Slice(TyId),
+    Array(u64, TyId),
+    // Lanes of a fixed-width type, and one truth per lane.
+    Simd(u32, TyId),
+    Mask(u32, TyId),
+    Mem(Region),
+    Arena,
+    Tracked(Stored),
+    Fd,
+    // A callback's parameters and result: enough to infer from, since which literal it is and
+    // what its capabilities are belong to the instance (native::insts).
+    Fn(List<TyId>, TyId),
+    Param(u32),
+    // An atomic cell, held as what is in it, and a lock's word with what it guards.
+    Atomic(TyId),
+    Mutex(TyId),
+    // Declared, but refused wherever a value of it is laid out.
+    Beyond(Beyond),
+}
+
+impl Eq for TyId = DeriveEq;
+impl Hash for TyId = DeriveHash;
+impl Eq for DataId = DeriveEq;
+impl Hash for DataId = DeriveHash;
+impl Eq for Region = DeriveEq;
+impl Hash for Region = DeriveHash;
+impl Eq for Access = DeriveEq;
+impl Hash for Access = DeriveHash;
+impl Eq for Beyond = DeriveEq;
+impl Hash for Beyond = DeriveHash;
+impl Eq for Ty = DeriveEq;
+impl Hash for Ty = DeriveHash;
+
+// The types every program has, at the numbers `Types::new` gives them.
+pub const UNIT: TyId = TyId(0);
+pub const INT: TyId = TyId(1);
+pub const BOOL: TyId = TyId(2);
+pub const CHAR: TyId = TyId(3);
+pub const STR: TyId = TyId(4);
+pub const NEVER: TyId = TyId(5);
+pub const U8: TyId = TyId(6);
+pub const U32: TyId = TyId(7);
+pub const U64: TyId = TyId(8);
+pub const USIZE: TyId = TyId(9);
+// A `&Slice u8`.
+pub const BYTES: TyId = TyId(11);
+
+pub const NO_TYS: List<TyId> = List(0);
+
+// What a declaration's parameters stand for in one instance of it.
+pub struct Env: forget copy {
+    pub types: List<TyId>,
+    pub regions: List<Region>,
+    // The regions of the allocators among its capabilities, by their numbers.
+    pub caps: List<Region>,
+    pub ambient: Region,
+    pub home: Region,
+}
+
+pub struct EnvId(pub u32): forget copy;
+
+// `main`'s environment: no parameters, everything on the heap.
+pub const ROOT: EnvId = EnvId(0);
+// No instance's: a type read through it keeps its parameters and has every region the heap.
+const BARE: EnvId = EnvId(1);
+
+struct Read: forget copy {
+    ty: TyId,
+    env: EnvId,
+}
+
+impl Eq for Env = DeriveEq;
+impl Hash for Env = DeriveHash;
+impl Eq for EnvId = DeriveEq;
+impl Hash for EnvId = DeriveHash;
+impl Eq for Read = DeriveEq;
+impl Hash for Read = DeriveHash;
+
+pub struct Types {
+    rows: Interned<Ty>,
+    lists: Lists<TyId>,
+    regions: Lists<Region>,
+    envs: Interned<Env>,
+    // `subst`'s answers.
+    read: HashMap<Read, TyId>,
+}
+
+impl Types {
+    pub fn new() -> Types with Alloc, Panic {
+        let t = Types {
+            rows: Interned::new(),
+            lists: Lists::new(),
+            regions: Lists::new(),
+            envs: Interned::new(),
+            read: HashMap::new(),
+        };
+        let slice = TyId(10);
+        for (ty, id) in [
+            (Ty::Unit, UNIT),
+            (Ty::Int, INT),
+            (Ty::Bool, BOOL),
+            (Ty::Char, CHAR),
+            (Ty::Str, STR),
+            (Ty::Never, NEVER),
+            (Ty::Fixed(IntTy::U8), U8),
+            (Ty::Fixed(IntTy::U32), U32),
+            (Ty::Fixed(IntTy::U64), U64),
+            (Ty::Fixed(IntTy::Usize), USIZE),
+            (Ty::Slice(U8), slice),
+            (Ty::Borrow(Access::Shared, slice), BYTES),
+        ] { if t.of(ty) != id { Panic.panic("a well-known type is not where its number says") } };
+        t.env(Env {
+            types: NO_TYS,
+            regions: List(0),
+            caps: List(0),
+            ambient: Region::Heap,
+            home: Region::Heap,
+        });
+        let no_ones = Region::Param(4294967295);
+        t.env(Env {
+            types: NO_TYS,
+            regions: List(0),
+            caps: List(0),
+            ambient: no_ones,
+            home: no_ones,
+        });
+        t
+    }
+
+    pub fn of(&mut self, t: Ty) -> TyId with Alloc, Panic {
+        TyId(self.rows.id(t))
+    }
+
+    pub fn get(&self, t: TyId) -> Ty with Panic {
+        self.rows.row(t.0)
+    }
+
+    pub fn list(&mut self, ts: &[TyId]) -> List<TyId> with Alloc, Panic {
+        self.lists.list(ts)
+    }
+
+    pub fn tys(&self, l: List<TyId>) -> &[TyId] with Panic {
+        self.lists.get(l)
+    }
+
+    pub fn region_list(&mut self, rs: &[Region]) -> List<Region> with Alloc, Panic {
+        self.regions.list(rs)
+    }
+
+    pub fn env(&mut self, e: Env) -> EnvId with Alloc, Panic {
+        EnvId(self.envs.id(e))
+    }
+
+    pub fn regions_of(&self, l: List<Region>) -> &[Region] with Panic {
+        self.regions.get(l)
+    }
+
+    pub fn env_of(&self, e: EnvId) -> Env with Panic {
+        self.envs.row(e.0)
+    }
+
+    // `r` as `env` reads it.
+    pub fn region(&self, r: Region, env: EnvId) -> Region with Panic {
+        if env == BARE { return Region::Heap };
+        let e = self.env_of(env);
+        match r {
+            Region::Ambient => e.ambient,
+            Region::Home => e.home,
+            Region::Param(i) => self.regions.get(e.regions)[usize::from(i)],
+            Region::Cap(i) => {
+                let caps = self.regions.get(e.caps);
+                if usize::from(i) < caps.len() { caps[usize::from(i)] } else { Region::Elsewhere }
+            },
+            Region::Heap | Region::Arena | Region::Own(_) | Region::Elsewhere => r,
+        }
+    }
+
+    // `t` with its parameters as `env` binds them.
+    pub fn subst(&mut self, t: TyId, env: EnvId) -> TyId with Alloc, Panic {
+        let key = Read { ty: t, env };
+        if let Some(&s) = self.read.get(&key) { return s };
+        let s = match self.get(t) {
+            Ty::Param(_) if env == BARE => t,
+            Ty::Param(i) => self.tys(self.env_of(env).types)[usize::from(i)],
+            Ty::Named(d, r, ts) => {
+                let home = self.region(r, env);
+                let args = self.subst_list(ts, env);
+                self.of(Ty::Named(d, home, args))
+            },
+            Ty::Boxed(r, u) => {
+                let v = self.subst(u, env);
+                self.of(Ty::Boxed(self.region(r, env), v))
+            },
+            Ty::Counted(k, r, u) => {
+                let v = self.subst(u, env);
+                self.of(Ty::Counted(k, self.region(r, env), v))
+            },
+            Ty::Dyn(r, u) => {
+                let v = self.subst(u, env);
+                self.of(Ty::Dyn(self.region(r, env), v))
+            },
+            Ty::Sig(a, cs, ps, u) => {
+                let caps = self.subst_list(cs, env);
+                let params = self.subst_list(ps, env);
+                let v = self.subst(u, env);
+                self.of(Ty::Sig(a, caps, params, v))
+            },
+            Ty::Needs(e, r, ts) => {
+                let args = self.subst_list(ts, env);
+                self.of(Ty::Needs(e, self.region(r, env), args))
+            },
+            Ty::Borrow(a, u) => {
+                let v = self.subst(u, env);
+                self.of(Ty::Borrow(a, v))
+            },
+            Ty::Ptr(r, u) => {
+                let v = self.subst(u, env);
+                self.of(Ty::Ptr(self.region(r, env), v))
+            },
+            Ty::InRegion(r, u) => {
+                let v = self.subst(u, env);
+                self.of(Ty::InRegion(self.region(r, env), v))
+            },
+            Ty::Slice(u) => {
+                let v = self.subst(u, env);
+                self.of(Ty::Slice(v))
+            },
+            Ty::Array(n, u) => {
+                let v = self.subst(u, env);
+                self.of(Ty::Array(n, v))
+            },
+            Ty::Atomic(u) => {
+                let v = self.subst(u, env);
+                self.of(Ty::Atomic(v))
+            },
+            Ty::Mutex(u) => {
+                let v = self.subst(u, env);
+                self.of(Ty::Mutex(v))
+            },
+            Ty::Mem(r) => self.of(Ty::Mem(self.region(r, env))),
+            Ty::Tracked(Stored::Written(ts)) => {
+                // What it stores is at home in it.
+                let e = self.env_of(env);
+                e.ambient = Region::Arena;
+                let e = if env == BARE { env } else { self.env(e) };
+                let ts = self.subst_list(ts, e);
+                self.of(Ty::Tracked(Stored::Written(ts)))
+            },
+            Ty::Tracked(Stored::Here(_)) => t,
+            Ty::Fn(ps, u) => {
+                let args = self.subst_list(ps, env);
+                let v = self.subst(u, env);
+                self.of(Ty::Fn(args, v))
+            },
+            Ty::Unit
+            | Ty::Int
+            | Ty::Bool
+            | Ty::Char
+            | Ty::Str
+            | Ty::Never
+            | Ty::Fixed(_)
+            | Ty::Float(_) => t,
+            Ty::Simd(_, _) | Ty::Mask(_, _) | Ty::Arena | Ty::Fd | Ty::Beyond(_) => t,
+        };
+        self.read.insert(key, s);
+        s
+    }
+
+    // `t` with its regions forgotten: two types are one up to regions when theirs are.
+    pub fn bare(&mut self, t: TyId) -> TyId with Alloc, Panic {
+        self.subst(t, BARE)
+    }
+
+    pub fn bare_list(&mut self, l: List<TyId>) -> List<TyId> with Alloc, Panic {
+        self.subst_list(l, BARE)
+    }
+
+    // Whether `t` names an arena, or a region nothing here says: another's is written the same.
+    pub fn in_arena(&self, t: TyId) -> Bool with Panic {
+        match self.get(t) {
+            Ty::Named(_, r, ts) => {
+                if vague(r) { return true };
+                for u in self.tys(ts) { if self.in_arena(*u) { return true } };
+                false
+            },
+            Ty::Boxed(r, u) | Ty::Ptr(r, u) | Ty::InRegion(r, u) | Ty::Counted(_, r, u) => {
+                vague(r) || self.in_arena(u)
+            },
+            Ty::Mem(r) => vague(r),
+            Ty::Borrow(_, u) | Ty::Slice(u) | Ty::Array(_, u) => self.in_arena(u),
+            Ty::Atomic(u) | Ty::Mutex(u) => self.in_arena(u),
+            _ => false,
+        }
+    }
+
+    pub fn subst_list(&mut self, l: List<TyId>, env: EnvId) -> List<TyId> with Alloc, Panic {
+        let out: Buf<TyId> = Buf::new();
+        for i in 0..self.tys(l).len() {
+            let t = self.tys(l)[i];
+            out.push(self.subst(t, env))
+        }
+        self.list(&out[..])
+    }
+
+    // What a borrow, box, pointer or region reference points at.
+    pub fn pointee(&self, t: TyId) -> Option<TyId> with Panic {
+        match self.get(t) {
+            Ty::Boxed(_, u) | Ty::Borrow(_, u) | Ty::Ptr(_, u) | Ty::InRegion(_, u) => Some(u),
+            Ty::Counted(_, _, u) => Some(u),
+            _ => None,
+        }
+    }
+
+    // The element type of a view, a borrow of a `Slice`.
+    pub fn view_of(&self, t: TyId) -> Option<TyId> with Panic {
+        let Ty::Borrow(_, u) = self.get(t) else { return None };
+        let Ty::Slice(e) = self.get(u) else { return None };
+        Some(e)
+    }
+}
+
+fn vague(r: Region) -> Bool {
+    r == Region::Arena || r == Region::Elsewhere
+}
+
+fn open(r: Option<Region>) -> Bool {
+    r.is_none() || r == Some(Region::Elsewhere)
+}
+
+// What a call's arguments say a declaration's parameters are.
+pub struct Binds {
+    pub types: Buf<Option<TyId>>,
+    pub regions: Buf<Option<Region>>,
+    pub caps: Buf<Region>,
+    pub ambient: Option<Region>,
+    // The home of a literal, as its fields say it.
+    pub home: Option<Region>,
+}
+
+impl Binds {
+    pub fn new(types: usize, regions: usize) -> Binds with Alloc {
+        let b = Binds {
+            types: Buf::new(),
+            regions: Buf::new(),
+            caps: Buf::new(),
+            ambient: None,
+            home: None,
+        };
+        for _ in 0..types { b.types.push(None) };
+        for _ in 0..regions { b.regions.push(None) };
+        b
+    }
+
+    // Binds region `p` of the declaration to `a`, unless an earlier argument bound it to a region
+    // known.
+    pub fn region(&mut self, p: Region, a: Region) with Panic {
+        match p {
+            Region::Ambient => { if open(self.ambient) { self.ambient = Some(a) } },
+            Region::Home => { if open(self.home) { self.home = Some(a) } },
+            Region::Param(i) => {
+                let i = usize::from(i);
+                if open(self.regions[i]) { self.regions[i] = Some(a) }
+            },
+            _ => (),
+        }
+    }
+
+    // Matches the declaration's type `p` against the argument's `a`, binding what `p` leaves
+    // open: whether they have one shape. A literal's type and a `!` match anything.
+    pub fn ty(&mut self, ts: &Types, p: TyId, a: TyId) -> Bool with Panic {
+        if p == a || a == NEVER { return true };
+        match ts.get(p) {
+            Ty::Param(i) => {
+                let i = usize::from(i);
+                match self.types[i] {
+                    Some(t) => return self.ty(ts, t, a),
+                    None => self.types[i] = Some(a),
+                };
+                true
+            },
+            Ty::Named(d, r, ps) => {
+                let Ty::Named(e, s, xs) = ts.get(a) else { return false };
+                if d != e { return false };
+                self.region(r, s);
+                self.list(ts, ps, xs)
+            },
+            Ty::Boxed(r, u) => {
+                let Ty::Boxed(s, v) = ts.get(a) else { return false };
+                self.region(r, s);
+                self.ty(ts, u, v)
+            },
+            Ty::Counted(k, r, u) => {
+                let Ty::Counted(j, s, v) = ts.get(a) else { return false };
+                self.region(r, s);
+                j == k && self.ty(ts, u, v)
+            },
+            Ty::Dyn(r, u) => {
+                let Ty::Dyn(s, v) = ts.get(a) else { return false };
+                self.region(r, s);
+                self.ty(ts, u, v)
+            },
+            Ty::Sig(k, cs, ps, u) => {
+                let Ty::Sig(j, ds, xs, v) = ts.get(a) else { return false };
+                j == k && self.list(ts, cs, ds) && self.list(ts, ps, xs) && self.ty(ts, u, v)
+            },
+            Ty::Needs(e, r, ps) => {
+                let Ty::Needs(f, s, xs) = ts.get(a) else { return false };
+                self.region(r, s);
+                e == f && self.list(ts, ps, xs)
+            },
+            Ty::Ptr(r, u) => {
+                let Ty::Ptr(s, v) = ts.get(a) else { return false };
+                self.region(r, s);
+                self.ty(ts, u, v)
+            },
+            Ty::InRegion(r, u) => {
+                let Ty::InRegion(s, v) = ts.get(a) else { return false };
+                self.region(r, s);
+                self.ty(ts, u, v)
+            },
+            Ty::Mem(r) => {
+                let Ty::Mem(s) = ts.get(a) else { return false };
+                self.region(r, s);
+                true
+            },
+            // An `&mut` serves where an `&` is asked.
+            Ty::Borrow(_, u) => {
+                let Ty::Borrow(_, v) = ts.get(a) else { return false };
+                self.ty(ts, u, v)
+            },
+            Ty::Slice(u) => {
+                let Ty::Slice(v) = ts.get(a) else { return false };
+                self.ty(ts, u, v)
+            },
+            Ty::Atomic(u) => {
+                let Ty::Atomic(v) = ts.get(a) else { return false };
+                self.ty(ts, u, v)
+            },
+            Ty::Mutex(u) => {
+                let Ty::Mutex(v) = ts.get(a) else { return false };
+                self.ty(ts, u, v)
+            },
+            Ty::Array(n, u) => {
+                let Ty::Array(m, v) = ts.get(a) else { return false };
+                n == m && self.ty(ts, u, v)
+            },
+            Ty::Fn(ps, u) => {
+                let Ty::Fn(xs, v) = ts.get(a) else { return false };
+                self.list(ts, ps, xs) && self.ty(ts, u, v)
+            },
+            _ => false,
+        }
+    }
+
+    // Matches each of `ps` against the same place of `xs`.
+    pub fn list(&mut self, ts: &Types, ps: List<TyId>, xs: List<TyId>) -> Bool with Panic {
+        let (ps, xs) = (ts.tys(ps), ts.tys(xs));
+        if ps.len() != xs.len() { return false };
+        for p in ps, x in xs { if !self.ty(ts, *p, *x) { return false } };
+        true
+    }
+}

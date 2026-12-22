@@ -114,6 +114,7 @@ fn subject(prog: &Program, doc: &DocEntry, line0: u32, col0: u32) -> Result<Subj
         ));
     }
     let (sm, nav) = (an.sources(), an.nav());
+    let name = |s: Span| sm.slice(s).map(syntax::plain_name);
     let lines = Lines::new(&doc.text);
     let offset = (lines.lsp_offset(line0, col0)).map(|o| lines.past_quote(o));
     let word = offset.map_or("", |o| word_at(&doc.text, o));
@@ -132,7 +133,7 @@ fn subject(prog: &Program, doc: &DocEntry, line0: u32, col0: u32) -> Result<Subj
         ));
     };
     // A use recorded where the name is not written (a `for` loop uses its iterator's `next`).
-    let Some(old) = sm.slice(declared).filter(|old| sm.slice(at) == Some(old)) else {
+    let Some(old) = name(declared).filter(|old| name(at) == Some(old)) else {
         return Err(nothing());
     };
     let path = sm.name(declared.file);
@@ -146,7 +147,7 @@ fn subject(prog: &Program, doc: &DocEntry, line0: u32, col0: u32) -> Result<Subj
         ));
     }
     let occurrences: Vec<Span> = std::iter::once(declared).chain(nav.uses(target)).collect();
-    if let Some(unwritten) = occurrences.iter().find(|s| sm.slice(**s) != Some(old)) {
+    if let Some(unwritten) = occurrences.iter().find(|s| name(**s) != Some(old)) {
         let (file, at, _) = sm.range(*unwritten);
         return Err(format!(
             "`{old}` is also named on line {} of {} by a form that does not write it, which a rename cannot rewrite",
@@ -186,9 +187,15 @@ pub(super) fn prepare(
 }
 
 /// Why `new` cannot name anything in a surface file (reference.md §1.2) or a Core W one, whose
-/// names may hold `__`.
+/// names may hold `__` and be raw: every occurrence is then written as `new` is, `r#name` or
+/// `name`.
 fn invalid_name(new: &str, surface: bool) -> Option<String> {
-    let b = new.as_bytes();
+    let name = if surface {
+        new
+    } else {
+        syntax::plain_name(new)
+    };
+    let b = name.as_bytes();
     if !b.first().is_some_and(|c| syntax::word_start(*c)) || syntax::word_end(b, 0) != b.len() {
         return Some(format!(
             "`{new}` is not an identifier: a name is ASCII letters, digits and `_`, and starts with no digit"

@@ -1,23 +1,93 @@
 //! Core W printer: renders an AST as source that parses back to the same tree (modulo spans
-//! and ids), in one canonical layout: 4-space indent, one statement per line.
+//! and ids), in one canonical layout: 4-space indent, one statement per line. Messages and
+//! interfaces quote parts of a tree through it too, each name spelled plainly there.
 
 use std::collections::HashMap;
 use std::fmt::{self, Write};
+use std::ops::{Deref, DerefMut};
 
 use crate::syntax::{
     Align, BinOp, Block, BoundDecl, CanonDecl, CapArg, CapParam, Clause, ConstDecl, ConstValue,
     Destr, Dispatch, EffectDecl, Ensure, EnumDecl, Expr, ExprKind, ExternDecl, FieldClause,
     FieldInit, FileId, FnDecl, Frozen, Guard, HandlerDecl, InlineHint, ItemRef, LimitItem,
-    LoopDomain, MatchMode, Mutability, NewInit, OpDecl, Param, ParamSort, Policy, Program, Recv,
-    ReflectQuery, Require, Span, Stmt, StructDecl, Ty, TypeBoundDecl, TypeParam, char_literal,
-    number_end, sigil_name_end, string_end, word_end, word_start,
+    LoopDomain, MatchMode, Mutability, Name, Names, NewInit, OpDecl, Param, ParamSort, Policy,
+    Program, RAW, Recv, ReflectQuery, Require, Span, Stmt, StructDecl, Ty, TypeBoundDecl,
+    TypeParam, UseItem, char_literal, emit, number_end, raw_name_start, separate_comparisons,
+    sigil_name_end, string_end, word_end, word_start,
 };
 
 const INDENT: &str = "    ";
 /// A block with no statements prints on one line when its tail does and is at most this long.
 const INLINE_MAX: usize = 60;
 
-fn item(out: &mut String, i: ItemRef) {
+/// The text being printed.
+struct Out {
+    text: String,
+    /// Whether it is source: a name its position would read as something else is written raw,
+    /// `r#name`. Else it is a quotation, every name plain.
+    source: bool,
+    /// The `comptime` binders around the expression being printed, whose `.name` and `.index`
+    /// are queries.
+    comptime: Vec<String>,
+}
+
+impl Out {
+    fn new(source: bool) -> Out {
+        Out {
+            text: String::new(),
+            source,
+            comptime: Vec::new(),
+        }
+    }
+
+    fn put(&mut self, x: impl fmt::Display) {
+        _ = match self.source {
+            true => write!(self.text, "{x:#}"),
+            false => write!(self.text, "{x}"),
+        };
+    }
+
+    /// Writes the text from byte `start` on raw when it starts with the name `word`, which its
+    /// place would take.
+    fn raw_from(&mut self, start: usize, word: &str) {
+        if self.source && starts_with_word(&self.text[start..], word) {
+            self.text.insert_str(start, RAW);
+        }
+    }
+
+    /// Runs `f` with `binder` a `comptime` binder in scope.
+    fn binding(&mut self, binder: &str, f: impl FnOnce(&mut Out)) {
+        self.comptime.push(binder.to_string());
+        f(self);
+        self.comptime.pop();
+    }
+}
+
+impl Deref for Out {
+    type Target = String;
+    fn deref(&self) -> &String {
+        &self.text
+    }
+}
+
+impl DerefMut for Out {
+    fn deref_mut(&mut self) -> &mut String {
+        &mut self.text
+    }
+}
+
+/// Writes each value in turn, as `Out::put`.
+macro_rules! put {
+    ($out:expr; $($x:expr),+ $(,)?) => {{ $($out.put(&$x);)+ }};
+}
+
+fn starts_with_word(text: &str, word: &str) -> bool {
+    text.strip_prefix(word)
+        .is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+fn item(out: &mut Out, i: ItemRef) {
+    let start = out.len();
     match i {
         ItemRef::Effect(e) => effect(out, e),
         ItemRef::Limit(b) => limit_item(out, b),
@@ -28,6 +98,9 @@ fn item(out: &mut String, i: ItemRef) {
         ItemRef::Handler(h) => handler(out, h),
         ItemRef::Const(c) => const_decl(out, c),
         ItemRef::Canon(c) => canon_decl(out, c),
+    }
+    if out.source {
+        separate_comparisons(out, start);
     }
 }
 
@@ -94,7 +167,7 @@ fn collect_items(prog: &Program, mut keep: impl FnMut(FileId) -> bool) -> Vec<It
     items
 }
 
-fn print_items(items: &[ItemRef<'_>], out: &mut String) {
+fn print_items(items: &[ItemRef<'_>], out: &mut Out) {
     for (i, &it) in items.iter().enumerate() {
         if i > 0 {
             out.push('\n');
@@ -124,28 +197,43 @@ pub fn program(prog: &Program) -> String {
     }
     let mut out = String::new();
     for u in &prog.uses {
+        let path = |p: &[String]| {
+            let names: Vec<String> = p.iter().map(|n| format!("{:#}", Name::plain(n))).collect();
+            names.join("::")
+        };
         let items: Vec<String> = (u.items.iter())
-            .map(|i| match i.path.last() {
-                Some(last) if *last == i.name => i.path.join("::"),
-                _ => format!("{} as {}", i.path.join("::"), i.name),
+            .map(|i| match i.path.split_last() {
+                Some((last, [])) if *last == i.name => binding_text(i),
+                Some((last, init)) if *last == i.name => {
+                    format!("{}::{}", path(init), binding_text(i))
+                }
+                _ => format!("{} as {}", path(&i.path), binding_text(i)),
             })
             .collect();
-        _ = writeln!(out, "use {}::{{{}}};", u.path.join("::"), items.join(", "));
+        _ = writeln!(out, "use {}::{{{}}};", path(&u.path), items.join(", "));
     }
     out.push('\n');
     // The file's items hold each import's Core W name; the text names it as the `use` binds.
-    let bound: HashMap<&str, &str> = (prog.uses.iter().flat_map(|u| &u.items))
-        .map(|i| (i.core.as_str(), i.name.as_str()))
+    let bound: HashMap<&str, String> = (prog.uses.iter().flat_map(|u| &u.items))
+        .map(|i| (i.core.as_str(), binding_text(i)))
         .collect();
     rename_words(&items_where(prog, |f| f == FileId::USER), &bound, &mut out);
     out
+}
+
+/// The name a `use` binds, as its line and each use of it write it.
+fn binding_text(i: &UseItem) -> String {
+    match i.raw {
+        true => format!("{RAW}{}", i.name),
+        false => i.name.clone(),
+    }
 }
 
 /// `text`, canonical Core W, appended to `out` with each identifier `bound` maps renamed. A
 /// literal (string, byte string, character, number with its suffix), a label and a hole are
 /// copied as written: the lexer's scanners find where each ends, so no text inside one is read
 /// as a name.
-fn rename_words(text: &str, bound: &HashMap<&str, &str>, out: &mut String) {
+fn rename_words(text: &str, bound: &HashMap<&str, String>, out: &mut String) {
     let b = text.as_bytes();
     let (mut copied, mut i) = (0, 0);
     while i < b.len() {
@@ -154,8 +242,9 @@ fn rename_words(text: &str, bound: &HashMap<&str, &str>, out: &mut String) {
             let open = i + usize::from(c == b'b');
             string_end(b, open).map_or(b.len(), |close| close + 1)
         } else if word_start(c) {
-            let end = word_end(b, i);
-            if let Some(name) = bound.get(&text[i..end]) {
+            let name = raw_name_start(b, i).unwrap_or(i);
+            let end = word_end(b, name);
+            if let Some(name) = bound.get(&text[name..end]) {
                 out.push_str(&text[copied..i]);
                 out.push_str(name);
                 copied = end;
@@ -191,24 +280,34 @@ pub fn prelude(prog: &Program) -> String {
 
 fn items_where(prog: &Program, keep: impl FnMut(FileId) -> bool) -> String {
     let items = collect_items(prog, keep);
-    let mut out = String::new();
+    let mut out = Out::new(true);
     print_items(&items, &mut out);
-    out
+    out.text
 }
 
 /// One item as canonical Core W: its text in `program`, so equal for two items that differ only
 /// in layout, comments and spans.
 pub fn item_text(i: ItemRef) -> String {
-    let mut out = String::new();
+    let mut out = Out::new(true);
     item(&mut out, i);
-    out
+    out.text
 }
 
-/// `item_text` without its inline hints: what the checker and the interpreter read of it. A
-/// hint prints as a line of its own, and no other line is one (a string literal's newline
-/// prints as `\n`).
+/// One item as a message quotes it: `item_text` with every name plain, for a reader of its words.
+pub fn item_quoted(i: ItemRef) -> String {
+    let mut out = Out::new(false);
+    item(&mut out, i);
+    out.text
+}
+
+/// `item_text` without its inline hints: what the checker and the interpreter read of it.
 pub fn item_text_unhinted(i: ItemRef) -> String {
-    let text = item_text(i);
+    unhinted(item_text(i))
+}
+
+/// An item's text without its inline hints: a hint prints as a line of its own, and no other
+/// line is one (a string literal's newline prints as `\n`).
+pub fn unhinted(text: String) -> String {
     let hint = |l: &str| {
         let l = l.trim();
         InlineHint::ALL.iter().any(|h| {
@@ -223,44 +322,42 @@ pub fn item_text_unhinted(i: ItemRef) -> String {
     text.split_inclusive('\n').filter(|l| !hint(l)).collect()
 }
 
-/// An entry fact as `requires` writes it (`i + 1 <= v.len`).
+/// An entry fact as a message or an interface quotes it (`i + 1 <= v.len`).
 pub fn require_text(r: &Require) -> String {
-    let mut out = String::new();
+    let mut out = Out::new(false);
     require(&mut out, r);
-    out
+    out.text
 }
 
-/// A result fact as `ensures` writes it (`Ok(n) => n <= b.len`).
+/// A result fact as a message or an interface quotes it (`Ok(n) => n <= b.len`).
 pub fn ensure_text(e: &Ensure) -> String {
-    let mut out = String::new();
-    if let Some(g) = &e.guard {
-        _ = write!(out, "{}({}) => ", g.variant, g.binder);
-    }
-    require(&mut out, &e.fact);
-    out
+    let mut out = Out::new(false);
+    ensure(&mut out, e);
+    out.text
 }
 
-/// `e` as a full expression (the operand of `let x = …`), its blocks indented from column 0.
+/// `e` as a message quotes it: a full expression (the operand of `let x = …`), its blocks
+/// indented from column 0.
 pub fn expr(e: &Expr) -> String {
-    let mut out = String::new();
+    let mut out = Out::new(false);
     expr_at(&mut out, e, 0, Prec::Guard);
-    out
+    out.text
 }
 
-/// `<T: bounds, …>`, or empty when `tps` is empty.
+/// `<T: bounds, …>` as an interface quotes it, or empty when `tps` is empty.
 pub fn tparams(tps: &[TypeParam]) -> String {
-    let mut out = String::new();
+    let mut out = Out::new(false);
     type_params(&mut out, tps);
-    out
+    out.text
 }
 
 // ---------------------------------------------------------------- items
 
-fn limit_item(out: &mut String, b: &LimitItem) {
-    _ = write!(out, "limit {} = {};", b.name, b.expr);
+fn limit_item(out: &mut Out, b: &LimitItem) {
+    put!(out; "limit ", Name::bound(&b.name), " = ", b.expr, ";");
 }
 
-fn effect(out: &mut String, e: &EffectDecl) {
+fn effect(out: &mut Out, e: &EffectDecl) {
     effect_head(out, e, None);
     let own = e.own_ops();
     for o in own {
@@ -275,7 +372,7 @@ fn effect(out: &mut String, e: &EffectDecl) {
 /// every op a capability of `e` has, with its kind and signature, and its surface `default`
 /// (surface.md §3), which Core W has no form for. The LSP's hover on an effect's name shows it.
 pub fn effect_decl(e: &EffectDecl, default: Option<&BoundDecl>) -> String {
-    let mut out = String::new();
+    let mut out = Out::new(false);
     effect_head(&mut out, e, default);
     let from = (e.parents.iter()).flat_map(|p| std::iter::repeat_n(Some(&p.name), p.ops));
     for (o, p) in e.ops.iter().zip(from.chain(std::iter::repeat(None))) {
@@ -286,54 +383,52 @@ pub fn effect_decl(e: &EffectDecl, default: Option<&BoundDecl>) -> String {
         }
     }
     close_brace(&mut out, !e.ops.is_empty());
-    out
+    out.text
 }
 
 /// `effect E<…> : P + Q [default …] {`.
-fn effect_head(out: &mut String, e: &EffectDecl, default: Option<&BoundDecl>) {
-    _ = write!(out, "effect {}", e.name);
+fn effect_head(out: &mut Out, e: &EffectDecl, default: Option<&BoundDecl>) {
+    put!(out; "effect ", Name::plain(&e.name));
     type_params(out, &e.tparams);
     for (i, p) in e.parents.iter().enumerate() {
-        _ = write!(out, "{}{}", if i == 0 { " : " } else { " + " }, p.name);
+        put!(out; if i == 0 { " : " } else { " + " }, Name::plain(&p.name));
     }
     if let Some(d) = default {
-        out.push_str(" default");
-        _ = write!(out, "{d}");
+        put!(out; " default", d);
     }
     out.push_str(" {");
 }
 
-fn op(out: &mut String, op: &OpDecl) {
-    _ = write!(out, "{} op {}", op.kind, op.name);
+fn op(out: &mut Out, op: &OpDecl) {
+    put!(out; op.kind, " op ", Name::plain(&op.name));
     params(out, &op.params);
-    out.push_str(" -> ");
-    _ = write!(out, "{}", op.ret);
+    put!(out; " -> ", op.ret);
     if let Some(row) = &op.row {
         out.push_str(" row ");
-        list(out, "{", row, "}", |out, (c, _)| out.push_str(c));
+        list(out, "{", row, "}", |out, (c, _)| out.put(Name::plain(c)));
     }
     if op.terminates {
         out.push_str(" terminates");
     }
-    fact_clause(out, "ensures", op.ensures.iter().map(ensure_text));
+    fact_clause(out, "ensures", &op.ensures, ensure);
     out.push(';');
 }
 
-fn canon_decl(out: &mut String, c: &CanonDecl) {
+fn canon_decl(out: &mut Out, c: &CanonDecl) {
     out.push_str("canon");
     type_params(out, &c.tparams);
-    _ = write!(out, " {}", c.effect);
+    put!(out; " ", Name::plain(&c.effect));
     type_args(out, &c.effect_args);
-    _ = write!(out, " = {}", c.handler);
+    put!(out; " = ", Name::plain(&c.handler));
     type_args(out, &c.targs);
     out.push(';');
 }
 
-fn struct_decl(out: &mut String, s: &StructDecl) {
+fn struct_decl(out: &mut Out, s: &StructDecl) {
     if let Some(g) = &s.on_abort {
-        _ = writeln!(out, "#[on_abort = {g}]");
+        put!(out; "#[on_abort = ", Name::plain(g), "]\n");
     }
-    _ = write!(out, "struct {}", s.name);
+    put!(out; "struct ", Name::plain(&s.name));
     shown(out, s.shown.as_deref());
     type_params(out, &s.tparams);
     _ = write!(out, ": {}", s.destr);
@@ -342,7 +437,7 @@ fn struct_decl(out: &mut String, s: &StructDecl) {
     if let Some(ps) = &s.unsafe_portable {
         out.push_str(" unsafe portable");
         if !ps.is_empty() {
-            _ = write!(out, "({})", ps.join(", "));
+            put!(out; "(", Names(ps), ")");
         }
     }
     if !s.invariant.is_empty() {
@@ -352,7 +447,7 @@ fn struct_decl(out: &mut String, s: &StructDecl) {
     out.push_str(" {");
     for f in &s.fields {
         _ = write!(out, "\n{INDENT}");
-        param(out, f);
+        param(out, f, &[]);
         out.push(',');
     }
     close_brace(out, !s.fields.is_empty());
@@ -364,8 +459,8 @@ fn struct_decl(out: &mut String, s: &StructDecl) {
     }
 }
 
-fn enum_decl(out: &mut String, e: &EnumDecl) {
-    _ = write!(out, "enum {}", e.name);
+fn enum_decl(out: &mut Out, e: &EnumDecl) {
+    put!(out; "enum ", Name::plain(&e.name));
     shown(out, e.shown.as_deref());
     type_params(out, &e.tparams);
     _ = write!(out, ": {}", e.destr);
@@ -374,24 +469,20 @@ fn enum_decl(out: &mut String, e: &EnumDecl) {
     out.push_str(" {");
     for v in &e.variants {
         _ = write!(out, "\n{INDENT}");
-        {
-            out.push_str(&v.name);
-            shown(out, v.shown.as_deref());
-            if !v.fields.is_empty() {
-                list(out, "(", &v.fields, ")", |out, (t, _)| {
-                    _ = write!(out, "{t}");
-                });
-            }
-        };
+        out.put(Name::plain(&v.name));
+        shown(out, v.shown.as_deref());
+        if !v.fields.is_empty() {
+            list(out, "(", &v.fields, ")", |out, (t, _)| out.put(t));
+        }
         out.push(',');
     }
     close_brace(out, !e.variants.is_empty());
 }
 
 /// ` as N`: the name the program wrote, when elaboration renamed the item.
-fn shown(out: &mut String, n: Option<&str>) {
+fn shown(out: &mut Out, n: Option<&str>) {
     if let Some(n) = n {
-        _ = write!(out, " as {n}");
+        put!(out; " as ", Name::plain(n));
     }
 }
 
@@ -409,45 +500,40 @@ pub fn inline_hint(out: &mut String, hint: Option<InlineHint>, indent: &str) {
     }
 }
 
-fn fn_decl(out: &mut String, f: &FnDecl) {
+fn fn_decl(out: &mut Out, f: &FnDecl) {
     if f.test {
         out.push_str("#[test]\n");
     }
     inline_hint(out, f.inline, "");
     let public = if f.public { "pub " } else { "" };
-    _ = write!(out, "{public}{}fn {}", f.evaluable.prefix(), f.name);
+    put!(out; public, f.evaluable.prefix(), "fn ", Name::plain(&f.name));
     type_params(out, &f.tparams);
     cap_params(out, &f.caps);
-    params(out, &f.params);
-    out.push_str(" -> ");
-    ret_with_limit(out, &f.ret, f.limit.as_ref());
-    fact_clause(out, "requires", f.requires.iter().map(require_text));
-    fact_clause(out, "ensures", f.ensures.iter().map(ensure_text));
+    list(out, "(", &f.params, ")", fn_param);
+    put!(out; " -> ", ret_with_limit(&f.ret, f.limit.as_ref()));
+    fact_clause(out, "requires", &f.requires, require);
+    fact_clause(out, "ensures", &f.ensures, ensure);
     out.push(' ');
     block(out, &f.body, 0);
 }
 
 /// An item's return type and its limit, `T within B`: a return type ending in a `fn` type is
 /// parenthesised when the item has a limit, since a `within` after it would be that type's.
-pub fn ret_with_limit(out: &mut String, ret: &Ty, limit: Option<&impl std::fmt::Display>) {
-    match limit {
-        Some(b) if ret.ends_in_fn() => _ = write!(out, "({ret}) within {b}"),
-        Some(b) => _ = write!(out, "{ret} within {b}"),
-        None => _ = write!(out, "{ret}"),
-    }
+pub fn ret_with_limit<B: fmt::Display>(ret: &Ty, limit: Option<&B>) -> impl fmt::Display {
+    fmt::from_fn(move |f| match limit {
+        Some(b) if ret.ends_in_fn() => emit!(f; "(", ret, ") within ", b),
+        Some(b) => emit!(f; ret, " within ", b),
+        None => emit!(f; ret),
+    })
 }
 
-fn const_decl(out: &mut String, c: &ConstDecl) {
-    _ = write!(
-        out,
-        "{}const {}: ",
-        if c.public { "pub " } else { "" },
-        c.name
-    );
-    _ = write!(out, "{}", c.ty);
-    out.push_str(" = ");
-    // A parsed initialiser is a body with only a tail; one elaboration added statements to
-    // (implicit drops, surface.md §9) prints as a block expression.
+fn const_decl(out: &mut Out, c: &ConstDecl) {
+    let public = if c.public { "pub " } else { "" };
+    // `const fn` starts a function.
+    let name = Name::beside(&c.name, &["fn"]);
+    put!(out; public, "const ", name, ": ", c.ty, " = ");
+    // An initialiser is a body with only a tail; one an edit gave statements prints as a block
+    // expression.
     if !c.body.stmts.is_empty() {
         block(out, &c.body, 0);
     } else if let Some(t) = &c.body.tail {
@@ -543,18 +629,22 @@ pub fn const_value(prog: &Program, v: &ConstValue) -> String {
     out
 }
 
-fn require(out: &mut String, r: &Require) {
-    _ = write!(out, "{} {} {}", r.lhs, r.op.symbol(), r.rhs);
+fn require(out: &mut Out, r: &Require) {
+    put!(out; r.lhs, " ", r.op.symbol(), " ", r.rhs);
+}
+
+fn ensure(out: &mut Out, e: &Ensure) {
+    if let Some(g) = &e.guard {
+        put!(out; Name::plain(&g.variant), "(", Name::plain(&g.binder), ") => ");
+    }
+    require(out, &e.fact);
 }
 
 /// ` kw A, B, …`, or nothing when there is no fact.
-fn fact_clause(out: &mut String, kw: &str, mut facts: impl Iterator<Item = String>) {
-    let Some(first) = facts.next() else {
-        return;
-    };
-    _ = write!(out, " {kw} {first}");
-    for f in facts {
-        _ = write!(out, ", {f}");
+fn fact_clause<T>(out: &mut Out, kw: &str, facts: &[T], fact: impl FnMut(&mut Out, &T)) {
+    if !facts.is_empty() {
+        put!(out; " ", kw);
+        list(out, " ", facts, "", fact);
     }
 }
 
@@ -564,13 +654,12 @@ fn shape_attrs(out: &mut String, fix: bool, affine: bool, copy: bool) {
     out.extend(attrs.into_iter().filter_map(|(on, w)| on.then_some(w)));
 }
 
-fn extern_decl(out: &mut String, x: &ExternDecl) {
-    _ = write!(out, "extern \"{}\" fn {}", x.abi.name(), x.name);
+fn extern_decl(out: &mut Out, x: &ExternDecl) {
+    put!(out; "extern \"", x.abi.name(), "\" fn ", Name::plain(&x.name));
     params(out, &x.params);
-    out.push_str(" -> ");
-    _ = write!(out, "{}", x.ret);
+    put!(out; " -> ", x.ret);
     if let Some(row) = &x.row {
-        _ = write!(out, " with {{{}}}", row.join(", "));
+        put!(out; " with {", Names(row), "}");
     }
     if let Some(sym) = &x.link {
         _ = write!(out, " link \"{}\"", crate::syntax::encode_str(sym));
@@ -584,14 +673,14 @@ fn extern_decl(out: &mut String, x: &ExternDecl) {
     }
 }
 
-fn handler(out: &mut String, h: &HandlerDecl) {
-    _ = write!(out, "handler {}", h.name);
+fn handler(out: &mut Out, h: &HandlerDecl) {
+    put!(out; "handler ", Name::plain(&h.name));
     type_params(out, &h.tparams);
     cap_params(out, &h.caps);
     if !h.fields.is_empty() {
-        params(out, &h.fields);
+        list(out, "(", &h.fields, ")", |out, p| param(out, p, &["mut"]));
     }
-    _ = write!(out, " for {}", h.effect);
+    put!(out; " for ", Name::plain(&h.effect));
     type_args(out, &h.effect_args);
     let a = &h.attrs;
     let attrs = [
@@ -606,7 +695,7 @@ fn handler(out: &mut String, h: &HandlerDecl) {
         _ = write!(out, " {}", a.destr);
     }
     if let Some(c) = &a.region_from {
-        _ = write!(out, " region {c}");
+        put!(out; " region ", Name::plain(c));
     }
     if let Some(f) = h.foreign {
         _ = write!(out, " {}", f.keyword());
@@ -618,14 +707,12 @@ fn handler(out: &mut String, h: &HandlerDecl) {
     }
     if let Some(b) = &h.finally {
         _ = write!(out, "\n{INDENT}");
-        {
-            out.push_str("finally");
-            if let Some(c) = &h.finally_cap {
-                _ = write!(out, "[{c}]");
-            }
-            out.push(' ');
-            block(out, b, 1);
-        };
+        out.push_str("finally");
+        if let Some(c) = &h.finally_cap {
+            put!(out; "[", Name::plain(c), "]");
+        }
+        out.push(' ');
+        block(out, b, 1);
     }
     close_brace(out, !h.clauses.is_empty() || h.finally.is_some());
 }
@@ -635,12 +722,12 @@ fn close_brace(out: &mut String, members: bool) {
     out.push_str(if members { "\n}" } else { "}" });
 }
 
-fn clause(out: &mut String, c: &Clause) {
+fn clause(out: &mut Out, c: &Clause) {
     inline_hint(out, c.inline, INDENT);
-    _ = write!(out, "{} {}", c.kind, c.op);
+    put!(out; c.kind, " ", Name::plain(&c.op));
     params(out, &c.params);
     if let Some(k) = &c.cont {
-        _ = write!(out, " cont {k}");
+        put!(out; " cont ", Name::plain(k));
     }
     out.push(' ');
     block(out, &c.body, 1);
@@ -648,61 +735,65 @@ fn clause(out: &mut String, c: &Clause) {
 
 /// A parameter's type as written: `&out T` included.
 pub fn param_ty(p: &Param) -> impl fmt::Display + '_ {
-    struct Written<'a>(&'a Param);
-    impl fmt::Display for Written<'_> {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            let p = self.0;
-            match &p.ty {
-                Ty::Borrow(Mutability::Mut, t, None) if p.out => write!(f, "&out {t}"),
-                t => write!(f, "{t}"),
-            }
-        }
-    }
-    Written(p)
+    fmt::from_fn(move |f| match &p.ty {
+        Ty::Borrow(Mutability::Mut, t, None) if p.out => emit!(f; "&out ", t),
+        t => emit!(f; t),
+    })
 }
 
-fn param(out: &mut String, p: &Param) {
+/// A parameter or a field, where `words` start something else than its name.
+fn param(out: &mut Out, p: &Param, words: &[&str]) {
     let mutable = if p.mutable { "mut " } else { "" };
-    let keep = if p.keep { "keep " } else { "" };
-    _ = write!(out, "{mutable}{}: ", p.name);
+    put!(out; mutable, Name::beside(&p.name, words), ": ");
     match (p.held, &p.group) {
-        (true, Some(g)) => _ = write!(out, "held({g}) "),
+        (true, Some(g)) => put!(out; "held(", Name::plain(g), ") "),
         (true, None) => out.push_str("held "),
         (false, _) => {}
     }
-    out.push_str(keep);
-    _ = write!(out, "{}", param_ty(p));
+    if p.keep {
+        out.push_str("keep ");
+    }
+    out.put(param_ty(p));
 }
 
-fn params(out: &mut String, ps: &[Param]) {
-    list(out, "(", ps, ")", param);
+/// A `fn` item's parameter, where `&out T` is an out-parameter and no borrow of a type `out`.
+fn fn_param(out: &mut Out, p: &Param) {
+    match &p.ty {
+        Ty::Borrow(Mutability::Shared, t, None) if t.is_named("out") => {
+            put!(out; Name::plain(&p.name), ": &");
+            let start = out.len();
+            out.put(t);
+            out.raw_from(start, "out");
+        }
+        _ => param(out, p, &[]),
+    }
 }
 
-fn cap_params(out: &mut String, cs: &[CapParam]) {
+fn params(out: &mut Out, ps: &[Param]) {
+    list(out, "(", ps, ")", |out, p| param(out, p, &[]));
+}
+
+fn cap_params(out: &mut Out, cs: &[CapParam]) {
     if !cs.is_empty() {
-        list(out, "[", cs, "]", |out, c| {
-            _ = write!(out, "{c}");
-        });
+        list(out, "[", cs, "]", |out, c| out.put(c));
     }
 }
 
 /// `[c, …]`; nothing when empty unless `always` (where `[]` and no list differ).
-fn cap_args(out: &mut String, cs: &[CapArg], always: bool) {
+fn cap_args(out: &mut Out, cs: &[CapArg], always: bool) {
     if always || !cs.is_empty() {
-        list(out, "[", cs, "]", |out, c| {
-            _ = write!(out, "{c}");
-        });
+        list(out, "[", cs, "]", |out, c| out.put(c));
     }
 }
 
-fn type_params(out: &mut String, tps: &[TypeParam]) {
+fn type_params(out: &mut Out, tps: &[TypeParam]) {
     if !tps.is_empty() {
         list(out, "<", tps, ">", type_param);
     }
 }
 
-fn type_param(out: &mut String, tp: &TypeParam) {
-    out.push_str(&tp.name);
+fn type_param(out: &mut Out, tp: &TypeParam) {
+    out.put(Name::plain(&tp.name));
     let b: &TypeBoundDecl = &tp.bound;
     if b.sort == ParamSort::Region {
         out.push_str(": ");
@@ -738,9 +829,7 @@ fn type_param(out: &mut String, tp: &TypeParam) {
             if let Some(ds) = &b.drops {
                 sep(out);
                 out.push_str("drops ");
-                list(out, "{", ds, "}", |out, (c, _)| {
-                    out.push_str(c);
-                });
+                list(out, "{", ds, "}", |out, (c, _)| out.put(Name::plain(c)));
             }
             if let Some(r) = &b.reflect {
                 sep(out);
@@ -749,41 +838,34 @@ fn type_param(out: &mut String, tp: &TypeParam) {
                     out.push_str(" struct");
                 }
                 if !r.traits.is_empty() {
-                    list(out, "(", &r.traits, ")", |out, (c, _)| out.push_str(c));
+                    list(out, "(", &r.traits, ")", |out, (c, _)| {
+                        out.put(Name::plain(c));
+                    });
                 }
             }
             if !b.canon.is_empty() {
                 sep(out);
                 out.push_str("canon");
                 list(out, "(", &b.canon, ")", |out, c| {
-                    out.push_str(&c.effect);
+                    out.put(Name::plain(&c.effect));
                     type_args(out, &c.args);
                 });
             }
         };
     }
     if let Some((dflt, _)) = &tp.default {
-        out.push_str(" = ");
-        _ = write!(out, "{dflt}");
+        put!(out; " = ", dflt);
     }
 }
 
-fn type_args(out: &mut String, ts: &[(Ty, Span)]) {
+fn type_args(out: &mut Out, ts: &[(Ty, Span)]) {
     if !ts.is_empty() {
-        list(out, "<", ts, ">", |out, (t, _)| {
-            _ = write!(out, "{t}");
-        });
+        list(out, "<", ts, ">", |out, (t, _)| out.put(t));
     }
 }
 
 /// `open x, … close`.
-fn list<T>(
-    out: &mut String,
-    open: &str,
-    xs: &[T],
-    close: &str,
-    mut f: impl FnMut(&mut String, &T),
-) {
+fn list<T>(out: &mut Out, open: &str, xs: &[T], close: &str, mut f: impl FnMut(&mut Out, &T)) {
     out.push_str(open);
     for (i, x) in xs.iter().enumerate() {
         if i > 0 {
@@ -885,7 +967,7 @@ fn newline(out: &mut String, indent: usize) {
 }
 
 /// `{ … }` with the opening brace at the cursor and the closing one at `indent`.
-fn block(out: &mut String, b: &Block, indent: usize) {
+fn block(out: &mut Out, b: &Block, indent: usize) {
     if b.stmts.is_empty() {
         let Some(t) = &b.tail else {
             out.push('{');
@@ -898,7 +980,7 @@ fn block(out: &mut String, b: &Block, indent: usize) {
         out.push('{');
         newline(out, indent + 1);
         let start = out.len();
-        expr_at(out, t, indent + 1, Prec::Assign);
+        statement(out, t, indent + 1);
         if out.len() - start <= INLINE_MAX && !out[start..].contains('\n') {
             let tail = out.split_off(start);
             out.truncate(open);
@@ -917,31 +999,45 @@ fn block(out: &mut String, b: &Block, indent: usize) {
         newline(out, indent + 1);
         match s {
             Stmt::Let { name, ty, init, .. } => {
-                _ = write!(out, "let {name}");
+                put!(out; "let ", Name::plain(name));
                 if let Some(t) = ty {
-                    out.push_str(": ");
-                    _ = write!(out, "{t}");
+                    put!(out; ": ", t);
                 }
                 out.push_str(" = ");
                 expr_at(out, init, indent + 1, Prec::Guard);
                 out.push(';');
             }
             Stmt::Expr(e) => {
-                expr_at(out, e, indent + 1, Prec::Assign);
+                statement(out, e, indent + 1);
                 out.push(';');
             }
         }
     }
     if let Some(t) = &b.tail {
         newline(out, indent + 1);
-        expr_at(out, t, indent + 1, Prec::Assign);
+        statement(out, t, indent + 1);
     }
     newline(out, indent);
     out.push('}');
 }
 
+/// `e` as a statement or a block's tail, where `let` starts a binding.
+fn statement(out: &mut Out, e: &Expr, indent: usize) {
+    let start = out.len();
+    expr_at(out, e, indent, Prec::Assign);
+    out.raw_from(start, "let");
+}
+
+/// ` e` after `return` or `break`, where `on_abort` guards an exit with no operand.
+fn exit_operand(out: &mut Out, e: &Expr, indent: usize) {
+    out.push(' ');
+    let start = out.len();
+    expr_at(out, e, indent, Prec::Guard);
+    out.raw_from(start, "on_abort");
+}
+
 /// `e` where the grammar admits level `min` or tighter, parenthesised otherwise.
-fn expr_at(out: &mut String, e: &Expr, indent: usize, min: Prec) {
+fn expr_at(out: &mut Out, e: &Expr, indent: usize, min: Prec) {
     if prec(e) < min {
         out.push('(');
         expr_inner(out, e, indent);
@@ -951,25 +1047,24 @@ fn expr_at(out: &mut String, e: &Expr, indent: usize, min: Prec) {
     }
 }
 
-fn args(out: &mut String, es: &[Expr], indent: usize) {
+fn args(out: &mut Out, es: &[Expr], indent: usize) {
     list(out, "(", es, ")", |out, e| {
         expr_at(out, e, indent, Prec::Guard)
     });
 }
 
-fn field_inits(out: &mut String, fs: &[FieldInit], indent: usize) {
+fn field_inits(out: &mut Out, fs: &[FieldInit], indent: usize) {
     if fs.is_empty() {
         out.push_str("{}");
         return;
     }
     list(out, "{ ", fs, " }", |out, f| {
-        out.push_str(&f.name);
-        out.push_str(": ");
+        put!(out; Name::plain(&f.name), ": ");
         expr_at(out, &f.value, indent, Prec::Guard);
     });
 }
 
-fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
+fn expr_inner(out: &mut Out, e: &Expr, indent: usize) {
     // An uppercase name before `{` would start a struct literal (an `if` condition).
     if let ExprKind::Var(v) = &e.kind
         && v.starts_with(|c: char| c.is_ascii_uppercase())
@@ -998,16 +1093,15 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
         ExprKind::Char(c) => _ = write!(out, "'{}'", crate::syntax::encode_char(*c)),
         ExprKind::Str(s) => _ = write!(out, "\"{}\"", crate::syntax::encode_str(s)),
         ExprKind::ByteStr(b) => _ = write!(out, "b\"{}\"", crate::syntax::encode_bytes(b)),
-        ExprKind::Var(v) | ExprKind::Const(v, _) => out.push_str(v),
+        ExprKind::Var(v) | ExprKind::Const(v, _) => out.put(Name::head(v, None)),
         ExprKind::Hole(h, ty) => {
             _ = write!(out, "?{h}");
             if let Some((t, _)) = ty {
-                out.push_str(": ");
-                _ = write!(out, "{t}");
+                put!(out; ": ", t);
             }
         }
         ExprKind::StructLit(n, targs, fs) => {
-            out.push_str(n);
+            out.put(Name::head(n, Some('{')));
             type_args(out, targs);
             out.push(' ');
             field_inits(out, fs, indent);
@@ -1018,13 +1112,13 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
             targs,
             init,
         } => {
-            _ = write!(out, "new[{cap}] ");
+            put!(out; "new[", cap, "] ");
             if let NewInit::Value(x) = init {
                 out.push('(');
                 expr_at(out, x, indent, Prec::Guard);
                 out.push(')');
             } else {
-                out.push_str(name);
+                out.put(Name::plain(name));
                 type_args(out, targs);
             }
             match init {
@@ -1038,7 +1132,10 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
         }
         ExprKind::Field(b, f) => {
             expr_at(out, b, indent, Prec::Postfix);
-            _ = write!(out, ".{f}");
+            // `b.name` and `b.index` of a `comptime` binder are queries.
+            let query = matches!(&b.kind, ExprKind::Var(v) if out.comptime.contains(v));
+            let words: &[&str] = if query { &["name", "index"] } else { &[] };
+            put!(out; ".", Name::beside(f, words));
         }
         ExprKind::Borrow(m, x) => borrowed_operand(out, x, indent, Prec::Prefix, *m),
         ExprKind::Deref(x, caps) => {
@@ -1071,7 +1168,12 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
             caps,
             args: es,
         } => {
-            out.push_str(callee);
+            let next = match (targs.is_empty(), caps.is_empty()) {
+                (false, _) => '<',
+                (true, false) => '[',
+                (true, true) => '(',
+            };
+            out.put(Name::head(callee, Some(next)));
             type_args(out, targs);
             cap_args(out, caps, false);
             args(out, es, indent);
@@ -1082,7 +1184,7 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
             });
         }
         ExprKind::Perform { cap, op, args: es } => {
-            _ = write!(out, "{cap}.{op}");
+            put!(out; Name::head(cap, Some('.')), ".", Name::plain(op));
             args(out, es, indent);
         }
         ExprKind::If(c, t, f) => {
@@ -1107,8 +1209,7 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
             body,
             ..
         } => {
-            _ = write!(out, "with {cap} = ");
-            out.push_str(handler);
+            put!(out; "with ", Name::plain(cap), " = ", Name::plain(handler));
             type_args(out, targs);
             cap_args(out, caps, false);
             if !es.is_empty() {
@@ -1118,17 +1219,17 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
             block(out, body, indent);
         }
         ExprKind::Activate { region, body } => {
-            _ = write!(out, "with {region} ");
+            put!(out; "with ", Name::plain(region), " ");
             block(out, body, indent);
         }
-        ExprKind::Discard(x) => _ = write!(out, "discard {x}"),
-        ExprKind::Forget(x) => _ = write!(out, "forget {x}"),
+        ExprKind::Discard(x) => put!(out; "discard ", Name::plain(x)),
+        ExprKind::Forget(x) => put!(out; "forget ", Name::plain(x)),
         ExprKind::Destroy { caps, var } => {
             out.push_str("destroy");
             if let Some(cs) = caps {
                 cap_args(out, cs, true);
             }
-            _ = write!(out, " {var}");
+            put!(out; " ", Name::plain(var));
         }
         ExprKind::Event(x) => {
             out.push_str("event(");
@@ -1155,7 +1256,7 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
             if let Some(l) = label {
                 _ = write!(out, "'{l} ");
             }
-            _ = write!(out, "{var} in ");
+            put!(out; Name::plain(var), " in ");
             expr_at(out, lo, indent, Prec::Cmp);
             out.push_str(if *inclusive { "..=" } else { ".." });
             before_block(out, hi, indent);
@@ -1168,7 +1269,7 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
             block(out, b, indent);
         }
         ExprKind::Within(bound, b) => {
-            _ = write!(out, "within {bound} ");
+            put!(out; "within ", bound, " ");
             block(out, b, indent);
         }
         ExprKind::Unsafe(b) => {
@@ -1178,9 +1279,7 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
         ExprKind::Par {
             cap, var, n, body, ..
         } => {
-            out.push_str("par[");
-            out.push_str(cap);
-            _ = write!(out, "] {var} in 0..");
+            put!(out; "par[", Name::plain(cap), "] ", Name::plain(var), " in 0..");
             before_block(out, n, indent);
             out.push(' ');
             block(out, body, indent);
@@ -1200,7 +1299,7 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
             out.push_str(" on_abort ");
             match g {
                 Guard::Block(b) => block(out, b, indent),
-                Guard::Canonical(n, _) => out.push_str(n),
+                Guard::Canonical(n, _) => out.put(Name::plain(n)),
             }
         }
         ExprKind::Dyn {
@@ -1209,7 +1308,7 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
             holds,
             closure,
         } => {
-            _ = write!(out, "dyn[{cap}] ");
+            put!(out; "dyn[", cap, "] ");
             if mutability.is_mut() {
                 out.push_str("mut ");
             }
@@ -1226,20 +1325,20 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
         } => {
             if !moves.is_empty() {
                 list(out, "move(", moves, ") ", |out, m| {
-                    out.push_str(&m.name);
+                    out.put(Name::plain(&m.name));
                     match &m.guard {
                         Some(Guard::Block(b)) => {
                             out.push_str(" on_abort ");
                             block(out, b, indent);
                         }
-                        Some(Guard::Canonical(n, _)) => _ = write!(out, " on_abort {n}"),
+                        Some(Guard::Canonical(n, _)) => put!(out; " on_abort ", Name::plain(n)),
                         None => {}
                     }
                 });
             }
             if !rparams.is_empty() {
                 list(out, "for<", rparams, ">", |out, r| {
-                    _ = write!(out, "{r}: region");
+                    put!(out; Name::plain(r), ": region");
                 });
                 cap_params(out, caps);
                 out.push(' ');
@@ -1248,8 +1347,8 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
                 cap_params(out, caps);
                 out.push(' ');
             }
-            list(out, "|", ps, "|", param);
-            _ = write!(out, " -> {ret} ");
+            list(out, "|", ps, "|", |out, p| param(out, p, &[]));
+            put!(out; " -> ", ret, " ");
             block(out, body, indent);
         }
         ExprKind::Binary(op, l, r) => {
@@ -1268,11 +1367,11 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
             expr_at(out, r, indent, rmin);
         }
         ExprKind::Resume(k, v) => {
-            _ = write!(out, "resume {k}(");
+            put!(out; "resume ", Name::plain(k), "(");
             expr_at(out, v, indent, Prec::Guard);
             out.push(')');
         }
-        ExprKind::Cancel(k) => _ = write!(out, "cancel {k}"),
+        ExprKind::Cancel(k) => put!(out; "cancel ", Name::plain(k)),
         ExprKind::Abort(v) => {
             out.push_str("abort(");
             expr_at(out, v, indent, Prec::Guard);
@@ -1304,10 +1403,10 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
                     if i > 0 {
                         out.push_str(" | ");
                     }
-                    out.push_str(&v.variant);
+                    out.put(Name::plain(&v.variant));
                     if v.has_parens || !v.binders.is_empty() {
                         list(out, "(", &v.binders, ")", |out, (b, _)| {
-                            out.push_str(b);
+                            out.put(Name::plain(b));
                         });
                     }
                 }
@@ -1323,8 +1422,7 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
         ExprKind::Return(v) => {
             out.push_str("return");
             if let Some(v) = v {
-                out.push(' ');
-                expr_at(out, v, indent, Prec::Guard);
+                exit_operand(out, v, indent);
             }
         }
         ExprKind::Break(l, v) => {
@@ -1333,8 +1431,7 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
                 _ = write!(out, " '{l}");
             }
             if let Some(v) = v {
-                out.push(' ');
-                expr_at(out, v, indent, Prec::Guard);
+                exit_operand(out, v, indent);
             }
         }
         ExprKind::Continue(l) => {
@@ -1351,7 +1448,7 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
             body,
             ..
         } => {
-            _ = write!(out, "with {cap} = canon {effect}");
+            put!(out; "with ", Name::plain(cap), " = canon ", Name::plain(effect));
             type_args(out, targs);
             cap_args(out, caps, false);
             out.push(' ');
@@ -1360,23 +1457,23 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
         ExprKind::FieldLoop {
             var, domain, body, ..
         } => {
-            _ = write!(out, "comptime for {var} in ");
+            put!(out; "comptime for ", Name::plain(var), " in ");
             match domain {
-                LoopDomain::Variants(t, _) => _ = write!(out, "variants<{t}>()"),
-                LoopDomain::Fields(t, _) => _ = write!(out, "fields<{t}>()"),
-                LoopDomain::VariantFields(v, _) => _ = write!(out, "{v}.fields()"),
+                LoopDomain::Variants(t, _) => put!(out; "variants<", t, ">()"),
+                LoopDomain::Fields(t, _) => put!(out; "fields<", t, ">()"),
+                LoopDomain::VariantFields(v, _) => put!(out; Name::plain(v), ".fields()"),
             }
             out.push(' ');
-            block(out, body, indent);
+            out.binding(var, |out| block(out, body, indent));
         }
         ExprKind::ReflectField(b, f) => {
             expr_at(out, b, indent, Prec::Postfix);
-            _ = write!(out, ".[{f}]");
+            put!(out; ".[", Name::plain(f), "]");
         }
         ExprKind::Reflect(q) => match q {
-            ReflectQuery::Name(b) => _ = write!(out, "{b}.name"),
-            ReflectQuery::Index(b) => _ = write!(out, "{b}.index"),
-            ReflectQuery::TypeName(t, _) => _ = write!(out, "type_name<{t}>()"),
+            ReflectQuery::Name(b) => put!(out; Name::head(b, Some('.')), ".name"),
+            ReflectQuery::Index(b) => put!(out; Name::head(b, Some('.')), ".index"),
+            ReflectQuery::TypeName(t, _) => put!(out; "type_name<", t, ">()"),
         },
         ExprKind::VariantMatch {
             mutability,
@@ -1391,9 +1488,9 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
             borrowed_operand(out, scrutinee, indent, Prec::Prefix, *mutability);
             out.push_str(" {");
             newline(out, indent + 1);
-            _ = write!(out, "[{variant}]");
+            put!(out; "[", Name::plain(variant), "]");
             if let Some((b, _)) = binder {
-                _ = write!(out, "({b})");
+                put!(out; "(", Name::plain(b), ")");
             }
             out.push_str(" => ");
             expr_at(out, then, indent + 1, Prec::Assign);
@@ -1408,22 +1505,27 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
         ExprKind::ReflectLit { domain, clause } => {
             match domain {
                 LoopDomain::Fields(Ty::Named(n, _, args), _) => {
-                    _ = write!(out, "{}", Ty::Named(n.clone(), None, args.clone()));
+                    out.put(Name::head(n, Some('{')));
+                    if !args.is_empty() {
+                        list(out, "<", args, ">", |out, t| out.put(t));
+                    }
                 }
-                LoopDomain::Fields(t, _) | LoopDomain::Variants(t, _) => _ = write!(out, "{t}"),
-                LoopDomain::VariantFields(v, _) => _ = write!(out, "[{v}]"),
+                LoopDomain::Fields(t, _) | LoopDomain::Variants(t, _) => out.put(t),
+                LoopDomain::VariantFields(v, _) => put!(out; "[", Name::plain(v), "]"),
             }
             let Some(FieldClause { field, value, .. }) = clause else {
                 out.push_str(" {}");
                 return;
             };
-            _ = write!(out, " {{ [{field}]: ");
+            put!(out; " { [", Name::plain(field), "]: ");
             // The parser makes the field expression a block's tail; a block an edit gave
             // statements prints as a block expression.
-            match (&value.stmts[..], value.tail.as_deref()) {
-                ([], Some(tail)) => expr_at(out, tail, indent, Prec::Assign),
-                _ => block(out, value, indent),
-            }
+            out.binding(field, |out| {
+                match (&value.stmts[..], value.tail.as_deref()) {
+                    ([], Some(tail)) => expr_at(out, tail, indent, Prec::Guard),
+                    _ => block(out, value, indent),
+                }
+            });
             out.push_str(" }");
         }
         ExprKind::ReflectMatch {
@@ -1438,12 +1540,12 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
             borrowed_operand(out, scrutinee, indent, Prec::Prefix, *mutability);
             out.push_str(" {");
             newline(out, indent + 1);
-            _ = write!(out, "[{variant}]");
+            put!(out; "[", Name::plain(variant), "]");
             if let Some((b, _)) = binder {
-                _ = write!(out, "({b})");
+                put!(out; "(", Name::plain(b), ")");
             }
             out.push_str(" => ");
-            expr_at(out, arm, indent + 1, Prec::Assign);
+            out.binding(variant, |out| expr_at(out, arm, indent + 1, Prec::Assign));
             out.push(',');
             newline(out, indent);
             out.push('}');
@@ -1453,20 +1555,19 @@ fn expr_inner(out: &mut String, e: &Expr, indent: usize) {
 
 /// `&x` or `&mut x`, `x` at level `min`; after a shared `&`, `x` is parenthesised when it
 /// starts with a name `mut`, which the `&` would swallow as `&mut`.
-fn borrowed_operand(out: &mut String, x: &Expr, indent: usize, min: Prec, m: Mutability) {
+fn borrowed_operand(out: &mut Out, x: &Expr, indent: usize, min: Prec, m: Mutability) {
     out.push_str(m.prefix());
     if m.is_mut() {
         return expr_at(out, x, indent, min);
     }
     let start = out.len();
     expr_at(out, x, indent, min);
-    let swallowed = (out[start..].strip_prefix("mut"))
-        .is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'));
+    let swallowed = starts_with_word(&out[start..], "mut");
     paren_from(out, start, swallowed);
 }
 
 /// `e` at `cmp` level where a block follows (an `if` condition, a `for` or `par` bound).
-fn before_block(out: &mut String, e: &Expr, indent: usize) {
+fn before_block(out: &mut Out, e: &Expr, indent: usize) {
     let start = out.len();
     expr_at(out, e, indent, Prec::Cmp);
     paren_from(out, start, ends_in_variant_head(&out[start..]));
@@ -1487,7 +1588,7 @@ fn ends_in_variant_head(text: &str) -> bool {
 }
 
 /// The text `out` holds from byte `start` on put in parentheses when `parens`.
-fn paren_from(out: &mut String, start: usize, parens: bool) {
+fn paren_from(out: &mut Out, start: usize, parens: bool) {
     if parens {
         out.insert(start, '(');
         out.push(')');

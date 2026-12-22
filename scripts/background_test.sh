@@ -6,10 +6,11 @@
 # branch, with staged, unstaged and untracked changes, runs every step in `<repo>-background` at
 # master's commit at nice 19 with `TMPDIR` under that tree's target/ (the caller's unset), though
 # `check` failed; it exits 0 with a surviving mutant and a fuzzer finding, its report naming the
-# survivor and the finding with its replay, `last.md` linking to it and `background-report`
-# printing it; it moves `refs/weir/mutated` to master; and the checkout's HEAD, index and files
-# are as they were. A run whose driver stops before judging (a stale exclusion) leaves the ref
-# and reports its mutants not judged, with the driver's reason, never "none.".
+# survivor, the finding with its replay and each file the self-hosted front end drifted on,
+# `last.md` linking to it and `background-report` printing it; it moves `refs/weir/mutated` to
+# master; and the checkout's HEAD, index and files are as they were. A run whose driver stops
+# before judging (a stale exclusion) leaves the ref and reports its mutants not judged, with the
+# driver's reason, never "none.".
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$here/target"
@@ -20,8 +21,17 @@ touch "$work/out"
 fail() { echo "background_test: $*" >&2; echo "--- output:" >&2; cat "$work/out" >&2; exit 1; }
 
 mkdir -p "$work/bin" "$repo"
-# cargo: the native differential's step; records where and how it ran.
-printf '#!/bin/sh\necho "cargo $(pwd) $*" >>"$BG_TEST_RAN"\n' >"$work/bin/cargo"
+# cargo: the native differential's step and the self-hosted front end's, which finds two files
+# drifted; records where and how each ran.
+cat >"$work/bin/cargo" <<'EOF'
+#!/bin/sh
+echo "cargo $(pwd) $*" >>"$BG_TEST_RAN"
+case " $* " in *" --test selfhost "*)
+    echo "DRIFT tests/corpus/accept/a.w: exit Some(1) for 0"
+    echo "DRIFT examples/b.weir (elaborated): line 3"
+    exit 101 ;;
+esac
+EOF
 chmod +x "$work/bin/cargo"
 export PATH="$work/bin:$PATH" BG_TEST_RAN="$work/ran"
 
@@ -135,6 +145,11 @@ grep -qxF -- "- src/lib.rs:1:1: replace f with ()" "$report" || fail "the surviv
 grep -qF -- "FINDING race on a: mutant 42 by swap (1 like it)" "$report" && grep -qF "replay: \`WEIR_MUT_SEED=$seed WEIR_MUT_REPLAY=42 just mutate 600\`" "$report" \
     || fail "the fuzzer finding or its replay is not named"
 grep -qF -- "- check (exit 1): replay: \`just check\`" "$report" || fail "the failed check is not listed"
+grep -qF "cargo $repo-background test -q --profile gate --test selfhost" "$BG_TEST_RAN" || fail "the self-hosted front end was not compared"
+grep -qF -- "- selfhost (exit 101): 2 files on which selfhost/ and the Rust implementation differ" "$report" \
+    && grep -qxF "    tests/corpus/accept/a.w: exit Some(1) for 0" "$report" \
+    && grep -qxF "    examples/b.weir (elaborated): line 3" "$report" \
+    || fail "a drifted file is not named"
 grep -qF "| check | 1 | " "$report" && grep -qF "| model-matrices-diff | 0 | " "$report" || fail "the steps' table lacks a step"
 grep -qF -- "- \`refs/weir/mutated\`: moved to $short" "$report" || fail "the report does not say the ref moved"
 just background-report >"$work/report" 2>&1 && cmp -s "$work/report" "$report" || fail "background-report does not print the report"

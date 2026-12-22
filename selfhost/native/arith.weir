@@ -1,0 +1,545 @@
+// The number built-ins: checked, proved and saturating arithmetic, bits, conversions and floats.
+//
+// `Int` is `i64` here. A vector of integers goes through the same instructions a scalar does,
+// where the slice has the form.
+use token::{FloatTy};
+use native::types::{TyId, Ty, BOOL, U32, U64};
+use native::index::{Index, Call};
+use native::op::{Arith, Overflow, Bits, Convert, Float};
+use native::lower::{Cx, Bound};
+use native::layout::{int_bits};
+use native::expr::{Out, To, DEAD, deliver, operands};
+use native::value::{arg, arg_id, type_arg, panic_of, trap_if, if_some, some};
+use native::mir::{Code, Val, Rep, Bin, Un, Test, Cast, Trap, Inst as Do, bin, un, test, cast};
+use native::mir::{select, mul_add};
+use native::types::{NEVER};
+use native::refuse::{Refuse};
+
+// An integer type's width and sign.
+struct Whole: forget copy {
+    bits: u32,
+    signed: Bool,
+}
+
+impl Whole {
+    fn rep(self) -> Rep {
+        match self.bits {
+            8 => Rep::I8,
+            16 => Rep::I16,
+            32 => Rep::I32,
+            _ => Rep::I64,
+        }
+    }
+
+    // Its least and greatest values, as 64-bit patterns.
+    fn least(self) -> Val with Panic {
+        Val::Bits(if self.signed { 0 -% (1u64 << (u64::from(self.bits) - 1)) } else { 0 })
+    }
+
+    fn greatest(self) -> Val with Panic {
+        Val::Bits(0xFFFF_FFFF_FFFF_FFFF >> (64 - u64::from(self.above())))
+    }
+
+    // `k` where `2^k` is the least power of two above its greatest value.
+    fn above(self) -> u32 with Panic {
+        if self.signed { self.bits - 1 } else { self.bits }
+    }
+}
+
+const CODE: Whole = Whole { bits: 32, signed: false };
+
+// A type a conversion goes from or to.
+enum Num: forget copy {
+    Whole(Whole),
+    Real(FloatTy),
+    Char,
+}
+
+fn whole(cx: &Cx, t: TyId) -> Option<Whole> with Panic {
+    match cx.types.get(t) {
+        Ty::Int => Some(Whole { bits: 64, signed: true }),
+        Ty::Fixed(i) => {
+            let (bits, signed) = int_bits(i);
+            Some(Whole { bits, signed })
+        },
+        _ => None,
+    }
+}
+
+// The integers `t` is made of: its own, or its lanes'.
+fn lanes(cx: &Cx, idx: &Index, t: TyId) -> Whole with Alloc, Panic, Refuse {
+    let e = match cx.types.get(t) {
+        Ty::Simd(_, e) => e,
+        _ => t,
+    };
+    match whole(cx, e) {
+        Some(w) => w,
+        None => cx.refuse(idx, "integer arithmetic on floats, in", cx.here.unit),
+    }
+}
+
+fn is_vector(cx: &Cx, t: TyId) -> Bool with Panic {
+    match cx.types.get(t) {
+        Ty::Simd(_, _) => true,
+        _ => false,
+    }
+}
+
+// The type a built-in answering `Option<T>` is wanted at.
+fn payload(cx: &Cx, want: Option<TyId>) -> Option<TyId> with Panic {
+    match cx.types.get(want?) {
+        Ty::Named(_, _, ts) if cx.types.tys(ts).len() == 1 => Some(cx.types.tys(ts)[0]),
+        _ => None,
+    }
+}
+
+// The operands of a two-operand built-in of one type, or `None` where one does not come back.
+fn pair_of(cx: &mut Cx, idx: &Index, c: Call, want: Option<TyId>) -> Option<(TyId, Val, Val)> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let (t, a, b) = operands(cx, idx, arg_id(idx, c, 0), arg_id(idx, c, 1), want);
+    if t == NEVER || !live() { None } else { Some((t, a, b)) }
+}
+
+// A value and the amount it is shifted or rotated by, taken to the value's lane type, saturated
+// so that an amount past the width stays past it.
+fn shifted(cx: &mut Cx, idx: &Index, c: Call, want: Option<TyId>) -> Option<(TyId, Val, Val)> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let x = arg(cx, idx, c, 0, want)?;
+    let lane = match cx.types.get(x.ty) {
+        Ty::Simd(_, e) => e,
+        _ => x.ty,
+    };
+    let k = arg(cx, idx, c, 1, Some(lane))?;
+    if is_vector(cx, k.ty) { return Some((x.ty, x.val, k.val)) };
+    let by = saturate(k.val, lanes(cx, idx, k.ty), lanes(cx, idx, x.ty));
+    if !is_vector(cx, x.ty) { return Some((x.ty, x.val, by)) };
+    let r = cx.layout(idx, x.ty).rep;
+    Some((x.ty, x.val, un(Un::Splat, r, by)))
+}
+
+pub fn arith(
+    cx: &mut Cx,
+    idx: &Index,
+    o: Arith,
+    how: Overflow,
+    c: Call,
+    want: Option<TyId>,
+    to: To,
+) -> Out with Alloc, Panic, Code, Refuse {
+    match o {
+        Arith::Shl | Arith::Shr => return shift(cx, idx, o, how, c, want, to),
+        Arith::Add | Arith::Sub | Arith::Mul | Arith::Div | Arith::Rem => (),
+    };
+    let want = match how {
+        Overflow::Checked => payload(cx, want),
+        Overflow::Panics | Overflow::Proved | Overflow::Saturates => want,
+    };
+    let p = panic_of(cx, idx, c);
+    let (t, a, b) = pair_of(cx, idx, c, want) ?? return DEAD;
+    let w = lanes(cx, idx, t);
+    let r = cx.layout(idx, t).rep;
+    let v = match how {
+        Overflow::Proved => plain(o, w, r, a, b),
+        Overflow::Saturates => match o {
+            Arith::Add => bin(if w.signed { Bin::SatAddS } else { Bin::SatAddU }, r, a, b),
+            Arith::Sub => bin(if w.signed { Bin::SatSubS } else { Bin::SatSubU }, r, a, b),
+            Arith::Mul if !is_vector(cx, t) => saturating_mul(w, a, b),
+            _ => cx.refuse(idx, "this saturating arithmetic, in", cx.here.unit),
+        },
+        Overflow::Panics | Overflow::Checked if is_vector(cx, t) => cx.refuse(
+            idx,
+            "checked arithmetic on vectors, in",
+            cx.here.unit,
+        ),
+        Overflow::Panics => match trap(o, w) {
+            Some(k) => {
+                let (v, bad) = wrapped(k, r, a, b);
+                trap_if(cx, idx, p, bad, "integer overflow");
+                v
+            },
+            None => {
+                let zero = test(Test::Eq, r, b, Val::Bits(0));
+                trap_if(cx, idx, p, zero, "division by zero");
+                if w.signed { trap_if(cx, idx, p, past_least(w, a, b), "integer overflow") };
+                plain(o, w, r, a, b)
+            },
+        },
+        Overflow::Checked => {
+            let (v, bad) = match trap(o, w) {
+                Some(k) => {
+                    let (v, bad) = wrapped(k, r, a, b);
+                    (Some(v), bad)
+                },
+                None => {
+                    let zero = test(Test::Eq, r, b, Val::Bits(0));
+                    let bad = if w.signed {
+                        bin(Bin::Or, Rep::I1, zero, past_least(w, a, b))
+                    } else {
+                        zero
+                    };
+                    (None, bad)
+                },
+            };
+            let s = if_some(cx, idx, t, un(Un::Not, Rep::I1, bad), to);
+            return some(cx, idx, s, v ?? plain(o, w, r, a, b))
+        },
+    };
+    deliver(cx, idx, t, v, to)
+}
+
+// The overflow test of `o`; a division tests its divisor instead.
+fn trap(o: Arith, w: Whole) -> Option<Trap> {
+    match o {
+        Arith::Add => Some(if w.signed { Trap::AddS } else { Trap::AddU }),
+        Arith::Sub => Some(if w.signed { Trap::SubS } else { Trap::SubU }),
+        Arith::Mul => Some(if w.signed { Trap::MulS } else { Trap::MulU }),
+        Arith::Div | Arith::Rem | Arith::Shl | Arith::Shr => None,
+    }
+}
+
+// The wrapped result, and whether it is not the exact one.
+fn wrapped(k: Trap, r: Rep, a: Val, b: Val) -> (Val, Val) with Code {
+    let (v, bad) = (reg(), reg());
+    put(Do::Trap(v, bad, k, r, a, b));
+    (Val::Reg(v), Val::Reg(bad))
+}
+
+// Whether `a / b` is the one signed quotient out of range, the least value by -1.
+fn past_least(w: Whole, a: Val, b: Val) -> Val with Panic, Code {
+    let x = test(Test::Eq, w.rep(), a, w.least());
+    let y = test(Test::Eq, w.rep(), b, Val::Bits(0xFFFF_FFFF_FFFF_FFFF));
+    bin(Bin::And, Rep::I1, x, y)
+}
+
+// `o` where its result is known to fit.
+fn plain(o: Arith, w: Whole, r: Rep, a: Val, b: Val) -> Val with Code {
+    let k = match o {
+        Arith::Add => if w.signed { Bin::FitAddS } else { Bin::FitAddU },
+        Arith::Sub => if w.signed { Bin::FitSubS } else { Bin::FitSubU },
+        Arith::Mul => if w.signed { Bin::FitMulS } else { Bin::FitMulU },
+        Arith::Div => if w.signed { Bin::DivS } else { Bin::DivU },
+        Arith::Rem => if w.signed { Bin::RemS } else { Bin::RemU },
+        Arith::Shl => Bin::Shl,
+        Arith::Shr => if w.signed { Bin::ShrS } else { Bin::ShrU },
+    };
+    bin(k, r, a, b)
+}
+
+fn saturating_mul(w: Whole, a: Val, b: Val) -> Val with Panic, Code {
+    let r = w.rep();
+    let (v, bad) = wrapped(if w.signed { Trap::MulS } else { Trap::MulU }, r, a, b);
+    let limit = if w.signed {
+        let below = test(Test::LtS, r, bin(Bin::Xor, r, a, b), Val::Bits(0));
+        select(r, below, w.least(), w.greatest())
+    } else {
+        w.greatest()
+    };
+    select(r, bad, limit, v)
+}
+
+fn shift(
+    cx: &mut Cx,
+    idx: &Index,
+    o: Arith,
+    how: Overflow,
+    c: Call,
+    want: Option<TyId>,
+    to: To,
+) -> Out with Alloc, Panic, Code, Refuse {
+    let p: Option<Bound> = panic_of(cx, idx, c);
+    let (t, a, k) = shifted(cx, idx, c, want) ?? return DEAD;
+    let w = lanes(cx, idx, t);
+    let r = cx.layout(idx, t).rep;
+    match how {
+        Overflow::Proved => (),
+        Overflow::Panics => {
+            if is_vector(cx, t) { cx.refuse(idx, "a checked shift of a vector, in", cx.here.unit) };
+            // Unsigned, so a negative amount is past the width too.
+            let bad = test(Test::LeU, r, Val::Bits(u64::from(w.bits)), k);
+            trap_if(cx, idx, p, bad, "shift amount out of range")
+        },
+        Overflow::Saturates | Overflow::Checked => {
+            cx.refuse(idx, "this shift, in", cx.here.unit)
+        },
+    };
+    let v = plain(o, w, r, a, k);
+    deliver(cx, idx, t, v, to)
+}
+
+pub fn bits(cx: &mut Cx, idx: &Index, o: Bits, c: Call, want: Option<TyId>, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let one = match o {
+        Bits::Not => Some(Un::Not),
+        Bits::CountOnes => Some(Un::CountOnes),
+        Bits::LeadingZeros => Some(Un::LeadingZeros),
+        Bits::TrailingZeros => Some(Un::TrailingZeros),
+        Bits::SwapBytes => Some(Un::SwapBytes),
+        Bits::And
+        | Bits::Or
+        | Bits::Xor
+        | Bits::RotateLeft
+        | Bits::RotateRight
+        | Bits::MulHigh => None,
+    };
+    if let Some(u) = one {
+        let x = arg(cx, idx, c, 0, want) ?? return DEAD;
+        let r = cx.layout(idx, x.ty).rep;
+        // One byte has no other to swap with.
+        let v = match u {
+            Un::SwapBytes if lanes(cx, idx, x.ty).bits == 8 => x.val,
+            _ => un(u, r, x.val),
+        };
+        return deliver(cx, idx, x.ty, v, to)
+    };
+    let turns = match o {
+        Bits::RotateLeft | Bits::RotateRight => true,
+        _ => false,
+    };
+    let (t, a, b) = if turns {
+        shifted(cx, idx, c, want) ?? return DEAD
+    } else {
+        pair_of(cx, idx, c, want) ?? return DEAD
+    };
+    // A mask's truths combine as a vector's lanes do.
+    let k = match o {
+        Bits::And => Bin::And,
+        Bits::Or => Bin::Or,
+        Bits::Xor => Bin::Xor,
+        Bits::RotateLeft => Bin::RotateLeft,
+        Bits::RotateRight => Bin::RotateRight,
+        _ => if lanes(cx, idx, t).signed { Bin::MulHighS } else { Bin::MulHighU },
+    };
+    let r = cx.layout(idx, t).rep;
+    let v = bin(k, r, a, b);
+    deliver(cx, idx, t, v, to)
+}
+
+fn num(cx: &Cx, idx: &Index, t: TyId) -> Num with Alloc, Panic, Refuse {
+    match cx.types.get(t) {
+        Ty::Float(f) => Num::Real(f),
+        Ty::Char => Num::Char,
+        _ => match whole(cx, t) {
+            Some(w) => Num::Whole(w),
+            None => cx.refuse(idx, "a conversion of vectors, in", cx.here.unit),
+        },
+    }
+}
+
+fn real(f: FloatTy) -> Rep {
+    match f {
+        FloatTy::F32 => Rep::F32,
+        FloatTy::F64 => Rep::F64,
+    }
+}
+
+// `v` of type `s` extended by its sign, or cut, to `d`'s width.
+fn resize(v: Val, s: Whole, d: Whole) -> Val with Code {
+    if s.bits == d.bits { return v };
+    let k = if d.bits < s.bits { Cast::Trunc } else if s.signed { Cast::ExtS } else { Cast::ExtU };
+    cast(k, s.rep(), d.rep(), v)
+}
+
+// Whether a value of `s` may lie below `d`'s least, and above its greatest.
+fn may_pass(s: Whole, d: Whole) -> (Bool, Bool) {
+    let below = s.signed && (!d.signed || d.bits < s.bits);
+    (below, d.bits < s.bits || s.bits == d.bits && !s.signed && d.signed)
+}
+
+fn at_most(s: Whole, a: Val, b: Val) -> Val with Code {
+    test(if s.signed { Test::LeS } else { Test::LeU }, s.rep(), a, b)
+}
+
+// `v` of type `s` clamped to `d`'s range.
+fn saturate(v: Val, s: Whole, d: Whole) -> Val with Panic, Code {
+    let (below, above) = may_pass(s, d);
+    let v = v;
+    if below { v = select(s.rep(), at_most(s, d.least(), v), v, d.least()) };
+    if above { v = select(s.rep(), at_most(s, v, d.greatest()), v, d.greatest()) };
+    resize(v, s, d)
+}
+
+// Whether `v` of type `s` is a value of `d`.
+fn in_range(v: Val, s: Whole, d: Whole) -> Val with Panic, Code {
+    let (below, above) = may_pass(s, d);
+    let ok = Val::Bits(1);
+    if below { ok = at_most(s, d.least(), v) };
+    if above {
+        let high = at_most(s, v, d.greatest());
+        ok = if below { bin(Bin::And, Rep::I1, ok, high) } else { high }
+    };
+    ok
+}
+
+fn to_real(v: Val, s: Whole, f: FloatTy) -> Val with Code {
+    cast(if s.signed { Cast::SToF } else { Cast::UToF }, s.rep(), real(f), v)
+}
+
+fn to_whole(v: Val, f: FloatTy, d: Whole) -> Val with Code {
+    cast(if d.signed { Cast::FToS } else { Cast::FToU }, real(f), d.rep(), v)
+}
+
+// `2^k`.
+fn power(k: u32) -> Val {
+    Val::Real((1023 +% u64::from(k)) *% 0x10_0000_0000_0000)
+}
+
+pub fn convert(cx: &mut Cx, idx: &Index, o: Convert, c: Call, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let (from, into) = (type_arg(cx, idx, c, 0), type_arg(cx, idx, c, 1));
+    let (s, d) = (num(cx, idx, from), num(cx, idx, into));
+    let v = (arg(cx, idx, c, 0, Some(from)) ?? return DEAD).val;
+    let checked = match o {
+        Convert::TryFrom => true,
+        Convert::From | Convert::Wrap | Convert::Sat | Convert::Nearest => false,
+    };
+    if checked {
+        let (ok, v) = exactly(v, s, d);
+        let r = if_some(cx, idx, into, ok, to);
+        return some(cx, idx, r, v)
+    };
+    let clamps = match o {
+        Convert::Sat => true,
+        _ => false,
+    };
+    let v = match (s, d) {
+        (Num::Whole(s), Num::Whole(d)) => if clamps { saturate(v, s, d) } else { resize(v, s, d) },
+        (Num::Whole(s), Num::Real(f)) => to_real(v, s, f),
+        (Num::Real(f), Num::Whole(d)) => to_whole(v, f, d),
+        (Num::Real(FloatTy::F64), Num::Real(FloatTy::F32)) => {
+            cast(Cast::FTrunc, Rep::F64, Rep::F32, v)
+        },
+        (Num::Real(FloatTy::F32), Num::Real(FloatTy::F64)) => {
+            cast(Cast::FExt, Rep::F32, Rep::F64, v)
+        },
+        (Num::Char, Num::Whole(d)) => resize(v, CODE, d),
+        (Num::Whole(s), Num::Char) => resize(v, s, CODE),
+        (_, _) => v,
+    };
+    deliver(cx, idx, into, v, to)
+}
+
+// Whether `v` of type `s` is a value of `d`, and that value where it is.
+fn exactly(v: Val, s: Num, d: Num) -> (Val, Val) with Panic, Code {
+    match (s, d) {
+        (Num::Whole(s), Num::Whole(d)) => (in_range(v, s, d), resize(v, s, d)),
+        (Num::Char, Num::Whole(d)) => (in_range(v, CODE, d), resize(v, CODE, d)),
+        (Num::Whole(s), Num::Char) => {
+            let fits = in_range(v, s, CODE);
+            let c = resize(v, s, CODE);
+            // The surrogates map below 0x800, and what is past 0x10FFFF stays past.
+            let x = bin(
+                Bin::Sub,
+                Rep::I32,
+                bin(Bin::Xor, Rep::I32, c, Val::Bits(0xD800)),
+                Val::Bits(0x800),
+            );
+            let scalar = test(Test::LtU, Rep::I32, x, Val::Bits(0x10_F800));
+            (bin(Bin::And, Rep::I1, fits, scalar), c)
+        },
+        // Exact when it lies below `2^k` past the greatest and converts back to itself.
+        (Num::Whole(s), Num::Real(f)) => {
+            let x = to_real(v, s, f);
+            let below = test(Test::FLt, real(f), x, power(s.above()));
+            let back = test(Test::Eq, s.rep(), to_whole(x, f, s), v);
+            (bin(Bin::And, Rep::I1, below, back), x)
+        },
+        (Num::Real(f), Num::Whole(d)) => {
+            let n = to_whole(v, f, d);
+            let back = test(Test::FEq, real(f), to_real(n, d, f), v);
+            let below = test(Test::FLt, real(f), v, power(d.above()));
+            (bin(Bin::And, Rep::I1, back, below), n)
+        },
+        (_, _) => (Val::Bits(1), v),
+    }
+}
+
+pub fn float(cx: &mut Cx, idx: &Index, o: Float, c: Call, want: Option<TyId>, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    if let Float::FromBits = o {
+        let t = type_arg(cx, idx, c, 0);
+        let f = float_ty(cx, idx, t);
+        let (raw, r) = match f {
+            FloatTy::F32 => (U32, Rep::I32),
+            FloatTy::F64 => (U64, Rep::I64),
+        };
+        let v = (arg(cx, idx, c, 0, Some(raw)) ?? return DEAD).val;
+        let v = cast(Cast::Same, r, real(f), v);
+        return deliver(cx, idx, t, v, to)
+    };
+    let one = match o {
+        Float::Neg => Some(Un::FNeg),
+        Float::Abs => Some(Un::FAbs),
+        Float::Sqrt => Some(Un::FSqrt),
+        Float::Floor => Some(Un::FFloor),
+        Float::Ceil => Some(Un::FCeil),
+        Float::Trunc => Some(Un::FTrunc),
+        Float::Round => Some(Un::FRound),
+        _ => None,
+    };
+    if let Some(u) = one {
+        let x = arg(cx, idx, c, 0, want) ?? return DEAD;
+        let v = un(u, real(float_ty(cx, idx, x.ty)), x.val);
+        return deliver(cx, idx, x.ty, v, to)
+    };
+    let two = match o {
+        Float::Add => Some(Bin::FAdd),
+        Float::Sub => Some(Bin::FSub),
+        Float::Mul => Some(Bin::FMul),
+        Float::Div => Some(Bin::FDiv),
+        Float::Rem => Some(Bin::FRem),
+        Float::Min => Some(Bin::FMin),
+        Float::Max => Some(Bin::FMax),
+        _ => None,
+    };
+    if let Some(k) = two {
+        let (t, a, b) = pair_of(cx, idx, c, want) ?? return DEAD;
+        let v = bin(k, real(float_ty(cx, idx, t)), a, b);
+        return deliver(cx, idx, t, v, to)
+    };
+    if let Float::MulAdd = o {
+        let (t, a, b) = pair_of(cx, idx, c, want) ?? return DEAD;
+        let r = real(float_ty(cx, idx, t));
+        let z = (arg(cx, idx, c, 2, Some(t)) ?? return DEAD).val;
+        let v = mul_add(r, a, b, z);
+        return deliver(cx, idx, t, v, to)
+    };
+    let x = arg(cx, idx, c, 0, None) ?? return DEAD;
+    let f = float_ty(cx, idx, x.ty);
+    if let Float::IsNan = o {
+        let v = test(Test::FNe, real(f), x.val, x.val);
+        return deliver(cx, idx, BOOL, v, to)
+    };
+    let (raw, r) = match f {
+        FloatTy::F32 => (U32, Rep::I32),
+        FloatTy::F64 => (U64, Rep::I64),
+    };
+    let v = cast(Cast::Same, real(f), r, x.val);
+    deliver(cx, idx, raw, v, to)
+}
+
+fn float_ty(cx: &Cx, idx: &Index, t: TyId) -> FloatTy with Alloc, Panic, Refuse {
+    match cx.types.get(t) {
+        Ty::Float(f) => f,
+        _ => cx.refuse(idx, "float arithmetic on vectors, in", cx.here.unit),
+    }
+}

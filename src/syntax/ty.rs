@@ -1157,9 +1157,9 @@ pub(super) struct EffectInst<'a>(&'a str, &'a [Ty]);
 
 impl fmt::Display for EffectInst<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)?;
+        Name::plain(self.0).fmt(f)?;
         if !self.1.is_empty() {
-            write!(f, "<{}>", Commas(self.1))?;
+            emit!(f; "<", Commas(self.1), ">")?;
         }
         Ok(())
     }
@@ -1169,15 +1169,16 @@ impl fmt::Display for FactTerm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut first = self.path.is_empty();
         if !first {
-            f.write_str(&self.path.join("."))?;
+            Dotted(&self.path).fmt(f)?;
         }
         for c in &self.consts {
-            match (first, c.sign) {
-                (true, Sign::Plus) => f.write_str(&c.name)?,
-                (true, Sign::Minus) => write!(f, "-{}", c.name)?,
-                (false, Sign::Plus) => write!(f, " + {}", c.name)?,
-                (false, Sign::Minus) => write!(f, " - {}", c.name)?,
-            }
+            let sign = match (first, c.sign) {
+                (true, Sign::Plus) => "",
+                (true, Sign::Minus) => "-",
+                (false, Sign::Plus) => " + ",
+                (false, Sign::Minus) => " - ",
+            };
+            emit!(f; sign, Name::plain(&c.name))?;
             first = false;
         }
         match self.offset {
@@ -1191,20 +1192,23 @@ impl fmt::Display for FactTerm {
 
 impl fmt::Display for OriginPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.path.join("."))?;
+        Dotted(&self.path).fmt(f)?;
         let Some((lo, hi)) = &self.range else {
             return Ok(());
         };
         if hi.path == lo.path && hi.consts == lo.consts && hi.offset == lo.offset + 1 {
-            write!(f, "[{lo}]")
+            emit!(f; "[", lo, "]")
         } else {
-            write!(f, "[{lo}..{hi}]")
+            emit!(f; "[", lo, "..", hi, "]")
         }
     }
 }
 
+/// A type as Core W writes it: under `{:#}` source text, each name raw where the bare word
+/// would be read as something else.
 impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use Name as N;
         match self {
             Ty::Unit => f.write_str("Unit"),
             Ty::Int => f.write_str("Int"),
@@ -1215,55 +1219,76 @@ impl fmt::Display for Ty {
             Ty::Str => f.write_str("Str"),
             Ty::Never => f.write_str("!"),
             Ty::Error => f.write_str("{error}"),
-            Ty::Param(n) => f.write_str(n),
+            Ty::Param(n) => N::ty(n, None).fmt(f),
             Ty::Named(n, h, args) => {
-                f.write_str(n)?;
+                let next = match (args.is_empty(), h) {
+                    (false, _) => Some('<'),
+                    (true, Some(_)) => Some('['),
+                    (true, None) => None,
+                };
+                N::ty(n, next).fmt(f)?;
                 if !args.is_empty() {
-                    write!(f, "<{}>", Commas(args))?;
+                    emit!(f; "<", Commas(args), ">")?;
                 }
                 if let Some(h) = h {
-                    write!(f, "[{}]", h.as_str())?;
+                    emit!(f; "[", N::plain(h), "]")?;
                 }
                 Ok(())
             }
-            Ty::Boxed(r, t) => write!(f, "Box[{r}] {t}"),
+            Ty::Boxed(r, t) => emit!(f; "Box[", N::plain(r), "] ", t),
             Ty::Borrow(m, t, origs) => {
                 f.write_str(m.prefix())?;
                 if let Some(os) = origs {
-                    write!(f, "{{{}}} ", Commas(os))?;
+                    emit!(f; "{", Commas(os), "} ")?;
                 }
-                write!(f, "{t}")
+                // `&mut` is the exclusive borrow, not a shared one of a type `mut`.
+                let swallowed = !m.is_mut() && origs.is_none() && t.is_named("mut");
+                if swallowed && f.alternate() {
+                    f.write_str(RAW)?;
+                }
+                t.fmt(f)
             }
-            Ty::RRef(r, t) => write!(f, "Ref[{r}] {t}"),
-            Ty::Ptr(r, t) => write!(f, "Ptr[{r}] {t}"),
-            Ty::Mem(r) => write!(f, "Mem[{r}]"),
-            Ty::Slice(t) => write!(f, "Slice {t}"),
-            Ty::Gen(r, t) => write!(f, "Gen[{r}] {t}"),
-            Ty::Rc(c, r, t) => write!(f, "{}[{r}] {t}", c.type_name()),
-            Ty::Cont(t, k) => write!(f, "Cont[{t}, {k}]"),
-            Ty::Queue(t, k) => write!(f, "Queue[{t}, {k}]"),
+            Ty::RRef(r, t) => emit!(f; "Ref[", N::plain(r), "] ", t),
+            Ty::Ptr(r, t) => emit!(f; "Ptr[", N::plain(r), "] ", t),
+            Ty::Mem(r) => emit!(f; "Mem[", N::plain(r), "]"),
+            Ty::Slice(t) => emit!(f; "Slice ", t),
+            Ty::Gen(r, t) => emit!(f; "Gen[", N::plain(r), "] ", t),
+            Ty::Rc(c, r, t) => emit!(f; c.type_name(), "[", N::plain(r), "] ", t),
+            Ty::Cont(t, k) => emit!(f; "Cont[", t, ", ", k, "]"),
+            Ty::Queue(t, k) => emit!(f; "Queue[", t, ", ", k, "]"),
             Ty::NewQueue => f.write_str("Queue[?, ?]"),
             Ty::Waker => f.write_str("Waker"),
             Ty::Fd => f.write_str("Fd"),
             Ty::Group => f.write_str("Group"),
-            Ty::Atomic(t) => write!(f, "Atomic[{t}]"),
-            Ty::Simd(n, lane) => write!(f, "Simd[{n}] {}", lane.name()),
-            Ty::Mask(n, lane) => write!(f, "Mask[{n}] {}", lane.name()),
-            Ty::Array(n, t) => write!(f, "Array[{n}] {t}"),
-            Ty::Mutex(t) => write!(f, "Mutex[{t}]"),
-            Ty::Slots(t, k) => write!(f, "Slots[{t}, {k}]"),
+            Ty::Atomic(t) => emit!(f; "Atomic[", t, "]"),
+            Ty::Simd(n, lane) => emit!(f; "Simd[", n, "] ", lane.name()),
+            Ty::Mask(n, lane) => emit!(f; "Mask[", n, "] ", lane.name()),
+            Ty::Array(n, t) => emit!(f; "Array[", n, "] ", t),
+            Ty::Mutex(t) => emit!(f; "Mutex[", t, "]"),
+            Ty::Slots(t, k) => emit!(f; "Slots[", t, ", ", k, "]"),
             Ty::NewSlots => f.write_str("Slots[?, ?]"),
             Ty::Answer(_) => f.write_str("R"),
             Ty::Owner(c, None, ts) if ts.is_empty() => write!(f, "{c}"),
-            Ty::Owner(c, None, ts) => write!(f, "{c}[{}]", Commas(ts)),
-            Ty::Owner(RegionClass::Arena, Some(r), _) => write!(f, "Arena[{r}]"),
-            Ty::Owner(c, Some(r), ts) if ts.is_empty() => write!(f, "{c}[{r};]"),
-            Ty::Owner(c, Some(r), ts) => write!(f, "{c}[{r}; {}]", Commas(ts)),
-            Ty::Fn(ft) => write!(f, "{ft}"),
-            Ty::Dyn(r, Mutability::Shared, h, ft) => write!(f, "Box[{r}] dyn {}{ft}", h.marker()),
-            Ty::Dyn(r, Mutability::Mut, h, ft) => {
-                write!(f, "Box[{r}] dyn mut {}{ft}", h.marker())
+            Ty::Owner(c, None, ts) => emit!(f; c, "[", Commas(ts), "]"),
+            Ty::Owner(RegionClass::Arena, Some(r), _) => emit!(f; "Arena[", N::plain(r), "]"),
+            Ty::Owner(c, Some(r), ts) if ts.is_empty() => emit!(f; c, "[", N::plain(r), ";]"),
+            Ty::Owner(c, Some(r), ts) => emit!(f; c, "[", N::plain(r), "; ", Commas(ts), "]"),
+            Ty::Fn(ft) => ft.fmt(f),
+            Ty::Dyn(r, m, h, ft) => {
+                let mutable = if m.is_mut() { "mut " } else { "" };
+                emit!(f; "Box[", N::plain(r), "] dyn ", mutable, h.marker(), ft)
             }
+        }
+    }
+}
+
+impl Ty {
+    /// Whether it is a type a program names `name` (no built-in one, whatever its spelling).
+    pub(crate) fn is_named(&self, name: &str) -> bool {
+        match self {
+            Ty::Param(n) => n == name,
+            Ty::Named(n, _, _) => n.as_str() == name,
+            _ => false,
         }
     }
 }
@@ -1554,29 +1579,24 @@ impl fmt::Display for FnTy {
             f.write_str("for<")?;
             for (i, rp) in rps.iter().enumerate() {
                 let sep = if i > 0 { ", " } else { "" };
-                write!(f, "{sep}{rp}: region")?;
+                emit!(f; sep, Name::plain(rp), ": region")?;
             }
             f.write_str("> ")?;
         }
         f.write_str("fn")?;
         if !caps.is_empty() {
-            f.write_str("[")?;
-            for (i, c) in caps.iter().enumerate() {
-                let sep = if i > 0 { ", " } else { "" };
-                write!(f, "{sep}{c}")?;
-            }
-            f.write_str("]")?;
+            emit!(f; "[", Commas(caps), "]")?;
         }
         let parens = r.trailing_fn().is_some_and(|g| match limit {
             Some(_) => g.limit.is_none() && !g.portable,
             None => *port && !g.portable,
         });
         match parens {
-            true => write!(f, "({}) -> ({r})", Commas(ps))?,
-            false => write!(f, "({}) -> {r}", Commas(ps))?,
+            true => emit!(f; "(", Commas(ps), ") -> (", r, ")")?,
+            false => emit!(f; "(", Commas(ps), ") -> ", r)?,
         }
         if let Some(b) = limit {
-            write!(f, " within {b}")?;
+            emit!(f; " within ", b)?;
         }
         if *port {
             f.write_str(" portable")?;
@@ -1650,19 +1670,19 @@ impl fmt::Display for CapParam {
         if self.reserve {
             f.write_str("reserve ")?;
         }
-        write!(f, "{}: {}", self.name, self.effect)?;
+        emit!(f; Name::plain(&self.name), ": ", Name::plain(&self.effect))?;
         if !self.effect_args.is_empty() {
             f.write_str("<")?;
             for (i, (t, _)) in self.effect_args.iter().enumerate() {
                 let sep = if i > 0 { ", " } else { "" };
-                write!(f, "{sep}{t}")?;
+                emit!(f; sep, t)?;
             }
             f.write_str(">")?;
         }
         if let Some(r) = &self.region {
-            write!(f, "[{r}]")?;
+            emit!(f; "[", Name::plain(r), "]")?;
         }
-        write!(f, "{}", self.bound)
+        self.bound.fmt(f)
     }
 }
 

@@ -1,0 +1,223 @@
+// One text against another as a unified diff, `--- a`, `+++ b`, then `@@ -l,n +l,n @@` hunks. Its
+// edit script is a shortest one over lines (Myers, "An O(ND) Difference Algorithm").
+use std::buf::{Buf};
+use std::bytes::{find_byte};
+use std::cmp::{DeriveEq, Eq};
+use std::debug::{debug_str};
+use std::string::{String};
+use std::test::{assert_eq};
+
+// Lines around each change.
+const CONTEXT: usize = 3;
+
+enum Edit: forget copy {
+    Keep,
+    Delete,
+    Insert,
+}
+
+impl Eq for Edit = DeriveEq;
+
+// Where the lines of a text are, each with its newline.
+struct Lines {
+    text: &[u8],
+    // The start of each, then the end of the text.
+    at: Buf<usize>,
+}
+
+// A place in an edit script: how many edits, and lines of each text, are before it.
+struct Place: forget copy {
+    edit: usize,
+    a: usize,
+    b: usize,
+}
+
+// The text `a`, named `a_name`, against `b`; empty when they are equal.
+pub fn unified(a_name: &[u8], b_name: &[u8], a: &[u8], b: &[u8]) -> String with Alloc, Panic {
+    let out = String::new();
+    if a == b { return out };
+    out.push_fmt(f"--- {a_name}\n+++ {b_name}\n");
+    let (a, b) = (lines(a), lines(b));
+    let edits = script(&a, &b);
+    let at = Place { edit: 0, a: 0, b: 0 };
+    while let Some(first) = next_change(&edits, at.edit) {
+        let last = first;
+        // A hunk takes every change whose lines around it reach the last one's.
+        while let Some(next) = next_change(&edits, last + 1) {
+            if 2 * CONTEXT + 1 < next - last { break };
+            last = next
+        };
+        // Up to here every line is kept.
+        let kept = first.saturating_sub(CONTEXT) - at.edit;
+        at = Place { edit: at.edit + kept, a: at.a + kept, b: at.b + kept };
+        let end = if last + CONTEXT < edits.len() { last + CONTEXT + 1 } else { edits.len() };
+        let to = at;
+        for &e in &edits[at.edit..end] { to = to.past(e) };
+        let (n, m) = (to.a - at.a, to.b - at.b);
+        out.push_fmt(f"@@ -{start(at.a, n)},{n} +{start(at.b, m)},{m} @@\n");
+        while at.edit < end {
+            let e = edits[at.edit];
+            match e {
+                Keep => put_line(&mut out, ' ', a.line(at.a)),
+                Delete => put_line(&mut out, '-', a.line(at.a)),
+                Insert => put_line(&mut out, '+', b.line(at.b)),
+            };
+            at = at.past(e)
+        }
+    };
+    out
+}
+
+impl Place {
+    fn past(self, e: Edit) -> Place with Panic {
+        let Place { edit, a, b } = self;
+        match e {
+            Keep => Place { edit: edit + 1, a: a + 1, b: b + 1 },
+            Delete => Place { edit: edit + 1, a: a + 1, b },
+            Insert => Place { edit: edit + 1, a, b: b + 1 },
+        }
+    }
+}
+
+// The number a hunk gives its side of `n` lines after the first `before`; an empty one names the
+// line before it.
+fn start(before: usize, n: usize) -> usize with Panic {
+    if n == 0 { before } else { before + 1 }
+}
+
+fn put_line(out: &mut String, mark: char, line: &[u8]) with Alloc {
+    out.push_fmt(f"{mark}{line}");
+    if !line.ends_with(b"\n") { out.push_str("\n\\ No newline at end of file\n") }
+}
+
+fn next_change(edits: &[Edit], from: usize) -> Option<usize> with Panic {
+    for i in from..edits.len() { if edits[i] != Edit::Keep { return Some(i) } };
+    None
+}
+
+fn lines(text: &[u8]) -> Lines with Alloc, Panic {
+    let at: Buf<usize> = Buf::new();
+    let i: usize = 0;
+    while i < text.len() {
+        at.push(i);
+        i = match find_byte(&text[i..], b'\n') {
+            Some(n) => i + n + 1,
+            None => text.len(),
+        }
+    };
+    at.push(i);
+    Lines { text, at }
+}
+
+impl Lines {
+    fn len(&self) -> usize with Panic {
+        self.at.len() - 1
+    }
+
+    fn line(&self, i: usize) -> &{self} [u8] with Panic {
+        &self.text[self.at[i]..self.at[i + 1]]
+    }
+}
+
+// The furthest old line reached with `d` edits, `j` of them deletions, for each `j` in `0..=d`:
+// the place itself is that many old lines and, with `d - j` insertions, `x - j + d - j` new ones.
+// Round `d` is the `d + 1` entries from `d * (d + 1) / 2`.
+struct Rounds {
+    reach: Buf<usize>,
+}
+
+impl Rounds {
+    fn at(&self, d: usize, j: usize) -> usize with Panic {
+        self.reach[d * (d + 1) / 2 + j]
+    }
+
+    // The last of the `d` edits, `0 < d`, that reach furthest with `j` deletions.
+    fn step(&self, d: usize, j: usize) -> Edit with Panic {
+        if j == 0 || j != d && self.at(d - 1, j - 1) < self.at(d - 1, j) {
+            Edit::Insert
+        } else {
+            Edit::Delete
+        }
+    }
+}
+
+// A shortest script from `a` to `b`.
+fn script(a: &Lines, b: &Lines) -> Buf<Edit> with Alloc, Panic {
+    let (n, m) = (a.len(), b.len());
+    let r = Rounds { reach: Buf::new() };
+    let d: usize = 0;
+    'rounds: loop {
+        for j in 0..d + 1 {
+            let x = if d == 0 {
+                0
+            } else if r.step(d, j) == Edit::Insert {
+                r.at(d - 1, j)
+            } else {
+                r.at(d - 1, j - 1) + 1
+            };
+            let y = x - j + (d - j);
+            while x < n && y < m && a.line(x) == b.line(y) {
+                x += 1;
+                y += 1
+            };
+            r.reach.push(x);
+            if n <= x && m <= y { break 'rounds }
+        };
+        d += 1
+    };
+    // Back from the end, whose deletions less insertions are `n - m`.
+    let back: Buf<Edit> = Buf::with_capacity(n + d);
+    let j = (n + d - m) / 2;
+    let x = n;
+    while 0 < d {
+        let e = r.step(d, j);
+        d -= 1;
+        if e == Edit::Delete { j -= 1 };
+        let from = r.at(d, j);
+        let reached = if e == Edit::Delete { from + 1 } else { from };
+        for _ in reached..x { back.push(Edit::Keep) };
+        back.push(e);
+        x = from
+    };
+    for _ in 0..x { back.push(Edit::Keep) };
+    back.reverse();
+    back
+}
+
+fn diffs(a: &[u8], b: &[u8], want: Str) with Alloc, Panic {
+    let got = unified(b"a", b"b", a, b);
+    assert_eq(debug_str(got.as_bytes()), debug_str(want.as_bytes()))
+}
+
+#[test]
+fn equal_texts_have_no_diff() with Alloc, Panic {
+    diffs(b"a\nb\n", b"a\nb\n", "")
+}
+
+#[test]
+fn a_change_keeps_three_lines_around_it() with Alloc, Panic {
+    diffs(
+        b"1\n2\n3\n4\n5\n6\n7\n8\n9\n",
+        b"1\n2\n3\n4\nfive\n6\n7\n8\n9\n",
+        "--- a\n+++ b\n@@ -2,7 +2,7 @@\n 2\n 3\n 4\n-5\n+five\n 6\n 7\n 8\n",
+    )
+}
+
+#[test]
+fn changes_far_apart_are_two_hunks() with Alloc, Panic {
+    diffs(
+        b"1\n2\n3\n4\n5\n6\n7\n8\n9\n",
+        b"2\n3\n4\n5\n6\n7\n8\n9\n10\n",
+        "--- a\n+++ b\n@@ -1,4 +1,3 @@\n-1\n 2\n 3\n 4\n@@ -7,3 +6,4 @@\n 7\n 8\n 9\n+10\n",
+    )
+}
+
+#[test]
+fn an_empty_side_and_a_last_line_without_its_newline_are_named() with Alloc, Panic {
+    diffs(b"", b"1\n", "--- a\n+++ b\n@@ -0,0 +1,1 @@\n+1\n");
+    diffs(
+        b"1\n2",
+        b"1\n2\n",
+        "--- a\n+++ b\n@@ -1,2 +1,2 @@\n 1\n-2\n\\ No newline at end of file\n+2\n",
+    )
+}

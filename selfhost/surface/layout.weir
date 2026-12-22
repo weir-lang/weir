@@ -1,0 +1,1210 @@
+// The canonical layout of a surface file (docs/surface.md §14), from its lossless tree: what each
+// form writes on a `Page`. Tokens and comments keep their order and their text; only white space,
+// the trailing commas of lists, and the order of a member's attributes and its doc comment among
+// them change.
+//
+// What a file holds beside its tree is read once, into tables: each token that is not trivia
+// (`Solid`), and the comments around the few that have some (`Notes`).
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::str::{trim_text_end};
+use surface::doc::{Draft, Mark, Page, Sheet, Spill};
+use surface::token::{DocKind, Sym, Tok};
+use surface::token::{text as bytes_at};
+use surface::tree::{Id, Kind, Tree};
+use surface::word;
+
+// The text of the file `tree` was read from, `src`, on lines of `width` columns where its lists
+// can break to get there.
+pub fn format(tree: &Tree, src: &[u8], width: u32) -> Buf<u8> with Alloc, Panic {
+    let d = Draft::new(src, tree.len());
+    let w = Walk { tree, src, read: read(tree, src), written: 0 };
+    with Sheet(&mut d) { w.file() };
+    if w.written != w.read.solids.len() { Panic.panic("the layout writes every token once") };
+    d.render(width)
+}
+
+// ---- what the walk reads beside the tree
+
+struct Span: forget copy {
+    lo: u32,
+    hi: u32,
+}
+
+// The lines between a token or a comment and what is before it.
+enum Lines: forget copy {
+    // On the same line.
+    Same,
+    // On the next one, or after a comment that ends its line.
+    Next,
+    // Past an empty line.
+    Apart,
+}
+
+impl Eq for Lines = DeriveEq;
+
+struct Comment: forget copy {
+    text: Span,
+    // Whether it documents the member after it, `///`.
+    doc: Bool,
+    // Whether an empty line is before it.
+    apart: Bool,
+}
+
+// The comments of a token.
+struct Notes: forget copy {
+    // Those before it, each on its own line: a run of `Read::comments`.
+    lead: Span,
+    // A block comment before it on its line.
+    inline: Option<Span>,
+    // The comment ending its line.
+    trail: Option<Span>,
+}
+
+impl Notes {
+    const NONE: Notes = Notes { lead: Span { lo: 0, hi: 0 }, inline: None, trail: None };
+}
+
+// A token that is not trivia, a word below.
+struct Solid: forget copy {
+    text: Span,
+    tok: Tok,
+    // The kind of the node holding it, which decides its spacing.
+    by: Kind,
+    // Whether an empty line is before it, after its leading comments.
+    apart: Bool,
+    // Its row of `Read::notes`; the first is every token's that has no comment.
+    notes: u32,
+}
+
+// The index of a `Solid`.
+struct At(u32): copy;
+
+impl Eq for At = DeriveEq;
+
+struct Read {
+    solids: Buf<Solid>,
+    notes: Buf<Notes>,
+    comments: Buf<Comment>,
+    // For each row of the tree, and past its end, the first word at or after it.
+    first: Buf<u32>,
+}
+
+struct Holder: forget copy {
+    end: u32,
+    kind: Kind,
+}
+
+fn read(tree: &Tree, src: &[u8]) -> Read with Alloc, Panic {
+    let n = tree.len();
+    let r = Read {
+        solids: Buf::with_capacity(n / 2),
+        notes: Buf::new(),
+        comments: Buf::new(),
+        first: Buf::with_capacity(n + 1),
+    };
+    r.notes.push(Notes::NONE);
+    let outer: Buf<Holder> = Buf::new();
+    let by = Holder { end: n.wrap::<u32>(), kind: Kind::File };
+    let lines = Lines::Same;
+    // The comments since the last word that no word has yet, from this one on.
+    let lead: u32 = 0;
+    // A block comment, and the lines before it, until what follows says whose it is.
+    let held: Option<(Span, Lines)> = None;
+    for i in 0..n.wrap::<u32>() {
+        while i == by.end { by = outer.pop().expect("a node ends in the one around it") };
+        r.first.push(r.solids.len().wrap::<u32>());
+        let id = Id(i);
+        let tok = match tree.form(id) {
+            Node(kind) => {
+                outer.push(by);
+                by = Holder { end: tree.end(id).0, kind };
+                continue
+            },
+            Leaf(t) => t,
+        };
+        let text = Span { lo: tree.lo(id), hi: tree.hi(id) };
+        match tok {
+            Tok::Space => lines = lines.and(bytes_at(src, text.lo, text.hi)),
+            LineComment | BlockComment | Doc(_) => {
+                if let Some((h, before)) = held { r.place(h, before, false, lead) };
+                held = None;
+                match tok {
+                    BlockComment => held = Some((text, lines)),
+                    // It documents what follows it: never the end of a token's line.
+                    Doc(k) => r.place(
+                        trimmed(src, text),
+                        if lines == Lines::Same { Lines::Next } else { lines },
+                        match k {
+                            DocKind::Outer => true,
+                            DocKind::Inner => false,
+                        },
+                        lead,
+                    ),
+                    _ => r.place(trimmed(src, text), lines, false, lead),
+                };
+                lines = Lines::Same
+            },
+            _ => {
+                let inline: Option<Span> = None;
+                if let Some((h, before)) = held {
+                    if lines == Lines::Same && !is_end(tok) {
+                        inline = Some(h);
+                        lines = before
+                    } else {
+                        r.place(h, before, false, lead)
+                    }
+                };
+                held = None;
+                let to = r.comments.len().wrap::<u32>();
+                let notes = if lead < to || inline.is_some() {
+                    r.notes.push(Notes { lead: Span { lo: lead, hi: to }, inline, trail: None });
+                    r.notes.len().wrap::<u32>() - 1
+                } else {
+                    0
+                };
+                lead = to;
+                r.solids.push(Solid {
+                    text,
+                    tok,
+                    by: by.kind,
+                    apart: lines == Lines::Apart,
+                    notes,
+                });
+                lines = Lines::Same
+            },
+        }
+    };
+    r.first.push(r.solids.len().wrap::<u32>());
+    r
+}
+
+impl Lines {
+    // These, then the white space `b`.
+    fn and(self, b: &[u8]) -> Lines {
+        let l = self;
+        for &c in b {
+            if c == b'\n' {
+                if l != Lines::Same { return Lines::Apart };
+                l = Lines::Next
+            }
+        };
+        l
+    }
+}
+
+fn is_end(t: Tok) -> Bool {
+    match t {
+        Eof => true,
+        _ => false,
+    }
+}
+
+fn trimmed(src: &[u8], c: Span) -> Span with Panic {
+    Span { lo: c.lo, hi: c.lo + trim_text_end(bytes_at(src, c.lo, c.hi)).len().wrap::<u32>() }
+}
+
+impl Read {
+    // Places a comment `before` lines after the last word or comment: it ends that word's line, or
+    // is a leading comment of the next, whose first is `lead`.
+    fn place(&mut self, text: Span, before: Lines, doc: Bool, lead: u32) with Alloc, Panic {
+        let n = self.solids.len();
+        if before == Lines::Same && 0 < n && self.comments.len().wrap::<u32>() == lead {
+            let k = self.own_notes(At(n.wrap::<u32>() - 1));
+            if self.notes[k].trail.is_none() {
+                self.notes[k].trail = Some(text);
+                return
+            }
+        };
+        self.comments.push(Comment { text, doc, apart: before == Lines::Apart })
+    }
+
+    // The index of the notes of `w`, given some if it had none.
+    fn own_notes(&mut self, w: At) -> usize with Alloc, Panic {
+        let i = usize::from(w.0);
+        if self.solids[i].notes == 0 {
+            self.solids[i].notes = self.notes.len().wrap::<u32>();
+            self.notes.push(Notes::NONE)
+        };
+        usize::from(self.solids[i].notes)
+    }
+}
+
+// ---- spacing
+
+// Whether a symbol ending a token and a byte starting the next would lex as one longer symbol or
+// open a comment.
+fn joins(x: Sym, next: u8) -> Bool {
+    match x {
+        Dot => next == b'.',
+        Colon => next == b':',
+        Question => next == b'?',
+        Slash => next == b'/' || next == b'=',
+        Assign => next == b'>' || next == b'=',
+        Amp => next == b'&' || next == b'=',
+        Pipe => next == b'|' || next == b'=',
+        Minus => next == b'>' || next == b'%' || next == b'|' || next == b'=',
+        Plus | Star => next == b'%' || next == b'|' || next == b'=',
+        Bang | Lt | Gt | Percent | Caret | DotDot => next == b'=',
+        WrapAdd | WrapSub | WrapMul | SatAdd | SatSub | SatMul => next == b'=',
+        _ => false,
+    }
+}
+
+// `joins` knows every symbol another starts.
+fn joins_every_prefix() with Panic {
+    comptime for x in variants::<Sym>() {
+        comptime for y in variants::<Sym>() {
+            let (short, long) = (([x] {}).text().as_bytes(), ([y] {}).text().as_bytes());
+            let n = short.len();
+            if n < long.len() && &long[..n] == short && !joins([x] {}, long[n]) {
+                Panic.panic(y.name)
+            }
+        }
+    }
+}
+
+const _: Unit = joins_every_prefix();
+
+fn is_word_byte(c: u8) -> Bool {
+    c in b'a'..=b'z' || c in b'A'..=b'Z' || c in b'0'..=b'9' || c == b'_'
+}
+
+fn is_sym(t: Tok) -> Bool {
+    match t {
+        Sym(_) => true,
+        _ => false,
+    }
+}
+
+// Whether `b` written right after `a` would lex as other tokens.
+fn glues(src: &[u8], a: &Solid, b: &Solid) -> Bool with Panic {
+    let next = src[usize::from(b.text.lo)];
+    if let Sym(x) = a.tok { return is_sym(b.tok) && joins(x, next) };
+    let last = src[usize::from(a.text.hi) - 1];
+    // `b'` opens a byte literal.
+    is_word_byte(last) && is_word_byte(next)
+        || next == b'\'' && bytes_at(src, a.text.lo, a.text.hi) == b"b"
+}
+
+// Whether `b` follows `a` with no space between them, by what each is and the node holding it.
+fn tight(a: &Solid, b: &Solid) -> Bool {
+    match b.tok {
+        // `effect E : P`, as Core W writes inclusion.
+        Sym(Colon) if b.by == Kind::Effect => return false,
+        // An array pattern's rest keeps its space, `[a, ..]`, `[x @ ..]`; a range's `..` has none.
+        Sym(DotDot) if b.by == Kind::PatRest => return false,
+        // A lockstep `for`'s last counter `lo..` keeps its space before the body.
+        Sym(LBrace) if a.by == Kind::ExprFor && a.tok.is_sym(Sym::DotDot) => return false,
+        Sym(RBrace) if a.tok.is_sym(Sym::LBrace) => return true,
+        Sym(Comma | Semi | RParen | RBracket | Dot | Question) => return true,
+        Sym(ColonColon | Colon | DotDot | DotDotEq) => return true,
+        // An index's or a capability list's; an array literal's, a type's and a reflected variant's
+        // or field's, `[v] { [f]: e }`, keep their space.
+        Sym(LBracket) => match b.by {
+            ExprArray | ExprArrayList | Ty | ExprReflectLit | PatternAlt => (),
+            _ => return true,
+        },
+        // `<<` and `>>` are two tokens, as `<<=` and `>>=` are.
+        Sym(Lt | Le) if a.tok.is_sym(Sym::Lt) => return true,
+        Sym(Gt | Ge) if a.tok.is_sym(Sym::Gt) => return true,
+        Sym(Lt | Gt) if is_generic(b.by) => return true,
+        _ => (),
+    };
+    match (a.tok, a.by) {
+        (Sym(LParen | LBracket | Dot | ColonColon | Hash | DotDot | DotDotEq), _) => true,
+        (Sym(Lt), TArgs | TParams | FnRParams) => true,
+        // A prefix operator, a negative literal's sign, a reference's `&` (`&&` in a pattern is two).
+        (Sym(Star | Bang | Minus), ExprUnary | FactSign) => true,
+        (Sym(Minus | Amp | AndAnd), PatternAlt) => true,
+        (Sym(Amp), ExprBorrow | Ty | Recv | ExprMatch | LetCond | Param) => true,
+        _ => b.tok.is_sym(Sym::LParen) && takes_arguments(a, b.by),
+    }
+}
+
+fn is_generic(k: Kind) -> Bool {
+    k == Kind::TArgs || k == Kind::TParams || k == Kind::FnRParams
+}
+
+// Whether the `(` of a node of kind `by` after `a` opens the arguments of what is before it.
+fn takes_arguments(a: &Solid, by: Kind) -> Bool {
+    match by {
+        // `Fn(A)`, `Some(x)`, `[v](p)`; not a tuple's, `for (A, B)`, `let (a, b)`, `pub (A, B)`.
+        Ty | PatternAlt => match a.tok {
+            Ident(_) => true,
+            Kw(word::Word::For | word::Word::Let | word::Word::In | word::Word::Pub) => false,
+            Kw(_) => true,
+            Sym(RBracket) => by == Kind::PatternAlt,
+            _ => false,
+        },
+        Fn | ImplMethod | TraitMethod | Op | OpParam | Clause | Extern | Handler => true,
+        Struct | Variant | AlignAttr | UnsafePortable | ItemAttr | FieldDomain => true,
+        FnBound | ReflectBound | BoundInside | OriginTerm => true,
+        Args | ExprResume | MoveList => true,
+        _ => false,
+    }
+}
+
+// ---- lists
+
+// What is inside a delimiter on one line: nothing, or a space.
+enum Edge: forget copy {
+    Tight,
+    Spaced,
+}
+
+// How a delimited list breaks.
+enum Breaks: forget copy {
+    // Never.
+    Never(Edge),
+    // When it does not fit: an item a line, each with a comma.
+    Fit(Edge),
+    // Always so.
+    Always,
+    // Always, a member a line without commas.
+    Members,
+}
+
+// How the list `open` begins in a node of kind `by` breaks; `None` when it begins none.
+fn breaks(by: Kind, open: Sym) -> Option<Breaks> {
+    let bare = Edge::Tight;
+    Some(match open {
+        LBrace => match by {
+            Effect | Trait | Impl | Handler => Breaks::Members,
+            Struct | Enum | ExprMatch => Breaks::Always,
+            ExprStructLit | ExprNew => Breaks::Fit(Edge::Spaced),
+            PatternAlt => Breaks::Never(Edge::Spaced),
+            BoundDecl | BoundRow | BoundNames | BoundGround | DropsBound => Breaks::Never(bare),
+            UseList | OriginList | Edges | Ty | ExternRow => Breaks::Never(bare),
+            _ => return None,
+        },
+        LParen => match by {
+            Fn | ImplMethod | TraitMethod | Op | Clause | Extern => Breaks::Fit(bare),
+            Handler | Struct | Args | Ty => Breaks::Fit(bare),
+            _ => Breaks::Never(bare),
+        },
+        LBracket if by == Kind::ExprArrayList => Breaks::Fit(bare),
+        LBracket => Breaks::Never(bare),
+        Lt if is_generic(by) => Breaks::Never(bare),
+        Pipe if by == Kind::ExprClosure => Breaks::Never(bare),
+        _ => return None,
+    })
+}
+
+fn closer(open: Sym) -> Sym {
+    match open {
+        LParen => Sym::RParen,
+        LBracket => Sym::RBracket,
+        LBrace => Sym::RBrace,
+        Lt => Sym::Gt,
+        _ => Sym::Pipe,
+    }
+}
+
+// What becomes of the comma after a list's item.
+enum Comma: forget copy {
+    Written(At, How),
+    // The source has none: one is added when the list breaks, before the comment that ended the
+    // item's line, which moves after it.
+    Added(Option<Span>),
+    Absent,
+}
+
+// ---- the walk
+
+// The siblings from row `at`, one that is not trivia unless it is `end`, to row `end`.
+struct Run: forget copy {
+    at: Id,
+    end: Id,
+}
+
+// One item of a comma list, and the comma after it.
+struct Item: forget copy {
+    run: Run,
+    comma: Option<Id>,
+    rest: Run,
+}
+
+// How an item of a file groups with the one before it.
+enum Group: forget copy {
+    Alone,
+    Uses,
+    Consts,
+    // An `impl … = H;`, which has no body.
+    NamedImpls,
+}
+
+impl Eq for Group = DeriveEq;
+
+// What is between two elements of a sequence.
+enum Join: forget copy {
+    // A space or nothing, as `tight` says.
+    BySides,
+    Nothing,
+    OwnLine,
+}
+
+// Whether a body's `{` follows a row or a condition, which breaks before it then.
+enum Then: forget copy {
+    Body,
+    Other,
+}
+
+impl Eq for Then = DeriveEq;
+
+// Whether a block always breaks.
+enum Body: forget copy {
+    // A function's, a clause's, a `finally`'s or drop glue's: always.
+    Item,
+    // When it holds a statement or does not fit.
+    Inner,
+}
+
+// The order a member's attributes are written in.
+const ATTRS: [word::Word; 4] = [
+    word::Word::Test,
+    word::Word::Builtin,
+    word::Word::OnAbort,
+    word::Word::Inline,
+];
+
+fn body_of(by: Kind) -> Body {
+    match by {
+        Fn | ImplMethod | Clause | Finally | DropGlue | Extern => Body::Item,
+        _ => Body::Inner,
+    }
+}
+
+struct Walk {
+    tree: &Tree,
+    src: &[u8],
+    read: Read,
+    // How many words are written.
+    written: usize,
+}
+
+impl Walk {
+    // ---- siblings
+
+    // The siblings from row `at` to row `end`.
+    fn run(&self, at: Id, end: Id) -> Run with Panic {
+        while at != end {
+            match self.tree.form(at) {
+                Leaf(t) if t.is_trivia() || is_end(t) => at = self.tree.end(at),
+                _ => break,
+            }
+        };
+        Run { at, end }
+    }
+
+    fn parts(&self, n: Id) -> Run with Panic {
+        self.run(Id(n.0 + 1), self.tree.end(n))
+    }
+
+    // `i` alone.
+    fn only(&self, i: Id) -> Run with Panic {
+        Run { at: i, end: self.tree.end(i) }
+    }
+
+    // `r` without its first element.
+    fn after(&self, r: Run) -> Run with Panic {
+        self.run(self.tree.end(r.at), r.end)
+    }
+
+    // The first item of `r`.
+    fn item(&self, r: Run) -> Item with Panic {
+        let rest = r;
+        while rest.at != rest.end {
+            if self.is_sym(rest.at, Sym::Comma) {
+                return Item {
+                    run: Run { at: r.at, end: rest.at },
+                    comma: Some(rest.at),
+                    rest: self.after(rest),
+                }
+            };
+            rest = self.after(rest)
+        };
+        Item { run: r, comma: None, rest }
+    }
+
+    // The token closing the delimiter that begins `r`, among its siblings.
+    fn matching(&self, open: Sym, r: Run) -> Option<Id> with Panic {
+        let close = closer(open);
+        let depth: u32 = 0;
+        r = self.after(r);
+        while r.at != r.end {
+            if let Some(Sym(s)) = self.tree.tok(r.at) {
+                if s == close {
+                    if depth == 0 { return Some(r.at) };
+                    depth -= 1
+                } else if s == open {
+                    depth += 1
+                }
+            };
+            r = self.after(r)
+        };
+        None
+    }
+
+    fn is_sym(&self, i: Id, s: Sym) -> Bool with Panic {
+        match self.tree.tok(i) {
+            Some(t) => t.is_sym(s),
+            None => false,
+        }
+    }
+
+    // ---- words and their comments
+
+    // The first word at or after row `i`: of `i`, when it has one.
+    fn first(&self, i: Id) -> At with Panic {
+        At(self.read.first[usize::from(i.0)])
+    }
+
+    // The last word before row `end`.
+    fn last(&self, end: Id) -> At with Panic {
+        At(self.first(end).0 - 1)
+    }
+
+    fn solid(&self, w: At) -> &{self} Solid with Panic {
+        &self.read.solids[usize::from(w.0)]
+    }
+
+    // Whether an empty line is before `w` and its comments.
+    fn is_apart(&self, w: At) -> Bool with Panic {
+        let s = self.solid(w);
+        let lead = self.read.notes[usize::from(s.notes)].lead;
+        if lead.lo < lead.hi { self.read.comments[usize::from(lead.lo)].apart } else { s.apart }
+    }
+
+    fn has_lead(&self, w: At) -> Bool with Panic {
+        let lead = self.read.notes[usize::from(self.solid(w).notes)].lead;
+        lead.lo < lead.hi
+    }
+
+    // Writes the comments before `w`, each on its own line, unless they are written: a form hoists
+    // them out of its group, which they would break.
+    fn lead(&mut self, w: At) with Page, Panic {
+        let s = *self.solid(w);
+        if s.notes == 0 { return };
+        let lead = self.take_lead(s.notes);
+        if lead.lo == lead.hi { return };
+        for k in lead.lo..lead.hi {
+            let c = self.read.comments[usize::from(k)];
+            mark(if lead.lo < k && c.apart { Mark::Blank } else { Mark::Newline });
+            text(c.text.lo, c.text.hi)
+        };
+        mark(if s.apart { Mark::Blank } else { Mark::Newline })
+    }
+
+    fn take_lead(&mut self, notes: u32) -> Span with Panic {
+        let n = &mut self.read.notes[usize::from(notes)];
+        let lead = n.lead;
+        n.lead = Span { lo: 0, hi: 0 };
+        lead
+    }
+
+    // Takes the comment ending the line of the last word of `r`.
+    fn take_trail(&mut self, r: Run) -> Option<Span> with Panic {
+        if self.first(r.at) == self.first(r.end) { return None };
+        let i = usize::from(self.solid(self.last(r.end)).notes);
+        let trail = self.read.notes[i].trail;
+        self.read.notes[i].trail = None;
+        trail
+    }
+
+    // Writes `w`, as `how` says, among its comments.
+    fn put(&mut self, w: At, how: How) with Page, Panic {
+        self.written += 1;
+        let s = *self.solid(w);
+        let i = usize::from(s.notes);
+        if i == 0 { return how.write(s.text) };
+        self.lead(w);
+        if let Some(c) = self.read.notes[i].inline {
+            text(c.lo, c.hi);
+            mark(Mark::Gap)
+        };
+        how.write(s.text);
+        if let Some(c) = self.read.notes[i].trail { end_line(c) }
+    }
+
+    fn tok(&mut self, i: Id) with Page, Panic {
+        let w = self.first(i);
+        self.put(w, How::Whole)
+    }
+
+    // The space, or none, between `a` and the word after it.
+    fn space(&self, a: At, b: At) with Page, Panic {
+        let (a, b) = (self.solid(a), self.solid(b));
+        if !tight(a, b) || glues(self.src, a, b) { mark(Mark::Space) }
+    }
+}
+
+// How a word is written.
+enum How: forget copy {
+    Whole,
+    // As the bytes from its first, a literal kept as it is.
+    Through(u32),
+    // A comma, when its list breaks.
+    IfBroken,
+    // Not at all; its comments stay.
+    Dropped,
+}
+
+impl How {
+    fn write(self, t: Span) with Page {
+        match self {
+            How::Whole => text(t.lo, t.hi),
+            Through(hi) => text(t.lo, hi),
+            IfBroken => mark(Mark::Comma),
+            Dropped => (),
+        }
+    }
+}
+
+fn end_line(c: Span) with Page {
+    comment(c.lo, c.hi);
+    mark(Mark::Newline)
+}
+
+impl Walk {
+    // ---- forms
+
+    fn file(&mut self) with Page, Panic {
+        let root = self.tree.root();
+        // How the item before groups with the next, once there is one.
+        let before: Option<Group> = None;
+        let r = self.parts(root);
+        while r.at != r.end {
+            let i = r.at;
+            r = self.after(r);
+            if self.tree.kind(i).is_none() {
+                self.tok(i);
+                continue
+            };
+            if self.first(i) == self.first(self.tree.end(i)) { continue };
+            let here = self.grouping(i);
+            if let Some(g) = before {
+                // Consecutive `use`s, `const`s and named impls stay together where the source has
+                // them so.
+                let together = g != Group::Alone && g == here && !self.is_apart(self.first(i));
+                mark(if together { Mark::Newline } else { Mark::Blank })
+            };
+            self.node(i);
+            before = Some(here)
+        };
+        let eof = self.last(self.tree.end(root));
+        if before.is_some() && self.has_lead(eof) {
+            mark(if self.is_apart(eof) { Mark::Blank } else { Mark::Newline })
+        };
+        self.lead(eof);
+        self.written += 1
+    }
+
+    fn grouping(&self, i: Id) -> Group with Panic {
+        match self.tree.kind(i) {
+            Some(Use) => Group::Uses,
+            Some(Const) => Group::Consts,
+            Some(Impl) if self.tree.child(i, Kind::ImplAlias).is_some() => Group::NamedImpls,
+            _ => Group::Alone,
+        }
+    }
+
+    fn node(&mut self, n: Id) with Page, Panic {
+        match self.tree.kind(n) {
+            Some(ExprIf) => self.if_chain(n),
+            Some(Block) => self.block(n, Body::Inner),
+            Some(ExprInterp) => self.verbatim(n),
+            Some(ExprBinary) if self.chain_op(n).is_some() => self.chain(n, Then::Other),
+            Some(k) => self.seq(k, self.parts(n)),
+            None => self.tok(n),
+        }
+    }
+
+    // An interpolated literal as written: it is one line, and laying out its holes could break one.
+    fn verbatim(&mut self, n: Id) with Page, Panic {
+        let (from, to) = (self.first(n), self.last(self.tree.end(n)));
+        self.put(from, How::Through(self.solid(to).text.hi));
+        for w in from.0 + 1..to.0 + 1 { self.put(At(w), How::Dropped) }
+    }
+
+    // The operator of `n` when it is `&&` or `||`, which lays out as a chain.
+    fn chain_op(&self, n: Id) -> Option<Sym> with Panic {
+        if !self.tree.is(n, Kind::ExprBinary) { return None };
+        let op = self.after(self.parts(n));
+        if op.at == op.end { return None };
+        match self.tree.tok(op.at) {
+            Some(Sym(AndAnd)) => Some(Sym::AndAnd),
+            Some(Sym(OrOr)) => Some(Sym::OrOr),
+            _ => None,
+        }
+    }
+
+    // `a && b && c`: on one line when it fits, else an operand a line, each after its operator, a
+    // level in. The chain is its operator's left-nested run; an operand of another is its own.
+    fn chain(&mut self, n: Id, then: Then) with Page, Panic {
+        let op = self.chain_op(n);
+        self.lead(self.first(n));
+        let g = group();
+        let left = self.parts(n);
+        while self.chain_op(left.at) == op { left = self.parts(left.at) };
+        self.seq(Kind::ExprBinary, self.only(left.at));
+        let more = indent();
+        // Each operator and its operand follow the node of the chain that ends before them.
+        self.operands(Kind::ExprBinary, self.run(self.tree.end(left.at), self.tree.end(n)));
+        end(more);
+        if then == Then::Body { mark(Mark::Soft) };
+        end(g)
+    }
+
+    // `r`, operators each with its operand, a pair a line when its group breaks.
+    fn operands(&mut self, by: Kind, r: Run) with Page, Panic {
+        while r.at != r.end {
+            let operand = self.after(r);
+            mark(Mark::Line);
+            self.seq(by, Run { at: r.at, end: self.tree.end(operand.at) });
+            r = self.after(operand)
+        }
+    }
+
+    // An arm's pattern `A | B | C`: on one line when it fits, else an alternative a line, each
+    // after its `|`, at the arm's own level.
+    fn alternatives(&mut self, n: Id) with Page, Panic {
+        let r = self.parts(n);
+        let rest = self.after(r);
+        if rest.at == rest.end { return self.node(n) };
+        self.lead(self.first(n));
+        let g = group();
+        self.seq(Kind::Pattern, self.only(r.at));
+        self.operands(Kind::Pattern, rest);
+        end(g)
+    }
+
+    // `r`, children of a node of kind `by`, spaced by `tight`, with lists, blocks and rows laid
+    // out by their own rules.
+    fn seq(&mut self, by: Kind, r: Run) with Page, Panic {
+        let join: Option<Join> = None;
+        while r.at != r.end {
+            let i = r.at;
+            let first = self.first(i);
+            r = self.after(r);
+            if first == self.first(self.tree.end(i)) { continue };
+            match join {
+                Some(BySides) => self.space(At(first.0 - 1), first),
+                Some(OwnLine) => mark(Mark::Newline),
+                Some(Nothing) | None => (),
+            };
+            join = Some(Join::BySides);
+            let kind = match self.tree.form(i) {
+                Leaf(t) => {
+                    if let Sym(open) = t {
+                        if let Some(how) = breaks(by, open) {
+                            let from = Run { at: i, end: r.end };
+                            if let Some(close) = self.matching(open, from) {
+                                self.list(by, i, self.run(self.tree.end(i), close), how);
+                                r = self.after(Run { at: close, end: r.end });
+                                continue
+                            }
+                        }
+                    };
+                    self.tok(i);
+                    continue
+                },
+                Node(k) => k,
+            };
+            match kind {
+                Block => self.block(i, body_of(by)),
+                Row => {
+                    let then = self.what_follows(r);
+                    if then == Then::Body { join = Some(Join::Nothing) };
+                    self.row(i, then)
+                },
+                ItemAttr => {
+                    join = Some(Join::OwnLine);
+                    let past = r;
+                    while past.at != past.end && self.tree.is(past.at, Kind::ItemAttr) {
+                        past = self.after(past)
+                    };
+                    if self.can_order(i, past) {
+                        self.attrs(i, past);
+                        r = past
+                    } else {
+                        self.node(i)
+                    }
+                },
+                // `while a && b { … }` is one group, as an `if` chain is, so a broken condition
+                // breaks the body too. No other form has a node after a chain.
+                ExprBinary if r.at != r.end
+                    && self.tree.tok(r.at).is_none()
+                    && self.chain_op(i).is_some() => {
+                    let g = group();
+                    self.chain(i, Then::Body);
+                    mark(Mark::Space);
+                    self.braces(r.at, body_of(by));
+                    end(g);
+                    r = self.after(r)
+                },
+                Pattern if by == Kind::Arm => self.alternatives(i),
+                _ => self.node(i),
+            }
+        }
+    }
+
+    // What the first element of `r` is to a row before it.
+    fn what_follows(&self, r: Run) -> Then with Panic {
+        if r.at == r.end { return Then::Other };
+        match self.tree.form(r.at) {
+            Node(Block) | Node(ExprBlock) | Leaf(Sym(LBrace)) => Then::Body,
+            _ => Then::Other,
+        }
+    }
+
+    // Whether the attributes from `i` to `past` may be put in order: no comment but the member's
+    // doc comment is among them, or after them before the member.
+    fn can_order(&self, i: Id, past: Run) -> Bool with Panic {
+        let (from, to) = (self.first(i).0, self.first(past.at).0);
+        for w in from..to {
+            let s = *self.solid(At(w));
+            let n = self.read.notes[usize::from(s.notes)];
+            let opens = s.by == Kind::ItemAttr && s.tok.is_sym(Sym::Hash);
+            let leads = n.lead.lo == n.lead.hi || w == from || opens && self.are_docs(n.lead);
+            if !leads || n.inline.is_some() || n.trail.is_some() { return false }
+        };
+        past.at == past.end
+            || self.are_docs(self.read.notes[usize::from(self.solid(At(to)).notes)].lead)
+    }
+
+    fn are_docs(&self, lead: Span) -> Bool with Panic {
+        for k in lead.lo..lead.hi { if !self.read.comments[usize::from(k)].doc { return false } };
+        true
+    }
+
+    // A member's doc comment, wherever among its attributes from `i` to `past` it is, then those
+    // attributes in one order.
+    fn attrs(&mut self, i: Id, past: Run) with Page, Panic {
+        let from = self.first(i);
+        self.lead(from);
+        let to = self.first(past.at).0 + if past.at == past.end { 0 } else { 1 };
+        for w in from.0 + 1..to {
+            let notes = self.solid(At(w)).notes;
+            if notes == 0 { continue };
+            let docs = self.take_lead(notes);
+            for k in docs.lo..docs.hi {
+                let c = self.read.comments[usize::from(k)].text;
+                text(c.lo, c.hi);
+                mark(Mark::Newline)
+            }
+        };
+        let any = false;
+        for which in ATTRS {
+            let r = self.run(i, past.at);
+            while r.at != r.end {
+                if self.tree.attr(r.at) == Some(which) {
+                    if any { mark(Mark::Newline) };
+                    any = true;
+                    self.node(r.at)
+                };
+                r = self.after(r)
+            }
+        }
+    }
+}
+
+impl Walk {
+    // ---- lists
+
+    // The list `open` begins, whose elements are `inside`.
+    fn list(&mut self, by: Kind, open: Id, inside: Run, how: Breaks) with Page, Panic {
+        let close = inside.end;
+        if inside.at == close { return self.empty(open, close) };
+        // `(T,)` is no grouping `(T)`: an only item in parentheses keeps the comma it has, and is
+        // given none, which would make it a tuple.
+        let one = self.is_sym(open, Sym::LParen)
+            && self.item(inside).rest.at == close
+            && (by == Kind::Ty || by == Kind::ExprTuple || by == Kind::PatternAlt);
+        match how {
+            Never(edge) => {
+                self.tok(open);
+                self.edge(edge);
+                let r = inside;
+                while r.at != close {
+                    if r.at != inside.at { mark(Mark::Space) };
+                    let it = self.item(r);
+                    self.item_with_comma(by, it, match it.comma {
+                        Some(c) if one || it.rest.at != close => self.written(c, How::Whole),
+                        Some(c) => self.written(c, How::Dropped),
+                        None => Comma::Absent,
+                    });
+                    r = it.rest
+                };
+                self.edge(edge);
+                self.tok(close)
+            },
+            Always | Members => {
+                self.tok(open);
+                let body = indent();
+                let r = inside;
+                while r.at != close {
+                    self.member_break(r.at != inside.at, r.at);
+                    match how {
+                        Members => {
+                            let next = self.after(r);
+                            self.seq(by, Run { at: r.at, end: self.tree.end(r.at) });
+                            r = next
+                        },
+                        _ => {
+                            let it = self.item(r);
+                            let c = self.broken_comma(it, one);
+                            self.item_with_comma(by, it, c);
+                            r = it.rest
+                        },
+                    }
+                };
+                self.lead(self.first(close));
+                end(body);
+                mark(Mark::Newline);
+                self.tok(close)
+            },
+            Fit(edge) => self.fitted(by, open, inside, edge, one),
+        }
+    }
+
+    fn edge(&self, e: Edge) with Page {
+        match e {
+            Tight => (),
+            Spaced => mark(Mark::Space),
+        }
+    }
+
+    // Before a member or a statement at `i`: an empty line is kept, but before the first.
+    fn member_break(&self, later: Bool, i: Id) with Page, Panic {
+        mark(if later && self.is_apart(self.first(i)) { Mark::Blank } else { Mark::Newline })
+    }
+
+    // What becomes of the comma after `it` in a list that takes one after every item when broken.
+    fn broken_comma(&mut self, it: Item, one: Bool) -> Comma with Panic {
+        match it.comma {
+            Some(c) if one || it.rest.at != it.rest.end => self.written(c, How::Whole),
+            Some(c) => self.written(c, How::IfBroken),
+            None if one => Comma::Absent,
+            None => Comma::Added(self.take_trail(it.run)),
+        }
+    }
+
+    fn written(&self, comma: Id, how: How) -> Comma with Panic {
+        Comma::Written(self.first(comma), how)
+    }
+
+    fn item_with_comma(&mut self, by: Kind, it: Item, c: Comma) with Page, Panic {
+        self.seq(by, it.run);
+        self.comma(c)
+    }
+
+    fn comma(&mut self, c: Comma) with Page, Panic {
+        match c {
+            Written(w, how) => self.put(w, how),
+            Added(trail) => {
+                mark(Mark::Comma);
+                if let Some(t) = trail { end_line(t) }
+            },
+            Absent => (),
+        }
+    }
+
+    // A list on one line, or an item a line, or on the call's line up to a last item that breaks.
+    fn fitted(&mut self, by: Kind, open: Id, inside: Run, edge: Edge, one: Bool) with Page, Panic {
+        self.lead(self.first(open));
+        let l = list();
+        self.tok(open);
+        let i = items(l, match edge {
+            Tight => Mark::Soft,
+            Spaced => Mark::Line,
+        });
+        let r = inside;
+        let spill = loop {
+            let it = self.item(r);
+            let c = self.broken_comma(it, one);
+            if it.rest.at == it.rest.end {
+                let last = last_item();
+                self.seq(by, it.run);
+                end(last);
+                self.comma(c);
+                break if by == Kind::Args
+                    && self.after(it.run).at == it.run.end
+                    && self.spills(it.run.at)
+                {
+                    Spill::LastItem
+                } else {
+                    Spill::Never
+                }
+            };
+            self.item_with_comma(by, it, c);
+            mark(Mark::Line);
+            r = it.rest
+        };
+        self.lead(self.first(inside.end));
+        let c = end_items(i, spill);
+        self.tok(inside.end);
+        end_list(c)
+    }
+
+    // Whether `i`, a call's last argument, may stay on the call's line and break inside itself.
+    fn spills(&self, i: Id) -> Bool with Panic {
+        match self.tree.kind(i) {
+            Some(ExprBlock) | Some(ExprMatch) | Some(ExprStructLit) | Some(ExprNew) => true,
+            Some(ExprClosure) => match self.last_node(i) {
+                Some(b) => self.tree.is(b, Kind::ExprBlock),
+                None => false,
+            },
+            Some(ExprDyn) => match self.last_node(i) {
+                Some(c) => self.spills(c),
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn last_node(&self, i: Id) -> Option<Id> with Panic {
+        let last: Option<Id> = None;
+        for c in self.tree.nodes(i) { last = Some(c) };
+        last
+    }
+
+    // Delimiters with nothing but comments between them, which alone break them.
+    fn empty(&mut self, open: Id, close: Id) with Page, Panic {
+        if !self.has_lead(self.first(close)) {
+            self.tok(open);
+            return self.tok(close)
+        };
+        self.lead(self.first(open));
+        let g = group();
+        self.tok(open);
+        let inside = indent();
+        self.lead(self.first(close));
+        end(inside);
+        mark(Mark::Soft);
+        self.tok(close);
+        end(g)
+    }
+
+    // `with a, b`: an atom a line when it does not fit.
+    fn row(&mut self, n: Id, then: Then) with Page, Panic {
+        let r = self.parts(n);
+        if r.at == r.end { return };
+        if self.tree.tok(r.at).is_none() { return self.seq(Kind::Row, r) };
+        self.lead(self.first(r.at));
+        let g = group();
+        self.tok(r.at);
+        let atoms = indent();
+        r = self.after(r);
+        while r.at != r.end {
+            mark(Mark::Line);
+            let it = self.item(r);
+            let c = match then {
+                Body => self.broken_comma(it, false),
+                Other => match it.comma {
+                    Some(c) if it.rest.at != it.rest.end => self.written(c, How::Whole),
+                    Some(c) => self.written(c, How::Dropped),
+                    None => Comma::Absent,
+                },
+            };
+            self.item_with_comma(Kind::Row, it, c);
+            r = it.rest
+        };
+        end(atoms);
+        if then == Then::Body { mark(Mark::Line) };
+        end(g)
+    }
+
+    // ---- blocks
+
+    // `{ stmt… tail }` in a group of its own.
+    fn block(&mut self, n: Id, body: Body) with Page, Panic {
+        self.lead(self.first(n));
+        let g = group();
+        self.braces(n, body);
+        end(g)
+    }
+
+    // The same with its breaks its enclosing group's.
+    fn braces(&mut self, n: Id, body: Body) with Page, Panic {
+        let r = self.parts(n);
+        if !self.is_sym(r.at, Sym::LBrace) { return self.seq(self.tree.kind(n) ?? Kind::Block, r) };
+        let open = r.at;
+        let close = self.last_token(r);
+        r = self.run(self.tree.end(open), close);
+        if r.at == close { return self.empty(open, close) };
+        let broken = match body {
+            Item => true,
+            Inner => self.has_statement(r),
+        };
+        self.tok(open);
+        let inside = indent();
+        let first = r.at;
+        while r.at != close {
+            if broken { self.member_break(r.at != first, r.at) } else { mark(Mark::Line) };
+            let end = self.after(r);
+            while end.at != close && self.tree.tok(end.at).is_some() { end = self.after(end) };
+            self.seq(Kind::Block, Run { at: r.at, end: end.at });
+            r = end
+        };
+        self.lead(self.first(close));
+        end(inside);
+        mark(if broken { Mark::Newline } else { Mark::Line });
+        self.tok(close)
+    }
+
+    // The last element of `r`.
+    fn last_token(&self, r: Run) -> Id with Panic {
+        loop {
+            let next = self.after(r);
+            if next.at == next.end { return r.at };
+            r = next
+        }
+    }
+
+    // Whether the block holding `r` holds a statement, or more than a tail.
+    fn has_statement(&self, r: Run) -> Bool with Panic {
+        let members: u32 = 0;
+        while r.at != r.end {
+            match self.tree.kind(r.at) {
+                Some(StmtLet) | Some(StmtWith) | Some(StmtExpr) => return true,
+                Some(_) => members += 1,
+                None => if members == 0 { members = 1 },
+            };
+            r = self.after(r)
+        };
+        1 < members
+    }
+
+    // `if c { a } else if d { b } else { e }`: one group, so every block breaks or none.
+    fn if_chain(&mut self, n: Id) with Page, Panic {
+        self.lead(self.first(n));
+        let g = group();
+        self.if_parts(n);
+        end(g)
+    }
+
+    fn if_parts(&mut self, n: Id) with Page, Panic {
+        let r = self.parts(n);
+        let first = r.at;
+        while r.at != r.end {
+            let i = r.at;
+            if i != first { mark(Mark::Space) };
+            r = self.after(r);
+            match self.tree.kind(i) {
+                Some(Block) => self.braces(i, Body::Inner),
+                Some(ExprIf) => self.if_parts(i),
+                Some(ExprBlock) => {
+                    let inner = self.parts(i);
+                    if self.after(inner).at == inner.end && self.tree.is(inner.at, Kind::Block) {
+                        self.braces(inner.at, Body::Inner)
+                    } else {
+                        self.node(i)
+                    }
+                },
+                Some(ExprBinary) if self.chain_op(i).is_some() => self.chain(i, Then::Body),
+                _ => self.node(i),
+            }
+        }
+    }
+}

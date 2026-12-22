@@ -1,0 +1,625 @@
+// Allocation and destruction: `new`, `destroy`, and the drop glue of each type.
+//
+// Core W writes every drop but an arena's, so lowering decides only what a `destroy` runs: the
+// glue of the value's type, one function per type and handlers, and the `free` of the storage it
+// owns, through the capability in scope that serves its region.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use native::intern::{List};
+use native::types::{TyId, Ty, Region, Env, ROOT, UNIT, NEVER, NO_TYS};
+use native::tracked::{stored, release_tracked};
+use native::index::{Index, ExprId, VarId, CapVar, CapUse, Span, CapParam, EffectAt, Body, Block};
+use native::index::{Expr, rows};
+use native::lower::{Cx, Bound, Local, Part, signature};
+use native::insts::{Cap, Inst, What, NO_FNS};
+use native::layout::{guarded, Tag};
+use native::expr::{Out, To, DEAD, expr, deliver, block, dispatch};
+use native::call::{capability, invoke};
+use native::counted::{drop_handle};
+use native::boxed::{drop_boxed};
+use native::with::{carries};
+use native::value::{store, effect_id, perform, count_to, next_turn};
+use native::mir::{Mir, Build, Code, Val, Rep, Rt, Bin, Test, Case, Label, Inst as Do};
+use native::mir::{load, past, within, bin, test, cast, select, Cast};
+use native::refuse::{Refuse};
+
+const UNFIT: Str = "an allocator returned a block that does not fit its request";
+
+// What destroying a value of a type does.
+pub struct Dropped: forget copy {
+    // Whether it runs anything.
+    pub runs: Bool,
+    pub needs: Span<CapParam>,
+}
+
+// The answers `dropped` gave.
+pub struct Drops {
+    known: HashMap<TyId, Dropped>,
+    needs: Buf<CapParam>,
+}
+
+impl Drops {
+    pub fn new() -> Drops with Alloc {
+        Drops { known: HashMap::new(), needs: Buf::new() }
+    }
+}
+
+// `new[c] e`: the value first, then its block.
+pub fn new_box(
+    cx: &mut Cx,
+    idx: &Index,
+    caps: Span<CapUse>,
+    e: ExprId,
+    want: Option<TyId>,
+    to: To,
+) -> Out with Alloc, Panic, Code, Refuse {
+    let c = capability(cx, idx, rows(&idx.cap_uses, caps)[0]);
+    let inner = match want {
+        Some(t) => cx.types.pointee(t),
+        None => None,
+    };
+    if let Expr::Make(_) = idx.expr(e) { cx.here.placed = Some(c.region) };
+    let v = expr(cx, idx, e, inner, To::Value);
+    if v.ty == NEVER || !live() { return DEAD };
+    let l = cx.layout(idx, v.ty);
+    let p = allocate_for(cx, idx, c, l.size, l.align, v, caps);
+    store(cx, idx, v.ty, v.val, p);
+    let ty = cx.types.of(Ty::Boxed(c.region, v.ty));
+    deliver(cx, idx, ty, p, to)
+}
+
+// `c.alloc` of the block `v` goes in: where it aborts, `v` is destroyed on `caps` (R-Edge
+// clause 11). Only a user allocator's does.
+pub fn allocate_for(
+    cx: &mut Cx,
+    idx: &Index,
+    c: Bound,
+    size: u64,
+    align: u64,
+    v: Out,
+    caps: Span<CapUse>,
+) -> Val with Alloc, Panic, Code, Refuse {
+    let guarded = match c.cap {
+        Cap::Handler(_) => dropped(cx, idx, v.ty).runs,
+        Cap::Root(_) | Cap::Arena => false,
+    };
+    if !guarded { return allocate(cx, idx, c, Val::Bits(size), align) };
+    let held = cx.room(idx, v.ty);
+    store(cx, idx, v.ty, v.val, held);
+    cx.push(Part::Field(v.ty, held, caps));
+    let p = allocate(cx, idx, c, Val::Bits(size), align);
+    cx.pop(idx);
+    p
+}
+
+// `c.alloc` of `size` bytes, a run-time count, aligned to `align`: the block's address.
+pub fn allocate(cx: &mut Cx, idx: &Index, c: Bound, size: Val, align: u64) -> Val with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    allocate_aligned(cx, idx, c, size, Val::Bits(align))
+}
+
+// `allocate`, its alignment a run-time value too.
+pub fn allocate_aligned(cx: &mut Cx, idx: &Index, c: Bound, size: Val, align: Val) -> Val with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let r = reg();
+    match c.cap {
+        Cap::Root(_) => runtime(Rt::HeapAlloc, &[size, align], Some(r)),
+        Cap::Arena => runtime(Rt::ArenaAlloc, &[c.word, size, align], Some(r)),
+        Cap::Handler(_) => {
+            let l = Val::Slot(slot(16, 8));
+            put(Do::Store(Rep::I64, size, l, 8));
+            put(Do::Store(Rep::I64, align, past(l, 8), 8));
+            let m = perform(cx, idx, c, b"alloc", &[l]).val;
+            return fitted(m, size, align)
+        },
+    };
+    Val::Reg(r)
+}
+
+// The address of the block at `m`, a `Mem` a user allocator answered: the run halts unless it
+// holds `size` bytes at a multiple of `align`.
+fn fitted(m: Val, size: Val, align: Val) -> Val with Code {
+    let p = load(Rep::Ptr, m, 8);
+    let have = load(Rep::I64, past(m, 8), 8);
+    let (wide, fits, unfit) = (label(), label(), label());
+    put(Do::Branch(test(Test::LeU, Rep::I64, size, have), wide, unfit));
+    put(Do::Label(wide));
+    let gap = align_gap(p, align);
+    put(Do::Branch(test(Test::Eq, Rep::I64, gap, Val::Bits(0)), fits, unfit));
+    put(Do::Label(unfit));
+    runtime(Rt::Halt, &[Val::Text(text(UNFIT.as_bytes()))], None);
+    put(Do::Unreachable);
+    put(Do::Label(fits));
+    p
+}
+
+// The bytes from address `p` to the next multiple of `align`, any number, 0 read as 1.
+pub fn align_gap(p: Val, align: Val) -> Val with Code {
+    let a = cast(Cast::PtrToInt, Rep::Ptr, Rep::I64, p);
+    let zero = test(Test::Eq, Rep::I64, align, Val::Bits(0));
+    let n = select(Rep::I64, zero, Val::Bits(1), align);
+    let gap = bin(Bin::Sub, Rep::I64, n, bin(Bin::RemU, Rep::I64, a, n));
+    bin(Bin::RemU, Rep::I64, gap, n)
+}
+
+// `c.free` of the block of `size` bytes at `p`.
+pub fn release(cx: &mut Cx, idx: &Index, c: Bound, p: Val, size: Val) with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    match c.cap {
+        Cap::Root(_) => runtime(Rt::HeapFree, &[p], None),
+        // Its storage goes when the arena does.
+        Cap::Arena => (),
+        Cap::Handler(_) => {
+            let m = Val::Slot(slot(16, 8));
+            put(Do::Store(Rep::Ptr, p, m, 8));
+            put(Do::Store(Rep::I64, size, past(m, 8), 8));
+            perform(cx, idx, c, b"free", &[m]);
+        },
+    }
+}
+
+struct Gathered {
+    seen: Buf<TyId>,
+    needs: Buf<CapParam>,
+    runs: Bool,
+}
+
+impl Gathered {
+    // Notes a need, once; an arena's `free` does nothing, so it is none.
+    fn need(&mut self, idx: &Index, n: CapParam) with Alloc, Panic {
+        if n.region == Region::Arena && n.effect.effect == effect_id(idx, b"Free") { return };
+        for k in &self.needs { if same(*k, n) { return } };
+        self.needs.push(n)
+    }
+}
+
+fn same(a: CapParam, b: CapParam) -> Bool {
+    a.effect == b.effect && a.region == b.region
+}
+
+// Gives back the block of box type `t` at `p`, in region `r`, through the `Free` that serves it.
+pub fn free_block(
+    cx: &mut Cx,
+    idx: &Index,
+    t: TyId,
+    r: Region,
+    p: Val,
+    size: u64,
+    given: &[Bound],
+) with Alloc, Panic, Code, Refuse {
+    if r == Region::Arena { return };
+    let c = answering(cx, idx, free_in(idx, r), t, given);
+    release(cx, idx, c, p, Val::Bits(size))
+}
+
+// The `Free` that gives back a block in region `r`.
+fn free_in(idx: &Index, r: Region) -> CapParam with Panic {
+    CapParam { effect: EffectAt { effect: effect_id(idx, b"Free"), args: NO_TYS }, region: r }
+}
+
+// The parameter `p` of the `drop` block of a struct whose parameters `env` binds.
+fn homed(cx: &mut Cx, p: CapParam, env: native::types::EnvId) -> CapParam with Alloc, Panic {
+    let args = cx.types.subst_list(p.effect.args, env);
+    let effect = EffectAt { effect: p.effect.effect, args };
+    match p.region {
+        // Any region: the innermost of its effect answers.
+        Region::Ambient => CapParam { effect, region: Region::Ambient },
+        r => CapParam { effect, region: cx.types.region(r, env) },
+    }
+}
+
+fn gather(cx: &mut Cx, idx: &Index, t: TyId, g: &mut Gathered) with Alloc, Panic, Refuse {
+    match cx.types.get(t) {
+        Ty::Boxed(r, u) => {
+            if r != Region::Arena { g.runs = true };
+            g.need(idx, free_in(idx, r));
+            gather(cx, idx, u, g)
+        },
+        Ty::Counted(_, r, u) => {
+            if r != Region::Arena { g.runs = true };
+            gather(cx, idx, u, g);
+            g.need(idx, free_in(idx, r))
+        },
+        // What it captured is in its region, or is copied.
+        Ty::Dyn(r, _) => {
+            if r != Region::Arena { g.runs = true };
+            g.need(idx, free_in(idx, r))
+        },
+        Ty::Array(n, u) => { if n != 0 { gather(cx, idx, u, g) } },
+        Ty::Mutex(u) => gather(cx, idx, u, g),
+        Ty::Arena => g.runs = true,
+        Ty::Tracked(s) => {
+            g.runs = true;
+            for u in &stored(cx, s) { gather(cx, idx, *u, g) }
+        },
+        Ty::Named(d, home, args) => {
+            for s in &g.seen { if *s == t { return } };
+            g.seen.push(t);
+            cx.layout(idx, t);
+            let own = idx.data(d).drop;
+            if let Some(b) = own {
+                g.runs = true;
+                let env = cx.types.env(Env {
+                    types: args,
+                    regions: List(0),
+                    caps: List(0),
+                    ambient: home,
+                    home,
+                });
+                for p in rows(&idx.cap_params, b.caps) { g.need(idx, homed(cx, *p, env)) }
+            };
+            for v in 0..idx.data(d).variants.len {
+                for i in 0..idx.variant(d, v).fields.len {
+                    let f = cx.layouts.part(idx, &mut cx.types, t, v, i).ty;
+                    gather(cx, idx, f, g);
+                    // The block destroys the values it keeps behind raw pointers itself.
+                    if own.is_some() {
+                        if let Ty::Ptr(_, u) = cx.types.get(f) { gather(cx, idx, u, g) }
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+// What destroying a value of type `t` runs and needs, computed once.
+pub fn dropped(cx: &mut Cx, idx: &Index, t: TyId) -> Dropped with Alloc, Panic, Refuse {
+    if let Some(&d) = cx.drops.known.get(&t) { return d };
+    let g = Gathered { seen: Buf::new(), needs: Buf::new(), runs: false };
+    gather(cx, idx, t, &mut g);
+    let at = u32::try_from(cx.drops.needs.len()).expect("a table's rows fit 32 bits");
+    let len = u32::try_from(g.needs.len()).expect("a table's rows fit 32 bits");
+    cx.drops.needs.extend_from_slice(&g.needs[..]);
+    let d = Dropped { runs: g.runs, needs: Span { at, len } };
+    cx.drops.known.insert(t, d);
+    d
+}
+
+// The capabilities destroying a value of type `t` performs on, each effect and region once, in
+// the order its glue takes them (R-DropRow): region `_` is any of the effect's.
+pub fn needs(cx: &mut Cx, idx: &Index, t: TyId) -> Buf<CapParam> with Alloc, Panic, Refuse {
+    let d = dropped(cx, idx, t);
+    let out: Buf<CapParam> = Buf::new();
+    out.extend_from_slice(rows(&cx.drops.needs, d.needs));
+    out
+}
+
+fn answers(idx: &Index, b: Bound, n: CapParam) -> Bool with Panic {
+    idx.serves(b.effect, n.effect) && (n.region == Region::Ambient || b.region == n.region)
+}
+
+// Whether the effect or region of `n` names an arena, which is written as any other is here.
+fn names_arena(cx: &Cx, n: CapParam) -> Bool with Panic {
+    if n.region == Region::Arena { return true };
+    for t in cx.types.tys(n.effect.args) { if cx.types.in_arena(*t) { return true } };
+    false
+}
+
+// Whether `b` answers `n`, regions apart but for storage, which only its own region's gives back.
+fn may_answer(cx: &mut Cx, idx: &Index, b: Bound, n: CapParam) -> Bool with Alloc, Panic {
+    if carries(idx, n.effect.effect) && n.region != Region::Ambient && b.region != n.region {
+        return false
+    };
+    let have = cx.types.bare_list(b.effect.args);
+    let want = cx.types.bare_list(n.effect.args);
+    let have = EffectAt { effect: b.effect.effect, args: have };
+    idx.serves(have, EffectAt { effect: n.effect.effect, args: want })
+}
+
+// The capability for a need that names an arena: a second one of the effect may be another
+// arena's, which nothing here tells apart, unless the `destroy` wrote the first, which stands
+// again among those in scope.
+fn one_of(cx: &mut Cx, idx: &Index, n: CapParam, given: &[Bound]) -> Option<Bound> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let found: Option<Bound> = None;
+    let (again, other) = (false, false);
+    for b in given {
+        if !may_answer(cx, idx, *b, n) { continue };
+        match found {
+            None => found = Some(*b),
+            Some(f) => if f.cap == b.cap && f.word == b.word { again = true } else { other = true },
+        }
+    };
+    if other && !again { cx.refuse(idx, "a drop two capabilities may answer, in", cx.here.unit) };
+    found
+}
+
+// Whether `r` is a user allocator's own, which every installation of one instance shares.
+fn own(r: Region) -> Bool {
+    match r {
+        Region::Own(_) => true,
+        _ => false,
+    }
+}
+
+// The capability that answers `n` where a value of type `t` is destroyed: the first of `given`,
+// which `flatten` ends with those in scope, innermost first; else one the glue around was given.
+fn answering(cx: &mut Cx, idx: &Index, n: CapParam, t: TyId, given: &[Bound]) -> Bound with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    if names_arena(cx, n) || own(n.region) {
+        if let Some(b) = one_of(cx, idx, n, given) { return b }
+    };
+    for b in given { if answers(idx, *b, n) { return *b } };
+    for b in &cx.here.outer { if answers(idx, *b, n) { return *b } };
+    // A handler whose arguments left its regions open.
+    if let Some(b) = one_of(cx, idx, n, given) { return b };
+    let name = match cx.types.get(t) {
+        Ty::Named(d, _, _) => idx.data(d).name,
+        _ => idx.effect(n.effect.effect).name,
+    };
+    cx.refuse(idx, "a drop no capability in scope answers, of", name)
+}
+
+// Destroys the value of type `t` at address `p`; each capability it needs is the first of `given`
+// that serves.
+pub fn destroy_at(cx: &mut Cx, idx: &Index, t: TyId, p: Val, given: &[Bound]) with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    if !dropped(cx, idx, t).runs || !live() { return };
+    match cx.types.get(t) {
+        Ty::Boxed(r, u) => {
+            let q = load(Rep::Ptr, p, 8);
+            destroy_at(cx, idx, u, q, given);
+            let size = cx.layout(idx, u).size;
+            free_block(cx, idx, t, r, q, size, given)
+        },
+        Ty::Counted(_, r, u) => drop_handle(cx, idx, t, r, u, load(Rep::Ptr, p, 8), given),
+        Ty::Dyn(r, f) => {
+            let c = answering(cx, idx, free_in(idx, r), t, given);
+            drop_boxed(cx, idx, f, load(Rep::Ptr, p, 8), c)
+        },
+        Ty::Array(n, u) => {
+            let size = cx.layout(idx, u).size;
+            let turn = count_to(Val::Bits(n));
+            destroy_at(cx, idx, u, within(p, turn.at, size), given);
+            next_turn(turn)
+        },
+        Ty::Mutex(u) => {
+            let at = guarded(cx.layout(idx, u));
+            destroy_at(cx, idx, u, past(p, at), given)
+        },
+        Ty::Arena => runtime(Rt::ArenaDestroy, &[p], None),
+        Ty::Tracked(s) => release_tracked(cx, idx, s, p, given),
+        Ty::Named(_, _, _) => {
+            let caps: Buf<Cap> = Buf::new();
+            let words: Buf<Val> = Buf::new();
+            words.push(p);
+            for n in &needs(cx, idx, t) {
+                let c = answering(cx, idx, *n, t, given);
+                caps.push(c.cap);
+                if cx.insts.held(c.cap) { words.push(c.word) }
+            };
+            let caps = cx.insts.cap_list(&caps[..]);
+            let f = cx.insts.want(Inst { what: What::Glue(t), env: ROOT, caps, fns: NO_FNS });
+            invoke(cx, idx, f, &words[..], UNIT, To::Value);
+        },
+        _ => (),
+    }
+}
+
+// `destroy[c̄] x`.
+pub fn destroy_local(cx: &mut Cx, idx: &Index, x: VarId, caps: Span<CapUse>) with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let given: Buf<Bound> = Buf::new();
+    for c in rows(&idx.cap_uses, caps) { given.push(capability(cx, idx, *c)) };
+    let l = cx.local(x);
+    destroy_at(cx, idx, l.ty, l.at, &given[..])
+}
+
+// The glue of type `t`, whose needs `caps` answer: a struct's `drop` block, then its fields the
+// block did not move out; an enum's variant's fields.
+pub fn glue(cx: &mut Cx, idx: &Index, t: TyId, caps: List<Cap>, m: &mut Mir) with
+    Alloc {alloc: tail},
+    Panic,
+    Refuse,
+{
+    let Ty::Named(d, home, args) = cx.types.get(t) else {
+        Panic.panic("only a data type has a glue function")
+    };
+    let decl = idx.data(d);
+    cx.here.unit = decl.name;
+    let needs = needs(cx, idx, t);
+    let params = signature(cx, idx, UNIT, true, caps, &[UNIT; 0]);
+    m.start(idx.text(decl.name), &params[..], None);
+    {
+        with Build(m);
+        let env = cx.types.env(Env {
+            types: args,
+            regions: List(0),
+            caps: List(0),
+            ambient: home,
+            home,
+        });
+        let nothing = Block { stmts: Span { at: 0, len: 0 }, tail: None };
+        let body = match decl.drop {
+            Some(g) => g.body,
+            None => Body { block: nothing, vars: 0, caps: 0, loops: 0 },
+        };
+        cx.enter(decl.name, env, body, UNIT);
+        let given = glue_caps(cx, &needs, caps);
+        cx.here.outer.extend_from_slice(&given[..]);
+        let p = Val::Param(0);
+        if let Some(g) = decl.drop {
+            cx.bind(VarId(0), Local { ty: t, at: p, closure: None });
+            let i = 0u32;
+            for q in rows(&idx.cap_params, g.caps) {
+                let n = homed(cx, *q, env);
+                let b = own_cap(cx, idx, n, t, &given[..]);
+                cx.bind_cap(CapVar(i), b);
+                i += 1
+            };
+            // A `return` in the block still leaves the fields to destroy.
+            let after = label();
+            cx.here.after = Some(after);
+            block(cx, idx, body.block, Some(UNIT), To::Value);
+            cx.here.after = None;
+            native::mir::begin(after)
+        };
+        parts(cx, idx, t, p, &given[..]);
+        if live() { cx.give_back(idx, Val::Bits(0)) };
+        cx.close()
+    };
+    m.finish()
+}
+
+// The capabilities glue of needs `needs` is given, their words its parameters past the value's
+// address.
+fn glue_caps(cx: &Cx, needs: &Buf<CapParam>, caps: List<Cap>) -> Buf<Bound> with Alloc, Panic {
+    let out: Buf<Bound> = Buf::new();
+    let at = 1u32;
+    for n in needs, c in cx.insts.caps_of(caps) {
+        let word = if cx.insts.held(*c) {
+            at += 1;
+            Val::Param(at - 1)
+        } else {
+            Val::Null
+        };
+        out.push(Bound { cap: *c, word, effect: n.effect, region: n.region })
+    }
+    out
+}
+
+// The capability parameter `n` of a `drop` block is: one of the glue's own needs, or an arena's
+// `free`, which reads no word.
+fn own_cap(cx: &mut Cx, idx: &Index, n: CapParam, t: TyId, given: &[Bound]) -> Bound with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    if n.region == Region::Arena {
+        return Bound { cap: Cap::Arena, word: Val::Null, effect: n.effect, region: n.region }
+    };
+    for b in given { if b.effect == n.effect && b.region == n.region { return *b } };
+    answering(cx, idx, n, t, given)
+}
+
+// Destroys the fields of the data value at `p`, those its `drop` block moved out apart.
+fn parts(cx: &mut Cx, idx: &Index, t: TyId, p: Val, given: &[Bound]) with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let Ty::Named(d, _, _) = cx.types.get(t) else { return };
+    let n = idx.data(d).variants.len;
+    let done = label();
+    match cx.layouts.tag(t) {
+        Tag::Implied => { if n == 1 { fields(cx, idx, t, 0, p, given) } },
+        Tag::Null(empty) => {
+            let full = label();
+            let none = test(Test::Eq, Rep::Ptr, load(Rep::Ptr, p, 8), Val::Null);
+            put(Do::Branch(none, done, full));
+            put(Do::Label(full));
+            fields(cx, idx, t, 1 - empty, p, given)
+        },
+        Tag::Stored(r) => {
+            let cases: Buf<Case> = Buf::new();
+            let owning: Buf<(u32, Label)> = Buf::new();
+            for v in 0..n {
+                if owns(cx, idx, t, v) {
+                    let l = label();
+                    cases.push(Case { value: u64::from(v), to: l });
+                    owning.push((v, l))
+                }
+            };
+            switch(r, load(r, p, 1), &cases[..], done);
+            for &(v, l) in &owning {
+                put(Do::Label(l));
+                fields(cx, idx, t, v, p, given);
+                put(Do::Jump(done))
+            }
+        },
+    };
+    native::mir::begin(done)
+}
+
+// Whether destroying a value of `t` that is its variant `v` runs anything.
+fn owns(cx: &mut Cx, idx: &Index, t: TyId, v: u32) -> Bool with Alloc, Panic, Refuse {
+    let Ty::Named(d, _, _) = cx.types.get(t) else { return false };
+    for i in 0..idx.variant(d, v).fields.len {
+        let f = cx.layouts.part(idx, &mut cx.types, t, v, i).ty;
+        if dropped(cx, idx, f).runs { return true }
+    }
+    false
+}
+
+fn fields(cx: &mut Cx, idx: &Index, t: TyId, v: u32, p: Val, given: &[Bound]) with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let Ty::Named(d, _, _) = cx.types.get(t) else { return };
+    for i in 0..idx.variant(d, v).fields.len {
+        if cx.here.moved.contains(&i) { continue };
+        let f = cx.layouts.part(idx, &mut cx.types, t, v, i);
+        if dropped(cx, idx, f.ty).runs { destroy_at(cx, idx, f.ty, past(p, f.at), given) }
+    }
+}
+
+// Releases the arenas in the value of type `t` at `p`, which nothing receives.
+pub fn release_held(cx: &mut Cx, idx: &Index, t: TyId, p: Val) with Alloc, Panic, Code, Refuse {
+    if !cx.layout(idx, t).owns || !live() { return };
+    match cx.types.get(t) {
+        Ty::Arena | Ty::Tracked(_) => runtime(Rt::ArenaDestroy, &[p], None),
+        Ty::Mutex(u) => {
+            let e = cx.layout(idx, u);
+            release_held(cx, idx, u, past(p, guarded(e)))
+        },
+        Ty::Named(d, _, _) => {
+            let n = idx.data(d).variants.len;
+            let labels: Buf<Label> = Buf::new();
+            for _ in 0..n { labels.push(label()) };
+            let done = label();
+            dispatch(cx, t, p, &labels[..]);
+            for v in 0..n {
+                put(Do::Label(labels[usize::from(v)]));
+                for i in 0..idx.fields_of(d, v).len() {
+                    let i = u32::try_from(i).expect("a field's place");
+                    let part = cx.layouts.part(idx, &mut cx.types, t, v, i);
+                    release_held(cx, idx, part.ty, past(p, part.at))
+                };
+                put(Do::Jump(done))
+            };
+            put(Do::Label(done))
+        },
+        _ => cx.refuse(idx, "an array of arenas, in", cx.here.unit),
+    }
+}
+
+// The value `o` ends where it was made: a statement's.
+pub fn discarded(cx: &mut Cx, idx: &Index, o: Out) with Alloc, Panic, Code, Refuse {
+    if o.ty != NEVER { release_held(cx, idx, o.ty, o.val) }
+}
+
+// The value of type `t` at `p` is moved out, or given up: releasing the place does nothing now.
+pub fn emptied(cx: &mut Cx, idx: &Index, t: TyId, p: Val) with Alloc, Panic, Code, Refuse {
+    let l = cx.layout(idx, t);
+    if l.owns { put(Do::Fill(p, Val::Bits(0), Val::Bits(l.size))) }
+}

@@ -1,0 +1,947 @@
+// The type grammar: type parameters and their bounds, names and paths, rows, types, limits, fact
+// terms and parameters.
+use surface::expr::{add_expr, cmp_op, chain_step, expr, pattern};
+use surface::parse::{Brace, Dots, Fail, Parser, Span, comma_list, opt_list};
+use surface::token::{Sym, Syntax, Tok};
+use surface::tree::{Kind};
+use surface::word::{Word};
+use std::cmp::{Ordinal};
+use std::string::{String};
+
+// A set of words, where a list takes each once.
+pub struct Words: copy {
+    bits: [u64; 3],
+}
+
+impl Words {
+    pub const NONE: Words = Words { bits: [0; 3] };
+
+    // Adds `w`; whether it was not there.
+    pub fn add(&mut self, w: Word) -> Bool with Panic {
+        let i = w.ordinal();
+        let bit = 1u64 << (i % 64).wrap::<u32>();
+        let k = i / 64;
+        if 3 <= k { return false };
+        let fresh = self.bits[k] & bit == 0;
+        self.bits[k] |= bit;
+        fresh
+    }
+
+    pub fn has(&self, w: Word) -> Bool with Panic {
+        let i = w.ordinal();
+        let k = i / 64;
+        k < 3 && self.bits[k] >> (i % 64).wrap::<u32>() & 1 == 1
+    }
+
+    pub fn is_empty(&self) -> Bool {
+        self.bits[0] | self.bits[1] | self.bits[2] == 0
+    }
+}
+
+// What a name declares.
+pub enum Decl: copy {
+    Alias,
+    TypeParam,
+    RegionParam,
+    Effect,
+    Limit,
+    Const,
+    Struct,
+    Enum,
+    Variant,
+    Handler,
+    Trait,
+    Impl,
+    AssocType,
+    AssocRow,
+}
+
+impl Decl {
+    // As an error names one.
+    fn text(self) -> Str {
+        match self {
+            Alias => "an import alias",
+            TypeParam => "a type parameter",
+            RegionParam => "a region parameter",
+            Decl::Effect => "an effect",
+            Limit => "a limit",
+            Const => "a const",
+            Struct => "a struct",
+            Enum => "an enum",
+            Variant => "a variant",
+            Decl::Handler => "a handler",
+            Trait => "a trait",
+            Impl => "an impl",
+            AssocType => "an associated type",
+            AssocRow => "an associated row",
+        }
+    }
+}
+
+// The name a declaration introduces, which is no built-in type's; the prelude declares the handlers
+// `Pool` and `Gen`, and a variant lives in its enum.
+pub fn decl_name(p: &mut Parser, what: Decl) with Alloc, Panic, Syntax, Fail {
+    let w = p.word();
+    let at = p.ident();
+    let free = match (what, w) {
+        (_, Word::SelfType) => false,
+        (Decl::Variant, _) | (Decl::Handler, Word::Pool | Word::Gen) => true,
+        _ => !w.is_type(),
+    };
+    if free { return };
+    p.fail_at(
+        at,
+        String::from_fmt(f"`{w.text()}` is a built-in type name; it cannot name {what.text()}"),
+    )
+}
+
+// Where a type parameter list is written: what its parameters may declare besides bounds.
+pub enum Site: copy {
+    Plain,
+    // An effect's: `= ty`, a default.
+    Effect,
+    // A handler's: `E: effect`, an effect parameter.
+    Handler,
+}
+
+pub fn opt_tparams(p: &mut Parser, site: Site) with Alloc, Panic, Syntax, Fail {
+    if !p.is_sym(Sym::Lt) { return };
+    let n = p.open(Kind::TParams);
+    comma_list(p, Sym::Lt, Sym::Gt, |p| tparam(p, site));
+    p.close(n)
+}
+
+// `r` (a lowercase name: a region), `T [: bounds] [= ty]` (uppercase: a type), or `E: effect`.
+fn tparam(p: &mut Parser, site: Site) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::TParam);
+    let region = !p.is_upper();
+    decl_name(p, Decl::TypeParam);
+    if p.is_sym(Sym::Colon) {
+        if region {
+            p.note_str(
+                p.span(),
+                "a region parameter takes no bound (a lowercase name is a region, an uppercase one a type)",
+            )
+        };
+        p.bump();
+        if p.is_kw(Word::Effect) { effect_param(p, site) } else { tbounds(p) }
+    };
+    if p.eat_sym(Sym::Assign) {
+        match site {
+            Site::Effect => (),
+            _ => p.fail_str("only effect type parameters may declare a default"),
+        };
+        ty(p);
+    };
+    p.close(n)
+}
+
+fn effect_param(p: &mut Parser, site: Site) with Alloc, Panic, Syntax, Fail {
+    let at = p.span();
+    let n = p.open(Kind::TBound);
+    p.bump_kw();
+    p.close(n);
+    match site {
+        Site::Handler => (),
+        _ => p.note_str(at, "only a handler takes an effect parameter (`handler H<E: effect>`)"),
+    };
+    if p.is_sym(Sym::Plus) { p.fail_str("an effect parameter takes no other bound") }
+}
+
+// Bounds joined by `+`, each once, one destruction kind among them.
+pub fn tbounds(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let (seen, has_destr) = (Words::NONE, false);
+    loop {
+        let w = p.word();
+        let destr = is_destr(w);
+        let again = if destr { has_destr } else { seen.has(w) };
+        tbound(p, w, again);
+        if destr {
+            has_destr = true
+        } else if w != Word::Name {
+            seen.add(w);
+        };
+        if !p.eat_sym(Sym::Plus) { return }
+    }
+}
+
+fn is_destr(w: Word) -> Bool {
+    match w {
+        Word::Forget | Word::Destruct | Word::Linear => true,
+        _ => false,
+    }
+}
+
+// The bound that starts with `w`, `again` when the list has it.
+fn tbound(p: &mut Parser, w: Word, again: Bool) with Alloc, Panic, Syntax, Fail {
+    let start = p.mark();
+    let n = p.open(Kind::TBound);
+    let at = p.ident();
+    match w {
+        Word::Forget | Word::Destruct | Word::Linear => {
+            if again {
+                p.fail_at(at, String::from_fmt(f"duplicate destruction bound `{w.text()}`"))
+            }
+        },
+        Word::Copy | Word::Portable | Word::Fix | Word::Owned => { if again { twice(p, at, w) } },
+        Word::Drops => {
+            n = p.recast(n, Kind::DropsBound);
+            p.tree.last_is_kw();
+            if again { twice(p, at, w) };
+            qual_name_list(p)
+        },
+        Word::Reflect => {
+            n = p.recast(n, Kind::ReflectBound);
+            p.tree.last_is_kw();
+            if again { twice(p, at, w) };
+            p.eat_kw(Word::Struct);
+            opt_list(p, Sym::LParen, Sym::RParen, qual_name)
+        },
+        Word::FnTrait if p.is_sym(Sym::LParen) => {
+            n = p.recast(n, Kind::FnBound);
+            p.tree.last_is_kw();
+            fn_bound(p, at)
+        },
+        _ => {
+            n = p.recast(n, Kind::TraitBound);
+            let name = p.tree.open(start, Kind::QualName);
+            path_rest(p);
+            p.close(name);
+            bound_targs(p)
+        },
+    };
+    p.close(n)
+}
+
+fn twice(p: &mut Parser, at: Span, w: Word) -> ! with Alloc, Syntax, Fail {
+    p.fail_at(at, String::from_fmt(f"duplicate type bound `{w.text()}`"))
+}
+
+// A trait bound's `<τ̄, X = U, …>`: its arguments, then any associated types it fixes.
+fn bound_targs(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    if !p.is_sym(Sym::Lt) { return };
+    let n = p.open(Kind::TArgs);
+    comma_list(p, Sym::Lt, Sym::Gt, |p| {
+        if !(p.is_ident() && p.is_sym_at(1, Sym::Assign)) {
+            ty(p);
+            return
+        };
+        let n = p.open(Kind::AssocArg);
+        p.bump();
+        p.bump();
+        ty(p);
+        p.close(n)
+    });
+    p.close(n)
+}
+
+// `(τ̄) [-> τ]` after the `Fn` at `at` in a bound.
+fn fn_bound(p: &mut Parser, at: Span) with Alloc, Panic, Syntax, Fail {
+    let k: usize = 0;
+    comma_list(p, Sym::LParen, Sym::RParen, |p| {
+        k += 1;
+        ty(p);
+    });
+    if p.eat_sym(Sym::Arrow) {
+        ty(p);
+    };
+    if 3 < k { p.fail_str_at(at, "a closure bound takes at most 3 parameters (`Fn0` to `Fn3`)") }
+}
+
+// One identifier.
+pub fn name(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.ident();
+}
+
+// `{ name, … }`.
+fn ident_list(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    comma_list(p, Sym::LBrace, Sym::RBrace, name)
+}
+
+// An item named where only an item can be: `name`, `m::name`, `a::b::name`.
+pub fn qual_name(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::QualName);
+    p.ident();
+    path_rest(p);
+    p.close(n)
+}
+
+// The `:: ident` segments after a path's first.
+fn path_rest(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    while p.eat_sym(Sym::ColonColon) {
+        p.ident();
+    }
+}
+
+// `{ path, … }`.
+pub fn qual_name_list(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    comma_list(p, Sym::LBrace, Sym::RBrace, qual_name)
+}
+
+// An item's row, `with a, b`, a comma allowed before the body or the `;`.
+pub fn opt_row(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    if !p.is_kw(Word::With) { return };
+    let n = p.open(Kind::Row);
+    p.bump_kw();
+    loop {
+        row_atom(p);
+        if !p.eat_sym(Sym::Comma) || p.is_sym(Sym::LBrace) || p.is_sym(Sym::Semi) { break }
+    };
+    p.close(n)
+}
+
+fn row_atom(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::RowAtom);
+    // `reserve E`: a capability a `pub fn` need not use yet.
+    if p.is_kw(Word::Reserve) && p.is_ident_at(1) { p.bump_kw() };
+    if p.is_ident() && p.is_sym_at(1, Sym::Colon) {
+        p.bump();
+        p.bump()
+    };
+    qual_name(p);
+    opt_targs(p);
+    opt_in_region(p);
+    bound_decl(p);
+    p.close(n)
+}
+
+// A row atom's bound: `[{op: kind, …}]`, then attributes, `row {…}` and `inside(…)`. A `{` starts
+// one only before `ident :`; else it opens the body.
+fn bound_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let kinds = p.is_sym(Sym::LBrace) && p.is_ident_at(1) && p.is_sym_at(2, Sym::Colon);
+    if !kinds && !at_bound_word(p) { return };
+    let n = p.open(Kind::BoundDecl);
+    if kinds {
+        comma_list(p, Sym::LBrace, Sym::RBrace, |p| {
+            let n = p.open(Kind::BoundOpKind);
+            p.ident();
+            p.expect_sym(Sym::Colon);
+            control_kind(p);
+            p.close(n)
+        })
+    };
+    let seen = Words::NONE;
+    while at_bound_word(p) {
+        let w = p.word();
+        let at = p.ident();
+        if !seen.add(w) {
+            p.fail_at(at, String::from_fmt(f"duplicate bound attribute `{w.text()}`"))
+        };
+        match w {
+            Word::Row => {
+                p.tree.last_is_kw();
+                let n = p.open(Kind::BoundRow);
+                comma_list(p, Sym::LBrace, Sym::RBrace, bound_row_atom);
+                p.close(n)
+            },
+            Word::Inside => {
+                p.tree.last_is_kw();
+                let n = p.open(Kind::BoundInside);
+                comma_list(p, Sym::LParen, Sym::RParen, name);
+                p.close(n)
+            },
+            _ => (),
+        }
+    };
+    p.close(n)
+}
+
+fn at_bound_word(p: &Parser) -> Bool with Panic {
+    let w = p.word();
+    w.is_bound_attr() || w == Word::Row || (w == Word::Inside && p.is_sym_at(1, Sym::LParen))
+}
+
+pub fn control_kind(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    if !p.word().is_control_kind() { p.expected("control kind") };
+    p.bump_kw()
+}
+
+pub fn opt_targs(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    if p.is_sym(Sym::Lt) { targs(p) }
+}
+
+pub fn targs(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::TArgs);
+    comma_list(p, Sym::Lt, Sym::Gt, |p| {
+        ty(p);
+    });
+    p.close(n)
+}
+
+// Where a type is written, which decides where the `fn` type it is or ends in stops.
+pub enum Place: copy {
+    Inner,
+    // A parameter's or a field's whole type: its row ends before `name :`, which starts the next.
+    Item,
+    // A closure literal's result: a `within B {` after it is the closure's body, and a limit on the
+    // type is written in parentheses, `-> (fn() -> T within B)`.
+    Closure,
+}
+
+// Whether a type ends in a `fn` type written without parentheses, a `fn` type or a borrow of one.
+// Such a type takes the `within` after it while its limit slot is open, so a function's limit after
+// it needs the type in parentheses.
+pub enum Tail: copy {
+    Bare,
+    Fn,
+}
+
+pub fn ty(p: &mut Parser) -> Tail with Alloc, Panic, Syntax, Fail {
+    ty_in(p, Place::Inner)
+}
+
+pub fn item_ty(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    ty_in(p, Place::Item);
+}
+
+pub fn ty_in(p: &mut Parser, at: Place) -> Tail with Alloc, Panic, Syntax, Fail {
+    p.descend();
+    let n = p.open(Kind::Ty);
+    let tail = match p.tok() {
+        Tok::Sym(Sym::Bang) => {
+            p.bump();
+            Tail::Bare
+        },
+        Tok::Sym(Sym::Amp) => borrow_ty(p, at),
+        Tok::Sym(Sym::LBracket) => {
+            array_ty(p);
+            Tail::Bare
+        },
+        Tok::Sym(Sym::LParen) => {
+            paren_ty(p);
+            Tail::Bare
+        },
+        Tok::Ident(w) => {
+            if w == Word::Fn || (w == Word::For && p.is_sym_at(1, Sym::Lt)) {
+                fn_ty(p, at);
+                Tail::Fn
+            } else {
+                if w == Word::Dyn { dyn_ty(p) } else { named_ty(p, w) };
+                Tail::Bare
+            }
+        },
+        _ => p.expected("type"),
+    };
+    p.close(n);
+    p.ascend();
+    tail
+}
+
+// `&[{origin, …}] [mut] T`.
+fn borrow_ty(p: &mut Parser, at: Place) -> Tail with Alloc, Panic, Syntax, Fail {
+    p.bump();
+    if p.is_sym(Sym::LBrace) {
+        let n = p.open(Kind::OriginList);
+        comma_list(p, Sym::LBrace, Sym::RBrace, origin);
+        p.close(n)
+    };
+    p.eat_kw(Word::Mut);
+    ty_in(p, at)
+}
+
+// `x.f`, or an element range of the buffer it names, `x.f[i]`, `x.f[lo..hi]`.
+fn origin(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::OriginPath);
+    p.ident();
+    while p.eat_sym(Sym::Dot) {
+        p.ident();
+    };
+    if p.eat_sym(Sym::LBracket) {
+        origin_term(p);
+        if p.eat_sym(Sym::DotDot) { origin_term(p) };
+        p.expect_sym(Sym::RBracket)
+    };
+    p.close(n)
+}
+
+// `[T; N]`, an inline array, or `[T]`, the unsized view behind a `&`. A length that is one literal
+// or a `const`'s name, `N` or `m::N`, stays tokens; any other expression is a node.
+fn array_ty(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.bump();
+    ty(p);
+    if p.eat_sym(Sym::Semi) {
+        if is_int(p.tok()) && p.is_sym_at(1, Sym::RBracket) {
+            p.bump()
+        } else if p.is_ident() && p.is_sym_at(1, Sym::RBracket) {
+            p.bump()
+        } else if p.is_ident() && p.is_sym_at(1, Sym::ColonColon) && p.is_sym_at(3, Sym::RBracket) {
+            p.bump();
+            p.bump();
+            p.ident();
+        } else {
+            expr(p)
+        }
+    };
+    p.expect_sym(Sym::RBracket)
+}
+
+fn is_int(t: Tok) -> Bool {
+    match t {
+        Tok::Int(_) => true,
+        _ => false,
+    }
+}
+
+// `()`, `(T)`, a grouping, or a tuple `(A, B, …)`.
+fn paren_ty(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.bump();
+    if p.eat_sym(Sym::RParen) { return };
+    ty(p);
+    while p.eat_sym(Sym::Comma) && !p.is_sym(Sym::RParen) {
+        ty(p);
+    };
+    p.expect_sym(Sym::RParen)
+}
+
+// `[for<r, …>] fn(τ̄) [-> τ] [within B] [portable] [with row]`. `portable` comes before the row,
+// whose last atom would take it.
+fn fn_ty(p: &mut Parser, at: Place) with Alloc, Panic, Syntax, Fail {
+    opt_fn_rparams(p);
+    p.expect_kw(Word::Fn);
+    comma_list(p, Sym::LParen, Sym::RParen, |p| {
+        ty(p);
+    });
+    if p.eat_sym(Sym::Arrow) {
+        ty_in(p, at);
+    };
+    match at {
+        Place::Closure => (),
+        _ => opt_within(p),
+    };
+    p.eat_kw(Word::Portable);
+    type_row(p, at);
+    if p.is_kw(Word::Env) {
+        let env = p.span();
+        p.bump_kw();
+        bound_expr(p);
+        p.eat_kw(Word::Portable);
+        p.note_str(
+            env,
+            "a `fn` type's limit is written `within B` before its row: `env B` is its old form",
+        )
+    }
+}
+
+// `dyn Fn(τ̄) [-> τ] [with row] [+ &]`, `dyn FnMut(…)`: a boxed closure's type, `Box`'s argument;
+// with `+ &` the box may hold borrows.
+fn dyn_ty(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.bump_kw();
+    if !(p.is_kw(Word::FnTrait) || p.is_kw(Word::FnMutTrait)) {
+        p.expected("`Fn` or `FnMut` after `dyn`")
+    };
+    p.bump_kw();
+    comma_list(p, Sym::LParen, Sym::RParen, |p| {
+        ty(p);
+    });
+    if p.eat_sym(Sym::Arrow) {
+        ty(p);
+    };
+    type_row(p, Place::Inner);
+    if p.eat_sym(Sym::Plus) { p.expect_sym(Sym::Amp) }
+}
+
+// The type the name `w` starts, with the arguments and the region that built-in types take.
+fn named_ty(p: &mut Parser, w: Word) with Alloc, Panic, Syntax, Fail {
+    p.bump();
+    match w {
+        _ if w.is_plain_type() => (),
+        // `Self`, or `Self::X`, an associated type of the trait or impl.
+        Word::SelfType => {
+            if p.eat_sym(Sym::ColonColon) {
+                p.ident();
+            }
+        },
+        Word::Mem => opt_in_region(p),
+        Word::Box | Word::Ref | Word::Gen | Word::Ptr | Word::Rc | Word::Arc => {
+            one_targ(p);
+            opt_in_region(p)
+        },
+        Word::Atomic | Word::Mutex => one_targ(p),
+        Word::Simd | Word::Mask => lane_targs(p),
+        Word::ContType | Word::Queue | Word::Slots => {
+            let n = p.open(Kind::TArgs);
+            p.expect_sym(Sym::Lt);
+            ty(p);
+            p.expect_sym(Sym::Comma);
+            let k = p.word();
+            control_kind(p);
+            if k != Word::Linear && k != Word::Once {
+                p.fail_str("a continuation's kind is `linear` or `once` (its clause's kind)")
+            };
+            p.expect_sym(Sym::Gt);
+            p.close(n)
+        },
+        Word::Tracked | Word::Pool => opt_targs(p),
+        _ => {
+            path_rest(p);
+            opt_targs(p);
+            opt_in_region(p)
+        },
+    }
+}
+
+// `<ty>`, one type argument.
+pub fn one_targ(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::TArgs);
+    p.expect_sym(Sym::Lt);
+    ty(p);
+    p.expect_sym(Sym::Gt);
+    p.close(n)
+}
+
+// `<ty, N>`: a vector type's lane type and lane count, a literal or a `const`, `N` or `m::N`.
+pub fn lane_targs(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::TArgs);
+    p.expect_sym(Sym::Lt);
+    ty(p);
+    p.expect_sym(Sym::Comma);
+    if is_int(p.tok()) {
+        p.bump()
+    } else if p.is_ident() {
+        p.bump();
+        if p.eat_sym(Sym::ColonColon) {
+            p.ident();
+        }
+    } else {
+        p.expected("a lane count (an integer literal or a `const`)")
+    };
+    p.expect_sym(Sym::Gt);
+    p.close(n)
+}
+
+fn opt_in_region(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    if !p.eat_kw(Word::In) { return };
+    let n = p.open(Kind::Region);
+    p.ident();
+    p.close(n)
+}
+
+// `for<r, s, …>` before a `fn` type or a closure: lowercase names, regions.
+pub fn opt_fn_rparams(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    if !p.eat_kw(Word::For) { return };
+    let n = p.open(Kind::FnRParams);
+    comma_list(p, Sym::Lt, Sym::Gt, |p| {
+        let at = p.span();
+        decl_name(p, Decl::RegionParam);
+        if p.starts_upper(at) {
+            let m = String::from_fmt(
+                f"`for<…>` binds regions, which are lowercase; `{p.text(at)}` names a type",
+            );
+            p.note(at, m)
+        }
+    });
+    p.close(n)
+}
+
+// `within B` before a row: a function's or a `fn` type's limit.
+pub fn opt_within(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    if p.eat_kw(Word::Within) { bound_expr(p) }
+}
+
+// The row of a `fn` type or a `dyn Fn`. After a comma it goes on only where an atom can start, so a
+// list holding the type needs no parentheses; a comma before `{` or `;` is the row's own, as an
+// item's row takes it.
+fn type_row(p: &mut Parser, at: Place) with Alloc, Panic, Syntax, Fail {
+    if !p.is_kw(Word::With) { return };
+    let n = p.open(Kind::Row);
+    p.bump_kw();
+    loop {
+        row_atom(p);
+        if !p.is_sym(Sym::Comma) { break };
+        if p.is_sym_at(1, Sym::LBrace) || p.is_sym_at(1, Sym::Semi) {
+            p.bump();
+            break
+        };
+        if !row_goes_on(p, at) {
+            p.row_end = Some(p.at(1).lo);
+            break
+        };
+        p.bump()
+    };
+    p.close(n)
+}
+
+// Whether the token after the comma at the cursor starts another atom of a type's row: a name that
+// is no built-in type and, in an item's type, not followed by `:`.
+fn row_goes_on(p: &Parser, at: Place) -> Bool with Panic {
+    if !p.is_ident_at(1) { return false };
+    let w = p.word_at(1);
+    if w == Word::Fn || w == Word::For || w.is_type() { return false };
+    match at {
+        Place::Item => !p.is_sym_at(2, Sym::Colon),
+        _ => true,
+    }
+}
+
+// `BTERM (+ BTERM)*`: each term a `limit` item's name or written components.
+pub fn bound_expr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::BoundExpr);
+    bound_term(p);
+    while p.eat_sym(Sym::Plus) { bound_term(p) };
+    p.close(n)
+}
+
+// Whether `w` starts a limit's written components, and so names no limit.
+pub fn is_component(w: Word) -> Bool {
+    w == Word::Names || w == Word::Ground || w == Word::Edges
+}
+
+// A limit's name, or `names`, `ground` and `edges` in that order, at least one.
+fn bound_term(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    if !is_component(p.word()) {
+        if !p.is_ident() { p.expected("a limit (a `limit` name, `names`, `ground` or `edges`)") };
+        return qual_name(p)
+    };
+    let n = p.open(Kind::BoundParts);
+    if p.is_kw(Word::Names) {
+        let n = p.open(Kind::BoundNames);
+        p.bump_kw();
+        match p.word() {
+            Word::Any => p.bump_kw(),
+            Word::Only | Word::Except => {
+                p.bump_kw();
+                qual_name_list(p)
+            },
+            _ => p.expected("`any`, `only` or `except` after `names`"),
+        };
+        p.close(n)
+    };
+    bound_ground(p);
+    if p.is_kw(Word::Edges) {
+        let n = p.open(Kind::Edges);
+        p.bump_kw();
+        comma_list(
+            p,
+            Sym::LBrace,
+            Sym::RBrace,
+            |p| match p.word() {
+                Word::EdgeA | Word::EdgeS => p.bump_kw(),
+                _ => p.expected("an edge `A` or `S`"),
+            },
+        );
+        p.close(n)
+    };
+    p.close(n)
+}
+
+// `ground [except] {atom, …}`, if it starts here.
+fn bound_ground(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    if !p.is_kw(Word::Ground) { return };
+    let n = p.open(Kind::BoundGround);
+    p.bump_kw();
+    p.eat_kw(Word::Except);
+    comma_list(p, Sym::LBrace, Sym::RBrace, |p| {
+        if !p.word().is_ground_atom() {
+            p.expected(
+                "a ground atom (`heap`, `block`, `io`, `halt`, `thread`, `diverge` or `foreign`)",
+            )
+        };
+        p.bump_kw()
+    });
+    p.close(n)
+}
+
+// One atom of a bound's `row {…}`: an effect's or a ground atom's name, or a wildcard in a limit's
+// words, `names any|except {E, …} [ground [except] {g, …}]`.
+fn bound_row_atom(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    if !p.is_kw(Word::Names) { return name(p) };
+    let n = p.open(Kind::BoundParts);
+    let names = p.open(Kind::BoundNames);
+    p.bump_kw();
+    match p.word() {
+        Word::Any => p.bump_kw(),
+        Word::Except => {
+            p.bump_kw();
+            ident_list(p)
+        },
+        _ => p.expected(
+            "`any` or `except {…}` after `names` in a row (a row's wildcard takes a limit's `names any` or `names except`; the effects it names, it lists itself)",
+        ),
+    };
+    p.close(names);
+    bound_ground(p);
+    p.close(n)
+}
+
+// The facts of a `requires` or an `invariant`, separated by `,` or `&&`.
+pub fn fact_atoms(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    fact_atom(p);
+    while p.eat_sym(Sym::Comma) || p.eat_sym(Sym::AndAnd) { fact_atom(p) }
+}
+
+// An `ensures`' chains, separated by commas: `[V(pat) =>] fact { && fact }`, the guard scoping the
+// whole chain.
+pub fn ensure_atoms(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    loop {
+        let n = p.open(Kind::FactChain);
+        if at_guard(p) {
+            let n = p.open(Kind::FactGuard);
+            pattern(p);
+            p.expect_sym(Sym::FatArrow);
+            p.close(n)
+        };
+        fact_atom(p);
+        while p.eat_sym(Sym::AndAnd) { fact_atom(p) };
+        p.close(n);
+        if !p.eat_sym(Sym::Comma) { return }
+    }
+}
+
+// Whether a payload guard starts here: `V(…) =>` or `E::V(…) =>`, where a term calling a function,
+// `cap(…) > i`, has no `=>` after its `)`.
+fn at_guard(p: &Parser) -> Bool with Panic {
+    let k: usize = 0;
+    while p.is_ident_at(k) && p.is_sym_at(k + 1, Sym::ColonColon) { k += 2 };
+    if !p.is_ident_at(k) || !p.is_sym_at(k + 1, Sym::LParen) { return false };
+    let depth: u32 = 0;
+    loop {
+        match p.at(k).tok {
+            Tok::Sym(Sym::LParen) => depth += 1,
+            Tok::Sym(Sym::RParen) => {
+                depth -= 1;
+                if depth == 0 { return p.is_sym_at(k + 1, Sym::FatArrow) }
+            },
+            Tok::Eof => return false,
+            _ => (),
+        };
+        k += 1
+    }
+}
+
+// `term op term`; a chain `term op term op term …` of one direction, a fact an adjacent pair; or
+// `term in term..term`, two facts.
+fn fact_atom(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::FactAtom);
+    fact_term(p);
+    if p.eat_kw(Word::In) {
+        fact_term(p);
+        if !p.eat_sym(Sym::DotDot) && !p.eat_sym(Sym::DotDotEq) {
+            p.expected("`..` or `..=`: `in` tests a range `lo..hi` or `lo..=hi`")
+        };
+        fact_term(p)
+    } else {
+        let Some(first) = cmp_op(p) else {
+            p.expected("a comparison `<`, `<=`, `>`, `>=`, `==` or `!=`, or `in`")
+        };
+        p.bump();
+        fact_term(p);
+        while let Some(op) = cmp_op(p) {
+            chain_step(p, first, op);
+            p.bump();
+            fact_term(p)
+        }
+    };
+    p.close(n)
+}
+
+// An expression at additive precedence, with no struct literal or range: a comparison, a `,`, an
+// `&&` and the body's `{` end it. A block does not start one, so a trailing `,` before the body is
+// reported at the `{`.
+fn fact_term(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    if p.is_sym(Sym::LBrace) { p.expected("a fact term") };
+    let n = p.open(Kind::FactTerm);
+    let was = p.read_as(Brace::Body, Dots::Separator);
+    add_expr(p);
+    p.reading = was;
+    p.close(n)
+}
+
+// An origin range's bound: an integer, or `x.f` with an optional `+ INT` or `- INT`; a path ending
+// in `len` may write it as code does, `v.len()`.
+fn origin_term(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::OriginTerm);
+    if p.is_sym(Sym::Minus) {
+        let sign = p.open(Kind::FactSign);
+        p.bump();
+        p.close(sign);
+        int_lit(p)
+    } else if is_int(p.tok()) {
+        p.bump()
+    } else {
+        p.ident();
+        let last = Word::Name;
+        while p.eat_sym(Sym::Dot) {
+            last = p.word();
+            p.ident();
+        };
+        if last == Word::Len && p.eat_sym(Sym::LParen) { p.expect_sym(Sym::RParen) };
+        if p.is_sym(Sym::Plus) || p.is_sym(Sym::Minus) {
+            p.bump();
+            int_lit(p)
+        }
+    };
+    p.close(n)
+}
+
+fn int_lit(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    if !is_int(p.tok()) { p.expected("an integer") };
+    p.bump()
+}
+
+// `(params)`, the first a receiver when `method`: `self`, `&self` or `&mut self`.
+pub fn params(p: &mut Parser, method: Bool) with Alloc, Panic, Syntax, Fail {
+    p.expect_sym(Sym::LParen);
+    if method && at_receiver(p) {
+        let n = p.open(Kind::Recv);
+        if p.eat_sym(Sym::Amp) {
+            p.eat_kw(Word::Mut);
+        };
+        p.expect_kw(Word::SelfValue);
+        p.close(n);
+        if !p.eat_sym(Sym::Comma) { return p.expect_sym(Sym::RParen) }
+    };
+    while !p.is_sym(Sym::RParen) && !p.is_eof() {
+        fn_param(p);
+        if !p.eat_sym(Sym::Comma) { break }
+    };
+    p.expect_sym(Sym::RParen)
+}
+
+fn at_receiver(p: &Parser) -> Bool with Panic {
+    if !p.is_sym(Sym::Amp) { return p.is_kw(Word::SelfValue) };
+    let w = p.word_at(1);
+    w == Word::SelfValue || (w == Word::Mut && p.word_at(2) == Word::SelfValue)
+}
+
+// `name: ty`; `name: &out T` is a `&mut T` the function must initialise.
+fn fn_param(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::Param);
+    p.ident();
+    p.expect_sym(Sym::Colon);
+    if p.is_sym(Sym::Amp)
+        && p.word_at(1) == Word::Out
+        && p.is_ident_at(2)
+        && p.word_at(2) != Word::Mut
+    {
+        p.bump();
+        p.bump_kw()
+    };
+    item_ty(p);
+    p.close(n)
+}
+
+pub fn param(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::Param);
+    p.ident();
+    p.expect_sym(Sym::Colon);
+    item_ty(p);
+    p.close(n)
+}
+
+// A clause's or a closure's parameter: `name`, or `name: T`.
+pub fn clause_param(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::Param);
+    p.ident();
+    if p.eat_sym(Sym::Colon) { item_ty(p) };
+    p.close(n)
+}
+
+// A handler's field: `name: T`, or `mut name: T`, one its clauses and `finally` may write.
+pub fn handler_field(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::Param);
+    if p.is_kw(Word::Mut) && p.is_ident_at(1) { p.bump_kw() };
+    p.ident();
+    p.expect_sym(Sym::Colon);
+    item_ty(p);
+    p.close(n)
+}

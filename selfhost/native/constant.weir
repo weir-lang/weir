@@ -1,0 +1,191 @@
+// `const`s and float literals.
+//
+// A `const` is a global. One made of literals, as every table is, is its bytes, which LLVM reads
+// through; any other is filled before the program starts by its initialiser's function.
+use std::buf::{Buf};
+use std::bytes::{parse_f32, parse_f64};
+use token::{FloatTy};
+use native::types::{TyId, Ty, Region, NO_TYS, ROOT, UNIT};
+use native::index::{Index, ConstId, ExprId, Name, Expr, EffectAt, CapVar, Item, Root, rows};
+use native::lower::{Cx, Bound, Filled};
+use native::insts::{Inst, What, Cap, NO_CAPS, NO_FNS};
+use native::layout::{Tag};
+use native::expr::{Out, To, block, deliver, read_at};
+use native::mir::{Mir, Build, Code, Held, Global, Rep, Val};
+use native::refuse::{Refuse};
+
+pub fn constant(cx: &mut Cx, idx: &Index, c: ConstId, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let ty = cx.types.subst(idx.constant(c).ty, ROOT);
+    let g = cx.consts.get(&c).copied() ?? made(cx, idx, c, ty);
+    read_at(cx, idx, ty, Val::Global(g), to)
+}
+
+// The global of `c`, met for the first time.
+fn made(cx: &mut Cx, idx: &Index, c: ConstId, ty: TyId) -> Global with Alloc, Panic, Code, Refuse {
+    let l = cx.layout(idx, ty);
+    let held: Buf<Held> = Buf::new();
+    let g = match idx.constant(c).value.block.tail {
+        Some(e) if known(cx, idx, c, ty, 0, &mut held) => {
+            let _ = e;
+            held.sort_by_key(|h| h.at);
+            fixed(l.size, l.align, &held)
+        },
+        _ => {
+            let g = Code.global(l.size, l.align);
+            let by = cx.insts.want(Inst {
+                what: What::Const(c),
+                env: ROOT,
+                caps: NO_CAPS,
+                fns: NO_FNS,
+            });
+            cx.inits.push(Filled { global: g, by });
+            g
+        },
+    };
+    cx.consts.insert(c, g);
+    g
+}
+
+// Whether `c`'s value, of type `ty`, is literals: its scalars but the zeros go to `out`, from
+// offset `at` on.
+fn known(cx: &mut Cx, idx: &Index, c: ConstId, ty: TyId, at: u64, out: &mut Buf<Held>) -> Bool with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let b = idx.constant(c).value.block;
+    if b.stmts.len != 0 { return false };
+    match b.tail {
+        Some(e) => literal(cx, idx, e, ty, at, out),
+        None => true,
+    }
+}
+
+// As `known`, of the expression `e`.
+fn literal(cx: &mut Cx, idx: &Index, e: ExprId, ty: TyId, at: u64, out: &mut Buf<Held>) -> Bool with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let l = cx.layout(idx, ty);
+    match idx.expr(e) {
+        Expr::Unit => (),
+        Expr::Bool(b) => { if b { out.push(Held { at, rep: Rep::I1, val: Val::Bits(1) }) } },
+        Expr::Char(n) => out.push(Held { at, rep: Rep::I32, val: Val::Bits(u64::from(n)) }),
+        Expr::Int(n, _) => { if n != 0 { out.push(Held { at, rep: l.rep, val: Val::Bits(n) }) } },
+        Expr::Float(n, _) => out.push(Held { at, rep: l.rep, val: rounded(idx, n, l.rep) }),
+        Expr::Str(n) => {
+            let t = Val::Text(text(idx.text(n)));
+            out.push(Held { at, rep: Rep::Ptr, val: t })
+        },
+        Expr::ByteStr(n) => {
+            let b = idx.text(n);
+            let t = Val::Text(text(b));
+            out.push(Held { at, rep: Rep::Ptr, val: t });
+            out.push(Held { at: at + 8, rep: Rep::I64, val: Val::Bits(u64::from(b.len())) })
+        },
+        Expr::Const(c) => return known(cx, idx, c, ty, at, out),
+        Expr::Array(es) => {
+            let Ty::Array(_, u) = cx.types.get(ty) else { Panic.panic("an array") };
+            let size = cx.layout(idx, u).size;
+            for &e in rows(&idx.args, es), i in 0.. {
+                if !literal(cx, idx, e, u, at + u64::from(i) * size, out) { return false }
+            }
+        },
+        Expr::Make(m) => {
+            let m = rows(&idx.makes, m)[0];
+            for f in rows(&idx.inits, m.fields) {
+                let p = cx.layouts.part(idx, &mut cx.types, ty, m.variant, f.field);
+                if !literal(cx, idx, f.value, p.ty, at + p.at, out) { return false }
+            };
+            match cx.layouts.tag(ty) {
+                Stored(rep) => {
+                    if m.variant != 0 {
+                        out.push(Held { at, rep, val: Val::Bits(u64::from(m.variant)) })
+                    }
+                },
+                Tag::Null(_) | Implied => (),
+            }
+        },
+        _ => return false,
+    };
+    true
+}
+
+// The value of the digits of name `n`, rounded once to `r`.
+fn rounded(idx: &Index, n: Name, r: Rep) -> Val with Panic {
+    let b = idx.text(n);
+    let v = match r {
+        Rep::F32 => f64::from(parse_f32(b).ok().expect("a float literal's digits")),
+        _ => parse_f64(b).ok().expect("a float literal's digits"),
+    };
+    Val::Real(v.to_bits())
+}
+
+// A float literal of digits `n`, rounded once to its type.
+pub fn float(
+    cx: &mut Cx,
+    idx: &Index,
+    n: Name,
+    t: Option<FloatTy>,
+    want: Option<TyId>,
+    to: To,
+) -> Out with Alloc, Panic, Code, Refuse {
+    let ty = match t {
+        Some(t) => cx.types.of(Ty::Float(t)),
+        None => match want {
+            Some(w) if is_float(cx, w) => w,
+            _ => cx.types.of(Ty::Float(FloatTy::F64)),
+        },
+    };
+    let v = rounded(idx, n, cx.layout(idx, ty).rep);
+    deliver(cx, idx, ty, v, to)
+}
+
+fn is_float(cx: &Cx, t: TyId) -> Bool with Panic {
+    match cx.types.get(t) {
+        Ty::Float(_) => true,
+        _ => false,
+    }
+}
+
+// Binds capability `c` to the root's of the prelude effect `name`.
+fn given(cx: &mut Cx, idx: &Index, c: CapVar, name: Str, r: Root) with Alloc, Panic {
+    let Some(Item::Effect(e)) = idx.item(name.as_bytes()) else {
+        Panic.panic("the prelude has the root's effects")
+    };
+    let effect = EffectAt { effect: e, args: NO_TYS };
+    cx.bind_cap(c, Bound { cap: Cap::Root(r), word: Val::Null, effect, region: Region::Heap })
+}
+
+// The function that stores `c`'s value in its global.
+pub fn initialiser(cx: &mut Cx, idx: &Index, c: ConstId, m: &mut Mir) with
+    Alloc {alloc: tail},
+    Panic,
+    Refuse,
+{
+    let decl = idx.constant(c);
+    let ty = cx.types.subst(decl.ty, ROOT);
+    let none: Buf<Rep> = Buf::new();
+    m.start(idx.text(decl.name), &none, None);
+    {
+        with Build(m);
+        cx.enter(decl.name, ROOT, decl.value, UNIT);
+        // The compile-time root's capabilities are the body's first, which `flatten` numbers so.
+        given(cx, idx, CapVar(0), "Alloc", Root::Alloc);
+        given(cx, idx, CapVar(1), "Free", Root::Free);
+        given(cx, idx, CapVar(2), "Panic", Root::Panic);
+        let g = cx.consts.get(&c).copied().expect("a global is made before it is filled");
+        block(cx, idx, decl.value.block, Some(ty), To::At(Val::Global(g)));
+        if live() { cx.give_back(idx, Val::Undef) };
+        cx.close()
+    };
+    m.finish()
+}

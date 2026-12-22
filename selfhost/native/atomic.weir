@@ -1,0 +1,225 @@
+// Atomic cells and mutexes. A cell is held as its value, a `Bool`'s as a byte, since LLVM has no
+// atomic access of a bit.
+use native::types::{TyId, Ty};
+use native::index::{Index, Call, ExprId, Perform, Expr, rows};
+use native::lower::{Cx, Part};
+use native::layout::{Tag, guarded};
+use native::insts::{Inst, What, NO_CAPS, NO_FNS};
+use native::types::{ROOT};
+use native::op::{Cell};
+use native::call::{invoke};
+use native::expr::{Out, To, DEAD, expr, callback_at, deliver, signed};
+use native::value::{arg, arg_id, prelude_ty, room_for, store, unit};
+use native::mir::{Code, Val, Rep, Rt, Rmw, Trade, Cast, Inst as Do, cast, load, past, select};
+use native::refuse::{Refuse};
+
+// The ordering operand `i` is: the program was checked, so it is a constant.
+pub fn ordering(cx: &Cx, idx: &Index, c: Call, i: usize) -> Ordering with Alloc, Panic, Refuse {
+    order_of(cx, idx, arg_id(idx, c, i))
+}
+
+fn order_of(cx: &Cx, idx: &Index, e: ExprId) -> Ordering with Alloc, Panic, Refuse {
+    match idx.expr(e) {
+        // The variants of the prelude's `Ordering`, in order.
+        Expr::Make(m) => match rows(&idx.makes, m)[0].variant {
+            0 => Relaxed,
+            1 => Acquire,
+            2 => Release,
+            3 => AcqRel,
+            _ => SeqCst,
+        },
+        Expr::Const(c) => match idx.constant(c).value.block.tail {
+            Some(e) => order_of(cx, idx, e),
+            None => cx.refuse(idx, "an ordering that is computed, in", cx.here.unit),
+        },
+        _ => cx.refuse(idx, "an ordering that is computed, in", cx.here.unit),
+    }
+}
+
+// What a cell of representation `r` is accessed as.
+fn wide(r: Rep) -> Rep {
+    match r {
+        Rep::I1 => Rep::I8,
+        r => r,
+    }
+}
+
+fn widened(r: Rep, v: Val) -> Val with Code {
+    match r {
+        Rep::I1 => cast(Cast::ExtU, r, Rep::I8, v),
+        _ => v,
+    }
+}
+
+fn narrowed(r: Rep, v: Val) -> Val with Code {
+    match r {
+        Rep::I1 => cast(Cast::Trunc, Rep::I8, r, v),
+        _ => v,
+    }
+}
+
+// An operation on a cell.
+pub fn cell(
+    cx: &mut Cx,
+    idx: &Index,
+    o: Cell,
+    c: Call,
+    want: Option<TyId>,
+    to: To,
+) -> Option<Out> with Alloc, Panic, Code, Refuse {
+    let named = match c.types {
+        Some(ts) => Some(cx.read(cx.types.tys(ts)[0])),
+        None => None,
+    };
+    match o {
+        Cell::New => {
+            let inner = named.or(match want {
+                Some(w) => match cx.types.get(w) {
+                    Ty::Atomic(u) => Some(u),
+                    _ => None,
+                },
+                None => None,
+            });
+            let v = arg(cx, idx, c, 0, inner)?;
+            let ty = cx.types.of(Ty::Atomic(v.ty));
+            return Some(deliver(cx, idx, ty, v.val, to))
+        },
+        Cell::IntoInner => {
+            let v = arg(cx, idx, c, 0, None)?;
+            let Ty::Atomic(u) = cx.types.get(v.ty) else { Panic.panic("a cell is taken apart") };
+            return Some(deliver(cx, idx, u, v.val, to))
+        },
+        _ => (),
+    };
+    let p = arg(cx, idx, c, 0, None)?;
+    let Some(t) = cx.types.pointee(p.ty) else { Panic.panic("a cell is borrowed") };
+    let Ty::Atomic(u) = cx.types.get(t) else { Panic.panic("a cell is borrowed") };
+    let r = cx.layout(idx, u).rep;
+    let s = signed(cx, u);
+    let how = match o {
+        Cell::New | Cell::IntoInner => Panic.panic("a cell's own value is no access"),
+        Cell::Load => {
+            let d = reg();
+            put(Do::LoadAtomic(d, wide(r), p.val, ordering(cx, idx, c, 1)));
+            let v = narrowed(r, Val::Reg(d));
+            return Some(deliver(cx, idx, u, v, to))
+        },
+        Cell::Store => {
+            let v = widened(r, arg(cx, idx, c, 1, Some(u))?.val);
+            put(Do::StoreAtomic(wide(r), v, p.val, ordering(cx, idx, c, 2)));
+            return Some(unit(cx, idx, to))
+        },
+        Cell::CompareExchange => return traded(cx, idx, c, p.val, u, false, to),
+        Cell::CompareExchangeWeak => return traded(cx, idx, c, p.val, u, true, to),
+        Cell::Swap => Rmw::Swap,
+        Cell::Add => Rmw::Add,
+        Cell::Sub => Rmw::Sub,
+        Cell::And => Rmw::And,
+        Cell::Or => Rmw::Or,
+        Cell::Xor => Rmw::Xor,
+        Cell::Max => if s { Rmw::MaxS } else { Rmw::MaxU },
+        Cell::Min => if s { Rmw::MinS } else { Rmw::MinU },
+    };
+    let v = widened(r, arg(cx, idx, c, 1, Some(u))?.val);
+    let d = reg();
+    put(Do::Exchange(d, how, wide(r), p.val, v, ordering(cx, idx, c, 2)));
+    let was = narrowed(r, Val::Reg(d));
+    Some(deliver(cx, idx, u, was, to))
+}
+
+// `compare_exchange` on the cell at `p` of a `u`: `Ok` of what it held where that was the old
+// value, else `Err` of it.
+fn traded(
+    cx: &mut Cx,
+    idx: &Index,
+    c: Call,
+    p: Val,
+    u: TyId,
+    weak: Bool,
+    to: To,
+) -> Option<Out> with Alloc, Panic, Code, Refuse {
+    let r = cx.layout(idx, u).rep;
+    let old = widened(r, arg(cx, idx, c, 1, Some(u))?.val);
+    let new = widened(r, arg(cx, idx, c, 2, Some(u))?.val);
+    let (was, ok) = (reg(), reg());
+    put(
+        Do::Trade(Trade {
+            was,
+            ok,
+            rep: wide(r),
+            cell: p,
+            old,
+            new,
+            order: ordering(cx, idx, c, 3),
+            failed: ordering(cx, idx, c, 4),
+            weak,
+        }),
+    );
+    let ty = prelude_ty(cx, idx, b"Result", &[u, u]);
+    let at = room_for(cx, idx, ty, to);
+    cx.layout(idx, ty);
+    // Both variants hold the value at one offset, being of one type.
+    let part = cx.layouts.part(idx, &mut cx.types, ty, 0, 0);
+    let v = narrowed(r, Val::Reg(was));
+    store(cx, idx, u, v, past(at, part.at));
+    match cx.layouts.tag(ty) {
+        Tag::Stored(t) => {
+            let which = select(t, Val::Reg(ok), Val::Bits(0), Val::Bits(1));
+            put(Do::Store(t, which, at, 1))
+        },
+        Tag::Null(_) | Tag::Implied => Panic.panic("a `Result` has a tag"),
+    };
+    Some(Out { ty, val: at })
+}
+
+// `mutex(v)`: its word, free, and the value.
+pub fn mutex(cx: &mut Cx, idx: &Index, c: Call, want: Option<TyId>, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let inner = match want {
+        Some(w) => match cx.types.get(w) {
+            Ty::Mutex(u) => Some(u),
+            _ => None,
+        },
+        None => None,
+    };
+    let inner = match c.types {
+        Some(ts) => Some(cx.read(cx.types.tys(ts)[0])),
+        None => inner,
+    };
+    let v = arg(cx, idx, c, 0, inner)?;
+    let ty = cx.types.of(Ty::Mutex(v.ty));
+    let at = room_for(cx, idx, ty, to);
+    put(Do::Store(Rep::I64, Val::Bits(0), at, 8));
+    let from = guarded(cx.layout(idx, v.ty));
+    store(cx, idx, v.ty, v.val, past(at, from));
+    Some(Out { ty, val: at })
+}
+
+// The root's `with_lock(&m, f)`: `f` on what the mutex guards, held until it is left.
+pub fn locked(cx: &mut Cx, idx: &Index, p: Perform, to: To) -> Out with Alloc, Panic, Code, Refuse {
+    let (a, f) = (rows(&idx.args, p.args)[0], rows(&idx.args, p.args)[1]);
+    let m = expr(cx, idx, a, None, To::Value);
+    if !live() { return DEAD };
+    let Some(t) = cx.types.pointee(m.ty) else { Panic.panic("a mutex is borrowed") };
+    let Ty::Mutex(u) = cx.types.get(t) else { Panic.panic("a mutex is borrowed") };
+    let l = callback_at(cx, idx, f) ?? cx.refuse(
+        idx,
+        "a callback chosen at run time, in",
+        cx.here.unit,
+    );
+    let at = l.closure.expect("a literal's instance is known");
+    let i = cx.insts.closure_of(at);
+    let ret = cx.types.subst(idx.closures[usize::from(i.closure)].ret, i.env);
+    let from = guarded(cx.layout(idx, u));
+    runtime(Rt::LockAcquire, &[m.val], None);
+    cx.push(Part::Lock(m.val));
+    let g = cx.insts.want(Inst { what: What::Closure(at), env: ROOT, caps: NO_CAPS, fns: NO_FNS });
+    let o = invoke(cx, idx, g, &[load(Rep::Ptr, l.at, 8), past(m.val, from)], ret, to);
+    if live() { runtime(Rt::LockRelease, &[m.val], None) };
+    cx.pop(idx);
+    o
+}

@@ -1,0 +1,279 @@
+// The program's first function, which the C `main` runs once the runtime is started: it fills the
+// `const`s' globals, calls the program's `main`, and reports how that ended, a value by its type.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{Count};
+use native::types::{TyId, Ty, ROOT};
+use native::index::{Index, FnId, rows, Sort};
+use native::lower::{Cx, Filled, in_memory, result_rep};
+use native::layout::{Tag};
+use native::expr::{signed};
+use native::mir::{Mir, Build, Code, FunId, Rep, Val, Cast, Test, Rt, Case, Inst as Do};
+use native::mir::{cast, load, past, test, each_use};
+use native::refuse::{Refuse, refuse};
+
+// The arguments of a call that has none.
+const NONE: [Val; 0] = [Val::Null; 0];
+
+// How a value that is no enum or array is reported.
+enum Shown: forget copy {
+    Unit,
+    Signed,
+    Unsigned,
+    Float,
+    Bool,
+    Char,
+    Str,
+    // `ExitCode`: the run ends with its byte.
+    Exit,
+    // These words, whatever the value: `P { .. }`, `<ref>`.
+    Words(Str),
+    Named(TyId),
+}
+
+// Writes the function into `m`, which holds every function `main` reaches, `main`'s first; its
+// number.
+pub fn start(cx: &mut Cx, idx: &Index, main: FnId, m: &mut Mir) -> FunId with
+    Alloc {alloc: tail},
+    Panic,
+    Refuse,
+{
+    let f = FunId(u32::try_from(m.funs.len()).expect("a table's rows fit 32 bits"));
+    let ret = cx.types.subst(idx.fun(main).ret, ROOT);
+    let first = order(m, &cx.inits);
+    let none: Buf<Rep> = Buf::new();
+    m.start(b"start", &none, None);
+    {
+        with Build(m);
+        // An initialiser has no `Throw` to unwind by.
+        for i in &first { Code.call(*i, &NONE, reg(), None) };
+        let big = in_memory(cx, idx, ret);
+        let v = if big { cx.room(idx, ret) } else { Val::Bits(0) };
+        let value = if result_rep(cx, idx, ret).is_some() { Some(reg()) } else { None };
+        let u = reg();
+        if big {
+            Code.call(FunId(0), &[v], u, value)
+        } else {
+            Code.call(FunId(0), &NONE, u, value)
+        };
+        let (left, back) = (label(), label());
+        put(Do::Unwinds(Val::Reg(u), left, back));
+        put(Do::Label(left));
+        unwound(cx, Val::Reg(u));
+        put(Do::Label(back));
+        let v = match value {
+            Some(r) => Val::Reg(r),
+            None => v,
+        };
+        report(cx, idx, ret, v);
+        put(Do::Return(Val::Null, None))
+    };
+    m.finish();
+    f
+}
+
+// Ends the run by what `main` unwound with: the word `u` is the address its payload is at.
+fn unwound(cx: &Cx, u: Val) with Code {
+    if let Some(g) = cx.exited {
+        let (yes, no) = (label(), label());
+        put(Do::Branch(test(Test::Eq, Rep::Ptr, u, Val::Global(g)), yes, no));
+        put(Do::Label(yes));
+        runtime(Rt::Exit, &[load(Rep::I8, u, 1)], None);
+        put(Do::Unreachable);
+        put(Do::Label(no))
+    };
+    if cx.thrown.is_some() { runtime(Rt::Unwind, &[load(Rep::Ptr, u, 8)], None) };
+    put(Do::Unreachable)
+}
+
+// The initialisers `inits` in the order to run them: each after those of the globals it reads, in
+// the functions it calls too. The checker refused a `const` that reads itself.
+fn order(m: &Mir, inits: &Buf<Filled>) -> Buf<FunId> with Alloc, Panic, Refuse {
+    let w = Walk { by: Buf::new(), seen: Buf::new(), out: Buf::new() };
+    for _ in &m.globals { w.by.push(None) };
+    for i in inits { w.by[usize::from(i.global.0)] = Some(i.by) };
+    for _ in &m.funs { w.seen.push(false) };
+    for i in inits { visit(m, &mut w, i.by, true) };
+    let Walk { out, .. } = w;
+    out
+}
+
+struct Walk {
+    // The initialiser that fills each global.
+    by: Buf<Option<FunId>>,
+    seen: Buf<Bool>,
+    out: Buf<FunId>,
+}
+
+fn visit(m: &Mir, w: &mut Walk, f: FunId, fills: Bool) with Alloc, Panic, Refuse {
+    if w.seen[usize::from(f.0)] { return };
+    w.seen[usize::from(f.0)] = true;
+    let fun = m.funs[usize::from(f.0)];
+    let read: Buf<Val> = Buf::new();
+    for k in fun.code.at..fun.code.at + fun.code.len {
+        let i = m.code[k];
+        match i {
+            Do::Call(_, _, g, _) => visit(m, w, g, false),
+            // `weir build` ran it while it compiled, and the program's own count is the same.
+            Do::Runtime(_, Rt::HeapAlloc, _) | Do::Runtime(_, Rt::ArenaInit, _) => refuse(
+                "a `const` that allocates while it is evaluated",
+                m.texts[usize::from(fun.label.0)].as_bytes(),
+            ),
+            _ => (),
+        };
+        each_use(m, fun, i, |v, _| read.push(v));
+        while let Some(v) = read.pop() {
+            if let Val::Global(g) = v {
+                if let Some(by) = w.by[usize::from(g.0)] { visit(m, w, by, true) }
+            }
+        }
+    }
+    if fills { w.out.push(f) }
+}
+
+fn shown(cx: &mut Cx, idx: &Index, t: TyId) -> Shown with Panic, Refuse {
+    match cx.types.get(t) {
+        Ty::Unit | Ty::Never => Shown::Unit,
+        Ty::Int => Signed,
+        Ty::Fixed(_) => if signed(cx, t) { Signed } else { Unsigned },
+        Ty::Float(_) => Shown::Float,
+        Ty::Bool => Shown::Bool,
+        Ty::Char => Shown::Char,
+        Ty::Str => Shown::Str,
+        Ty::Named(d, _, _) => match idx.data(d).sort {
+            Sort::Struct if idx.text(idx.data(d).name) == b"ExitCode" => Shown::Exit,
+            Sort::Struct => Named(t),
+            Sort::Enum => refuse("a `main` answering an array of enums,", b"main"),
+        },
+        Ty::Boxed(_, u) => match cx.types.get(u) {
+            Ty::Named(_, _, _) => Named(u),
+            _ => Words("<box>"),
+        },
+        Ty::Borrow(_, _) | Ty::InRegion(_, _) => Words("<ref>"),
+        Ty::Counted(Plain, _, _) => Words("<rc>"),
+        Ty::Counted(Count::Atomic, _, _) => Words("<arc>"),
+        Ty::Atomic(_) => Words("<atomic>"),
+        Ty::Mutex(_) => Words("<mutex>"),
+        Ty::Ptr(_, _) => Words("<ptr>"),
+        Ty::Fn(_, _) => Words("<closure>"),
+        Ty::Arena | Ty::Tracked(_) => Words("<region>"),
+        _ => refuse("the value of a `main` of this type", b"main"),
+    }
+}
+
+// The words of an opaque value.
+fn words(cx: &Cx, idx: &Index, s: Shown) -> Val with Alloc, Panic, Code {
+    match s {
+        Words(w) => Val::Text(text(w.as_bytes())),
+        Shown::Exit => Val::Text(text(b"ExitCode { .. }")),
+        Named(t) => {
+            let Ty::Named(d, _, _) = cx.types.get(t) else { Panic.panic("a named type") };
+            let w = String::new();
+            w.push_utf8_lossy(idx.text(idx.data(d).name));
+            w.push_str(" { .. }");
+            Val::Text(text(w.as_bytes()))
+        },
+        _ => Val::Null,
+    }
+}
+
+// Reports `v`, `main`'s value of type `t` (its address, when in memory).
+fn report(cx: &mut Cx, idx: &Index, t: TyId, v: Val) with Alloc, Panic, Code, Refuse {
+    match cx.types.get(t) {
+        Ty::Named(d, _, _) => {
+            if let Sort::Enum = idx.data(d).sort { return variant(cx, idx, t, v) }
+        },
+        Ty::Array(_, _) => return array(cx, idx, t, v),
+        _ => (),
+    };
+    let r = cx.layout(idx, t).rep;
+    let s = shown(cx, idx, t);
+    match s {
+        Shown::Unit => runtime(Rt::OutUnit, &NONE, None),
+        Signed => runtime(Rt::OutInt, &[widened(Cast::ExtS, r, v)], None),
+        Unsigned => runtime(Rt::OutUint, &[widened(Cast::ExtU, r, v)], None),
+        Shown::Char => runtime(Rt::OutChar, &[widened(Cast::ExtU, r, v)], None),
+        Shown::Bool => runtime(Rt::OutBool, &[cast(Cast::ExtU, r, Rep::I8, v)], None),
+        Shown::Str => runtime(Rt::OutStr, &[v], None),
+        Shown::Float => match r {
+            Rep::F32 => {
+                let b = cast(Cast::Same, r, Rep::I32, v);
+                runtime(Rt::OutFloat, &[widened(Cast::ExtU, Rep::I32, b), Val::Bits(1)], None)
+            },
+            _ => runtime(Rt::OutFloat, &[cast(Cast::Same, r, Rep::I64, v), Val::Bits(0)], None),
+        },
+        Shown::Exit => {
+            runtime(Rt::Exit, &[load(Rep::I8, v, 1)], None);
+            put(Do::Unreachable)
+        },
+        Words(_) | Named(_) => runtime(Rt::OutTag, &[words(cx, idx, s)], None),
+    }
+}
+
+// The integer `v` in 64 bits.
+fn widened(c: Cast, r: Rep, v: Val) -> Val with Code {
+    match r {
+        Rep::I64 => v,
+        _ => cast(c, r, Rep::I64, v),
+    }
+}
+
+// An enum by its variant's name.
+fn variant(cx: &mut Cx, idx: &Index, t: TyId, v: Val) with Alloc, Panic, Code, Refuse {
+    let Ty::Named(d, _, _) = cx.types.get(t) else { Panic.panic("an enum") };
+    cx.layout(idx, t);
+    let done = label();
+    let names: Buf<Case> = Buf::new();
+    let i = 0u32;
+    for _ in rows(&idx.variants, idx.data(d).variants) {
+        names.push(Case { value: u64::from(i), to: label() });
+        i += 1
+    }
+    match cx.layouts.tag(t) {
+        Stored(r) => Code.switch(r, load(r, v, 1), &names, done),
+        Tag::Null(empty) => {
+            let other = names[usize::from(1 - empty)].to;
+            let p = load(Rep::Ptr, v, 8);
+            let c = test(Test::Eq, Rep::Ptr, p, Val::Null);
+            put(Do::Branch(c, names[usize::from(empty)].to, other))
+        },
+        Implied => put(Do::Jump(if names.is_empty() { done } else { names[0].to })),
+    };
+    for w in rows(&idx.variants, idx.data(d).variants), n in &names {
+        put(Do::Label(n.to));
+        let s = String::new();
+        s.push_utf8_lossy(idx.text(w.name));
+        if w.fields.len != 0 { s.push_str("(..)") };
+        runtime(Rt::OutTag, &[Val::Text(text(s.as_bytes()))], None);
+        put(Do::Jump(done))
+    }
+    put(Do::Label(done))
+}
+
+// An array: the runtime walks it, given each level's length and stride and what an element is.
+fn array(cx: &mut Cx, idx: &Index, t: TyId, v: Val) with Alloc, Panic, Code, Refuse {
+    let dims: Buf<u64> = Buf::new();
+    let e = t;
+    while let Ty::Array(n, u) = cx.types.get(e) {
+        dims.push(n);
+        dims.push(cx.layout(idx, u).size);
+        e = u
+    }
+    let s = shown(cx, idx, e);
+    let kind = match s {
+        Shown::Unit => 0,
+        Signed => 1,
+        Unsigned => 2,
+        Shown::Float => 3,
+        Shown::Bool => 4,
+        Shown::Str => 5,
+        Words(_) | Named(_) | Shown::Exit => 6,
+        Shown::Char => 7,
+    };
+    let p = Val::Slot(slot(8 * u64::from(dims.len()), 8));
+    for &n in &dims, i in 0.. {
+        put(Do::Store(Rep::I64, Val::Bits(n), past(p, 8 * u64::from(i)), 8))
+    }
+    let depth = Val::Bits(u64::from(dims.len() / 2));
+    runtime(Rt::OutArray, &[v, p, depth, Val::Bits(kind), words(cx, idx, s)], None)
+}

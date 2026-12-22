@@ -1,0 +1,195 @@
+// The format specification after a hole's expression in an interpolated literal, `f"{n:04}"`
+// (docs/surface.md §2): Rust's `format_spec`. The whole of Rust's grammar is recognised, so a form
+// Weir refuses (`#?`, a width taken from an argument, `.*`, `-`) is reported as itself rather than
+// read as part of the hole's expression.
+use std::string::{String};
+use std::utf8::{char_at};
+use lex::{byte_at, is_digit};
+
+pub enum Spec {
+    // No specification in Rust's grammar.
+    Other,
+    Taken,
+    // One Weir does not take: the bytes naming the form, and why.
+    Refused(usize, usize, String),
+}
+
+// The first refusal met is the one reported.
+struct Reader {
+    text: &[u8],
+    at: usize,
+    refused: Option<(usize, usize, String)>,
+}
+
+// What the count at a place is.
+enum Count: copy {
+    Absent,
+    // A number up to this byte, and whether it is past Rust's largest, a `u16`'s.
+    Number(usize, Bool),
+    // `n$` or `name$`, taken from an argument, up to this byte.
+    Argument(usize),
+}
+
+// What the specification `text` is: what follows a hole's `:`, up to its closing `}`.
+pub fn spec_of(text: &[u8]) -> Spec with Alloc, Panic {
+    let r = Reader { text, at: 0, refused: None };
+    if !r.read() { return Spec::Other };
+    let Reader { refused, .. } = r;
+    match refused {
+        Some((lo, hi, msg)) => Spec::Refused(lo, hi, msg),
+        None => Spec::Taken,
+    }
+}
+
+impl Reader {
+    // `[[fill]align][sign]['#']['0'][width]['.' precision]type`: whether the whole text is that.
+    fn read(&mut self) -> Bool with Alloc, Panic {
+        let end = self.text.len();
+        let fill = match char_at(self.text, 0) {
+            Some((c, n)) if c != '{' && c != '}' && is_align(self.text, n) => n,
+            _ => 0,
+        };
+        if is_align(self.text, fill) { self.at = fill + 1 };
+        let plus = self.eat(b'+');
+        if !plus && self.eat(b'-') {
+            self.refuse(
+                self.at - 1,
+                self.at,
+                "`-` is no format flag (Rust accepts it and ignores it): remove it",
+            )
+        };
+        let alt_at = self.at;
+        let alt = self.eat(b'#');
+        let zero_at = self.at;
+        let zero = !byte_at(self.text, zero_at + 1, b'$') && self.eat(b'0');
+        let at = self.at;
+        match count(self.text, at) {
+            Number(to, over) => {
+                if over { self.refuse(at, to, "a width is at most 65535") };
+                self.at = to
+            },
+            Argument(to) => {
+                self.refuse(
+                    at,
+                    to,
+                    "a width taken from an argument (`w$`, `1$`) is not in Weir: a hole holds one expression, so write the width as a number",
+                );
+                self.at = to
+            },
+            Absent => (),
+        };
+        let dot = self.at;
+        if self.eat(b'.') {
+            if self.eat(b'*') {
+                self.refuse(
+                    dot,
+                    dot + 2,
+                    "a precision taken from an argument (`.*`) is not in Weir: a hole holds one expression, so write the precision as a number",
+                )
+            } else {
+                match count(self.text, dot + 1) {
+                    Number(to, over) => {
+                        if over { self.refuse(dot, to, "a precision is at most 65535") };
+                        self.at = to
+                    },
+                    Argument(to) => {
+                        self.refuse(
+                            dot,
+                            to,
+                            "a precision taken from an argument (`.p$`, `.1$`) is not in Weir: a hole holds one expression, so write the precision as a number",
+                        );
+                        self.at = to
+                    },
+                    Absent => return false,
+                }
+            }
+        };
+        let precise = dot < self.at
+            && byte_at(self.text, dot, b'.')
+            && !byte_at(self.text, dot + 1, b'*');
+        let ty = self.at;
+        let to = name_end(self.text, ty);
+        let name = &self.text[ty..to];
+        let debug = byte_at(self.text, to, b'?');
+        if debug && !(name == b"" || name == b"x" || name == b"X") { return false };
+        if (if debug { to + 1 } else { to }) != end { return false };
+        if !debug {
+            match name {
+                b"" | b"x" | b"X" | b"b" | b"o" | b"e" | b"E" => (),
+                _ => {
+                    let m = String::from_fmt(
+                        f"unknown format type `{name}`: a hole's type is `?`, `x`, `X`, `b`, `o`, `e` or `E`",
+                    );
+                    self.refuse_with(ty, to, m)
+                },
+            };
+            return true
+        };
+        if name != b"" {
+            self.refuse(
+                ty,
+                end,
+                "`x?` and `X?` (`Debug` in hexadecimal) are not in Weir: write `?`, or `x` on an integer",
+            )
+        };
+        if alt {
+            self.refuse(alt_at, end, "`#?` (pretty `Debug`) is not in Weir: write `?`")
+        } else if plus {
+            self.refuse_with_debug("`+`", alt_at - 1, alt_at)
+        } else if zero {
+            self.refuse_with_debug("`0`", zero_at, zero_at + 1)
+        } else if precise {
+            self.refuse_with_debug("a precision", dot, ty)
+        };
+        true
+    }
+
+    fn eat(&mut self, c: u8) -> Bool with Panic {
+        let hit = byte_at(self.text, self.at, c);
+        if hit { self.at += 1 };
+        hit
+    }
+
+    fn refuse(&mut self, lo: usize, hi: usize, msg: Str) with Alloc {
+        self.refuse_with(lo, hi, String::from_str(msg))
+    }
+
+    fn refuse_with(&mut self, lo: usize, hi: usize, msg: String) with Alloc {
+        if self.refused.is_none() {
+            replace(&mut self.refused, Some((lo, hi, msg)));
+        }
+    }
+
+    // Refuses `form`, written with `?`.
+    fn refuse_with_debug(&mut self, form: Str, lo: usize, hi: usize) with Alloc {
+        let m = String::from_fmt(
+            f"{form} with `?` is not in Weir: on a number write the spec without `?`, which writes the same text",
+        );
+        self.refuse_with(lo, hi, m)
+    }
+}
+
+fn is_align(t: &[u8], i: usize) -> Bool {
+    byte_at(t, i, b'<') || byte_at(t, i, b'^') || byte_at(t, i, b'>')
+}
+
+// The end of the `_` and alphanumeric characters from `i` on.
+fn name_end(t: &[u8], i: usize) -> usize with Panic {
+    let j = i;
+    while let Some((c, n)) = char_at(t, j) {
+        if c != '_' && !c.is_alphanumeric() { break };
+        j += n
+    };
+    j
+}
+
+fn count(t: &[u8], i: usize) -> Count with Panic {
+    let (j, n): (usize, usize) = (i, 0);
+    while j < t.len() && is_digit(t[j]) {
+        n = n.saturating_mul(10).saturating_add(usize::from(t[j] - b'0'));
+        j += 1
+    };
+    if i < j { return if byte_at(t, j, b'$') { Argument(j + 1) } else { Number(j, 65535 < n) } };
+    j = name_end(t, i);
+    if i < j && byte_at(t, j, b'$') { Argument(j + 1) } else { Absent }
+}

@@ -1,0 +1,157 @@
+// Closure literals and their functions.
+//
+// Which literal a callback is is part of the instance it is handed to, so its value at run time
+// is only its environment: a slot of words of the function that makes it, the address of each
+// captured local, then the word of each captured capability that has one, then the frame of the
+// clause it is written in.
+use std::buf::{Buf};
+use native::intern::{List};
+use native::types::{TyId, Ty, EnvId, Region};
+use native::index::{Index, Closure, VarId, CapVar, Body, rows};
+use native::lower::{Cx, Local, signature, result_rep, in_memory, bind_caps, bind_params, body};
+use native::lower::{is_callback};
+use native::insts::{Cap, ClosureAt, ClosureInst};
+use native::with::{answer, carries};
+use native::mir::{Mir, Build, Code, Val, Rep, Inst as Do, load, past};
+use native::refuse::{Refuse};
+
+// The literal `c`, row `at` of `Index::closures`, made here: its environment and its instance.
+pub fn closure(cx: &mut Cx, idx: &Index, c: Closure, at: u32) -> Local with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let words = u64::from(c.vars.len) + u64::from(c.given.len) + 1;
+    let place = Val::Slot(slot(8 * words, 8));
+    let tys: Buf<TyId> = Buf::new();
+    let fns: Buf<ClosureAt> = Buf::new();
+    let given: Buf<Cap> = Buf::new();
+    let p = 0u64;
+    for v in rows(&idx.vars, c.vars) {
+        let l = cx.local(*v);
+        tys.push(l.ty);
+        if let Some(f) = l.closure { fns.push(f) };
+        put(Do::Store(Rep::Ptr, l.at, past(place, p), 8));
+        p += 8
+    };
+    for g in rows(&idx.cap_vars, c.given) {
+        let b = cx.cap(*g);
+        given.push(b.cap);
+        if cx.insts.held(b.cap) { put(Do::Store(Rep::Ptr, b.word, past(place, p), 8)) };
+        p += 8
+    };
+    let frame = match cx.here.frame {
+        Some((h, word)) => {
+            put(Do::Store(Rep::Ptr, word, past(place, p), 8));
+            Some(h)
+        },
+        None => None,
+    };
+    let written = cx.types.list(rows(&idx.tys, c.params));
+    let params = cx.types.subst_list(written, cx.here.env);
+    let ret = cx.read(c.ret);
+    let i = ClosureInst {
+        closure: at,
+        env: cx.here.env,
+        vars: cx.types.list(&tys[..]),
+        given: cx.insts.cap_list(&given[..]),
+        fns: cx.insts.fn_list(&fns[..]),
+        frame,
+    };
+    let unit = cx.here.unit;
+    let made = cx.insts.closure(i, idx.text(unit));
+    let cell = Val::Slot(slot(8, 8));
+    put(Do::Store(Rep::Ptr, place, cell, 8));
+    Local { ty: cx.types.of(Ty::Fn(params, ret)), at: cell, closure: Some(made) }
+}
+
+// `env`, where the literal `l` is written, as its own types read it when it is given `caps`.
+pub fn called(cx: &mut Cx, idx: &Index, l: Closure, env: EnvId, caps: List<Cap>) -> EnvId with
+    Alloc,
+    Panic,
+{
+    if l.caps.len == 0 { return env };
+    let e = cx.types.env_of(env);
+    let regions: Buf<Region> = Buf::new();
+    for r in cx.types.regions_of(e.caps) { regions.push(*r) };
+    // A capability's row is its number, and those a `with` binds have no region a type names.
+    while regions.len() < usize::from(l.cap.0) { regions.push(Region::Elsewhere) };
+    for k in 0..usize::from(l.caps.len) {
+        let p = rows(&idx.cap_params, l.caps)[k];
+        let c = cx.insts.caps_of(caps)[k];
+        regions.push(
+            if carries(idx, p.effect.effect) {
+                answer(cx, idx, c, Val::Undef).region
+            } else {
+                Region::Elsewhere
+            },
+        )
+    };
+    e.caps = cx.types.region_list(&regions[..]);
+    cx.types.env(e)
+}
+
+// The function of closure `c`, called with capabilities `caps` for its own parameters.
+pub fn closure_body(cx: &mut Cx, idx: &Index, c: ClosureAt, caps: List<Cap>, m: &mut Mir) with
+    Alloc {alloc: tail},
+    Panic,
+    Refuse,
+{
+    let i = cx.insts.closure_of(c);
+    let l = idx.closures[usize::from(i.closure)];
+    let env = called(cx, idx, l, i.env, caps);
+    let ret = cx.types.subst(l.ret, env);
+    let tys: Buf<TyId> = Buf::new();
+    for t in rows(&idx.tys, l.params) { tys.push(cx.types.subst(*t, env)) };
+    let params = signature(cx, idx, ret, true, caps, &tys[..]);
+    let r = result_rep(cx, idx, ret);
+    m.start(b"closure", &params[..], r);
+    {
+        with Build(m);
+        let unit = cx.here.unit;
+        // Its binders are numbered with the enclosing body's; each is made room for as it is bound.
+        cx.enter(unit, env, Body { block: l.body, vars: 0, caps: 0, loops: 0 }, ret);
+        let big = in_memory(cx, idx, ret);
+        let first: u32 = if big { 1 } else { 0 };
+        cx.here.out = if big { Val::Param(0) } else { Val::Undef };
+        captures(cx, idx, i, Val::Param(first));
+        let at = bind_caps(cx, idx, l.caps, caps, l.cap, first + 1);
+        // A closure takes no callback (W-FnValue).
+        bind_params(cx, idx, &tys[..], List(0), l.var, at);
+        body(cx, idx, l.body)
+    };
+    m.finish()
+}
+
+// Binds what the literal captured, through its environment `env`.
+fn captures(cx: &mut Cx, idx: &Index, i: ClosureInst, env: Val) with Alloc, Panic, Code {
+    let c = idx.closures[usize::from(i.closure)];
+    let p = 0u64;
+    let callbacks = 0usize;
+    for k in 0..usize::from(c.vars.len) {
+        let v: VarId = rows(&idx.vars, c.vars)[k];
+        let ty = cx.types.tys(i.vars)[k];
+        let at = load(Rep::Ptr, past(env, p), 8);
+        let closure = if is_callback(cx, ty) {
+            callbacks += 1;
+            Some(cx.insts.fns_of(i.fns)[callbacks - 1])
+        } else {
+            None
+        };
+        cx.bind(v, Local { ty, at, closure });
+        p += 8
+    };
+    for k in 0..usize::from(c.given.len) {
+        let v: CapVar = rows(&idx.cap_vars, c.given)[k];
+        let cap = cx.insts.caps_of(i.given)[k];
+        let word = if cx.insts.held(cap) { load(Rep::Ptr, past(env, p), 8) } else { Val::Null };
+        let b = answer(cx, idx, cap, word);
+        cx.bind_cap(v, b);
+        p += 8
+    };
+    if let Some(h) = i.frame {
+        let word = load(Rep::Ptr, past(env, p), 8);
+        cx.here.frame = Some((h, word))
+    }
+}

@@ -400,16 +400,18 @@ impl Parser {
             let mut items = Vec::new();
             while !self.eat_sym(Sym::RBrace) {
                 let at = self.span();
+                let mut last_raw = self.is_raw();
                 let mut item = vec![self.ident()?];
                 while self.eat_sym(Sym::Colon) {
                     self.expect_sym(Sym::Colon)?;
+                    last_raw = self.is_raw();
                     item.push(self.ident()?);
                 }
-                let name = if self.is_kw("as") {
+                let (raw, name) = if self.is_kw("as") {
                     self.bump();
-                    self.ident()?
+                    (self.is_raw(), self.ident()?)
                 } else {
-                    item.last().expect("a segment").clone()
+                    (last_raw, item.last().expect("a segment").clone())
                 };
                 let span = self.close(at);
                 let bound = prog.uses.iter().flat_map(|u| &u.items).chain(&items);
@@ -424,6 +426,7 @@ impl Parser {
                 items.push(UseItem {
                     path: item,
                     name,
+                    raw,
                     core: String::new(),
                     span,
                 });
@@ -440,11 +443,12 @@ impl Parser {
     }
 
     /// Takes the resolved `use` lines in place of those just parsed, which they are, and reads
-    /// each name they bind, from here on, as the Core W name of the item it imports.
+    /// each name they bind, from here on, as the Core W name of the item it imports. A name
+    /// bound raw is read only where it is written raw, so its bare word keeps its own meaning.
     fn bind_imports(&mut self, prog: &mut Program) {
         prog.uses = std::mem::take(&mut self.imports);
-        let bound: HashMap<&str, &str> = (prog.uses.iter().flat_map(|u| &u.items))
-            .map(|i| (i.name.as_str(), i.core.as_str()))
+        let bound: HashMap<&str, (&str, bool)> = (prog.uses.iter().flat_map(|u| &u.items))
+            .map(|i| (i.name.as_str(), (i.core.as_str(), i.raw)))
             .collect();
         let toks = &mut self.toks[self.pos..];
         let is = |t: &Tok, s: Sym| *t == Tok::Sym(s);
@@ -461,10 +465,12 @@ impl Parser {
             if attr_word || hint_arg {
                 continue;
             }
-            if let Tok::Ident(s) = &mut toks[i].0
-                && let Some(core) = bound.get(s.as_str())
+            let bare = matches!(toks[i].0, Tok::Ident(_));
+            if let Tok::Ident(s) | Tok::Raw(s) = &mut toks[i].0
+                && let Some(&(core, raw)) = bound.get(s.as_str())
+                && !(bare && raw)
             {
-                *s = (*core).to_string();
+                *s = core.to_string();
             }
         }
     }
@@ -708,7 +714,7 @@ impl Parser {
     /// `limit NAME = BEXPR;`. A component keyword cannot name a limit: `within names …` would
     /// read as the component.
     fn limit_item(&mut self, start: Span) -> PResult<LimitItem> {
-        if matches!(self.word(), "names" | "ground" | "edges") {
+        if BOUND_WORDS.contains(&self.word()) {
             return self.expected("a limit name (not `names`, `ground` or `edges`)");
         }
         let name = self.named(NameRole::Decl)?;
@@ -886,9 +892,7 @@ impl Parser {
     /// `[V(x) =>] term op term`: a fact term is never followed by `(`, so one is a guard.
     fn ensure(&mut self) -> PResult<Ensure> {
         let start = self.span();
-        let guard = if matches!(self.peek(), Tok::Ident(_))
-            && matches!(self.peek_at(1), Tok::Sym(Sym::LParen))
-        {
+        let guard = if self.name_at(0) && matches!(self.peek_at(1), Tok::Sym(Sym::LParen)) {
             let variant = self.named(NameRole::Ref)?;
             self.expect_sym(Sym::LParen)?;
             let binder = self.named(NameRole::Fact)?;

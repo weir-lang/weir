@@ -5,11 +5,12 @@ use std::buf::{Buf};
 use std::string::{String};
 use ast::{Kind, Destr, Edges, BoundExpr, BoundTerm, GroundSpec, BoundRowAtom, Ty, FnTy, Mutability};
 use ast::{Len, RegionClass, TypeParam, TypeBoundDecl, ReflectBound, CanonBound, Param, CapParam};
-use ast::{BoundDecl, OpKind, Inside, BoundAttr, BoundOptIn, CapArg, Require, FactTerm, FactRange};
-use ast::{OriginPath, BoundNames, Count, FactOp, Lane, ParamSort, RegionCap};
-use parse::{Parser, Diag, reject, once, comma_list, opt_list, owned_name};
-use token::{Sym, Tok, IntTy, FloatTy, Ident, IntNum, IntLit, StrLit, CharLit, FloatLit, Punct};
-use token::{Eof};
+use ast::{BoundDecl, OpKind, Inside, BoundAttr, BoundOptIn, CapArg, Require, FactTerm, FactConst};
+use ast::{OriginPath, OriginRange, BoundNames, Count, FactOp, Lane, ParamSort, RegionCap, Held};
+use ast::{Ensure, PayloadGuard};
+use parse::{Parser, Diag, reject, once, comma_list, opt_list};
+use token::{Sym, Tok, IntTy, FloatTy, Ident, RawIdent, IntNum, IntLit, StrLit, CharLit, FloatLit};
+use token::{Punct, Eof};
 
 // The kind named `w` (`Kind::from_name`).
 fn kind_from_name(w: &[u8]) -> Option<Kind> {
@@ -62,14 +63,6 @@ fn ground_bit(w: &[u8]) -> Option<u8> {
     if w == b"diverge" { return Some(32) };
     if w == b"foreign" { return Some(64) };
     None
-}
-
-// Whether the current token is an identifier.
-fn at_ident(p: &Parser) -> Bool with Panic {
-    match p.peek() {
-        Ident => true,
-        _ => false,
-    }
 }
 
 // A control kind: `tail`, `fallible`, `raise`, `terminal`, `linear`, `once`.
@@ -240,17 +233,10 @@ fn ty_inner(p: &mut Parser) -> Ty with Alloc, Panic, Diag {
         p.expect_sym(Sym::RParen);
         return t
     };
-    if !at_ident(p) { p.expected("type") };
-    let w = p.word();
-    let Some(k) = ty_word(p, w) else {
-        // `ident` rejects the two keywords; any other name is taken as it is.
-        let n = if w == b"requires" || w == b"uninit" {
-            p.ident()
-        } else {
-            let n = owned_name(w);
-            p.bump();
-            n
-        };
+    if !p.is_ident_at(0) { p.expected("type") };
+    let lo = p.lo();
+    let Some(k) = ty_word(p, p.word()) else {
+        let n = p.ident();
         let args = type_args(p);
         let home = opt_bracketed_name(p);
         return Ty::Named(n, home, args)
@@ -271,7 +257,7 @@ fn ty_inner(p: &mut Parser) -> Ty with Alloc, Panic, Diag {
             p.expect_sym(Sym::RBracket);
             Ty::Array(len, Box::new(ty(p)))
         },
-        TyWord::Bytes => p.fail_str("write `Slice u8` or `Array[n] u8`"),
+        TyWord::Bytes => old_bytes(p, lo),
         TyWord::Lanes(simd) => {
             p.expect_sym(Sym::LBracket);
             let len = len_lit_or_const(p, "a lane count (an integer literal or a `const`)");
@@ -307,10 +293,12 @@ fn ty_inner(p: &mut Parser) -> Ty with Alloc, Panic, Diag {
             if !p.eat_kw(b"dyn") { return Ty::Boxed(r, Box::new(ty(p))) };
             let m = mutability(p);
             let holds = p.eat_sym(Sym::Amp);
+            // Each call of the box instantiates its binders (R-Dyn clause 6).
+            let rps = if p.eat_kw(b"for") { region_binders(p) } else { Buf::new() };
             p.expect_kw(b"fn");
             // Its `fn` type declares no limit and no `portable` (R-Dyn), so a `within` or
             // `portable` after it is the enclosing `fn` type's.
-            Ty::Dyn(r, m, holds, Box::new(fn_sig(p, Buf::new(), false)))
+            Ty::Dyn(r, m, holds, Box::new(fn_sig(p, rps)))
         },
         TyWord::Ref => {
             let r = bracketed_name(p);
@@ -321,7 +309,14 @@ fn ty_inner(p: &mut Parser) -> Ty with Alloc, Panic, Diag {
             Ty::Ptr(r, Box::new(ty(p)))
         },
         TyWord::Mem => Ty::Mem(bracketed_name(p)),
-        TyWord::Slice => Ty::Slice(Box::new(ty(p))),
+        TyWord::Slice => {
+            if p.is_sym(Sym::LBracket) {
+                let at = p.lo();
+                bracketed_name(p);
+                reject(at, p.prev_hi, String::from_str("a slice names no region; write `Slice T`"))
+            };
+            Ty::Slice(Box::new(ty(p)))
+        },
         TyWord::Gen => {
             let r = bracketed_name(p);
             Ty::Gen(r, Box::new(ty(p)))
@@ -331,6 +326,23 @@ fn ty_inner(p: &mut Parser) -> Ty with Alloc, Panic, Diag {
             Ty::Rc(c, r, Box::new(ty(p)))
         },
     }
+}
+
+// Rejects `Bytes`, read at byte `lo`, naming the type that replaced it.
+fn old_bytes(p: &mut Parser, lo: usize) -> ! with Alloc, Panic, Diag {
+    let text = String::from_str("Slice u8");
+    if p.eat_sym(Sym::LBracket) {
+        let len = len_lit_or_const(p, "a byte length (an integer literal or a `const`)");
+        p.expect_sym(Sym::RBracket);
+        text = match len {
+            Len::Lit(n) => String::from_fmt(f"Array[{n}] u8"),
+            Len::Const(c) => String::from_fmt(f"Array[{c}] u8"),
+        }
+    };
+    let msg = String::from_fmt(
+        f"Core W writes consecutive bytes `{text}`: `Bytes` is its old form",
+    );
+    reject(lo, p.prev_hi, msg)
 }
 
 // A built-in type's or a function type's first word: the rest of the type follows it.
@@ -381,6 +393,8 @@ fn ty_word(p: &Parser, w: &[u8]) -> Option<TyWord> with Panic {
         TyWord::Plain(Ty::Waker)
     } else if w == b"Fd" {
         TyWord::Plain(Ty::Fd)
+    } else if w == b"Group" {
+        TyWord::Plain(Ty::Group)
     } else if w == b"for" && p.is_sym_at(1, Sym::Lt) {
         TyWord::RegionFn
     } else if w == b"fn" {
@@ -433,13 +447,15 @@ fn ty_word(p: &Parser, w: &[u8]) -> Option<TyWord> with Panic {
 
 // A length written in a type: an integer literal, or a `const`'s name (W-Const clause 3).
 fn len_lit_or_const(p: &mut Parser, what: Str) -> Len with Alloc, Panic, Diag {
-    let len = match p.peek() {
-        IntNum | IntLit(None) => Len::Lit(p.int()),
-        Ident => Len::Const(owned_name(p.word())),
+    match p.peek() {
+        IntNum | IntLit(None) => {
+            let n = p.int();
+            p.bump();
+            Len::Lit(n)
+        },
+        Ident | RawIdent => Len::Const(p.ident()),
         _ => p.expected(what),
-    };
-    p.bump();
-    len
+    }
 }
 
 // `[T]` after `Atomic` or `Mutex`.
@@ -467,20 +483,24 @@ fn cont_ty(p: &mut Parser) -> (Box<Ty>, Kind) with Alloc, Panic, Diag {
 
 // `[caps](T, …) -> U [within B] [portable]` after `fn`, binding regions `rps`.
 fn fn_ty_rest(p: &mut Parser, rps: Buf<String>) -> FnTy with Alloc, Panic, Diag {
-    fn_sig(p, rps, true)
+    let f = fn_sig(p, rps);
+    if p.is_kw(b"env") {
+        p.fail_str("a `fn` type's limit is written `within B`: `env B` is its old form")
+    };
+    if p.eat_kw(b"within") {
+        replace(&mut f.limit, Some(bound_expr(p)));
+    };
+    f.portable = p.eat_kw(b"portable");
+    f
 }
 
-// `[caps](T, …) -> U` after `fn`, binding regions `rps`, then its limit and `portable` when it
-// has the `slot`: a boxed closure's has none, so a `within` or `portable` after it is the
-// enclosing `fn` type's.
-fn fn_sig(p: &mut Parser, rps: Buf<String>, slot: Bool) -> FnTy with Alloc, Panic, Diag {
+// `[caps](T, …) -> U` after `fn`, binding regions `rps`: with no limit, not `portable`.
+fn fn_sig(p: &mut Parser, rps: Buf<String>) -> FnTy with Alloc, Panic, Diag {
     let caps = opt_list(p, Sym::LBracket, Sym::RBracket, cap_param);
     let params = comma_list(p, Sym::LParen, Sym::RParen, ty);
     p.expect_sym(Sym::Arrow);
     let ret = ty(p);
-    let limit = if slot && p.eat_kw(b"within") { Some(bound_expr(p)) } else { None };
-    let portable = slot && p.eat_kw(b"portable");
-    FnTy { rparams: rps, caps, params, ret, limit, portable }
+    FnTy { rparams: rps, caps, params, ret, limit: None, portable: false }
 }
 
 // One region binder `r` or `r: region`.
@@ -558,7 +578,7 @@ fn type_bound_decl(p: &mut Parser) -> TypeBoundDecl with Alloc, Panic, Diag {
     while !p.is_sym(Sym::Comma) && !p.is_sym(Sym::Gt) && !p.is_sym(Sym::Assign) {
         let lo = p.lo();
         let hi = p.hi();
-        if !at_ident(p) { p.expected("type bound or `>`") };
+        if p.word().len() == 0 { p.expected("type bound or `>`") };
         let w = p.ident();
         let wb = w.as_bytes();
         if let Some(d) = destr_from_name(wb) {
@@ -644,7 +664,7 @@ fn sym_at(p: &Parser, i: usize, s: Sym) -> Bool with Panic {
 // Whether token `i` is an identifier.
 fn ident_at(p: &Parser, i: usize) -> Bool with Panic {
     match tok_at(p, i) {
-        Ident => true,
+        Ident | RawIdent => true,
         _ => false,
     }
 }
@@ -660,6 +680,8 @@ pub fn has_expr_type_args(p: &Parser, bare_variant_ok: Bool) -> Bool with Panic 
     // Parentheses and brackets opened inside the candidate list (`fn(A) -> B`, `Simd[4] T`); a
     // closer of one opened before the `<` ends the expression the `<` compares in.
     let nest: Int = 0;
+    // Whether a `fn` type's limit (`within B`) has started, whose components write braces.
+    let limited = false;
     while i < p.toks.len() {
         match tok_at(p, i) {
             Punct(s) => {
@@ -667,19 +689,21 @@ pub fn has_expr_type_args(p: &Parser, bare_variant_ok: Bool) -> Bool with Panic 
                     depth += 1
                 } else if s == Sym::Gt && brace_depth == 0 {
                     depth -= 1;
-                    if depth == 0 { return closes_type_args(p, i + 1, bare_variant_ok) }
+                    // A list closing inside a parenthesis it opened is a comparison there
+                    // (`a < (() > ())`).
+                    if depth == 0 {
+                        return nest == 0 && closes_type_args(p, i + 1, bare_variant_ok)
+                    }
                 } else if s == Sym::LBrace {
-                    let prev = if 1 <= i { i - 1 } else { i };
-                    let prev_amp = 1 <= i && sym_at(p, i - 1, Sym::Amp);
-                    let pw = if 1 <= i { word_at(p, prev) } else { b"" };
-                    let borrow_orig = prev_amp
-                        || pw == b"mut" && 2 <= i && sym_at(p, i - 2, Sym::Amp);
-                    let opener = pw == b"portable"
-                        || pw == b"only"
-                        || pw == b"except"
-                        || pw == b"ground"
-                        || pw == b"edges";
-                    if borrow_orig || opener { brace_depth += 1 } else { return false }
+                    // The three braces a type writes: a borrow's origins (`&{v[i]} T`), a
+                    // limit's components (`within ground {halt}`) and, in a `fn` type's `[…]`,
+                    // a capability's bound (`fn[l: Log {log: tail}]`). The `<` is before `i`.
+                    let w = word_at(p, i - 1);
+                    let origins = sym_at(p, if w == b"mut" { i - 2 } else { i - 1 }, Sym::Amp);
+                    let limit = limited
+                        && (w == b"only" || w == b"except" || w == b"ground" || w == b"edges");
+                    if !(origins || limit || in_fn_caps(p, i)) { return false };
+                    brace_depth += 1
                 } else if s == Sym::RBrace && 0 < brace_depth {
                     brace_depth -= 1
                 } else if s == Sym::LParen || s == Sym::LBracket {
@@ -699,10 +723,28 @@ pub fn has_expr_type_args(p: &Parser, bare_variant_ok: Bool) -> Bool with Panic 
             IntNum | IntLit(_) | FloatLit(_) | CharLit | StrLit => {
                 if nest == 0 && brace_depth == 0 { return false }
             },
+            Ident => if word_at(p, i) == b"within" { limited = true },
             Eof => return false,
             _ => (),
         };
         i += 1;
+    };
+    false
+}
+
+// Whether the innermost bracket open before token `i`, since the `<` at the current token, is a
+// `[` after `fn`: a `fn` type's capabilities.
+fn in_fn_caps(p: &Parser, i: usize) -> Bool with Panic {
+    let closed = 0usize;
+    let j = i - 1;
+    while p.pos < j {
+        if sym_at(p, j, Sym::RParen) || sym_at(p, j, Sym::RBracket) {
+            closed += 1
+        } else if sym_at(p, j, Sym::LParen) || sym_at(p, j, Sym::LBracket) {
+            if closed == 0 { return sym_at(p, j, Sym::LBracket) && word_at(p, j - 1) == b"fn" };
+            closed -= 1
+        };
+        j -= 1
     };
     false
 }
@@ -769,12 +811,22 @@ pub fn fn_param(p: &mut Parser) -> Param with Alloc, Panic, Diag {
     param_held(p, false, true)
 }
 
+// `held` or `held(g)` before an op's parameter type, if written.
+fn held(p: &mut Parser) -> Held with Alloc, Panic, Diag {
+    let marks = p.is_kw_at(1, b"fn") || p.is_kw_at(1, b"for") || p.is_sym_at(1, Sym::LParen);
+    if !(p.is_kw(b"held") && marks) { return Held::No };
+    p.bump();
+    if !p.eat_sym(Sym::LParen) { return Held::Task };
+    let g = p.ident();
+    p.expect_sym(Sym::RParen);
+    Held::Group(g)
+}
+
 // A parameter; `op_ok`: `held` and `keep` allowed; `out_ok`: `&out` (`param_held`).
 pub fn param_held(p: &mut Parser, op_ok: Bool, out_ok: Bool) -> Param with Alloc, Panic, Diag {
     let name = p.ident();
     p.expect_sym(Sym::Colon);
-    let held_here = op_ok && p.is_kw(b"held") && (p.is_kw_at(1, b"fn") || p.is_kw_at(1, b"for"));
-    let held = p.eat(held_here);
+    let held = if op_ok { held(p) } else { Held::No };
     let keep_here = op_ok && p.is_kw(b"keep") && p.is_sym_at(1, Sym::Amp);
     let keep = p.eat(keep_here);
     let out = out_ok && p.is_sym(Sym::Amp) && p.is_kw_at(1, b"out");
@@ -886,6 +938,30 @@ pub fn requires_clause(p: &mut Parser) -> Buf<Require> with Alloc, Panic, Diag {
     fact_list(p)
 }
 
+// `ensures fact, …` if present, else empty (`ensure_list`).
+pub fn ensures_clause(p: &mut Parser) -> Buf<Ensure> with Alloc, Panic, Diag {
+    let facts: Buf<Ensure> = Buf::new();
+    if !p.eat_kw(b"ensures") { return facts };
+    facts.push(ensure(p));
+    while p.eat_sym(Sym::Comma) { facts.push(ensure(p)) };
+    facts
+}
+
+// `[V(x) =>] term op term` (`ensure`): no fact term is followed by `(`, so one is a guard.
+fn ensure(p: &mut Parser) -> Ensure with Alloc, Panic, Diag {
+    let guard = if p.is_ident_at(0) && p.is_sym_at(1, Sym::LParen) {
+        let variant = p.ident();
+        p.expect_sym(Sym::LParen);
+        let binder = p.ident();
+        p.expect_sym(Sym::RParen);
+        p.expect_sym(Sym::FatArrow);
+        Some(PayloadGuard { variant, binder })
+    } else {
+        None
+    };
+    Ensure { guard, fact: require(p) }
+}
+
 // `fact, …` (`fact_list`): one or more facts, after `requires` or `invariant`.
 pub fn fact_list(p: &mut Parser) -> Buf<Require> with Alloc, Panic, Diag {
     let atoms: Buf<Require> = Buf::new();
@@ -923,86 +999,75 @@ fn require(p: &mut Parser) -> Require with Alloc, Panic, Diag {
     Require { lhs, op, rhs }
 }
 
-// An element origin entry: `ident(.ident)*`, optionally `[t]` (element `t`, stored as
-// `[t, t + 1)`) or `[t1..t2]`.
+// An element origin entry: `ident(.ident)*`, optionally `[t]` or `[t1..t2]`.
 fn origin_path(p: &mut Parser) -> OriginPath with Alloc, Panic, Diag {
     let path: Buf<String> = Buf::new();
     path.push(p.ident());
     while p.eat_sym(Sym::Dot) { path.push(p.ident()) };
     let range = if p.eat_sym(Sym::LBracket) {
         let lo = fact_term(p);
-        let hi = if p.eat_sym(Sym::Dot) {
+        let range = if p.eat_sym(Sym::Dot) {
             p.expect_sym(Sym::Dot);
-            fact_term(p)
+            let hi = fact_term(p);
+            if is_next(&lo, &hi) { OriginRange::At(lo) } else { OriginRange::Span(lo, hi) }
         } else {
-            let next = lo.clone();
-            let (negative, offset) = signed_add(lo.negative, lo.offset, false, 1);
-            next.negative = negative;
-            next.offset = offset;
-            next
+            OriginRange::At(lo)
         };
         p.expect_sym(Sym::RBracket);
-        Some(FactRange { lo, hi })
+        Some(range)
     } else {
         None
     };
     OriginPath { path, range }
 }
 
-// `(an, a) + (bn, b)` on sign-and-magnitude values (Rust's `i128`), zero non-negative.
-fn signed_add(an: Bool, a: u64, bn: Bool, b: u64) -> (Bool, u64) with Panic {
-    if an == bn { return norm(an, a + b) };
-    if b <= a { norm(an, a - b) } else { norm(bn, b - a) }
+// Whether `hi` is `lo` plus one as written: the same path and `const`s, the next integer.
+fn is_next(lo: &FactTerm, hi: &FactTerm) -> Bool {
+    if lo.path != hi.path || lo.consts != hi.consts { return false };
+    if lo.negative {
+        // -m + 1 is -(m - 1), and zero is non-negative.
+        return hi.negative == (lo.offset != 1) && hi.offset.checked_add(1) == Some(lo.offset)
+    };
+    !hi.negative && lo.offset.checked_add(1) == Some(hi.offset)
 }
 
-// A sign and magnitude with zero non-negative.
-fn norm(negative: Bool, mag: u64) -> (Bool, u64) {
-    (negative && 0 < mag, mag)
-}
-
-// An integer literal alone (`-3` allowed), or `ident(.ident)*` with an optional `+ INT` or
-// `- INT`.
+// `[-] head { (+|-) part }` (`fact_term`): a head an integer, a `const` or `ident(.ident)*`
+// (unsigned), each part an integer or a `const`; one integer at most, its suffix ignored.
 fn fact_term(p: &mut Parser) -> FactTerm with Alloc, Panic, Diag {
+    let t = FactTerm { path: Buf::new(), negative: false, offset: 0, consts: Buf::new() };
+    let literal = false;
     let negative = p.eat_sym(Sym::Minus);
-    let is_int = match p.peek() {
-        IntNum | IntLit(_) => true,
-        _ => false,
-    };
-    if is_int {
-        let (nn, n) = int_lit(p);
-        let (negative, offset) = norm(nn != negative, n);
-        return FactTerm { path: Buf::new(), negative, offset, konst: None }
-    };
-    if negative { p.expected("an integer after `-`") };
-    let path: Buf<String> = Buf::new();
-    path.push(p.ident());
-    while p.is_sym(Sym::Dot) && p.is_ident_at(1) {
-        p.bump();
-        path.push(p.ident())
-    };
-    // A `const` is the integer constant of its value (systems.md §12.3), which `fill_values`
-    // writes in.
-    let konst: Option<String> = None;
-    if path.len() == 1 && p.is_const(path.get_ref_checked(0).as_bytes()) { konst = path.pop() };
-    let negative = false;
-    let offset: u64 = 0;
-    if p.is_sym(Sym::Plus) || p.is_sym(Sym::Minus) {
-        let minus = p.is_sym(Sym::Minus);
-        p.bump();
-        let (nn, n) = int_lit(p);
-        let (sn, so) = norm(nn != minus, n);
-        negative = sn;
-        offset = so
-    };
-    FactTerm { path, negative, offset, konst }
-}
-
-// An integer literal's value as a sign and a magnitude; a suffix is accepted and ignored.
-fn int_lit(p: &mut Parser) -> (Bool, u64) with Alloc, Panic, Diag {
-    let n = match p.peek() {
-        IntNum | IntLit(_) => (false, p.int()),
-        _ => p.expected("integer"),
-    };
-    p.bump();
-    n
+    loop {
+        let is_int = match p.peek() {
+            IntNum | IntLit(_) => true,
+            _ => false,
+        };
+        if is_int {
+            if literal { p.expected("a `const` or a path: a fact term adds one integer") };
+            literal = true;
+            t.offset = p.int();
+            t.negative = negative && 0 < t.offset;
+            p.bump()
+        } else {
+            let head = t.path.is_empty() && t.consts.is_empty() && !literal;
+            let name = p.ident();
+            if p.is_const(name.as_bytes()) {
+                t.consts.push(FactConst { negative, name })
+            } else if head && !negative {
+                t.path.push(name);
+                while p.is_sym(Sym::Dot) && p.is_ident_at(1) {
+                    p.bump();
+                    t.path.push(p.ident())
+                }
+            } else {
+                p.expected("an integer or a `const`: a fact term reads one path, first")
+            }
+        };
+        negative = match p.peek() {
+            Punct(Sym::Plus) => false,
+            Punct(Sym::Minus) => true,
+            _ => return t,
+        };
+        p.bump()
+    }
 }

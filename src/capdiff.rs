@@ -409,7 +409,7 @@ fn items<'a>(an: &'a Analysis, prog: &'a Program) -> BTreeMap<Key<'a>, ItemRef<'
         .map(|i| {
             let name = match i.name() {
                 Some(n) => Cow::Borrowed(n),
-                None => Cow::Owned(print::item_text(i)),
+                None => Cow::Owned(print::item_quoted(i)),
             };
             ((kind(i), name), i)
         })
@@ -561,7 +561,7 @@ impl<'a> Version<'a> {
     /// Whether `canon` `c` is at none of the program's own items: a blanket impl, or one at a
     /// type the package does not declare.
     fn blanket(&self, c: &CanonDecl) -> bool {
-        let text = print::item_text(ItemRef::Canon(c));
+        let text = print::item_quoted(ItemRef::Canon(c));
         canon_at(c, &text, &self.names).next().is_none()
     }
 
@@ -572,7 +572,7 @@ impl<'a> Version<'a> {
     fn reach(&self) -> Result<BTreeSet<Key<'a>>, &'a Failure> {
         let unmarked: Vec<(&Key<'a>, ItemRef<'a>, String)> = (self.items.iter())
             .filter(|(k, _)| !matches!(k.0, "fn" | "const"))
-            .map(|(k, &i)| (k, i, print::item_text_unhinted(i)))
+            .map(|(k, &i)| (k, i, print::unhinted(print::item_quoted(i))))
             .collect();
         let mut seen: BTreeSet<&str> = (self.exposure.iter())
             .flat_map(|e| e.items.iter().map(String::as_str))

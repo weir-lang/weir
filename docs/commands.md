@@ -1096,6 +1096,7 @@ Refuses the main checkout (rule 34; `WEIR_GATE_HERE=1` overrides), then check (s
 
 - every route matrix whole (`just matrices` on check's release build, whose cache holds the samples check ran: a HOLE row not in `tests/matrices/known-holes.txt` fails it;
   at 21e13b48c 172,686 programs, 2,934 CPU-s past the samples' 268, 1,592 s on 2 hyperthreads; decision 7902);
+- what is written in Weir against the Rust it mirrors (`cargo test --profile gate --test selfhost`, `--test selfhost_fmt` and `--test selfhost_native`, [below](#just-background));
 - `mutants-owed` (what no earlier pass covered, from base on), with `--no-defer`: every mutant judged;
 - 100000-program sweep;
 - 10-minute fuzzer on seed (fresh from /dev/urandom unless given, printed);
@@ -1112,6 +1113,12 @@ The mutation pass and the long sweeps and fuzzers, off the critical path: run on
 The report is one file outside every worktree, `<git common dir>/weir-background/<commit>.md`, with `last.md` linking to the last, and the logs beside it in `<commit>/` (`<nn>.log` a step, `steps.tsv`):
 the commit, the base, the seed, whether `refs/weir/mutated` moved, a table of each step's exit status, wall seconds and log, every mutation survivor as `weir-mutants` names it (`mutants.land/<from>-<to>.txt`), or, when the pass stopped before its end (a stale `mutants/exclude.toml` entry, a failing baseline), `not judged` with `mutants-owed`'s exit and the driver's reason lines, never `none.`,
 every finding with its replay (a fuzzer `FINDING` as `WEIR_MUT_SEED=<seed> WEIR_MUT_REPLAY=<i> just mutate 600`, `check`'s fixed set with seed 1, any other failed step as its command at the commit, with its `FINDING`, `HOLE`, `FAILED` and `panicked` lines), and the logs' paths.
+Its `selfhost` step is `cargo test --profile gate --test selfhost`, the front end written in Weir (`selfhost/`) against the Rust one, which no landing, `just check` or plain `cargo test` runs (`test = false` in Cargo.toml):
+syntax the Weir one lacks is that step's finding, never a landing's failure, and the report names every file on which the two differ, with the first difference.
+Its `selfhost_fmt` step is the same of the surface reader and `weir fmt`, `selfhost/surface/` against `src/surface/read/`: `cargo test --profile gate --test selfhost_fmt`.
+`selfhost/roundtrip.known` lists the corpus files known to differ (a listed file that agrees fails too) and `selfhost/std_names.weir` what the Weir one must know of std; `WEIR_BLESS=1` rewrites both.
+Its `selfhost_native` step is `--test selfhost_native`, the native backend written in Weir (`selfhost/compile.weir`) against `weir build`: every accept case and example it compiles, and generated programs, print, exit and allocate the same; and it compiles the lexer, the round trip and itself.
+`WEIR_NATIVE_START` and `WEIR_NATIVE_N` choose the generated programs' seeds, and `WEIR_SELFHOST_REFUSALS=<file>` writes what each refused program is refused for.
 It exits 0 once it ran to its end, whatever it found: findings are the report's, filed as test gaps and backlog items at the next session's start.
 It exits 1 when it cannot run, writing no report: `refs/weir/mutated` unset (`git update-ref refs/weir/mutated <commit>` sets the base), a background tree it cannot make or reset, or another run holding its own lock, `<git common dir>/weir-background/lock` (not the landing's).
 Its `mutants-owed` moves `refs/weir/mutated` to the commit it covered once the pass ran to its end, survivors or not, so they are not run again; the survivors are in the report.

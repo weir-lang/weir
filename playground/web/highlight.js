@@ -31,6 +31,8 @@ const TOKEN = new RegExp(
     String.raw`(?<label>'[A-Za-z_]\w*)`,
     String.raw`(?<hole>(?<!\?)\?[A-Za-z_]\w*)`,
     String.raw`(?<number>\b(?:0x[0-9A-Fa-f_]+|0o[0-7_]+|0b[01_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d[\d_]*)?)(?:[iu](?:8|16|32|64|size)|f32|f64)?\b)`,
+    // Core W's raw identifier `r#if`: a name, whatever the word.
+    String.raw`(?<raw>\br#[A-Za-z_]\w*)`,
     String.raw`(?<word>[A-Za-z_]\w*)`,
   ].join("|"),
   "g",
@@ -112,6 +114,7 @@ export function highlight(src) {
       : g.attr ? "attr"
       : g.label || g.hole ? "label"
       : g.number ? "num"
+      : g.raw ? null
       : wordClass(g.word, src.slice(last, last + 64));
     out += cls ? `<span class="${cls}">${escape(m[0])}</span>` : escape(m[0]);
   }

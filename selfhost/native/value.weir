@@ -1,0 +1,277 @@
+// What the built-ins' modules share: a value's place, the prelude's `Option`, a counted loop, and
+// the panic a failed check performs.
+use std::buf::{Buf};
+use native::types::{TyId, Ty, NEVER, UNIT};
+use native::index::{Index, ExprId, Call, CapUse, Item, Name, EffectId, rows};
+use native::lower::{Cx, Bound};
+use native::layout::{Tag};
+use native::insts::{Cap};
+use native::expr::{Out, To, expr};
+use native::call::{capability, perform_on};
+use native::mir::{Code, Val, Rep, Rt, Test, Label, Inst as Do, load, past, test, first, second};
+use native::refuse::{Refuse};
+
+pub const OOB: Str = "index out of bounds";
+
+// The places of the prelude's variants.
+pub const SOME: u32 = 0;
+pub const NONE: u32 = 1;
+
+// Stores the value `v` of type `t`, its address when it is `Memory`, at `p`.
+pub fn store(cx: &mut Cx, idx: &Index, t: TyId, v: Val, p: Val) with Alloc, Panic, Code, Refuse {
+    let l = cx.layout(idx, t);
+    match l.rep {
+        Rep::Memory => put(Do::Copy(p, v, Val::Bits(l.size))),
+        r => put(Do::Store(r, v, p, l.align)),
+    }
+}
+
+// Where a `Memory` value of type `t` for `to` is written.
+pub fn room_for(cx: &mut Cx, idx: &Index, t: TyId, to: To) -> Val with Alloc, Panic, Code, Refuse {
+    match to {
+        At(p) => p,
+        Value => cx.room(idx, t),
+    }
+}
+
+// The prelude's data type `name` at `args`, in the region around.
+pub fn prelude_ty(cx: &mut Cx, idx: &Index, name: &[u8], args: &[TyId]) -> TyId with Alloc, Panic {
+    let Some(Item::Data(d)) = idx.item(name) else { Panic.panic("the prelude declares it") };
+    let home = cx.around();
+    let args = cx.types.list(args);
+    cx.types.of(Ty::Named(d, home, args))
+}
+
+// The prelude's effect `name`, and its op `op`.
+pub fn effect_id(idx: &Index, name: &[u8]) -> EffectId with Panic {
+    let Some(Item::Effect(e)) = idx.item(name) else { Panic.panic("the prelude declares it") };
+    e
+}
+
+fn op_name(idx: &Index, e: EffectId, op: &[u8]) -> Name with Panic {
+    for o in rows(&idx.op_decls, idx.effect(e).ops) { if idx.text(o.name) == op { return o.name } };
+    Panic.panic("the effect declares the op")
+}
+
+// Performs `op` on `c` with operands lowered already.
+pub fn perform(cx: &mut Cx, idx: &Index, c: Bound, op: &[u8], args: &[Val]) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    perform_on(cx, idx, c, op_name(idx, c.effect.effect, op), args, To::Value)
+}
+
+// Says that the value of type `t` at `p` is its variant `v`.
+pub fn mark(cx: &Cx, t: TyId, v: u32, p: Val) with Panic, Code {
+    match cx.layouts.tag(t) {
+        Tag::Stored(r) => put(Do::Store(r, Val::Bits(u64::from(v)), p, 1)),
+        Tag::Null(n) => if n == v { put(Do::Store(Rep::Ptr, Val::Null, p, 8)) },
+        Tag::Implied => (),
+    }
+}
+
+// Whether the value of type `t` at `p` is its variant `v`.
+pub fn is_variant(cx: &Cx, t: TyId, v: u32, p: Val) -> Val with Panic, Code {
+    match cx.layouts.tag(t) {
+        Tag::Stored(r) => test(Test::Eq, r, load(r, p, 1), Val::Bits(u64::from(v))),
+        Tag::Null(n) => test(
+            if n == v { Test::Eq } else { Test::Ne },
+            Rep::Ptr,
+            load(Rep::Ptr, p, 8),
+            Val::Null,
+        ),
+        Tag::Implied => Val::Bits(1),
+    }
+}
+
+// An `Option` being answered, open where it is `Some`.
+pub struct Choice: forget copy {
+    ty: TyId,
+    at: Val,
+    none: Label,
+    done: Label,
+}
+
+// Starts the code reached where `ok` holds, whose value `some` answers.
+pub fn if_some(cx: &mut Cx, idx: &Index, elem: TyId, ok: Val, to: To) -> Choice with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let ty = prelude_ty(cx, idx, b"Option", &[elem]);
+    let at = room_for(cx, idx, ty, to);
+    let (then, none, done) = (label(), label(), label());
+    put(Do::Branch(ok, then, none));
+    put(Do::Label(then));
+    Choice { ty, at, none, done }
+}
+
+// `Some(v)` where the code `if_some` started ends, else `None`.
+pub fn some(cx: &mut Cx, idx: &Index, c: Choice, v: Val) -> Out with Alloc, Panic, Code, Refuse {
+    cx.layout(idx, c.ty);
+    let f = cx.layouts.part(idx, &mut cx.types, c.ty, SOME, 0);
+    store(cx, idx, f.ty, v, past(c.at, f.at));
+    mark(cx, c.ty, SOME, c.at);
+    put(Do::Jump(c.done));
+    put(Do::Label(c.none));
+    mark(cx, c.ty, NONE, c.at);
+    put(Do::Jump(c.done));
+    put(Do::Label(c.done));
+    Out { ty: c.ty, val: c.at }
+}
+
+// A loop over `0..n`, in the turn whose index is `at`.
+pub struct Turn: forget copy {
+    pub at: Val,
+    count: Val,
+    again: Label,
+    done: Label,
+}
+
+pub fn count_to(n: Val) -> Turn with Code {
+    let s = Val::Slot(slot(8, 8));
+    let (again, body, done) = (label(), label(), label());
+    put(Do::Store(Rep::I64, Val::Bits(0), s, 8));
+    put(Do::Jump(again));
+    put(Do::Label(again));
+    let i = load(Rep::I64, s, 8);
+    put(Do::Branch(test(Test::LtU, Rep::I64, i, n), body, done));
+    put(Do::Label(body));
+    Turn { at: i, count: s, again, done }
+}
+
+pub fn next_turn(t: Turn) with Code {
+    let i = native::mir::bin(native::mir::Bin::Add, Rep::I64, t.at, Val::Bits(1));
+    put(Do::Store(Rep::I64, i, t.count, 8));
+    put(Do::Jump(t.again));
+    put(Do::Label(t.done))
+}
+
+// The operand `i` of a built-in, `None` where evaluating it does not come back.
+pub fn arg(cx: &mut Cx, idx: &Index, c: Call, i: usize, want: Option<TyId>) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let o = expr(cx, idx, arg_id(idx, c, i), want, To::Value);
+    if o.ty == NEVER || !live() { None } else { Some(o) }
+}
+
+pub fn arg_id(idx: &Index, c: Call, i: usize) -> ExprId with Panic {
+    rows(&idx.args, c.args)[i]
+}
+
+// The address and length of the view operand `i` is.
+pub fn view_arg(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Option<(Val, Val)> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let v = arg(cx, idx, c, i, None)?.val;
+    Some((first(v), second(v)))
+}
+
+// The type a built-in's type argument `i` is here.
+pub fn type_arg(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> TyId with Alloc, Panic, Refuse {
+    let Some(ts) = c.types else {
+        cx.refuse(idx, "a built-in without its type arguments, in", cx.here.unit)
+    };
+    cx.read(cx.types.tys(ts)[i])
+}
+
+// The capabilities a built-in is given.
+pub fn given(cx: &mut Cx, idx: &Index, c: Call) -> Buf<Bound> with Alloc, Panic, Code {
+    let out: Buf<Bound> = Buf::new();
+    for u in rows(&idx.cap_uses, c.caps) { out.push(capability(cx, idx, *u)) };
+    out
+}
+
+// The first capability a built-in is given: `None` for a proved form, which needs none.
+pub fn panic_of(cx: &mut Cx, idx: &Index, c: Call) -> Option<Bound> with Alloc, Panic, Code {
+    let cs: &[CapUse] = rows(&idx.cap_uses, c.caps);
+    if cs.len() == 0 { None } else { Some(capability(cx, idx, cs[0])) }
+}
+
+fn is_root(c: Bound) -> Bool {
+    match c.cap {
+        Cap::Root(_) => true,
+        Cap::Arena | Cap::Handler(_) => false,
+    }
+}
+
+// `c.panic(m)`; no code after it is reached.
+pub fn panic_with(cx: &mut Cx, idx: &Index, c: Bound, m: Val) with Alloc, Panic, Code, Refuse {
+    perform(cx, idx, c, b"panic", &[m]);
+    put(Do::Unreachable)
+}
+
+// The panic of index `i` past `n` elements, which the root's halt names.
+pub fn panic_bounds(cx: &mut Cx, idx: &Index, c: Bound, i: Val, n: Val) with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    if is_root(c) {
+        runtime(Rt::FatalBounds, &[i, n, Val::Null], None);
+        put(Do::Unreachable)
+    } else {
+        panic_with(cx, idx, c, Val::Text(text(OOB.as_bytes())))
+    }
+}
+
+// The panic of `m`, which the root's halt follows with the `n` bytes at `p`.
+pub fn panic_detail(cx: &mut Cx, idx: &Index, c: Bound, m: Val, p: Val, n: Val) with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    if is_root(c) {
+        runtime(Rt::FatalDetail, &[m, p, n, Val::Null], None);
+        put(Do::Unreachable)
+    } else {
+        panic_with(cx, idx, c, m)
+    }
+}
+
+// Panics with `m` where `bad` holds; the code after it is reached where it does not. Without a
+// capability the checker proved it never does.
+pub fn trap_if(cx: &mut Cx, idx: &Index, c: Option<Bound>, bad: Val, m: Str) with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let c = c ?? return;
+    let (trap, on) = (label(), label());
+    put(Do::Branch(bad, trap, on));
+    put(Do::Label(trap));
+    panic_with(cx, idx, c, Val::Text(text(m.as_bytes())));
+    put(Do::Label(on))
+}
+
+// `trap_if` for index `i` of `n` elements.
+pub fn trap_bounds(cx: &mut Cx, idx: &Index, c: Option<Bound>, i: Val, n: Val) with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let c = c ?? return;
+    let (trap, on) = (label(), label());
+    put(Do::Branch(test(Test::LeU, Rep::I64, n, i), trap, on));
+    put(Do::Label(trap));
+    panic_bounds(cx, idx, c, i, n);
+    put(Do::Label(on))
+}
+
+// The answer of a built-in that answers `()`.
+pub fn unit(cx: &mut Cx, idx: &Index, to: To) -> Out with Alloc, Panic, Code, Refuse {
+    native::expr::deliver(cx, idx, UNIT, Val::Bits(0), to)
+}

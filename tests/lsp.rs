@@ -3721,6 +3721,54 @@ fn w_file_rename_over_the_protocol() {
     assert_eq!(client.shutdown_and_exit(), 0);
 }
 
+/// A raw name in a `.w` file, `r#loop`, is the name `loop` declared bare: hover and
+/// `prepareRename` show it plainly from either form, and a rename writes every occurrence as
+/// the new name is written, `run` or `r#match`; a bare word a use cannot read is refused.
+#[test]
+fn a_raw_name_is_hovered_and_renamed_as_its_plain_one() {
+    let src = "fn loop(r#y: Int) -> Int { r#y }\nfn main() -> Int { r#loop(5) }\n";
+    let uri = "file:///tmp/weir_lsp_raw_names.w";
+    let mut client = LspClient::start(&[]);
+    client.open(uri, src);
+    for (needle, placeholder) in [("loop(r#y", "loop"), ("r#loop(5)", "loop"), ("r#y }", "y")] {
+        let (line, character) = needle_pos(src, needle, 0, 0);
+        let at = doc_pos(uri, line, character);
+        let res = client.request("textDocument/prepareRename", at);
+        let result = res.get("result").unwrap_or_else(|| panic!("{res:?}"));
+        assert_eq!(range_start(result), (line, character), "{needle}");
+        let shown = result.get("placeholder").and_then(Json::as_str);
+        assert_eq!(shown, Some(placeholder), "{needle}");
+    }
+    let (line, character) = needle_pos(src, "r#y }", 0, 0);
+    let res = client.request("textDocument/hover", doc_pos(uri, line, character));
+    let shown = hover_value(&res);
+    assert!(shown.contains("y: Int") && !shown.contains("r#"), "{shown}");
+
+    let mut rename = |needle: &str, new: &str| {
+        let at = needle_pos(src, needle, 0, 0);
+        client.request("textDocument/rename", rename_params(uri, at, new))
+    };
+    let applied = |res: &Json| {
+        let edit = res.get("result").unwrap_or_else(|| panic!("{res:?}"));
+        apply_edits(src, document_changes(edit)[0].2)
+    };
+    let run = src.replace("r#loop", "loop").replace("loop", "run");
+    assert_eq!(applied(&rename("loop(r#y", "run")), run);
+    assert_eq!(applied(&rename("r#loop(5)", "run")), run);
+    assert_eq!(
+        applied(&rename("r#loop(5)", "r#match")),
+        src.replace("r#loop", "loop").replace("loop", "r#match")
+    );
+    assert_eq!(
+        applied(&rename("r#y }", "r#y2")),
+        src.replace("r#y", "r#y2")
+    );
+    let refused = rename("r#loop(5)", "match");
+    let why = refusal(&refused);
+    assert!(why.contains("does not elaborate"), "{why}");
+    assert_eq!(client.shutdown_and_exit(), 0);
+}
+
 /// A frame the server cannot take is answered with a parse error (-32700, id `null`) and
 /// skipped, and later requests are served: a body that is not UTF-8, and one longer than
 /// `lsp::MAX_FRAME`, whose bytes are read and dropped, never held. A header line too long to

@@ -1,0 +1,614 @@
+// The surface lexer (docs/surface.md §2). Every byte of the source belongs to one token, trivia
+// included, so the tree built from the tokens is lossless. A source that does not lex still gives
+// tokens to its end, an `Error` where there is none, and each fault goes to `Syntax`.
+use std::buf::{Buf};
+use std::scan::{find};
+use std::string::{String};
+use std::utf8::{char_at};
+use lex::{CharScan, block_comment_end, byte_at, char_literal, digits_value, escape_byte, hex_at};
+use lex::{hex_u32, hex_val, int_value, radix_of};
+use lex::{is_digit, is_space, number_end, sigil_name_end, word_end, word_start};
+use surface::spec::{Spec, spec_of};
+use surface::token::{DocKind, Piece, Sym, Syntax, Tok, Token};
+use surface::word::{word_of};
+use token::{FloatTy, IntTy};
+
+pub struct Lexed {
+    // The tokens, trivia included, the last one `Eof`.
+    pub toks: Buf<Token>,
+    // Where in `toks` those that are not trivia are.
+    pub solid: Buf<u32>,
+    // Where each error reported starts.
+    pub faults: Buf<u32>,
+}
+
+// An interpolated literal whose hole is being read: where the literal starts, and how many `{` the
+// hole's expression has open.
+struct OpenHole: forget copy {
+    start: usize,
+    depth: u32,
+}
+
+struct Lexer {
+    b: &[u8],
+    // The next byte to read.
+    i: usize,
+    out: Lexed,
+    // The innermost last.
+    holes: Buf<OpenHole>,
+    // The start of the outermost literal already reported as running past its line.
+    broken: Option<usize>,
+}
+
+// The tokens of `src`, which is UTF-8. Its offsets are `u32`s.
+pub fn lex(src: &[u8]) -> Lexed with Alloc, Panic, Syntax {
+    // Sources here have a token in 3.4 bytes.
+    let n = src.len() / 3 + 16;
+    let l = Lexer {
+        b: src,
+        i: 0,
+        out: Lexed {
+            toks: Buf::with_capacity(n),
+            solid: Buf::with_capacity(n),
+            faults: Buf::new(),
+        },
+        holes: Buf::new(),
+        broken: None,
+    };
+    if u32::try_from(src.len()).is_none() { Panic.panic("a source is shorter than 4 GiB") };
+    if src.starts_with(b"\xef\xbb\xbf") {
+        l.i = 3;
+        l.push(0, Tok::Space)
+    };
+    while l.i < src.len() {
+        let start = l.i;
+        let t = l.next();
+        l.push(start, t)
+    };
+    if let Some(&h) = l.holes.first() { l.past_line(h.start, src.len()) };
+    l.push(src.len(), Tok::Eof);
+    let Lexer { out, .. } = l;
+    out
+}
+
+impl Lexer {
+    // Appends the token from `start` to the next byte to read.
+    fn push(&mut self, start: usize, tok: Tok) with Alloc {
+        if !tok.is_trivia() { self.out.solid.push(self.out.toks.len().wrap::<u32>()) };
+        self.out.toks.push(Token { tok, lo: start.wrap::<u32>(), hi: self.i.wrap::<u32>() })
+    }
+
+    // Reports bytes `lo..hi`.
+    fn fault(&mut self, lo: usize, hi: usize, msg: String) with Alloc, Syntax {
+        self.out.faults.push(lo.wrap::<u32>());
+        error(lo.wrap::<u32>(), hi.wrap::<u32>(), msg.as_bytes())
+    }
+
+    fn fault_str(&mut self, lo: usize, hi: usize, msg: Str) with Alloc, Syntax {
+        self.out.faults.push(lo.wrap::<u32>());
+        error(lo.wrap::<u32>(), hi.wrap::<u32>(), msg.as_bytes())
+    }
+
+    // Reads the token at `i`, which is in the source, and steps past it.
+    fn next(&mut self) -> Tok with Alloc, Panic, Syntax {
+        let b = self.b;
+        let start = self.i;
+        let c = b[start];
+        let after: u8 = if start + 1 < b.len() { b[start + 1] } else { 0 };
+        if is_space(c) { return self.space() };
+        match (c, after) {
+            (b'/', b'/') => return self.line_comment(),
+            (b'/', b'*') => return self.block_comment(),
+            (b'b', b'\'') => return self.byte_literal(),
+            (b'b', b'"') => return self.byte_string(),
+            (b'f', b'"') => {
+                self.i += 2;
+                return self.piece(start, true)
+            },
+            (b'}', _) => {
+                if self.in_hole() {
+                    let h = self.holes.pop().expect("a hole is open");
+                    self.i += 1;
+                    return self.piece(h.start, false)
+                }
+            },
+            (b':', _) => { if self.in_hole() { if let Some(t) = self.format_spec() { return t } } },
+            (b'"', _) => return self.string(),
+            (b'\'', _) => return self.quote(),
+            (b'?', _) => {
+                if let Some(end) = sigil_name_end(b, start) {
+                    self.i = end;
+                    return Tok::Hole
+                }
+            },
+            _ => {
+                if word_start(c) {
+                    self.i = word_end(b, start);
+                    return Tok::Ident(word_of(&b[start..self.i]))
+                };
+                if is_digit(c) { return self.number() }
+            },
+        };
+        self.symbol()
+    }
+
+    // Whether a hole's expression is being read outside every `{` it opened.
+    fn in_hole(&self) -> Bool {
+        match self.holes.last() {
+            Some(h) => h.depth == 0,
+            None => false,
+        }
+    }
+
+    fn space(&mut self) -> Tok with Alloc, Panic, Syntax {
+        let start = self.i;
+        let i = start + 1;
+        while i < self.b.len() && is_space(self.b[i]) { i += 1 };
+        self.i = i;
+        if let Some(&h) = self.holes.first() {
+            if find(&self.b[..i], start, b'\n') < i { self.past_line(h.start, start) }
+        };
+        Tok::Space
+    }
+
+    // Reports, once, that the literal opened at `start` does not end on its line: lexing goes on in
+    // its hole, whose `}` still closes it.
+    fn past_line(&mut self, start: usize, end: usize) with Alloc, Syntax {
+        if self.broken == Some(start) { return };
+        self.broken = Some(start);
+        self.unterminated_piece(start, end)
+    }
+
+    fn unterminated_piece(&mut self, start: usize, end: usize) with Alloc, Syntax {
+        self.fault_str(
+            start,
+            end,
+            "unterminated interpolated literal: it ends on its line with `\"`, each `{` of its holes closed by a `}`",
+        )
+    }
+
+    fn line_comment(&mut self) -> Tok with Panic {
+        let start = self.i;
+        self.i = find(self.b, start, b'\n');
+        match &self.b[start..self.i] {
+            [b'/', b'/', b'/', b'/', ..] => Tok::LineComment,
+            [b'/', b'/', b'/', ..] => Tok::Doc(DocKind::Outer),
+            [b'/', b'/', b'!', ..] => Tok::Doc(DocKind::Inner),
+            _ => Tok::LineComment,
+        }
+    }
+
+    fn block_comment(&mut self) -> Tok with Alloc, Panic, Syntax {
+        let start = self.i;
+        match block_comment_end(self.b, start) {
+            Some(end) => self.i = end,
+            None => {
+                self.i = self.b.len();
+                self.fault_str(start, self.i, "unterminated block comment")
+            },
+        };
+        Tok::BlockComment
+    }
+
+    fn byte_literal(&mut self) -> Tok with Alloc, Panic, Syntax {
+        let start = self.i;
+        if let Some(end) = byte_literal_end(self.b, start + 2) {
+            self.i = end;
+            return Tok::Int(None)
+        };
+        let i = start + 2;
+        while i < self.b.len() && self.b[i] != b'\'' && self.b[i] != b'\n' { i += 1 };
+        self.i = if byte_at(self.b, i, b'\'') { i + 1 } else { i };
+        self.fault_str(
+            start,
+            self.i,
+            "malformed byte literal: `b'c'` takes one printable ASCII character or an escape `\\n` `\\r` `\\t` `\\0` `\\\\` `\\'` `\\\"` `\\xHH`",
+        );
+        Tok::Error
+    }
+
+    fn string(&mut self) -> Tok with Alloc, Panic, Syntax {
+        let start = self.i;
+        let Some((close, escaped)) = quoted_end(self.b, start) else {
+            self.i = self.b.len();
+            self.fault_str(start, self.i, "unterminated string literal");
+            return Tok::Error
+        };
+        self.i = close + 1;
+        if escaped {
+            if let Some(e) = bad_escape(self.b, start + 1, close) {
+                self.fault_str(e.lo, e.hi, e.msg);
+                return Tok::Error
+            }
+        };
+        Tok::Str
+    }
+
+    // A byte string with a bad character stays one, so the parse goes on without a second error.
+    fn byte_string(&mut self) -> Tok with Alloc, Panic, Syntax {
+        let start = self.i;
+        let Some((close, _)) = quoted_end(self.b, start + 1) else {
+            self.i = self.b.len();
+            self.fault_str(start, self.i, "unterminated byte string literal");
+            return Tok::Error
+        };
+        self.i = close + 1;
+        self.check_bytes(start + 2, close);
+        Tok::ByteStr
+    }
+
+    // Reports the first character of the byte string body `lo..hi` that spells no byte.
+    fn check_bytes(&mut self, lo: usize, hi: usize) with Alloc, Panic, Syntax {
+        let body = &self.b[..hi];
+        let i = lo;
+        while i < hi {
+            let c = body[i];
+            if c == b'\\' {
+                let Some(end) = byte_escape_end(body, i) else {
+                    return self.fault_str(
+                        i,
+                        past_escape(body, i),
+                        "unknown byte string escape (`\\n \\r \\t \\0 \\\\ \\' \\\" \\xHH`)",
+                    )
+                };
+                i = end
+            } else if (c in b' '..=b'~' && c != b'"') || c == b'\n' {
+                i += 1
+            } else if c == b'\r' && byte_at(body, i + 1, b'\n') {
+                // A CRLF source's line end, which stands for a newline.
+                i += 1
+            } else {
+                let (ch, n) = char_at(body, i).expect("the source is UTF-8");
+                let m = String::from_str("a byte string holds printable ASCII only: write ");
+                if ch.is_control() {
+                    m.push_fmt(f"the control character U+{u32::from(ch):04X}")
+                } else {
+                    m.push_fmt(f"`{ch}`")
+                };
+                m.push_str(" as `");
+                for j in i..i + n { m.push_fmt(f"\\x{body[j]:02x}") };
+                m.push('`');
+                return self.fault(i, i + n, m)
+            }
+        }
+    }
+
+    // `'`: a character literal, a label, or no token.
+    fn quote(&mut self) -> Tok with Alloc, Panic, Syntax {
+        let start = self.i;
+        match char_literal(self.b, start) {
+            CharScan::Lit(_, end) => {
+                self.i = end;
+                Tok::Char
+            },
+            CharScan::Bad(end, m) => {
+                // The token runs through a closing quote after it (`'\x80'`, `'''`), so that quote
+                // opens no second literal.
+                self.i = if byte_at(self.b, end, b'\'') { end + 1 } else { end };
+                self.fault(start, end, m);
+                Tok::Error
+            },
+            CharScan::NotChar => {
+                let Some(end) = sigil_name_end(self.b, start) else { return self.symbol() };
+                self.i = end;
+                Tok::Label
+            },
+        }
+    }
+
+    fn number(&mut self) -> Tok with Alloc, Panic, Syntax {
+        let b = self.b;
+        let start = self.i;
+        let (digits, end, float) = number_end(b, start);
+        self.i = end;
+        let suffix = &b[digits..end];
+        let radix = match &b[start..digits] {
+            [b'0', b'x' | b'o' | b'b', ..] => true,
+            _ => false,
+        };
+        let float_ty = FloatTy::from_name(suffix);
+        if !radix && (float || float_ty.is_some()) {
+            if digits < end && float_ty.is_none() {
+                let m = String::from_fmt(f"unknown float suffix `{suffix}`");
+                self.fault(start, end, m);
+                return Tok::Error
+            };
+            return Tok::Float(float_ty)
+        };
+        let int_ty = if digits < end { IntTy::from_name(suffix) } else { None };
+        if digits < end && int_ty.is_none() {
+            let m = String::from_fmt(f"unknown integer suffix `{suffix}`");
+            self.fault(start, end, m);
+            return Tok::Error
+        };
+        if let Err(m) = int_value(&b[start..digits]) {
+            self.fault(start, end, m);
+            return Tok::Error
+        };
+        Tok::Int(int_ty)
+    }
+
+    // The specification the `:` at `i` opens in a hole, if one runs from it to the hole's `}`: a
+    // spec holds no brace, so a `:` inside a `(` or `[` of the hole is never followed by one.
+    fn format_spec(&mut self) -> Option<Tok> with Alloc, Panic, Syntax {
+        let from = self.i + 1;
+        if byte_at(self.b, from, b':') { return None };
+        let end = from;
+        while end < self.b.len()
+            && self.b[end] != b'}'
+            && self.b[end] != b'"'
+            && self.b[end] != b'\n'
+        {
+            end += 1
+        };
+        if !byte_at(self.b, end, b'}') { return None };
+        match spec_of(&self.b[from..end]) {
+            Spec::Other => return None,
+            Spec::Taken => (),
+            Spec::Refused(lo, hi, m) => self.fault(from + lo, from + hi, m),
+        };
+        self.i = end;
+        Some(Tok::FmtSpec)
+    }
+
+    // The text piece at `i` of the interpolated literal opened at `start` (the `first` one just
+    // after its `f"`, another after a hole's `}`), through the `{` opening the next hole or the
+    // closing `"`.
+    fn piece(&mut self, start: usize, first: Bool) -> Tok with Alloc, Panic, Syntax {
+        let body = self.i;
+        let Some(opens) = self.piece_text() else {
+            self.unterminated_piece(start, self.i);
+            return Tok::Error
+        };
+        if let Some(e) = bad_escape(self.b, body, self.i - 1) {
+            self.fault_str(e.lo, e.hi, e.msg);
+            return Tok::Error
+        };
+        if opens { self.holes.push(OpenHole { start, depth: 0 }) };
+        Tok::Interp(match (first, opens) {
+            (true, false) => Piece::Whole,
+            (true, true) => Piece::Open,
+            (false, true) => Piece::Mid,
+            (false, false) => Piece::Close,
+        })
+    }
+
+    // Steps past a piece's text and what ends it: whether that is a hole's `{`, not the `"`. `{{`
+    // and `}}` are text, an escape is stepped over whole, and a lone `}` is reported and stepped
+    // over. `None` when a newline or the end comes first.
+    fn piece_text(&mut self) -> Option<Bool> with Alloc, Panic, Syntax {
+        let b = self.b;
+        while self.i < b.len() && b[self.i] != b'\n' {
+            let i = self.i;
+            let after: u8 = if i + 1 < b.len() { b[i + 1] } else { b'\n' };
+            match (b[i], after) {
+                (b'"', _) => {
+                    self.i += 1;
+                    return Some(false)
+                },
+                (b'{', b'{') | (b'}', b'}') => self.i += 2,
+                (b'{', _) => {
+                    self.i += 1;
+                    return Some(true)
+                },
+                (b'}', _) => {
+                    self.fault_str(
+                        i,
+                        i + 1,
+                        "a `}` in an interpolated literal's text is written `}}`",
+                    );
+                    self.i += 1
+                },
+                (b'\\', b'u') => self.i = unicode_escape_end(b, i),
+                (b'\\', b'\n') => self.i += 1,
+                (b'\\', _) => self.i += 2,
+                _ => self.i += 1,
+            }
+        };
+        None
+    }
+
+    // The longest symbol at `i`, or the character that starts no token.
+    fn symbol(&mut self) -> Tok with Alloc, Panic, Syntax {
+        let start = self.i;
+        let Some((s, n)) = symbol_at(self.b, start) else {
+            let (c, n) = char_at(self.b, start).expect("the source is UTF-8");
+            self.i += n;
+            let m = String::from_str("unexpected character ");
+            m.push_debug_char(c);
+            self.fault(start, self.i, m);
+            return Tok::Error
+        };
+        self.i += n;
+        if let Some(h) = self.holes.last_mut() {
+            if s == Sym::LBrace { h.depth += 1 } else if s == Sym::RBrace { h.depth -= 1 }
+        };
+        Tok::Sym(s)
+    }
+}
+
+// The value of `s`, an integer or a byte literal the lexer took, its suffix included.
+pub fn int_of(s: &[u8]) -> u64 with Panic {
+    match s {
+        [b'b', b'\'', b'\\', b'x', h, l, ..] => {
+            let hex = hex_val(*h) ?? 0;
+            u64::from(hex * 16 + (hex_val(*l) ?? 0))
+        },
+        [b'b', b'\'', b'\\', e, ..] => u64::from(escape_byte(*e) ?? *e),
+        [b'b', b'\'', c, ..] => u64::from(*c),
+        _ => {
+            let (digits, _, _) = number_end(s, 0);
+            let (radix, from, _) = radix_of(s);
+            digits_value(&s[..digits], from, radix) ?? 0
+        },
+    }
+}
+
+// The symbol at `i` and its length.
+fn symbol_at(b: &[u8], i: usize) -> Option<(Sym, usize)> with Panic {
+    let c = b[i];
+    let d: u8 = if i + 1 < b.len() { b[i + 1] } else { 0 };
+    let eq = i + 2 < b.len() && b[i + 2] == b'=';
+    Some(match (c, d) {
+        (b'{', _) => (Sym::LBrace, 1),
+        (b'}', _) => (Sym::RBrace, 1),
+        (b'(', _) => (Sym::LParen, 1),
+        (b')', _) => (Sym::RParen, 1),
+        (b'[', _) => (Sym::LBracket, 1),
+        (b']', _) => (Sym::RBracket, 1),
+        (b',', _) => (Sym::Comma, 1),
+        (b';', _) => (Sym::Semi, 1),
+        (b'#', _) => (Sym::Hash, 1),
+        (b'@', _) => (Sym::At, 1),
+        (b'.', b'.') => if eq { (Sym::DotDotEq, 3) } else { (Sym::DotDot, 2) },
+        (b'.', _) => (Sym::Dot, 1),
+        (b':', b':') => (Sym::ColonColon, 2),
+        (b':', _) => (Sym::Colon, 1),
+        (b'-', b'>') => (Sym::Arrow, 2),
+        (b'-', b'%') => if eq { (Sym::WrapSubEq, 3) } else { (Sym::WrapSub, 2) },
+        (b'-', b'|') => if eq { (Sym::SatSubEq, 3) } else { (Sym::SatSub, 2) },
+        (b'-', b'=') => (Sym::MinusEq, 2),
+        (b'-', _) => (Sym::Minus, 1),
+        (b'+', b'%') => if eq { (Sym::WrapAddEq, 3) } else { (Sym::WrapAdd, 2) },
+        (b'+', b'|') => if eq { (Sym::SatAddEq, 3) } else { (Sym::SatAdd, 2) },
+        (b'+', b'=') => (Sym::PlusEq, 2),
+        (b'+', _) => (Sym::Plus, 1),
+        (b'*', b'%') => if eq { (Sym::WrapMulEq, 3) } else { (Sym::WrapMul, 2) },
+        (b'*', b'|') => if eq { (Sym::SatMulEq, 3) } else { (Sym::SatMul, 2) },
+        (b'*', b'=') => (Sym::StarEq, 2),
+        (b'*', _) => (Sym::Star, 1),
+        (b'=', b'>') => (Sym::FatArrow, 2),
+        (b'=', b'=') => (Sym::EqEq, 2),
+        (b'=', _) => (Sym::Assign, 1),
+        (b'!', b'=') => (Sym::Ne, 2),
+        (b'!', _) => (Sym::Bang, 1),
+        (b'<', b'=') => (Sym::Le, 2),
+        (b'<', _) => (Sym::Lt, 1),
+        (b'>', b'=') => (Sym::Ge, 2),
+        (b'>', _) => (Sym::Gt, 1),
+        (b'&', b'&') => (Sym::AndAnd, 2),
+        (b'&', b'=') => (Sym::AmpEq, 2),
+        (b'&', _) => (Sym::Amp, 1),
+        (b'|', b'|') => (Sym::OrOr, 2),
+        (b'|', b'=') => (Sym::PipeEq, 2),
+        (b'|', _) => (Sym::Pipe, 1),
+        (b'?', b'?') => (Sym::QuestionQuestion, 2),
+        (b'?', _) => (Sym::Question, 1),
+        (b'^', b'=') => (Sym::CaretEq, 2),
+        (b'^', _) => (Sym::Caret, 1),
+        (b'/', b'=') => (Sym::SlashEq, 2),
+        (b'/', _) => (Sym::Slash, 1),
+        (b'%', b'=') => (Sym::PercentEq, 2),
+        (b'%', _) => (Sym::Percent, 1),
+        _ => return None,
+    })
+}
+
+// The index of the `"` closing the literal opened by the one at `start`, which may span lines, and
+// whether an escape comes before it.
+fn quoted_end(b: &[u8], start: usize) -> Option<(usize, Bool)> with Panic {
+    let i = start + 1;
+    let escaped = false;
+    while i < b.len() {
+        match b[i] {
+            b'"' => return Some((i, escaped)),
+            b'\\' => {
+                escaped = true;
+                i += 2
+            },
+            _ => i += 1,
+        }
+    };
+    None
+}
+
+// The end, past its quote, of the byte literal whose body starts at `i`, if it is one.
+fn byte_literal_end(b: &[u8], i: usize) -> Option<usize> with Panic {
+    if b.len() <= i { return None };
+    let c = b[i];
+    let end = if c != b'\\' {
+        if !(c in b' '..=b'~') || c == b'\'' { return None };
+        i + 1
+    } else {
+        byte_escape_end(b, i)?
+    };
+    if byte_at(b, end, b'\'') { Some(end + 1) } else { None }
+}
+
+// The end of the escape at `i` of a byte or a byte string literal, if it is one.
+fn byte_escape_end(b: &[u8], i: usize) -> Option<usize> with Panic {
+    if b.len() <= i + 1 { return None };
+    match b[i + 1] {
+        b'x' => {
+            let _ = (hex_at(b, i + 2)?, hex_at(b, i + 3)?);
+            Some(i + 4)
+        },
+        b'\'' => Some(i + 2),
+        e => {
+            let _ = escape_byte(e)?;
+            Some(i + 2)
+        },
+    }
+}
+
+// A bad escape of a text: its bytes and why it is none.
+struct BadEscape: copy {
+    lo: usize,
+    hi: usize,
+    msg: Str,
+}
+
+// The first bad escape of the text `lo..hi` of `b`.
+fn bad_escape(b: &[u8], lo: usize, hi: usize) -> Option<BadEscape> with Panic {
+    let body = &b[..hi];
+    let i = find(body, lo, b'\\');
+    while i < hi {
+        let e: u8 = if i + 1 < hi { body[i + 1] } else { 0 };
+        let next = match e {
+            b'x' => match (hex_at(body, i + 2), hex_at(body, i + 3)) {
+                (Some(h), Some(_)) if h < 8 => Ok(i + 4),
+                _ => Err("`\\x` takes two hex digits in `00`–`7F`"),
+            },
+            b'u' => match scalar_end(body, i) {
+                Some(end) => Ok(end),
+                None => Err("`\\u{…}` takes one to six hex digits naming a Unicode scalar value"),
+            },
+            _ => if escape_byte(e).is_some() {
+                Ok(i + 2)
+            } else {
+                Err("unknown string escape (`\\n \\r \\t \\0 \\\\ \\\" \\xHH \\u{H…}`)")
+            },
+        };
+        match next {
+            Ok(end) => i = find(body, end, b'\\'),
+            Err(msg) => return Some(BadEscape { lo: i, hi: past_escape(body, i), msg }),
+        }
+    };
+    None
+}
+
+// The end of the escape `\u{…}` at `i` when it names a scalar value.
+fn scalar_end(body: &[u8], i: usize) -> Option<usize> with Panic {
+    let from = i + 3;
+    if !byte_at(body, i + 2, b'{') { return None };
+    let close = find(body, from, b'}');
+    if body.len() <= close || !(close - from in 1..=6) { return None };
+    let _ = char::from_u32(hex_u32(&body[from..close])?)?;
+    Some(close + 1)
+}
+
+// Past the `\` at `i` and the character after it, or the end of `body`.
+fn past_escape(body: &[u8], i: usize) -> usize with Panic {
+    match char_at(body, i + 1) {
+        Some((_, n)) => i + 1 + n,
+        None => body.len(),
+    }
+}
+
+// Past the escape `\u` at `i` of a piece's text, with its braces when they close on its line.
+fn unicode_escape_end(b: &[u8], i: usize) -> usize with Panic {
+    if !byte_at(b, i + 2, b'{') { return i + 2 };
+    let j = i + 3;
+    while j < b.len() && b[j] != b'}' && b[j] != b'"' && b[j] != b'\n' { j += 1 };
+    if byte_at(b, j, b'}') { j + 1 } else { i + 2 }
+}

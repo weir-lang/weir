@@ -1,0 +1,256 @@
+// The surface language's tokens (docs/surface.md §2). A token is its kind and its byte range, 12
+// bytes, and owns nothing: a name's text and a literal's value are read back from the source,
+// which the lexer has checked. Every byte of a source belongs to one token, white space and
+// comments included, so the tokens' texts in order are the source.
+use std::cmp::{DeriveEq, Eq};
+use std::debug::{Debug, DeriveDebug};
+use surface::word::{Word};
+use token::{FloatTy, IntTy};
+
+pub enum Sym: forget copy {
+    DotDotEq,
+    Arrow,
+    FatArrow,
+    EqEq,
+    Ne,
+    Le,
+    Ge,
+    AndAnd,
+    OrOr,
+    // `a ?? b`: one token, so `x??` is never two postfix `?`.
+    QuestionQuestion,
+    WrapAdd,
+    WrapSub,
+    WrapMul,
+    SatAdd,
+    SatSub,
+    SatMul,
+    WrapAddEq,
+    WrapSubEq,
+    WrapMulEq,
+    SatAddEq,
+    SatSubEq,
+    SatMulEq,
+    AmpEq,
+    PipeEq,
+    CaretEq,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
+    ColonColon,
+    DotDot,
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Comma,
+    Semi,
+    Colon,
+    Dot,
+    Pipe,
+    Bang,
+    Assign,
+    Lt,
+    Gt,
+    Plus,
+    Minus,
+    Hash,
+    Amp,
+    Caret,
+    Star,
+    Slash,
+    Percent,
+    Question,
+    At,
+}
+
+impl Eq for Sym = DeriveEq;
+
+impl Debug for Sym = DeriveDebug;
+
+impl Sym {
+    // Whether it assigns; `<<=` and `>>=` are two symbols each.
+    pub fn is_assignment(self) -> Bool {
+        match self {
+            Assign | PlusEq | MinusEq | StarEq | SlashEq | PercentEq => true,
+            AmpEq | PipeEq | CaretEq => true,
+            WrapAddEq | WrapSubEq | WrapMulEq | SatAddEq | SatSubEq | SatMulEq => true,
+            _ => false,
+        }
+    }
+
+    pub fn text(self) -> Str {
+        match self {
+            DotDotEq => "..=",
+            Arrow => "->",
+            FatArrow => "=>",
+            EqEq => "==",
+            Ne => "!=",
+            Le => "<=",
+            Ge => ">=",
+            AndAnd => "&&",
+            OrOr => "||",
+            QuestionQuestion => "??",
+            WrapAdd => "+%",
+            WrapSub => "-%",
+            WrapMul => "*%",
+            SatAdd => "+|",
+            SatSub => "-|",
+            SatMul => "*|",
+            WrapAddEq => "+%=",
+            WrapSubEq => "-%=",
+            WrapMulEq => "*%=",
+            SatAddEq => "+|=",
+            SatSubEq => "-|=",
+            SatMulEq => "*|=",
+            AmpEq => "&=",
+            PipeEq => "|=",
+            CaretEq => "^=",
+            PlusEq => "+=",
+            MinusEq => "-=",
+            StarEq => "*=",
+            SlashEq => "/=",
+            PercentEq => "%=",
+            ColonColon => "::",
+            DotDot => "..",
+            LBrace => "{",
+            RBrace => "}",
+            LParen => "(",
+            RParen => ")",
+            LBracket => "[",
+            RBracket => "]",
+            Comma => ",",
+            Semi => ";",
+            Colon => ":",
+            Dot => ".",
+            Pipe => "|",
+            Bang => "!",
+            Assign => "=",
+            Lt => "<",
+            Gt => ">",
+            Plus => "+",
+            Minus => "-",
+            Hash => "#",
+            Amp => "&",
+            Caret => "^",
+            Star => "*",
+            Slash => "/",
+            Percent => "%",
+            Question => "?",
+            At => "@",
+        }
+    }
+}
+
+// Which piece of an interpolated literal `f"…{e}…"` a token is: the whole literal when it has no
+// hole, else its text up to the first hole's `{`, from a hole's `}` to the next one's `{`, or from
+// the last hole's `}` to the `"`. A hole's expression is the tokens between two pieces.
+pub enum Piece: forget copy {
+    Whole,
+    Open,
+    Mid,
+    Close,
+}
+
+impl Eq for Piece = DeriveEq;
+
+impl Debug for Piece = DeriveDebug;
+
+// What a doc comment documents: `///` the member after it, `//!` the module whose file it opens.
+pub enum DocKind: forget copy {
+    Outer,
+    Inner,
+}
+
+impl Debug for DocKind = DeriveDebug;
+
+pub enum Tok: forget copy {
+    // White space, or the byte-order mark a file opens with.
+    Space,
+    LineComment,
+    BlockComment,
+    // A doc comment's line, without its newline.
+    Doc(DocKind),
+    Ident(Word),
+    // An identifier the parser read as a keyword; the lexer makes none.
+    Kw(Word),
+    // An integer or a byte literal, with its suffix.
+    Int(Option<IntTy>),
+    Char,
+    Float(Option<FloatTy>),
+    Str,
+    ByteStr,
+    Interp(Piece),
+    // A hole's format specification, its `:` through the character before the hole's `}`.
+    FmtSpec,
+    Label,
+    // `?name`.
+    Hole,
+    Sym(Sym),
+    // What is no token; the lexer has reported it.
+    Error,
+    Eof,
+}
+
+impl Tok {
+    // White space and comments, doc comments among them: what the parser steps over.
+    pub fn is_trivia(self) -> Bool {
+        match self {
+            Space | LineComment | BlockComment | Doc(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_ident(self) -> Bool {
+        match self {
+            Ident(_) => true,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub fn is_sym(self, s: Sym) -> Bool {
+        match self {
+            Sym(x) => x == s,
+            _ => false,
+        }
+    }
+
+    // The word an identifier not yet read as a keyword spells, else `Name`.
+    pub fn word(self) -> Word {
+        match self {
+            Ident(w) => w,
+            _ => Word::Name,
+        }
+    }
+}
+
+// A token and its bytes `lo..hi` of the source.
+pub struct Token: forget copy {
+    pub tok: Tok,
+    pub lo: u32,
+    pub hi: u32,
+}
+
+fn token_size() with Panic {
+    if size_of::<Token>() != 12 { Panic.panic("a token is not 12 bytes") }
+}
+
+const _: Unit = token_size();
+
+// The bytes `lo..hi` of `src`.
+pub fn text(src: &[u8], lo: u32, hi: u32) -> &[u8] with Panic {
+    &src[usize::from(lo)..usize::from(hi)]
+}
+
+// Errors in a source, which is read to its end whatever they are.
+pub effect Syntax {
+    // The source is wrong at bytes `lo..hi`, and `msg` says how. The handler reads `msg` before it
+    // answers. `fallible`: a handler that keeps the error allocates, and the bare `Alloc` of a
+    // `pub fn` may fail (docs/idioms.md §7).
+    fallible fn error(lo: u32, hi: u32, msg: &[u8]);
+}

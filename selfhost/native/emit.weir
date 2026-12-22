@@ -1,0 +1,540 @@
+// The LLVM IR text of a `Mir`, a function of its tables alone: one line an instruction, or a few,
+// written to whatever `Fmt` the entry installs.
+//
+// Types are the scalar ones: an address is computed by bytes from the offsets lowering fixed, so
+// no struct type is ever declared, and LLVM's own passes put slots in registers. A register `%r5`
+// written by several lines names those before the last `%r5a`, `%r5b`…; what an instruction
+// without a register needs is `%i` and its number in the module. Intrinsics are not declared,
+// which clang 23 does not ask for.
+use std::cmp::{Ordinal};
+use std::string::{Display, Fmt, put_char, put_str};
+use ast::{InlineHint};
+use native::mir::{Mir, Fun, FunId, Inst, Rep, Run, Val, Bin, Un, Test, Cast, Trap, Rt, Reg, param};
+use native::mir::{Static, Rmw, each_use};
+
+// How an operation on two operands is written.
+enum Form: forget copy {
+    // An instruction of this name.
+    Plain(Str),
+    // An intrinsic of this name.
+    Call(Str),
+    // A funnel shift of the first operand with itself.
+    Funnel(Str),
+    // The high half of a product twice as wide, its operands widened so.
+    High(Str),
+    Lookup,
+}
+
+fn form(o: Bin) -> Form {
+    match o {
+        Bin::Add => Plain("add"),
+        Bin::Sub => Plain("sub"),
+        Bin::Mul => Plain("mul"),
+        FitAddS => Plain("add nsw"),
+        FitAddU => Plain("add nuw"),
+        FitSubS => Plain("sub nsw"),
+        FitSubU => Plain("sub nuw"),
+        FitMulS => Plain("mul nsw"),
+        FitMulU => Plain("mul nuw"),
+        DivS => Plain("sdiv"),
+        DivU => Plain("udiv"),
+        RemS => Plain("srem"),
+        RemU => Plain("urem"),
+        Shl => Plain("shl"),
+        ShrS => Plain("ashr"),
+        ShrU => Plain("lshr"),
+        Bin::And => Plain("and"),
+        Bin::Or => Plain("or"),
+        Bin::Xor => Plain("xor"),
+        FAdd => Plain("fadd"),
+        FSub => Plain("fsub"),
+        FMul => Plain("fmul"),
+        FDiv => Plain("fdiv"),
+        FRem => Plain("frem"),
+        SatAddS => Call("sadd.sat"),
+        SatAddU => Call("uadd.sat"),
+        SatSubS => Call("ssub.sat"),
+        SatSubU => Call("usub.sat"),
+        FMin => Call("minimumnum"),
+        FMax => Call("maximumnum"),
+        RotateLeft => Funnel("fshl"),
+        RotateRight => Funnel("fshr"),
+        MulHighS => High("sext"),
+        MulHighU => High("zext"),
+        Lookup16 => Lookup,
+    }
+}
+
+fn test(o: Test) -> Str {
+    match o {
+        Test::Eq => "icmp eq",
+        Test::Ne => "icmp ne",
+        LtS => "icmp slt",
+        LeS => "icmp sle",
+        LtU => "icmp ult",
+        LeU => "icmp ule",
+        FEq => "fcmp oeq",
+        FNe => "fcmp une",
+        FLt => "fcmp olt",
+        FLe => "fcmp ole",
+    }
+}
+
+fn trap(o: Trap) -> Str {
+    match o {
+        AddS => "sadd",
+        AddU => "uadd",
+        SubS => "ssub",
+        SubU => "usub",
+        MulS => "smul",
+        MulU => "umul",
+    }
+}
+
+fn order(o: Ordering) -> Str {
+    match o {
+        Relaxed => "monotonic",
+        Acquire => "acquire",
+        Release => "release",
+        AcqRel => "acq_rel",
+        SeqCst => "seq_cst",
+    }
+}
+
+fn rmw(o: Rmw) -> Str {
+    match o {
+        Rmw::Swap => "xchg",
+        Rmw::Add => "add",
+        Rmw::Sub => "sub",
+        Rmw::And => "and",
+        Rmw::Or => "or",
+        Rmw::Xor => "xor",
+        Rmw::MaxS => "max",
+        Rmw::MaxU => "umax",
+        Rmw::MinS => "min",
+        Rmw::MinU => "umin",
+    }
+}
+
+// A representation as an intrinsic's name spells it.
+struct Mangled(Rep): copy;
+
+impl Display for Mangled {
+    fn fmt(&self) with Fmt {
+        match self.0 {
+            F32 => put_str("f32"),
+            F64 => put_str("f64"),
+            Lanes(n, w) => f"v{n}i{w}".fmt(),
+            Truths(n, _) => f"v{n}i1".fmt(),
+            I1 | I8 | I16 | I32 | I64 | Rep::Ptr | View | Memory => self.0.fmt(),
+        }
+    }
+}
+
+// The integers of `r`, each `times` as wide.
+struct Wide(Rep, u32): copy;
+
+impl Display for Wide {
+    fn fmt(&self) with Fmt {
+        let times = self.1;
+        match self.0 {
+            I8 => f"i{8 *% times}".fmt(),
+            I16 => f"i{16 *% times}".fmt(),
+            I32 => f"i{32 *% times}".fmt(),
+            I64 => f"i{64 *% times}".fmt(),
+            Lanes(n, w) => f"<{n} x i{w *% times}>".fmt(),
+            I1 | F32 | F64 | Rep::Ptr | View | Truths(_, _) | Memory => self.0.fmt(),
+        }
+    }
+}
+
+// The constant `k` in each lane of `r`, or itself.
+struct Each(Rep, u32): copy;
+
+impl Display for Each {
+    fn fmt(&self) with Fmt {
+        match self.0 {
+            Lanes(_, w) => f"splat (i{w} {self.1})".fmt(),
+            _ => self.1.fmt(),
+        }
+    }
+}
+
+// The bits of an integer or of a vector's lane.
+fn bits(r: Rep) -> u32 {
+    match r {
+        I1 | Truths(_, _) => 1,
+        I8 => 8,
+        I16 => 16,
+        I32 | F32 => 32,
+        Lanes(_, w) => w,
+        I64 | F64 | Rep::Ptr | View | Memory => 64,
+    }
+}
+
+// Writes the module: the program's functions and the C `main`, which starts the runtime and runs
+// `start`.
+pub fn module(m: &Mir, start: FunId) with Fmt, Panic {
+    declarations(m);
+    for t in &m.texts, i in 0.. { text(i, t.as_bytes()) }
+    for g in &m.globals, i in 0.. { global(m, i, *g) }
+    for f in &m.funs, i in 0.. { function(m, *f, i) }
+    put_str("\ndefine i32 @main(i32 %argc, ptr %argv) nounwind \"probe-stack\"=\"inline-asm\" {\n");
+    put_str("  call void @weir_rt_init(i32 %argc, ptr %argv)\n");
+    f"  %u = call ptr @f{start.0}()\n  ret i32 0\n}}\n".fmt();
+    // An unwind is rare.
+    put_str("\n!0 = !{!\"branch_weights\", i32 1, i32 2000}\n")
+}
+
+// Declares each runtime function the program calls or names.
+fn declarations(m: &Mir) with Fmt, Panic {
+    put_str("declare void @weir_rt_init(i32, ptr)\n");
+    // By each one's place in `Rt`.
+    let named = [false; 64];
+    for f in &m.funs {
+        for k in f.code.at..f.code.at + f.code.len {
+            if let Inst::Runtime(_, g, _) = m.code[k] { named[g.ordinal()] = true };
+            each_use(m, *f, m.code[k], |v, _| {
+                if let Val::Runtime(g) = v {
+                    let n = g.ordinal();
+                    if n < named.len() { named[n] = true }
+                }
+            })
+        }
+    }
+    comptime for v in variants::<Rt>() { if named[v.index] { declare([v] {}) } }
+}
+
+fn declare(g: Rt) with Fmt, Panic {
+    let s = g.sig();
+    put_str("declare ");
+    result(s.ret);
+    f" @weir_rt_{s.name}(".fmt();
+    for &c in s.params, i in 0.. {
+        let (r, more) = param(c);
+        f"{if i == 0 { "" } else { ", " }}{r}{more}".fmt()
+    }
+    f"){g.attributes()}\n".fmt()
+}
+
+fn result(r: Option<Rep>) with Fmt {
+    match r {
+        Some(r) => r.fmt(),
+        None => put_str("void"),
+    }
+}
+
+// Text `i`: its length, its bytes, a NUL.
+fn text(i: usize, b: &[u8]) with Fmt, Panic {
+    let n = b.len();
+    f"@t{i} = private unnamed_addr constant {{ i64, [{n + 1} x i8] }} {{ i64 {n}, [{n + 1} x i8] c\"".fmt();
+    for &c in b {
+        if c in b' '..=b'~' && c != b'"' && c != b'\\' {
+            put_char(char::from(c))
+        } else {
+            f"\\{c:02X}".fmt()
+        }
+    }
+    put_str("\\00\" }, align 8\n")
+}
+
+fn global(m: &Mir, i: usize, g: Static) with Fmt, Panic {
+    let size = g.room.size;
+    let Some(rows) = g.value else {
+        return f"@g{i} = internal global [{size} x i8] zeroinitializer, align {g.room.align}\n".fmt()
+    };
+    f"@g{i} = internal unnamed_addr constant ".fmt();
+    record(m, size, rows, false);
+    put_str(" ");
+    record(m, size, rows, true);
+    f", align {g.room.align}\n".fmt()
+}
+
+// The packed struct of the scalars `rows` in `size` bytes, the zeros between them a field each:
+// its type, or its value.
+fn record(m: &Mir, size: u64, rows: Run, value: Bool) with Fmt, Panic {
+    put_str("<{ ");
+    let at = 0u64;
+    for k in rows.at..rows.at + rows.len {
+        let h = m.held[k];
+        if at < h.at { zeros(h.at - at, value) };
+        h.rep.fmt();
+        if value { f" {h.val}".fmt() };
+        at = h.at + u64::from((bits(h.rep) + 7) / 8);
+        if at < size || k + 1 < rows.at + rows.len { put_str(", ") }
+    }
+    if at < size {
+        f"[{size - at} x i8]".fmt();
+        if value { put_str(" zeroinitializer") }
+    }
+    put_str(" }>")
+}
+
+fn zeros(n: u64, value: Bool) with Fmt {
+    f"[{n} x i8]{if value { " zeroinitializer" } else { "" }}, ".fmt()
+}
+
+// What a function answers: the unwind word, and its value beside it.
+fn answer(ret: Option<Rep>) with Fmt {
+    match ret {
+        Some(r) => f"{{ ptr, {r} }}".fmt(),
+        None => put_str("ptr"),
+    }
+}
+
+fn function(m: &Mir, f: Fun, i: usize) with Fmt, Panic {
+    put_str("\ndefine internal ");
+    answer(f.ret);
+    f" @f{i}(".fmt();
+    for k in 0..f.params.len {
+        if 0 < k { put_str(", ") };
+        f"{m.reps[f.params.at + k]} noundef %p{k}".fmt()
+    }
+    let hint = match f.inline {
+        Some(Inline) => " inlinehint",
+        Some(Always) => " alwaysinline",
+        Some(InlineHint::Never) => " noinline",
+        None => "",
+    };
+    f") nounwind \"probe-stack\"=\"inline-asm\"{hint} {{ ; {m.texts[usize::from(f.label.0)].as_bytes()}\n".fmt();
+    for k in 0..f.slots.len {
+        let s = m.slots[f.slots.at + k];
+        f"  %s{k} = alloca [{s.size} x i8], align {s.align}\n".fmt()
+    }
+    for k in f.code.at..f.code.at + f.code.len { inst(m, f, k, m.code[k]) }
+    put_str("}\n")
+}
+
+// Instruction `k` of the module, in `f`.
+fn inst(m: &Mir, f: Fun, k: usize, i: Inst) with Fmt, Panic {
+    match i {
+        Inst::Label(l) => f"{l}:\n".fmt(),
+        Load(d, Truths(n, w), p, a) => {
+            f"  {d}a = load <{n} x i{w}>, ptr {p}, align {a}\n".fmt();
+            f"  {d} = trunc <{n} x i{w}> {d}a to <{n} x i1>\n".fmt()
+        },
+        Load(d, r, p, a) => f"  {d} = load {r}, ptr {p}, align {a}\n".fmt(),
+        Store(Truths(n, w), v, p, a) => {
+            f"  %i{k} = sext <{n} x i1> {v} to <{n} x i{w}>\n".fmt();
+            f"  store <{n} x i{w}> %i{k}, ptr {p}, align {a}\n".fmt()
+        },
+        Store(r, v, p, a) => f"  store {r} {v}, ptr {p}, align {a}\n".fmt(),
+        Copy(to, from, n) => f"  call void @llvm.memcpy.p0.p0.i64(ptr {to}, ptr {from}, i64 {n}, i1 false)\n".fmt(),
+        Move(to, from, n) => f"  call void @llvm.memmove.p0.p0.i64(ptr {to}, ptr {from}, i64 {n}, i1 false)\n".fmt(),
+        Fill(to, b, n) => f"  call void @llvm.memset.p0.i64(ptr {to}, i8 {b}, i64 {n}, i1 false)\n".fmt(),
+        Offset(d, p, n, s) => f"  {d} = getelementptr [{s} x i8], ptr {p}, i64 {n}\n".fmt(),
+        Within(d, p, n, s) => f"  {d} = getelementptr inbounds [{s} x i8], ptr {p}, i64 {n}\n".fmt(),
+        Inst::Bin(d, o, r, a, b) => binary(d, o, r, a, b),
+        Inst::Un(d, o, r, a) => unary(d, o, r, a),
+        Inst::Test(d, o, r, a, b) => f"  {d} = {test(o)} {r} {a}, {b}\n".fmt(),
+        Inst::Cast(d, o, from, to, v) => convert(d, o, from, to, v),
+        Inst::Select(d, r, c, a, b) => {
+            f"  {d} = select ".fmt();
+            match r {
+                Lanes(n, _) | Truths(n, _) => f"<{n} x i1>".fmt(),
+                _ => put_str("i1"),
+            };
+            f" {c}, {r} {a}, {r} {b}\n".fmt()
+        },
+        LoadAtomic(d, r, p, o) => f"  {d} = load atomic {r}, ptr {p} {order(o)}, align {bits(r) / 8}\n".fmt(),
+        StoreAtomic(r, v, p, o) => f"  store atomic {r} {v}, ptr {p} {order(o)}, align {bits(r) / 8}\n".fmt(),
+        Exchange(d, how, r, p, v, o) => f"  {d} = atomicrmw {rmw(how)} ptr {p}, {r} {v} {order(o)}, align {bits(r) / 8}\n".fmt(),
+        Inst::Trade(t) => {
+            let r = t.rep;
+            f"  {t.was}a = cmpxchg{if t.weak { " weak" } else { "" }} ptr {t.cell}, {r} {t.old}, {r} {t.new}".fmt();
+            f" {order(t.order)} {order(t.failed)}, align {bits(r) / 8}\n".fmt();
+            f"  {t.was} = extractvalue {{ {r}, i1 }} {t.was}a, 0\n".fmt();
+            f"  {t.ok} = extractvalue {{ {r}, i1 }} {t.was}a, 1\n".fmt()
+        },
+        Inst::Fence(o, true) => f"  fence syncscope(\"singlethread\") {order(o)}\n".fmt(),
+        Inst::Fence(o, false) => f"  fence {order(o)}\n".fmt(),
+        Prefetch(p, w) => f"  call void @llvm.prefetch.p0(ptr {p}, i32 {if w { 1 } else { 0 }}, i32 3, i32 1)\n".fmt(),
+        MulAdd(d, r, a, b, c) => f"  {d} = call {r} @llvm.fma.{Mangled(r)}({r} {a}, {r} {b}, {r} {c})\n".fmt(),
+        Inst::Trap(d, o, t, r, a, b) => {
+            let truth = match r {
+                Lanes(n, w) => Truths(n, w),
+                _ => I1,
+            };
+            f"  {d}a = call {{ {r}, {truth} }} @llvm.{trap(t)}.with.overflow.{Mangled(r)}({r} {a}, {r} {b})\n".fmt();
+            f"  {d} = extractvalue {{ {r}, {truth} }} {d}a, 0\n".fmt();
+            f"  {o} = extractvalue {{ {r}, {truth} }} {d}a, 1\n".fmt()
+        },
+        Pair(d, p, n) => {
+            f"  {d}a = insertvalue {{ ptr, i64 }} poison, ptr {p}, 0\n".fmt();
+            f"  {d} = insertvalue {{ ptr, i64 }} {d}a, i64 {n}, 1\n".fmt()
+        },
+        First(d, v) => f"  {d} = extractvalue {{ ptr, i64 }} {v}, 0\n".fmt(),
+        Second(d, v) => f"  {d} = extractvalue {{ ptr, i64 }} {v}, 1\n".fmt(),
+        Inst::Call(value, u, g, args) => {
+            let callee = m.funs[usize::from(g.0)];
+            // The pair a call with a value answers is named after its unwind word.
+            match callee.ret {
+                Some(_) => f"  {u}a = call ".fmt(),
+                None => f"  {u} = call ".fmt(),
+            };
+            answer(callee.ret);
+            f" @f{g.0}(".fmt();
+            for j in 0..args.len {
+                if 0 < j { put_str(", ") };
+                f"{m.reps[callee.params.at + j]} {m.args[args.at + j]}".fmt()
+            }
+            put_str(")\n");
+            if let Some(r) = callee.ret {
+                f"  {u} = extractvalue {{ ptr, {r} }} {u}a, 0\n".fmt();
+                if let Some(v) = value { f"  {v} = extractvalue {{ ptr, {r} }} {u}a, 1\n".fmt() }
+            }
+        },
+        Inst::Runtime(value, g, args) => {
+            let s = g.sig();
+            match value {
+                Some(v) => f"  {v} = call ".fmt(),
+                None => put_str("  call "),
+            };
+            result(s.ret);
+            f" @weir_rt_{s.name}(".fmt();
+            for &c in s.params, j in 0.. {
+                let (r, _) = param(c);
+                f"{if j == 0 { "" } else { ", " }}{r} {m.args[args.at + j]}".fmt()
+            }
+            put_str(")\n")
+        },
+        Jump(l) => f"  br label %{l}\n".fmt(),
+        Branch(c, a, b) => f"  br i1 {c}, label %{a}, label %{b}\n".fmt(),
+        Unwinds(u, a, b) => {
+            f"  %i{k} = icmp ne ptr {u}, null\n".fmt();
+            f"  br i1 %i{k}, label %{a}, label %{b}, !prof !0\n".fmt()
+        },
+        Switch(r, v, cases, l) => {
+            f"  switch {r} {v}, label %{l} [".fmt();
+            for j in cases.at..cases.at + cases.len {
+                let c = m.cases[j];
+                f" {r} {c.value}, label %{c.to}".fmt()
+            }
+            put_str(" ]\n")
+        },
+        Return(u, v) => {
+            let Some(r) = f.ret else { return f"  ret ptr {u}\n".fmt() };
+            let Some(v) = v else { Panic.panic("a function with a result returns one") };
+            f"  %i{k}a = insertvalue {{ ptr, {r} }} poison, ptr {u}, 0\n".fmt();
+            f"  %i{k} = insertvalue {{ ptr, {r} }} %i{k}a, {r} {v}, 1\n".fmt();
+            f"  ret {{ ptr, {r} }} %i{k}\n".fmt()
+        },
+        Unreachable => put_str("  unreachable\n"),
+    }
+}
+
+fn binary(d: Reg, o: Bin, r: Rep, a: Val, b: Val) with Fmt, Panic {
+    match form(o) {
+        Plain(name) => f"  {d} = {name} {r} {a}, {b}\n".fmt(),
+        Call(name) => f"  {d} = call {r} @llvm.{name}.{Mangled(r)}({r} {a}, {r} {b})\n".fmt(),
+        Funnel(name) => f"  {d} = call {r} @llvm.{name}.{Mangled(r)}({r} {a}, {r} {a}, {r} {b})\n".fmt(),
+        High(ext) => {
+            let w = Wide(r, 2);
+            f"  {d}a = {ext} {r} {a} to {w}\n".fmt();
+            f"  {d}b = {ext} {r} {b} to {w}\n".fmt();
+            f"  {d}c = mul {w} {d}a, {d}b\n".fmt();
+            f"  {d}d = lshr {w} {d}c, ".fmt();
+            match r {
+                Lanes(_, n) => f"splat (i{n *% 2} {n})\n".fmt(),
+                _ => f"{bits(r)}\n".fmt(),
+            };
+            f"  {d} = trunc {w} {d}d to {r}\n".fmt()
+        },
+        Lookup => lookup(d, r, a, b),
+    }
+}
+
+// Lane `k` of `d` is byte `v[k] & 15` of the 16 of `t`. The baseline has no byte shuffle whose
+// indices are not constant, so it is a tree of selects over the table's bytes, each in every
+// lane: by bit 0 of the indices the 16 become 8, by bit 1 they become 4, then 2, then 1.
+fn lookup(d: Reg, r: Rep, v: Val, t: Val) with Fmt, Panic {
+    let Lanes(n, _) = r else { Panic.panic("a table is read by a vector") };
+    for j in 0..16 {
+        f"  {d}t0.{j} = shufflevector <16 x i8> {t}, <16 x i8> poison, <{n} x i32> splat (i32 {j})\n".fmt()
+    }
+    let left: u32 = 16;
+    for bit in 0u32..4 {
+        left /= 2;
+        f"  {d}b{bit} = and {r} {v}, splat (i8 {1u32 << bit})\n".fmt();
+        f"  {d}c{bit} = icmp ne {r} {d}b{bit}, zeroinitializer\n".fmt();
+        for j in 0..left {
+            let on = f"{r} {d}t{bit}.{2 *% j +% 1}, {r} {d}t{bit}.{2 *% j}";
+            f"  {d}t{bit + 1}.{j} = select <{n} x i1> {d}c{bit}, {on}\n".fmt()
+        }
+    }
+    f"  {d} = bitcast {r} {d}t4.0 to {r}\n".fmt()
+}
+
+fn unary(d: Reg, o: Un, r: Rep, a: Val) with Fmt, Panic {
+    let call = |name: Str, more: Str| {
+        f"  {d} = call {r} @llvm.{name}.{Mangled(r)}({r} {a}{more})\n".fmt()
+    };
+    match o {
+        Not => match r {
+            Lanes(_, w) => f"  {d} = xor {r} {a}, splat (i{w} -1)\n".fmt(),
+            Truths(_, _) => f"  {d} = xor {r} {a}, splat (i1 true)\n".fmt(),
+            _ => f"  {d} = xor {r} {a}, -1\n".fmt(),
+        },
+        CountOnes => call("ctpop", ""),
+        LeadingZeros => call("ctlz", ", i1 false"),
+        TrailingZeros => call("cttz", ", i1 false"),
+        // One byte has none to swap with.
+        SwapBytes => if bits(r) == 8 {
+            f"  {d} = bitcast {r} {a} to {r}\n".fmt()
+        } else {
+            call("bswap", "")
+        },
+        FNeg => f"  {d} = fneg {r} {a}\n".fmt(),
+        FAbs => call("fabs", ""),
+        FSqrt => call("sqrt", ""),
+        FFloor => call("floor", ""),
+        FCeil => call("ceil", ""),
+        Un::FTrunc => call("trunc", ""),
+        FRound => call("round", ""),
+        Splat => {
+            let Lanes(n, w) = r else { Panic.panic("a splat is a vector") };
+            f"  {d}a = insertelement {r} poison, i{w} {a}, i64 0\n".fmt();
+            f"  {d} = shufflevector {r} {d}a, {r} poison, <{n} x i32> zeroinitializer\n".fmt()
+        },
+        AnyLane | ReduceOr => reduce(d, "or", r, a),
+        AllLanes | ReduceAnd => reduce(d, "and", r, a),
+        ReduceAdd => reduce(d, "add", r, a),
+        ReduceXor => reduce(d, "xor", r, a),
+        ReduceMinS => reduce(d, "smin", r, a),
+        ReduceMinU => reduce(d, "umin", r, a),
+        ReduceMaxS => reduce(d, "smax", r, a),
+        ReduceMaxU => reduce(d, "umax", r, a),
+        LaneBits => {
+            let Truths(n, _) = r else { Panic.panic("a mask's bits are of a mask") };
+            if n == 64 { return f"  {d} = bitcast {r} {a} to i64\n".fmt() };
+            f"  {d}a = bitcast {r} {a} to i{n}\n".fmt();
+            f"  {d} = zext i{n} {d}a to i64\n".fmt()
+        },
+    }
+}
+
+// The lanes of `a` combined by `name`.
+fn reduce(d: Reg, name: Str, r: Rep, a: Val) with Fmt {
+    f"  {d} = call i{bits(r)} @llvm.vector.reduce.{name}.{Mangled(r)}({r} {a})\n".fmt()
+}
+
+fn convert(d: Reg, o: Cast, from: Rep, to: Rep, v: Val) with Fmt {
+    let name = match o {
+        Cast::Trunc => "trunc",
+        ExtS => "sext",
+        ExtU => "zext",
+        SToF => "sitofp",
+        UToF => "uitofp",
+        Cast::FTrunc => "fptrunc",
+        FExt => "fpext",
+        Same => "bitcast",
+        PtrToInt => "ptrtoint",
+        FToS => return saturated(d, "fptosi", from, to, v),
+        FToU => return saturated(d, "fptoui", from, to, v),
+    };
+    f"  {d} = {name} {from} {v} to {to}\n".fmt()
+}
+
+fn saturated(d: Reg, name: Str, from: Rep, to: Rep, v: Val) with Fmt {
+    f"  {d} = call {to} @llvm.{name}.sat.{Mangled(to)}.{Mangled(from)}({from} {v})\n".fmt()
+}

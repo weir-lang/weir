@@ -1,0 +1,849 @@
+// The program as lowering reads it: the prelude's and the file's declarations and bodies, in flat
+// tables of plain values with every name resolved.
+//
+// A body's node is an `ExprId`, a local a `VarId`, an item a row: lowering compares and copies
+// numbers, holds no borrow of the tree, and can queue a closure or a clause to be lowered later
+// by naming its node. A form outside the slice is a node too (`Expr::Beyond`), refused only where
+// a reached body holds it. `flatten` (native/flatten.weir) fills the tables; nothing writes them
+// after.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::cmp::{Eq, Hash, DeriveEq, DeriveHash};
+use ast::{InlineHint, Kind};
+use token::{IntTy, FloatTy};
+use native::intern::{List};
+use native::types::{TyId, Ty, DataId, Region, Access, Types, Binds, Env, EnvId, NEVER, UNIT, NO_TYS};
+use native::op::{Op};
+
+// An identifier of the program, or text made from one.
+pub struct Name(pub u32): forget copy;
+
+pub struct FnId(pub u32): forget copy;
+
+pub struct EffectId(pub u32): forget copy;
+
+pub struct HandlerId(pub u32): forget copy;
+
+pub struct ConstId(pub u32): forget copy;
+
+pub struct ExprId(pub u32): forget copy;
+
+// A local, a capability or a loop of one body, numbered in the body's order. A function's
+// parameters are its first locals and its capability parameters its first capabilities; a
+// closure's and a `with`'s are numbered with the body that holds them.
+pub struct VarId(pub u32): forget copy;
+
+pub struct CapVar(pub u32): forget copy;
+
+pub struct LoopId(pub u32): forget copy;
+
+impl Eq for Name = DeriveEq;
+impl Hash for Name = DeriveHash;
+impl Eq for FnId = DeriveEq;
+impl Hash for FnId = DeriveHash;
+impl Eq for EffectId = DeriveEq;
+impl Hash for EffectId = DeriveHash;
+impl Eq for HandlerId = DeriveEq;
+impl Hash for HandlerId = DeriveHash;
+impl Eq for ConstId = DeriveEq;
+impl Hash for ConstId = DeriveHash;
+impl Eq for ExprId = DeriveEq;
+impl Hash for ExprId = DeriveHash;
+impl Eq for VarId = DeriveEq;
+impl Eq for CapVar = DeriveEq;
+impl Eq for LoopId = DeriveEq;
+
+// Rows `at..at + len` of the table of `T`.
+pub struct Span<T>: forget copy {
+    pub at: u32,
+    pub len: u32,
+}
+
+// The rows of `t` that `s` names.
+pub fn rows<T>(t: &Buf<T>, s: Span<T>) -> &{t} [T] with Panic {
+    let at = usize::from(s.at);
+    &t[at..at + usize::from(s.len)]
+}
+
+pub enum Item: forget copy {
+    Fn(FnId),
+    Data(DataId),
+    Variant(DataId, u32),
+    Effect(EffectId),
+    Handler(HandlerId),
+    Const(ConstId),
+    // An `extern` linked to C's: its call is refused. Any other is a function.
+    Extern,
+    Limit,
+    // A built-in, whose name no item or local takes in a call: the slice's, or one it leaves out.
+    Op(Op),
+    Unlowered,
+}
+
+// How many type and region parameters a declaration has.
+pub struct Generics: forget copy {
+    pub types: u32,
+    pub regions: u32,
+}
+
+// The prelude's effects the root handles, those of the slice; a perform on another is refused.
+pub enum Root: forget copy {
+    Alloc,
+    Free,
+    Panic,
+    Fatal,
+    Signal,
+    Process,
+    Throw,
+    Exit,
+    Stdout,
+    Stderr,
+    Stdin,
+    Terminal,
+    Env,
+    Sys,
+    Isa,
+    // Handed on, but a perform on one is refused.
+    Threads,
+    Reactor,
+    Lock,
+    Loopback,
+    Cpu,
+    // One the root handles no operation of.
+    Other,
+}
+
+impl Eq for Root = DeriveEq;
+impl Hash for Root = DeriveHash;
+
+// An effect at type arguments, defaults filled.
+pub struct EffectAt: forget copy {
+    pub effect: EffectId,
+    pub args: List<TyId>,
+}
+
+impl Eq for EffectAt = DeriveEq;
+impl Hash for EffectAt = DeriveHash;
+
+// A capability parameter: its effect and the region it serves, `_` when unwritten.
+pub struct CapParam: forget copy {
+    pub effect: EffectAt,
+    pub region: Region,
+}
+
+pub struct Block: forget copy {
+    pub stmts: Span<Stmt>,
+    pub tail: Option<ExprId>,
+}
+
+pub enum Stmt: forget copy {
+    // `let v: ty = e;`; an `uninit` one has no `e`.
+    Let(VarId, Option<TyId>, Option<ExprId>),
+    Expr(ExprId),
+}
+
+// A function's, clause's, `finally`'s, `drop`'s or `const`'s code and how many of each kind of
+// binder it numbers.
+pub struct Body: forget copy {
+    pub block: Block,
+    pub vars: u32,
+    pub caps: u32,
+    pub loops: u32,
+}
+
+pub struct Fn: forget copy {
+    pub name: Name,
+    pub inline: Option<InlineHint>,
+    pub generics: Generics,
+    pub caps: Span<CapParam>,
+    pub params: Span<TyId>,
+    pub ret: TyId,
+    pub body: Body,
+}
+
+pub struct Field: forget copy {
+    pub name: Name,
+    pub ty: TyId,
+}
+
+pub struct Variant: forget copy {
+    pub name: Name,
+    // The name reflection yields.
+    pub shown: Name,
+    pub fields: Span<Field>,
+}
+
+pub enum Sort: forget copy {
+    Struct,
+    Enum,
+}
+
+// A struct's `drop[caps] { … }`, `self` its first local.
+pub struct Glue: forget copy {
+    pub caps: Span<CapParam>,
+    pub body: Body,
+}
+
+// A struct or an enum; a struct is its one variant.
+pub struct Data: forget copy {
+    pub name: Name,
+    pub shown: Name,
+    pub sort: Sort,
+    pub generics: Generics,
+    pub variants: Span<Variant>,
+    // The alignment `align(N)` raises it to, else 1.
+    pub align: u64,
+    pub drop: Option<Glue>,
+    // Its canonical abort consumer.
+    pub consumer: Option<Name>,
+}
+
+pub struct OpDecl: forget copy {
+    pub name: Name,
+    pub kind: Kind,
+    pub params: Span<TyId>,
+    pub ret: TyId,
+}
+
+pub struct Effect: forget copy {
+    pub name: Name,
+    pub generics: Generics,
+    // Its parameters' defaults, as many as are written, from the last.
+    pub defaults: List<TyId>,
+    pub root: Option<Root>,
+    // Whether a `canon` declaration names it, which makes it a trait's.
+    pub canonical: Bool,
+    // Every effect it includes, itself first.
+    pub includes: Span<EffectId>,
+    // Its parents' ops, then its own.
+    pub ops: Span<OpDecl>,
+    // The effects its ops' `row`s name (its trait row), as a `canon` installation supplies them.
+    pub row: Span<EffectId>,
+}
+
+pub struct Clause: forget copy {
+    pub kind: Kind,
+    pub inline: Option<InlineHint>,
+    pub params: Span<TyId>,
+    pub body: Body,
+}
+
+pub struct Handler: forget copy {
+    pub name: Name,
+    pub generics: Generics,
+    pub effect: EffectAt,
+    pub caps: Span<CapParam>,
+    pub fields: Span<Field>,
+    // The capability parameter whose region an allocator serves; else it has one of its own.
+    pub serves: Option<CapVar>,
+    // One for each op of its effect, in the effect's order.
+    pub clauses: Span<Clause>,
+    // Its own capability is the one after its parameters.
+    pub finally: Option<Body>,
+}
+
+// `canon<σ̄> E<τ̄> = H<ā>;`.
+pub struct Canon: forget copy {
+    pub generics: Generics,
+    pub effect: EffectAt,
+    pub handler: HandlerId,
+    pub args: List<TyId>,
+    pub needs: Span<Need>,
+}
+
+// A bound `σ: canon(E<…>)` of a `canon` declaration: what `.param` is fixes `.args`, those of `E`
+// after it.
+pub struct Need: forget copy {
+    pub param: u32,
+    pub effect: EffectId,
+    pub args: List<TyId>,
+}
+
+// Where the `canon` declarations of `effect` at a type of this outermost form are.
+struct Key: forget copy {
+    effect: EffectId,
+    head: Ty,
+}
+
+impl Eq for Key = DeriveEq;
+impl Hash for Key = DeriveHash;
+
+// The outermost form of `t`: what no `canon` pattern but a bare parameter looks past.
+fn head(ts: &Types, t: TyId) -> Ty with Panic {
+    match ts.get(t) {
+        Ty::Named(d, _, _) => Ty::Named(d, Region::Heap, NO_TYS),
+        Ty::Boxed(_, _) => Ty::Boxed(Region::Heap, UNIT),
+        Ty::Counted(k, _, _) => Ty::Counted(k, Region::Heap, UNIT),
+        Ty::Dyn(_, _) => Ty::Dyn(Region::Heap, UNIT),
+        Ty::Ptr(_, _) => Ty::Ptr(Region::Heap, UNIT),
+        Ty::InRegion(_, _) => Ty::InRegion(Region::Heap, UNIT),
+        Ty::Borrow(a, _) => Ty::Borrow(a, UNIT),
+        Ty::Slice(_) => Ty::Slice(UNIT),
+        Ty::Array(n, _) => Ty::Array(n, UNIT),
+        Ty::Atomic(_) => Ty::Atomic(UNIT),
+        Ty::Mutex(_) => Ty::Mutex(UNIT),
+        Ty::Mem(_) => Ty::Mem(Region::Heap),
+        Ty::Fn(_, _) => Ty::Fn(NO_TYS, UNIT),
+        Ty::Param(_) => ANY,
+        t => t,
+    }
+}
+
+const ANY: Ty = Ty::Param(0);
+
+// How deep the bounds of `canon` declarations are followed for the arguments they fix.
+const BOUNDS: u32 = 64;
+
+pub struct Const: forget copy {
+    pub name: Name,
+    pub ty: TyId,
+    pub value: Body,
+}
+
+pub enum Cmp: forget copy {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+}
+
+pub enum Wrapping: forget copy {
+    Add,
+    Sub,
+    Mul,
+}
+
+pub enum CapUse: forget copy {
+    Bound(CapVar),
+    // `r.alloc` or `r.free` of the region owner `r`.
+    Owner(VarId),
+}
+
+pub enum Callee: forget copy {
+    Fn(FnId),
+    // A closure's local, or a callback parameter.
+    Local(VarId),
+    Op(Op),
+}
+
+pub struct Call: forget copy {
+    pub callee: Callee,
+    // `None`: to be inferred from the arguments.
+    pub types: Option<List<TyId>>,
+    pub caps: Span<CapUse>,
+    pub args: Span<ExprId>,
+}
+
+// A field's value in a literal: the field's place in the declaration.
+pub struct Init: forget copy {
+    pub field: u32,
+    pub value: ExprId,
+}
+
+// A struct literal, or a variant and its payload, its fields in the order written.
+pub struct Make: forget copy {
+    pub data: DataId,
+    pub variant: u32,
+    pub types: Option<List<TyId>>,
+    pub fields: Span<Init>,
+}
+
+pub struct Perform: forget copy {
+    pub cap: CapVar,
+    pub op: Name,
+    pub args: Span<ExprId>,
+}
+
+pub struct If: forget copy {
+    pub cond: ExprId,
+    pub then: Block,
+    pub otherwise: Block,
+}
+
+pub enum Scrutinee: forget copy {
+    Value,
+    Borrow(Access),
+}
+
+pub struct Arm: forget copy {
+    // The variants it takes; an arm that takes several binds nothing.
+    pub variants: Span<u32>,
+    // One for each payload field, `None` where the pattern is `_`.
+    pub binders: Span<Option<VarId>>,
+    pub body: ExprId,
+}
+
+pub struct Match: forget copy {
+    pub on: ExprId,
+    pub mode: Scrutinee,
+    pub data: DataId,
+    pub arms: Span<Arm>,
+}
+
+pub enum Installed: forget copy {
+    Handler(HandlerId, Option<List<TyId>>),
+    // `canon E<τ̄>`.
+    Canon(EffectAt),
+}
+
+pub struct With: forget copy {
+    pub cap: CapVar,
+    pub handler: Installed,
+    pub caps: Span<CapUse>,
+    pub args: Span<ExprId>,
+    pub body: Block,
+}
+
+pub struct For: forget copy {
+    pub id: LoopId,
+    pub var: VarId,
+    pub lo: ExprId,
+    pub hi: ExprId,
+    pub inclusive: Bool,
+    pub body: Block,
+}
+
+pub struct Closure: forget copy {
+    // Its parameters are the locals from `var` on, its capability parameters those from `cap` on.
+    pub params: Span<TyId>,
+    pub var: VarId,
+    pub caps: Span<CapParam>,
+    pub cap: CapVar,
+    pub ret: TyId,
+    pub body: Block,
+    // The enclosing body's locals and capabilities its body names.
+    pub vars: Span<VarId>,
+    pub given: Span<CapVar>,
+}
+
+// A `comptime for` binder. A field's type is one more type parameter of its body, `ty`.
+pub struct Binder: forget copy {
+    pub id: u32,
+    pub ty: Option<u32>,
+}
+
+pub enum Domain: forget copy {
+    Variants(TyId),
+    Fields(TyId),
+    // `v.fields()` of variant binder `v`.
+    Payload(u32),
+}
+
+pub struct FieldLoop: forget copy {
+    pub id: LoopId,
+    pub binder: Binder,
+    pub over: Domain,
+    pub body: Block,
+}
+
+// `match &x { [v](p) => then, _ => otherwise }`, or `comptime match`, whose one arm binds `v` too.
+pub struct View: forget copy {
+    pub access: Access,
+    pub on: ExprId,
+    pub variant: u32,
+    pub binds: Bool,
+    pub payload: Option<VarId>,
+    pub then: ExprId,
+    pub otherwise: Option<ExprId>,
+}
+
+// `T { [f]: e }`, or `[v] { [f]: e }`.
+pub struct Build: forget copy {
+    pub over: Domain,
+    pub binder: Binder,
+    pub value: Block,
+    // Every capability in scope, the innermost first, for the fields done where one leaves.
+    pub caps: Span<CapUse>,
+}
+
+pub enum Expr: forget copy {
+    Unit,
+    Bool(Bool),
+    Char(u32),
+    Str(Name),
+    ByteStr(Name),
+    // `None`: the type expected where it stands, or `Int`.
+    Int(u64, Option<IntTy>),
+    // Its digits.
+    Float(Name, Option<FloatTy>),
+    Var(VarId),
+    Const(ConstId),
+    // `self.f` in a clause or `finally`: the handler's `f`th field.
+    State(u32),
+    Make(Span<Make>),
+    // `new[c] e`.
+    // Its allocator, then every capability in scope: what destroys `e` where the `alloc` aborts.
+    New(Span<CapUse>, ExprId),
+    Array(Span<ExprId>),
+    Field(ExprId, Name),
+    Borrow(Access, ExprId),
+    Deref(ExprId),
+    Assign(ExprId, ExprId),
+    Call(Span<Call>),
+    Perform(Span<Perform>),
+    Cmp(Cmp, ExprId, ExprId),
+    Wrapping(Wrapping, ExprId, ExprId),
+    If(Span<If>),
+    Match(Span<Match>),
+    Block(Span<Block>),
+    Loop(LoopId, Span<Block>),
+    For(Span<For>),
+    Break(LoopId, Option<ExprId>),
+    Continue(LoopId),
+    Return(Option<ExprId>),
+    // A handler's; an owner's, `with r { b }`, is its block, where `_` is the function's still
+    // (R-Home clause 12).
+    With(Span<With>),
+    Abort(ExprId),
+    // `e on_abort { g }`.
+    Guard(ExprId, Span<Block>),
+    // `destroy[caps] x`: the capabilities it names, then all in scope, innermost first; so are a
+    // call's of `destroy_raw` and `unbox`. `forget x` and `discard x`.
+    Destroy(VarId, Span<CapUse>),
+    // The canonical abort consumer of the local's type, run on it: its capabilities are the first of
+    // these that serve.
+    Consume(VarId, Span<CapUse>),
+    Forget(VarId),
+    Event(ExprId),
+    Closure(Span<Closure>),
+    // `dyn[c] f`: `c`, then every capability in scope, the innermost first. The locals `f` captures
+    // are in the order of their names.
+    Dyn(Span<CapUse>, Span<Closure>, Access),
+    FieldLoop(Span<FieldLoop>),
+    // `x.[f]`.
+    BinderField(ExprId, u32),
+    BinderName(u32),
+    BinderIndex(u32),
+    TypeName(TyId),
+    View(Span<View>),
+    Build(Span<Build>),
+    // `[v] {}`.
+    BinderVariant(u32),
+    // A form outside the slice, in the words its refusal uses.
+    Beyond(Str),
+    // A call of a built-in outside the slice.
+    Unlowered(Name),
+}
+
+pub struct Index {
+    names: Buf<Buf<u8>>,
+    name_at: HashMap<Buf<u8>, u32>,
+    // What each name is as an item or a built-in, by its number.
+    items: Buf<Option<Item>>,
+    // Which data types have a home.
+    homes: Buf<Bool>,
+    pub fns: Buf<Fn>,
+    pub datas: Buf<Data>,
+    pub variants: Buf<Variant>,
+    pub fields: Buf<Field>,
+    pub effects: Buf<Effect>,
+    pub op_decls: Buf<OpDecl>,
+    pub handlers: Buf<Handler>,
+    pub clauses: Buf<Clause>,
+    pub canons: Buf<Canon>,
+    pub needs: Buf<Need>,
+    // The last declaration at each key, plus one, and for each the one before it.
+    canon_at: HashMap<Key, u32>,
+    canon_before: Buf<u32>,
+    pub consts: Buf<Const>,
+    pub cap_params: Buf<CapParam>,
+    pub effect_ids: Buf<EffectId>,
+    pub tys: Buf<TyId>,
+    pub exprs: Buf<Expr>,
+    pub stmts: Buf<Stmt>,
+    pub blocks: Buf<Block>,
+    pub args: Buf<ExprId>,
+    pub inits: Buf<Init>,
+    pub cap_uses: Buf<CapUse>,
+    pub vars: Buf<VarId>,
+    pub cap_vars: Buf<CapVar>,
+    pub arms: Buf<Arm>,
+    pub arm_variants: Buf<u32>,
+    pub binders: Buf<Option<VarId>>,
+    pub calls: Buf<Call>,
+    pub makes: Buf<Make>,
+    pub performs: Buf<Perform>,
+    pub ifs: Buf<If>,
+    pub matches: Buf<Match>,
+    pub fors: Buf<For>,
+    pub withs: Buf<With>,
+    pub closures: Buf<Closure>,
+    pub field_loops: Buf<FieldLoop>,
+    pub views: Buf<View>,
+    pub builds: Buf<Build>,
+}
+
+// The canonical handler of an effect at concrete arguments, and its parameters there.
+pub struct Resolved: forget copy {
+    pub handler: HandlerId,
+    pub env: EnvId,
+}
+
+impl Index {
+    pub fn new() -> Index with Alloc {
+        Index {
+            names: Buf::new(),
+            name_at: HashMap::new(),
+            items: Buf::new(),
+            homes: Buf::new(),
+            fns: Buf::new(),
+            datas: Buf::new(),
+            variants: Buf::new(),
+            fields: Buf::new(),
+            effects: Buf::new(),
+            op_decls: Buf::new(),
+            handlers: Buf::new(),
+            clauses: Buf::new(),
+            canons: Buf::new(),
+            needs: Buf::new(),
+            canon_at: HashMap::new(),
+            canon_before: Buf::new(),
+            consts: Buf::new(),
+            cap_params: Buf::new(),
+            effect_ids: Buf::new(),
+            tys: Buf::new(),
+            exprs: Buf::new(),
+            stmts: Buf::new(),
+            blocks: Buf::new(),
+            args: Buf::new(),
+            inits: Buf::new(),
+            cap_uses: Buf::new(),
+            vars: Buf::new(),
+            cap_vars: Buf::new(),
+            arms: Buf::new(),
+            arm_variants: Buf::new(),
+            binders: Buf::new(),
+            calls: Buf::new(),
+            makes: Buf::new(),
+            performs: Buf::new(),
+            ifs: Buf::new(),
+            matches: Buf::new(),
+            fors: Buf::new(),
+            withs: Buf::new(),
+            closures: Buf::new(),
+            field_loops: Buf::new(),
+            views: Buf::new(),
+            builds: Buf::new(),
+        }
+    }
+
+    // The number of the name, or the literal's bytes, `b`.
+    pub fn name(&mut self, b: &[u8]) -> Name with Alloc, Panic {
+        if let Some(&n) = self.name_at.get_view(b) { return Name(n) };
+        let n = u32::try_from(self.names.len()).expect("a table's rows fit 32 bits");
+        self.names.push(Buf::from_slice(b));
+        self.items.push(None);
+        self.name_at.insert(Buf::from_slice(b), n);
+        Name(n)
+    }
+
+    pub fn text(&self, n: Name) -> &[u8] with Panic {
+        let b = &self.names[usize::from(n.0)];
+        &b[..]
+    }
+
+    // The number of `b`, if the program has it.
+    pub fn known(&self, b: &[u8]) -> Option<Name> {
+        Some(Name(*self.name_at.get_view(b)?))
+    }
+
+    pub fn define(&mut self, b: &[u8], i: Item) with Alloc, Panic {
+        let n = self.name(b);
+        self.items[usize::from(n.0)] = Some(i)
+    }
+
+    // What item or built-in `n` names, if any.
+    pub fn named(&self, n: Name) -> Option<Item> with Panic {
+        self.items[usize::from(n.0)]
+    }
+
+    // `named`, by the name's text.
+    pub fn item(&self, b: &[u8]) -> Option<Item> with Panic {
+        self.named(Name(*self.name_at.get_view(b)?))
+    }
+
+    // Notes that `d` is written with a home: once homes are filled, every homed type is.
+    pub fn home(&mut self, d: DataId) with Alloc, Panic {
+        while self.homes.len() <= usize::from(d.0) { self.homes.push(false) };
+        self.homes[usize::from(d.0)] = true
+    }
+
+    pub fn homed(&self, d: DataId) -> Bool {
+        let i = usize::from(d.0);
+        if i < self.homes.len() { self.homes[i] } else { false }
+    }
+
+    pub fn fun(&self, f: FnId) -> Fn with Panic {
+        self.fns[usize::from(f.0)]
+    }
+
+    pub fn data(&self, d: DataId) -> Data with Panic {
+        self.datas[usize::from(d.0)]
+    }
+
+    pub fn variant(&self, d: DataId, v: u32) -> Variant with Panic {
+        rows(&self.variants, self.data(d).variants)[usize::from(v)]
+    }
+
+    pub fn fields_of(&self, d: DataId, v: u32) -> &[Field] with Panic {
+        rows(&self.fields, self.variant(d, v).fields)
+    }
+
+    pub fn effect(&self, e: EffectId) -> Effect with Panic {
+        self.effects[usize::from(e.0)]
+    }
+
+    pub fn handler(&self, h: HandlerId) -> Handler with Panic {
+        self.handlers[usize::from(h.0)]
+    }
+
+    pub fn constant(&self, c: ConstId) -> Const with Panic {
+        self.consts[usize::from(c.0)]
+    }
+
+    pub fn expr(&self, e: ExprId) -> Expr with Panic {
+        self.exprs[usize::from(e.0)]
+    }
+
+    // The place of field `n` in variant `v` of `d`.
+    pub fn field_at(&self, d: DataId, v: u32, n: Name) -> Option<u32> with Panic {
+        let i = 0u32;
+        for f in self.fields_of(d, v) {
+            if f.name == n { return Some(i) };
+            i +%= 1
+        }
+        None
+    }
+
+    // The place of op `n` among effect `e`'s, and its declaration.
+    pub fn op_at(&self, e: EffectId, n: Name) -> Option<(u32, OpDecl)> with Panic {
+        let i = 0u32;
+        for o in rows(&self.op_decls, self.effect(e).ops) {
+            if o.name == n { return Some((i, *o)) };
+            i +%= 1
+        }
+        None
+    }
+
+    // Whether a capability of `have` serves where one of `want` is asked (W-Cap clause 7).
+    pub fn serves(&self, have: EffectAt, want: EffectAt) -> Bool with Panic {
+        if have.args != want.args { return false };
+        for e in rows(&self.effect_ids, self.effect(have.effect).includes) {
+            if *e == want.effect { return true }
+        }
+        false
+    }
+
+    pub fn add_canon(&mut self, ts: &Types, c: Canon) with Alloc, Panic {
+        let n = u32::try_from(self.canons.len()).expect("a table's rows fit 32 bits");
+        self.canons.push(c);
+        let effect = c.effect.effect;
+        let key = Key { effect, head: head(ts, ts.tys(c.effect.args)[0]) };
+        self.canon_before.push(self.canon_at.get(&key).copied() ?? 0);
+        self.canon_at.insert(key, n + 1);
+        self.effects[usize::from(effect.0)].canonical = true
+    }
+
+    // The canonical handler `canon` declares for `at`, whose arguments are concrete (R-Canon
+    // clause 5). The program is accepted, so one matches.
+    pub fn canon(&self, ts: &mut Types, at: EffectAt) -> Option<Resolved> with Alloc, Panic {
+        let args: Buf<TyId> = Buf::from_slice(ts.tys(at.args));
+        let (c, b) = self.canon_of(ts, at.effect, args[0], BOUNDS)?;
+        for i in 1..args.len() { if !matched(ts, &mut b, c, i, args[i]) { return None } };
+        let env = bound(ts, &b, Region::Elsewhere);
+        let types = ts.subst_list(c.args, env);
+        // The regions the handler names are those the types it handles have at `at`.
+        let h = self.handler(c.handler);
+        let own = Binds::new(usize::from(h.generics.types), usize::from(h.generics.regions));
+        for t in ts.tys(types), i in 0.. { own.types[i] = Some(*t) };
+        own.list(ts, h.effect.args, at.args);
+        let ambient = b.ambient ?? Region::Elsewhere;
+        Some(Resolved { handler: c.handler, env: bound(ts, &own, ambient) })
+    }
+
+    // The declaration of `effect` whose first argument matches `this`, and what that and its
+    // bounds say its parameters are. No two match.
+    fn canon_of(&self, ts: &mut Types, effect: EffectId, this: TyId, depth: u32) -> Option<(
+        Canon,
+        Binds,
+    )> with Alloc, Panic {
+        for head in [head(ts, this), ANY] {
+            let next = self.canon_at.get(&Key { effect, head }).copied() ?? 0;
+            while next != 0 {
+                let c = self.canons[usize::from(next - 1)];
+                next = self.canon_before[usize::from(next - 1)];
+                let b = Binds::new(usize::from(c.generics.types), usize::from(c.generics.regions));
+                if !matched(ts, &mut b, c, 0, this) { continue };
+                if self.determine(ts, c, &mut b, depth) { return Some((c, b)) }
+            }
+        }
+        None
+    }
+
+    // Binds what the bounds of `c` fix, each once its own parameter is known: whether none
+    // contradicts what is bound.
+    fn determine(&self, ts: &mut Types, c: Canon, b: &mut Binds, depth: u32) -> Bool with
+        Alloc,
+        Panic,
+    {
+        if depth == 0 { return false };
+        let left: Buf<Need> = Buf::from_slice(rows(&self.needs, c.needs));
+        let progress = true;
+        while progress {
+            progress = false;
+            let i = 0usize;
+            while i < left.len() {
+                let n = left[i];
+                let Some(t) = b.types[usize::from(n.param)] else {
+                    i += 1;
+                    continue
+                };
+                left.swap_remove(i);
+                progress = true;
+                let Some((d, inner)) = self.canon_of(ts, n.effect, t, depth - 1) else { continue };
+                // What the bound's own declaration leaves open fixes nothing.
+                let whole = true;
+                for t in &inner.types { if t.is_none() { whole = false } };
+                if !whole { continue };
+                let env = bound(ts, &inner, Region::Elsewhere);
+                for k in 0..ts.tys(n.args).len() {
+                    let p = ts.tys(n.args)[k];
+                    let got = ts.tys(d.effect.args)[k + 1];
+                    let got = ts.subst(got, env);
+                    if !agrees(ts, b, p, got) { return false }
+                }
+            }
+        }
+        true
+    }
+}
+
+// Matches argument `i` of `c`'s effect against `t`.
+fn matched(ts: &mut Types, b: &mut Binds, c: Canon, i: usize, t: TyId) -> Bool with Alloc, Panic {
+    let p = ts.tys(c.effect.args)[i];
+    agrees(ts, b, p, t)
+}
+
+// Binds the parameters of `p` so that it is `t`: whether it is, regions apart. `Binds::ty` alone
+// takes an `&mut` for an `&`, as a call's argument, and a `!` for anything.
+fn agrees(ts: &mut Types, b: &mut Binds, p: TyId, t: TyId) -> Bool with Alloc, Panic {
+    if !b.ty(ts, p, t) { return false };
+    let env = bound(ts, b, Region::Elsewhere);
+    let q = ts.subst(p, env);
+    ts.bare(q) == ts.bare(t)
+}
+
+// The environment `b` binds: a type parameter nothing bound is `!`, and a region nothing named is
+// `ambient`, the region around (R-Home clause 8).
+pub fn bound(ts: &mut Types, b: &Binds, ambient: Region) -> EnvId with Alloc, Panic {
+    let types: Buf<TyId> = Buf::new();
+    for t in &b.types { types.push(*t ?? NEVER) };
+    let regions: Buf<Region> = Buf::new();
+    for r in &b.regions { regions.push(*r ?? ambient) };
+    let a = b.ambient ?? ambient;
+    let types = ts.list(&types[..]);
+    let regions = ts.region_list(&regions[..]);
+    let caps = ts.region_list(&b.caps[..]);
+    ts.env(Env { types, regions, caps, ambient: a, home: a })
+}

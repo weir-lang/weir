@@ -9,7 +9,7 @@ use crate::syntax::{
     Block, CapArg, CapArgKind, CapParam, Child, Clause, EffectDecl, EnumDecl, Expr, ExprKind,
     ExternDecl, FactTerm, FieldClause, FieldInit, FileId, FnDecl, Guard, HandlerDecl, ItemRef,
     LimitItem, LoopDomain, NameRole, NameSite, NewInit, Param, Program, Require, SourceMap, Span,
-    Stmt, StructDecl, Ty, TypeParam,
+    Stmt, StructDecl, Ty, TypeParam, plain_name,
 };
 
 /// Builds the navigation index for the user part of a Core W program from the names its parse
@@ -138,9 +138,9 @@ impl<'a> Walker<'a> {
 
     // ---- name sites ----------------------------------------------------------
 
-    /// The identifier at the file-absolute span `at`.
+    /// The name at the file-absolute span `at`, without a raw identifier's `r#`.
     fn text(&self, at: Span) -> &'a str {
-        self.src.get(at.lo as usize..at.hi as usize).unwrap_or("")
+        plain_name(self.src.get(at.lo as usize..at.hi as usize).unwrap_or(""))
     }
 
     /// `span` (item-relative) as a file-absolute span; `None` outside the user file.

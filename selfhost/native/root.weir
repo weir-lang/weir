@@ -1,0 +1,168 @@
+// The ops the root's own capabilities and an arena's answer: calls of the runtime
+// (src/native/rt.c), or an unwind to `main`.
+use native::types::{TyId, BOOL};
+use native::index::{Index, Name, Root};
+use native::lower::{Cx, Bound};
+use native::insts::{Cap};
+use native::expr::{Out, To, DEAD, deliver};
+use native::drop::{allocate_aligned, release};
+use native::value::{room_for, unit};
+use native::mir::{Code, Val, Rep, Rt, Test, Inst as Do, load, past, first, second, test};
+use native::refuse::{Refuse};
+
+// The length of the `Str` `s`, held in the eight bytes before its own.
+pub fn str_len(s: Val) -> Val with Code {
+    load(Rep::I64, native::mir::offset(s, Val::Bits(0xFFFF_FFFF_FFFF_FFF8), 1), 8)
+}
+
+// `op` of the root's capability or the arena's `c`, on operands lowered already; its result is of
+// type `ret`.
+pub fn root_perform(
+    cx: &mut Cx,
+    idx: &Index,
+    c: Bound,
+    op: Name,
+    args: &[Val],
+    ret: TyId,
+    to: To,
+) -> Out with Alloc, Panic, Code, Refuse {
+    let root = match c.cap {
+        Cap::Root(r) => r,
+        Cap::Arena => Root::Alloc,
+        Cap::Handler(_) => Panic.panic("a handler's op is its clause's"),
+    };
+    let name = idx.text(op);
+    match root {
+        Root::Alloc | Root::Free => storage(cx, idx, c, op, args, ret, to),
+        Root::Panic | Root::Fatal => {
+            runtime(Rt::Fatal, &[args[0], Val::Null], None);
+            put(Do::Unreachable);
+            DEAD
+        },
+        Root::Signal => {
+            runtime(Rt::Signal, &[args[0]], None);
+            unit(cx, idx, to)
+        },
+        Root::Process => {
+            runtime(Rt::Halt, &[Val::Text(text(b"abort"))], None);
+            put(Do::Unreachable);
+            DEAD
+        },
+        Root::Stdout => {
+            if name == b"try_write" { return try_write(cx, idx, 0, args, ret, to) };
+            let (p, n) = if name == b"write" {
+                (args[0], str_len(args[0]))
+            } else {
+                (first(args[0]), second(args[0]))
+            };
+            runtime(Rt::Stdout, &[p, n], None);
+            unit(cx, idx, to)
+        },
+        Root::Stderr => {
+            if name == b"try_write" { return try_write(cx, idx, 1, args, ret, to) };
+            if name == b"write" {
+                runtime(Rt::Stderr, &[args[0]], None)
+            } else {
+                runtime(Rt::StderrBytes, &[first(args[0]), second(args[0])], None)
+            };
+            unit(cx, idx, to)
+        },
+        Root::Stdin => {
+            let at = room_for(cx, idx, ret, to);
+            let line: u64 = if name == b"read_line" { 1 } else { 0 };
+            runtime(Rt::StdinRead, &[first(args[0]), second(args[0]), Val::Bits(line), at], None);
+            Out { ty: ret, val: at }
+        },
+        Root::Terminal => {
+            let fd: u64 = match name {
+                b"stdin" => 0,
+                b"stdout" => 1,
+                _ => 2,
+            };
+            let r = reg();
+            runtime(Rt::IsTerminal, &[Val::Bits(fd)], Some(r));
+            let v = test(Test::Ne, Rep::I8, Val::Reg(r), Val::Bits(0));
+            deliver(cx, idx, BOOL, v, to)
+        },
+        Root::Env => environment(cx, idx, op, args, ret, to),
+        // The payload waits in a global whose address the unwind names; `main` reads it.
+        Root::Throw => {
+            let g = cx.thrown ?? global(8, 8);
+            cx.thrown = Some(g);
+            put(Do::Store(Rep::Ptr, args[0], Val::Global(g), 8));
+            cx.unwind(Val::Global(g));
+            DEAD
+        },
+        Root::Exit => {
+            let g = cx.exited ?? global(8, 8);
+            cx.exited = Some(g);
+            put(Do::Store(Rep::I8, args[0], Val::Global(g), 8));
+            cx.unwind(Val::Global(g));
+            DEAD
+        },
+        Root::Sys | Root::Isa | Root::Threads | Root::Reactor => cx.refuse(idx, "the root's", op),
+        Root::Lock | Root::Loopback | Root::Cpu | Root::Other => cx.refuse(idx, "the root's", op),
+    }
+}
+
+// `try_write(b)` of stdout (`stream` 0) or stderr: the runtime writes the `Result`.
+fn try_write(cx: &mut Cx, idx: &Index, stream: u64, args: &[Val], ret: TyId, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let at = room_for(cx, idx, ret, to);
+    runtime(Rt::StreamTry, &[first(args[0]), second(args[0]), Val::Bits(stream), at], None);
+    Out { ty: ret, val: at }
+}
+
+// The ops of `Env`, whose last operand is the buffer the runtime copies into.
+fn environment(cx: &mut Cx, idx: &Index, op: Name, args: &[Val], ret: TyId, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let at = room_for(cx, idx, ret, to);
+    let b = args[args.len() - 1];
+    let (b, cap) = (first(b), second(b));
+    let name = idx.text(op);
+    if name == b"arg" {
+        runtime(Rt::EnvArg, &[args[0], b, cap, at], None)
+    } else if name == b"var_at" {
+        runtime(Rt::EnvVarAt, &[args[0], b, cap, at], None)
+    } else if name == b"var" {
+        runtime(Rt::EnvVar, &[first(args[0]), second(args[0]), b, cap, at], None)
+    } else {
+        runtime(Rt::EnvProgram, &[b, cap, at], None)
+    };
+    Out { ty: ret, val: at }
+}
+
+// `alloc(l)`, `free(m)` and `resize(m, l)`, `l` a `Layout` and `m` a `Mem`, by their addresses:
+// two words each.
+fn storage(
+    cx: &mut Cx,
+    idx: &Index,
+    c: Bound,
+    op: Name,
+    args: &[Val],
+    ret: TyId,
+    to: To,
+) -> Out with Alloc, Panic, Code, Refuse {
+    let name = idx.text(op);
+    if name == b"alloc" {
+        let size = load(Rep::I64, args[0], 8);
+        let p = allocate_aligned(cx, idx, c, size, load(Rep::I64, past(args[0], 8), 8));
+        let at = room_for(cx, idx, ret, to);
+        put(Do::Store(Rep::Ptr, p, at, 8));
+        put(Do::Store(Rep::I64, size, past(at, 8), 8));
+        return Out { ty: ret, val: at }
+    };
+    // Neither the heap nor an arena resizes the block it is lent.
+    if name == b"free" {
+        release(cx, idx, c, load(Rep::Ptr, args[0], 8), load(Rep::I64, past(args[0], 8), 8))
+    };
+    unit(cx, idx, to)
+}

@@ -228,7 +228,7 @@ impl Out {
             }
         }
         let start = self.0.len();
-        self.text(&t.to_string());
+        self.text(&format!("{t:#}"));
         binders(self, t);
         let mut r = In(&self.0[start..]);
         (r.ty().as_ref() == Some(t) && r.0.is_empty()).then_some(())

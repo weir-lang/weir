@@ -108,9 +108,9 @@ impl fmt::Display for CapArg {
 impl fmt::Display for CapArgKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            CapArgKind::Name(n) => f.write_str(n),
-            CapArgKind::Region(r, RegionCap::Alloc) => write!(f, "{r}.alloc"),
-            CapArgKind::Region(r, RegionCap::Free) => write!(f, "{r}.free"),
+            CapArgKind::Name(n) => Name::plain(n).fmt(f),
+            CapArgKind::Region(r, RegionCap::Alloc) => emit!(f; Name::plain(r), ".alloc"),
+            CapArgKind::Region(r, RegionCap::Free) => emit!(f; Name::plain(r), ".free"),
         }
     }
 }

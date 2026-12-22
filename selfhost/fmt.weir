@@ -1,0 +1,184 @@
+// `weir fmt` on one file, beneath the working directory: prints its canonical layout, checks that
+// it has it, or gives it that. A file that does not parse is left alone, its errors on stderr as
+// `weir fmt --format short` prints them.
+//
+//   weir build -O selfhost/fmt.weir -o fmt && ./fmt --check file.weir
+//
+// This file chooses where everything lives: the source is on the heap, and the tree, the document
+// and the text laid out are in one arena, released whole.
+use std::args::{Error, Parser, Value};
+use std::buf::{Buf};
+use std::fs::{Blocking, cwd};
+use std::string::{Display, Fmt, String, eprintln, print, println};
+use std::utf8::{char_count, valid_up_to};
+use diff::{unified};
+use surface::layout::{format};
+use surface::parse::{parse};
+use surface::token::{Syntax};
+
+const USAGE: Str = "usage: fmt [--check | --write] [--width N] <file.weir>";
+
+// The exit codes of `weir fmt`; a file that does not parse is `ExitCode::FAILURE`.
+const REFUSED: ExitCode = ExitCode { code: 2 };
+const DIFFERS: ExitCode = ExitCode { code: 6 };
+
+enum Mode: copy {
+    Print,
+    // Whether the file has its layout, and its diff when it has not.
+    Check,
+    Write,
+}
+
+struct Options {
+    mode: Mode,
+    width: u32,
+    file: Buf<u8>,
+}
+
+// What is wrong with the command line.
+enum Misuse: copy {
+    from Bad(Error),
+    TwoModes,
+    NoFile,
+    TwoFiles,
+}
+
+impl Display for Misuse {
+    fn fmt(&self) with Fmt {
+        match *self {
+            Bad(e) => e.fmt(),
+            TwoModes => "`--check` and `--write` exclude each other".fmt(),
+            NoFile => "missing <file>".fmt(),
+            TwoFiles => "more than one <file>".fmt(),
+        }
+    }
+}
+
+fn options(p: &mut Parser) -> Result<Options, Misuse> with Alloc {
+    let mode: Option<Mode> = None;
+    let width: u32 = 100;
+    let file: Option<Buf<u8>> = None;
+    while let Some(arg) = p.next()? {
+        let asked = if arg.is(' ', "check") {
+            Some(Mode::Check)
+        } else if arg.is(' ', "write") {
+            Some(Mode::Write)
+        } else {
+            None
+        };
+        if asked.is_some() {
+            if mode.is_some() { return Err(TwoModes) };
+            mode = asked
+        } else if arg.is(' ', "width") {
+            width = u32::try_from(p.value_usize()?) ?? u32::MAX
+        } else {
+            match arg {
+                Value(f) => {
+                    if file.is_some() { return Err(TwoFiles) };
+                    file = Some(f)
+                },
+                other => return Err(Bad(other.unexpected())),
+            }
+        }
+    };
+    let Some(file) = file else { return Err(NoFile) };
+    Ok(Options { mode: mode ?? Mode::Print, width, file })
+}
+
+// An error in the source: the byte it starts at, and what it says.
+struct Fault {
+    at: u32,
+    msg: Buf<u8>,
+}
+
+handler Keep(faults: &mut Buf<Fault>) for Syntax with Alloc {
+    fn error(lo, _, msg) {
+        self.faults.push(Fault { at: lo, msg: Buf::from_slice(msg) })
+    }
+}
+
+// Prints `f`, an error of the file `path`, whose text is `src`.
+fn report(path: &[u8], src: &[u8], f: &Fault) with Panic, Stderr {
+    let before = &src[..usize::from(f.at)];
+    let start = match before.rfind(b"\n") {
+        Some(i) if i < before.len() => i + 1,
+        _ => 0,
+    };
+    let line = before.count(b"\n") + 1;
+    let column = char_count(&before[start..]) + 1;
+    eprintln(f"{path}:{line}:{column}: error[S-Parse]: {f.msg.as_bytes()}")
+}
+
+fn run(o: &Options) -> ExitCode with Sys, Alloc, Panic, Stdout, Stderr {
+    let path = o.file.as_bytes();
+    if !path.ends_with(b".weir") {
+        eprintln(f"weir fmt: {path}: only surface `.weir` files have a formatter (`.w` has none)");
+        return REFUSED
+    };
+    let read = with Blocking {
+        match cwd() {
+            Ok(d) => d.read_all(path),
+            Err(e) => Err(e),
+        }
+    };
+    let src = match read {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln(f"{path}: {e}");
+            return REFUSED
+        },
+    };
+    if valid_up_to(&src) < src.len() {
+        eprintln(f"{path}: stream did not contain valid UTF-8");
+        return REFUSED
+    };
+    let faults: Buf<Fault> = Buf::new();
+    let phase = arena();
+    let tree = with Keep(&mut faults) { with phase { parse(&src) } };
+    for f in &faults { report(path, &src, f) };
+    if !faults.is_empty() { return ExitCode::FAILURE };
+    with phase;
+    let laid = format(&tree, &src, o.width);
+    match o.mode {
+        Print => {
+            Stdout.write_bytes(&laid);
+            ExitCode::SUCCESS
+        },
+        _ if laid.as_bytes() == src.as_bytes() => ExitCode::SUCCESS,
+        Check => {
+            let name = String::from_fmt(f"{path} (formatted)");
+            print(&unified(path, name.as_bytes(), &src, &laid));
+            eprintln(f"{path}: not formatted");
+            DIFFERS
+        },
+        Write => {
+            let wrote = with Blocking {
+                match cwd() {
+                    Ok(d) => d.write_atomic(path, &laid),
+                    Err(e) => Err(e),
+                }
+            };
+            match wrote {
+                Ok(_) => {
+                    println(f"wrote {path}");
+                    ExitCode::SUCCESS
+                },
+                Err(e) => {
+                    eprintln(f"{path}: {e}");
+                    REFUSED
+                },
+            }
+        },
+    }
+}
+
+fn main() -> ExitCode with Sys, Env, Alloc, Panic, Stdout, Stderr {
+    let p = Parser::from_env();
+    match options(&mut p) {
+        Ok(o) => run(&o),
+        Err(e) => {
+            eprintln(f"fmt: {e}\n{USAGE}");
+            REFUSED
+        },
+    }
+}

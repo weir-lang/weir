@@ -12,7 +12,8 @@ use parse_ty::{ty, type_args, has_expr_type_args, cap_arg, cap_param, param, reg
 use parse_ty::{bound_expr};
 use token::{Sym, Token};
 use lex::{int_of, char_of, str_value, byte_str_value, float_digits};
-use token::{Ident, StrLit, ByteStr, IntNum, IntLit, CharLit, FloatLit, Punct, Label, Hole, Eof};
+use token::{Ident, RawIdent, StrLit, ByteStr, IntNum, IntLit, CharLit, FloatLit, Punct, Label};
+use token::{Hole, Eof};
 
 // `item` one nesting level down (`nested`).
 fn nested<T: owned>(p: &mut Parser, item: fn(&mut Parser) -> T) -> T with Panic, Diag {
@@ -78,7 +79,8 @@ pub fn expr(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     nested(p, expr_inner)
 }
 
-// An expression, or `place = e` where a statement or a `match` arm body may assign.
+// An expression, or `place = e` where a statement, a `match` arm's body or a parenthesis may
+// assign.
 fn assign_expr(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     let e = expr(p);
     if !p.eat_sym(Sym::Assign) { return e };
@@ -185,21 +187,22 @@ fn unary(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
             e = Expr::ReflectField(Box::new(e), f);
             continue
         };
+        // A raw name is a field, never a query.
+        let query = p.is_kw(b"name") || p.is_kw(b"index");
         let f = p.ident();
-        e = field_or_query(p, e, f);
+        e = if query { field_or_query(p, e, f) } else { Expr::Field(Box::new(e), f) };
     };
     p.depth -= levels;
     e
 }
 
-// `e.f`, or `b.name` / `b.index` of a `comptime for` binder `b`.
+// `e.f` for `f` `name` or `index`, which of a `comptime for` binder reads its name or position.
 fn field_or_query(p: &Parser, e: Expr, f: String) -> Expr with Alloc {
     let e = match e {
         Expr::Var(b) => {
-            let name = f.eq_str("name");
-            if (name || f.eq_str("index")) && is_comptime(p, &b) {
+            if is_comptime(p, &b) {
                 return Expr::Reflect(
-                    if name { ReflectQuery::Name(b) } else { ReflectQuery::Index(b) },
+                    if f.eq_str("name") { ReflectQuery::Name(b) } else { ReflectQuery::Index(b) },
                 )
             };
             Expr::Var(b)
@@ -270,7 +273,7 @@ fn primary(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
             let t = if p.eat_sym(Sym::Colon) { Some(Box::new(ty(p))) } else { None };
             return Expr::Hole(h, t)
         },
-        Ident => return word_expr(p),
+        Ident | RawIdent => return word_expr(p),
         Punct(s) => s,
         Label | Eof => p.expected("expression"),
     };
@@ -281,7 +284,10 @@ fn primary(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
                 p.bump();
                 Expr::Unit
             } else {
-                paren_expr(p)
+                p.bump();
+                let e = assign_expr(p);
+                p.expect_sym(Sym::RParen);
+                e
             }
         },
         Sym::LBrace => Expr::Block(block(p)),
@@ -319,7 +325,7 @@ fn literal(src: &[u8], t: Token) -> Expr with Alloc, Panic {
         CharLit => Expr::Char(char_of(src, t)),
         StrLit => Expr::Str(str_value(src, t)),
         ByteStr => Expr::ByteStr(byte_str_value(src, t)),
-        Ident | Punct(_) | Label | Hole | Eof => Expr::Unit,
+        Ident | RawIdent | Punct(_) | Label | Hole | Eof => Expr::Unit,
     }
 }
 
@@ -426,9 +432,8 @@ fn keyword(p: &Parser, w: &[u8]) -> Option<Keyword> with Panic {
 // The expression the current identifier starts: a keyword's form, a literal, a call, a perform
 // or a name. Only a name allocates its text.
 fn word_expr(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
-    let w = p.word();
-    let Some(k) = keyword(p, w) else {
-        let id = owned_name(w);
+    let Some(k) = keyword(p, p.word()) else {
+        let id = owned_name(p.name());
         p.bump();
         return name_expr(p, id)
     };
@@ -586,7 +591,9 @@ fn name_expr(p: &mut Parser, id: String) -> Expr with Alloc, Panic, Diag {
     if upper && p.is_sym(Sym::LBrace) && p.is_sym_at(1, Sym::LBracket) {
         return reflect_lit_rest(p, LoopDomain::Fields(new Ty::Named(id, None, targs)))
     };
-    if upper && p.is_sym(Sym::LBrace) {
+    // No block starts `{ f:`, so a struct literal of any name does.
+    let fields = p.is_ident_at(1) && p.is_sym_at(2, Sym::Colon);
+    if (upper || fields) && p.is_sym(Sym::LBrace) {
         return Expr::StructLit(new StructLitExpr { name: id, targs, fields: field_inits(p) })
     };
     if targs.len() == 0 && p.is_sym(Sym::Dot) && p.is_ident_at(1) && p.is_sym_at(2, Sym::LParen) {

@@ -169,6 +169,8 @@ check:
     just playground-test
     cargo fmt --check
     cargo clippy --all-targets -- -D warnings
+    # The targets `--all-targets` leaves out: Cargo.toml's `test = false`.
+    cargo clippy --test selfhost --test selfhost_fmt --test selfhost_native --test mutate -- -D warnings
     # Optimized builds are never incremental (decision 3859); a line prefix, since a caller's
     # CARGO_INCREMENTAL=1 overrides the profiles' `incremental = false`.
     CARGO_INCREMENTAL=0 WEIR_GEN_START=6000 XDG_CACHE_HOME={{test_cache}} cargo test -q --profile gate
@@ -461,6 +463,11 @@ _deep-steps logs base seed jobs="" *flags:
     # build, whose cached results the samples left (decision 7902): at 21e13b48c 172,686 programs,
     # 2,934 CPU-s past the samples' 268 (1,592 s on 2 hyperthreads of a loaded host).
     step "matrices (every program of tests/matrices/list.txt; a HOLE row not in known-holes.txt fails)" env WEIR= CARGO_INCREMENTAL=0 just matrices
+    # The self-hosted front end against the Rust one, in no landing and not in `check` (Cargo.toml's
+    # `test = false`): syntax it does not have yet is a finding here, each file on a DRIFT line.
+    step "selfhost" env CARGO_INCREMENTAL=0 XDG_CACHE_HOME={{test_cache}} cargo test -q --profile gate --test selfhost
+    step "selfhost_fmt" env CARGO_INCREMENTAL=0 XDG_CACHE_HOME={{test_cache}} cargo test -q --profile gate --test selfhost_fmt
+    step "selfhost_native" env CARGO_INCREMENTAL=0 XDG_CACHE_HOME={{test_cache}} cargo test -q --profile gate --test selfhost_native
     step "mutants-owed" just mutants-owed "{{base}}" "{{jobs}}" --no-defer {{flags}}
     step "gen 100000 6600" just gen 100000 6600
     step "mutate 600 WEIR_MUT_SEED=$seed (replay: WEIR_MUT_SEED=$seed WEIR_MUT_REPLAY=<i> just mutate 600)" env WEIR_MUT_SEED=$seed just mutate 600
@@ -486,8 +493,9 @@ _deep-steps logs base seed jobs="" *flags:
 # `check` found. It writes one report outside every worktree, `<git common dir>/weir-background/
 # <commit>.md` (`last.md` links to the last), its logs beside it in `<commit>/`: the commit, the
 # base, the seed, each step's exit status and wall time, every mutation survivor by name, every
-# finding with its replay. It exits 0 once it ran to its end whatever it found (findings are the
-# report's), 1 when it cannot run: `refs/weir/mutated` unset, a tree it cannot make or reset,
+# finding with its replay, every file on which what selfhost/ writes in Weir drifted from the Rust
+# it mirrors (tests/selfhost*.rs). It exits 0 once it ran to its end whatever it found (findings are
+# the report's), 1 when it cannot run: `refs/weir/mutated` unset, a tree it cannot make or reset,
 # another run holding its lock (`weir-background/lock`, not the landing's: neither waits for the
 # other). Its `mutants-owed` moves the ref to the commit it covered once its pass ran to its end,
 # survivors or not. `TMPDIR` unset or on tmpfs: `target/tmp` in the background tree.
@@ -567,6 +575,9 @@ background jobs="": _host-room
                     i=$(sed -n 's/.*: mutant \([0-9]*\) .*/\1/p' <<<"$l")
                     echo "- $name: \`$l\`; replay: \`WEIR_MUT_SEED=$mseed WEIR_MUT_REPLAY=$i just mutate$mt\`"
                 done
+            elif grep -q '^DRIFT ' "$log"; then
+                echo "- $name (exit $c): $(grep -c '^DRIFT ' "$log") files on which selfhost/ and the Rust implementation differ; replay: \`$cmd\` in a worktree at $short; log $log"
+                sed -n 's/^DRIFT /    /p' "$log"
             else
                 echo "- $name (exit $c): replay: \`$cmd\` in a worktree at $short; log $log"
                 grep -E '^FINDING |HOLE|FAILED|panicked' "$log" | head -n 10 | sed 's/^/    /'

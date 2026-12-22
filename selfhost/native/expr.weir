@@ -1,0 +1,960 @@
+// Lowering an expression: blocks, literals, places, control flow. A call, a `with`, a closure, a
+// built-in, a drop and a reflected form each have a module of their own.
+//
+// An expression is lowered once and answers its type: the program was checked, so a type is only
+// computed, from the leaves up. `want` is the type its place expects, which only a literal and an
+// omitted type argument read. Its value goes where `To` says; a value too large for a register
+// is written straight to its place, so nothing is read after a later operand may have changed it.
+use std::buf::{Buf};
+use native::intern::{List};
+use native::types::{TyId, Ty, Access, Binds, Region, UNIT, INT, BOOL, CHAR, STR, NEVER, BYTES};
+use native::index::{Index, ExprId, VarId, Block, Span, Stmt, Expr, If, Make, Match, For, LoopId, Arm};
+use native::index::{Scrutinee};
+use native::index::{Name, Cmp, Wrapping, Callee, rows, bound};
+use native::lower::{Cx, Local, Loop, Part, in_memory};
+use native::layout::{Tag, int_bits};
+use native::mir::{Code, Rep, Val, Bin, Test, Case, Label, Inst as Do, load, past, bin, test, pair};
+use native::refuse::{Refuse};
+use native::call::{call, consume, callback, perform};
+use native::with::{with_handler, state, abort_to};
+use native::closure::{closure};
+use native::boxed::{boxed};
+use native::drop::{release_held, discarded, emptied, destroy_local, new_box};
+use native::builtin::{builtin, trace};
+use native::reflect::{field_loop, view, build, binder_field, binder_text, binder_index, type_text};
+use native::reflect::{binder_variant};
+use native::constant::{constant, float};
+
+pub enum To: forget copy {
+    // In a register; in a fresh slot, by its address, when it is `Memory`.
+    Value,
+    // Stored at this address, which holds nothing yet.
+    At(Val),
+}
+
+// What an expression answered: its type, and its value (the address, when `Memory`).
+pub struct Out: forget copy {
+    pub ty: TyId,
+    pub val: Val,
+}
+
+pub const NOTHING: Out = Out { ty: UNIT, val: Val::Bits(0) };
+pub const DEAD: Out = Out { ty: NEVER, val: Val::Undef };
+
+// Hands the register `v` of type `ty` to `to`.
+pub fn deliver(cx: &mut Cx, idx: &Index, ty: TyId, v: Val, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    if let To::At(p) = to {
+        let l = cx.layout(idx, ty);
+        put(Do::Store(l.rep, v, p, l.align))
+    };
+    Out { ty, val: v }
+}
+
+// Copies the value of type `ty` at address `p` to `to`.
+pub fn read_at(cx: &mut Cx, idx: &Index, ty: TyId, p: Val, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let l = cx.layout(idx, ty);
+    match l.rep {
+        Rep::Memory => {
+            let q = match to {
+                At(q) => q,
+                Value => cx.room(idx, ty),
+            };
+            put(Do::Copy(q, p, Val::Bits(l.size)));
+            Out { ty, val: q }
+        },
+        r => {
+            let v = load(r, p, l.align);
+            deliver(cx, idx, ty, v, to)
+        },
+    }
+}
+
+// Where the arms of an `if`, a `match` or a loop leave their value, whose type the first arm that
+// has one says.
+pub struct Join: forget copy {
+    pub at: Val,
+    pub ty: TyId,
+    fresh: Bool,
+}
+
+pub fn join(to: To) -> Join with Code {
+    match to {
+        At(p) => Join { at: p, ty: NEVER, fresh: false },
+        // Sized by `joined`.
+        Value => Join { at: Val::Slot(slot(1, 1)), ty: NEVER, fresh: true },
+    }
+}
+
+// Notes that an arm answered `o`.
+pub fn arm(j: Join, o: Out) -> Join {
+    Join { at: j.at, ty: if j.ty == NEVER { o.ty } else { j.ty }, fresh: j.fresh }
+}
+
+// The joined value, once every arm is lowered and `done` begun.
+pub fn joined(cx: &mut Cx, idx: &Index, j: Join) -> Out with Alloc, Panic, Code, Refuse {
+    let l = cx.layout(idx, j.ty);
+    if !j.fresh { return Out { ty: j.ty, val: j.at } };
+    if let Val::Slot(s) = j.at { size_slot(s, l.size, l.align) };
+    match l.rep {
+        Rep::Memory => Out { ty: j.ty, val: j.at },
+        r => Out { ty: j.ty, val: load(r, j.at, l.align) },
+    }
+}
+
+pub fn block(cx: &mut Cx, idx: &Index, b: Block, want: Option<TyId>, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let outside = cx.here.scopes.len();
+    for s in rows(&idx.stmts, b.stmts) {
+        // Nothing past what never answers is lowered: a label there would start code nothing
+        // reaches, reading registers nothing wrote.
+        if !live() { break };
+        match *s {
+            Stmt::Let(v, t, e) => bind_let(cx, idx, v, t, e),
+            Stmt::Expr(e) => {
+                let o = expr(cx, idx, e, None, To::Value);
+                discarded(cx, idx, o);
+                if o.ty == NEVER { put(Do::Unreachable) }
+            },
+        }
+    };
+    let out = match b.tail {
+        _ if !live() => DEAD,
+        Some(e) => expr(cx, idx, e, want, to),
+        None => deliver(cx, idx, UNIT, Val::Bits(0), to),
+    };
+    // The arenas the block's locals own end with it, the last bound first.
+    cx.end_scopes(idx, outside);
+    if live() { out } else { DEAD }
+}
+
+// The closure `e` is: a literal, made here, or a local that is one.
+pub fn callback_at(cx: &mut Cx, idx: &Index, e: ExprId) -> Option<Local> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    match idx.expr(e) {
+        Expr::Closure(c) => Some(closure(cx, idx, rows(&idx.closures, c)[0], c.at)),
+        Expr::Var(v) => {
+            let l = cx.local(v);
+            if l.closure.is_some() { Some(l) } else { None }
+        },
+        Expr::Block(b) => {
+            let b = rows(&idx.blocks, b)[0];
+            if b.stmts.len != 0 { return None };
+            callback_at(cx, idx, b.tail?)
+        },
+        _ => None,
+    }
+}
+
+fn bind_let(cx: &mut Cx, idx: &Index, v: VarId, t: Option<TyId>, e: Option<ExprId>) with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let want = match t {
+        Some(t) => Some(cx.read(t)),
+        None => None,
+    };
+    let Some(e) = e else {
+        let ty = want.expect("an `uninit` local has its type written");
+        let at = cx.room(idx, ty);
+        cx.bind(v, Local { ty, at, closure: None });
+        return
+    };
+    if let Some(l) = callback_at(cx, idx, e) {
+        // A name for a closure, or another for a callback.
+        let cell = Val::Slot(slot(8, 8));
+        put(Do::Store(Rep::Ptr, load(Rep::Ptr, l.at, 8), cell, 8));
+        cx.bind(v, Local { ty: l.ty, at: cell, closure: l.closure });
+        return
+    };
+    // Another name for a callback, whose environment does not change.
+    if let Expr::Var(f) = idx.expr(e) {
+        let l = cx.local(f);
+        if l.closure.is_some() {
+            cx.bind(v, l);
+            return
+        }
+    };
+    let s = slot(1, 1);
+    let at = Val::Slot(s);
+    let o = expr(cx, idx, e, want, To::At(at));
+    let ty = if o.ty == NEVER { want ?? NEVER } else { o.ty };
+    let l = cx.layout(idx, ty);
+    // What never answered has sized what it wrote of the value itself (`make`).
+    if ty != NEVER { size_slot(s, l.size, l.align) };
+    if o.ty == NEVER { put(Do::Unreachable) };
+    cx.bind(v, Local { ty, at, closure: None });
+    cx.hold_local(idx, ty, at)
+}
+
+// Whether `e` is only unsuffixed literals, whose type is the one expected.
+pub fn untyped(idx: &Index, e: ExprId) -> Bool with Panic {
+    match idx.expr(e) {
+        Expr::Int(_, None) | Expr::Float(_, None) => true,
+        Expr::Wrapping(_, a, b) => untyped(idx, a) && untyped(idx, b),
+        Expr::If(i) => {
+            let i = rows(&idx.ifs, i)[0];
+            tail_untyped(idx, i.then) && tail_untyped(idx, i.otherwise)
+        },
+        Expr::Block(b) => tail_untyped(idx, rows(&idx.blocks, b)[0]),
+        _ => false,
+    }
+}
+
+// Two operands of one type: a literal takes the other's.
+pub fn operands(cx: &mut Cx, idx: &Index, a: ExprId, b: ExprId, want: Option<TyId>) -> (
+    TyId,
+    Val,
+    Val,
+) with Alloc, Panic, Code, Refuse {
+    if untyped(idx, a) {
+        // It has no effect, so its order does not matter.
+        let y = expr(cx, idx, b, want, To::Value);
+        let x = expr(cx, idx, a, Some(y.ty), To::Value);
+        (y.ty, x.val, y.val)
+    } else {
+        let x = expr(cx, idx, a, want, To::Value);
+        let y = expr(cx, idx, b, Some(x.ty), To::Value);
+        (x.ty, x.val, y.val)
+    }
+}
+
+// Whether integers of type `t` compare and widen signed.
+pub fn signed(cx: &Cx, t: TyId) -> Bool with Panic {
+    match cx.types.get(t) {
+        Ty::Int => true,
+        Ty::Fixed(i) => {
+            let (_, s) = int_bits(i);
+            s
+        },
+        _ => false,
+    }
+}
+
+fn compare(cx: &mut Cx, idx: &Index, c: Cmp, t: TyId, a: Val, b: Val) -> Val with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let r = cx.layout(idx, t).rep;
+    let float = match r {
+        Rep::F32 | Rep::F64 => true,
+        _ => false,
+    };
+    let s = signed(cx, t);
+    // `a > b` is `b < a`.
+    let (a, b) = match c {
+        Gt | Ge => (b, a),
+        Lt | Le | Cmp::Eq => (a, b),
+    };
+    let o = match c {
+        Cmp::Eq => if float { Test::FEq } else { Test::Eq },
+        Lt | Gt => if float { Test::FLt } else if s { Test::LtS } else { Test::LtU },
+        Le | Ge => if float { Test::FLe } else if s { Test::LeS } else { Test::LeU },
+    };
+    test(o, r, a, b)
+}
+
+// Notes a field of `self` a `drop` block reads whole: a move, so its glue does not destroy it.
+fn note_moved(cx: &mut Cx, idx: &Index, e: ExprId) with Alloc, Panic {
+    if cx.here.after.is_none() { return };
+    let Expr::Field(b, n) = idx.expr(e) else { return };
+    let Expr::Var(VarId(0)) = idx.expr(b) else { return };
+    let Ty::Named(d, _, _) = cx.types.get(cx.local(VarId(0)).ty) else { return };
+    if let Some(i) = idx.field_at(d, 0, n) { cx.here.moved.push(i) }
+}
+
+pub fn expr(cx: &mut Cx, idx: &Index, e: ExprId, want: Option<TyId>, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let x = idx.expr(e);
+    match x {
+        Expr::Unit => deliver(cx, idx, UNIT, Val::Bits(0), to),
+        Expr::Bool(b) => deliver(cx, idx, BOOL, Val::Bits(if b { 1 } else { 0 }), to),
+        Expr::Char(c) => deliver(cx, idx, CHAR, Val::Bits(u64::from(c)), to),
+        Expr::Str(n) => {
+            let t = text(idx.text(n));
+            deliver(cx, idx, STR, Val::Text(t), to)
+        },
+        Expr::ByteStr(n) => {
+            let b = idx.text(n);
+            let v = pair(Val::Text(text(b)), Val::Bits(u64::from(b.len())));
+            deliver(cx, idx, BYTES, v, to)
+        },
+        Expr::Int(n, t) => {
+            let ty = match t {
+                Some(t) => cx.types.of(Ty::Fixed(t)),
+                None => literal_ty(cx, want),
+            };
+            deliver(cx, idx, ty, Val::Bits(n), to)
+        },
+        Expr::Float(n, t) => float(cx, idx, n, t, want, to),
+        Expr::Const(c) => constant(cx, idx, c, to),
+        Expr::Var(_)
+        | Expr::State(_)
+        | Expr::Field(_, _)
+        | Expr::Deref(_)
+        | Expr::BinderField(_, _) => {
+            let outside = cx.here.scopes.len();
+            let p = place_in(cx, idx, e, true);
+            note_moved(cx, idx, e);
+            let o = read_at(cx, idx, p.ty, p.val, to);
+            emptied(cx, idx, p.ty, p.val);
+            cx.end_scopes(idx, outside);
+            o
+        },
+        Expr::Make(m) => make(cx, idx, rows(&idx.makes, m)[0], want, to),
+        Expr::New(c, v) => new_box(cx, idx, c, v, want, to),
+        Expr::Array(es) => array(cx, idx, es, want, to),
+        Expr::Borrow(a, p) => {
+            let p = place(cx, idx, p);
+            borrow(cx, idx, a, p, to)
+        },
+        Expr::Assign(p, v) => assign(cx, idx, p, v, to),
+        Expr::Call(c) => {
+            let c = rows(&idx.calls, c)[0];
+            match c.callee {
+                Callee::Fn(f) => call(cx, idx, f, c, want, to),
+                Callee::Local(v) => callback(cx, idx, v, c, to),
+                Callee::Op(o) => builtin(cx, idx, o, c, want, to),
+            }
+        },
+        Expr::Perform(p) => perform(cx, idx, rows(&idx.performs, p)[0], to),
+        Expr::Cmp(c, a, b) => {
+            let (t, a, b) = operands(cx, idx, a, b, None);
+            let v = compare(cx, idx, c, t, a, b);
+            deliver(cx, idx, BOOL, v, to)
+        },
+        Expr::Wrapping(o, a, b) => {
+            let (t, a, b) = operands(cx, idx, a, b, want);
+            let r = cx.layout(idx, t).rep;
+            let o = match o {
+                Wrapping::Add => Bin::Add,
+                Wrapping::Sub => Bin::Sub,
+                Wrapping::Mul => Bin::Mul,
+            };
+            let v = bin(o, r, a, b);
+            deliver(cx, idx, t, v, to)
+        },
+        Expr::If(i) => branch(cx, idx, rows(&idx.ifs, i)[0], want, to),
+        Expr::Match(m) => take_apart(cx, idx, rows(&idx.matches, m)[0], want, to),
+        Expr::Block(b) => block(cx, idx, rows(&idx.blocks, b)[0], want, to),
+        Expr::Loop(l, b) => endless(cx, idx, l, rows(&idx.blocks, b)[0], want, to),
+        Expr::For(f) => counted(cx, idx, rows(&idx.fors, f)[0], to),
+        Expr::Break(l, v) => leave_loop(cx, idx, l, v),
+        Expr::Continue(l) => {
+            let l = cx.looped(l);
+            cx.leave_to(idx, l.depth);
+            put(Do::Jump(l.again));
+            DEAD
+        },
+        Expr::Return(v) => give_back(cx, idx, v),
+        Expr::With(w) => with_handler(cx, idx, rows(&idx.withs, w)[0], want, to),
+        Expr::Abort(v) => abort_to(cx, idx, v),
+        Expr::Guard(v, g) => {
+            cx.push(Part::Guard(g));
+            let o = expr(cx, idx, v, want, to);
+            cx.pop(idx);
+            o
+        },
+        Expr::Destroy(v, caps) => {
+            destroy_local(cx, idx, v, caps);
+            deliver(cx, idx, UNIT, Val::Bits(0), to)
+        },
+        Expr::Consume(v, caps) => consume(cx, idx, v, caps, to),
+        Expr::Forget(v) => {
+            // An arena's chunks are never given back, not even where its scope ends.
+            let l = cx.local(v);
+            emptied(cx, idx, l.ty, l.at);
+            deliver(cx, idx, UNIT, Val::Bits(0), to)
+        },
+        Expr::Event(v) => trace(cx, idx, v, to),
+        Expr::Closure(_) => cx.later(idx, "a closure handed to no callback parameter"),
+        Expr::Dyn(caps, c, a) => boxed(cx, idx, caps, c.at, a, to),
+        Expr::FieldLoop(l) => field_loop(cx, idx, rows(&idx.field_loops, l)[0], to),
+        Expr::BinderName(b) => binder_text(cx, idx, b, to),
+        Expr::BinderIndex(b) => binder_index(cx, idx, b, to),
+        Expr::TypeName(t) => type_text(cx, idx, t, to),
+        Expr::View(v) => view(cx, idx, rows(&idx.views, v)[0], want, to),
+        Expr::Build(b) => build(cx, idx, rows(&idx.builds, b)[0], to),
+        Expr::BinderVariant(b) => binder_variant(cx, idx, b, to),
+        Expr::Beyond(what) => { native::refuse::refuse(what, idx.text(cx.here.unit)) },
+        Expr::Unlowered(n) => cx.refuse(idx, "the built-in", n),
+    }
+}
+
+// The type an unsuffixed integer literal takes where `want` is expected.
+fn literal_ty(cx: &Cx, want: Option<TyId>) -> TyId with Panic {
+    match want {
+        Some(t) => match cx.types.get(t) {
+            Ty::Fixed(_) => t,
+            _ => INT,
+        },
+        None => INT,
+    }
+}
+
+// The address and type of the place `e`; of any other expression, of a slot holding its value.
+pub fn place(cx: &mut Cx, idx: &Index, e: ExprId) -> Out with Alloc, Panic, Code, Refuse {
+    place_in(cx, idx, e, false)
+}
+
+// `place`. When it is only read, a value made here that holds an arena is left open as a scope,
+// which the reader ends: the rest of it is released then.
+fn place_in(cx: &mut Cx, idx: &Index, e: ExprId, read: Bool) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    match idx.expr(e) {
+        Expr::Var(v) => {
+            let l = cx.local(v);
+            Out { ty: l.ty, val: l.at }
+        },
+        Expr::State(i) => state(cx, idx, i),
+        Expr::Deref(b) => {
+            let p = expr(cx, idx, b, None, To::Value);
+            let Some(t) = cx.types.pointee(p.ty) else { Panic.panic("a `*` of no pointer") };
+            Out { ty: t, val: p.val }
+        },
+        Expr::Field(b, n) => field(cx, idx, b, n, read),
+        Expr::BinderField(b, f) => binder_field(cx, idx, b, f),
+        _ => {
+            let s = slot(1, 1);
+            let o = expr(cx, idx, e, None, To::At(Val::Slot(s)));
+            let l = cx.layout(idx, o.ty);
+            if o.ty != NEVER { size_slot(s, l.size, l.align) };
+            if l.owns {
+                if !read { cx.refuse(idx, "a borrow of a temporary arena, in", cx.here.unit) };
+                cx.push(Part::Owner(o.ty, Val::Slot(s)))
+            };
+            Out { ty: o.ty, val: Val::Slot(s) }
+        },
+    }
+}
+
+// The value a place's borrows, boxes and references lead to.
+pub fn through(cx: &mut Cx, p: Out) -> Out with Panic, Code {
+    let p = p;
+    while let Some(t) = cx.types.pointee(p.ty) {
+        if cx.types.view_of(p.ty).is_some() { return p };
+        p = Out { ty: t, val: load(Rep::Ptr, p.val, 8) }
+    }
+    p
+}
+
+fn field(cx: &mut Cx, idx: &Index, b: ExprId, n: Name, read: Bool) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let p = place_in(cx, idx, b, read);
+    let p = through(cx, p);
+    match cx.types.get(p.ty) {
+        Ty::Named(d, _, _) => {
+            cx.layout(idx, p.ty);
+            let i = idx.field_at(d, 0, n).expect("a field the struct declares");
+            let f = cx.layouts.part(idx, &mut cx.types, p.ty, 0, i);
+            Out { ty: f.ty, val: past(p.val, f.at) }
+        },
+        // `len`, the one field of a view and of an array.
+        Ty::Array(k, _) => {
+            let s = Val::Slot(slot(8, 8));
+            put(Do::Store(Rep::I64, Val::Bits(k), s, 8));
+            Out { ty: native::types::USIZE, val: s }
+        },
+        // `(*v).len`, whose place is the view itself.
+        Ty::Slice(_) => {
+            let s = Val::Slot(slot(8, 8));
+            put(Do::Store(Rep::I64, native::mir::second(p.val), s, 8));
+            Out { ty: native::types::USIZE, val: s }
+        },
+        _ => Out { ty: native::types::USIZE, val: past(p.val, 8) },
+    }
+}
+
+// `&p` or `&mut p`. A `Slice` place is a view already.
+fn borrow(cx: &mut Cx, idx: &Index, a: Access, p: Out, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let ty = cx.types.of(Ty::Borrow(a, p.ty));
+    deliver(cx, idx, ty, p.val, to)
+}
+
+fn assign(cx: &mut Cx, idx: &Index, p: ExprId, v: ExprId, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let q = place(cx, idx, p);
+    let o = expr(cx, idx, v, Some(q.ty), To::Value);
+    if o.ty == NEVER { return DEAD };
+    let l = cx.layout(idx, q.ty);
+    release_held(cx, idx, q.ty, q.val);
+    match l.rep {
+        Rep::Memory => put(Do::Copy(q.val, o.val, Val::Bits(l.size))),
+        r => put(Do::Store(r, o.val, q.val, l.align)),
+    };
+    deliver(cx, idx, UNIT, Val::Bits(0), to)
+}
+
+fn array(cx: &mut Cx, idx: &Index, es: Span<ExprId>, want: Option<TyId>, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let expected = match want {
+        Some(w) => match cx.types.get(w) {
+            Ty::Array(_, t) => Some(t),
+            _ => None,
+        },
+        None => None,
+    };
+    // The first element says the type of the others, and it may be a literal with none.
+    let s = slot(1, 1);
+    let first = rows(&idx.args, es)[0];
+    let typed = !untyped(idx, first);
+    for e in rows(&idx.args, es) {
+        if !typed && !untyped(idx, *e) && expected.is_none() {
+            cx.refuse(idx, "an array whose first element is an untyped literal, in", cx.here.unit)
+        }
+    };
+    let o = expr(cx, idx, first, expected, To::At(Val::Slot(s)));
+    if o.ty == NEVER { return DEAD };
+    let l = cx.layout(idx, o.ty);
+    let ty = cx.types.of(Ty::Array(u64::from(es.len), o.ty));
+    let size = u64::from(es.len) * l.size;
+    size_slot(s, size, l.align);
+    let at = l.size;
+    for i in 1..usize::from(es.len) {
+        let e = rows(&idx.args, es)[i];
+        let p = past(Val::Slot(s), at);
+        if expr(cx, idx, e, Some(o.ty), To::At(p)).ty == NEVER { return DEAD };
+        at += l.size
+    };
+    match to {
+        At(p) => {
+            put(Do::Copy(p, Val::Slot(s), Val::Bits(size)));
+            Out { ty, val: p }
+        },
+        Value => Out { ty, val: Val::Slot(s) },
+    }
+}
+
+// A struct literal or a variant and its payload, written in place field by field. Its home is the
+// one its fields say, whose storage it is; the glue that frees them reads it.
+fn make(cx: &mut Cx, idx: &Index, m: Make, want: Option<TyId>, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let g = idx.data(m.data).generics;
+    let b = Binds::new(usize::from(g.types), usize::from(g.regions));
+    let expected = match want {
+        Some(w) => match cx.types.get(w) {
+            Ty::Named(d, h, ts) if d == m.data => Some((h, ts)),
+            _ => None,
+        },
+        None => None,
+    };
+    match (m.types, expected) {
+        (Some(ts), _) => {
+            for i in 0..cx.types.tys(ts).len() {
+                let t = cx.types.tys(ts)[i];
+                b.types[i] = Some(cx.read(t))
+            }
+        },
+        (None, Some((_, ts))) => {
+            for i in 0..cx.types.tys(ts).len() { b.types[i] = Some(cx.types.tys(ts)[i]) }
+        },
+        (None, None) => (),
+    };
+    let ambient = cx.here.placed ?? cx.around();
+    cx.here.placed = None;
+    let known = true;
+    for t in &b.types { if t.is_none() { known = false } };
+    if !known { return infer(cx, idx, m, &mut b, ambient, to) };
+    let home = match expected {
+        Some((h, _)) => h,
+        None => ambient,
+    };
+    // Where it lies and what it is made of do not depend on its home.
+    let ty = named(cx, m, &b, home);
+    let l = cx.layout(idx, ty);
+    let p = match to {
+        At(p) => p,
+        Value => Val::Slot(slot(l.size, l.align)),
+    };
+    let outside = cx.here.scopes.len();
+    for f in rows(&idx.inits, m.fields) {
+        let part = cx.layouts.part(idx, &mut cx.types, ty, m.variant, f.field);
+        let at = past(p, part.at);
+        let o = expr(cx, idx, f.value, Some(part.ty), To::At(at));
+        if o.ty == NEVER {
+            cx.handed(idx, outside);
+            if let Val::Slot(s) = p { size_slot(s, l.size, l.align) };
+            return DEAD
+        };
+        cx.hold(idx, o.ty, at);
+        b.ty(&cx.types, idx.fields_of(m.data, m.variant)[usize::from(f.field)].ty, o.ty)
+    };
+    cx.handed(idx, outside);
+    tag(cx, ty, m.variant, p);
+    let ty = named(cx, m, &b, b.home ?? home);
+    cx.layout(idx, ty);
+    Out { ty, val: p }
+}
+
+// The type `m` makes at the arguments `b` binds, in `home`.
+fn named(cx: &mut Cx, m: Make, b: &Binds, home: Region) -> TyId with Alloc, Panic {
+    let env = bound(&mut cx.types, b, home);
+    let args = cx.types.env_of(env).types;
+    cx.types.of(Ty::Named(m.data, home, args))
+}
+
+// `make` of a literal whose fields alone say its type arguments: they are evaluated first.
+fn infer(cx: &mut Cx, idx: &Index, m: Make, b: &mut Binds, ambient: Region, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let vals: Buf<Out> = Buf::new();
+    let outside = cx.here.scopes.len();
+    for f in rows(&idx.inits, m.fields) {
+        let o = expr(cx, idx, f.value, None, To::Value);
+        if o.ty == NEVER {
+            cx.handed(idx, outside);
+            return DEAD
+        };
+        cx.hold(idx, o.ty, o.val);
+        b.ty(&cx.types, idx.fields_of(m.data, m.variant)[usize::from(f.field)].ty, o.ty);
+        vals.push(o)
+    };
+    cx.handed(idx, outside);
+    for t in &b.types {
+        if t.is_none() {
+            cx.refuse(idx, "a literal whose type only its use says, in", cx.here.unit)
+        }
+    };
+    let ty = named(cx, m, b, b.home ?? ambient);
+    let l = cx.layout(idx, ty);
+    let p = match to {
+        At(p) => p,
+        Value => Val::Slot(slot(l.size, l.align)),
+    };
+    for f in rows(&idx.inits, m.fields), o in &vals {
+        let part = cx.layouts.part(idx, &mut cx.types, ty, m.variant, f.field);
+        store(cx, idx, *o, past(p, part.at))
+    };
+    tag(cx, ty, m.variant, p);
+    Out { ty, val: p }
+}
+
+// Writes that the value of type `ty` at `p` is variant `v`.
+pub fn tag(cx: &Cx, ty: TyId, v: u32, p: Val) with Panic, Code {
+    match cx.layouts.tag(ty) {
+        Stored(r) => put(Do::Store(r, Val::Bits(u64::from(v)), p, 1)),
+        Tag::Null(n) if n == v => put(Do::Store(Rep::Ptr, Val::Null, p, 8)),
+        Tag::Null(_) | Implied => (),
+    }
+}
+
+// Stores the value `o` at `p`.
+pub fn store(cx: &mut Cx, idx: &Index, o: Out, p: Val) with Alloc, Panic, Code, Refuse {
+    let l = cx.layout(idx, o.ty);
+    match l.rep {
+        Rep::Memory => put(Do::Copy(p, o.val, Val::Bits(l.size))),
+        r => put(Do::Store(r, o.val, p, l.align)),
+    }
+}
+
+fn branch(cx: &mut Cx, idx: &Index, i: If, want: Option<TyId>, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let c = expr(cx, idx, i.cond, Some(BOOL), To::Value);
+    if c.ty == NEVER { return DEAD };
+    let (then, otherwise, done) = (label(), label(), label());
+    put(Do::Branch(c.val, then, otherwise));
+    let j = join(to);
+    // A branch of untyped literals takes the other's type, so it is lowered second.
+    let swap = tail_untyped(idx, i.then) && !tail_untyped(idx, i.otherwise);
+    let arms = if swap {
+        [(otherwise, i.otherwise), (then, i.then)]
+    } else {
+        [(then, i.then), (otherwise, i.otherwise)]
+    };
+    for (l, b) in arms {
+        put(Do::Label(l));
+        let known = if j.ty == NEVER { want } else { Some(j.ty) };
+        let o = block(cx, idx, b, known, To::At(j.at));
+        j = arm(j, o);
+        put(Do::Jump(done))
+    };
+    if j.ty == NEVER { return DEAD };
+    put(Do::Label(done));
+    joined(cx, idx, j)
+}
+
+fn tail_untyped(idx: &Index, b: Block) -> Bool with Panic {
+    match b.tail {
+        Some(e) => untyped(idx, e),
+        None => false,
+    }
+}
+
+// Goes to `labels[v]` where the value of type `ty` at `p` is variant `v`.
+pub fn dispatch(cx: &Cx, ty: TyId, p: Val, labels: &[Label]) with Alloc, Panic, Code {
+    match cx.layouts.tag(ty) {
+        Implied => {
+            if labels.len() == 0 { put(Do::Unreachable) } else { put(Do::Jump(labels[0])) }
+        },
+        Stored(r) => {
+            let cases: Buf<Case> = Buf::new();
+            let v = 0u64;
+            for l in labels {
+                cases.push(Case { value: v, to: *l });
+                v += 1
+            };
+            let t = load(r, p, 1);
+            let none = label();
+            switch(r, t, &cases[..], none);
+            put(Do::Label(none));
+            put(Do::Unreachable)
+        },
+        Tag::Null(n) => {
+            let q = load(Rep::Ptr, p, 8);
+            let c = test(Test::Eq, Rep::Ptr, q, Val::Null);
+            let (null, other) = (labels[usize::from(n)], labels[usize::from(1 - n)]);
+            put(Do::Branch(c, null, other))
+        },
+    }
+}
+
+fn take_apart(cx: &mut Cx, idx: &Index, m: Match, want: Option<TyId>, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    // By value, a slot of its own: an arm may write the variable the value came from.
+    let on = match m.mode {
+        Scrutinee::Value => {
+            let s = slot(1, 1);
+            let o = expr(cx, idx, m.on, None, To::At(Val::Slot(s)));
+            if o.ty == NEVER { return DEAD };
+            let l = cx.layout(idx, o.ty);
+            size_slot(s, l.size, l.align);
+            Out { ty: o.ty, val: Val::Slot(s) }
+        },
+        Scrutinee::Borrow(_) => {
+            let p = place(cx, idx, m.on);
+            through(cx, p)
+        },
+    };
+    cx.layout(idx, on.ty);
+    let arms = rows(&idx.arms, m.arms);
+    let starts: Buf<Label> = Buf::new();
+    for _ in arms { starts.push(label()) };
+    let to_arm: Buf<Label> = Buf::new();
+    for v in 0..idx.data(m.data).variants.len {
+        for a in arms, l in &starts {
+            for w in rows(&idx.arm_variants, a.variants) { if *w == v { to_arm.push(*l) } }
+        }
+    };
+    dispatch(cx, on.ty, on.val, &to_arm[..]);
+    let j = join(to);
+    let done = label();
+    // An arm of untyped literals waits until another arm has said the type.
+    let known = want;
+    for late in [false, true] {
+        for i in 0..arms.len() {
+            let a = arms[i];
+            if untyped(idx, a.body) != late { continue };
+            put(Do::Label(starts[i]));
+            let outside = cx.here.scopes.len();
+            bind_payload(cx, idx, m, a, on);
+            let expected = if j.ty == NEVER { known } else { Some(j.ty) };
+            let o = expr(cx, idx, a.body, expected, To::At(j.at));
+            cx.end_scopes(idx, outside);
+            j = arm(j, o);
+            put(Do::Jump(done))
+        }
+    };
+    if j.ty == NEVER { return DEAD };
+    put(Do::Label(done));
+    joined(cx, idx, j)
+}
+
+// Binds arm `a`'s names to the payload of its variant of `on`: the fields, or borrows of them.
+fn bind_payload(cx: &mut Cx, idx: &Index, m: Match, a: Arm, on: Out) with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let owns = cx.layout(idx, on.ty).owns;
+    let v = rows(&idx.arm_variants, a.variants)[0];
+    let i = 0u32;
+    for b in rows(&idx.binders, a.binders) {
+        if let Some(x) = b {
+            let part = cx.layouts.part(idx, &mut cx.types, on.ty, v, i);
+            let at = past(on.val, part.at);
+            let l = match m.mode {
+                Scrutinee::Value => Local { ty: part.ty, at, closure: None },
+                Scrutinee::Borrow(acc) => {
+                    let cell = Val::Slot(slot(8, 8));
+                    put(Do::Store(Rep::Ptr, at, cell, 8));
+                    Local { ty: cx.types.of(Ty::Borrow(acc, part.ty)), at: cell, closure: None }
+                },
+            };
+            if part.ty == NEVER { put(Do::Unreachable) };
+            cx.bind(*x, l);
+            if let Scrutinee::Value = m.mode { cx.hold_local(idx, part.ty, at) }
+        } else if let Scrutinee::Value = m.mode {
+            if owns {
+                let part = cx.layouts.part(idx, &mut cx.types, on.ty, v, i);
+                release_held(cx, idx, part.ty, past(on.val, part.at))
+            }
+        };
+        i += 1
+    }
+}
+
+fn endless(cx: &mut Cx, idx: &Index, l: LoopId, b: Block, want: Option<TyId>, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let j = join(to);
+    let (again, done) = (label(), label());
+    let depth = cx.here.scopes.len();
+    cx.bind_loop(l, Loop { depth, again, done, to: j.at, want, ty: None });
+    put(Do::Jump(again));
+    put(Do::Label(again));
+    let o = block(cx, idx, b, None, To::Value);
+    discarded(cx, idx, o);
+    put(Do::Jump(again));
+    let Some(t) = cx.looped(l).ty else { return DEAD };
+    put(Do::Label(done));
+    joined(cx, idx, arm(j, Out { ty: t, val: Val::Undef }))
+}
+
+fn counted(cx: &mut Cx, idx: &Index, f: For, to: To) -> Out with Alloc, Panic, Code, Refuse {
+    let (t, lo, hi) = operands(cx, idx, f.lo, f.hi, None);
+    if t == NEVER { return DEAD };
+    let l = cx.layout(idx, t);
+    let (r, s) = (l.rep, signed(cx, t));
+    let count = Val::Slot(slot(l.size, l.align));
+    put(Do::Store(r, lo, count, l.align));
+    let (again, enter, step, done) = (label(), label(), label(), label());
+    let depth = cx.here.scopes.len();
+    cx.bind_loop(f.id, Loop { depth, again: step, done, to: Val::Undef, want: None, ty: None });
+    put(Do::Jump(again));
+    put(Do::Label(again));
+    let i = load(r, count, l.align);
+    let o = match (s, f.inclusive) {
+        (true, false) => Test::LtS,
+        (true, true) => Test::LeS,
+        (false, false) => Test::LtU,
+        (false, true) => Test::LeU,
+    };
+    let more = test(o, r, i, hi);
+    put(Do::Branch(more, enter, done));
+    put(Do::Label(enter));
+    let var = Val::Slot(slot(l.size, l.align));
+    put(Do::Store(r, i, var, l.align));
+    cx.bind(f.var, Local { ty: t, at: var, closure: None });
+    let o = block(cx, idx, f.body, None, To::Value);
+    discarded(cx, idx, o);
+    put(Do::Jump(step));
+    put(Do::Label(step));
+    // The last count of an inclusive range may be its type's largest.
+    if f.inclusive {
+        let next = label();
+        let last = test(Test::Eq, r, i, hi);
+        put(Do::Branch(last, done, next));
+        put(Do::Label(next))
+    };
+    let n = bin(Bin::Add, r, i, Val::Bits(1));
+    put(Do::Store(r, n, count, l.align));
+    put(Do::Jump(again));
+    put(Do::Label(done));
+    deliver(cx, idx, UNIT, Val::Bits(0), to)
+}
+
+fn leave_loop(cx: &mut Cx, idx: &Index, l: LoopId, v: Option<ExprId>) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let at = cx.looped(l);
+    let known = if at.ty.is_some() { at.ty } else { at.want };
+    let o = match (v, at.to) {
+        (Some(v), _) => expr(cx, idx, v, known, To::At(at.to)),
+        // A counted loop has no value.
+        (None, Undef) => NOTHING,
+        (None, _) => deliver(cx, idx, UNIT, Val::Bits(0), To::At(at.to)),
+    };
+    if o.ty == NEVER { return DEAD };
+    let now = cx.looped(l);
+    if now.ty.is_none() {
+        now.ty = Some(o.ty);
+        cx.bind_loop(l, now)
+    };
+    cx.leave_to(idx, at.depth);
+    put(Do::Jump(at.done));
+    DEAD
+}
+
+fn give_back(cx: &mut Cx, idx: &Index, v: Option<ExprId>) -> Out with Alloc, Panic, Code, Refuse {
+    let ret = cx.here.ret;
+    let to = if in_memory(cx, idx, ret) { To::At(cx.here.out) } else { To::Value };
+    let o = match v {
+        Some(v) => expr(cx, idx, v, Some(ret), to),
+        None => NOTHING,
+    };
+    // A `raise` clause written out where its `with` ends has no function to return from.
+    if ret == NEVER && o.ty != NEVER {
+        cx.refuse(idx, "a `return` in the clause that types", cx.here.unit)
+    };
+    cx.leave_to(idx, 0);
+    cx.give_back(idx, o.val);
+    DEAD
+}

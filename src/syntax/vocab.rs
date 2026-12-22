@@ -332,7 +332,7 @@ impl fmt::Display for Len {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Len::Lit(n) => write!(f, "{n}"),
-            Len::Const(c, _) => f.write_str(c),
+            Len::Const(c, _) => super::Name::plain(c).fmt(f),
         }
     }
 }
@@ -649,7 +649,7 @@ impl<T: fmt::Display> fmt::Display for Commas<'_, T> {
             if i > 0 {
                 f.write_str(", ")?;
             }
-            write!(f, "{x}")?;
+            x.fmt(f)?;
         }
         Ok(())
     }

@@ -1,0 +1,328 @@
+// Calls of functions and callbacks, and performs: which instance each reaches, what it is handed
+// and what comes back.
+use std::buf::{Buf};
+use ast::{Kind};
+use native::intern::{List};
+use native::types::{TyId, Ty, Binds, UNIT, NEVER, ROOT};
+use native::index::{Index, ExprId, FnId, VarId, Name, Call, Perform, CapUse, Span};
+use native::index::{EffectAt, Item, rows, bound};
+use native::lower::{Cx, Bound, result_rep, in_memory, is_callback};
+use native::insts::{Inst, What, Cap, ClosureAt, NO_CAPS, NO_FNS};
+use native::root::{root_perform};
+use native::closure::{called};
+use native::boxed::{call_boxed};
+use native::atomic::{locked};
+use native::tracked::{lend};
+use native::with::{answer, serve, op_env, raise_to};
+use native::expr::{Out, To, DEAD, expr, callback_at, read_at, deliver, through};
+use native::mir::{Code, Val, Rep, Inst as Do, FunId, load};
+use native::refuse::{Refuse};
+
+// The capability `c` names.
+pub fn capability(cx: &mut Cx, idx: &Index, c: CapUse) -> Bound with Alloc, Panic, Code {
+    match c {
+        CapUse::Bound(v) => cx.cap(v),
+        Owner(v) => {
+            let l = cx.local(v);
+            let p = through(cx, Out { ty: l.ty, val: l.at });
+            answer(cx, idx, Cap::Arena, p.val)
+        },
+    }
+}
+
+// Calls function `f` with `args` in the convention's order, whose result of type `ret` goes to
+// `to`; an unwind it answers goes on from here.
+pub fn invoke(cx: &mut Cx, idx: &Index, f: FunId, args: &[Val], ret: TyId, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let all: Buf<Val> = Buf::new();
+    let big = in_memory(cx, idx, ret);
+    let at = match to {
+        At(p) => p,
+        Value => if big { cx.room(idx, ret) } else { Val::Undef },
+    };
+    if big { all.push(at) };
+    all.extend_from_slice(args);
+    let value = if result_rep(cx, idx, ret).is_some() { Some(reg()) } else { None };
+    let u = reg();
+    Code.call(f, &all[..], u, value);
+    cx.check(Val::Reg(u));
+    if ret == NEVER {
+        put(Do::Unreachable);
+        return DEAD
+    };
+    if big { return Out { ty: ret, val: at } };
+    match value {
+        Some(r) => deliver(cx, idx, ret, Val::Reg(r), to),
+        None => deliver(cx, idx, ret, Val::Bits(0), to),
+    }
+}
+
+// The operand `e` of a call or perform, and which literal it is when it is a callback, whose
+// value is its environment.
+fn argument(cx: &mut Cx, idx: &Index, e: ExprId, want: TyId) -> (Out, Option<ClosureAt>) with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    if let Some(l) = callback_at(cx, idx, e) {
+        return (Out { ty: l.ty, val: load(Rep::Ptr, l.at, 8) }, l.closure)
+    };
+    let o = expr(cx, idx, e, Some(want), To::Value);
+    lend(cx, idx, o.ty, want);
+    if o.ty != NEVER && is_callback(cx, o.ty) {
+        cx.refuse(idx, "a callback chosen at run time, in", cx.here.unit)
+    };
+    (o, None)
+}
+
+// `f<τ̄>[c̄](ā)`. What the arguments and capabilities are says what the call left out, and the
+// regions, which no call writes.
+pub fn call(cx: &mut Cx, idx: &Index, f: FnId, c: Call, want: Option<TyId>, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let decl = idx.fun(f);
+    let b = Binds::new(usize::from(decl.generics.types), usize::from(decl.generics.regions));
+    if let Some(ts) = c.types {
+        for i in 0..cx.types.tys(ts).len() {
+            let t = cx.types.tys(ts)[i];
+            b.types[i] = Some(cx.read(t))
+        }
+    };
+    let caps: Buf<Cap> = Buf::new();
+    let given: Buf<Val> = Buf::new();
+    for i in 0..usize::from(c.caps.len) {
+        let have = capability(cx, idx, rows(&idx.cap_uses, c.caps)[i]);
+        let p = rows(&idx.cap_params, decl.caps)[i];
+        serve(idx, &mut b, p, have);
+        caps.push(have.cap);
+        if cx.insts.held(have.cap) { given.push(have.word) }
+    };
+    let ambient = cx.around();
+    let outside = cx.here.scopes.len();
+    let fns: Buf<ClosureAt> = Buf::new();
+    for i in 0..usize::from(c.args.len) {
+        let p = rows(&idx.tys, decl.params)[i];
+        let env = bound(&mut cx.types, &b, ambient);
+        let expected = cx.types.subst(p, env);
+        let (o, g) = argument(cx, idx, rows(&idx.args, c.args)[i], expected);
+        if o.ty == NEVER {
+            cx.handed(idx, outside);
+            return DEAD
+        };
+        cx.hold(idx, o.ty, o.val);
+        if let Some(g) = g { fns.push(g) };
+        b.ty(&cx.types, p, o.ty);
+        given.push(o.val)
+    };
+    // The callee releases what it is given.
+    cx.handed(idx, outside);
+    if let Some(w) = want {
+        b.ty(&cx.types, decl.ret, w);
+    };
+    let env = bound(&mut cx.types, &b, ambient);
+    let caps = cx.insts.cap_list(&caps[..]);
+    let fns = cx.insts.fn_list(&fns[..]);
+    let g = cx.insts.want(Inst { what: What::Fn(f), env, caps, fns });
+    let ret = cx.types.subst(decl.ret, env);
+    invoke(cx, idx, g, &given[..], ret, to)
+}
+
+// `f[c̄](ā)` of a callback parameter or a closure's local.
+pub fn callback(cx: &mut Cx, idx: &Index, f: VarId, c: Call, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let l = cx.local(f);
+    let Some(at) = l.closure else { return call_boxed(cx, idx, l, c, to) };
+    let i = cx.insts.closure_of(at);
+    let decl = idx.closures[usize::from(i.closure)];
+    let caps: Buf<Cap> = Buf::new();
+    let given: Buf<Val> = Buf::new();
+    given.push(load(Rep::Ptr, l.at, 8));
+    for u in rows(&idx.cap_uses, c.caps) {
+        let have = capability(cx, idx, *u);
+        caps.push(have.cap);
+        if cx.insts.held(have.cap) { given.push(have.word) }
+    };
+    let caps = cx.insts.cap_list(&caps[..]);
+    let env = called(cx, idx, decl, i.env, caps);
+    let outside = cx.here.scopes.len();
+    for k in 0..usize::from(c.args.len) {
+        let p = cx.types.subst(rows(&idx.tys, decl.params)[k], env);
+        let o = expr(cx, idx, rows(&idx.args, c.args)[k], Some(p), To::Value);
+        lend(cx, idx, o.ty, p);
+        if o.ty == NEVER {
+            cx.handed(idx, outside);
+            return DEAD
+        };
+        cx.hold(idx, o.ty, o.val);
+        given.push(o.val)
+    };
+    cx.handed(idx, outside);
+    let g = cx.insts.want(Inst { what: What::Closure(at), env: ROOT, caps, fns: List(0) });
+    let ret = cx.types.subst(decl.ret, env);
+    invoke(cx, idx, g, &given[..], ret, to)
+}
+
+// `c.op(ā)`.
+pub fn perform(cx: &mut Cx, idx: &Index, p: Perform, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let c = own_effect(cx, idx, cx.cap(p.cap));
+    if c.cap == Cap::Root(Root::Lock) { return locked(cx, idx, p, to) };
+    let Some((_, op)) = idx.op_at(c.effect.effect, p.op) else {
+        cx.refuse(idx, "a perform of no op of its effect:", p.op)
+    };
+    let env = op_env(cx, c);
+    let vals: Buf<Val> = Buf::new();
+    let outside = cx.here.scopes.len();
+    let fns: Buf<ClosureAt> = Buf::new();
+    for i in 0..usize::from(p.args.len) {
+        let t = cx.types.subst(rows(&idx.tys, op.params)[i], env);
+        let (o, g) = argument(cx, idx, rows(&idx.args, p.args)[i], t);
+        if o.ty == NEVER {
+            cx.handed(idx, outside);
+            return DEAD
+        };
+        cx.hold(idx, o.ty, o.val);
+        if let Some(g) = g { fns.push(g) };
+        vals.push(o.val)
+    };
+    cx.handed(idx, outside);
+    let fns = cx.insts.fn_list(&fns[..]);
+    performed(cx, idx, c, p.op, &vals[..], fns, to)
+}
+
+// `c.op(ā)` on operands already lowered, none of them a callback.
+pub fn perform_on(cx: &mut Cx, idx: &Index, c: Bound, op: Name, args: &[Val], to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let c = own_effect(cx, idx, c);
+    performed(cx, idx, c, op, args, List(0), to)
+}
+
+// `c` as its handler's own effect, whose ops its clauses are numbered by: a parameter it was
+// given for may be of one it includes.
+fn own_effect(cx: &mut Cx, idx: &Index, c: Bound) -> Bound with Alloc, Panic {
+    match c.cap {
+        Cap::Handler(_) => answer(cx, idx, c.cap, c.word),
+        Cap::Root(_) | Cap::Arena => c,
+    }
+}
+
+fn performed(
+    cx: &mut Cx,
+    idx: &Index,
+    c: Bound,
+    op: Name,
+    args: &[Val],
+    fns: List<ClosureAt>,
+    to: To,
+) -> Out with Alloc, Panic, Code, Refuse {
+    let Some((n, decl)) = idx.op_at(c.effect.effect, op) else {
+        cx.refuse(idx, "a perform of no op of its effect:", op)
+    };
+    let env = op_env(cx, c);
+    let ret = cx.types.subst(decl.ret, env);
+    let Cap::Handler(h) = c.cap else { return root_perform(cx, idx, c, op, args, ret, to) };
+    let clauses = idx.handler(cx.insts.handler_of(h).handler).clauses;
+    // The prelude's `Widest`, whose one op has no clause: the baseline, `IsaLevel`'s first.
+    if clauses.len == 0 { return baseline(cx, idx, ret, to) };
+    let k = rows(&idx.clauses, clauses)[usize::from(n)].kind;
+    match k {
+        Kind::Raise => {
+            raise_to(cx, idx, h, c.word, n, args);
+            DEAD
+        },
+        Tail | Fallible | Terminal | Linear | Once => {
+            let all: Buf<Val> = Buf::new();
+            if cx.insts.held(c.cap) { all.push(c.word) };
+            all.extend_from_slice(args);
+            let i = Inst { what: What::Clause(h, n), env: ROOT, caps: NO_CAPS, fns };
+            let f = cx.insts.want(i);
+            let ends = match k {
+                Terminal => true,
+                _ => false,
+            };
+            invoke(cx, idx, f, &all[..], if ends { NEVER } else { ret }, to)
+        },
+    }
+}
+
+// The first variant of the fieldless enum `ty`.
+fn baseline(cx: &mut Cx, idx: &Index, ty: TyId, to: To) -> Out with Alloc, Panic, Code, Refuse {
+    let l = cx.layout(idx, ty);
+    let at = match to {
+        At(p) => p,
+        Value => Val::Slot(slot(l.size, l.align)),
+    };
+    put(Do::Store(Rep::I8, Val::Bits(0), at, 1));
+    Out { ty, val: at }
+}
+
+// `c.panic(m)` of the `Panic` a built-in was given, `m` a literal.
+pub fn panic(cx: &mut Cx, idx: &Index, c: Bound, m: Str) with Alloc, Panic, Code, Refuse {
+    let Some(op) = idx.known(b"panic") else { Panic.panic("the prelude declares `Panic`") };
+    let t = Val::Text(text(m.as_bytes()));
+    perform_on(cx, idx, c, op, &[t], To::Value);
+}
+
+// Runs the canonical abort consumer of the local `v`'s type on it.
+pub fn consume(cx: &mut Cx, idx: &Index, v: VarId, given: Span<CapUse>, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let l = cx.local(v);
+    let (ty, at) = match cx.types.get(l.ty) {
+        Ty::Boxed(_, t) => (t, load(Rep::Ptr, l.at, 8)),
+        _ => (l.ty, l.at),
+    };
+    let Ty::Named(d, _, args) = cx.types.get(ty) else {
+        Panic.panic("only a struct has a consumer")
+    };
+    let name = idx.data(d).consumer.expect("a guard names a value whose type has a consumer");
+    let Some(Item::Fn(f)) = idx.named(name) else { Panic.panic("a consumer is a function") };
+    let decl = idx.fun(f);
+    let b = Binds::new(usize::from(decl.generics.types), usize::from(decl.generics.regions));
+    for i in 0..cx.types.tys(args).len() { b.types[i] = Some(cx.types.tys(args)[i]) };
+    let ambient = cx.around();
+    let scope: Buf<Bound> = Buf::new();
+    for c in rows(&idx.cap_uses, given) { scope.push(capability(cx, idx, *c)) };
+    let caps: Buf<Cap> = Buf::new();
+    let words: Buf<Val> = Buf::new();
+    for p in rows(&idx.cap_params, decl.caps) {
+        let env = bound(&mut cx.types, &b, ambient);
+        let args = cx.types.subst_list(p.effect.args, env);
+        let effect = EffectAt { effect: p.effect.effect, args };
+        let have: Option<Bound> = None;
+        for s in &scope { if have.is_none() && idx.serves(s.effect, effect) { have = Some(*s) } };
+        let have = have.expect("a consumer's capabilities are in scope");
+        serve(idx, &mut b, *p, have);
+        caps.push(have.cap);
+        if cx.insts.held(have.cap) { words.push(have.word) }
+    };
+    b.ty(&cx.types, rows(&idx.tys, decl.params)[0], ty);
+    words.push(read_at(cx, idx, ty, at, To::Value).val);
+    let env = bound(&mut cx.types, &b, ambient);
+    let caps = cx.insts.cap_list(&caps[..]);
+    let g = cx.insts.want(Inst { what: What::Fn(f), env, caps, fns: NO_FNS });
+    invoke(cx, idx, g, &words[..], UNIT, to)
+}

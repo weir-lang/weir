@@ -1,0 +1,297 @@
+// What every finished `Mir` holds, checked: a mistake of lowering is named here, by function and
+// instruction, instead of by clang at a line of text.
+//
+// In each function every block ends once and only there, a jump goes to a label of the function,
+// a register is written once and before its uses in the order written, and an operand has the
+// representation its instruction reads, a call's arguments their callee's. An access at a slot's
+// start is inside it: a slot is sized once the type it holds is known, and one never sized shows
+// here (one further in may be past it, behind a bounds check that fails). That a definition
+// dominates its uses is left to LLVM's verifier.
+use std::buf::{Buf};
+use std::cmp::{Eq};
+use std::test::{assert, assert_eq};
+use native::mir::{Mir, Bin, Fun, Inst, Rep, Reg, Val, Label, Run, ends, each_def, each_use};
+
+pub effect Fault {
+    // `what` is wrong at instruction `at` of function `f`, lowered from the item `name`.
+    fn wrong(f: usize, name: &[u8], at: usize, what: Str);
+}
+
+// What the function being checked has written so far.
+struct Seen {
+    // Each register's representation, once written.
+    regs: Buf<Option<Rep>>,
+    // Whether each label is defined.
+    labels: Buf<Bool>,
+}
+
+pub fn check(m: &Mir) with Alloc, Panic, Fault {
+    let seen = Seen { regs: Buf::new(), labels: Buf::new() };
+    for f in &m.funs, i in 0.. {
+        with At(i, m.texts[usize::from(f.label.0)].as_bytes());
+        function(m, *f, &mut seen)
+    }
+}
+
+// Where a function's faults are, but for whose they are.
+effect Here {
+    fn fault(at: usize, what: Str);
+}
+
+handler At(f: usize, name: &[u8]) for Here with Fault {
+    fn fault(at, what) {
+        wrong(self.f, self.name, at, what)
+    }
+}
+
+fn function(m: &Mir, f: Fun, seen: &mut Seen) with Alloc, Panic, Here {
+    seen.regs.clear();
+    seen.labels.clear();
+    let code = &m.code[f.code.at..f.code.at + f.code.len];
+    for i in code, at in 0.. {
+        if let Inst::Label(l) = *i {
+            let l = usize::from(l.0);
+            while seen.labels.len() <= l { seen.labels.push(false) };
+            if seen.labels[l] { fault(at, "a label defined twice") };
+            seen.labels[l] = true
+        }
+    }
+    let (reads, writes): (Buf<(Val, Rep)>, Buf<(Reg, Rep)>) = (Buf::new(), Buf::new());
+    let targets: Buf<Label> = Buf::new();
+    let open = true;
+    for i in code, at in 0.. {
+        let starts = if let Inst::Label(_) = *i { true } else { false };
+        if starts && open && 0 < at { fault(at, "a block that runs into the next") };
+        if !starts && !open { fault(at, "an instruction after its block's end") };
+        open = !ends(*i);
+        each_use(m, f, *i, |v, r| reads.push((v, r)));
+        while let Some((v, r)) = reads.pop() {
+            if let Some(what) = misread(m, f, seen, v, r) { fault(at, what) }
+        }
+        each_def(m, *i, |d, r| writes.push((d, r)));
+        while let Some((d, r)) = writes.pop() {
+            if !define(seen, d, r) { fault(at, "a register written twice") }
+        }
+        shape(m, f, *i, at);
+        inside(m, f, *i, at);
+        jumps(m, *i, &mut targets);
+        while let Some(l) = targets.pop() {
+            let l = usize::from(l.0);
+            if !(l < seen.labels.len() && seen.labels[l]) { fault(at, "a jump to no label") }
+        }
+    }
+    if open { fault(code.len(), "a function that ends in the middle of a block") }
+}
+
+// Notes that `d` is written, at `r`: whether it was not before.
+fn define(seen: &mut Seen, d: Reg, r: Rep) -> Bool with Alloc {
+    let d = usize::from(d.0);
+    while seen.regs.len() <= d { seen.regs.push(None) };
+    if d < seen.regs.len() {
+        if seen.regs[d].is_some() { return false };
+        seen.regs[d] = Some(r)
+    }
+    true
+}
+
+// What is wrong with `v` where an operand of `r` is read, if anything.
+fn misread(m: &Mir, f: Fun, seen: &Seen, v: Val, r: Rep) -> Option<Str> {
+    let have = match v {
+        Reg(d) => {
+            let d = usize::from(d.0);
+            if d < seen.regs.len() {
+                seen.regs[d] ?? return Some("a register read before it is written")
+            } else {
+                return Some("a register read before it is written")
+            }
+        },
+        Param(i) => {
+            let k = f.params.at +% usize::from(i);
+            if f.params.len <= usize::from(i) || m.reps.len() <= k {
+                return Some("a parameter the function does not have")
+            };
+            m.reps[k]
+        },
+        Bits(_) => match r {
+            I1 | I8 | I16 | I32 | I64 => return None,
+            _ => return Some("integer bits where no integer is read"),
+        },
+        Real(_) => match r {
+            F32 | F64 => return None,
+            _ => return Some("a float where none is read"),
+        },
+        Undef => return Some("an operand of code nothing reaches"),
+        Slot(s) => {
+            if f.slots.len <= usize::from(s.0) { return Some("a slot the function does not have") };
+            Rep::Ptr
+        },
+        Text(t) => {
+            if m.texts.len() <= usize::from(t.0) { return Some("a text with no row") };
+            Rep::Ptr
+        },
+        Global(g) => {
+            if m.globals.len() <= usize::from(g.0) { return Some("a global with no row") };
+            Rep::Ptr
+        },
+        Val::Fun(g) => {
+            if m.funs.len() <= usize::from(g.0) { return Some("a function with no row") };
+            Rep::Ptr
+        },
+        Val::Null | Val::Runtime(_) => Rep::Ptr,
+    };
+    if have == r { None } else { Some("an operand of another representation than its use reads") }
+}
+
+// What `i`'s operands alone do not say.
+fn shape(m: &Mir, f: Fun, i: Inst, at: usize) with Panic, Here {
+    match i {
+        Load(_, Memory, _, _) | Store(Memory, _, _, _) => fault(at, "an access of no scalar"),
+        Load(_, _, _, a) | Store(_, _, _, a) => {
+            if a == 0 || a & (a - 1) != 0 { fault(at, "an alignment that is no power of two") }
+        },
+        Inst::Call(v, _, g, args) => {
+            if m.funs.len() <= usize::from(g.0) { return fault(at, "a call of no function") };
+            let callee = m.funs[usize::from(g.0)];
+            if callee.params.len != args.len {
+                fault(at, "a call with another count of arguments")
+            };
+            if v.is_some() && callee.ret.is_none() { fault(at, "a result of a call that has none") }
+        },
+        Inst::Runtime(v, g, args) => {
+            let s = g.sig();
+            if s.params.len() != args.len { fault(at, "a call with another count of arguments") };
+            if v.is_some() && s.ret.is_none() { fault(at, "a result of a call that has none") }
+        },
+        Return(_, v) => {
+            if v.is_none() && f.ret.is_some() { fault(at, "a return without its result") }
+        },
+        Switch(_, _, cases, _) => {
+            if twice(m, cases) { fault(at, "a switch with one value twice") }
+        },
+        _ => (),
+    }
+}
+
+// Checks `i`'s accesses at the start of slots.
+fn inside(m: &Mir, f: Fun, i: Inst, at: usize) with Panic, Here {
+    let reach = |p: Val, n: u64, align: u64| {
+        if let Slot(s) = p {
+            let room = m.slots[f.slots.at + usize::from(s.0)];
+            if room.size < n { fault(at, "an access past its slot") };
+            if room.align < align { fault(at, "an access aligned past its slot") }
+        }
+    };
+    match i {
+        Load(_, r, p, a) | Store(r, _, p, a) => reach(p, bytes(r), a),
+        Copy(to, from, Bits(n)) | Move(to, from, Bits(n)) => {
+            reach(to, n, 1);
+            reach(from, n, 1)
+        },
+        Fill(to, _, Bits(n)) => reach(to, n, 1),
+        _ => (),
+    }
+}
+
+// How many bytes a value of `r` takes.
+fn bytes(r: Rep) -> u64 {
+    match r {
+        I1 | I8 => 1,
+        I16 => 2,
+        I32 | F32 => 4,
+        I64 | F64 | Rep::Ptr => 8,
+        View => 16,
+        Lanes(n, w) | Truths(n, w) => u64::from(n *% w / 8),
+        // Of no access.
+        Memory => 0,
+    }
+}
+
+fn twice(m: &Mir, cases: Run) -> Bool with Panic {
+    for j in cases.at..cases.at + cases.len {
+        for k in cases.at..j { if m.cases[j].value == m.cases[k].value { return true } }
+    }
+    false
+}
+
+// Keeps the faults' words.
+handler Kept(out: &mut Buf<Str>) for Fault with Alloc {
+    fn wrong(_f, _name, _at, what) {
+        self.out.push(what)
+    }
+}
+
+// The faults of a function of one `I64` parameter, answering an `I64`, whose code is `code`.
+fn faults(code: &[Inst]) -> Buf<Str> with Alloc, Panic {
+    let m = Mir::new();
+    m.start(b"f", &[I64], Some(I64));
+    m.code.extend_from_slice(code);
+    m.finish();
+    let out: Buf<Str> = Buf::new();
+    with Kept(&mut out) { check(&m) };
+    out
+}
+
+#[test]
+fn a_function_without_faults() with Alloc, Panic {
+    let sum = Inst::Bin(Reg(0), Bin::Add, I64, Param(0), Bits(1));
+    let code = [
+        sum,
+        Jump(Label(0)),
+        Inst::Label(Label(0)),
+        Return(Val::Null, Some(Val::Reg(Reg(0)))),
+    ];
+    assert_eq(faults(&code).len(), 0)
+}
+
+#[test]
+fn each_fault_is_found() with Alloc, Panic {
+    let back = Return(Val::Null, Some(Bits(0)));
+    let sum = Inst::Bin(Reg(0), Bin::Add, I64, Param(0), Bits(1));
+    for (code, what) in [
+        ([sum, sum, back], "a register written twice"),
+        ([
+            Inst::Un(Reg(1), Not, I64, Val::Reg(Reg(0))),
+            sum,
+            back,
+        ], "a register read before it is written"),
+        ([
+            Load(Reg(0), I8, Param(0), 1),
+            sum,
+            back,
+        ], "an operand of another representation than its use reads"),
+        ([sum, back, back], "an instruction after its block's end"),
+        ([sum, Inst::Label(Label(0)), back], "a block that runs into the next"),
+        ([sum, sum, Jump(Label(3))], "a jump to no label"),
+        ([
+            sum,
+            Inst::Runtime(None, Halt, Run { at: 0, len: 0 }),
+            back,
+        ], "a call with another count of arguments"),
+        ([
+            sum,
+            Inst::Bin(Reg(1), Bin::Add, I64, Undef, Bits(1)),
+            back,
+        ], "an operand of code nothing reaches"),
+        ([back, Inst::Label(Label(0)), sum], "a function that ends in the middle of a block"),
+    ] {
+        let found = false;
+        for f in &faults(&code) { if *f == what { found = true } };
+        assert(found, what)
+    }
+}
+
+// Pushes each label `i` may go to.
+fn jumps(m: &Mir, i: Inst, out: &mut Buf<Label>) with Alloc, Panic {
+    match i {
+        Jump(l) => out.push(l),
+        Branch(_, a, b) | Unwinds(_, a, b) => {
+            out.push(a);
+            out.push(b)
+        },
+        Switch(_, _, cases, l) => {
+            out.push(l);
+            for k in cases.at..cases.at + cases.len { out.push(m.cases[k].to) }
+        },
+        _ => (),
+    }
+}

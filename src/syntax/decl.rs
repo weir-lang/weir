@@ -652,6 +652,8 @@ pub struct Use {
 pub struct UseItem {
     pub path: Vec<String>,
     pub name: String,
+    /// Whether the binding is written `r#name`: then only `r#name` reads as the item.
+    pub raw: bool,
     /// The elaborated item's Core W name; empty until resolved.
     pub core: String,
     pub span: Span,

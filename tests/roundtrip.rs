@@ -2,21 +2,25 @@
 //! (spans and ids aside), prints identically again, and checks to the same verdict and rules.
 //! Covers every corpus case, every ```weir block of docs/core-examples.md, the prelude, and random
 //! expressions, types and entry facts (`requires`; precedence and parenthesisation the corpus may
-//! never exercise).
+//! never exercise); and `weir elaborate`'s text of every surface program the tree accepts, which
+//! reparses to the elaborated items.
 
 mod common;
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use hegel::TestCase;
 use hegel::generators as gs;
 use weir::Analysis;
 use weir::check::Rule;
+use weir::package::FsLoader;
 use weir::print;
+use weir::surface::{LoadOptions, NoFiles};
 use weir::syntax::{
     BinOp, Block, BoundDecl, BoundExpr, BoundNames, BoundRowAtom, BoundTerm, CapArg, CapArgKind,
     CapParam, Count, DynHolds, Edges, Expr, ExprKind, FactConst, FactOp, FactTerm, FieldInit,
-    FileId, FloatTy, FnTy, GroundSpec, Guard, IntTy, Kind, Len, MatchArm, MatchMode, Moved,
+    FileId, FloatTy, FnTy, GroundSpec, Guard, Inside, IntTy, Kind, Len, MatchArm, MatchMode, Moved,
     Mutability, NewInit, OriginPath, Param, Program, RegionClass, Require, Sign, SourceMap, Span,
     Stmt, Ty, VariantPat,
 };
@@ -133,6 +137,110 @@ fn corpus_and_examples_roundtrip() {
     let failures: Vec<String> = common::par_map(&cases, |(name, src)| {
         let an = Analysis::new("src.w", src);
         roundtrip(&an).err().map(|e| format!("{name}: {e}"))
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// Each item of `p` in a file `keep` admits, erased, sorted: the program without the order its
+/// files and the printer give it. A row atom the surface wrote bare has no binder or bound of its
+/// own to point at (`CapParam::binder`, `BoundDecl::span`), where its text writes them; and a
+/// type parameter whose surface bound is only its impl's `drops` has a span and nothing to write.
+fn items(p: &Program, keep: impl Fn(FileId) -> bool) -> Vec<String> {
+    const UNBOUNDED: &str = "TypeBoundDecl { sort: Type, destr: None, copy: false, \
+        portable: false, fix: false, owned: false, drops: None, reflect: None, canon: [], span: ";
+    let mut out: Vec<String> = (p.items())
+        .filter(|i| keep(i.span().file))
+        .map(|i| {
+            erased(&i)
+                .replace("binder: None", "binder: Some(Id)")
+                .replace("], span: None }", "], span: Some(Id) }")
+                .replace(&format!("{UNBOUNDED}Some(Id)"), &format!("{UNBOUNDED}None"))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The programs whose text is also checked, the largest of each kind.
+const CHECKED: [&str; 5] = [
+    "selfhost/lex.weir",
+    "selfhost/roundtrip.weir",
+    "wgrep/main.weir",
+    "examples/wc.weir",
+    "examples/kvd.weir",
+];
+
+/// Why the text `weir elaborate` prints for the surface program `name` of the tree at `root` is
+/// not the program it elaborated, if it is not: it reparses to the same items and prints
+/// identically again, and one of `CHECKED` is accepted.
+fn elaborated_text_reparses(root: &Path, name: &str) -> Result<(), String> {
+    let path = root.join(name);
+    let src = std::fs::read_to_string(&path).expect("read program");
+    let opts = LoadOptions {
+        library: !src.contains("fn main("),
+        ..LoadOptions::default()
+    };
+    let an = Analysis::load(&path.to_string_lossy(), &src, &FsLoader, opts);
+    let p1 = (an.program()).map_err(|e| format!("no program: {}", an.sources().show(e)))?;
+    let s = print::program(p1);
+    let back = Analysis::load("elaborated.w", &s, &NoFiles, opts);
+    let p2 = (back.program())
+        .map_err(|e| format!("its text does not parse: {}", back.sources().show(e)))?;
+    let own = |f| f != FileId::Prelude;
+    let (mut a, b) = (items(p1, own), items(p2, own));
+    if a.len() != b.len() {
+        // The modules every surface program loads are left out of a text that names none of
+        // their items (`print::program`).
+        a = items(p1, |f| own(f) && !p1.implicit_files.contains(&f));
+    }
+    if a.len() != b.len() {
+        return Err(format!("{} items read back as {}", a.len(), b.len()));
+    }
+    if let Some((a, b)) = a.iter().zip(&b).find(|(a, b)| a != b) {
+        let same = |(x, y): &(char, char)| x == y;
+        let at = a.chars().zip(b.chars()).take_while(same).count();
+        let near =
+            |s: &str| -> String { s.chars().skip(at.saturating_sub(200)).take(400).collect() };
+        let (a, b) = (near(a), near(b));
+        return Err(format!("an item reads back as another:\n{a}\n{b}"));
+    }
+    if print::program(p2) != s {
+        return Err("its text prints back differently".into());
+    }
+    if CHECKED.contains(&name) {
+        let diags = &back.report().expect("parses").diags;
+        if let Some(d) = diags.first() {
+            return Err(format!("its text is refused: {}", back.sources().show(d)));
+        }
+    }
+    Ok(())
+}
+
+/// `weir elaborate`'s text of every surface program the tree accepts is that program: what a
+/// reader of Core W, the self-hosted one included, is given is what the checker judged.
+#[test]
+fn elaborated_surface_programs_reparse() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = common::surface_example_files();
+    for dir in ["tests/surface/accept", "tests/std", "selfhost", "wgrep"] {
+        files.extend(common::case_files_ext(root, dir, "weir"));
+    }
+    let names: Vec<String> = (files.iter())
+        .map(|f| {
+            f.strip_prefix(root)
+                .expect("in the tree")
+                .display()
+                .to_string()
+        })
+        .collect();
+    assert!(names.len() > 1000, "programs found: {}", names.len());
+    assert!(CHECKED.iter().all(|c| names.iter().any(|n| n == c)));
+    let failures: Vec<String> = common::par_map(&names, |name| {
+        let e = elaborated_text_reparses(root, name).err()?;
+        Some(format!("{name}: {e}"))
     })
     .into_iter()
     .flatten()
@@ -257,18 +365,93 @@ fn pick<T: Clone>(tc: &TestCase, xs: &[T]) -> T {
     xs[tc.draw(gs::integers::<usize>().max_value(xs.len() - 1))].clone()
 }
 
+/// Words the grammar tests somewhere: a name spelled so prints raw where its place would read
+/// the word (`r#if`), so any name may be any of them.
+const WORDS: &[&str] = &[
+    "requires",
+    "ensures",
+    "uninit",
+    "true",
+    "false",
+    "if",
+    "else",
+    "with",
+    "discard",
+    "forget",
+    "destroy",
+    "event",
+    "loop",
+    "for",
+    "in",
+    "return",
+    "break",
+    "continue",
+    "shield",
+    "within",
+    "unsafe",
+    "par",
+    "resume",
+    "cancel",
+    "abort",
+    "dyn",
+    "new",
+    "match",
+    "comptime",
+    "type_name",
+    "fn",
+    "move",
+    "mut",
+    "let",
+    "on_abort",
+    "canon",
+    "out",
+    "held",
+    "keep",
+    "reserve",
+    "portable",
+    "names",
+    "any",
+    "only",
+    "except",
+    "ground",
+    "edges",
+    "captures",
+    "variants",
+    "fields",
+    "name",
+    "index",
+    "Int",
+    "Group",
+    "Atomic",
+    "Array",
+    "Box",
+    "Pool",
+    "u8",
+    "as",
+    "const",
+    "region",
+];
+
+/// One of `names`, or any of `WORDS`.
+fn word(tc: &TestCase, names: &[&str]) -> String {
+    match tc.draw(gs::booleans()) {
+        true => pick(tc, names).to_string(),
+        false => pick(tc, WORDS).to_string(),
+    }
+}
+
 fn name(tc: &TestCase) -> String {
-    // `mut` exercises `&(mut)`; `B` an uppercase name, which needs parentheses before `{`.
-    pick(tc, &["a", "b", "x", "mut", "B"]).to_string()
+    // `B` an uppercase name, which needs parentheses before `{`.
+    word(tc, &["a", "b", "x", "B"])
 }
 
 fn region(tc: &TestCase) -> String {
-    pick(tc, &["_", "r", "home", "heap"]).to_string()
+    word(tc, &["_", "r", "home", "heap"])
 }
 
 fn cap_arg(tc: &TestCase) -> CapArg {
     let kind = match tc.draw(gs::integers::<u8>().max_value(2)) {
-        0 => CapArgKind::Name(pick(tc, &["c", "t"]).to_string()),
+        0 => CapArgKind::Name(word(tc, &["c", "t"])),
         1 => CapArgKind::Region(name(tc), weir::syntax::RegionCap::Alloc),
         _ => CapArgKind::Region(name(tc), weir::syntax::RegionCap::Free),
     };
@@ -301,9 +484,7 @@ fn param(tc: &TestCase, depth: u32) -> Param {
 /// sugar for `[lo..lo + 1]`, or any `[lo..hi]`).
 fn origin(tc: &TestCase) -> OriginPath {
     let n = 1 + tc.draw(gs::integers::<usize>().max_value(1));
-    let path = (0..n)
-        .map(|_| pick(tc, &["v", "w", "i"]).to_string())
-        .collect();
+    let path = (0..n).map(|_| word(tc, &["v", "w", "i"])).collect();
     let range = if tc.draw(gs::booleans()) {
         None
     } else {
@@ -346,7 +527,7 @@ fn gen_ty(tc: &TestCase, depth: u32) -> Ty {
             } else {
                 Vec::new()
             };
-            Ty::Named(pick(tc, &["Link", "S", "Option"]).into(), home, args)
+            Ty::Named(word(tc, &["Link", "S", "Option"]).into(), home, args)
         }
         6 => Ty::Owner(
             RegionClass::Arena,
@@ -436,9 +617,9 @@ fn gen_ty(tc: &TestCase, depth: u32) -> Ty {
 fn gen_bound(tc: &TestCase) -> BoundExpr {
     let term = |tc: &TestCase| {
         if tc.draw(gs::booleans()) {
-            return BoundTerm::Named(pick(tc, &["realtime", "quiet"]).to_string());
+            return BoundTerm::Named(word(tc, &["realtime", "quiet"]));
         }
-        let effects = |tc: &TestCase| many(tc, 2, || pick(tc, &["Alloc", "Log"]).to_string());
+        let effects = |tc: &TestCase| many(tc, 2, || word(tc, &["Alloc", "Log"]));
         let names = match tc.draw(gs::integers::<u8>().max_value(3)) {
             0 => None,
             1 => Some(BoundNames::Any),
@@ -470,7 +651,7 @@ fn gen_bound(tc: &TestCase) -> BoundExpr {
 }
 
 /// A `dyn` closure's capability parameters, as `fn[c̄]` writes them: named binders over a
-/// non-root effect or a region-serving `Alloc`.
+/// non-root effect or a region-serving `Alloc`, each bounded or not.
 fn dyn_caps(tc: &TestCase) -> Vec<CapParam> {
     many(tc, 2, || {
         let (name, effect) = pick(tc, &[("l", "Log"), ("g", "Ys"), ("a", "Alloc")]);
@@ -478,7 +659,20 @@ fn dyn_caps(tc: &TestCase) -> Vec<CapParam> {
             name: name.to_string(),
             effect: effect.to_string(),
             region: (effect == "Alloc").then(|| region(tc)),
-            bound: BoundDecl::default(),
+            bound: match tc.draw(gs::integers::<u8>().max_value(3)) {
+                0 => BoundDecl {
+                    row: Some(bound_row(tc)),
+                    span: Some(Span::default()),
+                    ..BoundDecl::default()
+                },
+                1 => BoundDecl {
+                    kinds: vec![(word(tc, &["op"]), pick(tc, &[Kind::Tail, Kind::Once]))],
+                    inside: vec![Inside::Name(word(tc, &["c"])), Inside::Captures],
+                    span: Some(Span::default()),
+                    ..BoundDecl::default()
+                },
+                _ => BoundDecl::default(),
+            },
             span: Span::default(),
             binder: Some(Span::default()),
             effect_args: Vec::new(),
@@ -514,11 +708,47 @@ fn assign(tc: &TestCase, depth: u32) -> Expr {
 }
 
 fn field_inits(tc: &TestCase, depth: u32) -> Vec<FieldInit> {
-    many(tc, 2, || FieldInit {
-        name: pick(tc, &["f", "g"]).to_string(),
-        span: Span::default(),
-        value: tc.draw(gen_expr(depth)),
-    })
+    elements(tc, depth)
+        .into_iter()
+        .map(|value| FieldInit {
+            name: word(tc, &["f", "g"]),
+            span: Span::default(),
+            value,
+        })
+        .collect()
+}
+
+/// The elements of a list: any expressions, or comparisons side by side, whose `<` and `>` a
+/// parser could take for a type list's (`f(a < b, c > (d))`).
+fn elements(tc: &TestCase, depth: u32) -> Vec<Expr> {
+    match tc.draw(gs::booleans()) {
+        true => many(tc, 4, || comparison(tc, depth)),
+        false => many(tc, 2, || tc.draw(gen_expr(depth))),
+    }
+}
+
+/// A comparison of short operands: a name, or an operand that ends in one, before the operator;
+/// after it a name or what starts with a bracket or a brace.
+fn comparison(tc: &TestCase, depth: u32) -> Expr {
+    let var = || Box::new(mk(ExprKind::Var(name(tc))));
+    let left = match tc.draw(gs::integers::<u8>().max_value(4)) {
+        0 => Box::new(mk(ExprKind::Binary(BinOp::WrapAdd, var(), var()))),
+        1 => Box::new(mk(ExprKind::Field(var(), word(tc, &["f"])))),
+        2 => Box::new(mk(ExprKind::Deref(var(), Vec::new()))),
+        _ => var(),
+    };
+    let right = match tc.draw(gs::integers::<u8>().max_value(5)) {
+        0 => Box::new(mk(ExprKind::Unit)),
+        1 => Box::new(mk(ExprKind::ArrayLit(vec![*var()]))),
+        2 => Box::new(mk(ExprKind::Block(gen_block(tc, depth.min(1))))),
+        3 => {
+            let sum = mk(ExprKind::Binary(BinOp::WrapAdd, var(), var()));
+            Box::new(mk(ExprKind::Binary(BinOp::WrapMul, Box::new(sum), var())))
+        }
+        _ => var(),
+    };
+    let op = pick(tc, &[BinOp::Lt, BinOp::Gt, BinOp::Eq]);
+    mk(ExprKind::Binary(op, left, right))
 }
 
 /// A well-formed expression (no assignment as an operand) of nesting at most `depth`.
@@ -575,11 +805,11 @@ fn gen_expr(tc: &TestCase, depth: u32) -> Expr {
             );
             ExprKind::Binary(op, sub(tc), sub(tc))
         }
-        16 | 17 => ExprKind::Field(sub(tc), pick(tc, &["f", "g"]).to_string()),
+        16 | 17 => ExprKind::Field(sub(tc), word(tc, &["f", "g"])),
         18 => ExprKind::Borrow(Mutability::of(tc.draw(gs::booleans())), sub(tc)),
         19 => ExprKind::Deref(sub(tc), Vec::new()),
         20 | 21 => ExprKind::Call {
-            callee: pick(
+            callee: word(
                 tc,
                 &[
                     "f",
@@ -599,20 +829,19 @@ fn gen_expr(tc: &TestCase, depth: u32) -> Expr {
                     "from",
                     "try_from",
                 ],
-            )
-            .to_string(),
+            ),
             targs: if tc.draw(gs::booleans()) {
                 many(tc, 2, || (tc.draw(gen_ty(1)), Span::default()))
             } else {
                 Vec::new()
             },
             caps: many(tc, 2, || cap_arg(tc)),
-            args: many(tc, 2, || tc.draw(gen_expr(d))),
+            args: elements(tc, d),
         },
         22 => ExprKind::Perform {
-            cap: pick(tc, &["c", "t"]).to_string(),
-            op: pick(tc, &["op", "f"]).to_string(),
-            args: many(tc, 2, || tc.draw(gen_expr(d))),
+            cap: word(tc, &["c", "t"]),
+            op: word(tc, &["op", "f"]),
+            args: elements(tc, d),
         },
         23 | 24 => ExprKind::If(sub(tc), gen_block(tc, d), gen_block(tc, d)),
         // An `else if` chain: the else block holds only an `if`.
@@ -645,15 +874,20 @@ fn gen_expr(tc: &TestCase, depth: u32) -> Expr {
                 },
             }),
         },
-        29 => ExprKind::StructLit(
-            pick(tc, &["S", "Link"]).to_string(),
-            if tc.draw(gs::booleans()) {
+        29 => {
+            let fields = field_inits(tc, d);
+            // A literal of no fields starts uppercase.
+            let name = match fields.is_empty() {
+                true => pick(tc, &["S", "Link"]).to_string(),
+                false => word(tc, &["S", "Link", "s"]),
+            };
+            let targs = if tc.draw(gs::booleans()) {
                 many(tc, 2, || (tc.draw(gen_ty(1)), Span::default()))
             } else {
                 Vec::new()
-            },
-            field_inits(tc, d),
-        ),
+            };
+            ExprKind::StructLit(name, targs, fields)
+        }
         30 if tc.draw(gs::booleans()) => ExprKind::New {
             cap: cap_arg(tc),
             name: String::new(),
@@ -672,14 +906,14 @@ fn gen_expr(tc: &TestCase, depth: u32) -> Expr {
                 },
                 init: match (variant, tc.draw(gs::booleans())) {
                     (false, _) => NewInit::Struct(field_inits(tc, d)),
-                    (true, true) => NewInit::Variant(Some(many(tc, 2, || tc.draw(gen_expr(d))))),
+                    (true, true) => NewInit::Variant(Some(elements(tc, d))),
                     (true, false) => NewInit::Variant(None),
                 },
             }
         }
         31 => ExprKind::With {
-            cap: pick(tc, &["c", "h"]).to_string(),
-            handler: pick(tc, &["H", "Nursery"]).to_string(),
+            cap: word(tc, &["c", "h"]),
+            handler: word(tc, &["H", "Nursery"]),
             handler_span: Span::default(),
             targs: if tc.draw(gs::booleans()) {
                 many(tc, 2, || (tc.draw(gen_ty(1)), Span::default()))
@@ -687,7 +921,7 @@ fn gen_expr(tc: &TestCase, depth: u32) -> Expr {
                 Vec::new()
             },
             caps: many(tc, 2, || cap_arg(tc)),
-            args: many(tc, 2, || tc.draw(gen_expr(d))),
+            args: elements(tc, d),
             body: gen_block(tc, d),
         },
         32 => ExprKind::Activate {
@@ -739,7 +973,7 @@ fn gen_expr(tc: &TestCase, depth: u32) -> Expr {
                             let binders =
                                 many(tc, 2, || (pick(tc, names).to_string(), Span::default()));
                             VariantPat {
-                                variant: pick(tc, &["V", "W"]).to_string(),
+                                variant: word(tc, &["V", "W"]),
                                 variant_span: Span::default(),
                                 has_parens: !binders.is_empty() || tc.draw(gs::booleans()),
                                 binders,
@@ -748,7 +982,10 @@ fn gen_expr(tc: &TestCase, depth: u32) -> Expr {
                         .collect();
                     MatchArm {
                         pats,
-                        body: tc.draw(gen_expr(d)),
+                        body: match tc.draw(gs::booleans()) {
+                            true => comparison(tc, d),
+                            false => tc.draw(gen_expr(d)),
+                        },
                         span: Span::default(),
                     }
                 }),
@@ -795,8 +1032,10 @@ fn gen_expr(tc: &TestCase, depth: u32) -> Expr {
             })),
         },
         33 => {
-            let mut es = vec![tc.draw(gen_expr(d))];
-            es.extend(many(tc, 2, || tc.draw(gen_expr(d))));
+            let mut es = elements(tc, d);
+            if es.is_empty() {
+                es.push(tc.draw(gen_expr(d)));
+            }
             ExprKind::ArrayLit(es)
         }
         48.. => unreachable!("drawn at most 47"),
@@ -805,8 +1044,9 @@ fn gen_expr(tc: &TestCase, depth: u32) -> Expr {
 
 /// `e` reparsed as the tail of a function body.
 fn reparse_expr(e: &Expr) -> Result<Expr, String> {
-    let text = print::expr(e);
-    let src = format!("fn main() -> Int {{\n{text}\n}}\n");
+    let mut prog = parse(FileId::USER, "expr.w", "fn main() -> Int {}\n")?;
+    prog.fns[0].body = blk(Vec::new(), Some(e.clone()));
+    let src = print::item_text(weir::syntax::ItemRef::Fn(&prog.fns[0]));
     let mut prog = parse(FileId::USER, "expr.w", &src).map_err(|err| format!("{err}\n{src}"))?;
     let f = prog.fns.pop().expect("one fn");
     match (f.body.stmts.is_empty(), f.body.tail) {
@@ -893,11 +1133,62 @@ fn a_dereferenced_path_into_an_array_literal_is_not_read_as_capabilities() {
 #[hegel::test(test_cases = 500)]
 fn printed_types_reparse_to_themselves(tc: TestCase) {
     let t = tc.draw(gen_ty(3));
-    let src = format!("fn main(p: {t}) -> Unit {{}}\n");
+    let mut prog = parse(FileId::USER, "ty.w", "fn main(p: Int) -> Unit {}\n").expect("parses");
+    prog.fns[0].params[0].ty = t.clone();
+    let src = print::item_text(weir::syntax::ItemRef::Fn(&prog.fns[0]));
     let prog = parse(FileId::USER, "ty.w", &src).unwrap_or_else(|err| panic!("{err}\n{src}"));
     let back = &prog.fns[0].params[0].ty;
     // Modulo spans: a `dyn` type's capability parameters carry their binders' positions.
     assert_eq!(erased(back), erased(&t), "printed: {src}");
+}
+
+/// A program naming each item, parameter and local by any word of the grammar, written raw: it
+/// is the tree of the same program under plain names, and its printed text is that tree again.
+/// Each type stands before each word that may follow one, where a `const` item's keyword does
+/// not (`fn() -> const portable`).
+#[hegel::test(test_cases = 500)]
+fn programs_named_by_words_reparse_to_themselves(tc: TestCase) {
+    let template = "\
+struct n0: forget copy { n8: Int }
+enum n1: forget { n2(n0), n3 }
+effect n4 { tail op n9(n10: n0) -> n0 ensures result.n8 < n10.n8; }
+limit n5 = ground {};
+pub const n6: Int = 1;
+#[inline]
+fn n7(n10: fn() -> n0 portable, n11: fn(n0) -> n0 within n5) -> n0 within n5 requires n12 < 1 { n10 }
+pub fn n13(n10: &n0) -> &{n10} n0 requires n10.n8 < n6 { n10 }
+const fn n14(n10: Array[n6] n0) -> n0 ensures n10 < n6 { n7(n10, n10) }
+handler n15[n12: n4](n10: n0) for n4 { tail n9(n11: n0) { n11 } }
+const n16: n0 = n0 { n8: n6 };
+";
+    // Neither a built-in type's name, which no item may take, nor two items of one name.
+    let words: Vec<&str> = (WORDS.iter().copied())
+        .filter(|w| !weir::syntax::TYPE_KEYWORDS.contains(w))
+        .collect();
+    let mut names: Vec<&str> = Vec::new();
+    while names.len() < 17 {
+        let from = tc.draw(gs::integers::<usize>().max_value(words.len() - 1));
+        let free = (0..words.len()).map(|k| words[(from + k) % words.len()]);
+        let next = free.into_iter().find(|w| !names.contains(w));
+        names.push(next.expect("more words than names"));
+    }
+    // From the last, so `n1` is not read in `n10`.
+    let named = |text: &str, form: &dyn Fn(usize) -> (String, String)| {
+        (0..names.len()).rev().fold(text.to_string(), |t, k| {
+            let (from, to) = form(k);
+            t.replace(&from, &to)
+        })
+    };
+    let src = named(template, &|k| (format!("n{k}"), format!("r#{}", names[k])));
+    let want = named(
+        &erased(&parse(FileId::USER, "plain.w", template).expect("parses")),
+        &|k| (format!("\"n{k}\""), format!("\"{}\"", names[k])),
+    );
+    let prog = parse(FileId::USER, "raw.w", &src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    assert_eq!(erased(&prog), want, "written:\n{src}");
+    let text = print::program(&prog);
+    let back = parse(FileId::USER, "back.w", &text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    assert_eq!(erased(&back), want, "printed:\n{text}");
 }
 
 /// An item's limit and its return type, which may end in a `fn` type whose own limit slot is
@@ -1009,6 +1300,48 @@ fn f(b: &Buf<Int>) -> usize {
     }
 }
 
+/// `r#w` is the name `w` wherever a name stands, prints with its `r#` only where the bare word
+/// would be read as something else, and is quoted plainly in a message; a name a `use` binds raw
+/// leaves the bare word its meaning.
+#[test]
+fn a_raw_identifier_is_a_name_and_no_word() {
+    let src = r#"use std::buf::{Buf, Buf::capacity as r#copy};
+const r#fn: Int = 3;
+struct Group: forget copy { r#requires: Int, r#if: Int }
+fn r#loop(r#x: Int, g: r#Group) -> Int { if r#x < r#fn { r#x } else { g.r#if } }
+fn main() -> Int {
+    let r#match = Group { r#requires: 1, r#if: 2 };
+    let done: Unit = (r#match.r#if = 4);
+    r#match.r#requires +% r#loop(5, r#match)
+}
+fn room(b: &Buf<Int>) -> usize { r#copy(b) }
+"#;
+    let printed = roundtrip(&Analysis::new("raw.w", src)).unwrap_or_else(|e| panic!("{e}"));
+    for line in [
+        "use std::buf::{Buf, Buf::capacity as r#copy};",
+        "const r#fn: Int = 3;",
+        "struct Group: forget copy {",
+        "    r#requires: Int,",
+        "    if: Int,",
+        "fn loop(x: Int, g: r#Group) -> Int {",
+        "    let match = Group { r#requires: 1, if: 2 };",
+        "    let done: Unit = (r#match.if = 4);",
+        "    r#match.r#requires +% r#loop(5, r#match)",
+        "-> usize { r#copy(b) }",
+    ] {
+        assert!(printed.contains(line), "`{line}` not in:\n{printed}");
+    }
+    let bad = "fn main() -> Int { let r#if = \"s\"; r#if +% 1 }\n";
+    let an = Analysis::new("raw.w", bad);
+    let msgs: Vec<&str> = (an.report().expect("parses").diags.iter())
+        .map(|d| d.msg.as_str())
+        .collect();
+    assert!(
+        !msgs.is_empty() && msgs.iter().all(|m| !m.contains("r#")),
+        "{msgs:?}"
+    );
+}
+
 /// Each `dyn[c]` box is one nesting level (syntax.md "Lexical"): the parser once read the boxed
 /// operand outside the bound, so a long enough chain of boxes overflowed the stack where any
 /// other chain is `nesting too deep`. Half the bound in boxes stays under it and meets the
@@ -1060,9 +1393,7 @@ fn fact_term(tc: &TestCase, consts: bool) -> FactTerm {
         };
     }
     let n = 1 + tc.draw(gs::integers::<usize>().max_value(2));
-    let path = (0..n)
-        .map(|_| pick(tc, &["i", "j", "v", "len"]).to_string())
-        .collect();
+    let path = (0..n).map(|_| word(tc, &["i", "j", "v", "len"])).collect();
     FactTerm {
         path,
         offset,
@@ -1093,10 +1424,17 @@ fn require(tc: &TestCase) -> Require {
 fn printed_requires_reparse_to_themselves(tc: TestCase) {
     let mut atoms = vec![require(&tc)];
     atoms.extend(many(&tc, 2, || require(&tc)));
-    let clause: Vec<String> = atoms.iter().map(print::require_text).collect();
+    let consts = "const N: Int = 3;\nconst M: Int = 4;\n";
+    let main = "fn main(i: Int, j: Int, v: Int) -> Unit {}\n";
+    let mut f = (parse(FileId::USER, "req.w", main)
+        .expect("parses")
+        .fns
+        .pop())
+    .expect("one fn");
+    f.requires = atoms.clone();
     let src = format!(
-        "const N: Int = 3;\nconst M: Int = 4;\nfn main(i: Int, j: Int, v: Int) -> Unit requires {} {{}}\n",
-        clause.join(", ")
+        "{consts}{}\n",
+        print::item_text(weir::syntax::ItemRef::Fn(&f))
     );
     let prog = parse(FileId::USER, "req.w", &src).unwrap_or_else(|err| panic!("{err}\n{src}"));
     assert_eq!(
@@ -1113,11 +1451,11 @@ fn printed_requires_reparse_to_themselves(tc: TestCase) {
 fn bound_row(tc: &TestCase) -> Vec<BoundRowAtom> {
     many(tc, 3, || {
         if tc.draw(gs::booleans()) {
-            return BoundRowAtom::Name(pick(tc, &["Log", "Signal", "halt", "heap"]).to_string());
+            return BoundRowAtom::Name(word(tc, &["Log", "Signal", "halt", "heap"]));
         }
         let except = tc
             .draw(gs::booleans())
-            .then(|| many(tc, 2, || pick(tc, &["Log", "Stdout"]).to_string()));
+            .then(|| many(tc, 2, || word(tc, &["Log", "Stdout"])));
         let ground = tc.draw(gs::booleans()).then(|| GroundSpec {
             except: tc.draw(gs::booleans()),
             atoms: (GroundAtom::ALL.into_iter())
@@ -1144,7 +1482,7 @@ fn printed_bound_rows_reparse_to_themselves(tc: TestCase) {
         effect_args: Vec::new(),
         reserve: false,
     };
-    let src = format!("fn f[{p}]() -> Unit {{}}\n");
+    let src = format!("fn f[{p:#}]() -> Unit {{}}\n");
     let prog = parse(FileId::USER, "row.w", &src).unwrap_or_else(|err| panic!("{err}\n{src}"));
     assert_eq!(
         erased(&prog.fns[0].caps[0].bound.row),

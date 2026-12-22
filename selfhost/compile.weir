@@ -1,0 +1,132 @@
+// The native backend end to end: reads a `.w` file `weir check` accepts, `weir elaborate`'s output
+// among them, and prints the LLVM IR that clang links with src/native/rt.c and rt_dev.c into the
+// program `weir build` makes.
+//
+//   weir build -O selfhost/compile.weir -o compile && ./compile p.w > p.ll
+//
+// With `--check` before the file, the mid-level code is checked first (native/check.weir): what
+// it finds is a fault of this compiler, printed on stderr, and exits 3.
+//
+// A program that does not parse is reported and exits 1; one outside the slice
+// (docs/research/selfhost-native.md) is refused, naming what and in which function, and exits 2.
+// Either way nothing is printed on stdout: a program is compiled whole or not at all.
+//
+// This file chooses where everything lives. The trees are in an arena released once they are
+// flattened; what lowering keeps is on the heap.
+use std::buf::{Buf};
+use std::env::{arg};
+use std::fs::{Blocking, cwd};
+use std::string::{Fmt, eprintln};
+use std::utf8::{valid_up_to};
+use token::{Token};
+use parse::{Parser, Diag, tokens};
+use parse_item::{program};
+use fill::{fill_homes};
+use native::prelude;
+use native::types::{Types};
+use native::index::{Index, Item};
+use native::flatten::{flatten};
+use native::lower::{Cx};
+use native::mir::{Mir};
+use native::start::{start};
+use native::check::{Fault, check};
+use native::refuse::{Refuse, refuse};
+use native::emit::{module};
+
+handler Report for Diag -> ExitCode with Stderr {
+    tail fn error(lo, hi, msg) {
+        eprintln(f"error {lo} {hi} {msg}")
+    }
+    fn stop() {
+        ExitCode::FAILURE
+    }
+}
+
+handler Outside for Refuse -> ExitCode with Stderr {
+    fn outside(what, unit) {
+        if unit.len() == 0 {
+            eprintln(f"outside the slice: {what}")
+        } else {
+            eprintln(f"outside the slice: {what} in `{unit}`")
+        }
+    }
+    fn stop() {
+        ExitCode { code: 2 }
+    }
+}
+
+// Counts the faults of the mid-level code, printing each.
+handler Faults(mut count: &mut usize) for Fault with Stderr {
+    fn wrong(f, name, at, what) {
+        *self.count +%= 1;
+        eprintln(f"compile: function {f} `{name}`, instruction {at}: {what}")
+    }
+}
+
+// The IR text, whole before any of it is written.
+handler Whole(out: &mut Buf<u8>) for Fmt with Alloc {
+    tail fn put(s) {
+        self.out.extend_from_slice(s.bytes())
+    }
+}
+
+// The prelude's and the file's declarations and bodies as lowering reads them.
+fn index(src: &[u8]) -> (Index, Types) with Alloc {alloc: tail}, Panic, Diag, Refuse {
+    let text: Buf<u8> = Buf::new();
+    for l in &prelude::LINES {
+        text.extend_from_slice(l.as_bytes());
+        text.push(b'\n')
+    }
+    let (first, second): (Buf<Token>, Buf<Token>) = (Buf::new(), Buf::new());
+    tokens(text.as_bytes(), &mut first);
+    tokens(src, &mut second);
+    let p = Parser::new(text.as_bytes(), &first[..]);
+    let q = Parser::new(src, &second[..]);
+    let (given, prog) = (program(&mut p), program(&mut q));
+    if prog.uses.len() != 0 { refuse("a `use` (`weir elaborate` prints a program whole),", b"") };
+    fill_homes(&mut given);
+    fill_homes(&mut prog);
+    flatten(&given, &prog)
+}
+
+fn main() -> ExitCode with Sys, Env, Alloc, Panic, Stdout, Stderr {
+    let checked = if let Some(a) = arg(0) { a.as_bytes() == b"--check" } else { false };
+    let Some(path) = arg(if checked { 1 } else { 0 }) else {
+        eprintln(f"usage: compile [--check] <file.w>");
+        return ExitCode::FAILURE
+    };
+    let read = with Blocking {
+        match cwd() {
+            Ok(d) => d.read_all(path.as_bytes()),
+            Err(e) => Err(e),
+        }
+    };
+    let Ok(src) = read else {
+        eprintln(f"compile: cannot read the file");
+        return ExitCode::FAILURE
+    };
+    if valid_up_to(src.as_bytes()) < src.len() {
+        eprintln(f"compile: the file is not UTF-8");
+        return ExitCode::FAILURE
+    };
+    with Outside;
+    with Report;
+    let (idx, types) = index(src.as_bytes());
+    let Some(Item::Fn(main)) = idx.item(b"main") else {
+        eprintln(f"compile: the program has no `main`");
+        return ExitCode::FAILURE
+    };
+    let cx = Cx::new(types);
+    let mir = Mir::new();
+    native::lower::program(&mut cx, &idx, main, &mut mir);
+    let first = start(&mut cx, &idx, main, &mut mir);
+    if checked {
+        let faults: usize = 0;
+        with Faults(&mut faults) { check(&mir) };
+        if faults != 0 { return ExitCode { code: 3 } }
+    };
+    let out: Buf<u8> = Buf::new();
+    with Whole(&mut out) { module(&mir, first) };
+    Stdout.write_bytes(&out);
+    ExitCode::SUCCESS
+}

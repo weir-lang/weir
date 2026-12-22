@@ -3,99 +3,160 @@
 
 use super::*;
 
-impl Parser {
-    /// Whether `<` at the current position starts a `<ty, …>` list whose closing `>` is
-    /// followed by `(`, `[`, `{`, or at end of expression for bare `None<Int>`.
-    fn has_expr_type_args(&self, bare_variant_ok: bool) -> bool {
-        if !self.is_sym(Sym::Lt) {
-            return false;
-        }
-        let mut i = self.pos;
-        let mut depth = 0i32;
-        let mut brace_depth = 0i32;
-        // Parentheses and brackets opened inside the candidate list (`fn(A) -> B`, `Simd[4] T`);
-        // a closer of one opened before the `<` ends the expression the `<` compares in.
-        let mut nest = 0i32;
-        while i < self.toks.len() {
-            match &self.toks[i].0 {
-                Tok::Sym(Sym::Lt) if brace_depth == 0 => depth += 1,
-                Tok::Sym(Sym::Gt) if brace_depth == 0 => {
-                    depth -= 1;
-                    // A list closing inside a parenthesis it opened is a comparison there
-                    // (`a < (() > ())`).
-                    if depth == 0 && nest > 0 {
-                        return false;
-                    }
-                    if depth == 0 {
-                        let next = &self.toks[(i + 1).min(self.toks.len() - 1)].0;
-                        if matches!(next, Tok::Sym(Sym::LParen | Sym::LBracket | Sym::LBrace)) {
-                            return true;
-                        }
-                        if !bare_variant_ok {
-                            return false;
-                        }
-                        return matches!(
-                            next,
-                            Tok::Sym(
-                                Sym::Semi
-                                    | Sym::Comma
-                                    | Sym::RParen
-                                    | Sym::RBrace
-                                    | Sym::RBracket
-                                    | Sym::Assign
-                                    | Sym::EqEq
-                                    | Sym::Le
-                                    | Sym::Ge
-                                    | Sym::Plus
-                                    | Sym::Minus
-                                    | Sym::WrapAdd
-                                    | Sym::WrapSub
-                                    | Sym::WrapMul
-                            ) | Tok::Eof
-                        ) || matches!(next, Tok::Ident(w) if w == "on_abort" || w == "else");
-                    }
-                }
-                Tok::Sym(Sym::LBrace) => {
-                    let prev = i.checked_sub(1).map(|j| &self.toks[j].0);
-                    let prev2 = i.checked_sub(2).map(|j| &self.toks[j].0);
-                    let is_borrow_orig = matches!(prev, Some(Tok::Sym(Sym::Amp)))
-                        || (matches!(prev, Some(Tok::Ident(w)) if w == "mut")
-                            && matches!(prev2, Some(Tok::Sym(Sym::Amp))));
-                    if is_borrow_orig
-                        || matches!(prev, Some(Tok::Ident(w)) if matches!(w.as_str(), "portable" | "only" | "except" | "ground" | "edges"))
-                    {
-                        brace_depth += 1;
-                    } else {
-                        return false;
-                    }
-                }
-                Tok::Sym(Sym::RBrace) if brace_depth > 0 => brace_depth -= 1,
-                Tok::Sym(Sym::LParen | Sym::LBracket) => nest += 1,
-                Tok::Sym(Sym::RParen | Sym::RBracket) if nest == 0 => return false,
-                Tok::Sym(Sym::RParen | Sym::RBracket) => nest -= 1,
-                // No type writes a literal outside `[…]` (`Simd[4] T`, `Array[n] T`): one here is an
-                // operand of a comparison (`x < 7, f: y > { … }`).
-                Tok::Int(_) | Tok::IntLit(..) | Tok::FloatLit(..) | Tok::Char(_) | Tok::Str(_)
-                    if nest == 0 && brace_depth == 0 =>
-                {
+/// Whether the `<` at token `at` starts a `<ty, …>` list whose closing `>` is followed by `(`,
+/// `[`, `{`, or at end of expression for bare `None<Int>`: what a name before the `<` asks to
+/// tell type arguments from a comparison, and the printer to keep its comparisons apart from
+/// them (`separate_comparisons`).
+fn opens_type_args(toks: &[(Tok, Span)], at: usize, bare_variant_ok: bool) -> bool {
+    let mut i = at;
+    let mut depth = 0i32;
+    let mut brace_depth = 0i32;
+    // The parentheses and brackets open inside the candidate list (`fn(A) -> B`,
+    // `Simd[4] T`), by position; a closer of one opened before the `<` ends the expression
+    // the `<` compares in.
+    let mut open: Vec<usize> = Vec::new();
+    // Whether a `fn` type's limit (`within B`) has started, whose components write braces.
+    let mut limited = false;
+    let word = |i: usize| match toks.get(i) {
+        Some((Tok::Ident(w), _)) => w.as_str(),
+        _ => "",
+    };
+    while i < toks.len() {
+        match &toks[i].0 {
+            Tok::Sym(Sym::Lt) if brace_depth == 0 => depth += 1,
+            Tok::Sym(Sym::Gt) if brace_depth == 0 => {
+                depth -= 1;
+                // A list closing inside a parenthesis it opened is a comparison there
+                // (`a < (() > ())`).
+                if depth == 0 && !open.is_empty() {
                     return false;
                 }
-                // A branded owner's `;` (`Pool[r;]`) is inside the list.
-                Tok::Sym(Sym::Semi) if self.brand_semi(i) => {}
-                Tok::Sym(Sym::Semi | Sym::RBrace) | Tok::Eof => return false,
-                _ => {}
+                if depth == 0 {
+                    let next = &toks[(i + 1).min(toks.len() - 1)].0;
+                    if matches!(next, Tok::Sym(Sym::LParen | Sym::LBracket | Sym::LBrace)) {
+                        return true;
+                    }
+                    if !bare_variant_ok {
+                        return false;
+                    }
+                    return matches!(
+                        next,
+                        Tok::Sym(
+                            Sym::Semi
+                                | Sym::Comma
+                                | Sym::RParen
+                                | Sym::RBrace
+                                | Sym::RBracket
+                                | Sym::Assign
+                                | Sym::EqEq
+                                | Sym::Le
+                                | Sym::Ge
+                                | Sym::Plus
+                                | Sym::Minus
+                                | Sym::WrapAdd
+                                | Sym::WrapSub
+                                | Sym::WrapMul
+                        ) | Tok::Eof
+                    ) || matches!(next, Tok::Ident(w) if w == "on_abort" || w == "else");
+                }
             }
-            i += 1;
+            Tok::Sym(Sym::LBrace) => {
+                // The three braces a type writes: a borrow's origins (`&{v[i]} T`), a
+                // limit's components (`within ground {halt}`) and, in a `fn` type's `[…]`,
+                // a capability's bound (`fn[l: Log {log: tail} row {}]`). The `<` is before
+                // `i`, so `i - 1` is a token.
+                let amp = i - 1 - usize::from(word(i - 1) == "mut");
+                let origins = toks[amp].0 == Tok::Sym(Sym::Amp);
+                let limit =
+                    limited && matches!(word(i - 1), "only" | "except" | "ground" | "edges");
+                let bound = open
+                    .last()
+                    .is_some_and(|&p| toks[p].0 == Tok::Sym(Sym::LBracket) && word(p - 1) == "fn");
+                if !(origins || limit || bound) {
+                    return false;
+                }
+                brace_depth += 1;
+            }
+            Tok::Sym(Sym::RBrace) if brace_depth > 0 => brace_depth -= 1,
+            Tok::Sym(Sym::LParen | Sym::LBracket) => open.push(i),
+            Tok::Sym(Sym::RParen | Sym::RBracket) if open.pop().is_none() => return false,
+            Tok::Ident(w) if w == "within" => limited = true,
+            // No type writes a literal outside `[…]` (`Simd[4] T`, `Array[n] T`): one here is an
+            // operand of a comparison (`x < 7, f: y > { … }`).
+            Tok::Int(_) | Tok::IntLit(..) | Tok::FloatLit(..) | Tok::Char(_) | Tok::Str(_)
+                if open.is_empty() && brace_depth == 0 =>
+            {
+                return false;
+            }
+            // A branded owner's `;` (`Pool[r;]`) is inside the list.
+            Tok::Sym(Sym::Semi) if brand_semi(toks, i) => {}
+            Tok::Sym(Sym::Semi | Sym::RBrace) | Tok::Eof => return false,
+            _ => {}
         }
-        false
+        i += 1;
     }
+    false
+}
 
-    /// Whether the `;` at token `i` ends a brand: `Tracked[r;` or `Pool[r;` (`owner_ty`).
-    fn brand_semi(&self, i: usize) -> bool {
-        let tok = |k: usize| i.checked_sub(k).map(|j| &self.toks[j].0);
-        matches!(tok(1), Some(Tok::Ident(_)))
-            && matches!(tok(2), Some(Tok::Sym(Sym::LBracket)))
-            && matches!(tok(3), Some(Tok::Ident(w)) if w == "Tracked" || w == "Pool")
+/// Whether the `;` at token `i` ends a brand: `Tracked[r;` or `Pool[r;` (`owner_ty`).
+fn brand_semi(toks: &[(Tok, Span)], i: usize) -> bool {
+    let tok = |k: usize| i.checked_sub(k).map(|j| &toks[j].0);
+    tok(1).is_some_and(|t| t.name().is_some())
+        && matches!(tok(2), Some(Tok::Sym(Sym::LBracket)))
+        && matches!(tok(3), Some(Tok::Ident(w)) if w == "Tracked" || w == "Pool")
+}
+
+/// Puts in parentheses each name in the item `text` holds from byte `from` on that a comparison
+/// has before a `<` which would read as type arguments: `f((a) < b, c > (d))`. `text` is
+/// printed Core W, where a comparison has a space before its `<` and a type list none.
+pub(crate) fn separate_comparisons(text: &mut String, from: usize) {
+    if !compares_both_ways(&text[from..]) {
+        return;
+    }
+    let Ok(toks) = lex(&text[from..], FileId::OUTSIDE) else {
+        return;
+    };
+    // From the last, so the bytes before each stay where their tokens say.
+    for i in (1..toks.len()).rev() {
+        let (name, at) = &toks[i - 1];
+        let dot = |k: usize| i >= k && toks[i - k].0 == Tok::Sym(Sym::Dot);
+        // A field (`x.f`, not the bound `0..a`) takes no type arguments, nor does an uppercase
+        // name here: a `const`'s, since a variable's is printed in parentheses.
+        let field = dot(2) && !dot(3);
+        let variable =
+            (name.name()).is_some_and(|n| !n.starts_with(|c: char| c.is_ascii_uppercase()));
+        if toks[i].0 == Tok::Sym(Sym::Lt)
+            && at.hi < toks[i].1.lo
+            && variable
+            && !field
+            && opens_type_args(&toks, i, false)
+        {
+            text.insert(from + at.hi as usize, ')');
+            text.insert(from + at.lo as usize, '(');
+        }
+    }
+}
+
+/// Whether a statement of `text`, printed Core W, holds a `<` comparison and a `>` one after it:
+/// only then can the two read as a type list, which no `;` at a line's end is in.
+fn compares_both_ways(text: &str) -> bool {
+    let b = text.as_bytes();
+    let spaced = |i: usize| i > 0 && b[i - 1] == b' ' && b.get(i + 1) == Some(&b' ');
+    let mut less = false;
+    for (i, c) in text.match_indices(['<', '>', ';']) {
+        match c {
+            "<" => less |= spaced(i),
+            ">" if less && spaced(i) => return true,
+            ";" if b.get(i + 1) == Some(&b'\n') => less = false,
+            _ => {}
+        }
+    }
+    false
+}
+
+impl Parser {
+    fn has_expr_type_args(&self, bare_variant_ok: bool) -> bool {
+        self.is_sym(Sym::Lt) && opens_type_args(&self.toks, self.pos, bare_variant_ok)
     }
 
     pub(super) fn block(&mut self) -> PResult<Block> {
@@ -268,7 +329,7 @@ impl Parser {
         let mut e = self.primary()?;
         let mut levels = 0;
         while self.is_sym(Sym::Dot)
-            && matches!(self.peek_at(1), Tok::Ident(_) | Tok::Sym(Sym::LBracket))
+            && (self.name_at(1) || matches!(self.peek_at(1), Tok::Sym(Sym::LBracket)))
         {
             self.descend()?;
             levels += 1;
@@ -280,11 +341,12 @@ impl Parser {
                 e = self.mk(ExprKind::ReflectField(Box::new(e), f), span);
                 continue;
             }
+            let raw = self.is_raw();
             let f = self.named(NameRole::Field)?;
             let span = self.close(e.span);
             let kind = match (&e.kind, f.as_str()) {
                 (ExprKind::Var(b), "name" | "index")
-                    if self.comptime.iter().any(|(c, _)| c == b) =>
+                    if !raw && self.comptime.iter().any(|(c, _)| c == b) =>
                 {
                     let b = b.clone();
                     ExprKind::Reflect(if f == "name" {
@@ -335,9 +397,10 @@ impl Parser {
         let cap = self.named(NameRole::Bind)?;
         self.expect_sym(Sym::Assign)?;
         let handler_at = self.span();
+        let canon = self.is_kw("canon") && self.name_at(1);
         let handler = self.ident()?;
         let handler_span = self.close(handler_at);
-        if handler == "canon" && matches!(self.peek(), Tok::Ident(_)) {
+        if canon {
             let effect_at = self.span();
             let effect = self.named(NameRole::Header)?;
             let effect_span = self.close(effect_at);
@@ -378,6 +441,7 @@ impl Parser {
                 | Tok::Str(_)
                 | Tok::ByteStr(_)
                 | Tok::Ident(_)
+                | Tok::Raw(_)
                 | Tok::Hole(_)
         ) {
             self.take()
@@ -396,7 +460,13 @@ impl Parser {
                 self.bump();
                 ExprKind::Unit
             }
-            Tok::Sym(Sym::LParen) => return self.paren_expr(),
+            // `(e)` or `(p = e)`: a parenthesised assignment is a value, of type `Unit`.
+            Tok::Sym(Sym::LParen) => {
+                self.bump();
+                let e = self.assign_expr()?;
+                self.expect_sym(Sym::RParen)?;
+                return Ok(e);
+            }
             Tok::Hole(h) => {
                 let ty = if self.eat_sym(Sym::Colon) {
                     let at = self.span();
@@ -411,7 +481,7 @@ impl Parser {
             // `[v] { [f]: e }` and `[v] {}` are reflected literals; any other `[e, …]` an array
             // (R-Array).
             Tok::Sym(Sym::LBracket)
-                if !(matches!(self.peek_at(1), Tok::Ident(_))
+                if !(self.name_at(1)
                     && *self.peek_at(2) == Tok::Sym(Sym::RBracket)
                     && *self.peek_at(3) == Tok::Sym(Sym::LBrace)
                     && matches!(self.peek_at(4), Tok::Sym(Sym::LBracket | Sym::RBrace))) =>
@@ -427,6 +497,7 @@ impl Parser {
                 self.reflect_lit_rest(LoopDomain::VariantFields(v, vspan))?
             }
             Tok::Sym(Sym::Pipe) => self.closure_rest(Vec::new(), Vec::new())?,
+            Tok::Raw(id) => self.name_rest(id, start, at)?,
             Tok::Ident(id) => match id.as_str() {
                 "for" if self.is_sym(Sym::Lt) => {
                     let rparams = self.region_binders(NameRole::Decl)?;
@@ -465,7 +536,7 @@ impl Parser {
                 "break" => ExprKind::Break(self.opt_label(), self.exit_operand()?),
                 "continue" => ExprKind::Continue(self.opt_label()),
                 "shield" => ExprKind::Shield(self.block()?),
-                "within" if matches!(self.peek(), Tok::Ident(_)) => {
+                "within" if self.name_at(0) => {
                     let b = self.bound_expr()?;
                     ExprKind::Within(b, self.block()?)
                 }
@@ -562,66 +633,65 @@ impl Parser {
                     self.expect_sym(Sym::RParen)?;
                     ExprKind::Reflect(ReflectQuery::TypeName(t, ts))
                 }
-                _ => {
-                    self.record(at, NameRole::Ref);
-                    // A `const`'s name before `{` or `<` is a use, never a literal or type
-                    // arguments: `if FLAG { … }`, `i < N`.
-                    let konst = self.consts.contains(&id);
-                    let upper = !konst && id.starts_with(|c: char| c.is_ascii_uppercase());
-                    let targs = if !konst && self.has_expr_type_args(upper) {
-                        self.type_args_spanned()?
-                    } else {
-                        Vec::new()
-                    };
-                    if upper
-                        && self.is_sym(Sym::LBrace)
-                        && *self.peek_at(1) == Tok::Sym(Sym::LBracket)
-                    {
-                        let t =
-                            Ty::Named(id.into(), None, targs.into_iter().map(|(t, _)| t).collect());
-                        self.reflect_lit_rest(LoopDomain::Fields(t, self.close(start)))?
-                    } else if upper && self.is_sym(Sym::LBrace) {
-                        ExprKind::StructLit(id, targs, self.field_inits()?)
-                    } else if targs.is_empty()
-                        && self.is_sym(Sym::Dot)
-                        && matches!(self.peek_at(1), Tok::Ident(_))
-                        && matches!(self.peek_at(2), Tok::Sym(Sym::LParen))
-                    {
-                        self.bump();
-                        let op = self.named(NameRole::Op)?;
-                        ExprKind::Perform {
-                            cap: id,
-                            op,
-                            args: self.comma_list(Sym::LParen, Sym::RParen, Self::expr)?,
-                        }
-                    } else if self.is_sym(Sym::LBracket)
-                        || self.is_sym(Sym::LParen)
-                        || !targs.is_empty()
-                    {
-                        let caps = self.opt_list(Sym::LBracket, Sym::RBracket, Self::cap_arg)?;
-                        let args =
-                            if !targs.is_empty() && caps.is_empty() && !self.is_sym(Sym::LParen) {
-                                Vec::new()
-                            } else {
-                                self.comma_list(Sym::LParen, Sym::RParen, Self::expr)?
-                            };
-                        ExprKind::Call {
-                            callee: id,
-                            targs,
-                            caps,
-                            args,
-                        }
-                    } else if konst {
-                        ExprKind::Const(id, None)
-                    } else {
-                        ExprKind::Var(id)
-                    }
-                }
+                _ => self.name_rest(id, start, at)?,
             },
             _ => return self.expected("expression"),
         };
         let span = self.close(start);
         Ok(self.mk(kind, span))
+    }
+
+    /// The expression name `id` starts, read at `start` (`at` file-absolute): a literal of the
+    /// type `id`, a perform, a call, a `const` or a variable.
+    fn name_rest(&mut self, id: String, start: Span, at: Span) -> PResult<ExprKind> {
+        self.record(at, NameRole::Ref);
+        // A `const`'s name before `{` or `<` is a use, never a literal or type arguments:
+        // `if FLAG { … }`, `i < N`.
+        let konst = self.consts.contains(&id);
+        let upper = !konst && id.starts_with(|c: char| c.is_ascii_uppercase());
+        let targs = if !konst && self.has_expr_type_args(upper) {
+            self.type_args_spanned()?
+        } else {
+            Vec::new()
+        };
+        if upper && self.is_sym(Sym::LBrace) && *self.peek_at(1) == Tok::Sym(Sym::LBracket) {
+            let t = Ty::Named(id.into(), None, targs.into_iter().map(|(t, _)| t).collect());
+            return self.reflect_lit_rest(LoopDomain::Fields(t, self.close(start)));
+        }
+        // No block starts `{ f:`, so a struct literal of any name does.
+        let fields = self.name_at(1) && *self.peek_at(2) == Tok::Sym(Sym::Colon);
+        if (upper || fields) && self.is_sym(Sym::LBrace) {
+            return Ok(ExprKind::StructLit(id, targs, self.field_inits()?));
+        }
+        if targs.is_empty()
+            && self.is_sym(Sym::Dot)
+            && self.name_at(1)
+            && matches!(self.peek_at(2), Tok::Sym(Sym::LParen))
+        {
+            self.bump();
+            return Ok(ExprKind::Perform {
+                cap: id,
+                op: self.named(NameRole::Op)?,
+                args: self.comma_list(Sym::LParen, Sym::RParen, Self::expr)?,
+            });
+        }
+        if self.is_sym(Sym::LBracket) || self.is_sym(Sym::LParen) || !targs.is_empty() {
+            let caps = self.opt_list(Sym::LBracket, Sym::RBracket, Self::cap_arg)?;
+            let bare = !targs.is_empty() && caps.is_empty() && !self.is_sym(Sym::LParen);
+            return Ok(ExprKind::Call {
+                callee: id,
+                targs,
+                caps,
+                args: match bare {
+                    true => Vec::new(),
+                    false => self.comma_list(Sym::LParen, Sym::RParen, Self::expr)?,
+                },
+            });
+        }
+        Ok(match konst {
+            true => ExprKind::Const(id, None),
+            false => ExprKind::Var(id),
+        })
     }
 
     /// `if c { … } else if … else { … }` after the first `if`; parsed as a loop so a long
@@ -846,9 +916,10 @@ impl Parser {
         let var_span = self.close(vstart);
         self.expect_kw("in")?;
         let dstart = self.span();
+        let raw = self.is_raw();
         let word = self.ident()?;
         let domain = match word.as_str() {
-            "variants" | "fields" if self.is_sym(Sym::Lt) => {
+            "variants" | "fields" if !raw && self.is_sym(Sym::Lt) => {
                 self.expect_sym(Sym::Lt)?;
                 let t = self.ty()?;
                 self.expect_sym(Sym::Gt)?;

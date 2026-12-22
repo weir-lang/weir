@@ -121,6 +121,7 @@ fn local_hover(
     let Some(name) = text.get(binder.lo as usize..binder.hi as usize) else {
         return Some(None);
     };
+    let name = syntax::plain_name(name);
     let show = |ty: String| format!("{name}: {ty}");
     let mut declared = None;
     if an.elaboration().is_some() {

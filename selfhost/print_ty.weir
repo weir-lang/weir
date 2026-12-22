@@ -1,19 +1,56 @@
 // Types, capability parameters, bounds, facts and literals as Core W writes them: a port of the
 // `fmt::Display` impls of src/syntax/ast.rs and src/bound.rs (`Ty`, `FnTy`, `BoundExpr`,
 // `FactTerm`, `OriginPath`, `Ground`, …), of the parameter and bound printers of src/print.rs
-// (`cap_param_into`, `bound`, `type_param`, `param`, …), and of `encode_str`, `encode_bytes` and
-// `encode_char` of src/syntax/lex.rs. Each appends to `out`.
+// (`cap_param_into`, `bound`, `type_param`, `param`, …). Each appends to `out`.
 use std::buf::{Buf};
-use std::bytes::{put_hex, put_uint};
+use std::bytes::{put_uint};
 use std::string::{String};
 use ast::{Kind, Destr, RegionClass, Count, Mutability, Len, Lane, Ty, FnTy, TypeParam, Param};
 use ast::{CapParam, BoundDecl, BoundRowAtom, Inside, BoundAttr, BoundOptIn, CapArg, BoundExpr};
 use ast::{BoundTerm, BoundNames, GroundSpec, Edges, FactOp, Require, FactTerm, OriginPath};
-use ast::{ParamSort, RegionCap};
+use ast::{OriginRange, Ensure, Held, ParamSort, RegionCap};
+use parse::{is_reserved, is_type_keyword};
 
-// Appends `s`.
-pub fn put(out: &mut Buf<u8>, s: &String) with Alloc {
-    out.extend_from_slice(s.as_bytes())
+// Appends the name `n`, raw (`r#n`) when no position reads the bare word as a name
+// (src/syntax/raw.rs `Name`). A position that takes other words too has a function of its own.
+pub fn put(out: &mut Buf<u8>, n: &String) with Alloc {
+    let w = n.as_bytes();
+    if is_reserved(w) { out.extend_from_str("r#") };
+    out.extend_from_slice(w)
+}
+
+// `put` where the position also takes the word `other`.
+pub fn put_beside(out: &mut Buf<u8>, n: &String, other: &[u8]) with Alloc {
+    if n.as_bytes() == other { out.extend_from_str("r#") };
+    put(out, n)
+}
+
+// `put` where a bound expression or a row names a limit or an effect: the words that start a
+// component of one are no name.
+pub fn put_bound(out: &mut Buf<u8>, n: &String) with Alloc {
+    let w = n.as_bytes();
+    if w == b"names" || w == b"ground" || w == b"edges" { out.extend_from_str("r#") };
+    put(out, n)
+}
+
+// `put` at the start of a type, before `next`, the symbol that follows as part of it, or 0.
+fn put_type(out: &mut Buf<u8>, n: &String, next: u8) with Alloc {
+    let w = n.as_bytes();
+    let built_in = is_type_keyword(w)
+        || w == b"fn"
+        || w == b"Group"
+        || w == b"for" && next == b'<'
+        || (w == b"Atomic" || w == b"Array") && next == b'[';
+    if built_in { out.extend_from_str("r#") };
+    put(out, n)
+}
+
+// Whether `t` is a type the program names `name`, no built-in one.
+fn is_named(t: &Ty, name: &[u8]) -> Bool {
+    match t {
+        Ty::Param(n) | Ty::Named(n, _, _) => n.as_bytes() == name,
+        _ => false,
+    }
 }
 
 // `, ` before every item of a list but the first.
@@ -213,9 +250,9 @@ pub fn ty(out: &mut Buf<u8>, t: &Ty) with Alloc {
         Ty::Char => out.extend_from_str("char"),
         Ty::Str => out.extend_from_str("Str"),
         Ty::Never => out.extend_from_str("!"),
-        Ty::Param(n) => put(out, n),
+        Ty::Param(n) => put_type(out, n, 0),
         Ty::Named(n, h, args) => {
-            put(out, n);
+            put_type(out, n, if 0 < args.len() { b'<' } else if h.is_some() { b'[' } else { 0 });
             type_args(out, args);
             if let Some(h) = h {
                 out.push(b'[');
@@ -233,6 +270,9 @@ pub fn ty(out: &mut Buf<u8>, t: &Ty) with Alloc {
                     origin_path(out, o);
                 }
                 out.extend_from_str("} ");
+            } else if let Mutability::Shared = m {
+                // `&mut` is the exclusive borrow, no shared one of a type `mut`.
+                if is_named(t, b"mut") { out.extend_from_str("r#") }
             };
             ty(out, t)
         },
@@ -262,6 +302,7 @@ pub fn ty(out: &mut Buf<u8>, t: &Ty) with Alloc {
         Ty::NewQueue => out.extend_from_str("Queue[?, ?]"),
         Ty::Waker => out.extend_from_str("Waker"),
         Ty::Fd => out.extend_from_str("Fd"),
+        Ty::Group => out.extend_from_str("Group"),
         Ty::Atomic(t) => wrapped_ty(out, "Atomic", t),
         Ty::Simd(n, l) => lanes_ty(out, "Simd", n, *l),
         Ty::Mask(n, l) => lanes_ty(out, "Mask", n, *l),
@@ -371,7 +412,7 @@ pub fn bound_expr(out: &mut Buf<u8>, b: &BoundExpr) with Alloc {
 
 fn bound_term(out: &mut Buf<u8>, t: &BoundTerm) with Alloc {
     let BoundTerm::Parts(ns, g, e) = t else {
-        if let BoundTerm::Named(n) = t { put(out, n) };
+        if let BoundTerm::Named(n) = t { put_bound(out, n) };
         return
     };
     let sep = "";
@@ -405,7 +446,7 @@ fn bound_term(out: &mut Buf<u8>, t: &BoundTerm) with Alloc {
 // An atom of a bound's `row { … }` (`impl Display for BoundRowAtom`).
 fn row_atom(out: &mut Buf<u8>, a: &BoundRowAtom) with Alloc {
     match a {
-        BoundRowAtom::Name(n) => put(out, n),
+        BoundRowAtom::Name(n) => put_bound(out, n),
         BoundRowAtom::Rest(except, g) => {
             match except {
                 None => out.extend_from_str("names any"),
@@ -521,7 +562,7 @@ pub fn bound(out: &mut Buf<u8>, b: &BoundDecl) with Alloc {
         for i in 0.., x in &b.inside {
             comma(out, i);
             match x {
-                Inside::Name(n) => put(out, n),
+                Inside::Name(n) => put_beside(out, n, b"captures"),
                 Inside::Captures => out.extend_from_str("captures"),
             }
         }
@@ -623,12 +664,43 @@ fn param_ty(out: &mut Buf<u8>, p: &Param) with Alloc {
     ty(out, &p.ty)
 }
 
-// `mut x: held keep T`.
+// `x: held keep T`.
 pub fn param(out: &mut Buf<u8>, p: &Param) with Alloc {
-    if p.mutable { out.extend_from_str("mut ") };
     put(out, &p.name);
+    param_rest(out, p)
+}
+
+// A handler field, `mut x: T`.
+fn field(out: &mut Buf<u8>, p: &Param) with Alloc {
+    if p.mutable { out.extend_from_str("mut ") };
+    put_beside(out, &p.name, b"mut");
+    param_rest(out, p)
+}
+
+// A `fn` item's parameter, where `&out T` is an out-parameter and no borrow of a type `out`.
+fn fn_param(out: &mut Buf<u8>, p: &Param) with Alloc {
+    if let Ty::Borrow(Mutability::Shared, t, None) = &p.ty {
+        if is_named(t, b"out") {
+            put(out, &p.name);
+            out.extend_from_str(": &r#");
+            return ty(out, t)
+        }
+    };
+    param(out, p)
+}
+
+// What follows a parameter's name.
+fn param_rest(out: &mut Buf<u8>, p: &Param) with Alloc {
     out.extend_from_str(": ");
-    if p.held { out.extend_from_str("held ") };
+    match &p.held {
+        Held::No => (),
+        Held::Task => out.extend_from_str("held "),
+        Held::Group(g) => {
+            out.extend_from_str("held(");
+            put(out, g);
+            out.extend_from_str(") ")
+        },
+    };
     if p.keep { out.extend_from_str("keep ") };
     param_ty(out, p)
 }
@@ -641,6 +713,26 @@ pub fn param_list(out: &mut Buf<u8>, ps: &Buf<Param>) with Alloc {
     }
 }
 
+// `(x: T, …)`, a `fn` item's.
+pub fn fn_params(out: &mut Buf<u8>, ps: &Buf<Param>) with Alloc {
+    out.push(b'(');
+    for i in 0.., p in ps {
+        comma(out, i);
+        fn_param(out, p)
+    };
+    out.push(b')')
+}
+
+// `(x: T, …)`, a handler's fields.
+pub fn fields(out: &mut Buf<u8>, ps: &Buf<Param>) with Alloc {
+    out.push(b'(');
+    for i in 0.., p in ps {
+        comma(out, i);
+        field(out, p)
+    };
+    out.push(b')')
+}
+
 // `(x: T, …)`.
 pub fn params(out: &mut Buf<u8>, ps: &Buf<Param>) with Alloc {
     out.push(b'(');
@@ -648,45 +740,29 @@ pub fn params(out: &mut Buf<u8>, ps: &Buf<Param>) with Alloc {
     out.push(b')')
 }
 
-// `path + offset`, a `const` with its offset, or an integer alone (`impl Display for FactTerm`).
-// The offset is a sign and a magnitude; a zero is unsigned.
-fn fact_term(out: &mut Buf<u8>, t: &FactTerm) with Alloc {
-    match &t.konst {
-        Some(name) => put(out, name),
-        None => {
-            if t.path.len() == 0 {
-                if t.negative && t.offset != 0 { out.push(b'-') };
-                return put_uint(out, t.offset)
-            };
-            dotted(out, &t.path)
-        },
-    };
-    if t.offset == 0 { return };
-    out.extend_from_str(if t.negative { " - " } else { " + " });
-    put_uint(out, t.offset)
-}
-
-// Whether `hi`'s offset is `lo`'s plus one, over sign and magnitude.
-fn next_offset(lo: &FactTerm, hi: &FactTerm) -> Bool {
-    let lo_neg = lo.negative && lo.offset != 0;
-    let hi_neg = hi.negative && hi.offset != 0;
-    if !lo_neg {
-        // lo ≥ 0, so hi = lo + 1 > 0.
-        return !hi_neg && lo.offset.checked_add(1) == Some(hi.offset)
-    };
-    // lo = -m with m > 0, so hi = -(m - 1).
-    if lo.offset == 1 {
-        hi.offset == 0
+// The sign before a fact term's part: `-` before the first, ` + ` or ` - ` before another.
+fn part_sign(out: &mut Buf<u8>, first: Bool, negative: Bool) with Alloc {
+    if first {
+        if negative { out.push(b'-') }
     } else {
-        hi_neg && hi.offset.checked_add(1) == Some(lo.offset)
+        out.extend_from_str(if negative { " - " } else { " + " })
     }
 }
 
-// Whether two field paths are equal.
-fn same_path(a: &Buf<String>, b: &Buf<String>) -> Bool {
-    if a.len() != b.len() { return false };
-    for x in a, y in b { if x.as_bytes() != y.as_bytes() { return false } };
-    true
+// The path, each `const`, then the integer unless it is a zero after another part (`impl Display
+// for FactTerm`).
+fn fact_term(out: &mut Buf<u8>, t: &FactTerm) with Alloc {
+    dotted(out, &t.path);
+    let first = t.path.is_empty();
+    for c in &t.consts {
+        part_sign(out, first, c.negative);
+        put(out, &c.name);
+        first = false
+    };
+    if first || t.offset != 0 {
+        part_sign(out, first, t.negative);
+        put_uint(out, t.offset)
+    }
 }
 
 // `v.f`, `v[i]` or `v[lo..hi]` (`impl Display for OriginPath`).
@@ -694,10 +770,13 @@ fn origin_path(out: &mut Buf<u8>, o: &OriginPath) with Alloc {
     dotted(out, &o.path);
     let Some(r) = &o.range else { return };
     out.push(b'[');
-    fact_term(out, &r.lo);
-    if !(same_path(&r.hi.path, &r.lo.path) && next_offset(&r.lo, &r.hi)) {
-        out.extend_from_str("..");
-        fact_term(out, &r.hi);
+    match r {
+        OriginRange::At(i) => fact_term(out, i),
+        OriginRange::Span(lo, hi) => {
+            fact_term(out, lo);
+            out.extend_from_str("..");
+            fact_term(out, hi)
+        },
     };
     out.push(b']')
 }
@@ -711,76 +790,16 @@ pub fn require(out: &mut Buf<u8>, r: &Require) with Alloc {
     fact_term(out, &r.rhs)
 }
 
-// `\xHH`.
-fn hex_escape(out: &mut Buf<u8>, c: u8) with Alloc {
-    out.extend_from_str("\\x");
-    put_hex(out, u64::from(c), 2)
-}
-
-// The escape of `\n \r \t \0 \\` for `c`, if it has one.
-fn common_escape(c: u8) -> Option<Str> {
-    match c {
-        b'\n' => Some("\\n"),
-        b'\r' => Some("\\r"),
-        b'\t' => Some("\\t"),
-        0 => Some("\\0"),
-        b'\\' => Some("\\\\"),
-        _ => None,
-    }
-}
-
-// The literal body of the UTF-8 text `s` (between its quotes) that the lexer reads back as `s`
-// (`encode_str`): a control character is escaped, any other character is itself.
-pub fn encode_str(out: &mut Buf<u8>, s: &[u8]) with Alloc {
-    for i in 0..s.len() {
-        let c = s[i];
-        if let Some(e) = common_escape(c) {
-            out.extend_from_str(e)
-        } else if c == b'"' {
-            out.extend_from_str("\\\"")
-        } else if c < 0x20 || c == 0x7f {
-            hex_escape(out, c)
-        } else {
-            out.push(c)
-        }
-    }
-}
-
-// The literal body of `b` (between the quotes of `b"…"`) that the lexer reads back as `b`
-// (`encode_bytes`): printable ASCII is itself, any other byte an escape.
-pub fn encode_bytes(out: &mut Buf<u8>, b: &[u8]) with Alloc {
-    for i in 0..b.len() {
-        let c = b[i];
-        if let Some(e) = common_escape(c) {
-            out.extend_from_str(e)
-        } else if c == b'"' {
-            out.extend_from_str("\\\"")
-        } else if c in b' '..=b'~' {
-            out.push(c)
-        } else {
-            hex_escape(out, c)
-        }
-    }
-}
-
-// The body of a character literal (between its quotes) that the lexer reads back as `c`
-// (`encode_char`).
-pub fn encode_char(out: &mut Buf<u8>, c: char) with Alloc {
-    let v = u32::from(c);
-    if v < 0x80 {
-        let b = v.wrap::<u8>();
-        if let Some(e) = common_escape(b) {
-            out.extend_from_str(e)
-        } else if b == b'\'' {
-            out.extend_from_str("\\'")
-        } else if b < 0x20 || b == 0x7f {
-            hex_escape(out, b)
-        } else {
-            out.push(b)
+// ` ensures V(x) => fact, …`, or nothing when there is no fact.
+pub fn ensures(out: &mut Buf<u8>, es: &Buf<Ensure>) with Alloc {
+    for i in 0.., e in es {
+        out.extend_from_str(if i == 0 { " ensures " } else { ", " });
+        if let Some(g) = &e.guard {
+            put(out, &g.variant);
+            out.push(b'(');
+            put(out, &g.binder);
+            out.extend_from_str(") => ")
         };
-        return
-    };
-    let enc = [0u8; 4];
-    let n = c.encode_utf8(&mut enc[..]);
-    out.extend_from_slice(&enc[..n])
+        require(out, &e.fact)
+    }
 }

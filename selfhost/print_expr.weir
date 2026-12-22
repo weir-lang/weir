@@ -11,7 +11,34 @@ use std::string::{String};
 use ast::{Block, Stmt, Expr, BinOp, FieldInit, NewInit, MatchMode, Mutability, LoopDomain};
 use ast::{ReflectQuery, VariantMatch, Closure, Ty, Guard};
 use print_ty::{put, comma, ty, type_args, cap_args, cap_arg, cap_params, param_list};
-use print_ty::{bound_expr, mut_prefix, encode_str, encode_bytes, encode_char};
+use print_ty::{bound_expr, mut_prefix};
+use lex::{encode_str, encode_bytes, encode_char, lex, hi, byte_at};
+use parse::{Parser};
+use parse_ty::{has_expr_type_args};
+use token::{Token, Sym, Punct, Ident, RawIdent};
+
+// The `comptime` binders around the expression being printed: a field `name` or `index` of one
+// is written raw, since the bare word reads the binder's name or position.
+pub effect Binders {
+    // Enters the scope of `name`; `unbind` leaves the innermost.
+    fallible fn bind(name: &String);
+    fn unbind();
+    fn binds(name: &String) -> Bool;
+}
+
+// The binders in a stack, innermost last.
+pub handler Around(names: &mut Buf<String>) for Binders with Alloc {
+    fn bind(name) {
+        self.names.push(name.clone())
+    }
+    fn unbind() {
+        self.names.pop();
+    }
+    fn binds(name) {
+        for n in &*self.names { if *n == *name { return true } };
+        false
+    }
+}
 
 // A block with no statements prints on one line when its tail does and is at most this long.
 const INLINE_MAX: usize = 60;
@@ -66,7 +93,7 @@ fn newline(out: &mut Buf<u8>, indent: usize) with Alloc {
 }
 
 // `{ … }` with the opening brace at the cursor and the closing one at `indent`.
-pub fn block(out: &mut Buf<u8>, b: &Block, indent: usize) with Alloc, Panic {
+pub fn block(out: &mut Buf<u8>, b: &Block, indent: usize) with Alloc, Panic, Binders {
     if b.stmts.len() == 0 {
         let Some(t) = &b.tail else {
             out.extend_from_str("{}");
@@ -78,7 +105,7 @@ pub fn block(out: &mut Buf<u8>, b: &Block, indent: usize) with Alloc, Panic {
         out.push(b'{');
         newline(out, indent + 1);
         let start = out.len();
-        expr_at(out, t, indent + 1, Assign);
+        statement(out, t, indent + 1);
         let end = out.len();
         let tail = &out.as_bytes()[start..end];
         if tail.len() <= INLINE_MAX && find_byte(tail, b'\n').is_none() {
@@ -108,21 +135,70 @@ pub fn block(out: &mut Buf<u8>, b: &Block, indent: usize) with Alloc, Panic {
                 out.push(b';');
             },
             Stmt::Expr(e) => {
-                expr_at(out, e, indent + 1, Assign);
+                statement(out, e, indent + 1);
                 out.push(b';');
             },
         }
     };
     if let Some(t) = &b.tail {
         newline(out, indent + 1);
-        expr_at(out, t, indent + 1, Assign);
+        statement(out, t, indent + 1);
     };
     newline(out, indent);
     out.push(b'}')
 }
 
+// `e` as a statement or a block's tail, where `let` starts a binding.
+fn statement(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic, Binders {
+    let start = out.len();
+    expr_at(out, e, indent, Assign);
+    raw_from(out, start, b"let")
+}
+
+// ` e` after `return` or `break`, where `on_abort` guards an exit with no operand.
+fn exit_operand(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic, Binders {
+    out.push(b' ');
+    let start = out.len();
+    expr_at(out, e, indent, Guard);
+    raw_from(out, start, b"on_abort")
+}
+
+// Whether `text` starts with the identifier `word`.
+fn starts_with_word(text: &[u8], word: &[u8]) -> Bool with Panic {
+    let n = word.len();
+    n <= text.len()
+        && &text[..n] == word
+        && !(n < text.len() && (is_ascii_alphanumeric(text[n]) || text[n] == b'_'))
+}
+
+// Writes the name `word`, which its place would take, raw where `out` holds it from byte
+// `start` on.
+fn raw_from(out: &mut Buf<u8>, start: usize, word: &[u8]) with Alloc, Panic {
+    if starts_with_word(&out.as_bytes()[start..out.len()], word) {
+        out.insert_checked(start, b'#');
+        out.insert_checked(start, b'r')
+    }
+}
+
+// `put` at the start of an expression, before the symbol `next`, or 0 for a variable, which any
+// word or operator may follow (src/syntax/raw.rs `Name::head`).
+fn put_head(out: &mut Buf<u8>, n: &String, next: u8) with Alloc {
+    let form = match n.as_bytes() {
+        b"true" | b"false" | b"if" | b"with" | b"discard" | b"forget" | b"destroy" => true,
+        b"event" | b"loop" | b"for" | b"return" | b"break" | b"continue" | b"shield" => true,
+        b"unsafe" | b"resume" | b"cancel" | b"abort" | b"dyn" | b"new" | b"match" => true,
+        b"fn" | b"par" => next == b'[',
+        b"move" => next == b'(',
+        b"type_name" => next == 0 || next == b'<',
+        b"within" => next == 0,
+        _ => false,
+    };
+    if form { out.extend_from_str("r#") };
+    put(out, n)
+}
+
 // `e` where the grammar admits level `min` or tighter, parenthesised otherwise.
-pub fn expr_at(out: &mut Buf<u8>, e: &Expr, indent: usize, min: Prec) with Alloc, Panic {
+pub fn expr_at(out: &mut Buf<u8>, e: &Expr, indent: usize, min: Prec) with Alloc, Panic, Binders {
     if prec(e) < min {
         out.push(b'(');
         expr_inner(out, e, indent);
@@ -133,7 +209,7 @@ pub fn expr_at(out: &mut Buf<u8>, e: &Expr, indent: usize, min: Prec) with Alloc
 }
 
 // `e, …` at level `Guard`, without delimiters.
-fn exprs(out: &mut Buf<u8>, es: &Buf<Expr>, indent: usize) with Alloc, Panic {
+fn exprs(out: &mut Buf<u8>, es: &Buf<Expr>, indent: usize) with Alloc, Panic, Binders {
     for i in 0.., e in es {
         comma(out, i);
         expr_at(out, e, indent, Guard);
@@ -141,14 +217,14 @@ fn exprs(out: &mut Buf<u8>, es: &Buf<Expr>, indent: usize) with Alloc, Panic {
 }
 
 // `(e, …)`.
-fn args(out: &mut Buf<u8>, es: &Buf<Expr>, indent: usize) with Alloc, Panic {
+fn args(out: &mut Buf<u8>, es: &Buf<Expr>, indent: usize) with Alloc, Panic, Binders {
     out.push(b'(');
     exprs(out, es, indent);
     out.push(b')')
 }
 
 // `{ f: e, … }`, or `{}`.
-fn field_inits(out: &mut Buf<u8>, fs: &Buf<FieldInit>, indent: usize) with Alloc, Panic {
+fn field_inits(out: &mut Buf<u8>, fs: &Buf<FieldInit>, indent: usize) with Alloc, Panic, Binders {
     if fs.len() == 0 {
         out.extend_from_str("{}");
         return
@@ -167,7 +243,7 @@ fn field_inits(out: &mut Buf<u8>, fs: &Buf<FieldInit>, indent: usize) with Alloc
 fn label(out: &mut Buf<u8>, l: &Option<String>) with Alloc {
     if let Some(l) = l {
         out.push(b'\'');
-        put(out, l);
+        out.extend_from_slice(l.as_bytes());
         out.push(b' ');
     }
 }
@@ -176,18 +252,18 @@ fn label(out: &mut Buf<u8>, l: &Option<String>) with Alloc {
 fn exit_label(out: &mut Buf<u8>, l: &Option<String>) with Alloc {
     if let Some(l) = l {
         out.extend_from_str(" '");
-        put(out, l);
+        out.extend_from_slice(l.as_bytes());
     }
 }
 
 // `head` then `{ … }`.
-fn headed_block(out: &mut Buf<u8>, head: Str, b: &Block, indent: usize) with Alloc, Panic {
+fn headed_block(out: &mut Buf<u8>, head: Str, b: &Block, indent: usize) with Alloc, Panic, Binders {
     out.extend_from_str(head);
     block(out, b, indent)
 }
 
 // `head(e)`.
-fn call_like(out: &mut Buf<u8>, head: Str, e: &Expr, indent: usize) with Alloc, Panic {
+fn call_like(out: &mut Buf<u8>, head: Str, e: &Expr, indent: usize) with Alloc, Panic, Binders {
     out.extend_from_str(head);
     out.push(b'(');
     expr_at(out, e, indent, Guard);
@@ -230,7 +306,7 @@ fn is_exit(e: &Expr) -> Bool {
     }
 }
 
-fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic {
+fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic, Binders {
     match e {
         Expr::Unit => out.extend_from_str("()"),
         Expr::Uninit => out.extend_from_str("uninit"),
@@ -267,20 +343,20 @@ fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic {
         Expr::Var(v) => {
             let upper = 0 < v.byte_len() && is_ascii_uppercase(v.as_bytes()[0]);
             if upper { out.push(b'(') };
-            put(out, v);
+            put_head(out, v, 0);
             if upper { out.push(b')') };
         },
-        Expr::Const(v) => put(out, v),
+        Expr::Const(v) => put_head(out, v, 0),
         Expr::Hole(h, t) => {
             out.push(b'?');
-            put(out, h);
+            out.extend_from_slice(h.as_bytes());
             if let Some(t) = t {
                 out.extend_from_str(": ");
                 ty(out, t);
             };
         },
         Expr::StructLit(s) => {
-            put(out, &s.name);
+            put_head(out, &s.name, b'{');
             type_args(out, &s.targs);
             out.push(b' ');
             field_inits(out, &s.fields, indent);
@@ -307,6 +383,9 @@ fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic {
         Expr::Field(b, f) => {
             expr_at(out, b, indent, Postfix);
             out.push(b'.');
+            if (f.eq_str("name") || f.eq_str("index")) && is_binder(b) {
+                out.extend_from_str("r#")
+            };
             put(out, f);
         },
         Expr::Borrow(m, x) => borrowed_operand(out, x, indent, Prefix, *m),
@@ -329,7 +408,14 @@ fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic {
             expr_at(out, r, indent, Guard);
         },
         Expr::Call(c) => {
-            put(out, &c.callee);
+            let next = if 0 < c.targs.len() {
+                b'<'
+            } else if 0 < c.caps.len() {
+                b'['
+            } else {
+                b'('
+            };
+            put_head(out, &c.callee, next);
             type_args(out, &c.targs);
             cap_args(out, &c.caps, false);
             args(out, &c.args, indent);
@@ -340,7 +426,7 @@ fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic {
             out.push(b']');
         },
         Expr::Perform(f) => {
-            put(out, &f.cap);
+            put_head(out, &f.cap, b'.');
             out.push(b'.');
             put(out, &f.op);
             args(out, &f.args, indent);
@@ -486,18 +572,12 @@ fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic {
         },
         Expr::Return(v) => {
             out.extend_from_str("return");
-            if let Some(v) = v {
-                out.push(b' ');
-                expr_at(out, v, indent, Guard);
-            };
+            if let Some(v) = v { exit_operand(out, v, indent) };
         },
         Expr::Break(l, v) => {
             out.extend_from_str("break");
             exit_label(out, l);
-            if let Some(v) = v {
-                out.push(b' ');
-                expr_at(out, v, indent, Guard);
-            };
+            if let Some(v) = v { exit_operand(out, v, indent) };
         },
         Expr::Continue(l) => {
             out.extend_from_str("continue");
@@ -529,7 +609,9 @@ fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic {
                     out.extend_from_str(".fields()");
                 },
             };
+            bind(&l.var);
             headed_block(out, " ", &l.body, indent);
+            unbind();
         },
         Expr::ReflectField(b, f) => {
             expr_at(out, b, indent, Postfix);
@@ -539,11 +621,11 @@ fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic {
         },
         Expr::Reflect(q) => match q {
             ReflectQuery::Name(b) => {
-                put(out, b);
+                put_head(out, b, b'.');
                 out.extend_from_str(".name");
             },
             ReflectQuery::Index(b) => {
-                put(out, b);
+                put_head(out, b, b'.');
                 out.extend_from_str(".index");
             },
             ReflectQuery::TypeName(t) => {
@@ -552,7 +634,17 @@ fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic {
                 out.extend_from_str(">()");
             },
         },
-        Expr::VariantMatch(m) => variant_match(out, "match ", m, indent),
+        Expr::VariantMatch(m) => {
+            match_head(out, "match ", m, indent);
+            expr_at(out, &*m.then, indent + 1, Assign);
+            if let Some(o) = &m.otherwise {
+                out.push(b',');
+                newline(out, indent + 1);
+                out.extend_from_str("_ => ");
+                expr_at(out, o, indent + 1, Assign)
+            };
+            match_end(out, indent)
+        },
         Expr::VariantLit(v) => {
             out.push(b'[');
             put(out, v);
@@ -580,15 +672,31 @@ fn expr_inner(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic {
             out.extend_from_str(" { [");
             put(out, &l.field);
             out.extend_from_str("]: ");
+            bind(&l.field);
             // The parser makes the field expression a block's tail; a block an edit gave
             // statements prints as a block expression.
             match &l.value.tail {
-                Some(tail) if l.value.stmts.len() == 0 => expr_at(out, tail, indent, Assign),
+                Some(tail) if l.value.stmts.len() == 0 => expr_at(out, tail, indent, Guard),
                 _ => block(out, &l.value, indent),
             };
+            unbind();
             out.extend_from_str(" }");
         },
-        Expr::ReflectMatch(m) => variant_match(out, "comptime match ", m, indent),
+        Expr::ReflectMatch(m) => {
+            match_head(out, "comptime match ", m, indent);
+            bind(&m.variant);
+            expr_at(out, &*m.then, indent + 1, Assign);
+            unbind();
+            match_end(out, indent)
+        },
+    }
+}
+
+// Whether `e` is a `comptime` binder in scope.
+fn is_binder(e: &Expr) -> Bool with Binders {
+    match e {
+        Expr::Var(v) => binds(v),
+        _ => false,
     }
 }
 
@@ -609,7 +717,7 @@ fn else_if(b: &Block) -> Option<&Expr> {
 }
 
 // A closure literal: `move(…) for<r: region>[caps] |params| -> R { … }`.
-fn closure(out: &mut Buf<u8>, c: &Closure, indent: usize) with Alloc, Panic {
+fn closure(out: &mut Buf<u8>, c: &Closure, indent: usize) with Alloc, Panic, Binders {
     if 0 < c.moves.len() {
         out.extend_from_str("move(");
         for i in 0.., m in &c.moves {
@@ -645,9 +753,12 @@ fn closure(out: &mut Buf<u8>, c: &Closure, indent: usize) with Alloc, Panic {
     headed_block(out, " ", &c.body, indent)
 }
 
-// `match &x { [v](b) => then, _ => otherwise }`, or `comptime match &x { [v](b) => arm }`
-// (`ReflectMatch`, which has no `otherwise`).
-fn variant_match(out: &mut Buf<u8>, head: Str, m: &VariantMatch, indent: usize) with Alloc, Panic {
+// `match &x { [v](b) => ` of a reflected `match`, `head` its first words, up to the arm's body.
+fn match_head(out: &mut Buf<u8>, head: Str, m: &VariantMatch, indent: usize) with
+    Alloc,
+    Panic,
+    Binders,
+{
     out.extend_from_str(head);
     borrowed_operand(out, &*m.scrutinee, indent, Prefix, m.mutability);
     out.extend_from_str(" {");
@@ -660,15 +771,12 @@ fn variant_match(out: &mut Buf<u8>, head: Str, m: &VariantMatch, indent: usize) 
         put(out, b);
         out.push(b')');
     };
-    out.extend_from_str(" => ");
-    expr_at(out, &*m.then, indent + 1, Assign);
+    out.extend_from_str(" => ")
+}
+
+// The end of a reflected `match` after its last arm's body.
+fn match_end(out: &mut Buf<u8>, indent: usize) with Alloc {
     out.push(b',');
-    if let Some(o) = &m.otherwise {
-        newline(out, indent + 1);
-        out.extend_from_str("_ => ");
-        expr_at(out, o, indent + 1, Assign);
-        out.push(b',');
-    };
     newline(out, indent);
     out.push(b'}')
 }
@@ -678,19 +786,18 @@ fn variant_match(out: &mut Buf<u8>, head: Str, m: &VariantMatch, indent: usize) 
 fn borrowed_operand(out: &mut Buf<u8>, x: &Expr, indent: usize, min: Prec, m: Mutability) with
     Alloc,
     Panic,
+    Binders,
 {
     out.extend_from_str(mut_prefix(m));
     if let Mutability::Mut = m { return expr_at(out, x, indent, min) };
     let start = out.len();
     expr_at(out, x, indent, min);
-    let text = &out.as_bytes()[start..out.len()];
-    let ident_follows = 3 < text.len() && (is_ascii_alphanumeric(text[3]) || text[3] == b'_');
-    let swallowed = 3 <= text.len() && &text[..3] == b"mut" && !ident_follows;
+    let swallowed = starts_with_word(&out.as_bytes()[start..out.len()], b"mut");
     paren_from(out, start, swallowed)
 }
 
 // `e` at `cmp` level where a block follows (an `if` condition, a `for` or `par` bound).
-fn before_block(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic {
+fn before_block(out: &mut Buf<u8>, e: &Expr, indent: usize) with Alloc, Panic, Binders {
     let start = out.len();
     expr_at(out, e, indent, Cmp);
     let head = ends_in_variant_head(&out.as_bytes()[start..out.len()]);
@@ -708,6 +815,74 @@ fn ends_in_variant_head(text: &[u8]) -> Bool {
     if w == n - 1 || !(is_ascii_alphabetic(text[w]) || text[w] == b'_') { return false };
     if w == 0 || text[w - 1] != b'[' { return false };
     w == 1 || text[w - 2] != b'.'
+}
+
+// Puts in parentheses each name in the item `out` holds from byte `start` on that a comparison
+// has before a `<` which would read as type arguments: `f((a) < b, c > (d))`. The parser's own
+// lookahead decides (`has_expr_type_args`), over the printed text, where a comparison has a space
+// before its `<` and a type list none.
+pub fn separate_comparisons(out: &mut Buf<u8>, start: usize) with Alloc, Panic {
+    if !compares_both_ways(&out.as_bytes()[start..out.len()]) { return };
+    let text: Buf<u8> = Buf::new();
+    text.extend_from_slice(&out.as_bytes()[start..out.len()]);
+    let toks: Buf<Token> = Buf::new();
+    if let Err(_) = lex(text.as_bytes(), &mut toks) { return };
+    let p = Parser::new(text.as_bytes(), &toks[..]);
+    out.truncate(start);
+    let copied = 0usize;
+    for i in 1..toks.len() {
+        let t = toks.get_checked(i);
+        let name = toks.get_checked(i - 1);
+        let end = hi(text.as_bytes(), name);
+        p.pos = i;
+        if p.is_sym(Sym::Lt)
+            && end < t.lo
+            && is_variable(&p, i - 1)
+            && has_expr_type_args(&p, false)
+        {
+            out.extend_from_slice(&text.as_bytes()[copied..name.lo]);
+            out.push(b'(');
+            out.extend_from_slice(&text.as_bytes()[name.lo..end]);
+            out.push(b')');
+            copied = end
+        }
+    };
+    out.extend_from_slice(&text.as_bytes()[copied..text.len()])
+}
+
+// Whether token `i` is a name that may take type arguments: not a field (`x.f`, where `0..a` is a
+// bound), nor an uppercase name, here a `const`'s, since a variable's is printed in parentheses.
+fn is_variable(p: &Parser, i: usize) -> Bool with Panic {
+    let named = match p.toks[i].tok {
+        Ident | RawIdent => !is_ascii_uppercase(p.src[p.toks[i].lo]),
+        _ => false,
+    };
+    named && !(is_dot(p, i, 1) && !is_dot(p, i, 2))
+}
+
+// Whether the token `back` before token `i` is a `.`.
+fn is_dot(p: &Parser, i: usize, back: usize) -> Bool with Panic {
+    if i < back { return false };
+    match p.toks[i - back].tok {
+        Punct(s) => s == Sym::Dot,
+        _ => false,
+    }
+}
+
+// Whether a statement of `text`, printed Core W, holds a `<` comparison and a `>` one after it:
+// only then can the two read as a type list, which no `;` at a line's end is in.
+fn compares_both_ways(text: &[u8]) -> Bool {
+    let less = false;
+    for i in 1..text.len() {
+        let spaced = text[i - 1] == b' ' && byte_at(text, i + 1, b' ');
+        match text[i] {
+            b'<' if spaced => less = true,
+            b'>' if spaced && less => return true,
+            b';' if byte_at(text, i + 1, b'\n') => less = false,
+            _ => (),
+        }
+    };
+    false
 }
 
 // The text `out` holds from byte `start` on put in parentheses when `parens`.

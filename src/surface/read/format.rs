@@ -304,6 +304,8 @@ fn expand<'d, 'a>(l: &'d ListDoc<'a>, ind: usize, lm: ListMode) -> Vec<Cmd<'d, '
                     out.push((ind, M::Break, it));
                 }
             }
+            // Flat, a comma dropped after the last item still has its comment.
+            out.push((ind, M::Flat, &l.trail));
             out.push((ind, M::Break, &l.close));
         }
     }
@@ -1059,6 +1061,28 @@ impl<'a> Fmt<'a> {
         Doc::Cat(vec![lead, group(g)])
     }
 
+    /// An arm's pattern `A | B | C`: flat when it fits, else one alternative per line, each after
+    /// its `|`, at the arm's own level (rustfmt's layout).
+    fn alternatives(&mut self, n: &'a Node) -> Doc<'a> {
+        let els = elements(n);
+        let Some((&first, rest)) = els.split_first() else {
+            return NIL;
+        };
+        if rest.is_empty() {
+            return self.node(n);
+        }
+        let lead = match first_tok(n) {
+            Some((t, _)) => self.leading(t),
+            None => NIL,
+        };
+        let mut g = vec![self.seq(n.kind, &[first])];
+        for alt in rest.chunks(2) {
+            g.push(Doc::Line);
+            g.push(self.seq(n.kind, alt));
+        }
+        Doc::Cat(vec![lead, group(g)])
+    }
+
     /// `n` as written: an interpolated literal is one line (the lexer holds it so), and laying
     /// out its holes could break one.
     fn verbatim(&mut self, n: &'a Node) -> Doc<'a> {
@@ -1148,6 +1172,7 @@ impl<'a> Fmt<'a> {
                         }
                         _ => self.node(n),
                     },
+                    K::Pattern if parent == K::Arm => self.alternatives(n),
                     _ => self.node(n),
                 },
             };
@@ -1452,8 +1477,8 @@ impl<'a> Fmt<'a> {
     }
 
     fn if_parts(&mut self, n: &'a Node, parts: &mut Vec<Doc<'a>>) {
-        for e in elements(n) {
-            if !parts.is_empty() {
+        for (k, e) in elements(n).into_iter().enumerate() {
+            if k > 0 {
                 parts.push(Doc::Space);
             }
             match e {

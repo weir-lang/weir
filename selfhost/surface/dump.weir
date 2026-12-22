@@ -1,0 +1,116 @@
+// The surface reader on one file, for tests/selfhost_fmt.rs, which prints the Rust reader's result
+// the same way: a line for each error, `error <lo> <hi> <message>`; for each token of the lexer,
+// `<kind> <lo> <hi>`; then for each node and token of the tree in preorder, `<depth> <kind> <lo>
+// <hi>`, a token's kind after a `.` and a node's line ending in what `push_queries` says of it.
+//
+//   weir build -O selfhost/surface/dump.weir -o dump && ./dump examples/wc.weir
+//
+// `dump --count <file>` reads the file and prints only its errors and how many rows the tree has:
+// what docs/research/selfhost.md times.
+use std::env::{arg};
+use std::fs::{Blocking, cwd};
+use std::string::{String, eprintln, print, println};
+use std::utf8::{valid_up_to};
+use surface::lex::{Lexed, lex};
+use surface::parse::{parse};
+use surface::token::{Syntax, Tok, Token};
+use surface::tree::{Held, Id, Kind, Tree};
+
+// Prints each error as it is met: `error <lo> <hi> <message>`.
+handler Print for Syntax with Stdout {
+    tail fn error(lo, hi, msg) {
+        println(f"error {lo} {hi} {msg}")
+    }
+}
+
+// Reports nothing: what the lexer finds, the parser has printed.
+handler Quiet for Syntax {
+    tail fn error(_lo, _hi, _msg) {}
+}
+
+// The name of a token's kind as the Rust reader has it: one for all trivia but doc comments.
+fn push_tok(out: &mut String, t: Tok) with Alloc {
+    let name = match t {
+        Space | LineComment | BlockComment => "Trivia",
+        Doc(k) => return out.push_fmt(f"Doc {k:?}"),
+        Ident(_) => "Ident",
+        Kw(_) => "Kw",
+        Tok::Int(None) => "Int",
+        Tok::Int(Some(ty)) => return out.push_fmt(f"Int {ty.name()}"),
+        Char => "Char",
+        Float(None) => "Float",
+        Float(Some(ty)) => return out.push_fmt(f"Float {ty.name()}"),
+        Tok::Str => "Str",
+        ByteStr => "ByteStr",
+        Interp(p) => return out.push_fmt(f"Interp {p:?}"),
+        FmtSpec => "FmtSpec",
+        Label => "Label",
+        Hole => "Hole",
+        Sym(s) => return out.push_fmt(f"Sym {s:?}"),
+        Tok::Error => "Error",
+        Eof => "Eof",
+    };
+    out.push_str(name)
+}
+
+// The rows of the subtree at `i`, `depth` levels down.
+fn push_tree(out: &mut String, tree: &Tree, i: Id, depth: usize) with Alloc, Panic {
+    out.push_fmt(f"{depth} ");
+    match tree.form(i) {
+        Node(k) => out.push_fmt(f"{k:?}"),
+        Leaf(t) => {
+            out.push_str(". ");
+            push_tok(out, t)
+        },
+    };
+    out.push_fmt(f" {tree.lo(i)} {tree.hi(i)}");
+    if let Node(_) = tree.form(i) { push_queries(out, tree, i) };
+    out.push('\n');
+    for c in tree.children(i) { push_tree(out, tree, c, depth + 1) }
+}
+
+// What the tree answers of node `i`: its child nodes, its parts and its doc comment's lines,
+// counted; its first and its last token, each with the node holding it; and which attribute it is.
+fn push_queries(out: &mut String, tree: &Tree, i: Id) with Alloc, Panic {
+    out.push_fmt(f" {tree.nodes(i).count()} {tree.parts(i).count()} {tree.docs(i).count()}");
+    for h in [tree.first(i), tree.last(i)] {
+        if let Some(Held { tok, by }) = h { out.push_fmt(f" {tree.lo(tok)} {by:?}") }
+    };
+    if tree.is(i, Kind::ItemAttr) { if let Some(w) = tree.attr(i) { out.push_fmt(f" {w.text()}") } }
+}
+
+fn main() -> ExitCode with Sys, Env, Alloc, Panic, Stdout, Stderr {
+    let count = if let Some(a) = arg(0) { a.as_bytes() == b"--count" } else { false };
+    let Some(path) = arg(if count { 1 } else { 0 }) else {
+        eprintln(&"usage: dump [--count] <file.weir>");
+        return ExitCode::FAILURE
+    };
+    let read = with Blocking {
+        match cwd() {
+            Ok(d) => d.read_all(path.as_bytes()),
+            Err(e) => Err(e),
+        }
+    };
+    let Ok(src) = read else {
+        eprintln(&"dump: cannot read the file");
+        return ExitCode::FAILURE
+    };
+    if valid_up_to(src.as_bytes()) < src.len() {
+        eprintln(&"dump: the file is not UTF-8");
+        return ExitCode::FAILURE
+    };
+    let tree = with Print { parse(&src) };
+    if count {
+        println(f"{tree.len()} rows");
+        return ExitCode::SUCCESS
+    };
+    let Lexed { toks, .. } = with Quiet { lex(&src) };
+    let out = String::new();
+    for &Token { tok, lo, hi } in &toks {
+        push_tok(&mut out, tok);
+        out.push_fmt(f" {lo} {hi}\n")
+    };
+    push_tree(&mut out, &tree, tree.root(), 0);
+    print(&out);
+    ExitCode::SUCCESS
+}

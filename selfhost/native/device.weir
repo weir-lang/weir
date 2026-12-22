@@ -1,0 +1,105 @@
+// `sys_run[s](op_*(…))`: a device op run to completion by the runtime (`weir_rt_sys_run`,
+// src/native/rt.c), which takes every op's operands in one shape and writes its `Result`; and
+// `sys_try`, which answers `None` where the op would wait.
+use token::{IntTy};
+use native::types::{TyId, Ty, INT, USIZE, UNIT, NEVER};
+use native::index::{Index, Call, Expr, Callee, rows};
+use native::op::{Op, Device};
+use native::lower::{Cx};
+use native::expr::{Out, To, DEAD, expr, deliver};
+use native::value::{arg_id, prelude_ty, room_for, unit, if_some, some};
+use native::mir::{Code, Val, Rep, Rt, Bin, Cast, Test, first, second, load, bin, cast, test};
+use native::refuse::{Refuse};
+
+// What an op answers.
+fn answer(cx: &mut Cx, idx: &Index, d: Device) -> TyId with Alloc, Panic {
+    let ok = match d {
+        Device::ReadAt | Device::WriteAt | Device::Size | Device::List => USIZE,
+        Device::Statat | Device::Fstat | Device::Readlinkat => USIZE,
+        Device::Recv | Device::Send | Device::Sockname => USIZE,
+        Device::Poll => INT,
+        Device::Openat | Device::Cwd | Device::Preopen => cx.types.of(Ty::Fd),
+        Device::Accept | Device::Listen | Device::Connect => cx.types.of(Ty::Fd),
+        Device::Close | Device::Mkdirat | Device::Removeat | Device::Renameat => UNIT,
+        Device::Sync | Device::Symlinkat | Device::Shutdown => UNIT,
+        // A clock alone, and nothing: no `Result`.
+        Device::Now | Device::Realtime => return INT,
+        Device::Timeout | Device::Getrandom => return UNIT,
+    };
+    prelude_ty(cx, idx, b"Result", &[ok, INT])
+}
+
+// An op and the operands the runtime takes: the op's number, the descriptor lent, two buffers and
+// two integers.
+fn operation(cx: &mut Cx, idx: &Index, c: Call) -> Option<(Device, [Val; 8])> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let Expr::Call(op) = idx.expr(arg_id(idx, c, 0)) else {
+        cx.refuse(idx, "`sys_run` of no device op, in", cx.here.unit)
+    };
+    let op = rows(&idx.calls, op)[0];
+    let Callee::Op(Op::Device(d)) = op.callee else {
+        cx.refuse(idx, "a device op, in", cx.here.unit)
+    };
+    // Buffers and integers come in the order written.
+    let z = Val::Bits(0);
+    let all = [Val::Bits(d.code()), Val::Null, Val::Null, z, Val::Null, z, z, z];
+    let (b, n) = (2usize, 6usize);
+    let ip = z;
+    for e in rows(&idx.args, op.args) {
+        let o = expr(cx, idx, *e, None, To::Value);
+        if o.ty == NEVER || !live() { return None };
+        match cx.types.get(o.ty) {
+            // The one borrow that is no view is the descriptor's.
+            Ty::Borrow(_, t) if t == cx.types.of(Ty::Fd) => all[1] = o.val,
+            Ty::Borrow(_, _) => {
+                all[b] = first(o.val);
+                all[b + 1] = second(o.val);
+                b += 2
+            },
+            // A socket address is one integer, its `u32` address above its `u16` port.
+            Ty::Fixed(IntTy::U32) => {
+                let wide = cast(Cast::ExtU, Rep::I32, Rep::I64, o.val);
+                ip = bin(Bin::Mul, Rep::I64, wide, Val::Bits(0x1_0000))
+            },
+            Ty::Fixed(IntTy::U16) => {
+                let port = cast(Cast::ExtU, Rep::I16, Rep::I64, o.val);
+                all[n] = bin(Bin::Add, Rep::I64, ip, port);
+                n += 1
+            },
+            _ => {
+                all[n] = o.val;
+                n += 1
+            },
+        }
+    };
+    Some((d, all))
+}
+
+pub fn sys_run(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Out with Alloc, Panic, Code, Refuse {
+    let (d, [op, fd, b, n, b2, n2, x, y]) = operation(cx, idx, c) ?? return DEAD;
+    let t = answer(cx, idx, d);
+    if t == UNIT {
+        runtime(Rt::SysRun, &[op, fd, b, n, b2, n2, x, y, Val::Null], None);
+        return unit(cx, idx, to)
+    };
+    let at = if t == INT { Val::Slot(slot(8, 8)) } else { room_for(cx, idx, t, to) };
+    runtime(Rt::SysRun, &[op, fd, b, n, b2, n2, x, y, at], None);
+    if t != INT { return Out { ty: t, val: at } };
+    let v = load(Rep::I64, at, 8);
+    deliver(cx, idx, t, v, to)
+}
+
+pub fn sys_try(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Out with Alloc, Panic, Code, Refuse {
+    let (d, [op, fd, b, n, b2, n2, x, y]) = operation(cx, idx, c) ?? return DEAD;
+    let t = answer(cx, idx, d);
+    let at = cx.room(idx, t);
+    let done = reg();
+    runtime(Rt::SysTry, &[op, fd, b, n, b2, n2, x, y, at], Some(done));
+    let ok = test(Test::Ne, Rep::I8, Val::Reg(done), Val::Bits(0));
+    let s = if_some(cx, idx, t, ok, to);
+    some(cx, idx, s, at)
+}

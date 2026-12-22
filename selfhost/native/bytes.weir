@@ -1,0 +1,315 @@
+// Views, texts, words read from bytes, and inline arrays.
+//
+// A view is an address and a count, a `Str` the address of its bytes, its length before them. A
+// check without a `Panic` was proved and is not written.
+use native::types::{TyId, Ty, Access, U8, USIZE, BYTES, BOOL};
+use native::index::{Index, Call, ExprId, Expr};
+use native::op::{View, Array, Word};
+use native::lower::{Cx};
+use native::drop::{align_gap};
+use native::expr::{Out, To, DEAD, deliver, read_at};
+use native::root::{str_len};
+use native::value::{arg, arg_id, view_arg, type_arg, panic_of, trap_if, trap_bounds, if_some, some};
+use native::value::{store, room_for, unit, count_to, next_turn};
+use native::mir::{Code, Val, Rep, Bin, Un, Test, Inst as Do, load, within, bin, un, test};
+use native::mir::{pair};
+use native::refuse::{Refuse};
+
+fn above(a: Val, b: Val) -> Val with Code {
+    test(Test::LtU, Rep::I64, b, a)
+}
+
+fn byte(p: Val, i: Val) -> Val with Code {
+    load(Rep::I8, within(p, i, 1), 1)
+}
+
+// Operand `i` of type `t`.
+fn typed(cx: &mut Cx, idx: &Index, c: Call, i: usize, t: TyId) -> Option<Val> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    Some(arg(cx, idx, c, i, Some(t))?.val)
+}
+
+pub fn view(cx: &mut Cx, idx: &Index, o: View, c: Call, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    view_op(cx, idx, o, c, to) ?? DEAD
+}
+
+fn view_op(cx: &mut Cx, idx: &Index, o: View, c: Call, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let p = panic_of(cx, idx, c);
+    let (at, n) = match o {
+        View::StrLen | View::StrByte | View::StrBytes => {
+            let s = arg(cx, idx, c, 0, None)?.val;
+            (s, str_len(s))
+        },
+        _ => view_arg(cx, idx, c, 0)?,
+    };
+    Some(match o {
+        View::Len | View::StrLen => deliver(cx, idx, USIZE, n, to),
+        View::StrBytes => {
+            let v = pair(at, n);
+            deliver(cx, idx, BYTES, v, to)
+        },
+        View::At | View::StrByte => {
+            let i = typed(cx, idx, c, 1, USIZE)?;
+            trap_bounds(cx, idx, p, i, n);
+            let v = byte(at, i);
+            deliver(cx, idx, U8, v, to)
+        },
+        View::Set => {
+            let i = typed(cx, idx, c, 1, USIZE)?;
+            let v = typed(cx, idx, c, 2, U8)?;
+            trap_bounds(cx, idx, p, i, n);
+            put(Do::Store(Rep::I8, v, within(at, i, 1), 1));
+            unit(cx, idx, to)
+        },
+        View::Get => {
+            let i = typed(cx, idx, c, 1, USIZE)?;
+            let s = if_some(cx, idx, U8, above(n, i), to);
+            let v = byte(at, i);
+            some(cx, idx, s, v)
+        },
+        View::Put => {
+            let i = typed(cx, idx, c, 1, USIZE)?;
+            let v = typed(cx, idx, c, 2, U8)?;
+            // Its answer is the bounds test itself; only the store is conditional.
+            let ok = above(n, i);
+            let (then, done) = (label(), label());
+            put(Do::Branch(ok, then, done));
+            put(Do::Label(then));
+            put(Do::Store(Rep::I8, v, within(at, i, 1), 1));
+            put(Do::Jump(done));
+            put(Do::Label(done));
+            deliver(cx, idx, BOOL, ok, to)
+        },
+        View::Slice | View::SliceMut => {
+            let lo = typed(cx, idx, c, 1, USIZE)?;
+            let hi = typed(cx, idx, c, 2, USIZE)?;
+            trap_if(cx, idx, p, above(lo, hi), "slice out of bounds");
+            trap_if(cx, idx, p, above(hi, n), "slice out of bounds");
+            let start = within(at, lo, 1);
+            let v = pair(start, bin(Bin::Sub, Rep::I64, hi, lo));
+            let ty = match o {
+                View::SliceMut => {
+                    let s = cx.types.of(Ty::Slice(U8));
+                    cx.types.of(Ty::Borrow(Access::Mut, s))
+                },
+                _ => BYTES,
+            };
+            deliver(cx, idx, ty, v, to)
+        },
+        View::PutStr | View::PutBytes => {
+            let i = typed(cx, idx, c, 1, USIZE)?;
+            let (from, k) = match o {
+                View::PutStr => {
+                    let s = arg(cx, idx, c, 2, None)?.val;
+                    (s, str_len(s))
+                },
+                _ => view_arg(cx, idx, c, 2)?,
+            };
+            trap_if(cx, idx, p, above(i, n), "put does not fit");
+            trap_if(cx, idx, p, above(k, bin(Bin::Sub, Rep::I64, n, i)), "put does not fit");
+            put(Do::Move(within(at, i, 1), from, k));
+            let end = bin(Bin::Add, Rep::I64, i, k);
+            deliver(cx, idx, USIZE, end, to)
+        },
+        View::Copy => {
+            let (from, k) = view_arg(cx, idx, c, 1)?;
+            let bad = test(Test::Ne, Rep::I64, k, n);
+            trap_if(cx, idx, p, bad, "copy between views of different lengths");
+            put(Do::Move(at, from, k));
+            unit(cx, idx, to)
+        },
+        View::AlignOffset => {
+            let a = typed(cx, idx, c, 1, USIZE)?;
+            let gap = align_gap(at, a);
+            deliver(cx, idx, USIZE, gap, to)
+        },
+    })
+}
+
+pub fn word(cx: &mut Cx, idx: &Index, o: Word, c: Call, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    word_op(cx, idx, o, c, to) ?? DEAD
+}
+
+fn word_op(cx: &mut Cx, idx: &Index, o: Word, c: Call, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let (big, stores, on_str) = match o {
+        Word::LoadLe => (false, false, false),
+        Word::LoadBe => (true, false, false),
+        Word::StoreLe => (false, true, false),
+        Word::StoreBe => (true, true, false),
+        Word::StrLoadLe => (false, false, true),
+        Word::StrLoadBe => (true, false, true),
+    };
+    let named = if c.types.is_some() { Some(type_arg(cx, idx, c, 0)) } else { None };
+    let p = panic_of(cx, idx, c);
+    let (at, n) = if on_str {
+        let s = arg(cx, idx, c, 0, None)?.val;
+        (s, str_len(s))
+    } else {
+        view_arg(cx, idx, c, 0)?
+    };
+    let i = typed(cx, idx, c, 1, USIZE)?;
+    let stored = if stores { Some(arg(cx, idx, c, 2, named)?) } else { None };
+    let t = match stored {
+        Some(v) => v.ty,
+        None => named.expect("a load names its type"),
+    };
+    let l = cx.layout(idx, t);
+    trap_if(cx, idx, p, above(i, n), "window out of bounds");
+    let room = bin(Bin::Sub, Rep::I64, n, i);
+    trap_if(cx, idx, p, above(Val::Bits(l.size), room), "window out of bounds");
+    let q = within(at, i, 1);
+    let lane = match cx.types.get(t) {
+        Ty::Simd(_, e) => cx.layout(idx, e).size,
+        _ => l.size,
+    };
+    // The target is little-endian, and one byte has no order.
+    let swap = big && 1 < lane;
+    match stored {
+        Some(v) => {
+            let v = if swap { un(Un::SwapBytes, l.rep, v.val) } else { v.val };
+            put(Do::Store(l.rep, v, q, 1));
+            Some(unit(cx, idx, to))
+        },
+        None => {
+            let v = load(l.rep, q, 1);
+            let v = if swap { un(Un::SwapBytes, l.rep, v) } else { v };
+            Some(deliver(cx, idx, t, v, to))
+        },
+    }
+}
+
+pub fn array(cx: &mut Cx, idx: &Index, o: Array, c: Call, want: Option<TyId>, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let r = match o {
+        Array::Repeat => repeat(cx, idx, c, want, to),
+        _ => array_op(cx, idx, o, c, to),
+    };
+    r ?? DEAD
+}
+
+// The number a length operand is: a literal, a `const` that is one, or wrapping arithmetic on them.
+pub fn constant_of(cx: &Cx, idx: &Index, e: ExprId) -> u64 with Alloc, Panic, Refuse {
+    match idx.expr(e) {
+        Expr::Int(n, _) => n,
+        Expr::Const(k) => match idx.constant(k).value.block.tail {
+            Some(e) => constant_of(cx, idx, e),
+            None => cx.refuse(idx, "a computed length,", idx.constant(k).name),
+        },
+        Expr::Wrapping(o, a, b) => {
+            let (a, b) = (constant_of(cx, idx, a), constant_of(cx, idx, b));
+            match o {
+                Wrapping::Add => a +% b,
+                Wrapping::Sub => a -% b,
+                Wrapping::Mul => a *% b,
+            }
+        },
+        _ => cx.refuse(idx, "a computed length, in", cx.here.unit),
+    }
+}
+
+// `array_repeat(x, n)`.
+fn repeat(cx: &mut Cx, idx: &Index, c: Call, want: Option<TyId>, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let elem = match want {
+        Some(t) => match cx.types.get(t) {
+            Ty::Array(_, u) => Some(u),
+            _ => None,
+        },
+        None => None,
+    };
+    let x = arg(cx, idx, c, 0, elem)?;
+    let n = constant_of(cx, idx, arg_id(idx, c, 1));
+    let t = cx.types.of(Ty::Array(n, x.ty));
+    let at = room_for(cx, idx, t, to);
+    let l = cx.layout(idx, x.ty);
+    match x.val {
+        // One `memset`, which needs no loop pass to be fast.
+        Val::Bits(0) => put(Do::Fill(at, Val::Bits(0), Val::Bits(n *% l.size))),
+        v => {
+            let turn = count_to(Val::Bits(n));
+            store(cx, idx, x.ty, v, within(at, turn.at, l.size));
+            next_turn(turn)
+        },
+    };
+    Some(Out { ty: t, val: at })
+}
+
+fn array_op(cx: &mut Cx, idx: &Index, o: Array, c: Call, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let p = panic_of(cx, idx, c);
+    let a = arg(cx, idx, c, 0, None)?;
+    let of = cx.types.pointee(a.ty).expect("an array built-in takes a borrow");
+    let Ty::Array(n, t) = cx.types.get(of) else { Panic.panic("an array built-in takes an array") };
+    let access = match o {
+        Array::Mut | Array::ViewMut => Access::Mut,
+        _ => Access::Shared,
+    };
+    match o {
+        Array::View | Array::ViewMut => {
+            let s = cx.types.of(Ty::Slice(t));
+            let ty = cx.types.of(Ty::Borrow(access, s));
+            let v = pair(a.val, Val::Bits(n));
+            return Some(deliver(cx, idx, ty, v, to))
+        },
+        _ => (),
+    };
+    let i = typed(cx, idx, c, 1, USIZE)?;
+    let next = match o {
+        Array::Replace => Some(typed(cx, idx, c, 2, t)?),
+        _ => None,
+    };
+    trap_bounds(cx, idx, p, i, Val::Bits(n));
+    // Past the check no literal index is outside the array, though the code says one is.
+    let i = match i {
+        Val::Bits(k) if n <= k => Val::Bits(0),
+        _ => i,
+    };
+    let q = within(a.val, i, cx.layout(idx, t).size);
+    Some(match o {
+        Array::Ref | Array::Mut => {
+            let ty = cx.types.of(Ty::Borrow(access, t));
+            deliver(cx, idx, ty, q, to)
+        },
+        _ => {
+            let old = read_at(cx, idx, t, q, to);
+            if let Some(v) = next { store(cx, idx, t, v, q) };
+            old
+        },
+    })
+}

@@ -48,7 +48,7 @@ impl fmt::Display for BoundDecl {
             f.write_str("{")?;
             for (i, (op, k)) in self.kinds.iter().enumerate() {
                 let comma = if i > 0 { ", " } else { "" };
-                write!(f, "{comma}{op}: {k}")?;
+                emit!(f; comma, Name::plain(op), ": ", k)?;
             }
             f.write_str("}")?;
             sep = " ";
@@ -60,11 +60,11 @@ impl fmt::Display for BoundDecl {
             sep = " ";
         }
         if let Some(row) = &self.row {
-            write!(f, "{sep}row {{{}}}", Commas(row))?;
+            emit!(f; sep, "row {", Commas(row), "}")?;
             sep = " ";
         }
         if !self.inside.is_empty() {
-            write!(f, "{sep}inside({})", Commas(&self.inside))?;
+            emit!(f; sep, "inside(", Commas(&self.inside), ")")?;
         }
         Ok(())
     }
@@ -87,11 +87,11 @@ pub enum BoundRowAtom {
 impl fmt::Display for BoundRowAtom {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            BoundRowAtom::Name(n) => f.write_str(n),
+            BoundRowAtom::Name(n) => Name::bound(n).fmt(f),
             BoundRowAtom::Rest { except, ground } => {
                 match except {
                     None => f.write_str("names any")?,
-                    Some(es) => write!(f, "names except {{{}}}", es.join(", "))?,
+                    Some(es) => emit!(f; "names except {", Names(es), "}")?,
                 }
                 if let Some(g) = ground {
                     let except = if g.except { "except " } else { "" };
@@ -127,10 +127,10 @@ impl Inside {
 
 impl fmt::Display for Inside {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Inside::Name(n) => n,
-            Inside::Captures => Inside::CAPTURES,
-        })
+        match self {
+            Inside::Name(n) => Name::beside(n, &[Inside::CAPTURES]).fmt(f),
+            Inside::Captures => f.write_str(Inside::CAPTURES),
+        }
     }
 }
 
@@ -452,7 +452,7 @@ impl fmt::Display for BoundExpr {
 impl fmt::Display for BoundTerm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (names, ground, edges) = match self {
-            BoundTerm::Named(n) => return f.write_str(n),
+            BoundTerm::Named(n) => return Name::bound(n).fmt(f),
             BoundTerm::Parts {
                 names,
                 ground,
@@ -467,11 +467,11 @@ impl fmt::Display for BoundTerm {
                 sep = " ";
             }
             Some(BoundNames::Only(es)) => {
-                write!(f, "names only {{{}}}", es.join(", "))?;
+                emit!(f; "names only {", Names(es), "}")?;
                 sep = " ";
             }
             Some(BoundNames::Except(es)) => {
-                write!(f, "names except {{{}}}", es.join(", "))?;
+                emit!(f; "names except {", Names(es), "}")?;
                 sep = " ";
             }
         }

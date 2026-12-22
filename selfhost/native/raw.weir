@@ -1,0 +1,373 @@
+// The raw-pointer built-ins `Buf`, `String` and `HashMap` are made of, storage blocks and layouts.
+//
+// A `Ptr[r] T` is an address of `T` slots a stride of `T`'s size apart. The checker trusted each
+// `unsafe` use, so nothing here is tested.
+use native::types::{TyId, Ty, Region, Access, UNIT, U8, U32, USIZE, BOOL, CHAR};
+use native::index::{Index, Call, Expr, ExprId, rows};
+use native::op::{Raw};
+use native::lower::{Cx, Bound};
+use native::insts::{Cap};
+use native::layout::{Layout};
+use native::drop::{allocate, release, destroy_at, align_gap};
+use native::expr::{Out, To, DEAD, deliver, place, read_at, through};
+use native::bytes::{constant_of};
+use native::tracked::{track};
+use native::value::{arg, arg_id, type_arg, given, store, room_for, unit, prelude_ty, perform};
+use native::mir::{Code, Val, Rep, Rt, Bin, Cast, Test, Trap, Label, Inst as Do};
+use native::mir::{load, cast, past, offset, bin, test, pair, first, select};
+use native::refuse::{Refuse};
+
+const REPLACED: Str = "an allocator's `resize` replaced the block it was lent";
+
+// A raw pointer operand: its address, its type and the type it points at.
+struct Pointer: forget copy {
+    at: Val,
+    ty: TyId,
+    to: TyId,
+}
+
+fn pointer(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Option<Pointer> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let p = arg(cx, idx, c, i, None)?;
+    let to = cx.types.pointee(p.ty).expect("a raw-pointer built-in takes a pointer");
+    Some(Pointer { at: p.val, ty: p.ty, to })
+}
+
+fn count(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Option<Val> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    Some(arg(cx, idx, c, i, Some(USIZE))?.val)
+}
+
+// The bytes `n` values of `size` bytes take.
+fn scale(n: Val, size: u64) -> Val with Code {
+    if size == 1 { return n };
+    bin(Bin::Mul, Rep::I64, n, Val::Bits(size))
+}
+
+// The address `p`, and its bits below `align`.
+fn tagged(p: Val, align: u64) -> (Val, Val) with Panic, Code {
+    let a = cast(Cast::PtrToInt, Rep::Ptr, Rep::I64, p);
+    (a, bin(Bin::And, Rep::I64, a, Val::Bits(align - 1)))
+}
+
+// The alignment of a block of `T` slots: `T`'s, or operand `i`, a literal, where that is larger.
+fn aligned(cx: &Cx, idx: &Index, c: Call, i: usize, own: u64) -> u64 with Alloc, Panic, Refuse {
+    let es: &[ExprId] = rows(&idx.args, c.args);
+    if es.len() <= i { return own };
+    let n = constant_of(cx, idx, es[i]);
+    if own < n { n } else { own }
+}
+
+// The region a pointer made of an address names: the one wanted, else the one around.
+fn region_of(cx: &Cx, want: Option<TyId>) -> Region with Panic {
+    if let Some(t) = want { if let Ty::Ptr(r, _) = cx.types.get(t) { return r } };
+    cx.around()
+}
+
+pub fn raw(cx: &mut Cx, idx: &Index, o: Raw, c: Call, want: Option<TyId>, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    raw_op(cx, idx, o, c, want, to) ?? DEAD
+}
+
+fn raw_op(cx: &mut Cx, idx: &Index, o: Raw, c: Call, want: Option<TyId>, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let caps = given(cx, idx, c);
+    Some(match o {
+        Raw::AllocRaw => {
+            let t = type_arg(cx, idx, c, 0);
+            let n = count(cx, idx, c, 0)?;
+            let l = cx.layout(idx, t);
+            let align = aligned(cx, idx, c, 1, l.align);
+            let p = allocate(cx, idx, caps[0], scale(n, l.size), align);
+            let ty = cx.types.of(Ty::Ptr(caps[0].region, t));
+            deliver(cx, idx, ty, p, to)
+        },
+        Raw::ReallocRaw | Raw::ResizeRaw => {
+            let p = pointer(cx, idx, c, 0)?;
+            let n = count(cx, idx, c, 1)?;
+            let m = count(cx, idx, c, 2)?;
+            let l = cx.layout(idx, p.to);
+            let align = aligned(cx, idx, c, 3, l.align);
+            let (old, next) = (scale(n, l.size), scale(m, l.size));
+            match o {
+                Raw::ResizeRaw => {
+                    let ok = resized(cx, idx, caps[0], p.at, old, next, align);
+                    deliver(cx, idx, BOOL, ok, to)
+                },
+                _ => {
+                    let q = moved(cx, idx, caps[0], p.at, old, next, align);
+                    deliver(cx, idx, p.ty, q, to)
+                },
+            }
+        },
+        Raw::FreeRaw => {
+            let p = pointer(cx, idx, c, 0)?;
+            let n = count(cx, idx, c, 1)?;
+            let size = scale(n, cx.layout(idx, p.to).size);
+            release(cx, idx, caps[0], p.at, size);
+            unit(cx, idx, to)
+        },
+        Raw::DestroyRaw => {
+            let p = pointer(cx, idx, c, 0)?;
+            destroy_at(cx, idx, p.to, p.at, &caps[..]);
+            unit(cx, idx, to)
+        },
+        Raw::PtrOffset => {
+            let p = pointer(cx, idx, c, 0)?;
+            let i = count(cx, idx, c, 1)?;
+            let q = offset(p.at, i, cx.layout(idx, p.to).size);
+            deliver(cx, idx, p.ty, q, to)
+        },
+        Raw::PtrRead => {
+            let p = pointer(cx, idx, c, 0)?;
+            read_at(cx, idx, p.to, p.at, to)
+        },
+        Raw::PtrWrite => {
+            let p = pointer(cx, idx, c, 0)?;
+            let v = arg(cx, idx, c, 1, Some(p.to))?;
+            store(cx, idx, p.to, v.val, p.at);
+            unit(cx, idx, to)
+        },
+        Raw::PtrRef | Raw::PtrMut => {
+            let p = pointer(cx, idx, c, 0)?;
+            let a = match o {
+                Raw::PtrMut => Access::Mut,
+                _ => Access::Shared,
+            };
+            let ty = cx.types.of(Ty::Borrow(a, p.to));
+            deliver(cx, idx, ty, p.at, to)
+        },
+        Raw::PtrCopy | Raw::PtrMove => {
+            let from = pointer(cx, idx, c, 0)?;
+            let into = pointer(cx, idx, c, 1)?;
+            let n = count(cx, idx, c, 2)?;
+            let bytes = scale(n, cx.layout(idx, from.to).size);
+            match o {
+                Raw::PtrCopy => put(Do::Copy(into.at, from.at, bytes)),
+                _ => put(Do::Move(into.at, from.at, bytes)),
+            };
+            unit(cx, idx, to)
+        },
+        Raw::PtrSlice | Raw::PtrSliceMut => {
+            let p = pointer(cx, idx, c, 0)?;
+            let n = count(cx, idx, c, 1)?;
+            let a = match o {
+                Raw::PtrSliceMut => Access::Mut,
+                _ => Access::Shared,
+            };
+            let s = cx.types.of(Ty::Slice(p.to));
+            let ty = cx.types.of(Ty::Borrow(a, s));
+            let v = pair(p.at, n);
+            deliver(cx, idx, ty, v, to)
+        },
+        Raw::SlicePtr => {
+            let v = arg(cx, idx, c, 0, None)?;
+            let t = cx.types.view_of(v.ty).expect("`slice_ptr` takes a view");
+            let ty = cx.types.of(Ty::Ptr(region_of(cx, want), t));
+            deliver(cx, idx, ty, first(v.val), to)
+        },
+        Raw::BytesStorage => {
+            let v = arg(cx, idx, c, 0, None)?;
+            let p = if cx.types.view_of(v.ty).is_some() { first(v.val) } else { v.val };
+            let ty = cx.types.of(Ty::Ptr(region_of(cx, None), U8));
+            deliver(cx, idx, ty, p, to)
+        },
+        Raw::PtrNull => {
+            let t = type_arg(cx, idx, c, 0);
+            let ty = cx.types.of(Ty::Ptr(region_of(cx, want), t));
+            deliver(cx, idx, ty, Val::Null, to)
+        },
+        Raw::PtrIsNull => {
+            let p = pointer(cx, idx, c, 0)?;
+            let (a, tag) = tagged(p.at, cx.layout(idx, p.to).align);
+            let v = test(Test::Eq, Rep::I64, a, tag);
+            deliver(cx, idx, BOOL, v, to)
+        },
+        // The address with its low bits, which the alignment leaves zero, replaced.
+        Raw::PtrTag => {
+            let p = pointer(cx, idx, c, 0)?;
+            let t = count(cx, idx, c, 1)?;
+            let (_, old) = tagged(p.at, cx.layout(idx, p.to).align);
+            let q = offset(p.at, bin(Bin::Sub, Rep::I64, t, old), 1);
+            deliver(cx, idx, p.ty, q, to)
+        },
+        Raw::PtrTagOf => {
+            let p = pointer(cx, idx, c, 0)?;
+            let (_, tag) = tagged(p.at, cx.layout(idx, p.to).align);
+            deliver(cx, idx, USIZE, tag, to)
+        },
+        Raw::PtrFromAddr => {
+            let t = type_arg(cx, idx, c, 0);
+            let a = count(cx, idx, c, 0)?;
+            let ty = cx.types.of(Ty::Ptr(Region::Elsewhere, t));
+            let p = offset(Val::Null, a, 1);
+            deliver(cx, idx, ty, p, to)
+        },
+        // The owner is the place named, never a copy of it.
+        Raw::AllocRef | Raw::LeakRef => {
+            let a = place(cx, idx, arg_id(idx, c, 0));
+            let a = through(cx, a);
+            let e = arg_id(idx, c, 1);
+            if let Expr::Make(_) = idx.expr(e) { cx.here.placed = Some(Region::Arena) };
+            let inner = match want {
+                Some(t) => cx.types.pointee(t),
+                None => None,
+            };
+            let v = arg(cx, idx, c, 1, inner)?;
+            let l = cx.layout(idx, v.ty);
+            let r = reg();
+            runtime(Rt::ArenaAlloc, &[a.val, Val::Bits(l.size), Val::Bits(l.align)], Some(r));
+            store(cx, idx, v.ty, v.val, Val::Reg(r));
+            match (o, cx.types.get(a.ty)) {
+                (Raw::AllocRef, Ty::Tracked(_)) => {
+                    track(cx, idx, Rt::TrackedRegister, a, v.ty, Val::Reg(r))
+                },
+                (_, _) => (),
+            };
+            let ty = cx.types.of(Ty::InRegion(Region::Arena, v.ty));
+            deliver(cx, idx, ty, Val::Reg(r), to)
+        },
+        Raw::PtrAlignOffset => {
+            let p = pointer(cx, idx, c, 0)?;
+            let a = count(cx, idx, c, 1)?;
+            let v = align_gap(p.at, a);
+            deliver(cx, idx, USIZE, v, to)
+        },
+        // A `Mem` is its block's address and size.
+        Raw::MemPtr | Raw::MemIntoPtr => {
+            let m = arg(cx, idx, c, 0, None)?;
+            let t = cx.types.pointee(m.ty) ?? m.ty;
+            let Ty::Mem(r) = cx.types.get(t) else { Panic.panic("a block built-in takes a `Mem`") };
+            let ty = cx.types.of(Ty::Ptr(r, U8));
+            let p = load(Rep::Ptr, m.val, 8);
+            deliver(cx, idx, ty, p, to)
+        },
+        Raw::MemFromPtr => {
+            let p = pointer(cx, idx, c, 0)?;
+            let n = count(cx, idx, c, 1)?;
+            let Ty::Ptr(r, _) = cx.types.get(p.ty) else {
+                Panic.panic("`mem_from_ptr` takes a `Ptr`")
+            };
+            let ty = cx.types.of(Ty::Mem(r));
+            let at = room_for(cx, idx, ty, to);
+            put(Do::Store(Rep::Ptr, p.at, at, 8));
+            put(Do::Store(Rep::I64, n, past(at, 8), 8));
+            Out { ty, val: at }
+        },
+        Raw::LayoutOf | Raw::LayoutArray | Raw::LayoutNew => {
+            let (size, align) = match o {
+                Raw::LayoutNew => (count(cx, idx, c, 0)?, count(cx, idx, c, 1)?),
+                _ => {
+                    let t = type_arg(cx, idx, c, 0);
+                    let l = cx.layout(idx, t);
+                    let size = match o {
+                        Raw::LayoutOf => Val::Bits(l.size),
+                        _ => {
+                            let n = count(cx, idx, c, 0)?;
+                            // Saturated, so an array too large fails to be allocated.
+                            let (v, bad) = (reg(), reg());
+                            put(Do::Trap(v, bad, Trap::MulU, Rep::I64, n, Val::Bits(l.size)));
+                            select(Rep::I64, Val::Reg(bad), Val::Bits(u64::MAX), Val::Reg(v))
+                        },
+                    };
+                    (size, Val::Bits(l.align))
+                },
+            };
+            let ty = prelude_ty(cx, idx, b"Layout", &[UNIT; 0]);
+            let at = room_for(cx, idx, ty, to);
+            put(Do::Store(Rep::I64, size, at, 8));
+            put(Do::Store(Rep::I64, align, past(at, 8), 8));
+            Out { ty, val: at }
+        },
+        Raw::SizeOf => {
+            let t = type_arg(cx, idx, c, 0);
+            let l: Layout = cx.layout(idx, t);
+            deliver(cx, idx, USIZE, Val::Bits(l.size), to)
+        },
+        Raw::AlignOf => {
+            let t = type_arg(cx, idx, c, 0);
+            let l: Layout = cx.layout(idx, t);
+            deliver(cx, idx, USIZE, Val::Bits(l.align), to)
+        },
+        Raw::CharFromU32 => {
+            let v = arg(cx, idx, c, 0, Some(U32))?.val;
+            deliver(cx, idx, CHAR, v, to)
+        },
+    })
+}
+
+// Whether `c.resize` made the `old` bytes at `p` `next` where they stand.
+fn resized(cx: &mut Cx, idx: &Index, c: Bound, p: Val, old: Val, next: Val, align: u64) -> Val with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    match c.cap {
+        Cap::Arena => {
+            let r = reg();
+            runtime(Rt::ArenaResize, &[c.word, p, old, next], Some(r));
+            test(Test::Ne, Rep::I8, Val::Reg(r), Val::Bits(0))
+        },
+        // The heap leaves the block as it is.
+        Cap::Root(_) => test(Test::LeU, Rep::I64, next, old),
+        Cap::Handler(_) => {
+            let (m, l) = (Val::Slot(slot(16, 8)), Val::Slot(slot(16, 8)));
+            put(Do::Store(Rep::Ptr, p, m, 8));
+            put(Do::Store(Rep::I64, old, past(m, 8), 8));
+            put(Do::Store(Rep::I64, next, l, 8));
+            put(Do::Store(Rep::I64, Val::Bits(align), past(l, 8), 8));
+            perform(cx, idx, c, b"resize", &[m, l]);
+            let (kept, replaced) = (label(), label());
+            put(Do::Branch(test(Test::Eq, Rep::Ptr, load(Rep::Ptr, m, 8), p), kept, replaced));
+            put(Do::Label(replaced));
+            runtime(Rt::Halt, &[Val::Text(text(REPLACED.as_bytes()))], None);
+            put(Do::Unreachable);
+            put(Do::Label(kept));
+            test(Test::LeU, Rep::I64, next, load(Rep::I64, past(m, 8), 8))
+        },
+    }
+}
+
+// Where the `old` bytes at `p` are once they are `next`: in place where `c` grows them, else in a
+// block of their own they are copied to.
+fn moved(cx: &mut Cx, idx: &Index, c: Bound, p: Val, old: Val, next: Val, align: u64) -> Val with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    if let Cap::Root(_) = c.cap {
+        let r = reg();
+        runtime(Rt::HeapRealloc, &[p, old, next, Val::Bits(align)], Some(r));
+        return Val::Reg(r)
+    };
+    let out = Val::Slot(slot(8, 8));
+    let (fresh, done): (Label, Label) = (label(), label());
+    put(Do::Store(Rep::Ptr, p, out, 8));
+    put(Do::Branch(resized(cx, idx, c, p, old, next, align), done, fresh));
+    put(Do::Label(fresh));
+    let q = allocate(cx, idx, c, next, align);
+    put(Do::Copy(q, p, select(Rep::I64, test(Test::LtU, Rep::I64, next, old), next, old)));
+    release(cx, idx, c, p, old);
+    put(Do::Store(Rep::Ptr, q, out, 8));
+    put(Do::Jump(done));
+    put(Do::Label(done));
+    load(Rep::Ptr, out, 8)
+}

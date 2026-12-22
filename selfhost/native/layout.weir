@@ -1,0 +1,267 @@
+// Sizes, alignments and field offsets, as src/layout.rs computes them: the runtime writes Weir
+// `Result`s in place, and an allocation's request is the same bytes on both backends.
+//
+// A type's layout is computed once and kept by its number; one of a type that holds itself is
+// never asked while it is being computed, since only an indirection may close such a cycle.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use token::{IntTy, FloatTy};
+use native::types::{Types, TyId, Ty, DataId, Region, Beyond, Env};
+use native::intern::{List};
+use native::index::{Index};
+use native::mir::{Rep};
+use native::refuse::{Refuse, refuse, refuse_name};
+
+pub struct Layout: forget copy {
+    pub size: u64,
+    pub align: u64,
+    pub rep: Rep,
+    // Whether it holds an arena by value, released where nothing receives it (R-Owner clause 10).
+    pub owns: Bool,
+}
+
+// How a value says which variant it is.
+pub enum Tag: forget copy {
+    // One variant, or none.
+    Implied,
+    // The variant's number, at offset 0.
+    Stored(Rep),
+    // The one other variant is a pointer never null, the whole value; null is variant `.0`.
+    Null(u32),
+}
+
+struct Placed: forget copy {
+    tag: Tag,
+    // Where its fields' offsets start, in the order of its variants.
+    at: usize,
+}
+
+pub struct Layouts {
+    known: HashMap<TyId, Layout>,
+    placed: HashMap<TyId, Placed>,
+    offsets: Buf<u64>,
+}
+
+// A field of a value: its offset and type.
+pub struct Part: forget copy {
+    pub at: u64,
+    pub ty: TyId,
+}
+
+pub fn up(n: u64, align: u64) -> u64 with Panic {
+    (n + align - 1) / align * align
+}
+
+fn scalar(size: u64, rep: Rep) -> Layout {
+    Layout { size, align: size, rep, owns: false }
+}
+
+pub fn int_rep(t: IntTy) -> Rep {
+    match t {
+        IntTy::I8 | U8 => Rep::I8,
+        IntTy::I16 | U16 => Rep::I16,
+        IntTy::I32 | U32 => Rep::I32,
+        IntTy::I64 | U64 | Isize | Usize => Rep::I64,
+    }
+}
+
+// The bits of an integer type's values, and whether they are signed.
+pub fn int_bits(t: IntTy) -> (u32, Bool) {
+    match t {
+        IntTy::I8 => (8, true),
+        IntTy::I16 => (16, true),
+        IntTy::I32 => (32, true),
+        IntTy::I64 | Isize => (64, true),
+        U8 => (8, false),
+        U16 => (16, false),
+        U32 => (32, false),
+        U64 | Usize => (64, false),
+    }
+}
+
+// What a refusal calls a construct whose values the slice does not lay out.
+fn beyond(b: Beyond) -> Str {
+    match b {
+        Suspension => "a continuation or its table",
+        Task => "a task group",
+        Beyond::Pool => "a pool or its handles",
+        Beyond::Length => "an array whose length is computed",
+    }
+}
+
+impl Layouts {
+    pub fn new() -> Layouts with Alloc {
+        Layouts { known: HashMap::new(), placed: HashMap::new(), offsets: Buf::new() }
+    }
+
+    // The layout of `t`, which names no parameter; met while lowering `unit`.
+    pub fn of(&mut self, idx: &Index, ts: &mut Types, t: TyId, unit: &[u8]) -> Layout with
+        Alloc,
+        Panic,
+        Refuse,
+    {
+        if let Some(&l) = self.known.get(&t) { return l };
+        let l = match ts.get(t) {
+            Ty::Unit | Ty::Never => scalar(1, Rep::I8),
+            Ty::Bool => scalar(1, Rep::I1),
+            Ty::Int | Ty::Fd => scalar(8, Rep::I64),
+            Ty::Char => scalar(4, Rep::I32),
+            Ty::Fixed(i) => {
+                let (bits, _) = int_bits(i);
+                scalar(u64::from(bits / 8), int_rep(i))
+            },
+            Ty::Float(FloatTy::F32) => scalar(4, Rep::F32),
+            Ty::Float(FloatTy::F64) => scalar(8, Rep::F64),
+            Ty::Borrow(_, _) if ts.view_of(t).is_some() => Layout {
+                size: 16,
+                align: 8,
+                rep: Rep::View,
+                owns: false,
+            },
+            Ty::Str | Ty::Borrow(_, _) | Ty::Boxed(_, _) | Ty::Ptr(_, _) => scalar(8, Rep::Ptr),
+            Ty::InRegion(_, _) | Ty::Fn(_, _) | Ty::Counted(_, _, _) => scalar(8, Rep::Ptr),
+            Ty::Dyn(_, _) => scalar(8, Rep::Ptr),
+            Ty::Sig(_, _, _, _) | Ty::Needs(_, _, _) => Panic.panic("a signature is no value's"),
+            Ty::Mem(_) => Layout { size: 16, align: 8, rep: Rep::Memory, owns: false },
+            // rt.c's `WeirArena`.
+            Ty::Arena | Ty::Tracked(_) => Layout {
+                size: 48,
+                align: 8,
+                rep: Rep::Memory,
+                owns: true,
+            },
+            Ty::Atomic(u) => self.of(idx, ts, u, unit),
+            Ty::Mutex(u) => {
+                let e = self.of(idx, ts, u, unit);
+                let align = if e.align < 8 { 8 } else { e.align };
+                Layout {
+                    size: up(guarded(e) + e.size, align),
+                    align,
+                    rep: Rep::Memory,
+                    owns: e.owns,
+                }
+            },
+            Ty::Array(n, u) => {
+                let e = self.of(idx, ts, u, unit);
+                Layout { size: n * e.size, align: e.align, rep: Rep::Memory, owns: e.owns }
+            },
+            Ty::Simd(n, u) => {
+                let e = self.of(idx, ts, u, unit);
+                let size = u64::from(n) * e.size;
+                Layout { size, align: size, rep: Rep::Lanes(n, lane_bits(e)), owns: false }
+            },
+            Ty::Mask(n, u) => {
+                let e = self.of(idx, ts, u, unit);
+                let size = u64::from(n) * e.size;
+                Layout { size, align: size, rep: Rep::Truths(n, lane_bits(e)), owns: false }
+            },
+            Ty::Named(d, home, args) => self.data(idx, ts, t, d, home, args, unit),
+            Ty::Slice(_) => refuse("a `Slice` that is not behind a borrow", unit),
+            Ty::Param(_) => Panic.panic("a parameter no instance bound"),
+            Ty::Beyond(b) => refuse(beyond(b), unit),
+        };
+        self.known.insert(t, l);
+        l
+    }
+
+    // The layout of `t`, data type `d` in `home` at `args`: its variants' fields as C structs in
+    // one payload after the tag, raised to the declared alignment.
+    fn data(
+        &mut self,
+        idx: &Index,
+        ts: &mut Types,
+        t: TyId,
+        d: DataId,
+        home: Region,
+        args: List<TyId>,
+        unit: &[u8],
+    ) -> Layout with Alloc, Panic, Refuse {
+        let decl = idx.data(d);
+        let env = ts.env(Env { types: args, regions: List(0), caps: List(0), ambient: home, home });
+        let n = decl.variants.len;
+        // Each field's offset within its variant, before the payload's own.
+        let within: Buf<u64> = Buf::new();
+        let (bytes, align) = (0u64, 1u64);
+        let empty: Option<u32> = None;
+        let (pointer, owns) = (false, false);
+        for v in 0..n {
+            let at = 0u64;
+            let count = idx.fields_of(d, v).len();
+            for i in 0..count {
+                let ft = ts.subst(idx.fields_of(d, v)[i].ty, env);
+                let l = self.of(idx, ts, ft, unit);
+                at = up(at, l.align);
+                within.push(at);
+                at += l.size;
+                align = if align < l.align { l.align } else { align };
+                if count == 1 && never_null(ts, ft) { pointer = true };
+                if l.owns { owns = true }
+            }
+            if count == 0 && empty.is_none() { empty = Some(v) };
+            bytes = if bytes < at { at } else { bytes }
+        }
+        let tag = match empty {
+            Some(v) if n == 2 && pointer => Tag::Null(v),
+            _ => {
+                if n < 2 {
+                    Tag::Implied
+                } else if n <= 0x100 {
+                    Tag::Stored(Rep::I8)
+                } else if n <= 0x10000 {
+                    Tag::Stored(Rep::I16)
+                } else {
+                    refuse_name("an enum of over 65,536 variants", idx.text(decl.name), unit)
+                }
+            },
+        };
+        let tag_bytes: u64 = match tag {
+            Stored(Rep::I8) => 1,
+            Stored(_) => 2,
+            Implied | Null(_) => 0,
+        };
+        let payload = up(tag_bytes, align);
+        let at = self.offsets.len();
+        for w in &within { self.offsets.push(payload + *w) };
+        self.placed.insert(t, Placed { tag, at });
+        let natural = if align < tag_bytes { tag_bytes } else { align };
+        let least = if payload + bytes == 0 { 1 } else { payload + bytes };
+        let raised = if natural < decl.align { decl.align } else { natural };
+        Layout { size: up(up(least, natural), raised), align: raised, rep: Rep::Memory, owns }
+    }
+
+    // How a value of data type `t`, laid out before, holds its variant.
+    pub fn tag(&self, t: TyId) -> Tag with Panic {
+        self.placed.get(&t).expect("a data type is laid out before it is read").tag
+    }
+
+    // Field `i` of variant `v` of data type `t`, laid out before.
+    pub fn part(&self, idx: &Index, ts: &mut Types, t: TyId, v: u32, i: u32) -> Part with
+        Alloc,
+        Panic,
+    {
+        let Ty::Named(d, home, args) = ts.get(t) else { Panic.panic("a field of no data type") };
+        let env = ts.env(Env { types: args, regions: List(0), caps: List(0), ambient: home, home });
+        let k = self.placed.get(&t).expect("a data type is laid out before it is read").at;
+        for w in 0..v { k += idx.fields_of(d, w).len() };
+        let i = usize::from(i);
+        Part { at: self.offsets[k + i], ty: ts.subst(idx.fields_of(d, v)[i].ty, env) }
+    }
+}
+
+// Where what a mutex guards is, past its word.
+pub fn guarded(e: Layout) -> u64 with Panic {
+    up(8, e.align)
+}
+
+fn lane_bits(e: Layout) -> u32 with Panic {
+    u32::try_from(e.size * 8).expect("a lane is at most 64 bits")
+}
+
+// Whether no value of `t` is null: a borrow that is no view, or a box.
+pub fn never_null(ts: &Types, t: TyId) -> Bool with Panic {
+    match ts.get(t) {
+        Ty::Boxed(_, _) => true,
+        Ty::Borrow(_, _) => ts.view_of(t).is_none(),
+        _ => false,
+    }
+}

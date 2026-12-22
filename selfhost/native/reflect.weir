@@ -1,0 +1,352 @@
+// Reflection: a `comptime for` lowered once per variant or field, and the forms that read its
+// binder, which stands for one variant or field while a copy of its body is lowered.
+//
+// A field binder's type is one more type parameter of the body, so a copy's environment is the
+// function's with that type after its own: whatever the body calls or installs at it is an
+// instance as at any other type.
+use std::buf::{Buf};
+use ast::{Count};
+use native::types::{TyId, Ty, DataId, EnvId, STR, USIZE, NEVER};
+use native::index::{Index, ExprId, FieldLoop, View, Build, Binder, Domain, CapUse, Span, rows};
+use native::layout::{Part as Placed};
+use native::lower::{Cx, Local, Loop, Bound, Part};
+use native::drop::{destroy_at, dropped};
+use native::call::{capability};
+use native::expr::{Out, To, DEAD, block, expr, place, through, deliver, dispatch, untyped};
+use native::expr::{join, arm, joined};
+use native::value::{room_for, mark, is_variant, unit};
+use native::mir::{Code, Val, Rep, Label, Inst as Do, past};
+use native::refuse::{Refuse};
+
+// What a binder stands for: variant `.variant` of `.of`, or a field of it.
+pub struct Reflected: forget copy {
+    pub of: TyId,
+    pub variant: u32,
+    pub field: Option<u32>,
+}
+
+fn data_of(cx: &Cx, t: TyId) -> DataId with Panic {
+    match cx.types.get(t) {
+        Ty::Named(d, _, _) => d,
+        _ => Panic.panic("a reflected type is a struct or an enum"),
+    }
+}
+
+fn binder(cx: &Cx, b: u32) -> Reflected with Panic {
+    cx.here.binders[usize::from(b)]
+}
+
+// The type of field `i` of variant `v` of `t`, and where it lies.
+fn part(cx: &mut Cx, idx: &Index, t: TyId, v: u32, i: u32) -> Placed with Alloc, Panic, Refuse {
+    cx.layout(idx, t);
+    cx.layouts.part(idx, &mut cx.types, t, v, i)
+}
+
+// The variant whose fields `over` ranges over, or for `variants` its first.
+fn whole(cx: &mut Cx, over: Domain) -> Reflected with Alloc, Panic {
+    match over {
+        Domain::Variants(t) | Domain::Fields(t) => {
+            let of = cx.read(t);
+            Reflected { of, variant: 0, field: None }
+        },
+        Payload(v) => binder(cx, v),
+    }
+}
+
+// What a binder over `over` stands for, in turn.
+fn range(cx: &mut Cx, idx: &Index, over: Domain) -> Buf<Reflected> with Alloc, Panic {
+    let r = whole(cx, over);
+    let d = data_of(cx, r.of);
+    let out: Buf<Reflected> = Buf::new();
+    match over {
+        Domain::Variants(_) => {
+            for v in 0..idx.data(d).variants.len {
+                out.push(Reflected { of: r.of, variant: v, field: None })
+            }
+        },
+        Domain::Fields(_) | Payload(_) => {
+            for i in 0..idx.variant(d, r.variant).fields.len {
+                out.push(Reflected { of: r.of, variant: r.variant, field: Some(i) })
+            }
+        },
+    }
+    out
+}
+
+// Begins a copy of the body of binder `b`, which stands for `r`: the environment outside it.
+fn begin(cx: &mut Cx, idx: &Index, b: Binder, r: Reflected) -> EnvId with Alloc, Panic, Refuse {
+    if usize::from(b.id) != cx.here.binders.len() { Panic.panic("a binder is out of turn") };
+    cx.here.binders.push(r);
+    let outside = cx.here.env;
+    let Some(i) = r.field else { return outside };
+    let t = part(cx, idx, r.of, r.variant, i).ty;
+    let e = cx.types.env_of(outside);
+    let types: Buf<TyId> = Buf::from_slice(cx.types.tys(e.types));
+    types.push(t);
+    e.types = cx.types.list(&types[..]);
+    cx.here.env = cx.types.env(e);
+    outside
+}
+
+fn end(cx: &mut Cx, outside: EnvId) {
+    cx.here.binders.pop();
+    cx.here.env = outside
+}
+
+pub fn field_loop(cx: &mut Cx, idx: &Index, l: FieldLoop, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let depth = cx.here.scopes.len();
+    let done = label();
+    for r in &range(cx, idx, l.over) {
+        let again = label();
+        cx.bind_loop(l.id, Loop { depth, again, done, to: Val::Undef, want: None, ty: None });
+        let outside = begin(cx, idx, l.binder, *r);
+        block(cx, idx, l.body, None, To::Value);
+        end(cx, outside);
+        put(Do::Jump(again));
+        put(Do::Label(again))
+    };
+    put(Do::Jump(done));
+    put(Do::Label(done));
+    unit(cx, idx, to)
+}
+
+// Binds `p` to a borrow of the scrutinee `on`.
+fn bind_view(cx: &mut Cx, v: View, on: Out) with Alloc, Panic, Code {
+    let Some(p) = v.payload else { return };
+    let at = Val::Slot(slot(8, 8));
+    put(Do::Store(Rep::Ptr, on.val, at, 8));
+    let ty = cx.types.of(Ty::Borrow(v.access, on.ty));
+    cx.bind(p, Local { ty, at, closure: None })
+}
+
+pub fn view(cx: &mut Cx, idx: &Index, v: View, want: Option<TyId>, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let on = place(cx, idx, v.on);
+    cx.layout(idx, on.ty);
+    let j = join(to);
+    let done = label();
+    if v.binds {
+        let n = idx.data(data_of(cx, on.ty)).variants.len;
+        let copies: Buf<Label> = Buf::new();
+        for _ in 0..n { copies.push(label()) };
+        dispatch(cx, on.ty, on.val, &copies[..]);
+        for i in 0..n {
+            put(Do::Label(copies[usize::from(i)]));
+            let r = Reflected { of: on.ty, variant: i, field: None };
+            let outside = begin(cx, idx, Binder { id: v.variant, ty: None }, r);
+            bind_view(cx, v, on);
+            let o = expr(
+                cx,
+                idx,
+                v.then,
+                if j.ty == NEVER { want } else { Some(j.ty) },
+                To::At(j.at),
+            );
+            end(cx, outside);
+            j = arm(j, o);
+            put(Do::Jump(done))
+        }
+    } else {
+        let otherwise = v.otherwise.expect("a view of one variant has another arm");
+        let (here, other) = (label(), label());
+        let is = is_variant(cx, on.ty, binder(cx, v.variant).variant, on.val);
+        put(Do::Branch(is, here, other));
+        // An arm that is an untyped literal takes the other's type, so it is lowered second.
+        let swap = untyped(idx, v.then) && !untyped(idx, otherwise);
+        for first in [!swap, swap] {
+            put(Do::Label(if first { here } else { other }));
+            if first { bind_view(cx, v, on) };
+            let e = if first { v.then } else { otherwise };
+            let o = expr(cx, idx, e, if j.ty == NEVER { want } else { Some(j.ty) }, To::At(j.at));
+            j = arm(j, o);
+            put(Do::Jump(done))
+        }
+    };
+    if j.ty == NEVER { return DEAD };
+    put(Do::Label(done));
+    joined(cx, idx, j)
+}
+
+// `T { [f]: e }` or `[v] { [f]: e }`, written in place; the fields done are destroyed, the last
+// first, where one after them leaves (W-FieldLoop clause 5).
+pub fn build(cx: &mut Cx, idx: &Index, b: Build, to: To) -> Out with Alloc, Panic, Code, Refuse {
+    let r = whole(cx, b.over);
+    let p = room_for(cx, idx, r.of, to);
+    let depth = cx.here.scopes.len();
+    let whole = true;
+    for f in &range(cx, idx, b.over) {
+        let i = f.field.expect("a literal ranges over fields");
+        let into = part(cx, idx, r.of, r.variant, i);
+        let at = past(p, into.at);
+        let outside = begin(cx, idx, b.binder, *f);
+        let o = block(cx, idx, b.value, Some(into.ty), To::At(at));
+        end(cx, outside);
+        if o.ty == NEVER {
+            whole = false;
+            break
+        };
+        if dropped(cx, idx, into.ty).runs { cx.push(Part::Field(into.ty, at, b.caps)) }
+    };
+    while depth < cx.here.scopes.len() { cx.pop(idx) };
+    if !whole {
+        put(Do::Unreachable);
+        return DEAD
+    };
+    mark(cx, r.of, r.variant, p);
+    Out { ty: r.of, val: p }
+}
+
+// Destroys the field of type `t` at `at` of a literal left before it was whole.
+pub fn drop_field(cx: &mut Cx, idx: &Index, t: TyId, at: Val, caps: Span<CapUse>) with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let given: Buf<Bound> = Buf::new();
+    for c in rows(&idx.cap_uses, caps) { given.push(capability(cx, idx, *c)) };
+    destroy_at(cx, idx, t, at, &given[..])
+}
+
+// `[v] {}`.
+pub fn binder_variant(cx: &mut Cx, idx: &Index, b: u32, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let r = binder(cx, b);
+    let p = room_for(cx, idx, r.of, to);
+    cx.layout(idx, r.of);
+    mark(cx, r.of, r.variant, p);
+    Out { ty: r.of, val: p }
+}
+
+// The place `x.[f]`.
+pub fn binder_field(cx: &mut Cx, idx: &Index, x: ExprId, f: u32) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let p = place(cx, idx, x);
+    let p = through(cx, p);
+    let r = binder(cx, f);
+    let f = part(cx, idx, p.ty, r.variant, r.field.expect("a field's binder"));
+    Out { ty: f.ty, val: past(p.val, f.at) }
+}
+
+// `b.name`.
+pub fn binder_text(cx: &mut Cx, idx: &Index, b: u32, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let r = binder(cx, b);
+    let d = data_of(cx, r.of);
+    let n = match r.field {
+        Some(i) => idx.fields_of(d, r.variant)[usize::from(i)].name,
+        None => idx.variant(d, r.variant).shown,
+    };
+    let t = text(idx.text(n));
+    deliver(cx, idx, STR, Val::Text(t), to)
+}
+
+// `b.index`.
+pub fn binder_index(cx: &mut Cx, idx: &Index, b: u32, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let r = binder(cx, b);
+    deliver(cx, idx, USIZE, Val::Bits(u64::from(r.field ?? r.variant)), to)
+}
+
+// `type_name<t>()`: a struct's or enum's own name, without its arguments; any other type as
+// Core W writes it.
+pub fn type_text(cx: &mut Cx, idx: &Index, t: TyId, to: To) -> Out with Alloc, Panic, Code, Refuse {
+    let t = cx.read(t);
+    let out: Buf<u8> = Buf::new();
+    match cx.types.get(t) {
+        Ty::Named(d, _, _) => out.extend_from_slice(idx.text(idx.data(d).shown)),
+        _ => write_type(cx, idx, t, &mut out),
+    };
+    let t = text(&out[..]);
+    deliver(cx, idx, STR, Val::Text(t), to)
+}
+
+// Writes `t`, every region `_`.
+fn write_type(cx: &Cx, idx: &Index, t: TyId, out: &mut Buf<u8>) with Alloc, Panic, Refuse {
+    match cx.types.get(t) {
+        Ty::Unit => out.extend_from_str("Unit"),
+        Ty::Int => out.extend_from_str("Int"),
+        Ty::Bool => out.extend_from_str("Bool"),
+        Ty::Char => out.extend_from_str("char"),
+        Ty::Str => out.extend_from_str("Str"),
+        Ty::Never => out.extend_from_str("!"),
+        Ty::Fixed(i) => out.extend_from_str(i.name()),
+        Ty::Float(f) => out.extend_from_str(f.name()),
+        Ty::Fd => out.extend_from_str("Fd"),
+        Ty::Arena => out.extend_from_str("Arena"),
+        Ty::Mem(_) => out.extend_from_str("Mem[_]"),
+        Ty::Named(d, _, ts) => {
+            out.extend_from_slice(idx.text(idx.data(d).shown));
+            let ts = cx.types.tys(ts);
+            for a in ts, i in 0.. {
+                out.extend_from_str(if i == 0 { "<" } else { ", " });
+                write_type(cx, idx, *a, out)
+            };
+            if ts.len() != 0 { out.push(b'>') };
+            if idx.homed(d) { out.extend_from_str("[_]") }
+        },
+        Ty::Boxed(_, u) => write_after(cx, idx, "Box[_] ", u, out),
+        Ty::Counted(Plain, _, u) => write_after(cx, idx, "Rc[_] ", u, out),
+        Ty::Counted(Count::Atomic, _, u) => write_after(cx, idx, "Arc[_] ", u, out),
+        Ty::Ptr(_, u) => write_after(cx, idx, "Ptr[_] ", u, out),
+        Ty::InRegion(_, u) => write_after(cx, idx, "Ref[_] ", u, out),
+        Ty::Slice(u) => write_after(cx, idx, "Slice ", u, out),
+        Ty::Borrow(Shared, u) => write_after(cx, idx, "&", u, out),
+        Ty::Borrow(Mut, u) => write_after(cx, idx, "&mut ", u, out),
+        Ty::Array(n, u) => write_lanes(cx, idx, "Array[", n, u, out),
+        Ty::Simd(n, u) => write_lanes(cx, idx, "Simd[", u64::from(n), u, out),
+        Ty::Mask(n, u) => write_lanes(cx, idx, "Mask[", u64::from(n), u, out),
+        Ty::Param(_) => Panic.panic("a parameter no instance bound"),
+        Ty::Fn(_, _)
+        | Ty::Dyn(_, _)
+        | Ty::Tracked(_)
+        | Ty::Atomic(_)
+        | Ty::Mutex(_)
+        | Ty::Beyond(_) => { cx.refuse(idx, "the name of such a type, in", cx.here.unit) },
+        Ty::Sig(_, _, _, _) | Ty::Needs(_, _, _) => Panic.panic("a signature is no value's"),
+    }
+}
+
+fn write_after(cx: &Cx, idx: &Index, head: Str, t: TyId, out: &mut Buf<u8>) with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    out.extend_from_str(head);
+    write_type(cx, idx, t, out)
+}
+
+fn write_lanes(cx: &Cx, idx: &Index, head: Str, n: u64, t: TyId, out: &mut Buf<u8>) with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    out.extend_from_str(head);
+    std::bytes::put_uint(out, n);
+    write_after(cx, idx, "] ", t, out)
+}

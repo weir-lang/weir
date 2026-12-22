@@ -1,0 +1,199 @@
+// The vector built-ins std's scans and tables run on. A vector is a register of integer lanes and
+// a mask one truth for each; the operations a scalar has too are in native/arith.weir.
+use native::types::{TyId, Ty, BOOL, U64, USIZE};
+use native::index::{Index, Call};
+use native::op::{Lanes, Fold};
+use native::lower::{Cx};
+use native::expr::{Out, To, DEAD, deliver, signed};
+use native::value::{arg, type_arg, view_arg, panic_of, trap_if, if_some, some, room_for, unit};
+use native::mir::{Code, Val, Rep, Bin, Un, Test, Inst as Do, load, within, bin, un, test, select};
+use native::refuse::{Refuse};
+
+const OOB: Str = "vector out of bounds";
+
+// The lane type of vector or mask type `t`; lanes of floats are outside the slice.
+fn lane(cx: &Cx, idx: &Index, t: TyId) -> (u32, TyId) with Alloc, Panic, Refuse {
+    let (n, e) = match cx.types.get(t) {
+        Ty::Simd(n, e) | Ty::Mask(n, e) => (n, e),
+        _ => Panic.panic("a vector built-in takes a vector"),
+    };
+    if let Ty::Float(_) = cx.types.get(e) {
+        cx.refuse(idx, "a vector of floats, in", cx.here.unit)
+    };
+    (n, e)
+}
+
+pub fn lanes(cx: &mut Cx, idx: &Index, o: Lanes, c: Call, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    lanes_op(cx, idx, o, c, to) ?? DEAD
+}
+
+fn lanes_op(cx: &mut Cx, idx: &Index, o: Lanes, c: Call, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    Some(match o {
+        Lanes::Splat => {
+            let t = type_arg(cx, idx, c, 0);
+            let (_, e) = lane(cx, idx, t);
+            let x = arg(cx, idx, c, 0, Some(e))?.val;
+            let v = un(Un::Splat, cx.layout(idx, t).rep, x);
+            deliver(cx, idx, t, v, to)
+        },
+        Lanes::Eq | Lanes::Lt | Lanes::Le | Lanes::Gt | Lanes::Ge => {
+            let a = arg(cx, idx, c, 0, None)?;
+            let b = arg(cx, idx, c, 1, Some(a.ty))?;
+            let (n, e) = lane(cx, idx, a.ty);
+            let s = signed(cx, e);
+            let (k, x, y) = match o {
+                Lanes::Eq => (Test::Eq, a.val, b.val),
+                Lanes::Lt => (if s { Test::LtS } else { Test::LtU }, a.val, b.val),
+                Lanes::Le => (if s { Test::LeS } else { Test::LeU }, a.val, b.val),
+                // `a > b` is `b < a`.
+                Lanes::Gt => (if s { Test::LtS } else { Test::LtU }, b.val, a.val),
+                _ => (if s { Test::LeS } else { Test::LeU }, b.val, a.val),
+            };
+            let v = test(k, cx.layout(idx, a.ty).rep, x, y);
+            let t = cx.types.of(Ty::Mask(n, e));
+            deliver(cx, idx, t, v, to)
+        },
+        Lanes::Select => {
+            let m = arg(cx, idx, c, 0, None)?.val;
+            let a = arg(cx, idx, c, 1, None)?;
+            let b = arg(cx, idx, c, 2, Some(a.ty))?;
+            let v = select(cx.layout(idx, a.ty).rep, m, a.val, b.val);
+            deliver(cx, idx, a.ty, v, to)
+        },
+        Lanes::Count => {
+            let m = arg(cx, idx, c, 0, None)?;
+            let set = un(Un::LaneBits, cx.layout(idx, m.ty).rep, m.val);
+            let n = un(Un::CountOnes, Rep::I64, set);
+            deliver(cx, idx, USIZE, n, to)
+        },
+        Lanes::Any | Lanes::All | Lanes::Bits => {
+            let m = arg(cx, idx, c, 0, None)?;
+            let r = cx.layout(idx, m.ty).rep;
+            let (k, t) = match o {
+                Lanes::Any => (Un::AnyLane, BOOL),
+                Lanes::All => (Un::AllLanes, BOOL),
+                _ => (Un::LaneBits, U64),
+            };
+            let v = un(k, r, m.val);
+            deliver(cx, idx, t, v, to)
+        },
+        Lanes::First => {
+            let m = arg(cx, idx, c, 0, None)?;
+            let set = un(Un::LaneBits, cx.layout(idx, m.ty).rep, m.val);
+            let any = test(Test::Ne, Rep::I64, set, Val::Bits(0));
+            let s = if_some(cx, idx, USIZE, any, to);
+            let v = un(Un::TrailingZeros, Rep::I64, set);
+            some(cx, idx, s, v)
+        },
+        Lanes::Lookup16 => {
+            let v = arg(cx, idx, c, 0, None)?;
+            let t = arg(cx, idx, c, 1, None)?;
+            // A longer table is one of 16 bytes for each 16 lanes.
+            if lane(cx, idx, t.ty).0 != 16 {
+                cx.refuse(idx, "a lookup in a table over 16 lanes, in", cx.here.unit)
+            };
+            let r = bin(Bin::Lookup16, cx.layout(idx, v.ty).rep, v.val, t.val);
+            deliver(cx, idx, v.ty, r, to)
+        },
+        Lanes::FromArray => {
+            let a = arg(cx, idx, c, 0, None)?;
+            let Ty::Array(n, e) = cx.types.get(a.ty) else {
+                Panic.panic("`simd_from_array` takes an array")
+            };
+            let n = u32::try_from(n).expect("a vector has at most 64 lanes");
+            let t = cx.types.of(Ty::Simd(n, e));
+            // The elements lie where the lanes do, at the element's alignment.
+            let v = load(cx.layout(idx, t).rep, a.val, cx.layout(idx, a.ty).align);
+            deliver(cx, idx, t, v, to)
+        },
+        Lanes::ToArray => {
+            let v = arg(cx, idx, c, 0, None)?;
+            let Ty::Simd(n, e) = cx.types.get(v.ty) else {
+                Panic.panic("`simd_to_array` takes a vector")
+            };
+            let t = cx.types.of(Ty::Array(u64::from(n), e));
+            let at = room_for(cx, idx, t, to);
+            put(Do::Store(cx.layout(idx, v.ty).rep, v.val, at, cx.layout(idx, t).align));
+            Out { ty: t, val: at }
+        },
+        Lanes::Reduce(f) => {
+            let v = arg(cx, idx, c, 0, None)?;
+            let (_, e) = lane(cx, idx, v.ty);
+            let s = signed(cx, e);
+            let k = match f {
+                Fold::Add => Un::ReduceAdd,
+                Fold::And => Un::ReduceAnd,
+                Fold::Or => Un::ReduceOr,
+                Fold::Xor => Un::ReduceXor,
+                Fold::Min => if s { Un::ReduceMinS } else { Un::ReduceMinU },
+                Fold::Max => if s { Un::ReduceMaxS } else { Un::ReduceMaxU },
+            };
+            let r = un(k, cx.layout(idx, v.ty).rep, v.val);
+            deliver(cx, idx, e, r, to)
+        },
+        // One lane through memory, which LLVM keeps in the register.
+        Lanes::Lane | Lanes::WithLane => {
+            let v = arg(cx, idx, c, 0, None)?;
+            let (_, e) = lane(cx, idx, v.ty);
+            let k = arg(cx, idx, c, 1, Some(USIZE))?.val;
+            let (whole, one) = (cx.layout(idx, v.ty), cx.layout(idx, e));
+            let s = Val::Slot(slot(whole.size, whole.align));
+            put(Do::Store(whole.rep, v.val, s, whole.align));
+            let at = within(s, k, one.size);
+            match o {
+                Lanes::Lane => {
+                    let x = load(one.rep, at, one.align);
+                    deliver(cx, idx, e, x, to)
+                },
+                _ => {
+                    let x = arg(cx, idx, c, 2, Some(e))?.val;
+                    put(Do::Store(one.rep, x, at, one.align));
+                    let w = load(whole.rep, s, whole.align);
+                    deliver(cx, idx, v.ty, w, to)
+                },
+            }
+        },
+        // At element `i` of a view, which `n` elements must follow.
+        Lanes::Load | Lanes::Store => {
+            let p = panic_of(cx, idx, c);
+            let (at, len) = view_arg(cx, idx, c, 0)?;
+            let i = arg(cx, idx, c, 1, Some(USIZE))?.val;
+            let stored = match o {
+                Lanes::Store => Some(arg(cx, idx, c, 2, None)?),
+                _ => None,
+            };
+            let t = match stored {
+                Some(v) => v.ty,
+                None => type_arg(cx, idx, c, 0),
+            };
+            let (n, e) = lane(cx, idx, t);
+            let n = Val::Bits(u64::from(n));
+            trap_if(cx, idx, p, test(Test::LtU, Rep::I64, len, n), OOB);
+            let room = bin(Bin::Sub, Rep::I64, len, n);
+            trap_if(cx, idx, p, test(Test::LtU, Rep::I64, room, i), OOB);
+            let one = cx.layout(idx, e);
+            let q = within(at, i, one.size);
+            let r = cx.layout(idx, t).rep;
+            match stored {
+                Some(v) => {
+                    put(Do::Store(r, v.val, q, one.align));
+                    unit(cx, idx, to)
+                },
+                None => {
+                    let v = load(r, q, one.align);
+                    deliver(cx, idx, t, v, to)
+                },
+            }
+        },
+    })
+}

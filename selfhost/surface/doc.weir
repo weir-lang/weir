@@ -1,0 +1,666 @@
+// Layout documents: what a formatter wants written, in order, with where it may break, and the
+// renderer that decides which places do (Wadler's algebra as Prettier has it). A document is one
+// table of small operations; a scope (an indentation, a group, a list and its parts) is an
+// operation holding where it ends, so what follows any point of the document is the operations
+// after it, and whether a group fits on its line is a scan forward from it.
+//
+// Code that lays something out performs `Page`, and `Sheet` writes what it performs into a `Draft`.
+// A scope begun is a `linear` value until it ends, so one left open does not compile.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::debug::{debug_str};
+use std::scan::{blocks};
+use std::test::{assert_eq};
+use std::utf8::{char_count};
+use surface::token::{text as bytes_at};
+
+// The columns a level of indentation is.
+const INDENT: u32 = 4;
+
+// What a layout has that the source has not.
+pub enum Mark: forget copy {
+    // One space, dropped where a line starts or ends.
+    Space,
+    // One space, kept wherever it falls.
+    Gap,
+    // A space in a flat scope, else a newline.
+    Line,
+    // Nothing in a flat scope, else a newline.
+    Soft,
+    // A newline wherever it falls: every group around it breaks.
+    Newline,
+    // The same, and an empty line.
+    Blank,
+    // A comma in a broken scope, else nothing.
+    Comma,
+}
+
+// The shapes a group or a list may take besides broken. One that holds a `Newline` is never flat;
+// a list that holds it in its last item alone may still spill, flat up to that item, which breaks
+// inside itself.
+enum Shapes: forget copy {
+    Broken,
+    Flat,
+    Spilled,
+    FlatOrSpilled,
+}
+
+impl Eq for Shapes = DeriveEq;
+
+enum Op: forget copy {
+    // Bytes `lo..hi` of the source, and how many columns they take.
+    Text(u32, u32, u32),
+    // Bytes `lo..hi`, a comment ending its line after one space; its width counts for nothing.
+    Comment(u32, u32),
+    Mark(Mark),
+    // The scopes, each up to the operation at the index it holds. One more level of indentation.
+    Indent(u32),
+    // On one line where that fits.
+    Group(u32, Shapes),
+    // A delimited list: its opening delimiter, its `Items`, its closing delimiter.
+    List(u32, Shapes),
+    // What is between the delimiters, a level in unless the list spills.
+    Items(u32),
+    // A list's last item, broken when the list spills.
+    Last(u32),
+}
+
+fn op_size() with Panic {
+    if size_of::<Op>() != 16 { Panic.panic("an operation is not 16 bytes") }
+}
+
+const _: Unit = op_size();
+
+// A scope begun and not ended: its operation, and whether a `Newline` was written before it in the
+// scope around it.
+#[on_abort = drop_scope]
+pub struct Scope: linear {
+    at: usize,
+    hard: Bool,
+}
+
+fn drop_scope(s: Scope) {
+    let Scope { at: _, hard: _ } = s;
+}
+
+// A list whose opening delimiter is being written.
+#[on_abort = drop_opening]
+pub struct Opening: linear {
+    list: Scope,
+}
+
+fn drop_opening(o: Opening) {
+    let Opening { list } = o;
+    drop_scope(list)
+}
+
+// A list whose items are being written.
+#[on_abort = drop_inside]
+pub struct Inside: linear {
+    list: Scope,
+    items: usize,
+    edge: Mark,
+}
+
+fn drop_inside(i: Inside) {
+    let Inside { list, items: _, edge: _ } = i;
+    drop_scope(list)
+}
+
+// A list whose closing delimiter is being written, and whether its items hold a `Newline`.
+#[on_abort = drop_closing]
+pub struct Closing: linear {
+    list: Scope,
+    hard: Bool,
+}
+
+fn drop_closing(c: Closing) {
+    let Closing { list, hard: _ } = c;
+    drop_scope(list)
+}
+
+// Whether a list too long for its line may keep the start of its last item on it.
+pub enum Spill: forget copy {
+    Never,
+    LastItem,
+}
+
+// Where a document is written, in order; its scopes end innermost first.
+pub effect Page {
+    // Bytes `lo..hi` of the source, at least one.
+    fallible fn text(lo: u32, hi: u32);
+    // Bytes `lo..hi`, a comment ending its line: a `Newline` follows it.
+    fallible fn comment(lo: u32, hi: u32);
+    fallible fn mark(m: Mark);
+    fallible fn indent() -> Scope;
+    fallible fn group() -> Scope;
+    // A list is its opening delimiter, its items, the last of them in a scope of its own and the
+    // comma after it outside that scope, and its closing delimiter.
+    fallible fn list() -> Opening;
+    // `edge` is what is inside each delimiter: `Line`, or `Soft` for nothing when flat.
+    fallible fn items(o: Opening, edge: Mark) -> Inside;
+    fallible fn last_item() -> Scope;
+    fallible fn end_items(i: Inside, s: Spill) -> Closing;
+    fallible fn end_list(c: Closing);
+    // Ends an indentation, a group or a last item.
+    fallible fn end(s: Scope);
+}
+
+// A document over the source `src` being written.
+pub struct Draft {
+    src: &[u8],
+    ops: Buf<Op>,
+    // Whether a column of the source is always a byte.
+    ascii: Bool,
+    // Whether the innermost scope holds a `Newline`, and whether the last item ended last does.
+    hard: Bool,
+    last_hard: Bool,
+    // The operations from here on are in one scope and none is a scope.
+    run: usize,
+}
+
+impl Draft {
+    // An empty document over `src` with room for `n` operations.
+    pub fn new(src: &[u8], n: usize) -> Draft with Alloc {
+        Draft {
+            src,
+            ops: Buf::with_capacity(n),
+            ascii: is_ascii(src),
+            hard: false,
+            last_hard: false,
+            run: 0,
+        }
+    }
+
+    // Texts the source has as the layout does, tight or one space apart, are one operation: a
+    // file already laid out is mostly runs of them.
+    fn text(&mut self, lo: u32, hi: u32) with Alloc, Panic {
+        let cols = self.columns(lo, hi);
+        let n = self.ops.len();
+        if self.run < n {
+            match self.ops[n - 1] {
+                Text(from, to, before) => if to == lo {
+                    self.ops[n - 1] = Op::Text(from, hi, before + cols);
+                    return
+                },
+                Mark(Space) => if self.run + 1 < n && self.src[usize::from(lo) - 1] == b' ' {
+                    if let Text(from, to, before) = self.ops[n - 2] {
+                        if to + 1 == lo {
+                            let _ = self.ops.pop();
+                            self.ops[n - 2] = Op::Text(from, hi, before + 1 + cols);
+                            return
+                        }
+                    }
+                },
+                _ => (),
+            }
+        };
+        self.ops.push(Op::Text(lo, hi, cols))
+    }
+
+    fn columns(&self, lo: u32, hi: u32) -> u32 with Panic {
+        if self.ascii { hi - lo } else { char_count(bytes_at(self.src, lo, hi)).wrap::<u32>() }
+    }
+
+    fn comment(&mut self, lo: u32, hi: u32) with Alloc {
+        self.ops.push(Op::Comment(lo, hi))
+    }
+
+    fn mark(&mut self, m: Mark) with Alloc {
+        match m {
+            Newline | Blank => self.hard = true,
+            _ => (),
+        };
+        self.ops.push(Op::Mark(m))
+    }
+
+    // Begins the scope `op`, whose end is not known yet.
+    fn begin(&mut self, op: Op) -> Scope with Alloc {
+        let s = Scope { at: self.ops.len(), hard: self.hard };
+        self.ops.push(op);
+        self.run = self.ops.len();
+        self.hard = false;
+        s
+    }
+
+    // Where a scope ending now ends.
+    fn here(&mut self) -> u32 {
+        self.run = self.ops.len();
+        self.run.wrap::<u32>()
+    }
+
+    fn end(&mut self, s: Scope) with Panic {
+        let Scope { at, hard } = s;
+        let to = self.here();
+        self.ops[at] = match self.ops[at] {
+            Group(_, _) => Op::Group(to, if self.hard { Shapes::Broken } else { Shapes::Flat }),
+            Last(_) => {
+                self.last_hard = self.hard;
+                self.hard = hard;
+                Op::Last(to)
+            },
+            _ => Op::Indent(to),
+        };
+        self.hard = self.hard || hard;
+    }
+
+    fn items(&mut self, o: Opening, edge: Mark) -> Inside with Alloc {
+        let Opening { list } = o;
+        // A comment on the opening delimiter's line breaks nothing around it.
+        self.hard = false;
+        self.last_hard = false;
+        let items = self.ops.len();
+        self.ops.push(Op::Items(0));
+        self.ops.push(Op::Mark(edge));
+        self.run = self.ops.len();
+        Inside { list, items, edge }
+    }
+
+    fn end_items(&mut self, i: Inside, spill: Spill) -> Closing with Alloc, Panic {
+        let Inside { list, items, edge } = i;
+        let to = self.here();
+        self.ops[items] = Op::Items(to);
+        let shapes = match (spill, self.hard, self.last_hard) {
+            (_, true, _) | (Never, _, true) => Shapes::Broken,
+            (LastItem, false, true) => Shapes::Spilled,
+            (LastItem, false, false) => Shapes::FlatOrSpilled,
+            (Never, false, false) => Shapes::Flat,
+        };
+        self.ops[list.at] = Op::List(0, shapes);
+        self.ops.push(Op::Mark(edge));
+        Closing { list, hard: self.hard || self.last_hard }
+    }
+
+    fn end_list(&mut self, c: Closing) with Panic {
+        let Closing { list, hard } = c;
+        let Scope { at, hard: before } = list;
+        let to = self.here();
+        if let List(_, shapes) = self.ops[at] { self.ops[at] = Op::List(to, shapes) };
+        // Nor does one on the closing delimiter's.
+        self.hard = hard || before
+    }
+}
+
+fn is_ascii(b: &[u8]) -> Bool {
+    for blk in blocks(b, 0, 0) { if blk.non_ascii() != 0 { return false } };
+    true
+}
+
+pub handler Sheet(d: &mut Draft) for Page with Alloc, Panic {
+    fn text(lo, hi) {
+        self.d.text(lo, hi)
+    }
+    fn comment(lo, hi) {
+        self.d.comment(lo, hi)
+    }
+    fn mark(m) {
+        self.d.mark(m)
+    }
+    fn indent() {
+        self.d.begin(Op::Indent(0))
+    }
+    fn group() {
+        self.d.begin(Op::Group(0, Shapes::Broken))
+    }
+    fn list() {
+        Opening { list: self.d.begin(Op::List(0, Shapes::Broken)) }
+    }
+    fn items(o, edge) {
+        self.d.items(o, edge)
+    }
+    fn last_item() {
+        self.d.begin(Op::Last(0))
+    }
+    fn end_items(i, s) {
+        self.d.end_items(i, s)
+    }
+    fn end_list(c) {
+        self.d.end_list(c)
+    }
+    fn end(s) {
+        self.d.end(s)
+    }
+}
+
+// How a scope is laid out.
+enum Shape: forget copy {
+    Flat,
+    Broken,
+    // As `Flat`, but a list's last item is broken.
+    Spilled,
+}
+
+impl Eq for Shape = DeriveEq;
+
+// The scope a place of a document is in: the operation it ends at, its shape and its indentation.
+struct Frame: forget copy {
+    end: u32,
+    shape: Shape,
+    indent: u32,
+}
+
+impl Draft {
+    // The document laid out on lines of `width` columns where its scopes let it, ending in a
+    // newline unless empty.
+    pub fn render(&self, width: u32) -> Buf<u8> with Alloc, Panic {
+        let ops = &self.ops[..];
+        let out = Out {
+            b: Buf::with_capacity(self.src.len() + self.src.len() / 8),
+            col: 0,
+            owed: Owed::Nothing,
+        };
+        let outer: Buf<Frame> = Buf::new();
+        let here = Frame { end: ops.len().wrap::<u32>(), shape: Shape::Broken, indent: 0 };
+        let i: u32 = 0;
+        loop {
+            while i == here.end {
+                let Some(f) = outer.pop() else {
+                    if !out.b.is_empty() { out.b.push(b'\n') };
+                    let Out { b, .. } = out;
+                    return b
+                };
+                here = f
+            };
+            let op = ops[usize::from(i)];
+            i += 1;
+            let inner = match op {
+                Text(lo, hi, cols) => {
+                    out.text(bytes_at(self.src, lo, hi), cols);
+                    continue
+                },
+                Comment(lo, hi) => {
+                    out.space();
+                    // A comment ends its line, so nothing reads the column after it.
+                    out.text(bytes_at(self.src, lo, hi), 0);
+                    continue
+                },
+                Mark(m) => {
+                    out.mark(m, here);
+                    continue
+                },
+                Indent(end) => Frame { end, shape: here.shape, indent: here.indent + INDENT },
+                Items(end) => Frame {
+                    end,
+                    shape: here.shape,
+                    indent: if here.shape == Shape::Spilled {
+                        here.indent
+                    } else {
+                        here.indent + INDENT
+                    },
+                },
+                Last(end) => Frame {
+                    end,
+                    shape: if here.shape == Shape::Flat { Shape::Flat } else { Shape::Broken },
+                    indent: here.indent,
+                },
+                Group(end, shapes) | List(end, shapes) => {
+                    outer.push(here);
+                    let shape = if here.shape != Shape::Broken {
+                        Shape::Flat
+                    } else {
+                        choose(shapes, ops, i, end, &outer, width.saturating_sub(out.column()))
+                    };
+                    here = Frame { end, shape, indent: here.indent };
+                    continue
+                },
+            };
+            outer.push(here);
+            here = inner
+        }
+    }
+}
+
+// The shape of the group or list of `ops` from `i` to `end`, in the scopes `outer`, with `room`
+// columns left on its line: the first it may take that fits.
+fn choose(shapes: Shapes, ops: &[Op], i: u32, end: u32, outer: &[Frame], room: u32) -> Shape with
+    Panic,
+{
+    let flat = shapes == Shapes::Flat || shapes == Shapes::FlatOrSpilled;
+    if flat && fits(ops, i, end, Shape::Flat, outer, room) { return Shape::Flat };
+    let spilled = shapes == Shapes::Spilled || shapes == Shapes::FlatOrSpilled;
+    if spilled && fits(ops, i, end, Shape::Spilled, outer, room) { return Shape::Spilled };
+    Shape::Broken
+}
+
+// Whether `ops` from `i`, the scope up to `end` laid out as `shape` and what follows it as `outer`
+// says, has at most `room` columns up to its next newline.
+fn fits(ops: &[Op], i: u32, end: u32, shape: Shape, outer: &[Frame], room: u32) -> Bool with Panic {
+    let up = outer.len();
+    // Up to `until`, a part of a spilled scope is laid out as `part`: broken in its last item, flat
+    // in a list or a group before that.
+    let (until, part): (u32, Shape) = (0, Shape::Flat);
+    loop {
+        while i == end {
+            if up == 0 { return true };
+            up -= 1;
+            end = outer[up].end;
+            shape = outer[up].shape
+        };
+        let now = if i < until { part } else { shape };
+        let cols = match ops[usize::from(i)] {
+            Text(_, _, cols) => cols,
+            Comment(_, _) | Mark(Newline) | Mark(Blank) => return true,
+            Mark(Space) | Mark(Gap) => 1,
+            Mark(Line) => if now == Shape::Broken { return true } else { 1 },
+            Mark(Soft) => if now == Shape::Broken { return true } else { 0 },
+            Mark(Comma) => if now == Shape::Broken { 1 } else { 0 },
+            Indent(_) | Items(_) => 0,
+            Group(to, _) | List(to, _) => {
+                if now == Shape::Spilled {
+                    until = to;
+                    part = Shape::Flat
+                };
+                0
+            },
+            Last(to) => {
+                if now == Shape::Spilled {
+                    until = to;
+                    part = Shape::Broken
+                };
+                0
+            },
+        };
+        if room < cols { return false };
+        room -= cols;
+        i += 1
+    }
+}
+
+// What is owed before the next text, so no line ends in a space and breaks in a row are one.
+enum Owed: forget copy {
+    Nothing,
+    OneSpace,
+    // This many newlines, then an indentation.
+    Lines(u32, u32),
+}
+
+struct Out {
+    b: Buf<u8>,
+    // The column after the last text.
+    col: u32,
+    owed: Owed,
+}
+
+const SPACES: [u8; 64] = [b' '; 64];
+
+impl Out {
+    fn text(&mut self, t: &[u8], cols: u32) with Alloc, Panic {
+        match self.owed {
+            Nothing => (),
+            OneSpace => {
+                self.b.push(b' ');
+                self.col += 1
+            },
+            Lines(n, indent) => {
+                for _ in 0..n { self.b.push(b'\n') };
+                self.col = indent;
+                let left = usize::from(indent);
+                while SPACES.len() < left {
+                    self.b.extend_from_slice(&SPACES);
+                    left -= SPACES.len()
+                };
+                self.b.extend_from_slice(&SPACES[..left])
+            },
+        };
+        self.owed = Owed::Nothing;
+        self.b.extend_from_slice(t);
+        self.col += cols
+    }
+
+    fn mark(&mut self, m: Mark, here: Frame) with Alloc, Panic {
+        let broken = here.shape == Shape::Broken;
+        match m {
+            Space => self.space(),
+            Gap => self.text(b" ", 1),
+            Line => if broken { self.newline(1, here.indent) } else { self.space() },
+            Soft => if broken { self.newline(1, here.indent) },
+            Newline => self.newline(1, here.indent),
+            Blank => self.newline(2, here.indent),
+            Comma => if broken { self.text(b",", 1) },
+        }
+    }
+
+    fn space(&mut self) {
+        match self.owed {
+            Lines(_, _) => (),
+            _ => if !self.b.is_empty() { self.owed = Owed::OneSpace },
+        }
+    }
+
+    // Owes the larger of the breaks asked for in a row, at the last one's indentation.
+    fn newline(&mut self, n: u32, indent: u32) {
+        if self.b.is_empty() { return };
+        self.owed = match self.owed {
+            Lines(m, _) => if n < m { Owed::Lines(m, indent) } else { Owed::Lines(n, indent) },
+            _ => Owed::Lines(n, indent),
+        }
+    }
+
+    // The column the next text starts at.
+    fn column(&self) -> u32 with Panic {
+        match self.owed {
+            Nothing => self.col,
+            OneSpace => self.col + 1,
+            Lines(_, indent) => indent,
+        }
+    }
+}
+
+// Checks what `write` lays out over `src` on lines of `width` columns.
+fn lays(src: &[u8], width: u32, write: fn() with Page, want: Str) with Alloc, Panic {
+    let d = Draft::new(src, 16);
+    with Sheet(&mut d) { write() };
+    let got = d.render(width);
+    assert_eq(debug_str(&got), debug_str(want.as_bytes()))
+}
+
+// The arguments `one` and `two` of `f`, the first with a comment when `noted`.
+fn call_of_two(noted: Bool) with Page {
+    text(0, 1);
+    let l = list();
+    text(1, 2);
+    let i = items(l, Mark::Soft);
+    text(2, 5);
+    text(5, 6);
+    if noted {
+        comment(12, 16);
+        mark(Mark::Newline)
+    };
+    mark(Mark::Line);
+    let last = last_item();
+    text(7, 10);
+    end(last);
+    mark(Mark::Comma);
+    let c = end_items(i, Spill::Never);
+    text(10, 11);
+    end_list(c)
+}
+
+const CALL: &[u8] = b"f(one, two) // n";
+
+#[test]
+fn a_list_fits_at_exactly_the_width() with Alloc, Panic {
+    lays(CALL, 11, || call_of_two(false), "f(one, two)\n");
+    lays(CALL, 10, || call_of_two(false), "f(\n    one,\n    two,\n)\n")
+}
+
+fn followed() with Page {
+    call_of_two(false);
+    text(5, 6);
+    mark(Mark::Newline);
+    text(0, 11)
+}
+
+#[test]
+fn what_follows_a_list_counts_up_to_a_break() with Alloc, Panic {
+    lays(CALL, 12, followed, "f(one, two),\nf(one, two)\n");
+    lays(CALL, 11, followed, "f(\n    one,\n    two,\n),\nf(one, two)\n")
+}
+
+fn after() with Page {
+    call_of_two(false);
+    comment(12, 16);
+    mark(Mark::Newline)
+}
+
+#[test]
+fn a_comment_breaks_its_list_and_its_width_does_not_count() with Alloc, Panic {
+    lays(CALL, 80, || call_of_two(true), "f(\n    one, // n\n    two,\n)\n");
+    lays(CALL, 11, after, "f(one, two) // n\n")
+}
+
+// `f(one, { two })`, its block broken when `long`.
+fn call_with_a_block(long: Bool) with Page {
+    text(0, 1);
+    let l = list();
+    text(1, 2);
+    let i = items(l, Mark::Soft);
+    text(2, 6);
+    mark(Mark::Line);
+    let last = last_item();
+    let g = group();
+    text(7, 8);
+    let body = indent();
+    mark(if long { Mark::Newline } else { Mark::Line });
+    text(9, 12);
+    end(body);
+    mark(Mark::Line);
+    text(13, 14);
+    end(g);
+    end(last);
+    mark(Mark::Comma);
+    let c = end_items(i, Spill::LastItem);
+    text(14, 15);
+    end_list(c)
+}
+
+#[test]
+fn a_list_spills_into_its_last_item() with Alloc, Panic {
+    let src: &[u8] = b"f(one, { two })";
+    let spilled = "f(one, {\n    two\n})\n";
+    lays(src, 15, || call_with_a_block(false), "f(one, { two })\n");
+    lays(src, 14, || call_with_a_block(false), spilled);
+    lays(src, 80, || call_with_a_block(true), spilled);
+    lays(src, 7, || call_with_a_block(false), "f(\n    one,\n    {\n        two\n    },\n)\n")
+}
+
+fn pair() with Page {
+    let g = group();
+    text(0, 2);
+    mark(Mark::Line);
+    text(3, 4);
+    end(g);
+    mark(Mark::Newline);
+    mark(Mark::Blank);
+    mark(Mark::Newline);
+    mark(Mark::Space);
+    text(3, 4);
+    mark(Mark::Space)
+}
+
+#[test]
+fn columns_are_characters_and_breaks_in_a_row_are_one() with Alloc, Panic {
+    let src = "é b".as_bytes();
+    lays(src, 3, pair, "é b\n\nb\n");
+    lays(src, 2, pair, "é\nb\n\nb\n")
+}

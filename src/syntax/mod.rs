@@ -1,9 +1,9 @@
 //! Core W concrete syntax: tokens, AST, recursive-descent parser. Bottom to top: positions
 //! (`source`); the AST, as the leaf vocabulary (`vocab`), written bounds (`bounds`), types
 //! (`ty`), expressions and blocks (`expr`) and declarations (`decl`), with the span walk's
-//! trait (`spans`) below the nodes; reserved names (`builtin`) and tokens (`lex`); the tables a
-//! program leaves implicit (`derive`, `fill`); the grammar (`parse`); how a message reads to
-//! its author (`reading`).
+//! trait (`spans`) below the nodes; reserved names (`builtin`), raw identifiers (`raw`) and
+//! tokens (`lex`); the tables a program leaves implicit (`derive`, `fill`); the grammar
+//! (`parse`); how a message reads to its author (`reading`).
 
 /// The types of plain values: no type argument, region, resource or capability. A type query
 /// that tells none of them apart answers them all at once.
@@ -39,6 +39,17 @@ macro_rules! scalar_ty {
 
 pub(crate) use {plain_ty, scalar_ty};
 
+/// Writes each value to `$f` under `$f`'s own flags, as `write!` does not: `{:#}` of a node,
+/// Core W text (`raw`), is `{:#}` of every name in it.
+macro_rules! emit {
+    ($f:ident; $($x:expr),+ $(,)?) => {{
+        $(fmt::Display::fmt(&$x, $f)?;)+
+        fmt::Result::Ok(())
+    }};
+}
+
+pub(crate) use emit;
+
 mod bounds;
 mod builtin;
 mod decl;
@@ -47,6 +58,7 @@ mod expr;
 mod fill;
 mod lex;
 mod parse;
+mod raw;
 mod reading;
 mod source;
 mod spans;
@@ -61,6 +73,7 @@ pub use expr::*;
 pub use fill::*;
 pub use lex::*;
 pub use parse::*;
+pub(crate) use raw::*;
 pub use reading::*;
 pub use source::*;
 pub use spans::*;

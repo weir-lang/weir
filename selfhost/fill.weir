@@ -8,7 +8,7 @@ use std::string::{String};
 use ast::{Program, Item, Ty, FnTy, TypeParam, Param, CapParam, EffectDecl, StructDecl, EnumDecl};
 use ast::{Block, Stmt, Expr, ConstDecl, FnDecl, ExternDecl, HandlerDecl, CanonDecl, FieldInit};
 use ast::{Closure, LoopDomain, Guard, VariantMatch, NewInit, ParamSort, Recv, ReflectQuery};
-use parse_item::{PRELUDE};
+use std_names::{PRELUDE, STD_EFFECTS, STD_HOMED};
 
 // The ambient region and a homed struct's own region.
 const AMBIENT: &[u8] = b"_";
@@ -28,48 +28,10 @@ fn has(names: &Buf<String>, n: &[u8]) -> Bool {
     false
 }
 
-// The std items with Core W names that are homed structs (`Homes::homed` over the std items a
-// `use` loads). This front end does not load std, so the set is listed: every `pub` struct or
-// enum of std/*.weir that `weir elaborate` prints with a home in a parameter's type.
-const STD_HOMED: [Str; 24] = [
-    "Buf__std__buf",
-    "BufIter__std__buf",
-    "BufIntoIter__std__buf",
-    "OnceCell__std__cell",
-    "JsonIndex__std__codec",
-    "JsonCursor__std__codec",
-    "ByteBuf__std__codec",
-    "Deque__std__deque",
-    "DequeIter__std__deque",
-    "BinaryHeap__std__heap",
-    "LfmEpoch__std__lockfree",
-    "LockFreeMap__std__lockfree",
-    "MapGuard__std__lockfree",
-    "HashMap__std__map",
-    "MapIter__std__map",
-    "MapKeys__std__map",
-    "MapValues__std__map",
-    "MapIterMut__std__map",
-    "HashSet__std__set",
-    "SetIter__std__set",
-    "String__std__string",
-    "Notify__std__sync",
-    "Watch__std__sync",
-    "Channel__std__sync",
-];
-
-// Whether the std item with Core W name `core` is a homed struct (`STD_HOMED`).
-fn std_homed(core: &String) -> Bool {
-    for n in &STD_HOMED { if core.eq_str(*n) { return true } };
+// Whether a `use` line of `prog` imports the std item with Core W name `core`.
+fn imports(prog: &Program, core: Str) -> Bool {
+    for u in &prog.uses { for i in &u.items { if i.core.eq_str(core) { return true } } };
     false
-}
-
-// Whether the std effect with Core W name `core` serves a region (`Homes::served`): listed as
-// `STD_HOMED` is, the effects of std/*.weir whose capability in a `fn` type gets `[_]`.
-fn std_served(core: &String) -> Bool {
-    core.eq_str("Decoder__std__codec")
-        || core.eq_str("Journal__std__durable")
-        || core.eq_str("Display__std__string")
 }
 
 // `b` as a `String`.
@@ -102,9 +64,11 @@ fn mentions(cx: &Homes, t: &Ty, tps: &Buf<String>, dflt: &[u8], r: &[u8]) -> Boo
             for a in args { if mentions(cx, a, tps, dflt, r) { return true } };
             false
         },
-        Ty::Boxed(x, inner) | Ty::RRef(x, inner) | Ty::Ptr(x, inner) | Ty::Gen(x, inner) | Ty::Rc(_, x, inner) => {
-            x.as_bytes() == r || mentions(cx, inner, tps, x.as_bytes(), r)
-        },
+        Ty::Boxed(x, inner)
+        | Ty::RRef(x, inner)
+        | Ty::Ptr(x, inner)
+        | Ty::Gen(x, inner)
+        | Ty::Rc(_, x, inner) => { x.as_bytes() == r || mentions(cx, inner, tps, x.as_bytes(), r) },
         Ty::Mutex(inner) => {
             let owned_payload = match &**inner {
                 Ty::Named(n, None, _) => has(&cx.owned, n.as_bytes()),
@@ -112,13 +76,13 @@ fn mentions(cx: &Homes, t: &Ty, tps: &Buf<String>, dflt: &[u8], r: &[u8]) -> Boo
             };
             mentions(cx, inner, tps, if owned_payload { HOME } else { dflt }, r)
         },
-        Ty::Borrow(_, x, _) | Ty::Atomic(x) | Ty::Cont(x, _) | Ty::Queue(x, _) | Ty::Slots(x, _) | Ty::Slice(x) | Ty::Array(_, x) => mentions(
-            cx,
-            x,
-            tps,
-            dflt,
-            r,
-        ),
+        Ty::Borrow(_, x, _)
+        | Ty::Atomic(x)
+        | Ty::Cont(x, _)
+        | Ty::Queue(x, _)
+        | Ty::Slots(x, _)
+        | Ty::Slice(x)
+        | Ty::Array(_, x) => mentions(cx, x, tps, dflt, r),
         Ty::Mem(x) => x.as_bytes() == r,
         Ty::Fn(f) => fn_mentions(cx, f, tps, r),
         // A box's region is outside the `fn` type's binders.
@@ -154,14 +118,12 @@ impl Homes {
     // Each set is the least fixpoint of a monotone test, reached here by rounds until none grows.
     fn new(prog: &Program) -> Homes with Alloc, Panic {
         let cx = Homes { homed: Buf::new(), owned: Buf::new(), served: Buf::new() };
-        // The prelude's `Alloc` and `Free` serve a region (`RootEffect::serves_region`).
-        cx.served.push(String::from_str("Alloc"));
-        cx.served.push(String::from_str("Free"));
-        for u in &prog.uses {
-            for i in &u.items {
-                if std_homed(&i.core) { cx.homed.push(i.core.clone()) };
-                if std_served(&i.core) { cx.served.push(i.core.clone()) }
-            }
+        for e in &PRELUDE { if e.served { cx.served.push(String::from_str(e.name)) } };
+        if !prog.uses.is_empty() {
+            for e in &STD_EFFECTS {
+                if e.served && imports(prog, e.name) { cx.served.push(String::from_str(e.name)) }
+            };
+            for t in &STD_HOMED { if imports(prog, *t) { cx.homed.push(String::from_str(*t)) } }
         };
         // An effect whose op signature holds a `fn` type with a capability of a served effect
         // names `_` once that capability's region is filled, so it is served too.
@@ -459,6 +421,12 @@ fn mark_shared(prog: &mut Program) with Alloc, Panic {
         }
     };
     let stateless: Buf<String> = Buf::new();
+    for e in &PRELUDE { if e.stateless { stateless.push(String::from_str(e.name)) } };
+    if !prog.uses.is_empty() {
+        for e in &STD_EFFECTS {
+            if e.stateless && imports(prog, e.name) { stateless.push(String::from_str(e.name)) }
+        }
+    };
     for it in &prog.items {
         let Item::Effect(e) = it else { continue };
         let declared = false;
@@ -491,12 +459,12 @@ fn bound_traits(tps: &Buf<TypeParam>, out: &mut Buf<String>) with Alloc {
     }
 }
 
-// Whether `n` names an effect: the file's, the prelude's (src/prelude.rs), or one a `use` line
-// imports, which this front end takes to be one where a row names it.
+// Whether `n` names an effect: the file's, the prelude's, or one a `use` line imports.
 fn names_effect(prog: &Program, n: &String) -> Bool {
     for it in &prog.items { if let Item::Effect(e) = it { if e.name == *n { return true } } };
-    for u in &prog.uses { for i in &u.items { if i.core == *n { return true } } };
-    for p in &PRELUDE { if n.eq_str(*p) { return true } };
+    for e in &PRELUDE { if n.eq_str(e.name) { return true } };
+    if prog.uses.is_empty() { return false };
+    for e in &STD_EFFECTS { if n.eq_str(e.name) { return imports(prog, e.name) } };
     false
 }
 
@@ -716,11 +684,18 @@ fn walk_expr(cx: &Homes, e: &mut Expr, tps: &Buf<String>) with Alloc, Panic {
         },
         Expr::ArrayLit(es) => exprs(cx, es, tps),
         Expr::Perform(f) => exprs(cx, &mut f.args, tps),
-        Expr::Field(x, _) | Expr::ReflectField(x, _) | Expr::Borrow(_, x) | Expr::Deref(x, _) | Expr::Event(x) | Expr::Resume(_, x) | Expr::Abort(x) | Expr::Return(Some(x)) | Expr::Break(_, Some(x)) | Expr::Assign(x, _) | Expr::Binary(_, x, _) | Expr::Match(_, x, _) => walk_expr(
-            cx,
-            &mut **x,
-            tps,
-        ),
+        Expr::Field(x, _)
+        | Expr::ReflectField(x, _)
+        | Expr::Borrow(_, x)
+        | Expr::Deref(x, _)
+        | Expr::Event(x)
+        | Expr::Resume(_, x)
+        | Expr::Abort(x)
+        | Expr::Return(Some(x))
+        | Expr::Break(_, Some(x))
+        | Expr::Assign(x, _)
+        | Expr::Binary(_, x, _)
+        | Expr::Match(_, x, _) => walk_expr(cx, &mut **x, tps),
         Expr::Dyn(d) => walk_expr(cx, &mut d.closure, tps),
         Expr::If(i) => {
             walk_expr(cx, &mut i.cond, tps);

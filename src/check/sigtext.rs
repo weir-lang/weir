@@ -102,7 +102,7 @@ pub fn fn_header(f: &FnDecl, idx: &Index<'_>) -> String {
     );
     // The limit expanded, so narrowing a `pub limit` changes the header (R-Interface).
     let limit = idx.fn_bound(&f.name).filter(|_| f.limit.is_some());
-    print::ret_with_limit(&mut header, &f.ret, limit.as_ref());
+    header.push_str(&print::ret_with_limit(&f.ret, limit.as_ref()).to_string());
     let reqs: Vec<String> = (f.requires.iter())
         .map(|r| print::require_text(&r.folded()))
         .collect();

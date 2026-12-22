@@ -8,6 +8,7 @@
 use std::buf::{Buf};
 use std::string::{String};
 use std::clone::{Clone, CopyClone, DeriveClone};
+use std::cmp::{Eq, Hash, DeriveEq, DeriveHash};
 use token::{IntTy, FloatTy};
 
 // A control kind: an op's, a clause's or a continuation's.
@@ -25,6 +26,24 @@ pub enum InlineHint: forget copy {
     Inline,
     Always,
     Never,
+}
+
+impl InlineHint {
+    // The attribute's text between `#[` and `]`.
+    pub fn name(self) -> Str {
+        match self {
+            InlineHint::Inline => "inline",
+            InlineHint::Always => "inline(always)",
+            InlineHint::Never => "inline(never)",
+        }
+    }
+}
+
+// Whether another package's compile-time code may call a function: `Declared` where the program
+// wrote `const fn` (R-Comptime clause 8).
+pub enum Evaluable: forget copy {
+    Implied,
+    Declared,
 }
 
 // A destruction kind.
@@ -94,6 +113,7 @@ pub enum Ty {
     NewQueue,
     Waker,
     Fd,
+    Group,
     Atomic(Box<Ty>),
     Mutex(Box<Ty>),
     Slots(Box<Ty>, Kind),
@@ -101,7 +121,7 @@ pub enum Ty {
     // An owner: its class, its brand and its release list.
     Owner(RegionClass, Option<String>, Buf<Ty>),
     Fn(Box<FnTy>),
-    // `Box[r] dyn [mut] [&] fn …`; `true`: marked `&`, may hold borrows (R-Dyn clause 9).
+    // `Box[r] dyn [mut] [&] [for<…>] fn …`; `true`: marked `&`, may hold borrows (R-Dyn clause 9).
     Dyn(String, Mutability, Bool, Box<FnTy>),
     Param(String),
     Fixed(IntTy),
@@ -175,11 +195,21 @@ pub struct TypeParam {
     pub default: Option<Ty>,
 }
 
+// Whether an op's clause may keep a `fn` parameter past the perform (R-Held).
+pub enum Held {
+    No,
+    // `held`: through `task(f)`.
+    Task,
+    // `held(g)`: through `task_in(g, f)`, `g` the op's `&Group` parameter whose group the task
+    // joins (clause 11).
+    Group(String),
+}
+
 // A value parameter, a struct field or a handler field.
 pub struct Param {
     pub name: String,
     pub ty: Ty,
-    pub held: Bool,
+    pub held: Held,
     pub keep: Bool,
     pub mutable: Bool,
     pub out: Bool,
@@ -262,8 +292,10 @@ pub struct OpDecl {
     pub ret: Ty,
     pub row: Option<Buf<String>>,
     pub terminates: Bool,
+    pub ensures: Buf<Ensure>,
 }
 
+// `ops` are the ones the effect declares itself; its capabilities also have its parents'.
 pub struct EffectDecl {
     pub name: String,
     pub parents: Buf<String>,
@@ -372,29 +404,51 @@ pub struct Require {
     pub rhs: FactTerm,
 }
 
-// `path + offset`, an integer alone (empty path), or a `const` alone (`konst`). The offset is
-// Rust's `i128`, kept as a sign and a magnitude.
+// A result fact (R-EnsureFact): over the parameters and `result`, or under a guard over the
+// parameters and its binder.
+pub struct Ensure {
+    pub guard: Option<PayloadGuard>,
+    pub fact: Require,
+}
+
+// `V(x) =>`: the fact speaks of `x`, the one payload of a result of variant `V`.
+pub struct PayloadGuard {
+    pub variant: String,
+    pub binder: String,
+}
+
+// `path ± C₁ ± C₂ … ± offset`: a parameter or an integer field of one, then `const`s and one
+// integer; `path` is empty for a constant. The integer is a sign and a magnitude, zero
+// non-negative.
 pub struct FactTerm {
     pub path: Buf<String>,
     pub negative: Bool,
     pub offset: u64,
-    pub konst: Option<String>,
+    pub consts: Buf<FactConst>,
 }
 
-// The two ends of an origin's element range.
-pub struct FactRange {
-    pub lo: FactTerm,
-    pub hi: FactTerm,
+// A `const` a fact term adds, or subtracts when `negative`.
+pub struct FactConst {
+    pub negative: Bool,
+    pub name: String,
 }
 
-// A result origin: `v.f` or `v[lo..hi]`.
+// The elements an origin names: `[i]`, or `[lo..hi]` for any range but `[i..i + 1]`, which is
+// `[i]`.
+pub enum OriginRange {
+    At(FactTerm),
+    Span(FactTerm, FactTerm),
+}
+
+// A result origin: `v.f`, `v[i]` or `v[lo..hi]`.
 pub struct OriginPath {
     pub path: Buf<String>,
-    pub range: Option<FactRange>,
+    pub range: Option<OriginRange>,
 }
 
 pub struct FnDecl {
     pub public: Bool,
+    pub evaluable: Evaluable,
     pub test: Bool,
     pub inline: Option<InlineHint>,
     pub name: String,
@@ -403,6 +457,7 @@ pub struct FnDecl {
     pub ret: Ty,
     pub limit: Option<BoundExpr>,
     pub requires: Buf<Require>,
+    pub ensures: Buf<Ensure>,
     pub body: Block,
     pub tparams: Buf<TypeParam>,
 }
@@ -487,10 +542,12 @@ pub struct HandlerDecl {
     pub effect_args: Buf<Ty>,
 }
 
-// One name a `use` line imports: its path, the name it is bound to, and its Core W name.
+// One name a `use` line imports: its path, the name it is bound to, whether only `r#name` reads
+// as the item, and its Core W name.
 pub struct UseItem {
     pub path: Buf<String>,
     pub name: String,
+    pub raw: Bool,
     pub core: String,
 }
 
@@ -811,12 +868,21 @@ pub enum Expr {
     ReflectMatch(Box<VariantMatch>),
 }
 
+fn expr_size() -> Unit with Panic {
+    if size_of::<Expr>() != 48 { Panic.panic("an expression is not 48 bytes") }
+}
+
+const _: Unit = expr_size();
+
 // Types, bounds and facts are copied where the parser and `fill_homes` substitute or reuse them;
 // a derive is installed only in the type's own module (S-Coherence), so they are all here.
+impl Eq for FactConst = DeriveEq;
 impl Clone for Kind = CopyClone;
 impl Clone for Destr = CopyClone;
 impl Clone for RegionClass = CopyClone;
 impl Clone for Count = CopyClone;
+impl Eq for Count = DeriveEq;
+impl Hash for Count = DeriveHash;
 impl Clone for Mutability = CopyClone;
 impl Clone for Lane = CopyClone;
 impl Clone for ParamSort = CopyClone;
@@ -833,6 +899,7 @@ impl Clone for ReflectBound = DeriveClone;
 impl Clone for CanonBound = DeriveClone;
 impl Clone for TypeBoundDecl = DeriveClone;
 impl Clone for TypeParam = DeriveClone;
+impl Clone for Held = DeriveClone;
 impl Clone for Param = DeriveClone;
 impl Clone for CapParam = DeriveClone;
 impl Clone for OpKind = DeriveClone;
@@ -844,5 +911,6 @@ impl Clone for BoundExpr = DeriveClone;
 impl Clone for BoundTerm = DeriveClone;
 impl Clone for BoundNames = DeriveClone;
 impl Clone for FactTerm = DeriveClone;
-impl Clone for FactRange = DeriveClone;
+impl Clone for FactConst = DeriveClone;
+impl Clone for OriginRange = DeriveClone;
 impl Clone for OriginPath = DeriveClone;

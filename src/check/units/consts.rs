@@ -123,11 +123,17 @@ impl<'p> Checker<'p> {
                 reported: self.diags.len() > at,
             });
         }
-        // W-Const clause 3: a length names a `usize` `const`, a fact term an integer one.
+        // W-Const clause 3: a length names a `usize` `const`, a fact term an integer one. A
+        // value read as a `const` names one (W-Name).
         for r in &prog.const_refs {
             let c = graph.const_decl(r.name.as_str());
             let msg = match (r.role, c) {
-                (ConstRole::Value, _) | (ConstRole::Fact, None) => continue,
+                (ConstRole::Value, None) => {
+                    let msg = format!("`{}` is read as a `const`, and none has that name", r.name);
+                    self.err(Rule::Name, r.span, msg);
+                    continue;
+                }
+                (ConstRole::Value, Some(_)) | (ConstRole::Fact, None) => continue,
                 (ConstRole::Len | ConstRole::Fact, Some(c)) if fits(r.role, c) => continue,
                 (ConstRole::Len, None) => format!(
                     "`{}` is not a `const`: a type's length (`Array[n] T`, `Simd[n] T`) is an integer literal or a `usize` `const`",
@@ -331,4 +337,24 @@ fn naming_site(at: ItemRef, to: &ItemRef) -> Span {
         ItemRef::Effect(_) | ItemRef::Limit(_) | ItemRef::Enum(_) | ItemRef::Canon(_) => {}
     }
     site.unwrap_or(at.span())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::check::Rule;
+
+    /// A value read as a `const` that no item declares, which no source text parses to but an
+    /// edited tree can hold, is W-Name where it is read: a run would have no value for it.
+    #[test]
+    fn a_const_use_naming_no_const_is_an_error() {
+        let src = "const N: Int = 3;\nfn main() -> Int { N }\n";
+        let mut prog = (crate::Analysis::new("t.w", src).into_program()).expect("parses");
+        let rules = |p: &crate::syntax::Program| -> Vec<Rule> {
+            let r = crate::check::report(p, None, None).expect("uncancellable");
+            r.diags.iter().map(|d| d.rule).collect()
+        };
+        assert_eq!(rules(&prog), []);
+        prog.consts.clear();
+        assert_eq!(rules(&prog), [Rule::Name]);
+    }
 }

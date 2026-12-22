@@ -5,18 +5,20 @@
 use std::buf::{Buf};
 use std::bytes::{put_uint};
 use std::map::{HashMap};
-use lex::{next_ident};
+use lex::{next_ident, encode_str};
 use std::string::{String};
 use ast::{Program, Item, EffectDecl, OpDecl, LimitItem, CanonDecl, StructDecl, EnumDecl, FnDecl};
 use ast::{ConstDecl, ExternDecl, HandlerDecl, Clause, Use, InlineHint, ends_in_fn, Abi, Destr};
-use ast::{Dispatch, Foreign, Policy, Recv};
+use ast::{Dispatch, Foreign, Policy, Recv, Evaluable, UseItem};
 use print_ty::{put, comma, names, ty, tys, type_args, type_params, cap_params, params, require};
-use print_ty::{bound_expr, kind_name, destr_name, encode_str};
-use print_expr::{block, expr_at, Prec};
+use print_ty::{ensures, bound_expr, kind_name, destr_name, put_beside, put_bound, fn_params, fields};
+use print_expr::{block, expr_at, separate_comparisons, Prec, Binders, Around};
 
 // Appends `prog` as `weir elaborate` prints it (`print::program`): its `use` lines, then its items
 // in source order but each effect after its parents, each item's names as its file binds them.
 pub fn program(out: &mut Buf<u8>, prog: &Program) with Alloc, Panic {
+    let binders: Buf<String> = Buf::new();
+    with Around(&mut binders);
     let order = collect_items(prog);
     if prog.uses.len() == 0 {
         print_items(out, prog, &order);
@@ -27,7 +29,7 @@ pub fn program(out: &mut Buf<u8>, prog: &Program) with Alloc, Panic {
     for u in &prog.uses {
         use_line(out, u);
         for it in &u.items {
-            bound.insert(it.core.clone(), it.name.clone());
+            bound.insert(it.core.clone(), binding(it));
         }
     };
     out.push(b'\n');
@@ -40,12 +42,17 @@ pub fn program(out: &mut Buf<u8>, prog: &Program) with Alloc, Panic {
     while let Some((lo, hi)) = next_ident(text, cursor) {
         if let Some(n) = bound.get_view(&text[lo..hi]) {
             out.extend_from_slice(&text[copied..lo]);
-            put(out, n);
+            out.extend_from_slice(n.as_bytes());
             copied = hi;
         };
         cursor = hi
     };
     out.extend_from_slice(&text[copied..text.len()])
+}
+
+// The name a `use` binds, as its line and each use of it write it.
+fn binding(it: &UseItem) -> String with Alloc {
+    if it.raw { String::from_fmt(f"r#{it.name}") } else { it.name.clone() }
 }
 
 // `use a::b::{x, y as z};`.
@@ -55,19 +62,21 @@ fn use_line(out: &mut Buf<u8>, u: &Use) with Alloc, Panic {
     out.extend_from_str("::{");
     for i in 0.., it in &u.items {
         comma(out, i);
-        path(out, &it.path);
-        let n = it.path.len();
-        let renamed = n == 0 || it.path.get_ref_checked(n - 1).as_bytes() != it.name.as_bytes();
-        if renamed {
-            out.extend_from_str(" as ");
-            put(out, &it.name);
-        }
+        let last = it.path.len() - 1;
+        if it.path.get_ref_checked(last) == &it.name {
+            path(out, &it.path[..last]);
+            if 0 < last { out.extend_from_str("::") }
+        } else {
+            path(out, &it.path);
+            out.extend_from_str(" as ")
+        };
+        out.extend_from_slice(binding(it).as_bytes())
     };
     out.extend_from_str("};\n")
 }
 
 // `a::b::c`.
-fn path(out: &mut Buf<u8>, ps: &Buf<String>) with Alloc {
+fn path(out: &mut Buf<u8>, ps: &[String]) with Alloc {
     for i in 0.., p in ps {
         if 0 < i { out.extend_from_str("::") };
         put(out, p);
@@ -141,7 +150,7 @@ fn later_parent(
 }
 
 // The items at `order`, a blank line between two.
-fn print_items(out: &mut Buf<u8>, prog: &Program, order: &Buf<usize>) with Alloc, Panic {
+fn print_items(out: &mut Buf<u8>, prog: &Program, order: &Buf<usize>) with Alloc, Panic, Binders {
     for k in 0.., &i in order {
         if 0 < k { out.push(b'\n') };
         item(out, prog.items.get_ref_checked(i));
@@ -149,7 +158,8 @@ fn print_items(out: &mut Buf<u8>, prog: &Program, order: &Buf<usize>) with Alloc
     }
 }
 
-fn item(out: &mut Buf<u8>, i: &Item) with Alloc, Panic {
+fn item(out: &mut Buf<u8>, i: &Item) with Alloc, Panic, Binders {
+    let start = out.len();
     match i {
         Item::Effect(e) => effect(out, e),
         Item::Limit(b) => limit_item(out, b),
@@ -160,7 +170,8 @@ fn item(out: &mut Buf<u8>, i: &Item) with Alloc, Panic {
         Item::Handler(h) => handler(out, h),
         Item::Const(c) => const_decl(out, c),
         Item::Canon(c) => canon_decl(out, c),
-    }
+    };
+    separate_comparisons(out, start)
 }
 
 // A member of an item body on a line of its own.
@@ -175,7 +186,7 @@ fn close_brace(out: &mut Buf<u8>, members: Bool) with Alloc {
 
 fn limit_item(out: &mut Buf<u8>, b: &LimitItem) with Alloc {
     out.extend_from_str("limit ");
-    put(out, &b.name);
+    put_bound(out, &b.name);
     out.extend_from_str(" = ");
     bound_expr(out, &b.expr);
     out.push(b';')
@@ -211,6 +222,7 @@ fn op(out: &mut Buf<u8>, o: &OpDecl) with Alloc {
         out.push(b'}');
     };
     if o.terminates { out.extend_from_str(" terminates") };
+    ensures(out, &o.ensures);
     out.push(b';')
 }
 
@@ -240,7 +252,7 @@ fn shape_attrs(out: &mut Buf<u8>, fix: Bool, affine: Bool, copy: Bool, align: Op
     }
 }
 
-fn struct_decl(out: &mut Buf<u8>, s: &StructDecl) with Alloc, Panic {
+fn struct_decl(out: &mut Buf<u8>, s: &StructDecl) with Alloc, Panic, Binders {
     if let Some(g) = &s.on_abort {
         out.extend_from_str("#[on_abort = ");
         put(out, g);
@@ -317,23 +329,23 @@ fn enum_decl(out: &mut Buf<u8>, e: &EnumDecl) with Alloc {
 // An inline hint's attribute on its own line, then `indent` (`print::inline_hint`).
 fn inline_hint(out: &mut Buf<u8>, hint: Option<InlineHint>, indent: Str) with Alloc {
     if let Some(h) = hint {
-        out.extend_from_str(match h {
-            InlineHint::Inline => "#[inline]\n",
-            InlineHint::Always => "#[inline(always)]\n",
-            InlineHint::Never => "#[inline(never)]\n",
-        });
+        out.extend_from_str("#[");
+        out.extend_from_str(h.name());
+        out.extend_from_str("]\n");
         out.extend_from_str(indent)
     }
 }
 
-fn fn_decl(out: &mut Buf<u8>, f: &FnDecl) with Alloc, Panic {
+fn fn_decl(out: &mut Buf<u8>, f: &FnDecl) with Alloc, Panic, Binders {
     if f.test { out.extend_from_str("#[test]\n") };
     inline_hint(out, f.inline, "");
-    out.extend_from_str(if f.public { "pub fn " } else { "fn " });
+    if f.public { out.extend_from_str("pub ") };
+    if let Evaluable::Declared = f.evaluable { out.extend_from_str("const ") };
+    out.extend_from_str("fn ");
     put(out, &f.name);
     type_params(out, &f.tparams);
     cap_params(out, &f.caps);
-    params(out, &f.params);
+    fn_params(out, &f.params);
     out.extend_from_str(" -> ");
     // A return type ending in a `fn` type is parenthesised under a limit (`print::ret_with_limit`).
     let parens = f.limit.is_some() && ends_in_fn(&f.ret);
@@ -351,18 +363,20 @@ fn fn_decl(out: &mut Buf<u8>, f: &FnDecl) with Alloc, Panic {
             require(out, r);
         }
     };
+    ensures(out, &f.ensures);
     out.push(b' ');
     block(out, &f.body, 0)
 }
 
-fn const_decl(out: &mut Buf<u8>, c: &ConstDecl) with Alloc, Panic {
+fn const_decl(out: &mut Buf<u8>, c: &ConstDecl) with Alloc, Panic, Binders {
     out.extend_from_str(if c.public { "pub const " } else { "const " });
-    put(out, &c.name);
+    // `const fn` starts a function.
+    put_beside(out, &c.name, b"fn");
     out.extend_from_str(": ");
     ty(out, &c.ty);
     out.extend_from_str(" = ");
-    // A parsed initialiser is a body with only a tail; one elaboration added statements to
-    // (implicit drops, surface.md §9) prints as a block expression.
+    // An initialiser is a body with only a tail; one an edit gave statements prints as a block
+    // expression.
     if 0 < c.body.stmts.len() {
         block(out, &c.body, 0)
     } else if let Some(t) = &c.body.tail {
@@ -371,7 +385,7 @@ fn const_decl(out: &mut Buf<u8>, c: &ConstDecl) with Alloc, Panic {
     out.push(b';')
 }
 
-fn extern_decl(out: &mut Buf<u8>, x: &ExternDecl) with Alloc, Panic {
+fn extern_decl(out: &mut Buf<u8>, x: &ExternDecl) with Alloc, Panic, Binders {
     out.extend_from_str(match x.abi {
         Abi::C => "extern \"C\" fn ",
         Abi::CUnwind => "extern \"C-unwind\" fn ",
@@ -399,12 +413,12 @@ fn extern_decl(out: &mut Buf<u8>, x: &ExternDecl) with Alloc, Panic {
     }
 }
 
-fn handler(out: &mut Buf<u8>, h: &HandlerDecl) with Alloc, Panic {
+fn handler(out: &mut Buf<u8>, h: &HandlerDecl) with Alloc, Panic, Binders {
     out.extend_from_str("handler ");
     put(out, &h.name);
     type_params(out, &h.tparams);
     cap_params(out, &h.caps);
-    if 0 < h.fields.len() { params(out, &h.fields) };
+    if 0 < h.fields.len() { fields(out, &h.fields) };
     out.extend_from_str(" for ");
     put(out, &h.effect);
     type_args(out, &h.effect_args);
@@ -450,7 +464,7 @@ fn handler(out: &mut Buf<u8>, h: &HandlerDecl) with Alloc, Panic {
     close_brace(out, 0 < h.clauses.len() || h.finally.is_some())
 }
 
-fn clause(out: &mut Buf<u8>, c: &Clause) with Alloc, Panic {
+fn clause(out: &mut Buf<u8>, c: &Clause) with Alloc, Panic, Binders {
     inline_hint(out, c.inline, "    ");
     out.extend_from_str(kind_name(c.kind));
     out.push(b' ');

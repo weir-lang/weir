@@ -108,7 +108,7 @@ pub fn elaborate(
     let consts = prog.consts.iter().enumerate().skip(done.consts);
     for (i, c) in consts.filter(|(_, c)| user(c.span)) {
         let body = pass.body(&[], &c.body, |elab| elab.push_root_caps(&c.caps));
-        bodies.push((BodyAt::Const(i), body));
+        bodies.push((BodyAt::Const(i), pass.initialiser(body, &c.ty)));
     }
     let Pass {
         mut errors, ids, ..
@@ -176,6 +176,25 @@ impl<'p> Pass<'_, 'p> {
         let mut body = body.clone();
         elab.elaborate_body_root(&mut body);
         body
+    }
+
+    /// A `const` of type `ty`'s elaborated body as its one expression (syntax.md `const`): a
+    /// block when elaboration put statements before its value.
+    fn initialiser(&mut self, body: Block, ty: &Ty) -> Block {
+        if body.stmts.is_empty() {
+            return body;
+        }
+        let (span, end) = (body.span, body.end);
+        let id = self.ids.expr();
+        self.types.push(id, ty.clone());
+        let kind = ExprKind::Block(body);
+        Block {
+            stmts: Vec::new(),
+            tail: Some(Box::new(Expr { kind, span, id })),
+            span,
+            end,
+            id: self.ids.block(),
+        }
     }
 }
 

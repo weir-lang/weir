@@ -1,0 +1,661 @@
+// The lossless tree of a surface file: nodes of a kind over the file's tokens, trivia included. The
+// tree is one table in preorder, a row for a node or a token, each holding the size of its
+// subtree: a node's children start at the next row and each ends where the next one starts, a walk
+// over the whole tree is a scan, and nothing is allocated a node. `Builder` makes one from the
+// parser's calls, which know a node's kind only at its end.
+use std::buf::{Buf};
+use std::clone::{Clone, CopyClone};
+use std::cmp::{DeriveEq, Eq};
+use std::debug::{Debug, DeriveDebug};
+use std::iter::{Iterator};
+use surface::token::{Tok, Token, text};
+use surface::token::{Doc, Kw, Outer};
+use surface::word::{Word};
+
+pub enum Kind: forget copy {
+    File,
+    Use,
+    UseList,
+    // `as name` after an imported item or module.
+    UseAlias,
+    // An attribute before an item or a member: `#[test]`, `#[builtin]`,
+    // `#[on_abort = f]`, `#[inline]`, `#[inline(always)]` or `#[inline(never)]`.
+    ItemAttr,
+    // `#[builtin] type Name<…>;`: a built-in type's declaration.
+    BuiltinType,
+    Effect,
+    // `default battr+` of an effect: the bound its bare capability atoms take.
+    EffectDefault,
+    Op,
+    OpParam,
+    // `limit NAME = BEXPR;`.
+    LimitItem,
+    // A bound expression: terms joined by `+`, each a `QualName` (a `limit` item) or a
+    // `BoundParts`.
+    BoundExpr,
+    // Written components of a bound, at least one: `BoundNames`, `BoundGround`, `Edges`.
+    BoundParts,
+    // `names any`, `names only {E, …}` or `names except {E, …}`.
+    BoundNames,
+    // `ground [except] {atom, …}`.
+    BoundGround,
+    Struct,
+    // `[pub] ty`, one field of a tuple struct, `struct N(pub A, B);`: the field `_i` of its place.
+    TupleField,
+    Attr,
+    // `unsafe portable(T, …)` among a struct's attributes: the type parameters it names.
+    UnsafePortable,
+    // `align(N)` among a struct's or enum's attributes.
+    AlignAttr,
+    DropGlue,
+    Enum,
+    Variant,
+    Fn,
+    Recv,
+    Param,
+    Extern,
+    ExternRow,
+    // `link "sym"` in an extern's row's place.
+    ExternLink,
+    // `const NAME: ty = e;`
+    Const,
+    Handler,
+    HandlerAttr,
+    // `in c` after a handler's effect: the capability whose region an `Alloc`/`Free` handler
+    // serves.
+    HandlerServes,
+    Clause,
+    Finally,
+    Trait,
+    TraitMethod,
+    Impl,
+    // `H<σ̄>` after `impl`: a named generic impl.
+    ImplName,
+    ImplTrait,
+    // `= H` ending an `impl` without a body: the canonical impl is named impl `H`.
+    ImplAlias,
+    ImplMethod,
+    // `type X;` in a trait, `type X = U;` in an impl: an associated type.
+    AssocType,
+    // `row E;` in a trait: its associated row, which each impl fixes (closure rows).
+    AssocRow,
+    // `X = U` among a trait bound's arguments: an associated type bound.
+    AssocArg,
+    TParams,
+    TParam,
+    TBound,
+    DropsBound,
+    TraitBound,
+    // `Fn(τ̄) [-> τ]`: a closure trait bound, `FnK<τ̄, τ>`.
+    FnBound,
+    // `reflect [struct] [(Tr, …)]`.
+    ReflectBound,
+    Row,
+    RowAtom,
+    // `name` or `m::name`, `a::b::name`: an effect, trait, handler or bound named where only an
+    // item can be (a row, a bound, `for`, an effect's parents, a bound's `names`).
+    QualName,
+    // `requires` and its comma-separated atoms.
+    Requires,
+    // `ensures` and its comma-separated atoms.
+    Ensures,
+    // `where` and its comma-separated predicates.
+    Where,
+    // `X::A: bounds`, one predicate of a `where`.
+    WherePred,
+    // `invariant` after a struct's attributes and its comma-separated atoms.
+    Invariant,
+    // `term op term`, one comparison.
+    FactAtom,
+    // One comma-separated item of `ensures`: an optional guard and its `&&`-joined atoms.
+    FactChain,
+    // `V(pat) =>` before an `ensures` chain: its atoms speak of the payload of variant `V`.
+    FactGuard,
+    // A fact term: an expression at additive precedence.
+    FactTerm,
+    // An origin range's bound: `path ± int` or an integer.
+    OriginTerm,
+    // The `-` of a negative integer literal origin term.
+    FactSign,
+    BoundDecl,
+    BoundOpKind,
+    BoundRow,
+    // `inside(x, …)` of a bound: the names inside the parentheses.
+    BoundInside,
+    Region,
+    Ty,
+    TArgs,
+    OriginList,
+    OriginPath,
+    FnRParams,
+    // `edges {A, S}`: a bound's edges component.
+    Edges,
+    Block,
+    StmtLet,
+    StmtWith,
+    StmtExpr,
+    ExprUnit,
+    ExprLit,
+    // `f"…{e}…"`: its `Interp` piece tokens, each hole's expression between two.
+    ExprInterp,
+    ExprName,
+    ExprPath,
+    ExprCall,
+    ExprMethodCall,
+    ExprField,
+    ExprStructLit,
+    ExprNew,
+    ExprUnary,
+    ExprBorrow,
+    ExprBinary,
+    // `a..b` or `a..=b`, a range value.
+    ExprRange,
+    // `x in lo..hi` or `x in lo..=hi`: whether `x` lies in the range (its `..` is its own token).
+    ExprIn,
+    // `a ?? b`: the payload of an `Option`, else `b`.
+    ExprCoalesce,
+    ExprTry,
+    ExprIndex,
+    IndexArg,
+    // `[x; n]`, a repeat.
+    ExprArray,
+    // `[a, b, …]`, a list.
+    ExprArrayList,
+    ExprAssign,
+    ExprIf,
+    ExprMatch,
+    ExprLoop,
+    ExprWhile,
+    // `let pattern = [&[mut]] scrutinee`: the condition of an `if let` or a `while let`.
+    LetCond,
+    ExprFor,
+    // `comptime for x in <FieldDomain> { … }`.
+    ExprFieldLoop,
+    // `variants::<T>()`, `fields::<T>()` or `v.fields()`.
+    FieldDomain,
+    // `x.[f]`.
+    ExprReflectField,
+    // `T { [f]: e }` or `[v] { [f]: e }`.
+    ExprReflectLit,
+    // `comptime match [&[mut]] x { [v](p) => e }`.
+    ExprReflectMatch,
+    ExprBlock,
+    ExprWrapping,
+    ExprShield,
+    // `within BEXPR { … }`.
+    ExprWithin,
+    // `unsafe { … }`.
+    ExprUnsafe,
+    ExprWith,
+    ExprClosure,
+    // `move(x, y on_abort g)` before a closure's parameters.
+    MoveList,
+    // One entry of a `MoveList`: a name and an optional `on_abort` `Guard`.
+    MoveEntry,
+    // `dyn [mut] closure`.
+    ExprDyn,
+    ExprOnAbort,
+    ExprDestroy,
+    ExprForget,
+    ExprDiscard,
+    ExprResume,
+    ExprCancel,
+    ExprPar,
+    ExprReturn,
+    ExprBreak,
+    ExprContinue,
+    ExprHole,
+    ExprParen,
+    // `(a, b, …)`: a tuple of two or more expressions (a trailing `,` allowed).
+    ExprTuple,
+    FieldInit,
+    CapArgs,
+    CapArg,
+    Args,
+    Arm,
+    // `if e` of a `match` arm.
+    ArmGuard,
+    // A pattern: one `PatternAlt`, or several separated by `|`.
+    Pattern,
+    // One alternative: `_`, a literal, a binder, a variant with argument `Pattern`s, or a
+    // struct with `PatField`s.
+    PatternAlt,
+    // `f` or `f: p` of a struct pattern.
+    PatField,
+    // `..` of an array pattern, its rest, or `..[n]`, a segment of `n` elements: a `Pattern`
+    // of its own, or under the `PatternAlt` of `x @ ..` or `x @ ..[n]`.
+    PatRest,
+    Guard,
+    Error,
+}
+
+impl Eq for Kind = DeriveEq;
+
+impl Debug for Kind = DeriveDebug;
+
+impl Kind {
+    // Whether an expression of this kind ends in its body, and so needs no `;` as a statement.
+    pub fn is_blocklike(self) -> Bool {
+        match self {
+            ExprIf | ExprMatch | ExprLoop | ExprWhile | ExprFor | ExprFieldLoop => true,
+            ExprReflectMatch | ExprWith | ExprBlock | ExprShield | ExprWithin | ExprUnsafe => true,
+            ExprWrapping | ExprPar => true,
+            _ => false,
+        }
+    }
+}
+
+// What a row is.
+pub enum Form: forget copy {
+    Node(Kind),
+    Leaf(Tok),
+}
+
+// A node or a token of a tree: its row.
+pub struct Id(pub u32): copy;
+
+impl Eq for Id = DeriveEq;
+
+// `lo..hi` are its bytes in the source; a node's start at its first token that is not trivia,
+// though a member's doc comment is among its children.
+struct Row: forget copy {
+    form: Form,
+    lo: u32,
+    hi: u32,
+    // How many rows its subtree is, itself included.
+    size: u32,
+}
+
+impl Clone for Row = CopyClone;
+
+fn row_size() with Panic {
+    if size_of::<Row>() != 16 { Panic.panic("a row is not 16 bytes") }
+}
+
+const _: Unit = row_size();
+
+pub struct Tree {
+    rows: Buf<Row>,
+}
+
+// A token and the kind of the node holding it.
+pub struct Held: copy {
+    pub tok: Id,
+    pub by: Kind,
+}
+
+impl Tree {
+    // The `File` node.
+    pub fn root(&self) -> Id {
+        Id(0)
+    }
+
+    // How many rows there are: each `Id` is below it.
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn form(&self, i: Id) -> Form with Panic {
+        self.row(i).form
+    }
+
+    // The kind of a node; `None` for a token.
+    pub fn kind(&self, i: Id) -> Option<Kind> with Panic {
+        match self.form(i) {
+            Node(k) => Some(k),
+            Leaf(_) => None,
+        }
+    }
+
+    pub fn is(&self, i: Id, k: Kind) -> Bool with Panic {
+        self.kind(i) == Some(k)
+    }
+
+    // The token at a leaf; `None` for a node.
+    pub fn tok(&self, i: Id) -> Option<Tok> with Panic {
+        match self.form(i) {
+            Node(_) => None,
+            Leaf(t) => Some(t),
+        }
+    }
+
+    pub fn lo(&self, i: Id) -> u32 with Panic {
+        self.row(i).lo
+    }
+
+    pub fn hi(&self, i: Id) -> u32 with Panic {
+        self.row(i).hi
+    }
+
+    // The bytes of `i` in `src`, the source the tree was read from.
+    pub fn text(&self, src: &[u8], i: Id) -> &{src} [u8] with Panic {
+        let r = self.row(i);
+        text(src, r.lo, r.hi)
+    }
+
+    // The row past the subtree of `i`: its next sibling, if it has one.
+    pub fn end(&self, i: Id) -> Id with Panic {
+        Id(i.0 + self.row(i).size)
+    }
+
+    // The children of a node, trivia included.
+    pub fn children(&self, i: Id) -> Children with Panic {
+        self.pick(i, Pick::All)
+    }
+
+    // The children that are nodes.
+    pub fn nodes(&self, i: Id) -> Children with Panic {
+        self.pick(i, Pick::Nodes)
+    }
+
+    // The children but trivia and the end of the file.
+    pub fn parts(&self, i: Id) -> Children with Panic {
+        self.pick(i, Pick::Parts)
+    }
+
+    // The children that are tokens, but trivia and the end of the file.
+    pub fn tokens(&self, i: Id) -> Children with Panic {
+        self.pick(i, Pick::Tokens)
+    }
+
+    fn pick(&self, i: Id, pick: Pick) -> Children with Panic {
+        Children { rows: &self.rows[..], at: i.0 + 1, end: self.end(i).0, pick }
+    }
+
+    // Every token under `i` in order, trivia included; `i` itself when it is one.
+    pub fn leaves(&self, i: Id) -> Leaves with Panic {
+        Leaves { rows: &self.rows[..], at: i.0, end: self.end(i).0 }
+    }
+
+    // The first child node of kind `k`.
+    pub fn child(&self, i: Id, k: Kind) -> Option<Id> with Panic {
+        for c in self.nodes(i) { if self.is(c, k) { return Some(c) } };
+        None
+    }
+
+    // The first token under node `i` that is neither trivia nor the end of the file.
+    pub fn first(&self, i: Id) -> Option<Held> with Panic {
+        for c in self.leaves(i) { if self.is_part(c) { return Some(self.held(i, c)) } };
+        None
+    }
+
+    // The last such token.
+    pub fn last(&self, i: Id) -> Option<Held> with Panic {
+        let c = self.end(i).0;
+        while i.0 < c {
+            c -= 1;
+            if self.is_part(Id(c)) { return Some(self.held(i, Id(c))) }
+        };
+        None
+    }
+
+    fn is_part(&self, i: Id) -> Bool with Panic {
+        match self.form(i) {
+            Node(_) => false,
+            Leaf(t) => is_part(t),
+        }
+    }
+
+    // Token `t` with the innermost node under `i` whose subtree holds it.
+    fn held(&self, i: Id, t: Id) -> Held with Panic {
+        let k = t.0;
+        while i.0 < k {
+            k -= 1;
+            if let Node(by) = self.form(Id(k)) {
+                if t.0 < self.end(Id(k)).0 { return Held { tok: t, by } }
+            }
+        };
+        Panic.panic("a token under a node has a holder")
+    }
+
+    // The `///` lines of member `i`, before its first token other than its attributes', in order.
+    pub fn docs(&self, i: Id) -> Docs with Panic {
+        Docs { rows: &self.rows[..], at: i.0 + 1, end: self.end(i).0 }
+    }
+
+    // Which attribute an `ItemAttr` node is: `Test`, `Builtin`, `OnAbort` or `Inline`, the order
+    // `Word` declares them in being the one `weir fmt` writes them in.
+    pub fn attr(&self, i: Id) -> Option<Word> with Panic {
+        for c in self.tokens(i) { if let Some(Kw(w)) = self.tok(c) { return Some(w) } };
+        None
+    }
+
+    fn row(&self, i: Id) -> Row with Panic {
+        self.rows[usize::from(i.0)]
+    }
+}
+
+fn is_part(t: Tok) -> Bool {
+    match t {
+        Eof => false,
+        _ => !t.is_trivia(),
+    }
+}
+
+// Which children a walk answers.
+enum Pick: forget copy {
+    All,
+    Nodes,
+    Parts,
+    Tokens,
+}
+
+pub struct Children: forget {
+    rows: &[Row],
+    at: u32,
+    end: u32,
+    pick: Pick,
+}
+
+impl Iterator for Children {
+    type Item = Id;
+
+    fn next(&mut self) -> Option<Id> {
+        let rows = self.rows;
+        while self.at < self.end {
+            let i = self.at;
+            let k = usize::from(i);
+            if rows.len() <= k { break };
+            let r = rows[k];
+            self.at = i +% r.size;
+            let hit = match (self.pick, r.form) {
+                (All, _) | (Nodes, Node(_)) | (Parts, Node(_)) => true,
+                (Parts, Leaf(t)) | (Tokens, Leaf(t)) => is_part(t),
+                (Nodes, Leaf(_)) | (Tokens, Node(_)) => false,
+            };
+            if hit { return Some(Id(i)) }
+        };
+        None
+    }
+}
+
+pub struct Leaves: forget {
+    rows: &[Row],
+    at: u32,
+    end: u32,
+}
+
+impl Iterator for Leaves {
+    type Item = Id;
+
+    fn next(&mut self) -> Option<Id> {
+        let rows = self.rows;
+        while self.at < self.end {
+            let i = self.at;
+            let k = usize::from(i);
+            if rows.len() <= k { break };
+            self.at = i +% 1;
+            if let Leaf(_) = rows[k].form { return Some(Id(i)) }
+        };
+        None
+    }
+}
+
+pub struct Docs: forget {
+    rows: &[Row],
+    at: u32,
+    end: u32,
+}
+
+impl Iterator for Docs {
+    type Item = Id;
+
+    fn next(&mut self) -> Option<Id> {
+        let rows = self.rows;
+        while self.at < self.end {
+            let i = self.at;
+            let k = usize::from(i);
+            if rows.len() <= k { break };
+            let r = rows[k];
+            self.at = i +% r.size;
+            match r.form {
+                Leaf(Doc(Outer)) => return Some(Id(i)),
+                Leaf(t) if t.is_trivia() => (),
+                Node(ItemAttr) => (),
+                _ => self.end = i,
+            }
+        };
+        None
+    }
+}
+
+// Where a node may start: its first byte, and how many rows the builder held.
+pub struct Mark: copy {
+    lo: u32,
+    at: u32,
+}
+
+// A node begun and not ended. It is `linear`, so a node some path leaves open does not compile;
+// code a raise abandons leaves its nodes to `Builder::close_to`.
+#[on_abort = left_open]
+pub struct Open: linear {}
+
+fn left_open(n: Open) {
+    discard n
+}
+
+struct Pending: forget copy {
+    mark: Mark,
+    kind: Kind,
+}
+
+// A tree being read, in postorder: a node's row follows its children's, so a node is ended by one
+// push, and one that wraps nodes already ended (an operand that turns out to be a chain's first)
+// moves nothing. `finish` turns the table to preorder.
+pub struct Builder {
+    rows: Buf<Row>,
+    open: Buf<Pending>,
+}
+
+impl Builder {
+    // An empty tree with room for `n` rows.
+    pub fn new(n: usize) -> Builder with Alloc {
+        Builder { rows: Buf::with_capacity(n), open: Buf::new() }
+    }
+
+    pub fn token(&mut self, t: Token) with Alloc {
+        self.rows.push(Row { form: Leaf(t.tok), lo: t.lo, hi: t.hi, size: 1 })
+    }
+
+    // Marks where a node starting at byte `lo` would start.
+    pub fn mark(&self, lo: u32) -> Mark with Panic {
+        Mark { lo, at: self.count() }
+    }
+
+    fn count(&self) -> u32 with Panic {
+        u32::try_from(self.rows.len()).expect("a tree has fewer than 2^32 rows")
+    }
+
+    // Begins a node of kind `k` at `m`, over what was read since.
+    pub fn open(&mut self, m: Mark, kind: Kind) -> Open with Alloc {
+        self.open.push(Pending { mark: m, kind });
+        Open {}
+    }
+
+    // Makes `n`, the innermost open node, one of `kind`.
+    pub fn recast(&mut self, n: Open, kind: Kind) -> Open {
+        if let Some(p) = self.open.last_mut() { p.kind = kind };
+        n
+    }
+
+    // Ends `n`, the innermost open node, at byte `hi`.
+    pub fn close(&mut self, n: Open, hi: u32) with Alloc, Panic {
+        discard n;
+        let p = self.open.pop().expect("an open node is pending");
+        self.node(p.mark, p.kind, hi)
+    }
+
+    // How many nodes are open.
+    pub fn depth(&self) -> usize {
+        self.open.len()
+    }
+
+    // Ends at byte `hi` every open node but the outermost `depth`.
+    pub fn close_to(&mut self, depth: usize, hi: u32) with Alloc, Panic {
+        while depth < self.open.len() {
+            let p = self.open.pop().expect("an open node is pending");
+            self.node(p.mark, p.kind, hi)
+        }
+    }
+
+    // Makes what was read since `m` one node of `kind`, ending at byte `hi`.
+    pub fn node(&mut self, m: Mark, kind: Kind, hi: u32) with Alloc, Panic {
+        let n = self.count() - m.at;
+        self.rows.push(node_row(m, kind, hi, n))
+    }
+
+    // `node` over what was read from `m` to `to` only.
+    pub fn node_between(&mut self, m: Mark, to: Mark, kind: Kind, hi: u32) with Alloc, Panic {
+        self.rows.insert_checked(usize::from(to.at), node_row(m, kind, hi, to.at - m.at))
+    }
+
+    // What was read last: a token, or the node it ended.
+    pub fn last(&self) -> Option<Form> {
+        let r = self.rows.last()?;
+        Some(r.form)
+    }
+
+    // Reads the identifier read last as a keyword.
+    pub fn last_is_kw(&mut self) {
+        if let Some(r) = self.rows.last_mut() {
+            if let Leaf(t) = r.form { r.form = Leaf(Kw(t.word())) }
+        }
+    }
+
+    // The tree, whose root is the node ended last and holds every other row.
+    pub fn finish(self) -> Tree with Alloc, Panic {
+        let Builder { rows: post, open: _open } = self;
+        let n = post.len();
+        let pre: Buf<Row> = Buf::with_capacity(n);
+        let around: Buf<Around> = Buf::new();
+        around.push(Around { first: 0, end: n });
+        pre.resize(n, post[n - 1]);
+        // From the last row back, a node comes before its children and they come last to first,
+        // each ending where the one after it starts.
+        for i in (0..n).iter().rev() {
+            while i < around[around.len() - 1].first {
+                around.pop();
+            };
+            let r = post[i];
+            let size = usize::from(r.size);
+            let top = around.len() - 1;
+            let at = around[top].end - size;
+            around[top].end = at;
+            pre[at] = r;
+            if 1 < size { around.push(Around { first: i + 1 - size, end: at + size }) }
+        };
+        Tree { rows: pre }
+    }
+}
+
+// The row of a node ending at `hi` over the `n` rows since `m`.
+fn node_row(m: Mark, kind: Kind, hi: u32, n: u32) -> Row with Panic {
+    Row { form: Node(kind), lo: m.lo, hi: if hi < m.lo { m.lo } else { hi }, size: n + 1 }
+}
+
+// A node around the rows `Builder::finish` is placing: the first row of its subtree in postorder,
+// and where in preorder its next child, from the last, ends.
+struct Around: forget copy {
+    first: usize,
+    end: usize,
+}

@@ -25,6 +25,21 @@ pub(crate) fn sigil_name_end(b: &[u8], i: usize) -> Option<usize> {
         .then(|| word_end(b, i + 2))
 }
 
+/// What stands before the name of a raw identifier.
+pub(crate) const RAW: &str = "r#";
+
+/// The name `written`, an identifier of Core W source, spells: without its `r#` when it is raw.
+pub(crate) fn plain_name(written: &str) -> &str {
+    written.strip_prefix(RAW).unwrap_or(written)
+}
+
+/// The start of the name of the raw identifier `r#name` at `i`, when one is there.
+pub(crate) fn raw_name_start(b: &[u8], i: usize) -> Option<usize> {
+    let name = i + RAW.len();
+    (b[i..].starts_with(RAW.as_bytes()) && b.get(name).is_some_and(|c| word_start(*c)))
+        .then_some(name)
+}
+
 /// The end of the number at `i` (its digits, then a `.` and digits, then an exponent, each
 /// optional but the first; or a radix prefix `0x`, `0o`, `0b` and its digits), of the suffix
 /// word directly after it (equal if none), and whether it has a fraction or an exponent
@@ -461,6 +476,8 @@ pub fn encode_char(c: char) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Tok {
     Ident(String),
+    /// `r#name`: a name no word of the grammar matches (`raw`).
+    Raw(String),
     Str(String),
     /// `b"…"`: its bytes (decision 4298).
     ByteStr(Vec<u8>),
@@ -477,11 +494,22 @@ pub(super) enum Tok {
     Eof,
 }
 
+impl Tok {
+    /// The name it spells, raw or bare, if it is one.
+    pub(super) fn name(&self) -> Option<&str> {
+        match self {
+            Tok::Ident(s) | Tok::Raw(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
 /// How parse errors name a token: `` `;` ``, `integer 1`, `end of input`.
 impl fmt::Display for Tok {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Tok::Ident(s) => write!(f, "`{s}`"),
+            Tok::Raw(s) => write!(f, "`{RAW}{s}`"),
             Tok::Str(s) => write!(f, "string \"{s}\""),
             Tok::ByteStr(b) => write!(f, "byte string b\"{}\"", encode_bytes(b)),
             Tok::Int(n) => write!(f, "integer {n}"),
@@ -679,6 +707,9 @@ pub(super) fn lex(src: &str, file: FileId) -> PResult<Vec<(Tok, Span)>> {
                 Ok(b) => Tok::ByteStr(b),
                 Err((_, msg)) => return fail(span, msg),
             }
+        } else if let Some(name) = raw_name_start(bytes, i) {
+            i = word_end(bytes, name);
+            Tok::Raw(src[name..i].to_string())
         } else if word_start(c) {
             i = word_end(bytes, i);
             Tok::Ident(src[start..i].to_string())

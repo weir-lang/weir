@@ -1,0 +1,81 @@
+// A consumer of the surface reader that keeps what is wrong with a source instead of printing it,
+// and the regression for `Syntax`'s `error` being `fallible`: `Keep`'s clause allocates. Its second
+// test refuses each allocation in turn, the clause's included, which unwinds the parse through the
+// nodes it has open.
+//
+//   weir test selfhost/surface/keep.weir
+use std::buf::{Buf};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use surface::parse::{parse};
+use surface::token::{Syntax};
+use surface::tree::{Id, Kind, Tree};
+
+// Where a source is wrong, and how.
+struct Fault {
+    lo: u32,
+    hi: u32,
+    msg: String,
+}
+
+handler Keep(out: &mut Buf<Fault>) for Syntax with Alloc {
+    fn error(lo, hi, msg) {
+        self.out.push(Fault { lo, hi, msg: String::from_utf8_lossy(msg) })
+    }
+}
+
+fn read(src: &[u8], out: &mut Buf<Fault>) -> Tree with Alloc, Panic {
+    with Keep(out);
+    parse(src)
+}
+
+// Grants `left` allocations and refuses the next, which ends its `with` with `None`.
+handler Quota(mut left: usize) for Alloc in up -> Option<usize> with up: Alloc {
+    fallible fn alloc(l: Layout) {
+        if self.left == 0 { abort(None) };
+        self.left -%= 1;
+        up.alloc(l)
+    }
+    fn free(p: Mem) {
+        up.free(p)
+    }
+    fn resize(p: &mut Mem, l: Layout) {
+        up.resize(p, l)
+    }
+}
+
+#[test]
+fn a_member_given_up_leaves_the_next_whole() with Alloc, Panic {
+    let faults: Buf<Fault> = Buf::new();
+    let src = b"fn f( { }\n/// Two.\n#[inline]\nfn g() { h(; 1 }\n";
+    let t = read(src, &mut faults);
+    assert_eq(faults.len(), 2);
+    assert_eq((faults[0].lo, faults[0].hi), (6, 7));
+    assert_eq(faults[0].msg.as_bytes(), b"expected identifier, found `{`");
+    assert_eq(faults[1].msg.as_bytes(), b"expected expression, found `;`");
+    let items: Buf<Id> = Buf::new();
+    for i in t.nodes(t.root()) { items.push(i) };
+    assert_eq(items.len(), 2);
+    assert(t.is(items[0], Kind::Error), "the first is an error");
+    assert(t.is(items[1], Kind::Fn), "the second is a function");
+    for d in t.docs(items[1]) { assert_eq(t.text(src, d), b"/// Two.") };
+    let body = t.child(items[1], Kind::Block).expect("the function's body");
+    assert(t.child(body, Kind::Error).is_some(), "its call is an error");
+    assert_eq(t.text(src, body), b"{ h(; 1 }")
+}
+
+#[test]
+fn a_refused_allocation_ends_the_parse() with Alloc, Panic {
+    let src = b"fn f() { if a { g(x, }; b }";
+    let left: usize = 0;
+    let done = false;
+    while !done {
+        let faults: Buf<Fault> = Buf::new();
+        let rows = with Quota(left) { Some(read(src, &mut faults).len()) };
+        done = rows.is_some();
+        assert(faults.len() <= 1, "an error is kept once");
+        if done { assert_eq(faults.len(), 1) };
+        left +%= 1
+    };
+    assert(8 < left, "the parse allocates")
+}

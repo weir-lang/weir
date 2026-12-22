@@ -53,6 +53,8 @@ syn match   weirCall        "\<\l\w*\ze\s*\%(<[^<>(){};]*>\)\=\s*\%(\[[^\]]*\]\s
 syn match   weirCap         "\<\h\w*\ze\.\h\w*\s*("
 syn match   weirOp          "\%(\<\h\w*\.\)\@<=\h\w*\ze\s*("
 syn match   weirFnName      "\%(\<\%(fn\|op\)\s\+\)\@<=\h\w*"
+" Core W's raw identifier `r#if`: a name, whatever the word.
+syn match   weirRaw         "\<r#\h\w*"
 " Built-in calls (src/syntax/builtin.rs `Builtin::all`'s names, tests/spec.rs `highlighters_agree`, plus `event`, `abort` and the reflection forms), not after a `.`; the raw ops (`RawOp`) are the `weirBuiltin` keywords below.
 let s:builtins = [
       \ 'arena', 'tracked_arena', 'pool', 'alloc_ref', 'leak_ref', 'gen_new', 'gen_get', 'gen_set',
@@ -142,6 +144,7 @@ hi def link weirCall        Function
 hi def link weirCap         Identifier
 hi def link weirOp          Function
 hi def link weirFnName      Function
+hi def link weirRaw         Identifier
 hi def link weirBuiltin     Special
 hi def link weirItem        Keyword
 hi def link weirConditional Conditional

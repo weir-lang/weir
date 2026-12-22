@@ -1,0 +1,612 @@
+// The resilient surface parser (docs/surface.md §1 step 1): the cursor, node making and recovery.
+// Its grammar is in three modules: types (ty.weir), expressions (expr.weir) and items (item.weir).
+//
+// The parse always reaches the end of the file. An error is a perform of `Syntax`, after which the
+// parser goes on, or gives up the member it is in, a perform of `Fail`: the loop reading a file's,
+// a body's or a block's members installs `Failed` around each, closes the nodes the member left
+// open, and skips to the next. So a function with `Fail` in its row may end its member, one
+// without it cannot, and no signature carries an error.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::string::{String};
+use lex::{is_digit};
+use surface::item::{file};
+use surface::lex::{Lexed, int_of, lex};
+use surface::token::{Sym, Syntax, Tok, Token, text};
+use surface::token::{Doc, Hole, Ident, Interp, Kw, Label, Outer};
+use surface::tree::{Builder, Form, Kind, Mark, Open, Tree};
+use surface::word::{Word};
+
+// The deepest nesting the parser accepts (docs/syntax.md "Lexical").
+const MAX_NESTING: u32 = 1000;
+
+pub effect Fail {
+    // Gives up the member being read, whose error is reported.
+    raise fn fail() -> !;
+}
+
+// Answers `None` for a member given up.
+pub handler Failed<T> for Fail -> Option<T> {
+    fn fail() {
+        None
+    }
+}
+
+// The tree of `src`, UTF-8, every byte of it in a token; each error goes to `Syntax`.
+pub fn parse(src: &[u8]) -> Tree with Alloc, Panic, Syntax {
+    let Lexed { toks, solid, faults } = lex(src);
+    let p = Parser::new(src, &toks[..], &solid[..], &faults[..]);
+    let root = p.tree.mark(0);
+    file(&mut p);
+    while p.raw < toks.len() { p.place(toks[p.raw].tok) };
+    p.tree.node(root, Kind::File, toks[toks.len() - 1].hi);
+    let Parser { tree, .. } = p;
+    tree.finish()
+}
+
+// Bytes `lo..hi` of the source.
+pub struct Span: copy {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+// What a `{` after a path opens: a struct literal, or, in a condition, the body.
+pub enum Brace: copy {
+    Literal,
+    Body,
+}
+
+impl Eq for Brace = DeriveEq;
+
+// What `..` after an expression is: a range's operator, or, in a `for` head and an index, the
+// separator of the two.
+pub enum Dots: copy {
+    Range,
+    Separator,
+}
+
+impl Eq for Dots = DeriveEq;
+
+// How the expression being read reads what the forms around it also use.
+pub struct Reading: copy {
+    pub brace: Brace,
+    pub dots: Dots,
+    // In the body, starting with `within`, of a closure whose result type is a `fn` type: where a
+    // `with` in a block's place most likely meant to limit that type.
+    pub limited: Bool,
+}
+
+// Where recovery looks for the next member.
+pub enum Recovery: copy {
+    // In a file: at an item, or past a `;` or a `}`.
+    Item,
+    // In a body: before its `}` or a declaration, or past a `;` or a `}`.
+    Member,
+    // In a block: as `Member`, and past the `else` or `;` the failed statement goes on with.
+    Statement,
+}
+
+// Where a member started, and the parser's state there.
+pub struct Start: copy {
+    mark: Mark,
+    pos: usize,
+    braces: i32,
+    depth: u32,
+    pub reading: Reading,
+    open: usize,
+}
+
+// A cursor over a source's tokens and the tree read so far. It holds borrows, so no function here
+// takes it beside a borrow of the caller's (docs/research/selfhost.md gap 25).
+pub struct Parser {
+    src: &[u8],
+    toks: &[Token],
+    // Where in `toks` the tokens that are not trivia are, `pos` the current one's place in it.
+    solid: &[u32],
+    faults: &[u32],
+    pos: usize,
+    // The current token.
+    cur: Token,
+    // The first token not yet in the tree.
+    raw: usize,
+    // The end of the last token read.
+    prev_hi: u32,
+    depth: u32,
+    // `{` read minus `}` read.
+    braces: i32,
+    pub reading: Reading,
+    // Where the last error reported starts.
+    told: Option<u32>,
+    // The token after the comma at which a type's row last ended, where an error says so.
+    pub row_end: Option<u32>,
+    pub tree: Builder,
+}
+
+impl Parser {
+    fn new(src: &[u8], toks: &[Token], solid: &[u32], faults: &[u32]) -> Parser with Alloc, Panic {
+        Parser {
+            src,
+            toks,
+            solid,
+            faults,
+            pos: 0,
+            cur: toks[usize::from(solid[0])],
+            raw: 0,
+            prev_hi: 0,
+            depth: 0,
+            braces: 0,
+            reading: Reading { brace: Brace::Literal, dots: Dots::Range, limited: false },
+            told: None,
+            row_end: None,
+            tree: Builder::new(toks.len() * 2),
+        }
+    }
+
+    // The current token.
+    pub fn tok(&self) -> Tok {
+        self.cur.tok
+    }
+
+    pub fn span(&self) -> Span {
+        Span { lo: self.cur.lo, hi: self.cur.hi }
+    }
+
+    pub fn prev_hi(&self) -> u32 {
+        self.prev_hi
+    }
+
+    // The source's bytes `s`.
+    pub fn text(&self, s: Span) -> &[u8] with Panic {
+        text(self.src, s.lo, s.hi)
+    }
+
+    // The token `n` after the current one, trivia aside, or the last, `Eof`.
+    #[inline]
+    pub fn at(&self, n: usize) -> Token with Panic {
+        let i = self.pos + n;
+        let last = self.solid.len() - 1;
+        self.toks[usize::from(self.solid[if i < last { i } else { last }])]
+    }
+
+    pub fn is_eof(&self) -> Bool {
+        match self.cur.tok {
+            Eof => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_ident(&self) -> Bool {
+        self.cur.tok.is_ident()
+    }
+
+    pub fn is_ident_at(&self, n: usize) -> Bool with Panic {
+        self.at(n).tok.is_ident()
+    }
+
+    #[inline]
+    pub fn is_sym(&self, s: Sym) -> Bool {
+        self.cur.tok.is_sym(s)
+    }
+
+    pub fn is_sym_at(&self, n: usize, s: Sym) -> Bool with Panic {
+        self.at(n).tok.is_sym(s)
+    }
+
+    // The word the current identifier spells; `Name` for another token.
+    pub fn word(&self) -> Word {
+        self.cur.tok.word()
+    }
+
+    pub fn word_at(&self, n: usize) -> Word with Panic {
+        self.at(n).tok.word()
+    }
+
+    #[inline]
+    pub fn is_kw(&self, w: Word) -> Bool {
+        self.word() == w
+    }
+
+    // Whether the current token starts with an uppercase letter, which a type or a variant does and
+    // a region or a binder does not.
+    pub fn is_upper(&self) -> Bool with Panic {
+        self.starts_upper(self.span())
+    }
+
+    pub fn starts_upper(&self, s: Span) -> Bool with Panic {
+        s.lo < s.hi && self.src[usize::from(s.lo)] in b'A'..=b'Z'
+    }
+
+    // The digits of `s` when it is a tuple struct's field's name, `_` and digits, which no braced
+    // struct, literal, pattern or field access may write.
+    pub fn tuple_index(&self, s: Span) -> Option<&[u8]> with Panic {
+        match self.text(s) {
+            [b'_', digits @ ..] if 0 < digits.len() => {
+                for &d in digits { if !is_digit(d) { return None } };
+                Some(digits)
+            },
+            _ => None,
+        }
+    }
+
+    // Puts the next token of the source into the tree, as `t`.
+    fn place(&mut self, t: Tok) with Alloc, Panic {
+        let raw = self.toks[self.raw];
+        self.tree.token(Token { tok: t, lo: raw.lo, hi: raw.hi });
+        self.raw += 1
+    }
+
+    // Puts the tokens before `to` into the tree.
+    fn place_to(&mut self, to: usize) with Alloc, Panic {
+        while self.raw < to { self.place(self.toks[self.raw].tok) }
+    }
+
+    // Where a node starting at the current token starts, the trivia before it outside.
+    pub fn mark(&mut self) -> Mark with Alloc, Panic {
+        self.place_to(usize::from(self.solid[self.pos]));
+        self.tree.mark(self.cur.lo)
+    }
+
+    // `mark` for a member a doc comment documents: the trivia from its first `///` line on goes
+    // inside, before the token its bytes still start at.
+    pub fn mark_doc(&mut self) -> Mark with Alloc, Panic {
+        let to = usize::from(self.solid[self.pos]);
+        let doc = self.raw;
+        while doc < to {
+            if let Doc(Outer) = self.toks[doc].tok { break };
+            doc += 1
+        };
+        self.place_to(doc);
+        self.tree.mark(self.cur.lo)
+    }
+
+    // Begins a node of `kind` at the current token.
+    pub fn open(&mut self, kind: Kind) -> Open with Alloc, Panic {
+        let m = self.mark();
+        self.tree.open(m, kind)
+    }
+
+    // Ends `n`, the innermost open node, after the last token read.
+    pub fn close(&mut self, n: Open) with Alloc, Panic {
+        self.tree.close(n, self.prev_hi)
+    }
+
+    // Makes `n`, the innermost open node, one of `kind`.
+    pub fn recast(&mut self, n: Open, kind: Kind) -> Open {
+        self.tree.recast(n, kind)
+    }
+
+    // Makes what was read since `m` a node of `kind`.
+    pub fn node(&mut self, m: Mark, kind: Kind) with Alloc, Panic {
+        self.tree.node(m, kind, self.prev_hi)
+    }
+
+    // Reads the current token into the tree, as `t`.
+    fn bump_as(&mut self, t: Tok) with Alloc, Panic {
+        self.place_to(usize::from(self.solid[self.pos]));
+        self.prev_hi = self.cur.hi;
+        match self.cur.tok {
+            Tok::Sym(Sym::LBrace) => self.braces += 1,
+            Tok::Sym(Sym::RBrace) => self.braces -= 1,
+            Eof => return,
+            _ => (),
+        };
+        self.place(t);
+        self.pos += 1;
+        self.cur = self.at(0)
+    }
+
+    pub fn bump(&mut self) with Alloc, Panic {
+        self.bump_as(self.cur.tok)
+    }
+
+    // Reads the current identifier as a keyword.
+    pub fn bump_kw(&mut self) with Alloc, Panic {
+        self.bump_as(Kw(self.word()))
+    }
+
+    pub fn eat_sym(&mut self, s: Sym) -> Bool with Alloc, Panic {
+        let hit = self.is_sym(s);
+        if hit { self.bump() };
+        hit
+    }
+
+    pub fn eat_kw(&mut self, w: Word) -> Bool with Alloc, Panic {
+        let hit = self.is_kw(w);
+        if hit { self.bump_kw() };
+        hit
+    }
+
+    // Whether an error at byte `lo` is the parser's to report: a token the lexer rejected was
+    // reported there.
+    fn tells(&mut self, lo: u32) -> Bool {
+        self.told = Some(lo);
+        for &f in self.faults { if f == lo { return false } };
+        true
+    }
+
+    // Reports `msg` at `s`; the parse goes on.
+    pub fn note(&mut self, s: Span, msg: String) with Alloc, Syntax {
+        if self.tells(s.lo) { error(s.lo, s.hi, msg.as_bytes()) }
+    }
+
+    pub fn note_str(&mut self, s: Span, msg: Str) with Syntax {
+        if self.tells(s.lo) { error(s.lo, s.hi, msg.as_bytes()) }
+    }
+
+    // Reports `msg` at `s` and gives up the member, unless an inner one reported an error there: a
+    // block left open fails every member around it at the same token.
+    pub fn fail_at(&mut self, s: Span, msg: String) -> ! with Alloc, Syntax, Fail {
+        self.tell(s, msg);
+        fail()
+    }
+
+    fn tell(&mut self, s: Span, msg: String) with Alloc, Syntax {
+        if self.told != Some(s.lo) { self.note(s, msg) }
+    }
+
+    pub fn fail_str_at(&mut self, s: Span, msg: Str) -> ! with Syntax, Fail {
+        if self.told != Some(s.lo) { self.note_str(s, msg) };
+        fail()
+    }
+
+    // `fail_at` the current token.
+    pub fn fail(&mut self, msg: String) -> ! with Alloc, Syntax, Fail {
+        self.fail_at(self.span(), msg)
+    }
+
+    pub fn fail_str(&mut self, msg: Str) -> ! with Syntax, Fail {
+        self.fail_str_at(self.span(), msg)
+    }
+
+    // Gives up the member: `expected <what>, found <the current token>`.
+    pub fn expected(&mut self, what: Str) -> ! with Alloc, Panic, Syntax, Fail {
+        self.tell_expected(what);
+        fail()
+    }
+
+    // `expected`, with the current token left in the member's innermost node.
+    pub fn expected_past(&mut self, what: Str) -> ! with Alloc, Panic, Syntax, Fail {
+        self.tell_expected(what);
+        self.bump();
+        fail()
+    }
+
+    fn tell_expected(&mut self, what: Str) with Alloc, Panic, Syntax {
+        let m = String::from_fmt(f"expected {what}, found {self.found()}");
+        self.tell_unexpected(m)
+    }
+
+    // The current token as an error names it.
+    fn found(&self) -> String with Alloc, Panic {
+        let s = self.text(self.span());
+        let (before, after) = match self.cur.tok {
+            Ident(_) | Kw(_) | Label | Hole | Tok::Error | Tok::Sym(_) => ("`", "`"),
+            Tok::Str => ("string ", ""),
+            ByteStr => ("byte string ", ""),
+            Interp(_) => ("interpolated literal piece `", "`"),
+            FmtSpec => ("format specification `", "`"),
+            Tok::Char => ("character ", ""),
+            Float(_) => ("float ", ""),
+            Tok::Int(ty) => {
+                let suffix = ty.map(|t| t.name()) ?? "";
+                return String::from_fmt(f"integer {int_of(s)}{suffix}")
+            },
+            Space | LineComment | BlockComment | Doc(_) | Eof => {
+                return String::from_str("end of input")
+            },
+        };
+        String::from_fmt(f"{before}{s}{after}")
+    }
+
+    fn tell_unexpected(&mut self, m: String) with Alloc, Panic, Syntax {
+        if self.row_end == Some(self.cur.lo) {
+            m.push_fmt(f"; the row before the comma ended there, as {self.found()} names no effect")
+        };
+        self.tell(self.span(), m)
+    }
+
+    pub fn expect_sym(&mut self, s: Sym) with Alloc, Panic, Syntax, Fail {
+        if self.eat_sym(s) { return };
+        let m = String::from_fmt(f"expected `{s.text()}`, found {self.found()}");
+        if self.reading.limited && s == Sym::LBrace && self.is_kw(Word::With) {
+            m.push_str(
+                "; a `within B` after a closure's `fn` return type starts its body: to limit the returned type, write it in parentheses, `-> (fn(…) -> T within B with E)`",
+            )
+        };
+        self.tell_unexpected(m);
+        fail()
+    }
+
+    pub fn expect_kw(&mut self, w: Word) with Alloc, Panic, Syntax, Fail {
+        if self.eat_kw(w) { return };
+        self.tell_unexpected(String::from_fmt(f"expected `{w.text()}`, found {self.found()}"));
+        fail()
+    }
+
+    // An identifier, consumed: where it is.
+    pub fn ident(&mut self) -> Span with Alloc, Panic, Syntax, Fail {
+        if !self.is_ident() { self.expected("identifier") };
+        let s = self.span();
+        self.bump();
+        s
+    }
+
+    // Enters one level of nesting; `ascend` leaves it.
+    pub fn descend(&mut self) with Panic, Syntax, Fail {
+        self.check_depth();
+        self.depth += 1
+    }
+
+    pub fn ascend(&mut self) with Panic {
+        self.depth -= 1
+    }
+
+    pub fn check_depth(&mut self) with Syntax, Fail {
+        if MAX_NESTING <= self.depth { self.fail_str("nesting too deep: more than 1000 levels") }
+    }
+
+    // The levels entered, which `ascend_to` goes back to after a chain or a block entered one an
+    // operand or an install.
+    pub fn depth(&self) -> u32 {
+        self.depth
+    }
+
+    pub fn ascend_to(&mut self, depth: u32) {
+        self.depth = depth
+    }
+
+    // Reads expressions as `brace` and `dots` say until `reading` is set back to the answer.
+    pub fn read_as(&mut self, brace: Brace, dots: Dots) -> Reading {
+        let was = self.reading;
+        self.reading = Reading { brace, dots, limited: was.limited };
+        was
+    }
+
+    // `read_as` with `..` read as it is now.
+    pub fn read_brace(&mut self, brace: Brace) -> Reading {
+        self.read_as(brace, self.reading.dots)
+    }
+
+    // Begins a member at `mark`, which `finish` ends.
+    pub fn start(&mut self, mark: Mark) -> Start {
+        let s = Start {
+            mark,
+            pos: self.pos,
+            braces: self.braces,
+            depth: self.depth,
+            reading: self.reading,
+            open: self.tree.depth(),
+        };
+        self.reading.limited = false;
+        s
+    }
+
+    // Ends the member begun at `s` as a node of `kind`; one given up is an `Error` that runs to
+    // where `how` finds the next.
+    pub fn finish(&mut self, s: Start, how: Recovery, kind: Option<Kind>) with Alloc, Panic {
+        let k = kind ?? {
+            self.tree.close_to(s.open, self.prev_hi);
+            self.depth = s.depth;
+            let closed = self.close_braces(s.braces);
+            let moved = closed || s.pos < self.pos;
+            match how {
+                Item => self.skip_item(moved),
+                Recovery::Member => self.skip_member(moved),
+                Statement => self.skip_statement(moved),
+            };
+            Kind::Error
+        };
+        self.reading = s.reading;
+        self.node(s.mark, k)
+    }
+
+    // Reads until every brace opened past `depth` is closed, or a declaration starts (a `}` was
+    // left out); whether anything was read. So a member that failed inside a literal or a block
+    // never ends the body around it.
+    fn close_braces(&mut self, depth: i32) -> Bool with Alloc, Panic {
+        let any = false;
+        while depth < self.braces && !self.is_eof() && !self.at_decl() {
+            self.bump();
+            any = true
+        };
+        any
+    }
+
+    // Whether a declaration starts here: what no statement or expression starts with.
+    pub fn at_decl(&self) -> Bool with Panic {
+        let n: usize = if self.is_kw(Word::Pub) { 1 } else { 0 };
+        let w = self.word_at(n);
+        w == Word::Impl || (w.is_decl() && self.is_ident_at(n + 1)) || self.at_attr()
+    }
+
+    pub fn at_attr(&self) -> Bool with Panic {
+        self.is_sym(Sym::Hash) && self.is_sym_at(1, Sym::LBracket)
+    }
+
+    fn at_item(&self) -> Bool with Panic {
+        let w = self.word();
+        w.is_decl() || w == Word::Pub || w == Word::Impl || w == Word::Use || self.at_attr()
+    }
+
+    // Reads to an item's start or past a `;` or `}` outside every brace opened on the way.
+    fn skip_item(&mut self, moved: Bool) with Alloc, Panic {
+        let base = self.braces;
+        if !moved && !self.is_eof() {
+            // A `}` here closes no brace opened on the way.
+            let close = self.is_sym(Sym::RBrace);
+            self.bump();
+            if close { base = self.braces }
+        };
+        while !self.is_eof() && !(self.braces <= base && self.at_item()) {
+            if self.bump_ends(base) { break }
+        }
+    }
+
+    // Reads to a body's `}` or a declaration's start, or past a `;` or `}`, outside every brace
+    // opened on the way.
+    fn skip_member(&mut self, moved: Bool) with Alloc, Panic {
+        let base = self.braces;
+        if !moved && !self.is_eof() && !self.is_sym(Sym::RBrace) {
+            let semi = self.is_sym(Sym::Semi);
+            self.bump();
+            if semi { return }
+        };
+        while !self.is_eof()
+            && !(self.braces == base && (self.is_sym(Sym::RBrace) || self.at_decl()))
+        {
+            if self.bump_ends(base) { break }
+        }
+    }
+
+    // `skip_member`, then past an `else` after the `}` it stopped at, which goes on with a failed
+    // `if`, and a `;`, which ends a failed `let … else`: neither is a statement of its own.
+    fn skip_statement(&mut self, moved: Bool) with Alloc, Panic {
+        self.skip_member(moved);
+        while self.after_rbrace() && self.is_kw(Word::Else) {
+            self.bump();
+            self.skip_member(true)
+        };
+        if self.after_rbrace() {
+            self.eat_sym(Sym::Semi);
+        }
+    }
+
+    // Reads a token; whether it ends a skip that started at `base` braces.
+    fn bump_ends(&mut self, base: i32) -> Bool with Alloc, Panic {
+        let (semi, close) = (self.is_sym(Sym::Semi), self.is_sym(Sym::RBrace));
+        self.bump();
+        (semi || close) && self.braces <= base
+    }
+
+    fn after_rbrace(&self) -> Bool {
+        match self.tree.last() {
+            Some(Form::Leaf(t)) => t.is_sym(Sym::RBrace),
+            _ => false,
+        }
+    }
+}
+
+// `open f, … close`: zero or more items `f` reads, separated by commas, one allowed after the last.
+pub fn comma_list(p: &mut Parser, open: Sym, close: Sym, f: fn(&mut Parser)) with
+    Alloc,
+    Panic,
+    Syntax,
+    Fail,
+{
+    p.expect_sym(open);
+    while !p.is_sym(close) && !p.is_eof() {
+        f(p);
+        if !p.eat_sym(Sym::Comma) { break }
+    };
+    p.expect_sym(close)
+}
+
+// A `comma_list`, or nothing when `open` is absent.
+pub fn opt_list(p: &mut Parser, open: Sym, close: Sym, f: fn(&mut Parser)) with
+    Alloc,
+    Panic,
+    Syntax,
+    Fail,
+{
+    if p.is_sym(open) { comma_list(p, open, close, f) }
+}

@@ -1,0 +1,1289 @@
+// The expression grammar: blocks and statements, operators by precedence, postfix and primary
+// forms, patterns, and the constructs with a body.
+use surface::lex::{int_of};
+use surface::parse::{Brace, Dots, Fail, Failed, Parser, Recovery, Span, comma_list};
+use surface::token::{Piece, Sym, Syntax, Tok};
+use surface::tree::{Form, Kind, Mark};
+use surface::ty::{Place, Tail, bound_expr, clause_param, lane_targs, name, one_targ};
+use surface::ty::{opt_fn_rparams, opt_row, targs, ty, ty_in};
+use surface::word::{Word};
+use std::cmp::{DeriveEq, DeriveOrdinal, Eq, Ordinal};
+use std::string::{String};
+
+// `{ stmt… [tail] }`.
+pub fn block(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let depth = p.depth();
+    p.descend();
+    let n = p.open(Kind::Block);
+    p.expect_sym(Sym::LBrace);
+    while !p.eat_sym(Sym::RBrace) {
+        // A declaration never starts inside a block: one there means the block's `}` was left out,
+        // reported once, and the declaration is read as such.
+        if p.is_eof() || p.at_decl() { p.expected("`}`") };
+        // At the nesting limit the block fails once, not at each statement left.
+        p.check_depth();
+        // An install as a statement holds the rest of the block, one level in as a braced one does.
+        if let Some(Kind::StmtWith) = member(p) { p.descend() }
+    };
+    p.close(n);
+    p.ascend_to(depth)
+}
+
+// A statement, or the block's tail, an expression before its `}`, which is no node of its own:
+// the statement's kind, if it is one and was not given up.
+fn member(p: &mut Parser) -> Option<Kind> with Alloc, Panic, Syntax {
+    let m = p.mark();
+    let s = p.start(m);
+    let read = with Failed { Some(statement(p, m)) };
+    let kind = read ?? None;
+    if let Some(None) = read {
+        p.reading = s.reading
+    } else {
+        p.finish(s, Recovery::Statement, kind)
+    };
+    kind
+}
+
+// The statement starting at `m`: its kind, or `None` for the block's tail.
+fn statement(p: &mut Parser, m: Mark) -> Option<Kind> with Alloc, Panic, Syntax, Fail {
+    if p.is_kw(Word::Let) {
+        let_stmt(p);
+        return Some(Kind::StmtLet)
+    };
+    if p.is_kw(Word::With) {
+        p.descend();
+        with_head(p);
+        if p.eat_sym(Sym::Semi) {
+            p.ascend();
+            return Some(Kind::StmtWith)
+        };
+        body(p);
+        p.node(m, Kind::ExprWith);
+        postfix_tail(p, m);
+        on_abort_tail(p, m);
+        p.ascend()
+    } else if starts_blocklike(p) {
+        // One starting a statement ends it, as in Rust: only postfix forms and `on_abort` go on
+        // with it, so `{ … } *p` is two statements.
+        p.descend();
+        postfix_expr(p);
+        on_abort_tail(p, m);
+        p.ascend()
+    } else {
+        expr_or_assign(p)
+    };
+    if p.is_sym(Sym::RBrace) { return None };
+    let blocklike = match p.tree.last() {
+        Some(Form::Node(k)) => k.is_blocklike(),
+        _ => false,
+    };
+    if !p.eat_sym(Sym::Semi) && !blocklike { p.expected("`;` or `}`") };
+    Some(Kind::StmtExpr)
+}
+
+fn starts_blocklike(p: &Parser) -> Bool with Panic {
+    match p.tok() {
+        Tok::Sym(Sym::LBrace) | Tok::Label => true,
+        Tok::Ident(w) => match w {
+            Word::If | Word::Match | Word::Loop | Word::While | Word::With | Word::Par => true,
+            Word::Shield | Word::Unsafe | Word::Wrapping => true,
+            Word::Within => p.is_ident_at(1),
+            Word::For => !p.is_sym_at(1, Sym::Lt),
+            Word::Comptime => p.word_at(1) == Word::For || p.word_at(1) == Word::Match,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+// `let x [: T] = e;`, `let pattern = e;`, `let pattern = e else { … };`, or `let x: T;`, a local
+// not yet initialised.
+fn let_stmt(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.bump_kw();
+    stray_mut(p, "locals");
+    if p.is_ident()
+        && (p.is_sym_at(1, Sym::Colon) || p.is_sym_at(1, Sym::Assign) || p.is_sym_at(1, Sym::Semi))
+    {
+        p.bump()
+    } else {
+        pattern(p)
+    };
+    if p.eat_sym(Sym::Colon) {
+        ty(p);
+        if p.eat_sym(Sym::Semi) { return }
+    };
+    p.expect_sym(Sym::Assign);
+    expr(p);
+    if p.eat_kw(Word::Else) { body(p) };
+    p.expect_sym(Sym::Semi)
+}
+
+// `mut` before a binder's name, a Rust habit: reported, and stepped over, so parsing goes on as if
+// it were absent.
+fn stray_mut(p: &mut Parser, what: Str) with Alloc, Panic, Syntax {
+    if !p.is_kw(Word::Mut) || !p.is_ident_at(1) { return };
+    let next = p.at(1);
+    let name = p.text(Span { lo: next.lo, hi: next.hi });
+    let m = String::from_fmt(f"{what} are mutable without `mut`: write `{name}`, not `mut {name}`");
+    p.note(p.span(), m);
+    p.bump_kw()
+}
+
+fn expr_or_assign(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let m = p.mark();
+    expr(p);
+    let k = assign_op_len(p);
+    if k == 0 { return };
+    let n = p.tree.open(m, Kind::ExprAssign);
+    for _ in 0..k { p.bump() };
+    expr(p);
+    p.close(n)
+}
+
+// How many tokens the assignment operator at the cursor is, 0 when none starts there: `<<=` and
+// `>>=` are two adjacent ones, `<` and `<=` or `>` and `>=`, as a shift is two `<` or `>`.
+fn assign_op_len(p: &Parser) -> usize with Panic {
+    let Tok::Sym(s) = p.tok() else { return 0 };
+    match s {
+        _ if s.is_assignment() => 1,
+        Sym::Lt => if meets(p, Sym::Le) { 2 } else { 0 },
+        Sym::Gt => if meets(p, Sym::Ge) { 2 } else { 0 },
+        _ => 0,
+    }
+}
+
+// Whether the next token is `s`, with nothing between it and the current one.
+fn meets(p: &Parser, s: Sym) -> Bool with Panic {
+    let next = p.at(1);
+    next.tok.is_sym(s) && next.lo == p.span().hi
+}
+
+pub fn expr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.descend();
+    let m = p.mark();
+    range_expr(p, m);
+    on_abort_tail(p, m);
+    p.ascend()
+}
+
+// An expression before a body, whose `{` opens the body.
+fn expr_no_struct(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let was = p.read_brace(Brace::Body);
+    expr(p);
+    p.reading = was
+}
+
+// `a..b` or `a..=b`, a range value: below `??`, not chained.
+fn range_expr(p: &mut Parser, m: Mark) with Alloc, Panic, Syntax, Fail {
+    coalesce_expr(p);
+    if p.reading.dots == Dots::Separator || !(p.is_sym(Sym::DotDot) || p.is_sym(Sym::DotDotEq)) {
+        return
+    };
+    let n = p.tree.open(m, Kind::ExprRange);
+    p.bump();
+    p.descend();
+    coalesce_expr(p);
+    p.ascend();
+    p.close(n)
+}
+
+// `a ?? b`: below `||`, right-associative.
+fn coalesce_expr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let m = p.mark();
+    binary(p, Level::Or);
+    if !p.is_sym(Sym::QuestionQuestion) { return };
+    let n = p.tree.open(m, Kind::ExprCoalesce);
+    p.bump();
+    p.descend();
+    coalesce_expr(p);
+    p.ascend();
+    p.close(n)
+}
+
+// `e on_abort g`, any number of them, `e` read since `m`.
+fn on_abort_tail(p: &mut Parser, m: Mark) with Alloc, Panic, Syntax, Fail {
+    let depth = p.depth();
+    while p.is_kw(Word::OnAbort) {
+        p.descend();
+        guard(p);
+        p.node(m, Kind::ExprOnAbort)
+    };
+    p.ascend_to(depth)
+}
+
+// `on_abort` and what runs: a block, or the name of a function.
+fn guard(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.bump_kw();
+    let n = p.open(Kind::Guard);
+    if p.is_sym(Sym::LBrace) { block(p) } else { name(p) };
+    p.close(n)
+}
+
+// How tightly an operator binds, loosest first.
+enum Level: copy {
+    Or,
+    And,
+    Compare,
+    BitOr,
+    BitXor,
+    BitAnd,
+    Shift,
+    Add,
+    Mul,
+    Unary,
+}
+
+impl Eq for Level = DeriveEq;
+
+impl Ordinal for Level = DeriveOrdinal;
+
+impl Level {
+    // The level of the operands of a left-associative operator of this one.
+    fn operand(self) -> Level {
+        match self {
+            Or => And,
+            And => Compare,
+            Compare => BitOr,
+            BitOr => BitXor,
+            BitXor => BitAnd,
+            BitAnd => Shift,
+            Shift => Add,
+            Add => Mul,
+            Mul | Unary => Unary,
+        }
+    }
+}
+
+// An expression of the operators of `loosest` and those that bind tighter, each left-associative.
+// The operand read since `m` grows a node an operator: a tighter one's operands are read by the
+// call for its right side, so the levels met here only loosen, and each starts its nesting anew.
+fn binary(p: &mut Parser, loosest: Level) with Alloc, Panic, Syntax, Fail {
+    let m = p.mark();
+    unary_expr(p);
+    let depth = p.depth();
+    let level = Level::Unary;
+    // The first comparison of the chain being read.
+    let first = Sym::Lt;
+    while let Some((next, len)) = operator(p) {
+        if next.ordinal() < loosest.ordinal() { break };
+        let op = p.tok();
+        if next != level {
+            p.ascend_to(depth);
+            if let Tok::Sym(s) = op { first = s }
+        } else if next == Level::Compare {
+            match op {
+                Tok::Sym(s) => chain_step(p, first, s),
+                _ => p.fail_str("`in` does not chain with a comparison: join them with `&&`"),
+            }
+        };
+        level = next;
+        if let Tok::Ident(_) = op {
+            membership(p, m);
+            continue
+        };
+        p.descend();
+        let n = p.tree.open(m, Kind::ExprBinary);
+        for _ in 0..len { p.bump() };
+        binary(p, next.operand());
+        p.close(n)
+    };
+    p.ascend_to(depth)
+}
+
+// The binary operator at the cursor, `in` among them, and how many tokens it is.
+fn operator(p: &Parser) -> Option<(Level, usize)> with Panic {
+    let s = match p.tok() {
+        Tok::Sym(s) => s,
+        Tok::Ident(Word::In) => return Some((Level::Compare, 1)),
+        _ => return None,
+    };
+    let level = match s {
+        Sym::OrOr => Level::Or,
+        Sym::AndAnd => Level::And,
+        Sym::Le | Sym::Ge | Sym::EqEq | Sym::Ne => Level::Compare,
+        // `<<` and `>>` are two tokens, so `Buf<Buf<u8>>` still closes its type arguments; so are
+        // `<<=` and `>>=`, which assign.
+        Sym::Lt | Sym::Gt => {
+            if meets(p, s) { return Some((Level::Shift, 2)) };
+            if assign_op_len(p) != 0 { return None };
+            Level::Compare
+        },
+        Sym::Pipe => Level::BitOr,
+        Sym::Caret => Level::BitXor,
+        Sym::Amp => Level::BitAnd,
+        Sym::Plus | Sym::WrapAdd | Sym::SatAdd => Level::Add,
+        Sym::Minus | Sym::WrapSub | Sym::SatSub => Level::Add,
+        Sym::Star | Sym::Slash | Sym::Percent | Sym::WrapMul | Sym::SatMul => Level::Mul,
+        _ => return None,
+    };
+    Some((level, 1))
+}
+
+// `in lo..hi` after the operand read since `m`, which chains with no comparison.
+fn membership(p: &mut Parser, m: Mark) with Alloc, Panic, Syntax, Fail {
+    let n = p.tree.open(m, Kind::ExprIn);
+    p.bump_kw();
+    p.descend();
+    binary(p, Level::BitOr);
+    if !p.eat_sym(Sym::DotDot) && !p.eat_sym(Sym::DotDotEq) {
+        p.expected("`..` or `..=`: `in` tests a range `lo..hi` or `lo..=hi`")
+    };
+    binary(p, Level::BitOr);
+    p.ascend();
+    p.close(n);
+    if cmp_op(p).is_some() || p.is_kw(Word::In) {
+        p.fail_str("`x in lo..hi` does not chain: join it with `&&`")
+    }
+}
+
+// An expression of `+` and what binds tighter: what a fact compares.
+pub fn add_expr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    binary(p, Level::Add)
+}
+
+// The comparison operator at the cursor, if one starts there; `<<=` and `>>=` do not.
+pub fn cmp_op(p: &Parser) -> Option<Sym> with Panic {
+    let Tok::Sym(s) = p.tok() else { return None };
+    match s {
+        Sym::Lt | Sym::Gt => if assign_op_len(p) == 0 { Some(s) } else { None },
+        Sym::Le | Sym::Ge | Sym::EqEq | Sym::Ne => Some(s),
+        _ => None,
+    }
+}
+
+// Reports the comparison `op`, at the cursor, going on with a chain that `first` started, unless
+// both go one way. Parsing goes on, so the chain's every operand is read.
+pub fn chain_step(p: &mut Parser, first: Sym, op: Sym) with Syntax {
+    let msg = match (first, op) {
+        (Sym::Lt | Sym::Le, Sym::Lt | Sym::Le) | (Sym::Gt | Sym::Ge, Sym::Gt | Sym::Ge) => return,
+        (Sym::EqEq | Sym::Ne, _) | (_, Sym::EqEq | Sym::Ne) => {
+            "`==` and `!=` do not chain: join the comparisons with `&&`, or parenthesise one to compare its `Bool`"
+        },
+        _ => {
+            "a comparison chain runs one way, `<` and `<=` or `>` and `>=`: join comparisons of two directions with `&&`"
+        },
+    };
+    p.note_str(p.span(), msg)
+}
+
+fn unary_expr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let kind = match p.tok() {
+        Tok::Sym(Sym::Amp) => Kind::ExprBorrow,
+        Tok::Sym(Sym::Star | Sym::Bang | Sym::Minus) => Kind::ExprUnary,
+        _ => {
+            postfix_expr(p);
+            // A Rust habit: no identifier follows an operand, so `as` here is a cast.
+            if p.is_kw(Word::As) {
+                p.fail_str(
+                    "Weir has no `as`: use `T::from(x)`, `T::try_from(x)`, `x.wrap::<T>()` or `x.sat::<T>()`",
+                )
+            };
+            return
+        },
+    };
+    let n = p.open(kind);
+    p.bump();
+    if kind == Kind::ExprBorrow {
+        p.eat_kw(Word::Mut);
+    };
+    p.descend();
+    unary_expr(p);
+    p.ascend();
+    p.close(n)
+}
+
+fn postfix_expr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let m = p.mark();
+    primary_expr(p);
+    postfix_tail(p, m)
+}
+
+// Fields, method calls, indexes, `?` and calls of a parenthesised expression, after what was read
+// since `m`.
+fn postfix_tail(p: &mut Parser, m: Mark) with Alloc, Panic, Syntax, Fail {
+    let depth = p.depth();
+    loop {
+        match p.tok() {
+            Tok::Sym(Sym::Dot) => match p.at(1).tok {
+                Tok::Ident(_) => {
+                    p.descend();
+                    member_access(p, m)
+                },
+                // `t.0`, and `t.0.1`, which lexes as one float `0.1`.
+                Tok::Int(None) | Tok::Float(None) => {
+                    p.descend();
+                    let n = p.tree.open(m, Kind::ExprField);
+                    p.bump();
+                    tuple_field(p);
+                    p.close(n)
+                },
+                Tok::Sym(Sym::LBracket) => {
+                    p.descend();
+                    let n = p.tree.open(m, Kind::ExprReflectField);
+                    p.bump();
+                    p.bump();
+                    p.ident();
+                    p.expect_sym(Sym::RBracket);
+                    p.close(n)
+                },
+                _ => break,
+            },
+            Tok::Sym(Sym::LBracket) => {
+                p.descend();
+                let n = p.tree.open(m, Kind::ExprIndex);
+                index_arg(p);
+                p.close(n)
+            },
+            // `(e.f)(x)`: a call of what a parenthesised expression holds.
+            Tok::Sym(Sym::LParen) if after_paren(p) => {
+                p.descend();
+                let n = p.tree.open(m, Kind::ExprCall);
+                args(p);
+                p.close(n)
+            },
+            Tok::Sym(Sym::Question) => {
+                p.descend();
+                p.bump();
+                p.node(m, Kind::ExprTry)
+            },
+            _ => break,
+        }
+    };
+    p.ascend_to(depth)
+}
+
+fn after_paren(p: &Parser) -> Bool {
+    match p.tree.last() {
+        Some(Form::Node(Kind::ExprParen)) => true,
+        _ => false,
+    }
+}
+
+// `.f`, `.m(…)` or `.m::<T>(…)`.
+fn member_access(p: &mut Parser, m: Mark) with Alloc, Panic, Syntax, Fail {
+    let n = p.tree.open(m, Kind::ExprMethodCall);
+    p.bump();
+    let field = p.span();
+    p.bump();
+    if p.eat_sym(Sym::ColonColon) {
+        targs(p);
+        args(p)
+    } else if p.is_sym(Sym::LParen) {
+        args(p)
+    } else {
+        n = p.recast(n, Kind::ExprField);
+        if let Some(i) = p.tuple_index(field) {
+            let m = String::from_fmt(
+                f"`{p.text(field)}` names a tuple struct's field, which is read by position: write `.{i}`",
+            );
+            p.note(field, m)
+        }
+    };
+    p.close(n)
+}
+
+// The number naming a tuple's field, its digits alone.
+fn tuple_field(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let plain = true;
+    for &c in p.text(p.span()) { if !(c in b'0'..=b'9' || c == b'.') { plain = false } };
+    if !plain { p.expected_past("a tuple field (`t.0`, `t.0.1`)") };
+    p.bump()
+}
+
+fn args(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::Args);
+    let was = p.read_as(Brace::Literal, Dots::Range);
+    comma_list(p, Sym::LParen, Sym::RParen, call_arg);
+    p.reading = was;
+    p.close(n)
+}
+
+// An argument; `&out e` hands `e` to an `out` parameter.
+fn call_arg(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    if !(p.is_sym(Sym::Amp) && p.word_at(1) == Word::Out && p.is_ident_at(2)) { return expr(p) };
+    let n = p.open(Kind::ExprBorrow);
+    p.bump();
+    p.bump_kw();
+    p.descend();
+    unary_expr(p);
+    p.ascend();
+    p.close(n)
+}
+
+// `[lo..hi]`, `[i]`, `[..]`, `[lo..]` or `[..hi]`.
+fn index_arg(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::IndexArg);
+    p.expect_sym(Sym::LBracket);
+    let was = p.read_as(Brace::Literal, Dots::Separator);
+    if !p.is_sym(Sym::DotDot) { expr(p) };
+    if p.eat_sym(Sym::DotDot) && !p.is_sym(Sym::RBracket) { expr(p) };
+    p.reading = was;
+    p.expect_sym(Sym::RBracket);
+    p.close(n)
+}
+
+// Whether the `[` at the cursor opens a call's capabilities: its `]` comes before a `(`.
+fn at_caps(p: &Parser) -> Bool with Panic {
+    if !p.is_sym(Sym::LBracket) { return false };
+    let (k, depth): (usize, u32) = (0, 0);
+    loop {
+        match p.at(k).tok {
+            Tok::Sym(Sym::LBracket) => depth += 1,
+            Tok::Sym(Sym::RBracket) => {
+                depth -= 1;
+                if depth == 0 { return p.is_sym_at(k + 1, Sym::LParen) }
+            },
+            Tok::Eof => return false,
+            _ => (),
+        };
+        k += 1
+    }
+}
+
+fn cap_args(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::CapArgs);
+    comma_list(p, Sym::LBracket, Sym::RBracket, cap_arg);
+    p.close(n)
+}
+
+// A capability, or what a region supplies: `c`, `r.alloc` or `r.free`.
+fn cap_arg(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::CapArg);
+    p.ident();
+    if p.eat_sym(Sym::Dot) {
+        if !p.is_kw(Word::Alloc) && !p.is_kw(Word::Free) {
+            p.expected("`alloc` or `free` (what a region supplies)")
+        };
+        p.bump_kw()
+    };
+    p.close(n)
+}
+
+// `{ f: e, g, … }`, `g` alone being `g: g`.
+fn field_inits(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let was = p.read_as(Brace::Literal, Dots::Range);
+    comma_list(p, Sym::LBrace, Sym::RBrace, |p| {
+        let n = p.open(Kind::FieldInit);
+        field_name(p, "a struct literal");
+        if p.eat_sym(Sym::Colon) { expr(p) } else { end_of_field(p) };
+        p.close(n)
+    });
+    p.reading = was
+}
+
+// Requires what may follow a field written by its name alone.
+fn end_of_field(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    if !p.is_sym(Sym::Comma) && !p.is_sym(Sym::RBrace) { p.expected("`:`, `,` or `}`") }
+}
+
+// The name of a field of a braced struct, in `what`: `_` and digits is a tuple struct's field,
+// written only by position. Reported; parsing goes on.
+pub fn field_name(p: &mut Parser, what: Str) with Alloc, Panic, Syntax, Fail {
+    let at = p.ident();
+    let Some(i) = p.tuple_index(at) else { return };
+    let m = String::from_fmt(
+        f"`{p.text(at)}` names a tuple struct's field, which has no name to write in {what}: declare it `struct N(A, …)`, build it `N(a, …)`, match it `N(p, …)` and read it `v.{i}`",
+    );
+    p.note(at, m)
+}
+
+// The current token as a node of `kind`.
+fn leaf(p: &mut Parser, kind: Kind) with Alloc, Panic {
+    let n = p.open(kind);
+    p.bump();
+    p.close(n)
+}
+
+fn primary_expr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    match p.tok() {
+        Tok::Ident(w) => word_expr(p, w),
+        Tok::Int(_) | Tok::Char | Tok::Float(_) | Tok::Str | Tok::ByteStr => leaf(p, Kind::ExprLit),
+        Tok::Interp(Piece::Whole) => leaf(p, Kind::ExprInterp),
+        Tok::Interp(Piece::Open) => interp_expr(p),
+        Tok::Hole => leaf(p, Kind::ExprHole),
+        Tok::Sym(Sym::LParen) => paren_expr(p),
+        Tok::Sym(Sym::LBrace) => block_expr(p),
+        Tok::Sym(Sym::LBracket) => bracket_expr(p),
+        Tok::Sym(Sym::Pipe | Sym::OrOr) => closure_expr(p),
+        Tok::Label => label_expr(p),
+        _ => p.expected("expression"),
+    }
+}
+
+// `f"…{e}…{e:spec}…"`: each hole one expression, struct literals allowed as in `( )`, and its
+// format specification, which the lexer made one token.
+fn interp_expr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::ExprInterp);
+    p.bump();
+    loop {
+        let was = p.read_brace(Brace::Literal);
+        expr(p);
+        p.reading = was;
+        if let Tok::FmtSpec = p.tok() { p.bump() };
+        match p.tok() {
+            Tok::Interp(Piece::Mid) => p.bump(),
+            Tok::Interp(Piece::Close) => {
+                p.bump();
+                return p.close(n)
+            },
+            // A `:` the lexer made no specification: what follows it is not one.
+            Tok::Sym(Sym::Colon) => p.expected(
+                "`}` closing the interpolated expression, or a `:` and a format specification running to it, Rust's `[[fill]align][sign]['#']['0'][width]['.'precision]type`",
+            ),
+            _ => p.expected("`}` closing the interpolated expression"),
+        }
+    }
+}
+
+// `()`, `(e)`, or a tuple `(a, b, …)`.
+fn paren_expr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::ExprParen);
+    p.bump();
+    if p.is_sym(Sym::RParen) {
+        n = p.recast(n, Kind::ExprUnit);
+        p.bump();
+        return p.close(n)
+    };
+    let was = p.read_as(Brace::Literal, Dots::Range);
+    expr(p);
+    if p.is_sym(Sym::Comma) {
+        while p.eat_sym(Sym::Comma) && !p.is_sym(Sym::RParen) { expr(p) };
+        n = p.recast(n, Kind::ExprTuple)
+    };
+    p.reading = was;
+    p.expect_sym(Sym::RParen);
+    p.close(n)
+}
+
+// `[x; n]`, `[a, b, …]`, or a reflected variant, `[v] { [f]: e }` or `[v] {}`: no other expression
+// has `[` name `]` `{` where a struct literal may stand.
+fn bracket_expr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    if p.is_ident_at(1) && p.is_sym_at(2, Sym::RBracket) && p.is_sym_at(3, Sym::LBrace) {
+        if p.reading.brace == Brace::Literal {
+            let n = p.open(Kind::ExprReflectLit);
+            p.bump();
+            p.bump();
+            p.bump();
+            reflect_lit_body(p);
+            return p.close(n)
+        };
+        // Where the `{` opens a body, `[v] {} {` and `[v] { [f]:` can only be such a literal before
+        // it.
+        let empty = p.is_sym_at(4, Sym::RBrace) && p.is_sym_at(5, Sym::LBrace);
+        let full = p.is_sym_at(4, Sym::LBracket)
+            && p.is_ident_at(5)
+            && p.is_sym_at(6, Sym::RBracket)
+            && p.is_sym_at(7, Sym::Colon);
+        if empty || full {
+            p.fail_str(
+                "a reflected literal in a `for` head, a condition or a `match` scrutinee is parenthesised, `([v] {})`: there `{` opens the body",
+            )
+        }
+    };
+    let n = p.open(Kind::ExprArrayList);
+    p.bump();
+    let was = p.read_brace(Brace::Literal);
+    if !p.is_sym(Sym::RBracket) {
+        expr(p);
+        if p.eat_sym(Sym::Semi) {
+            n = p.recast(n, Kind::ExprArray);
+            expr(p)
+        } else {
+            while p.eat_sym(Sym::Comma) && !p.is_sym(Sym::RBracket) { expr(p) }
+        }
+    };
+    p.expect_sym(Sym::RBracket);
+    p.reading = was;
+    p.close(n)
+}
+
+// `'l: loop …`, `'l: while …` or `'l: for …`.
+fn label_expr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::Error);
+    p.bump();
+    p.expect_sym(Sym::Colon);
+    match p.word() {
+        Word::Loop => {
+            n = p.recast(n, Kind::ExprLoop);
+            loop_rest(p)
+        },
+        Word::While => {
+            n = p.recast(n, Kind::ExprWhile);
+            while_rest(p)
+        },
+        Word::For => {
+            n = p.recast(n, Kind::ExprFor);
+            for_rest(p)
+        },
+        _ => p.expected("`loop`, `while` or `for`"),
+    };
+    p.close(n)
+}
+
+// What `f` reads, as a node of `kind`.
+fn form(p: &mut Parser, kind: Kind, f: fn(&mut Parser)) with Alloc, Panic {
+    let n = p.open(kind);
+    f(p);
+    p.close(n)
+}
+
+// The expression the identifier `w` starts.
+fn word_expr(p: &mut Parser, w: Word) with Alloc, Panic, Syntax, Fail {
+    let next = p.at(1).tok;
+    match w {
+        Word::Name => path_expr(p),
+        Word::True | Word::False => form(p, Kind::ExprLit, |p| p.bump_kw()),
+        Word::If => if_expr(p),
+        Word::Match => form(p, Kind::ExprMatch, match_rest),
+        Word::Loop => form(p, Kind::ExprLoop, loop_rest),
+        Word::While => form(p, Kind::ExprWhile, while_rest),
+        Word::For if next.is_sym(Sym::Lt) => closure_expr(p),
+        Word::For => form(p, Kind::ExprFor, for_rest),
+        Word::Move if next.is_sym(Sym::LParen) => closure_expr(p),
+        Word::Dyn if next.is_sym(Sym::Pipe) || next.is_sym(Sym::OrOr) => dyn_expr(p),
+        Word::Dyn if next.word() == Word::Mut || next.word() == Word::For => dyn_expr(p),
+        Word::Comptime if next.word() == Word::For => form(p, Kind::ExprFieldLoop, field_loop_rest),
+        Word::Comptime if next.word() == Word::Match => {
+            form(p, Kind::ExprReflectMatch, reflect_match_rest)
+        },
+        Word::With => form(p, Kind::ExprWith, |p| {
+            with_head(p);
+            body(p)
+        }),
+        Word::New => form(p, Kind::ExprNew, new_rest),
+        Word::Wrapping => form(p, Kind::ExprWrapping, body_rest),
+        Word::Shield => form(p, Kind::ExprShield, body_rest),
+        Word::Unsafe => form(p, Kind::ExprUnsafe, body_rest),
+        Word::Within if next.is_ident() => form(p, Kind::ExprWithin, |p| {
+            p.bump_kw();
+            bound_expr(p);
+            body(p)
+        }),
+        Word::Destroy => form(p, Kind::ExprDestroy, |p| {
+            p.bump_kw();
+            if p.is_sym(Sym::LBracket) { cap_args(p) };
+            name(p)
+        }),
+        Word::Forget => form(p, Kind::ExprForget, name_rest),
+        Word::Discard => form(p, Kind::ExprDiscard, name_rest),
+        Word::Cancel => form(p, Kind::ExprCancel, name_rest),
+        Word::Resume => form(p, Kind::ExprResume, resume_rest),
+        Word::Par if next.is_sym(Sym::LBracket) => form(p, Kind::ExprPar, par_rest),
+        Word::Return => form(p, Kind::ExprReturn, |p| {
+            p.bump_kw();
+            exit_operand(p)
+        }),
+        Word::Break => form(p, Kind::ExprBreak, |p| {
+            p.bump_kw();
+            opt_label(p);
+            exit_operand(p)
+        }),
+        Word::Continue => form(p, Kind::ExprContinue, |p| {
+            p.bump_kw();
+            opt_label(p)
+        }),
+        _ => path_expr(p),
+    }
+}
+
+// A keyword and its body.
+fn body_rest(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.bump_kw();
+    body(p)
+}
+
+// A keyword and the name it takes.
+fn name_rest(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.bump_kw();
+    name(p)
+}
+
+// `dyn [mut] closure`.
+fn dyn_expr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::ExprDyn);
+    p.bump_kw();
+    p.eat_kw(Word::Mut);
+    closure_expr(p);
+    p.close(n)
+}
+
+// `resume k(e)`.
+fn resume_rest(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.bump_kw();
+    p.ident();
+    p.expect_sym(Sym::LParen);
+    let was = p.read_brace(Brace::Literal);
+    expr(p);
+    p.reading = was;
+    p.expect_sym(Sym::RParen)
+}
+
+fn opt_label(p: &mut Parser) with Alloc, Panic {
+    if let Tok::Label = p.tok() { p.bump() }
+}
+
+// The value a `return` or a `break` leaves with, unless what ends an expression comes next.
+fn exit_operand(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    match p.tok() {
+        Tok::Sym(Sym::Semi | Sym::RBrace | Sym::Comma | Sym::RParen | Sym::RBracket) => (),
+        Tok::Eof | Tok::Ident(Word::OnAbort) => (),
+        _ => expr(p),
+    }
+}
+
+// `new [[c]] path [(…) | {…}]`, after its opening.
+fn new_rest(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.bump_kw();
+    if p.eat_sym(Sym::LBracket) {
+        cap_arg(p);
+        p.expect_sym(Sym::RBracket)
+    };
+    generic_path(p);
+    if p.is_sym(Sym::LParen) { args(p) } else if p.is_sym(Sym::LBrace) { field_inits(p) }
+}
+
+// `par[c] i in 0..n { … }`.
+fn par_rest(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.bump_kw();
+    p.bump();
+    p.ident();
+    p.expect_sym(Sym::RBracket);
+    p.ident();
+    p.expect_kw(Word::In);
+    let zero = match p.tok() {
+        Tok::Int(None) => int_of(p.text(p.span())) == 0,
+        _ => false,
+    };
+    if !zero { p.expected("`0` (a `par` range starts at 0)") };
+    p.bump();
+    p.expect_sym(Sym::DotDot);
+    expr_no_struct(p);
+    body(p)
+}
+
+// A name, a path, a call of one, or a struct literal.
+fn path_expr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let m = p.mark();
+    let n = p.tree.open(m, Kind::ExprName);
+    let kind = Kind::ExprName;
+    let first = p.word();
+    let last = p.ident();
+    while p.is_sym(Sym::ColonColon) && p.is_ident_at(1) {
+        p.bump();
+        last = p.ident();
+        kind = Kind::ExprPath
+    };
+    n = p.recast(n, kind);
+    // `Simd::<T, N>::op`: a vector type's lane type and count sit in the path, before the op.
+    if kind == Kind::ExprName
+        && (first == Word::Simd || first == Word::Mask)
+        && p.is_sym(Sym::ColonColon)
+        && p.is_sym_at(1, Sym::Lt)
+    {
+        kind = Kind::ExprPath;
+        n = p.recast(n, kind);
+        p.bump();
+        lane_targs(p);
+        p.expect_sym(Sym::ColonColon);
+        last = p.ident()
+    };
+    // A call's callee is the path before `::<…>`; a struct literal's tokens stay flat.
+    let (callee, callee_hi) = (p.tree.mark(p.prev_hi()), p.prev_hi());
+    let has_targs = p.eat_sym(Sym::ColonColon);
+    if has_targs { targs(p) };
+    if p.is_sym(Sym::LBrace) && p.reading.brace == Brace::Literal && p.starts_upper(last) {
+        if p.is_sym_at(1, Sym::LBracket) {
+            n = p.recast(n, Kind::ExprReflectLit);
+            reflect_lit_body(p)
+        } else {
+            n = p.recast(n, Kind::ExprStructLit);
+            field_inits(p)
+        }
+    } else if has_targs || p.is_sym(Sym::LParen) || at_caps(p) {
+        p.tree.node_between(m, callee, kind, callee_hi);
+        n = p.recast(n, Kind::ExprCall);
+        if p.is_sym(Sym::LBracket) { cap_args(p) };
+        args(p)
+    };
+    p.close(n)
+}
+
+// `name(::name)*[::<τ̄>]`: what `new` and `with` name.
+fn generic_path(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.ident();
+    while p.is_sym(Sym::ColonColon) && p.is_ident_at(1) {
+        p.bump();
+        p.bump()
+    };
+    if p.eat_sym(Sym::ColonColon) { targs(p) }
+}
+
+// A construct's body: a block where a struct literal is one again.
+fn body(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let was = p.read_brace(Brace::Literal);
+    block(p);
+    p.reading = was
+}
+
+// `{ … }` as an expression.
+fn block_expr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::ExprBlock);
+    body(p);
+    p.close(n)
+}
+
+// What an `if` or a `while` tests: an expression, or `let pattern = scrutinee`.
+fn cond(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    if !p.is_kw(Word::Let) { return expr_no_struct(p) };
+    let n = p.open(Kind::LetCond);
+    p.bump_kw();
+    pattern(p);
+    p.expect_sym(Sym::Assign);
+    scrutinee(p);
+    p.close(n)
+}
+
+// What a `match` tests, and so an `if let` and a `while let`: `&[mut] place` when it borrows, else
+// an expression.
+fn scrutinee(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    if !p.eat_sym(Sym::Amp) { return expr_no_struct(p) };
+    p.eat_kw(Word::Mut);
+    let was = p.read_brace(Brace::Body);
+    p.descend();
+    unary_expr(p);
+    p.ascend();
+    p.reading = was
+}
+
+fn if_expr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::ExprIf);
+    p.bump_kw();
+    cond(p);
+    body(p);
+    if p.eat_kw(Word::Else) {
+        if p.is_kw(Word::If) {
+            p.descend();
+            if_expr(p);
+            p.ascend()
+        } else {
+            block_expr(p)
+        }
+    };
+    p.close(n)
+}
+
+// `{ [f]: e [,] }` of a reflected literal, or `{}`.
+fn reflect_lit_body(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.expect_sym(Sym::LBrace);
+    if p.eat_sym(Sym::RBrace) { return };
+    let was = p.read_brace(Brace::Literal);
+    p.expect_sym(Sym::LBracket);
+    p.ident();
+    p.expect_sym(Sym::RBracket);
+    p.expect_sym(Sym::Colon);
+    expr(p);
+    p.eat_sym(Sym::Comma);
+    p.expect_sym(Sym::RBrace);
+    p.reading = was
+}
+
+// `comptime match [&[mut]] x { [v](p) => e [,] }`: one arm.
+fn reflect_match_rest(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.bump_kw();
+    p.bump_kw();
+    scrutinee(p);
+    let was = p.read_brace(Brace::Literal);
+    p.expect_sym(Sym::LBrace);
+    let n = p.open(Kind::Arm);
+    pattern(p);
+    p.expect_sym(Sym::FatArrow);
+    expr_or_assign(p);
+    p.close(n);
+    p.eat_sym(Sym::Comma);
+    p.expect_sym(Sym::RBrace);
+    p.reading = was
+}
+
+fn match_rest(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.bump_kw();
+    scrutinee(p);
+    let was = p.read_brace(Brace::Literal);
+    comma_list(p, Sym::LBrace, Sym::RBrace, |p| {
+        let n = p.open(Kind::Arm);
+        pattern(p);
+        if p.is_kw(Word::If) {
+            let n = p.open(Kind::ArmGuard);
+            p.bump_kw();
+            expr(p);
+            p.close(n)
+        };
+        p.expect_sym(Sym::FatArrow);
+        expr_or_assign(p);
+        p.close(n)
+    });
+    p.reading = was
+}
+
+fn loop_rest(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.bump_kw();
+    opt_label(p);
+    body(p)
+}
+
+fn while_rest(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.bump_kw();
+    cond(p);
+    body(p)
+}
+
+// `comptime for x in variants::<T>() | fields::<T>() | v.fields() { … }`.
+fn field_loop_rest(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.bump_kw();
+    p.bump_kw();
+    p.ident();
+    p.expect_kw(Word::In);
+    let n = p.open(Kind::FieldDomain);
+    if (p.is_kw(Word::Variants) || p.is_kw(Word::Fields)) && p.is_sym_at(1, Sym::ColonColon) {
+        p.bump_kw();
+        p.bump();
+        one_targ(p)
+    } else {
+        p.ident();
+        p.expect_sym(Sym::Dot);
+        p.expect_kw(Word::Fields)
+    };
+    p.expect_sym(Sym::LParen);
+    p.expect_sym(Sym::RParen);
+    p.close(n);
+    body(p)
+}
+
+// `for x in …` or `for (i, x) in …`; `, y in …` after it makes a lockstep loop, where `lo..` with
+// no end counts.
+fn for_rest(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.bump_kw();
+    let lockstep = false;
+    loop {
+        if p.is_ident() && p.word_at(1) == Word::In { p.bump() } else { pattern(p) };
+        p.expect_kw(Word::In);
+        let was = p.read_as(Brace::Body, Dots::Separator);
+        expr(p);
+        p.reading = was;
+        let counts = p.is_sym(Sym::DotDot)
+            && (p.is_sym_at(1, Sym::Comma) || lockstep && p.is_sym_at(1, Sym::LBrace));
+        if (p.eat_sym(Sym::DotDotEq) || p.eat_sym(Sym::DotDot)) && !counts { expr_no_struct(p) };
+        if !p.eat_sym(Sym::Comma) { break };
+        lockstep = true
+    };
+    body(p)
+}
+
+// `with [c =] path[::<τ̄>][[c, …]][(e, …)]`.
+fn with_head(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.bump_kw();
+    if p.is_ident() && p.is_sym_at(1, Sym::Assign) {
+        p.bump();
+        p.bump()
+    };
+    generic_path(p);
+    if p.is_sym(Sym::LBracket) { cap_args(p) };
+    if p.is_sym(Sym::LParen) { args(p) }
+}
+
+// `[move(x, …) | for<r, …>] |x, …| [-> T] [with row] e`.
+fn closure_expr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::ExprClosure);
+    if p.is_kw(Word::Move) {
+        let n = p.open(Kind::MoveList);
+        p.bump_kw();
+        comma_list(p, Sym::LParen, Sym::RParen, |p| {
+            let n = p.open(Kind::MoveEntry);
+            p.ident();
+            if p.is_kw(Word::OnAbort) { guard(p) };
+            p.close(n)
+        });
+        p.close(n)
+    } else {
+        opt_fn_rparams(p)
+    };
+    if !p.eat_sym(Sym::OrOr) { comma_list(p, Sym::Pipe, Sym::Pipe, clause_param) };
+    let tail = if p.eat_sym(Sym::Arrow) { ty_in(p, Place::Closure) } else { Tail::Bare };
+    opt_row(p);
+    if p.is_sym(Sym::LBrace) {
+        block_expr(p)
+    } else {
+        let was = p.reading;
+        // `-> fn() -> T within B with E { … }`: the `within B` is the body, which meets `with`.
+        if let Tail::Fn = tail { if p.is_kw(Word::Within) { p.reading.limited = true } };
+        expr(p);
+        p.reading = was
+    };
+    p.close(n)
+}
+
+// One alternative, or several separated by `|`.
+pub fn pattern(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.descend();
+    let n = p.open(Kind::Pattern);
+    pattern_alt(p);
+    while p.eat_sym(Sym::Pipe) { pattern_alt(p) };
+    p.close(n);
+    p.ascend()
+}
+
+fn pattern_alt(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::PatternAlt);
+    match p.tok() {
+        // `&p`, `&&p` two of them: a borrow, `p` matching what it points to.
+        Tok::Sym(Sym::Amp | Sym::AndAnd) => {
+            p.bump();
+            if p.is_kw(Word::Mut) {
+                p.note_str(
+                    p.span(),
+                    "`&p` matches an `&mut T` as it does an `&T`: write `&p`, without `mut`",
+                );
+                p.bump_kw()
+            };
+            pattern_alt(p)
+        },
+        Tok::Sym(Sym::LBracket) => bracket_pattern(p),
+        // `..=b` or `..b`: a range open below.
+        Tok::Sym(Sym::DotDotEq | Sym::DotDot) if range_end_at(p, 1) => {
+            p.bump();
+            range_end(p)
+        },
+        _ if range_end_at(p, 0) => {
+            range_end(p);
+            if p.eat_sym(Sym::DotDotEq) {
+                if !range_end_at(p, 0) {
+                    p.expected("an integer, byte or `char` literal: `a..=b`, or `a..`")
+                };
+                range_end(p)
+            } else if p.eat_sym(Sym::DotDot) && range_end_at(p, 0) {
+                // `a..b`; `a..` alone is open above.
+                range_end(p)
+            }
+        },
+        // A string literal, tested by equality.
+        Tok::Str | Tok::ByteStr => p.bump(),
+        // `x @ p`: one alternative bound whole.
+        Tok::Ident(_) if p.is_sym_at(1, Sym::At) => {
+            p.bump();
+            p.bump();
+            pattern_alt(p)
+        },
+        Tok::Ident(Word::Wild | Word::True | Word::False) if !p.is_sym_at(1, Sym::ColonColon)
+            && !p.is_sym_at(1, Sym::LParen) => p.bump_kw(),
+        // A tuple.
+        Tok::Sym(Sym::LParen) => comma_list(p, Sym::LParen, Sym::RParen, pattern),
+        _ => path_pattern(p),
+    };
+    p.close(n)
+}
+
+// A binder, or a variant or a struct with what its fields match.
+fn path_pattern(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    stray_mut(p, "pattern binders");
+    p.ident();
+    while p.eat_sym(Sym::ColonColon) {
+        p.ident();
+    };
+    if p.is_sym(Sym::LParen) {
+        comma_list(p, Sym::LParen, Sym::RParen, pattern)
+    } else if p.is_sym(Sym::LBrace) {
+        struct_pattern_fields(p)
+    }
+}
+
+// `[v](p)`, the variant a variant loop's binder `v` stands for, its place borrowed as `p`; else an
+// array or a slice, `[p, q, …]`, a rest among its elements (`array_elem`).
+fn bracket_pattern(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    if !(p.is_ident_at(1) && p.is_sym_at(2, Sym::RBracket) && p.is_sym_at(3, Sym::LParen)) {
+        return comma_list(p, Sym::LBracket, Sym::RBracket, array_elem)
+    };
+    for _ in 0..4 { p.bump() };
+    p.ident();
+    p.expect_sym(Sym::RParen)
+}
+
+// An element of an array pattern: a pattern; the rest, `..` or `x @ ..`, which the element's `,` or
+// the closing `]` ends; or a segment `..[n]` or `x @ ..[n]`. A `..` before a literal is a range
+// open below, and `a..` one open above.
+fn array_elem(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let named = p.is_ident() && p.is_sym_at(1, Sym::At);
+    let dots: usize = if named { 2 } else { 0 };
+    let rest = p.is_sym_at(dots, Sym::DotDot)
+        && (p.is_sym_at(dots + 1, Sym::Comma)
+            || p.is_sym_at(dots + 1, Sym::RBracket)
+            || p.is_sym_at(dots + 1, Sym::LBracket));
+    if !rest { return pattern(p) };
+    let n = p.open(Kind::Pattern);
+    if named {
+        let n = p.open(Kind::PatternAlt);
+        p.bump();
+        p.bump();
+        pattern_rest(p);
+        p.close(n)
+    } else {
+        pattern_rest(p)
+    };
+    p.close(n)
+}
+
+fn pattern_rest(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::PatRest);
+    p.bump();
+    if p.eat_sym(Sym::LBracket) {
+        segment_width(p);
+        p.expect_sym(Sym::RBracket)
+    };
+    p.close(n)
+}
+
+// The `n` of a segment `..[n]`: an integer literal without a suffix, no byte literal.
+fn segment_width(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let at = p.span();
+    let Tok::Int(suffix) = p.tok() else {
+        p.expected("a segment's count of elements, an integer literal: `x @ ..[4]`")
+    };
+    if suffix.is_some() || p.text(at)[0] == b'b' {
+        let m = String::from_fmt(
+            f"a segment's count is a plain integer literal, no suffix: `..[{int_of(p.text(at))}]`",
+        );
+        p.note(at, m)
+    };
+    p.bump()
+}
+
+// Whether a literal pattern or a range's end starts `k` tokens on: an integer, byte or `char`
+// literal, or `-` and an integer.
+fn range_end_at(p: &Parser, k: usize) -> Bool with Panic {
+    match p.at(k).tok {
+        Tok::Int(_) | Tok::Char => true,
+        Tok::Sym(Sym::Minus) => match p.at(k + 1).tok {
+            Tok::Int(_) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn range_end(p: &mut Parser) with Alloc, Panic {
+    p.eat_sym(Sym::Minus);
+    p.bump()
+}
+
+// `{ f: p, g, .. }`: `g` alone is `g: g`, and `..`, last, every field not named.
+fn struct_pattern_fields(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    p.bump();
+    while !p.is_sym(Sym::RBrace) && !p.is_eof() {
+        if p.eat_sym(Sym::DotDot) { break };
+        let n = p.open(Kind::PatField);
+        stray_mut(p, "pattern binders");
+        field_name(p, "a struct pattern");
+        if p.eat_sym(Sym::Colon) { pattern(p) } else { end_of_field(p) };
+        p.close(n);
+        if !p.eat_sym(Sym::Comma) { break }
+    };
+    p.expect_sym(Sym::RBrace)
+}

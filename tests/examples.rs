@@ -1139,7 +1139,12 @@ fn main() -> ExitCode {
             .collect(),
         tutorial: &tutorial,
         modules: sources(&["std"]),
-        programs: sources(&["tests/std", "selfhost", "wgrep/main.weir"]),
+        programs: sources(&[
+            "tests/std",
+            "selfhost",
+            "selfhost/surface",
+            "wgrep/main.weir",
+        ]),
         docs,
     };
     let mut cases = cases(&inputs);

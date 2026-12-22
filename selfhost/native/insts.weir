@@ -1,0 +1,241 @@
+// What the program is lowered to: instances. One function of the binary is an item at type
+// arguments and regions (its environment), the handlers its capabilities are, and the closure
+// literals its callback parameters are, so every perform and every callback is a direct call.
+//
+// Each part is interned, so an instance is six numbers and a recursion that hands on what it was
+// given reaches the instance it is in. One that builds a new handler or closure around its own at
+// each call never would: its nesting is counted as it is made and refused at `DEPTH`.
+use std::buf::{Buf};
+use ast::{Kind};
+use std::cmp::{Eq, Hash, DeriveEq, DeriveHash};
+use native::intern::{Interned, List, Lists};
+use native::types::{TyId, EnvId};
+use native::index::{Index, FnId, HandlerId, ConstId, Root, rows};
+use native::mir::{FunId};
+use native::refuse::{Refuse, refuse};
+
+// The deepest nesting of handlers and closures an instance names: src/native/lower.rs's bound.
+pub const DEPTH: u32 = 128;
+
+// A handler instance and a closure instance, by their rows.
+pub struct HandlerAt(pub u32): forget copy;
+
+pub struct ClosureAt(pub u32): forget copy;
+
+// Which handler answers a capability, known at compile time.
+pub enum Cap: forget copy {
+    Root(Root),
+    // Some arena's `alloc` or `free`; the run-time word says which.
+    Arena,
+    Handler(HandlerAt),
+}
+
+pub struct HandlerInst: forget copy {
+    pub handler: HandlerId,
+    pub env: EnvId,
+    pub caps: List<Cap>,
+}
+
+// A closure literal where it was made: its row in `Index::closures`, and what its captures are.
+pub struct ClosureInst: forget copy {
+    pub closure: u32,
+    pub env: EnvId,
+    // The captured locals' types, the captured capabilities, and which literal each captured
+    // callback is, in the closure's order.
+    pub vars: List<TyId>,
+    pub given: List<Cap>,
+    pub fns: List<ClosureAt>,
+    // The handler whose clause it is written in, whose frame it captures.
+    pub frame: Option<HandlerAt>,
+}
+
+pub enum What: forget copy {
+    Fn(FnId),
+    // Clause `.1` of a handler instance.
+    Clause(HandlerAt, u32),
+    // Its `raise` clause `.1`, for a `with` whose value is of type `.2`.
+    Raise(HandlerAt, u32, TyId),
+    Finally(HandlerAt),
+    Closure(ClosureAt),
+    // The drop glue of a type.
+    Glue(TyId),
+    // What an arena over an allocator of the handler instance takes its chunks from, in the
+    // runtime's own convention (rt.c, `WeirBacking`).
+    Backing(HandlerAt),
+    // A `const`'s initialiser, storing its value in the `const`'s global.
+    Const(ConstId),
+    // Boxed closure literal `.0` (`native::boxed`); what a call of a box of signature `.0` goes to,
+    // and what gives such a box back.
+    Boxed(u32),
+    Dispatch(TyId),
+    Release(TyId),
+}
+
+pub struct Inst: forget copy {
+    pub what: What,
+    // A function's; a handler's or a closure's is its own.
+    pub env: EnvId,
+    pub caps: List<Cap>,
+    pub fns: List<ClosureAt>,
+}
+
+impl Eq for HandlerAt = DeriveEq;
+impl Hash for HandlerAt = DeriveHash;
+impl Eq for ClosureAt = DeriveEq;
+impl Hash for ClosureAt = DeriveHash;
+impl Eq for Cap = DeriveEq;
+impl Hash for Cap = DeriveHash;
+impl Eq for HandlerInst = DeriveEq;
+impl Hash for HandlerInst = DeriveHash;
+impl Eq for ClosureInst = DeriveEq;
+impl Hash for ClosureInst = DeriveHash;
+impl Eq for What = DeriveEq;
+impl Hash for What = DeriveHash;
+impl Eq for Inst = DeriveEq;
+impl Hash for Inst = DeriveHash;
+
+pub const NO_CAPS: List<Cap> = List(0);
+pub const NO_FNS: List<ClosureAt> = List(0);
+
+struct Made: forget copy {
+    depth: u32,
+    // Whether a capability it answers has a word at run time, its frame's address: it has state,
+    // a clause that leaves the `with`, or a capability that has one.
+    held: Bool,
+}
+
+pub struct Insts {
+    handlers: Interned<HandlerInst>,
+    made: Buf<Made>,
+    closures: Interned<ClosureInst>,
+    closure_depth: Buf<u32>,
+    insts: Interned<Inst>,
+    caps: Lists<Cap>,
+    fns: Lists<ClosureAt>,
+    // How many instances `next` has handed out.
+    done: u32,
+}
+
+impl Insts {
+    pub fn new() -> Insts with Alloc, Panic {
+        Insts {
+            handlers: Interned::new(),
+            made: Buf::new(),
+            closures: Interned::new(),
+            closure_depth: Buf::new(),
+            insts: Interned::new(),
+            caps: Lists::new(),
+            fns: Lists::new(),
+            done: 0,
+        }
+    }
+
+    pub fn cap_list(&mut self, cs: &[Cap]) -> List<Cap> with Alloc, Panic {
+        self.caps.list(cs)
+    }
+
+    pub fn caps_of(&self, l: List<Cap>) -> &[Cap] with Panic {
+        self.caps.get(l)
+    }
+
+    pub fn fn_list(&mut self, fs: &[ClosureAt]) -> List<ClosureAt> with Alloc, Panic {
+        self.fns.list(fs)
+    }
+
+    pub fn fns_of(&self, l: List<ClosureAt>) -> &[ClosureAt] with Panic {
+        self.fns.get(l)
+    }
+
+    fn cap_depth(&self, l: List<Cap>) -> u32 with Panic {
+        let d = 0u32;
+        for c in self.caps.get(l) {
+            if let Cap::Handler(h) = c {
+                let n = self.made[usize::from(h.0)].depth;
+                d = if d < n { n } else { d }
+            }
+        }
+        d
+    }
+
+    // Whether capability `c` has a word at run time.
+    pub fn held(&self, c: Cap) -> Bool with Panic {
+        match c {
+            Cap::Root(_) => false,
+            Cap::Arena => true,
+            Cap::Handler(h) => self.made[usize::from(h.0)].held,
+        }
+    }
+
+    // The handler instance `h`, met while lowering `unit`.
+    pub fn handler(&mut self, idx: &Index, h: HandlerInst, unit: &[u8]) -> HandlerAt with
+        Alloc,
+        Panic,
+        Refuse,
+    {
+        let at = self.handlers.id(h);
+        if usize::from(at) < self.made.len() { return HandlerAt(at) };
+        let depth = self.cap_depth(h.caps) + 1;
+        if DEPTH < depth { refuse("a recursion that installs a handler around itself", unit) };
+        let decl = idx.handler(h.handler);
+        let held = decl.fields.len != 0;
+        for c in self.caps.get(h.caps) { if self.held(*c) { held = true } };
+        for c in rows(&idx.clauses, decl.clauses) {
+            match c.kind {
+                Fallible | Kind::Raise => held = true,
+                Tail | Terminal | Linear | Once => (),
+            }
+        }
+        self.made.push(Made { depth, held });
+        HandlerAt(at)
+    }
+
+    pub fn handler_of(&self, h: HandlerAt) -> HandlerInst with Panic {
+        self.handlers.row(h.0)
+    }
+
+    // The closure instance `c`, met while lowering `unit`.
+    pub fn closure(&mut self, c: ClosureInst, unit: &[u8]) -> ClosureAt with Alloc, Panic, Refuse {
+        let at = self.closures.id(c);
+        if usize::from(at) < self.closure_depth.len() { return ClosureAt(at) };
+        let depth = self.cap_depth(c.given);
+        if let Some(h) = c.frame {
+            let n = self.made[usize::from(h.0)].depth;
+            depth = if depth < n { n } else { depth }
+        };
+        for f in self.fns.get(c.fns) {
+            let n = self.closure_depth[usize::from(f.0)];
+            depth = if depth < n { n } else { depth }
+        }
+        depth += 1;
+        if DEPTH < depth { refuse("a recursion that hands on a closure around its own", unit) };
+        self.closure_depth.push(depth);
+        ClosureAt(at)
+    }
+
+    pub fn closure_of(&self, c: ClosureAt) -> ClosureInst with Panic {
+        self.closures.row(c.0)
+    }
+
+    // The function of instance `i`, queued to be lowered the first time it is asked for.
+    pub fn want(&mut self, i: Inst) -> FunId with Alloc, Panic {
+        FunId(self.insts.id(i))
+    }
+
+    pub fn inst(&self, f: FunId) -> Inst with Panic {
+        self.insts.row(f.0)
+    }
+
+    // How many instances have been asked for.
+    pub fn count(&self) -> usize {
+        self.insts.len()
+    }
+
+    // The next instance to lower, in the order they were asked for: its function is the next
+    // one of the `Mir`.
+    pub fn next(&mut self) -> Option<Inst> with Panic {
+        if self.insts.len() <= usize::from(self.done) { return None };
+        let i = self.insts.row(self.done);
+        self.done += 1;
+        Some(i)
+    }
+}

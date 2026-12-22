@@ -1,0 +1,387 @@
+// Boxed closures, `dyn[c] |x| { … }`: which literal a box holds is known only when it is called.
+//
+// A box is one block: the literal's number, then its captures by value in the order of their
+// names (R-Dyn clause 1). A call goes to a dispatcher, one for each signature and the handlers its
+// capabilities are, which switches on the number to that literal's function for those handlers; a
+// `destroy` goes to a release, which switches to what each literal captured. Both know every
+// literal of the signature, so each is numbered when it is asked for and written once nothing else
+// is left to lower, again if writing one met another literal.
+use std::buf::{Buf};
+use std::cmp::{Eq, Hash, DeriveEq, DeriveHash};
+use native::intern::{Interned, List};
+use native::types::{TyId, Ty, Access, Region, EnvId, ROOT, UNIT, NEVER, NO_TYS};
+use native::index::{Index, Closure, Call, CapUse, EffectAt, Span, Body, Block, rows};
+use native::lower::{Cx, Bound, Local, Part, signature, result_rep, in_memory, bind_caps, bind_params};
+use native::lower::{body};
+use native::insts::{Cap, Inst, What, NO_FNS};
+use native::layout::{up};
+use native::call::{capability, invoke};
+use native::drop::{allocate, destroy_at, release};
+use native::value::{effect_id};
+use native::expr::{Out, To, DEAD, expr, deliver, read_at};
+use native::mir::{Mir, Build, Code, FunId, Val, Rep, Case, Label, Inst as Do, load, past};
+use native::refuse::{Refuse};
+
+// A literal where it is made: its row in `Index::closures`, its environment and its captures'
+// types.
+struct Lit: forget copy {
+    closure: u32,
+    env: EnvId,
+    vars: List<TyId>,
+}
+
+impl Eq for Lit = DeriveEq;
+impl Hash for Lit = DeriveHash;
+
+// A dispatcher or a release, numbered and not written since the literals were `.known`.
+struct Waiting: forget copy {
+    fun: FunId,
+    what: What,
+    caps: List<Cap>,
+    known: Option<usize>,
+}
+
+pub struct Boxes {
+    lits: Interned<Lit>,
+    // Each literal's signature, regions forgotten.
+    sigs: Buf<TyId>,
+    waiting: Buf<Waiting>,
+}
+
+impl Boxes {
+    pub fn new() -> Boxes with Alloc {
+        Boxes { lits: Interned::new(), sigs: Buf::new(), waiting: Buf::new() }
+    }
+}
+
+// Where each of the captures `vars` lies in its block, and the block's extent and alignment.
+fn block_of(cx: &mut Cx, idx: &Index, vars: List<TyId>) -> (Buf<u64>, u64, u64) with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let at: Buf<u64> = Buf::new();
+    let (size, align) = (8u64, 8u64);
+    for i in 0..cx.types.tys(vars).len() {
+        let t = cx.types.tys(vars)[i];
+        let l = cx.layout(idx, t);
+        size = up(size, l.align);
+        at.push(size);
+        size += l.size;
+        align = if align < l.align { l.align } else { align }
+    };
+    (at, up(size, align), align)
+}
+
+// The signature of literal `l` made here.
+fn signature_of(cx: &mut Cx, idx: &Index, l: Closure, a: Access) -> TyId with Alloc, Panic {
+    let env = cx.here.env;
+    let caps: Buf<TyId> = Buf::new();
+    for p in rows(&idx.cap_params, l.caps) {
+        let args = cx.types.subst_list(p.effect.args, env);
+        let region = cx.types.region(p.region, env);
+        caps.push(cx.types.of(Ty::Needs(p.effect.effect.0, region, args)))
+    };
+    let params: Buf<TyId> = Buf::new();
+    for t in rows(&idx.tys, l.params) { params.push(cx.read(*t)) };
+    let ret = cx.read(l.ret);
+    let caps = cx.types.list(&caps[..]);
+    let params = cx.types.list(&params[..]);
+    cx.types.of(Ty::Sig(a, caps, params, ret))
+}
+
+fn is_box(cx: &Cx, t: TyId) -> Bool with Panic {
+    match cx.types.get(t) {
+        Ty::Dyn(_, _) => true,
+        _ => false,
+    }
+}
+
+// `dyn[c] l`, `l` row `at` of `Index::closures` and `c` the first of `caps`, the capabilities in
+// scope after it.
+pub fn boxed(cx: &mut Cx, idx: &Index, caps: Span<CapUse>, at: u32, a: Access, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let l = idx.closures[usize::from(at)];
+    let c = capability(cx, idx, rows(&idx.cap_uses, caps)[0]);
+    let vars = rows(&idx.vars, l.vars);
+    let tys: Buf<TyId> = Buf::new();
+    for v in vars { tys.push(cx.local(*v).ty) };
+    let tys = cx.types.list(&tys[..]);
+    let (offsets, size, align) = block_of(cx, idx, tys);
+    // The boxes it captures are its own: an allocation that aborts destroys them, the first first.
+    let depth = cx.here.scopes.len();
+    let i = vars.len();
+    while 0 < i {
+        i -= 1;
+        let v = cx.local(vars[i]);
+        if is_box(cx, v.ty) { cx.push(Part::Field(v.ty, v.at, caps)) }
+    }
+    let p = allocate(cx, idx, c, Val::Bits(size), align);
+    while depth < cx.here.scopes.len() { cx.pop(idx) };
+    let env = cx.here.env;
+    let n = cx.boxes.lits.id(Lit { closure: at, env, vars: tys });
+    let sig = signature_of(cx, idx, l, a);
+    if cx.boxes.sigs.len() == usize::from(n) {
+        let bare = cx.types.bare(sig);
+        cx.boxes.sigs.push(bare)
+    };
+    put(Do::Store(Rep::I64, Val::Bits(u64::from(n)), p, 8));
+    for v in vars, o in &offsets {
+        let v = cx.local(*v);
+        read_at(cx, idx, v.ty, v.at, To::At(past(p, *o)));
+    };
+    let ty = cx.types.of(Ty::Dyn(c.region, sig));
+    deliver(cx, idx, ty, p, to)
+}
+
+// `f[c̄](ā)` where `f`, of type `ty` at `at`, is a box or a borrow of one.
+pub fn call_boxed(cx: &mut Cx, idx: &Index, f: Local, c: Call, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let (ty, at) = (f.ty, f.at);
+    while let Ty::Borrow(_, u) = cx.types.get(ty) {
+        at = load(Rep::Ptr, at, 8);
+        ty = u
+    }
+    let Ty::Dyn(_, sig) = cx.types.get(ty) else {
+        cx.refuse(idx, "a call of a function that is no closure literal, in", cx.here.unit)
+    };
+    let Ty::Sig(_, _, params, ret) = cx.types.get(sig) else { Panic.panic("a box's signature") };
+    let caps: Buf<Cap> = Buf::new();
+    let given: Buf<Val> = Buf::new();
+    given.push(load(Rep::Ptr, at, 8));
+    for u in rows(&idx.cap_uses, c.caps) {
+        let have = capability(cx, idx, *u);
+        caps.push(have.cap);
+        if cx.insts.held(have.cap) { given.push(have.word) }
+    };
+    for k in 0..usize::from(c.args.len) {
+        let p = cx.types.tys(params)[k];
+        let o = expr(cx, idx, rows(&idx.args, c.args)[k], Some(p), To::Value);
+        if o.ty == NEVER { return DEAD };
+        given.push(o.val)
+    };
+    let what = What::Dispatch(cx.types.bare(sig));
+    let caps = cx.insts.cap_list(&caps[..]);
+    let d = cx.insts.want(Inst { what, env: ROOT, caps, fns: NO_FNS });
+    invoke(cx, idx, d, &given[..], ret, to)
+}
+
+// Destroys the box of signature `sig` whose block is `p`, its storage and its captured boxes'
+// given back through `free`.
+pub fn drop_boxed(cx: &mut Cx, idx: &Index, sig: TyId, p: Val, free: Bound) with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let what = What::Release(cx.types.bare(sig));
+    let caps = cx.insts.cap_list(&[free.cap]);
+    let f = cx.insts.want(Inst { what, env: ROOT, caps, fns: NO_FNS });
+    let args: Buf<Val> = Buf::new();
+    args.push(p);
+    if cx.insts.held(free.cap) { args.push(free.word) };
+    invoke(cx, idx, f, &args[..], UNIT, To::Value);
+}
+
+// The function of boxed literal `n`, called with capabilities `caps` for its own parameters.
+pub fn boxed_body(cx: &mut Cx, idx: &Index, n: u32, caps: List<Cap>, m: &mut Mir) with
+    Alloc {alloc: tail},
+    Panic,
+    Refuse,
+{
+    let i = cx.boxes.lits.row(n);
+    let l = idx.closures[usize::from(i.closure)];
+    let ret = cx.types.subst(l.ret, i.env);
+    let tys: Buf<TyId> = Buf::new();
+    for t in rows(&idx.tys, l.params) { tys.push(cx.types.subst(*t, i.env)) };
+    let params = signature(cx, idx, ret, true, caps, &tys[..]);
+    let r = result_rep(cx, idx, ret);
+    let (offsets, _, _) = block_of(cx, idx, i.vars);
+    m.start(b"boxed", &params[..], r);
+    {
+        with Build(m);
+        let unit = cx.here.unit;
+        cx.enter(unit, i.env, Body { block: l.body, vars: 0, caps: 0, loops: 0 }, ret);
+        let first = place_result(cx, idx, ret);
+        for v in rows(&idx.vars, l.vars), k in 0.. {
+            let ty = cx.types.tys(i.vars)[k];
+            cx.bind(*v, Local { ty, at: past(Val::Param(first), offsets[k]), closure: None })
+        };
+        let at = bind_caps(cx, idx, l.caps, caps, l.cap, first + 1);
+        bind_params(cx, idx, &tys[..], List(0), l.var, at);
+        body(cx, idx, l.body)
+    };
+    m.finish()
+}
+
+// Notes where a function's `Memory` result goes: the number of the parameter after it.
+fn place_result(cx: &mut Cx, idx: &Index, ret: TyId) -> u32 with Alloc, Panic, Refuse {
+    let big = in_memory(cx, idx, ret);
+    cx.here.out = if big { Val::Param(0) } else { Val::Undef };
+    if big { 1 } else { 0 }
+}
+
+// Numbers the dispatcher or release `i` as the next function of `m`, to be written later.
+pub fn reserve(cx: &mut Cx, idx: &Index, i: Inst, m: &mut Mir) with Alloc, Panic, Refuse {
+    let (ret, params) = match i.what {
+        What::Dispatch(sig) => {
+            let Ty::Sig(_, _, ps, ret) = cx.types.get(sig) else { Panic.panic("a signature") };
+            (ret, ps)
+        },
+        _ => (UNIT, NO_TYS),
+    };
+    let tys: Buf<TyId> = Buf::from_slice(cx.types.tys(params));
+    let params = signature(cx, idx, ret, true, i.caps, &tys[..]);
+    let r = result_rep(cx, idx, ret);
+    let fun = m.reserve(b"dyn", &params[..], r);
+    cx.boxes.waiting.push(Waiting { fun, what: i.what, caps: i.caps, known: None })
+}
+
+// Once nothing is left to lower: asks for each literal's function for the handlers a call of its
+// signature supplies, or, when all are there, writes what waits. Whether there may be more to do.
+pub fn settle(cx: &mut Cx, idx: &Index, m: &mut Mir) -> Bool with
+    Alloc {alloc: tail},
+    Panic,
+    Refuse,
+{
+    let known = cx.boxes.sigs.len();
+    let before = cx.insts.count();
+    for i in 0..cx.boxes.waiting.len() {
+        let w = cx.boxes.waiting[i];
+        let What::Dispatch(sig) = w.what else { continue };
+        for &n in &literals(cx, sig) {
+            literal(cx, n, w.caps);
+        }
+    };
+    if cx.insts.count() != before { return true };
+    let wrote = false;
+    for i in 0..cx.boxes.waiting.len() {
+        let w = cx.boxes.waiting[i];
+        if w.known == Some(known) { continue };
+        w.known = Some(known);
+        cx.boxes.waiting[i] = w;
+        wrote = true;
+        match w.what {
+            What::Dispatch(sig) => dispatcher(cx, idx, w, sig, m),
+            What::Release(sig) => releaser(cx, idx, w, sig, m),
+            _ => (),
+        }
+    }
+    wrote
+}
+
+// The literals of signature `sig`.
+fn literals(cx: &Cx, sig: TyId) -> Buf<u32> with Alloc, Panic {
+    let out: Buf<u32> = Buf::new();
+    let n = 0u32;
+    for s in &cx.boxes.sigs {
+        if *s == sig { out.push(n) };
+        n += 1
+    }
+    out
+}
+
+// The function of literal `n` for capabilities `caps`.
+fn literal(cx: &mut Cx, n: u32, caps: List<Cap>) -> FunId with Alloc, Panic {
+    cx.insts.want(Inst { what: What::Boxed(n), env: ROOT, caps, fns: NO_FNS })
+}
+
+// Starts writing `w`, whose block is the parameter answered, and goes to the label of the literal
+// the block holds.
+fn choose(cx: &mut Cx, idx: &Index, ret: TyId, lits: &Buf<u32>) -> (u32, Buf<Label>) with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let nothing = Block { stmts: Span { at: 0, len: 0 }, tail: None };
+    let unit = cx.here.unit;
+    cx.enter(unit, ROOT, Body { block: nothing, vars: 0, caps: 0, loops: 0 }, ret);
+    let first = place_result(cx, idx, ret);
+    let cases: Buf<Case> = Buf::new();
+    let starts: Buf<Label> = Buf::new();
+    for n in lits {
+        let to = label();
+        cases.push(Case { value: u64::from(*n), to });
+        starts.push(to)
+    };
+    let none = label();
+    let held = load(Rep::I64, Val::Param(first), 8);
+    switch(Rep::I64, held, &cases[..], none);
+    put(Do::Label(none));
+    put(Do::Unreachable);
+    (first, starts)
+}
+
+// Hands its parameters, as they are, to the function of the literal its block holds.
+fn dispatcher(cx: &mut Cx, idx: &Index, w: Waiting, sig: TyId, m: &mut Mir) with
+    Alloc {alloc: tail},
+    Panic,
+    Refuse,
+{
+    let Ty::Sig(_, _, _, ret) = cx.types.get(sig) else { Panic.panic("a signature") };
+    let lits = literals(cx, sig);
+    let params = m.funs[usize::from(w.fun.0)].params.len;
+    m.again(w.fun);
+    {
+        with Build(m);
+        let (first, starts) = choose(cx, idx, ret, &lits);
+        let args: Buf<Val> = Buf::new();
+        for i in usize::from(first)..params {
+            args.push(Val::Param(u32::try_from(i).expect("a parameter's place")))
+        };
+        for n in &lits, l in &starts {
+            put(Do::Label(*l));
+            let f = literal(cx, *n, w.caps);
+            let to = if first == 1 { To::At(Val::Param(0)) } else { To::Value };
+            let o = invoke(cx, idx, f, &args[..], ret, to);
+            if live() { cx.give_back(idx, o.val) }
+        };
+        cx.close()
+    };
+    m.finish()
+}
+
+// Destroys the boxes the literal its block holds captured, then gives the block back.
+fn releaser(cx: &mut Cx, idx: &Index, w: Waiting, sig: TyId, m: &mut Mir) with
+    Alloc {alloc: tail},
+    Panic,
+    Refuse,
+{
+    let lits = literals(cx, sig);
+    m.again(w.fun);
+    {
+        with Build(m);
+        let (_, starts) = choose(cx, idx, UNIT, &lits);
+        let p = Val::Param(0);
+        let cap = cx.insts.caps_of(w.caps)[0];
+        let word = if cx.insts.held(cap) { Val::Param(1) } else { Val::Null };
+        let effect = EffectAt { effect: effect_id(idx, b"Free"), args: NO_TYS };
+        let free = Bound { cap, word, effect, region: Region::Elsewhere };
+        for n in &lits, l in &starts {
+            put(Do::Label(*l));
+            let vars = cx.boxes.lits.row(*n).vars;
+            let (offsets, size, _) = block_of(cx, idx, vars);
+            for k in 0..offsets.len() {
+                let t = cx.types.tys(vars)[k];
+                // A captured box is in the region of the one that holds it.
+                let Ty::Dyn(region, _) = cx.types.get(t) else { continue };
+                free.region = region;
+                let given = [free];
+                destroy_at(cx, idx, t, past(p, offsets[k]), &given)
+            };
+            release(cx, idx, free, p, Val::Bits(size));
+            if live() { cx.give_back(idx, Val::Bits(0)) }
+        };
+        cx.close()
+    };
+    m.finish()
+}

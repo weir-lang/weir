@@ -11,6 +11,8 @@ mod expr;
 mod item;
 mod ty;
 
+pub(crate) use expr::separate_comparisons;
+
 /// Deepest syntactic nesting the parser accepts. Every later pass recurses on the tree, so the
 /// bound counts tree depth: expressions, blocks, types, prefix operators, `dyn[c]` boxes, and one
 /// level per operand of a `+`/`-` chain, `.field` chain, `on_abort` chain or `else if` arm.
@@ -269,7 +271,15 @@ impl Parser {
     fn is_sym(&self, s: Sym) -> bool {
         matches!(self.peek(), Tok::Sym(x) if *x == s)
     }
-    /// The current token's text if it is an identifier, else `""`.
+    /// Whether the token `n` ahead is a name, raw or bare.
+    fn name_at(&self, n: usize) -> bool {
+        self.peek_at(n).name().is_some()
+    }
+    /// Whether the current token is a raw identifier, which no word of the grammar matches.
+    fn is_raw(&self) -> bool {
+        matches!(self.peek(), Tok::Raw(_))
+    }
+    /// The current token's text if it is a bare identifier, else `""`.
     fn word(&self) -> &str {
         match self.peek() {
             Tok::Ident(x) => x,
@@ -305,13 +315,16 @@ impl Parser {
         self.expect(self.is_kw(k), k)
     }
     fn ident(&mut self) -> PResult<String> {
-        let Tok::Ident(s) = self.peek() else {
-            return self.expected("identifier");
-        };
-        if s == "requires" || s == "ensures" || s == "uninit" {
-            return self.err(format!("`{s}` is a keyword, not an identifier"));
+        match self.peek() {
+            Tok::Ident(s) if is_reserved(s) => {
+                return self.err(format!(
+                    "`{s}` is a keyword, not an identifier: write `{RAW}{s}` to name something so"
+                ));
+            }
+            Tok::Ident(_) | Tok::Raw(_) => {}
+            _ => return self.expected("identifier"),
         }
-        let Tok::Ident(s) = self.take() else {
+        let (Tok::Ident(s) | Tok::Raw(s)) = self.take() else {
             unreachable!("peeked an identifier")
         };
         Ok(s)
@@ -473,24 +486,50 @@ pub fn parse_uses(file: FileId, src: &str) -> Result<Vec<Use>, ParseError> {
     Ok(prog.uses)
 }
 
-/// The names `toks` declares as `const` items: each `const NAME` outside every brace, so a use
-/// before the declaration parses as a use of it.
+/// The names `toks` declares as `const` items: each `const NAME` where an item starts, so a use
+/// before the declaration parses as a use of it. An item starts at the file's first token, and
+/// outside every bracket after a `;`, an item's closing `}` (not a borrow's origins, `&{v}`), an
+/// attribute and `pub`; a `const` elsewhere is a name (`fn() -> const`).
 pub(super) fn const_names(toks: &[(Tok, Span)]) -> HashSet<String> {
-    let mut depth = 0u32;
     let mut out = HashSet::new();
+    // Per open bracket, whether an item may start after its closer.
+    let mut open: Vec<bool> = Vec::new();
+    let mut starts = true;
+    let mut before = [&Tok::Eof; 2];
     for (i, (t, _)) in toks.iter().enumerate() {
-        match t {
-            Tok::Sym(Sym::LBrace) => depth += 1,
-            Tok::Sym(Sym::RBrace) => depth = depth.saturating_sub(1),
-            Tok::Ident(k) if depth == 0 && k == "const" => {
-                if let Some((Tok::Ident(n), _)) = toks.get(i + 1)
-                    && n != "fn"
-                {
-                    out.insert(n.clone());
-                }
+        starts = match t {
+            Tok::Sym(Sym::LBrace) => {
+                let amp = Tok::Sym(Sym::Amp);
+                let origins = *before[1] == amp
+                    || (*before[0] == amp && matches!(before[1], Tok::Ident(w) if w == "mut"));
+                open.push(!origins);
+                false
             }
-            _ => {}
-        }
+            Tok::Sym(Sym::LBracket) => {
+                open.push(*before[1] == Tok::Sym(Sym::Hash));
+                false
+            }
+            Tok::Sym(Sym::LParen) => {
+                open.push(false);
+                false
+            }
+            Tok::Sym(Sym::RBrace | Sym::RBracket | Sym::RParen) => {
+                open.pop().unwrap_or(false) && open.is_empty()
+            }
+            Tok::Sym(Sym::Semi) => open.is_empty(),
+            Tok::Ident(w) if starts && w == "pub" => true,
+            Tok::Ident(w) if starts && w == "const" => {
+                if let Some((t, _)) = toks.get(i + 1)
+                    && !matches!(t, Tok::Ident(n) if n == "fn")
+                    && let Some(n) = t.name()
+                {
+                    out.insert(n.to_string());
+                }
+                false
+            }
+            _ => false,
+        };
+        before = [before[1], t];
     }
     out
 }

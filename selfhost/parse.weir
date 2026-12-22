@@ -16,8 +16,10 @@ use std::map::{HashMap};
 use std::set::{HashSet};
 use std::string::{String};
 use token::{Sym, Tok, Token, LexError};
-use token::{Ident, StrLit, ByteStr, IntNum, IntLit, CharLit, FloatLit, Punct, Label, Hole, Eof};
-use lex::{lex, hi, int_of, str_value, float_digits};
+use token::{Ident, RawIdent, StrLit, ByteStr, IntNum, IntLit, CharLit, FloatLit, Punct, Label};
+use token::{Hole, Eof};
+use lex::{lex, hi, int_of, char_of, str_value, byte_str_value, float_digits, encode_char};
+use lex::{encode_bytes};
 use ast::{Stmt, Expr};
 
 // The deepest nesting the parser accepts (`MAX_NESTING`, docs/syntax.md "Lexical").
@@ -59,6 +61,13 @@ pub struct Binder {
     pub field: Bool,
 }
 
+// What a `use` line binds a name to: the item's Core W name, and whether only the raw name,
+// `r#name`, reads as it, so the bare word keeps its own meaning.
+pub struct Import {
+    pub core: String,
+    pub raw: Bool,
+}
+
 // An effect a later one may name as a parent (`effect_at`): its name and whether it has type
 // parameters.
 pub struct Earlier {
@@ -85,7 +94,7 @@ pub struct Parser {
     // The `comptime for` binders around the expression being parsed, innermost last.
     pub comptime: Buf<Binder>,
     // The names the `use` lines bind, each identifier after them read as its Core W name.
-    pub binds: HashMap<String, String>,
+    pub binds: HashMap<String, Import>,
     // The effects declared so far, the prelude's first.
     pub effects: Buf<Earlier>,
     // Scratch stacks for the lists being parsed, innermost on top: a list notes the length as
@@ -96,33 +105,67 @@ pub struct Parser {
     pub exprs: Buf<Expr>,
 }
 
-// The names `toks` declares `const` outside every brace; `const fn` declares a function.
+// The names `toks` declares `const` where an item starts: at the first token, and outside every
+// bracket after a `;`, an item's closing `}` (not a borrow's origins, `&{v}`), an attribute and
+// `pub`. A `const` elsewhere is a name (`fn() -> const`); `const fn` declares a function.
 fn const_names(src: &[u8], toks: &[Token]) -> HashSet<String> with Alloc, Panic {
     let out: HashSet<String> = HashSet::new();
-    let depth = 0u32;
+    // Per open bracket, whether an item may start after its closer.
+    let open: Buf<Bool> = Buf::new();
+    let starts = true;
     for i in 0.., &t in toks {
-        match t.tok {
-            Punct(s) => {
-                if s == Sym::LBrace {
-                    depth +%= 1
-                } else if s == Sym::RBrace && 0 < depth {
-                    depth -= 1
-                }
+        starts = match t.tok {
+            Punct(LBrace) => {
+                let borrow = is_punct(toks, i, 1, Sym::Amp)
+                    || is_punct(toks, i, 2, Sym::Amp)
+                        && &src[toks[i - 1].lo..hi(src, toks[i - 1])] == b"mut";
+                open.push(!borrow);
+                false
             },
-            Ident => {
-                if depth == 0 && &src[t.lo..hi(src, t)] == b"const" && i + 1 < toks.len() {
+            Punct(LBracket) => {
+                open.push(is_punct(toks, i, 1, Sym::Hash));
+                false
+            },
+            Punct(LParen) => {
+                open.push(false);
+                false
+            },
+            Punct(RBrace | RBracket | RParen) => {
+                let ends = match open.pop() {
+                    Some(e) => e,
+                    None => false,
+                };
+                ends && open.is_empty()
+            },
+            Punct(Semi) => open.is_empty(),
+            Ident if starts => {
+                let w = &src[t.lo..hi(src, t)];
+                if w == b"const" && i + 1 < toks.len() {
                     let n = toks[i + 1];
-                    if let Ident = n.tok {
-                        if &src[n.lo..hi(src, n)] != b"fn" {
-                            out.insert(name_of(src, n));
-                        }
+                    let declares = match n.tok {
+                        Ident => &src[n.lo..hi(src, n)] != b"fn",
+                        RawIdent => true,
+                        _ => false,
+                    };
+                    if declares {
+                        out.insert(name_of(src, n));
                     }
-                }
+                };
+                w == b"pub"
             },
-            _ => (),
+            _ => false,
         }
     };
     out
+}
+
+// Whether the token `back` before token `i` is the symbol `s`.
+fn is_punct(toks: &[Token], i: usize, back: usize, s: Sym) -> Bool with Panic {
+    if i < back { return false };
+    match toks[i - back].tok {
+        Punct(x) => x == s,
+        _ => false,
+    }
 }
 
 // The lexer admits only ASCII names, so their byte length is the exact capacity.
@@ -130,13 +173,19 @@ pub fn owned_name(word: &[u8]) -> String with Alloc, Panic {
     String::from_utf8_bytes(word).expect("an identifier is ASCII")
 }
 
-// The text of the name token `t` (a label's or hole's without its sigil).
-fn name_of(src: &[u8], t: Token) -> String with Alloc, Panic {
+// The text of the name token `t`: a label's or hole's without its sigil, a raw identifier's
+// without its `r#`.
+fn name_text(src: &[u8], t: Token) -> &{src} [u8] with Panic {
     let from = match t.tok {
         Label | Hole => t.lo + 1,
+        RawIdent => t.lo + 2,
         _ => t.lo,
     };
-    owned_name(&src[from..hi(src, t)])
+    &src[from..hi(src, t)]
+}
+
+fn name_of(src: &[u8], t: Token) -> String with Alloc, Panic {
+    owned_name(name_text(src, t))
 }
 
 impl Parser {
@@ -228,11 +277,10 @@ impl Parser {
     // Appends how parse errors name the current token (`Display for Tok` in src/syntax/lex.rs).
     pub fn push_tok(&self, m: &mut String) with Alloc, Panic {
         let t = self.toks[self.pos];
-        let text = &self.src[t.lo..hi(self.src, t)];
         match t.tok {
             Ident => {
                 m.push('`');
-                m.push_utf8_lossy(text);
+                m.push_utf8_lossy(self.word());
                 m.push('`')
             },
             StrLit => {
@@ -242,8 +290,11 @@ impl Parser {
                 m.push('"')
             },
             ByteStr => {
-                m.push_str("byte string ");
-                m.push_utf8_lossy(text)
+                let (v, body): (Buf<u8>, Buf<u8>) = (byte_str_value(self.src, t), Buf::new());
+                encode_bytes(&mut body, &v);
+                m.push_str("byte string b\"");
+                m.push_utf8_lossy(&body[..]);
+                m.push('"')
             },
             IntNum => {
                 m.push_str("integer ");
@@ -255,8 +306,11 @@ impl Parser {
                 if let Some(s) = s { m.push_str(s.name()) }
             },
             CharLit => {
-                m.push_str("character ");
-                m.push_utf8_lossy(text)
+                let body: Buf<u8> = Buf::new();
+                encode_char(&mut body, char_of(self.src, t));
+                m.push_str("character '");
+                m.push_utf8_lossy(&body[..]);
+                m.push('\'')
             },
             FloatLit(s) => {
                 let d = float_digits(self.src, t, s);
@@ -269,9 +323,9 @@ impl Parser {
                 m.push_str(s.text());
                 m.push('`')
             },
-            Label | Hole => {
+            RawIdent | Label | Hole => {
                 m.push('`');
-                m.push_utf8_lossy(text);
+                m.push_utf8_lossy(&self.src[t.lo..hi(self.src, t)]);
                 m.push('`')
             },
             Eof => m.push_str("end of input"),
@@ -295,20 +349,60 @@ impl Parser {
         }
     }
 
-    // The text of token `i` if it is an identifier, else empty: for a name a `use` line binds,
-    // its Core W name, as src/syntax/parse.rs `bind_imports` rewrites the tokens after them.
+    // The text of token `i` if it is an identifier a keyword may match, so no raw one, else
+    // empty.
     pub fn text_at(&self, i: usize) -> &[u8] with Panic {
-        let t = self.toks[i];
-        let Ident = t.tok else { return b"" };
-        let w = &self.src[t.lo..hi(self.src, t)];
-        if self.binds.is_empty() { return w };
-        match self.binds.get_view(w) {
-            Some(core) => core.as_bytes(),
-            None => w,
+        match self.toks[i].tok {
+            Ident => self.bound_text(i),
+            _ => b"",
         }
     }
 
-    // The current token's text if it is an identifier, else empty.
+    // The name token `i` holds, raw or not: for one a `use` line binds, its Core W name, as
+    // `bind_imports` rewrites the tokens after those lines.
+    fn bound_text(&self, i: usize) -> &[u8] with Panic {
+        let w = name_text(self.src, self.toks[i]);
+        if self.binds.is_empty() || self.in_attr(i) { return w };
+        let Some(b) = self.binds.get_view(w) else { return w };
+        if b.raw && !self.is_raw_at(i) { return w };
+        b.core.as_bytes()
+    }
+
+    fn is_raw_at(&self, i: usize) -> Bool with Panic {
+        match self.toks[i].tok {
+            RawIdent => true,
+            _ => false,
+        }
+    }
+
+    // Whether the current token is a raw identifier, which no word of the grammar matches.
+    pub fn is_raw(&self) -> Bool with Panic {
+        self.is_raw_at(self.pos)
+    }
+
+    // Whether token `i` is an attribute's word or a hint's argument (`#[inline(never)]`), which
+    // name no item.
+    fn in_attr(&self, i: usize) -> Bool with Panic {
+        let sym = |k: usize, s: Sym| match self.toks[i - k].tok {
+            Punct(x) => x == s,
+            _ => false,
+        };
+        if i < 2 { return false };
+        if sym(1, Sym::LBracket) { return sym(2, Sym::Hash) };
+        4 <= i
+            && sym(1, Sym::LParen)
+            && !self.is_raw_at(i - 2)
+            && name_text(self.src, self.toks[i - 2]) == b"inline"
+            && sym(3, Sym::LBracket)
+            && sym(4, Sym::Hash)
+    }
+
+    // The current token's text if it is an identifier or a raw one, else empty.
+    pub fn name(&self) -> &[u8] with Panic {
+        if self.is_ident_at(0) { self.bound_text(self.pos) } else { b"" }
+    }
+
+    // The current token's text if it is an identifier a keyword may match, else empty.
     pub fn word(&self) -> &[u8] with Panic {
         self.text_at(self.pos)
     }
@@ -327,10 +421,10 @@ impl Parser {
         }
     }
 
-    // Whether the token `n` after the current one is an identifier.
+    // Whether the token `n` after the current one is an identifier, raw or not.
     pub fn is_ident_at(&self, n: usize) -> Bool with Panic {
         match self.peek_at(n) {
-            Ident => true,
+            Ident | RawIdent => true,
             _ => false,
         }
     }
@@ -367,16 +461,18 @@ impl Parser {
         if !self.eat_kw(k) { self.expected_quoted(k) }
     }
 
-    // An identifier, consumed (its `text_at`); `requires` and `uninit` are keywords.
+    // An identifier, consumed; a bare `requires`, `ensures` or `uninit` is a keyword.
     pub fn ident(&mut self) -> String with Alloc, Panic, Diag {
-        let Ident = self.peek() else { self.expected("identifier") };
-        let s = owned_name(self.word());
-        if s.eq_str("requires") || s.eq_str("uninit") {
-            let m = String::from_str("`");
-            m.push_string(&s);
-            m.push_str("` is a keyword, not an identifier");
-            self.fail(m)
+        if !self.is_ident_at(0) { self.expected("identifier") };
+        let w = self.word();
+        if is_reserved(w) {
+            self.fail(
+                String::from_fmt(
+                    f"`{w}` is a keyword, not an identifier: write `r#{w}` to name something so",
+                ),
+            )
         };
+        let s = owned_name(self.name());
         self.bump();
         s
     }
@@ -453,6 +549,11 @@ fn articled(what: Str) -> Str {
     } else {
         "a"
     }
+}
+
+// Whether no position reads the bare word `w` as a name.
+pub fn is_reserved(w: &[u8]) -> Bool {
+    w == b"requires" || w == b"ensures" || w == b"uninit"
 }
 
 // Whether `n` is a type name built into the grammar (`TYPE_KEYWORDS`).

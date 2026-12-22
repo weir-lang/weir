@@ -1,7 +1,12 @@
 //! The self-hosted Core W front end (`selfhost/`, docs/research/selfhost.md) against the Rust one,
-//! over every `.w` file of `tests/corpus`, case-parallel (`common::par_map`). Tier `check`
-//! (docs/process.md §8.3): it builds the Weir lexer and the round trip natively, and runs a
-//! sample of each interpreted.
+//! over every `.w` file of `tests/corpus` and the elaboration of every program of `examples/`,
+//! `wgrep/` and `selfhost/`, case-parallel (`common::par_map`). It builds the Weir lexer and the
+//! round trip natively, the round trip also from its own Core W, and runs a sample of each
+//! interpreted.
+//!
+//! No landing runs it (`test = false` in Cargo.toml): syntax the Rust front end gains leaves the
+//! Weir one behind until someone ports it, and that must not hold a landing. `just background`
+//! runs it on master and lists its `DRIFT <file>: <first difference>` lines in its report.
 //!
 //! The lexer's oracle is src/syntax/lex.rs itself. Its `lex` and `Tok` are private to
 //! `weir::syntax`, so this suite compiles that file into a module of its own (`corew::lex`), with
@@ -11,11 +16,14 @@
 
 mod common;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use common::{Scratch, par_map};
+use weir::Analysis;
+use weir::syntax::{EffectDecl, FileId, Program, Ty};
 
 #[allow(dead_code, unused_imports)]
 #[path = "../src/syntax"]
@@ -36,6 +44,7 @@ mod corew {
         for (t, s) in toks {
             let (kind, value) = match t {
                 Tok::Ident(n) => ("ident", n),
+                Tok::Raw(n) => ("raw", n),
                 Tok::Str(v) => ("str", encode_str(&v)),
                 Tok::ByteStr(v) => ("bytes", encode_bytes(&v)),
                 Tok::Int(n) => ("int", n.to_string()),
@@ -94,42 +103,60 @@ fn first_diff(got: &str, want: &str) -> String {
     )
 }
 
-/// Compares `run(file)` with the Rust lexer's tokens over `files`; panics naming each mismatch.
+/// Fails when `drift` holds a file: each on a line `DRIFT <file>: <first difference>`, which
+/// `just background`'s report quotes.
+fn no_drift(what: &str, of: usize, drift: &[(String, String)]) {
+    for (f, why) in drift {
+        eprintln!("DRIFT {f}: {why}");
+    }
+    assert!(
+        drift.is_empty(),
+        "{} of {of} files {what} (the DRIFT lines above)",
+        drift.len()
+    );
+}
+
+/// Compares `run(file)` with the Rust lexer's tokens over `files`; fails naming each mismatch.
 fn compare(files: &[PathBuf], run: impl Fn(&Path) -> String + Sync) {
-    let bad: Vec<String> = par_map(files, |f| {
+    let bad: Vec<(String, String)> = par_map(files, |f| {
         let src = std::fs::read_to_string(root().join(f)).expect("corpus file is UTF-8");
         let got = run(f);
         let want = rust_tokens(&src);
-        (got != want).then(|| format!("{}: {}", f.display(), first_diff(&got, &want)))
+        (got != want).then(|| (f.display().to_string(), first_diff(&got, &want)))
     })
     .into_iter()
     .flatten()
     .collect();
+    no_drift("lex differently", files.len(), &bad);
+}
+
+/// `weir <args>` at the repository root, its stdout; fails with its output when it fails.
+fn weir(args: &[&str]) -> Vec<u8> {
+    let out = Command::new(env!("CARGO_BIN_EXE_weir"))
+        .current_dir(root())
+        .args(args)
+        .output()
+        .expect("run weir");
     assert!(
-        bad.is_empty(),
-        "{} of {} files lex differently:\n{}",
-        bad.len(),
-        files.len(),
-        bad.join("\n")
+        out.status.success(),
+        "weir {} failed:\n{}{}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
+    out.stdout
+}
+
+/// `weir build -O <src>` into `dir` as `name`, the executable's path.
+fn build(dir: &Scratch, src: &str, name: &str) -> PathBuf {
+    let exe = dir.join(name);
+    weir(&["build", "-O", src, "-o", exe.to_str().expect("UTF-8 path")]);
+    exe
 }
 
 /// `weir build -O selfhost/<main>.weir` into `dir`, the executable's path.
 fn build_native(dir: &Scratch, main: &str) -> PathBuf {
-    let exe = dir.join(main);
-    let out = Command::new(env!("CARGO_BIN_EXE_weir"))
-        .current_dir(root())
-        .args(["build", "-O", &format!("selfhost/{main}.weir"), "-o"])
-        .arg(&exe)
-        .output()
-        .expect("run weir build");
-    assert!(
-        out.status.success(),
-        "weir build -O selfhost/{main}.weir failed:\n{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    exe
+    build(dir, &format!("selfhost/{main}.weir"), main)
 }
 
 /// The native lexer (`weir build -O selfhost/lex.weir`) prints the Rust lexer's tokens for every
@@ -186,17 +213,17 @@ fn interpreted_lexer_matches_on_a_sample() {
 
 #[test]
 fn buffered_diagnostics_under_fallible_allocation() {
-    let out = Command::new(env!("CARGO_BIN_EXE_weir"))
-        .current_dir(root())
-        .args(["test", "selfhost/keep.weir"])
-        .output()
-        .expect("run the diagnostic consumer");
-    assert!(out.status.success(), "{out:?}");
+    weir(&["test", "selfhost/keep.weir"]);
 }
 
-/// The corpus files the self-hosted front end round-trips, one path per line, sorted:
-/// `selfhost/roundtrip.pass`.
-const PASS_LIST: &str = "selfhost/roundtrip.pass";
+/// The corpus files whose round trip is known to differ, one a line, sorted, each
+/// `<path>: <first difference>`; a line starting with `#` is a comment.
+const KNOWN_LIST: &str = "selfhost/roundtrip.known";
+const KNOWN_HEADER: &str = "\
+# The corpus files selfhost/roundtrip.weir does not print as `weir elaborate` does, or does not
+# refuse as it does, each with its first difference. Any other file that differs fails
+# tests/selfhost.rs, and so does a listed one that agrees; WEIR_BLESS=1 rewrites this list.
+";
 
 /// The files the round trip also runs interpreted, one path per line: `selfhost/roundtrip.sample`.
 const SAMPLE_LIST: &str = "selfhost/roundtrip.sample";
@@ -220,6 +247,42 @@ fn native_roundtrip(exe: &Path, cwd: &Path, file: &Path) -> Run {
     }
 }
 
+/// What the Rust front end makes of a Core W file: the text `weir elaborate` prints, or the byte
+/// range and message of the error it refuses it with.
+fn rust_front(src: &str) -> Result<String, (u32, u32, String)> {
+    let an = Analysis::new("input.w", src);
+    match an.program() {
+        Ok(prog) => Ok(weir::print::program(prog)),
+        Err(e) => {
+            let span = e.span();
+            let lo = an.sources().offset(span);
+            let msg = match e {
+                weir::Failure::Parse(e) => e.msg.clone(),
+                weir::Failure::Surface(es) => es.first().map_or(String::new(), |e| e.msg.clone()),
+            };
+            Err((lo, lo + (span.hi - span.lo), msg))
+        }
+    }
+}
+
+/// Where `got` is not the round trip of source `src`: the text the Rust front end prints with
+/// exit 0, or its error's line with exit 1.
+fn round_trip_diff(got: &Run, src: &str) -> Option<String> {
+    let (want, code) = match rust_front(src) {
+        Ok(text) => (text, 0),
+        Err((lo, hi, msg)) => (format!("error {lo} {hi} {msg}\n"), 1),
+    };
+    if got.printed == want.as_bytes() && got.code == Some(code) {
+        return None;
+    }
+    let printed = String::from_utf8_lossy(&got.printed);
+    Some(format!(
+        "exit {:?} for {code}; {}",
+        got.code,
+        first_diff(&printed, &want)
+    ))
+}
+
 // Agreement alone misses a bug shared with the Rust front end.
 fn grammar_edges(exe: &Path, dir: &Scratch) {
     let file = Path::new("edge.w");
@@ -231,9 +294,7 @@ fn grammar_edges(exe: &Path, dir: &Scratch) {
     let stable = |src: &str| {
         let first = run(src.as_bytes());
         assert_eq!(first.code, Some(0), "{src}: {first:?}");
-        let (ok, want) = elaborate(&input);
-        assert!(ok, "Rust parser rejected {src}");
-        assert_eq!(first.printed, want, "{src}");
+        assert_eq!(round_trip_diff(&first, src), None, "{src}");
         assert_eq!(run(&first.printed), first, "reparse of {src}");
         String::from_utf8(first.printed).unwrap()
     };
@@ -281,6 +342,80 @@ fn main() -> Str {
         assert!(text.contains(kept), "missing {kept} in {text}");
     }
 
+    for item in [
+        "effect Tasks { once op spawn(g: &Group, f: held(g) for<r: region> fn() -> Unit) -> Unit; }",
+        "effect Nat { tail op get(n: usize) -> usize terminates ensures result <= n, Ok(x) => x < 3; }",
+        "const N: usize = 3; const M: usize = 1; pub const fn f(a: usize, r#type: usize) -> usize \
+         requires a <= N - M + 1, -M < a, -3 < a ensures result <= a { a }",
+        "const N: usize = 3; \
+         fn f(b: &Buf) -> &{b.data[i + N..i + N + 1], b.data[-1..0], b.data[2..4]} Int { b }",
+        "fn f(b: Box[_] dyn mut & for<s: region> fn(&Ptr[s] u8) -> Unit) -> Unit { () }",
+        "#[inline(never)] pub fn f() -> (fn() -> Unit) within names any { x }",
+        "struct S: forget { r#requires: Int, name: Int, }",
+        "limit r#names = r#ground + r#edges + r#ensures;",
+        "const r#fn: Int = 1;",
+        "handler H(r#mut: Int, mut r#mut: Int) for E { tail r#uninit(r#on_abort: Int) { () } }",
+        "fn f[c: E row {r#names, names except {r#requires}} inside(r#captures, captures)]() -> Unit { () }",
+        "fn f(a: &r#out, b: &out T, c: &r#mut, d: &{a} mut, e: &mut mut) -> r#Slice<r#Group> { () }",
+        "fn f(a: r#Atomic[r], b: Atomic, c: r#Array[r], d: r#for<Int>, e: for) -> r#dyn { () }",
+        "fn f() -> Unit { r#let = 1; r#let.x; let r#let = let; r#let }",
+        "fn f() -> Unit { r#true(1); r#fn[a](); fn(); r#move(1); move; r#type_name<Int>(); type_name(); \
+         r#type_name < 1; r#within; within(1); r#if.r#else(2); r#match.x; }",
+        "fn f() -> Int { return r#on_abort; (return) on_abort { () }; break 'l r#on_abort; on_abort }",
+        "fn f() -> Unit { let u = (p = 1); event((p = q)); &(p = 1); (a = b) = c; (p = 1) on_abort g }",
+        "fn f() -> Unit { match (p = 1) { A => (p = 1), B | C => p = 1, } }",
+        "fn f() -> Unit { comptime for v in variants<T>() { v.name; v.r#name; v.r#index.name; w.name } }",
+        "fn f() -> Unit { g<fn[l: Log {log: tail} row {A}, r: E<fn(Int) -> Int> {op: once}](Int) -> Int>(); \
+         g<&mut {v[i]} Int, fn() -> Unit within names only {A} ground except {halt} edges {A}>(); \
+         if a < portable { () } else { x > (1) }; if a < ground { () } else { x > (1) } }",
+        "fn f() -> S { S { [g]: (x = g.r#name) } }",
+        "const N: Int = 1; fn f() -> a { if a { x: 1 } {} else {}; r#match { r#uninit: N }; N { x: 1 }; a { _0: 1 } }",
+        "fn f() -> Unit { comptime match &x { [r#requires](p) => r#requires.name } }",
+        "use std::buf::{Buf::new as r#copy, Buf::push as add_to}; \
+         struct S: forget copy { } fn f() -> Unit { r#copy(); copy(); add_to(); r#add_to() }",
+        "use std::buf::{Buf as inline, Buf::new as never}; #[inline(never)] fn f(a: inline) -> Unit { never() }",
+    ] {
+        stable(item);
+    }
+    // The first error, each at its own place.
+    for bad in [
+        "bound X = names any;",
+        "fn f() -> Int with X { 1 }",
+        "fn f() -> fn() -> Int within A within B { 1 }",
+        "fn f(g: fn() -> Int env A) -> Int { 1 }",
+        "fn f(a: Bytes) -> Int { 1 }",
+        "fn f(a: Bytes[N]) -> Int { 1 }",
+        "fn f(a: &Slice[r] u8) -> Int { 1 }",
+        "fn f() -> Int requires 1 + 2 < x { 1 }",
+        "fn f() -> Int requires x + y < 2 { 1 }",
+        "fn f(ensures: Int) -> Int { 1 }",
+        "#[inline] #[inline(always)] fn f() -> Int { 1 }",
+        "#[inline] #[test] enum E: forget { }",
+        "#[inline(never)] pub extern \"C\" fn f() -> Int { 1 }",
+        "#[inline] ",
+        "#[inline(sometimes)] fn f() -> Int { 1 }",
+        "pub #[test] fn f() -> Int { 1 }",
+        "handler H for E { #[test] tail op() { () } }",
+        "handler H for E { #[inline] finally { () } }",
+        "handler H for E { #[inline] }",
+        "struct r#Slice: forget { }",
+        "fn f<T: r#copy>() -> Int { 1 }",
+        "fn f[c: E r#any]() -> Int { 1 }",
+        "fn f() -> Int { event(p = 1) }",
+        "fn f() -> Int { b\"\t\" }",
+        "fn f() -> Int { b\"é\" }",
+        "fn f() b\"\\x41\\x01\" { 1 }",
+        "fn f() '\\x41' { 1 }",
+        "fn f() r#if { 1 }",
+        "fn f() -> Int { r#1 }",
+        "use std::buf::{Buf}; fn f() Buf { 1 }",
+        "use std::string::{Display}; effect E : Display { }",
+    ] {
+        let run = run(bad.as_bytes());
+        assert_eq!(run.code, Some(1), "{bad}: {run:?}");
+        assert_eq!(round_trip_diff(&run, bad), None, "{bad}");
+    }
+
     let limit = weir::syntax::MAX_NESTING as usize;
     // The function block and its tail expression already occupy two levels.
     for expr in [
@@ -317,123 +452,84 @@ fn main() -> Str {
     }
 }
 
-/// `weir elaborate <f>`: its output and whether it succeeded.
-fn elaborate(f: &Path) -> (bool, Vec<u8>) {
-    let out = Command::new(env!("CARGO_BIN_EXE_weir"))
-        .current_dir(root())
-        .arg("elaborate")
-        .arg(f)
-        .output()
-        .expect("run weir elaborate");
-    (out.status.success(), out.stdout)
-}
-
-/// Whether `got` is the round trip of a file `weir elaborate` printed `want` for: byte for byte
-/// the same with exit 0, or, for a file `weir elaborate` refuses, an `error` line with exit 1.
-fn round_trips(got: &Run, (ok, want): &(bool, Vec<u8>)) -> bool {
-    if *ok {
-        got.code == Some(0) && got.printed == *want
-    } else {
-        got.code == Some(1) && got.printed.starts_with(b"error ")
-    }
-}
-
-/// The lines of a list file under the repository root, or none when it does not exist.
+/// The lines of a list file under the repository root, its comments and blank lines left out.
 fn list(path: &str) -> Vec<String> {
-    match std::fs::read_to_string(root().join(path)) {
-        Ok(text) => text.lines().map(str::to_string).collect(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => panic!("read {path}: {e}"),
-    }
+    let text = std::fs::read_to_string(root().join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
+    (text.lines())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+        .collect()
 }
 
-/// The pinned list's verdict: the pinned paths that are no corpus file (renamed or removed
-/// cases), the pinned files that no longer round-trip, and how many corpus files round-trip
-/// that the list does not pin. Only the first two fail the test: the share may only grow.
-#[derive(PartialEq, Debug)]
-struct Verdict<'a> {
-    gone: Vec<&'a str>,
-    lost: Vec<&'a str>,
-    unlisted: usize,
+/// What fails the round trip, given the files that differ, each with its first difference, and
+/// the `known` paths: a file that differs and is not known, and a known one that agrees or is no
+/// corpus file, so the list says exactly what is behind.
+fn drift(differ: &BTreeMap<String, String>, known: &[&str]) -> Vec<(String, String)> {
+    let listed: HashSet<&str> = known.iter().copied().collect();
+    let new = (differ.iter())
+        .filter(|(f, _)| !listed.contains(f.as_str()))
+        .map(|(f, why)| (f.clone(), why.clone()));
+    let stale = (known.iter())
+        .filter(|f| !differ.contains_key(**f))
+        .map(|f| {
+            let why = format!("listed in {KNOWN_LIST}, but it does not differ: remove its line");
+            (f.to_string(), why)
+        });
+    new.chain(stale).collect()
 }
 
-fn verdict<'a>(pinned: &'a [String], files: &[String], passing: &[String]) -> Verdict<'a> {
-    let files: HashSet<&str> = files.iter().map(String::as_str).collect();
-    let pins: HashSet<&str> = pinned.iter().map(String::as_str).collect();
-    let passing_set: HashSet<&str> = passing.iter().map(String::as_str).collect();
-    Verdict {
-        gone: (pinned.iter().map(String::as_str))
-            .filter(|p| !files.contains(p))
-            .collect(),
-        lost: (pinned.iter().map(String::as_str))
-            .filter(|p| files.contains(p) && !passing_set.contains(p))
-            .collect(),
-        unlisted: passing
-            .iter()
-            .filter(|p| !pins.contains(p.as_str()))
-            .count(),
-    }
-}
-
-/// `verdict` on a small list: a file the list does not pin never fails, a pinned file that is no
-/// corpus file is reported as gone, and a pinned file that does not round-trip as lost.
 #[test]
-fn pin_verdict_only_fails_on_pinned_files() {
-    let s = |xs: &[&str]| -> Vec<String> { xs.iter().map(|x| x.to_string()).collect() };
-    let files = s(&["a.w", "b.w", "c.w", "d.w"]);
-    let passing = s(&["a.w", "c.w", "d.w"]);
-    let pinned = s(&["a.w", "b.w", "gone.w"]);
-    assert_eq!(
-        verdict(&pinned, &files, &passing),
-        Verdict {
-            gone: vec!["gone.w"],
-            lost: vec!["b.w"],
-            unlisted: 2,
-        }
-    );
-    let pinned = s(&["a.w"]);
-    assert_eq!(
-        verdict(&pinned, &files, &passing),
-        Verdict {
-            gone: vec![],
-            lost: vec![],
-            unlisted: 2,
-        }
-    );
+fn drift_is_what_the_known_list_does_not_say() {
+    let differ: BTreeMap<String, String> = [("a.w", "line 1"), ("b.w", "line 2")]
+        .map(|(f, why)| (f.to_string(), why.to_string()))
+        .into();
+    assert_eq!(drift(&differ, &["a.w", "b.w"]), []);
+    let files = |known: &[&str]| -> Vec<String> {
+        drift(&differ, known).into_iter().map(|(f, _)| f).collect()
+    };
+    assert_eq!(files(&["b.w"]), ["a.w"]);
+    assert_eq!(files(&["a.w", "agrees.w", "b.w"]), ["agrees.w"]);
 }
 
 /// The native round trip (`weir build -O selfhost/roundtrip.weir`) prints byte for byte what
-/// `weir elaborate` prints for every file of `selfhost/roundtrip.pass` (a file `weir elaborate`
-/// refuses counts when the self-hosted parser refuses it too), so the share of the corpus it
-/// round-trips never falls. Every corpus `.w` file is run, and a file the list does not pin is
-/// never a failure: the test reports how many such files round-trip, and `WEIR_BLESS=1`
-/// rewrites the list with every file that round-trips now. A pinned path that is no longer a
-/// corpus file (a renamed case) fails until its line is removed or the list re-blessed. The same
-/// build then checks `weir run` against itself on `selfhost/roundtrip.sample`
+/// `weir elaborate` prints for every corpus `.w` file, and refuses each file it refuses at the
+/// same bytes with the same message, but the files of `selfhost/roundtrip.known` (`drift`). The
+/// same build then checks `weir run` against itself on `selfhost/roundtrip.sample`
 /// (`interpreted_disagreements`).
 #[test]
-fn roundtrip_share_never_falls() {
+fn every_corpus_file_round_trips() {
     let dir = Scratch::new("selfhost-rt");
     let exe = build_native(&dir, "roundtrip");
-    grammar_edges(&exe, &dir);
     let files: Vec<String> = (corpus_files().iter())
         .map(|f| f.display().to_string())
         .collect();
     assert!(files.len() > 6000, "only {} corpus files", files.len());
-    let passed: Vec<bool> = par_map(&files, |f| {
+    let differ: BTreeMap<String, String> = par_map(&files, |f| {
+        let src = std::fs::read_to_string(root().join(f)).expect("corpus file is UTF-8");
         let run = native_roundtrip(&exe, root(), Path::new(f));
-        round_trips(&run, &elaborate(Path::new(f)))
-    });
-    let mut passing: Vec<String> = (files.iter().zip(&passed))
-        .filter(|(_, ok)| **ok)
-        .map(|(f, _)| f.clone())
-        .collect();
-    passing.sort();
-    eprintln!(
-        "selfhost round trip: {} of {} corpus files",
-        passing.len(),
-        files.len()
-    );
+        round_trip_diff(&run, &src).map(|why| (f.clone(), why))
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    if std::env::var_os("WEIR_BLESS").is_some() {
+        let mut text = KNOWN_HEADER.to_string();
+        for (f, why) in &differ {
+            _ = writeln!(text, "{f}: {}", why.replace('\n', " "));
+        }
+        std::fs::write(root().join(KNOWN_LIST), text).expect("write the known list");
+    } else {
+        let known = list(KNOWN_LIST);
+        let known: Vec<&str> = (known.iter())
+            .map(|l| l.split_once(": ").map_or(l.as_str(), |(f, _)| f))
+            .collect();
+        no_drift(
+            "round-trip otherwise than selfhost/roundtrip.known says",
+            files.len(),
+            &drift(&differ, &known),
+        );
+    }
+    grammar_edges(&exe, &dir);
     let bad = interpreted_disagreements(&exe);
     assert!(
         bad.is_empty(),
@@ -441,34 +537,257 @@ fn roundtrip_share_never_falls() {
         bad.len(),
         bad.join("\n")
     );
+}
+
+/// Every `.weir` file under `dirs`, sorted, relative to the repository root.
+fn weir_files(dirs: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut left: Vec<PathBuf> = dirs.iter().map(|d| root().join(d)).collect();
+    while let Some(dir) = left.pop() {
+        for e in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let p = e.expect("entry").path();
+            if p.is_dir() {
+                left.push(p);
+            } else if p.extension().is_some_and(|x| x == "weir") {
+                let p = p.strip_prefix(root()).expect("under root");
+                out.push(p.display().to_string());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Core W text is a program of its own (docs/architecture.md): the round trip built from its own
+/// Core W (`weir elaborate selfhost/roundtrip.weir`, then `weir build -O` of that `.w`) prints
+/// that Core W back as it is, and prints over every corpus file what the one built from its
+/// `.weir` does. Every program of `examples/`, `wgrep/` and `selfhost/`, elaborated, is a fixed
+/// point of both front ends too.
+#[test]
+fn the_round_trip_is_a_fixed_point_of_its_own_core_w() {
+    let dir = Scratch::new("selfhost-fix");
+    let direct = build_native(&dir, "roundtrip");
+    let core = weir(&["elaborate", "selfhost/roundtrip.weir"]);
+    let own = dir.join("own.w");
+    std::fs::write(&own, &core).expect("write the round trip's Core W");
+    let rebuilt = build(&dir, own.to_str().expect("UTF-8 path"), "own");
+    let once = Run {
+        printed: core,
+        code: Some(0),
+    };
+    assert!(
+        native_roundtrip(&rebuilt, dir.path(), Path::new("own.w")) == once,
+        "the round trip built from its own Core W does not print that Core W back"
+    );
+    let files = corpus_files();
+    let bad: Vec<(String, String)> = par_map(&files, |f| {
+        let a = native_roundtrip(&direct, root(), f);
+        let b = native_roundtrip(&rebuilt, root(), f);
+        let text = |r: &Run| String::from_utf8_lossy(&r.printed).into_owned();
+        (a != b).then(|| (f.display().to_string(), first_diff(&text(&b), &text(&a))))
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    no_drift("print otherwise once built from Core W", files.len(), &bad);
+
+    let programs = weir_files(&["examples", "wgrep", "selfhost"]);
+    assert!(programs.len() > 80, "only {} programs", programs.len());
+    let bad: Vec<(String, String)> = par_map(&programs, |f| {
+        let text = String::from_utf8(weir(&["elaborate", f])).expect("UTF-8 Core W");
+        let name = format!("{}.w", f.replace('/', "_"));
+        std::fs::write(dir.join(&name), &text).expect("write the elaboration");
+        let run = native_roundtrip(&direct, dir.path(), Path::new(&name));
+        let why = round_trip_diff(&run, &text).or_else(|| {
+            let same = run.printed == text.as_bytes();
+            (!same).then(|| {
+                let again = String::from_utf8_lossy(&run.printed);
+                format!("no fixed point: {}", first_diff(&again, &text))
+            })
+        });
+        why.map(|why| (format!("{f} (elaborated)"), why))
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    no_drift(
+        "elaborate to text the two print apart",
+        programs.len(),
+        &bad,
+    );
+}
+
+/// The module holding what the Weir front end must know of the prelude and std.
+const STD_NAMES: &str = "selfhost/std_names.weir";
+
+/// Effect `e` of `prog`, a trait's too, as a row of `selfhost/std_names.weir`.
+fn effect_row(prog: &Program, e: &EffectDecl, served: bool) -> String {
+    let mut row = e.ops.iter().flat_map(|o| o.row.iter().flatten());
+    let stateless = !row.any(|(n, _)| prog.effects.iter().any(|x| x.name == *n));
+    format!(
+        "KnownEffect {{ name: \"{}\", generic: {}, stateless: {stateless}, served: {served} }},\n",
+        e.name,
+        !e.tparams.is_empty()
+    )
+}
+
+/// `selfhost/std_names.weir`, from the prelude and std as the Rust front end loads them: it reads
+/// each `pub` type and effect in a program that imports every one.
+fn std_names(dir: &Scratch) -> String {
+    let mut uses = String::new();
+    let mut probes = String::new();
+    let mut n = 0;
+    for f in weir_files(&["std"]) {
+        let module = f.trim_start_matches("std/").trim_end_matches(".weir");
+        if module == "prelude" {
+            continue;
+        }
+        let text = std::fs::read_to_string(root().join(&f)).expect("a std module");
+        let mut items = Vec::new();
+        for l in text.lines() {
+            let item = |kw: &str| {
+                let rest = l
+                    .strip_prefix("pub ")?
+                    .strip_prefix(kw)?
+                    .strip_prefix(' ')?;
+                rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()
+            };
+            if let Some(t) = item("struct").or_else(|| item("enum")) {
+                _ = writeln!(probes, "fn t{n}(a: &Mutex[N{n}], b: &N{n}) -> Int {{ 0 }}");
+                items.push(format!("{t} as N{n}"));
+            } else if let Some(e) = item("effect").or_else(|| item("trait")) {
+                _ = writeln!(probes, "fn e{n}(f: fn[c: N{n}](Int) -> Int) -> Int {{ 0 }}");
+                items.push(format!("{e} as N{n}"));
+            } else {
+                continue;
+            }
+            n += 1;
+        }
+        if !items.is_empty() {
+            let module = module.replace('/', "::");
+            _ = writeln!(uses, "use std::{module}::{{{}}};", items.join(", "));
+        }
+    }
+    let prelude: Vec<String> = {
+        let an = Analysis::new("prelude.w", "fn main() -> Int { 0 }");
+        let prog = an.program().expect("parses");
+        (prog.effects.iter())
+            .filter(|e| e.span.file == FileId::Prelude)
+            .map(|e| e.name.clone())
+            .collect()
+    };
+    for e in &prelude {
+        _ = writeln!(probes, "fn p{e}(f: fn[c: {e}](Int) -> Int) -> Int {{ 0 }}");
+    }
+    let an = Analysis::new("std.w", &format!("{uses}{probes}"));
+    let prog = match an.program() {
+        Ok(p) => p,
+        Err(e) => panic!("the probe of std does not parse: {e:?}"),
+    };
+    let core = |n: &str| -> &str {
+        let i = prog
+            .uses
+            .iter()
+            .flat_map(|u| &u.items)
+            .find(|i| i.name == n);
+        &i.expect("imported").core
+    };
+    let effect = |n: &str| (prog.effects.iter().find(|e| e.name == n)).expect("an effect");
+    let served = |f: &weir::syntax::FnDecl| match &f.params[0].ty {
+        Ty::Fn(t) => t.caps[0].region.is_some(),
+        t => panic!("`{t}` is no `fn` type"),
+    };
+    let home = |t: &Ty| match t {
+        Ty::Borrow(_, t, _) => match &**t {
+            Ty::Named(_, h, _) => h.as_ref().map(|h| h.to_string()),
+            Ty::Mutex(t) => match &**t {
+                Ty::Named(_, h, _) => h.as_ref().map(|h| h.to_string()),
+                t => panic!("`{t}` names no type"),
+            },
+            t => panic!("`{t}` names no type"),
+        },
+        t => panic!("`{t}` is no borrow"),
+    };
+    let (mut known, mut effects, mut homed) = (Vec::new(), Vec::new(), Vec::new());
+    for f in prog.fns.iter().filter(|f| f.span.file == FileId::USER) {
+        let (kind, n) = f.name.split_at(1);
+        match kind {
+            "p" => known.push(effect_row(prog, effect(n), served(f))),
+            "e" => effects.push(effect_row(prog, effect(core(&format!("N{n}"))), served(f))),
+            _ => {
+                let name = core(&format!("N{n}"));
+                // `Homes::owned`: a field holds its home's owner (R-Home clause 15).
+                assert!(
+                    home(&f.params[0].ty).is_none_or(|h| h == "_"),
+                    "`{name}` is owned, which selfhost/fill.weir takes no std type to be: \
+                     list it and push it onto `Homes::owned`"
+                );
+                if home(&f.params[1].ty).is_some() {
+                    homed.push(format!("\"{name}\",\n"));
+                }
+            }
+        }
+    }
+    let table = |doc: &str, name: &str, ty: &str, rows: &[String]| {
+        let n = rows.len();
+        format!(
+            "\n// {doc}\npub const {name}: [{ty}; {n}] = [\n{}];\n",
+            rows.concat()
+        )
+    };
+    let text = "\
+// What this front end must know of the prelude and std, neither of which it loads. Generated from
+// them: `WEIR_BLESS=1 cargo test --profile gate --test selfhost std_names`.
+
+// An effect, or a trait, by its Core W name: whether it has type parameters, whether no op of it
+// declares a row that names an effect, and whether its capability serves a region (R-Home
+// clause 5).
+pub struct KnownEffect: copy {
+    pub name: Str,
+    pub generic: Bool,
+    pub stateless: Bool,
+    pub served: Bool,
+}
+"
+    .to_string()
+        + &table("The prelude's effects.", "PRELUDE", "KnownEffect", &known)
+        + &table(
+            "std's `pub` effects.",
+            "STD_EFFECTS",
+            "KnownEffect",
+            &effects,
+        )
+        + &table(
+            "std's `pub` homed structs and enums, none of them owned.",
+            "STD_HOMED",
+            "Str",
+            &homed,
+        );
+    let file = dir.join("std_names.weir");
+    std::fs::write(&file, text).expect("write the generated module");
+    weir(&["fmt", "--write", file.to_str().expect("UTF-8 path")]);
+    std::fs::read_to_string(&file).expect("read the generated module")
+}
+
+/// `selfhost/std_names.weir` is what std and the prelude make it.
+#[test]
+fn std_names_are_current() {
+    let want = std_names(&Scratch::new("selfhost-std"));
+    let path = root().join(STD_NAMES);
     if std::env::var_os("WEIR_BLESS").is_some() {
-        let mut text = passing.join("\n");
-        text.push('\n');
-        std::fs::write(root().join(PASS_LIST), text).expect("write the pass list");
+        std::fs::write(path, want).expect("write selfhost/std_names.weir");
         return;
     }
-    let pinned = list(PASS_LIST);
-    let v = verdict(&pinned, &files, &passing);
-    if v.unlisted > 0 {
-        eprintln!(
-            "selfhost round trip: {} files round-trip that {PASS_LIST} does not list \
-             (WEIR_BLESS=1 adds them)",
-            v.unlisted
+    let got = std::fs::read_to_string(path).unwrap_or_default();
+    let stale = (got != want).then(|| {
+        let why = format!(
+            "{}; WEIR_BLESS=1 rewrites it, then `weir interface --bless {STD_NAMES}`",
+            first_diff(&got, &want)
         );
-    }
-    assert!(
-        v.gone.is_empty(),
-        "{} files of {PASS_LIST} are no corpus file: remove their lines, or re-bless with \
-         WEIR_BLESS=1:\n{}",
-        v.gone.len(),
-        v.gone.join("\n")
-    );
-    assert!(
-        v.lost.is_empty(),
-        "{} files of {PASS_LIST} no longer round-trip:\n{}",
-        v.lost.len(),
-        v.lost.join("\n")
-    );
+        (STD_NAMES.to_string(), why)
+    });
+    no_drift("are not what std makes them", 1, stale.as_slice());
 }
 
 /// The files of `selfhost/roundtrip.sample` on which `weir run selfhost/roundtrip.weir` prints

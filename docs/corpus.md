@@ -2044,7 +2044,11 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **A-closure-in-drop** ✅ R-DropRow A closure inside drop glue reads the dying value through `self`
 
+**A-comparisons-side-by-side** ✅ W-Name a comparison `a < b` in a list before a `>` one is no type argument list where its name or itself is in parentheses, in an argument list, an array, a struct literal and a `match` arm
+
 **R-conform-once-for-tail** ❌ R-Conform A `once` clause is more permissive than the `tail` op it implements
+
+**A-const-names-a-type** ✅ W-Name `const` declares a value only where an item starts: in a type it is the struct of that name, and the word after it no `const`
 
 **R-cont-escape-nested** ❌ R-ContCapture
 

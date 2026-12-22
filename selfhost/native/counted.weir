@@ -1,0 +1,114 @@
+// Counted cells: `rc`, `arc`, their clones, and dropping a handle.
+//
+// A handle is the address of the payload, which follows rt.c's `WeirRcHdr`: the count of live
+// handles, then a word only an arena's or a tracked owner's release reads. An `Arc`'s count needs
+// no atomic instruction, since the slice has no second thread.
+use ast::{Count};
+use native::types::{TyId, Ty, Region, NEVER};
+use native::index::{Index, Call, CapUse, rows};
+use native::lower::{Cx, Bound};
+use native::insts::{Cap};
+use native::drop::{allocate_for, destroy_at, dropped, free_block};
+use native::expr::{Out, To, expr, deliver, through};
+use native::tracked::{track};
+use native::value::{arg, arg_id, given, store};
+use native::mir::{Code, Val, Rep, Rt, Bin, Test, Inst as Do, load, past, offset, bin, test};
+use native::refuse::{Refuse};
+
+const HEADER: u64 = 16;
+
+// The bytes from a cell's start to a payload aligned to `align`.
+fn before(align: u64) -> u64 {
+    if align < HEADER { HEADER } else { align }
+}
+
+// The address `n` bytes before `p`.
+fn back(p: Val, n: u64) -> Val with Code {
+    offset(p, Val::Bits(0u64 -% n), 1)
+}
+
+// `rc[c](v)` or `arc[c](v)`: the value first, then its cell.
+pub fn counted(
+    cx: &mut Cx,
+    idx: &Index,
+    k: Count,
+    c: Call,
+    want: Option<TyId>,
+    to: To,
+) -> Option<Out> with Alloc, Panic, Code, Refuse {
+    let b = given(cx, idx, c)[0];
+    let inner = match want {
+        Some(t) => cx.types.pointee(t),
+        None => None,
+    };
+    let v = expr(cx, idx, arg_id(idx, c, 0), inner, To::Value);
+    if v.ty == NEVER || !live() { return None };
+    let l = cx.layout(idx, v.ty);
+    let at = before(l.align);
+    let align = if l.align < 8 { 8 } else { l.align };
+    let cell = allocate_for(cx, idx, b, at + l.size, align, v, c.caps);
+    let p = past(cell, at);
+    put(Do::Store(Rep::I64, Val::Bits(1), back(p, HEADER), 8));
+    put(Do::Store(Rep::I64, Val::Bits(0), back(p, 8), 8));
+    store(cx, idx, v.ty, v.val, p);
+    // The arena's release destroys the payload of a cell still held.
+    if b.cap == Cap::Arena && dropped(cx, idx, v.ty).runs {
+        let CapUse::Owner(a) = rows(&idx.cap_uses, c.caps)[0] else {
+            cx.refuse(idx, "an owning value counted in an arena lent, in", cx.here.unit)
+        };
+        let l = cx.local(a);
+        let owner = through(cx, Out { ty: l.ty, val: l.at });
+        track(cx, idx, Rt::RcRegister, owner, v.ty, p)
+    };
+    let ty = cx.types.of(Ty::Counted(k, b.region, v.ty));
+    Some(deliver(cx, idx, ty, p, to))
+}
+
+// `rc_clone(&c)` or `arc_clone(&a)`: one more handle.
+pub fn cloned(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let r = arg(cx, idx, c, 0, None)?;
+    let t = cx.types.pointee(r.ty).expect("a clone takes a borrow of a handle");
+    let p = load(Rep::Ptr, r.val, 8);
+    let n = back(p, HEADER);
+    put(Do::Store(Rep::I64, bin(Bin::Add, Rep::I64, load(Rep::I64, n, 8), Val::Bits(1)), n, 8));
+    Some(deliver(cx, idx, t, p, to))
+}
+
+// Drops the handle `p` of type `t`, on a `u` in region `r`: the last one destroys the payload,
+// then gives the cell back.
+pub fn drop_handle(
+    cx: &mut Cx,
+    idx: &Index,
+    t: TyId,
+    r: Region,
+    u: TyId,
+    p: Val,
+    given: &[Bound],
+) with Alloc, Panic, Code, Refuse {
+    let n = back(p, HEADER);
+    let left = bin(Bin::Sub, Rep::I64, load(Rep::I64, n, 8), Val::Bits(1));
+    put(Do::Store(Rep::I64, left, n, 8));
+    let (last, done) = (label(), label());
+    let due = test(Test::Eq, Rep::I64, left, Val::Bits(0));
+    // An arena's release may have run the payload's glue already.
+    let due = if r == Region::Arena {
+        let run = test(Test::Eq, Rep::I64, load(Rep::I64, back(p, 8), 8), Val::Bits(0));
+        bin(Bin::And, Rep::I1, due, run)
+    } else {
+        due
+    };
+    put(Do::Branch(due, last, done));
+    put(Do::Label(last));
+    if r == Region::Arena { put(Do::Store(Rep::I64, Val::Bits(1), back(p, 8), 8)) };
+    destroy_at(cx, idx, u, p, given);
+    let l = cx.layout(idx, u);
+    let at = before(l.align);
+    free_block(cx, idx, t, r, back(p, at), at + l.size, given);
+    put(Do::Jump(done));
+    put(Do::Label(done))
+}
