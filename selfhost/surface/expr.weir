@@ -4,9 +4,10 @@ use surface::lex::{int_of};
 use surface::parse::{Brace, Dots, Fail, Failed, Parser, Recovery, Span, comma_list};
 use surface::token::{Piece, Sym, Syntax, Tok};
 use surface::tree::{Form, Kind, Mark};
-use surface::ty::{Place, Tail, bound_expr, clause_param, lane_targs, name, one_targ};
+use surface::ty::{Place, Tail, bound_expr, item_ty, lane_targs, name, one_targ};
 use surface::ty::{opt_fn_rparams, opt_row, targs, ty, ty_in};
 use surface::word::{Word};
+use std::bytes::{find_byte};
 use std::cmp::{DeriveEq, DeriveOrdinal, Eq, Ordinal};
 use std::string::{String};
 
@@ -104,7 +105,7 @@ fn let_stmt(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     if p.is_ident()
         && (p.is_sym_at(1, Sym::Colon) || p.is_sym_at(1, Sym::Assign) || p.is_sym_at(1, Sym::Semi))
     {
-        p.bump()
+        p.value_name("local")
     } else {
         pattern(p)
     };
@@ -265,7 +266,8 @@ fn binary(p: &mut Parser, loosest: Level) with Alloc, Panic, Syntax, Fail {
     // The first comparison of the chain being read.
     let first = Sym::Lt;
     while let Some((next, len)) = operator(p) {
-        if next.ordinal() < loosest.ordinal() { break };
+        // Nothing an operator took leaves a tighter one after it, but a pattern does.
+        if next.ordinal() < loosest.ordinal() || next.ordinal() > level.ordinal() { break };
         let op = p.tok();
         if next != level {
             p.ascend_to(depth);
@@ -273,12 +275,15 @@ fn binary(p: &mut Parser, loosest: Level) with Alloc, Panic, Syntax, Fail {
         } else if next == Level::Compare {
             match op {
                 Tok::Sym(s) => chain_step(p, first, s),
+                Tok::Ident(Word::Is) => {
+                    p.fail_str("`is` does not chain with a comparison: join them with `&&`")
+                },
                 _ => p.fail_str("`in` does not chain with a comparison: join them with `&&`"),
             }
         };
         level = next;
-        if let Tok::Ident(_) = op {
-            membership(p, m);
+        if let Tok::Ident(w) = op {
+            if w == Word::Is { pattern_test(p, m) } else { membership(p, m) };
             continue
         };
         p.descend();
@@ -290,11 +295,11 @@ fn binary(p: &mut Parser, loosest: Level) with Alloc, Panic, Syntax, Fail {
     p.ascend_to(depth)
 }
 
-// The binary operator at the cursor, `in` among them, and how many tokens it is.
+// The binary operator at the cursor, `in` and `is` among them, and how many tokens it is.
 fn operator(p: &Parser) -> Option<(Level, usize)> with Panic {
     let s = match p.tok() {
         Tok::Sym(s) => s,
-        Tok::Ident(Word::In) => return Some((Level::Compare, 1)),
+        Tok::Ident(Word::In | Word::Is) => return Some((Level::Compare, 1)),
         _ => return None,
     };
     let level = match s {
@@ -331,9 +336,29 @@ fn membership(p: &mut Parser, m: Mark) with Alloc, Panic, Syntax, Fail {
     binary(p, Level::BitOr);
     p.ascend();
     p.close(n);
-    if cmp_op(p).is_some() || p.is_kw(Word::In) {
-        p.fail_str("`x in lo..hi` does not chain: join it with `&&`")
+    if compares(p) { p.fail_str("`x in lo..hi` does not chain: join it with `&&`") }
+}
+
+// `is p` after the operand read since `m`, which chains with no comparison. No identifier follows an
+// operand but a word that goes on with it, so `is` is a name wherever a name may stand.
+fn pattern_test(p: &mut Parser, m: Mark) with Alloc, Panic, Syntax, Fail {
+    let n = p.tree.open(m, Kind::ExprIs);
+    p.bump_kw();
+    let was = p.reading;
+    p.reading.bare = was.brace == Brace::Body;
+    pattern(p);
+    p.reading = was;
+    p.close(n);
+    if compares(p) {
+        p.fail_str(
+            "`e is p` does not chain: join it with `&&`, or parenthesise it to compare its `Bool`",
+        )
     }
+}
+
+// Whether a comparison, `in` and `is` among them, starts at the cursor.
+fn compares(p: &Parser) -> Bool with Panic {
+    cmp_op(p).is_some() || p.is_kw(Word::In) || p.is_kw(Word::Is)
 }
 
 // An expression of `+` and what binds tighter: what a fact compares.
@@ -453,10 +478,7 @@ fn postfix_tail(p: &mut Parser, m: Mark) with Alloc, Panic, Syntax, Fail {
 }
 
 fn after_paren(p: &Parser) -> Bool {
-    match p.tree.last() {
-        Some(Form::Node(Kind::ExprParen)) => true,
-        _ => false,
-    }
+    p.tree.last() is Some(Form::Node(Kind::ExprParen))
 }
 
 // `.f`, `.m(…)` or `.m::<T>(…)`.
@@ -732,6 +754,23 @@ fn word_expr(p: &mut Parser, w: Word) with Alloc, Panic, Syntax, Fail {
     let next = p.at(1).tok;
     match w {
         Word::Name => path_expr(p),
+        // `resume::held(3)`: the first word of a path names a module or a type.
+        _ if next.is_sym(Sym::ColonColon) => path_expr(p),
+        // `new(3)`: a call of a function so named, which only its path reaches.
+        Word::New
+        | Word::Destroy
+        | Word::Forget
+        | Word::Discard
+        | Word::Cancel
+        | Word::Resume if next.is_sym(Sym::LParen) => {
+            let form = w.expression() ?? p.expected("expression");
+            let w = w.text();
+            p.fail(
+                String::from_fmt(
+                    f"`{w}` starts an expression, `{form}`, so `{w}(…)` calls no function of that name: call a `pub` one by its module's path, `m::{w}(…)`, and an op by its effect, `E.{w}(…)`",
+                ),
+            )
+        },
         Word::True | Word::False => form(p, Kind::ExprLit, |p| p.bump_kw()),
         Word::If => if_expr(p),
         Word::Match => form(p, Kind::ExprMatch, match_rest),
@@ -890,7 +929,25 @@ fn path_expr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     // A call's callee is the path before `::<…>`; a struct literal's tokens stay flat.
     let (callee, callee_hi) = (p.tree.mark(p.prev_hi()), p.prev_hi());
     let has_targs = p.eat_sym(Sym::ColonColon);
-    if has_targs { targs(p) };
+    if has_targs {
+        targs(p);
+        // `Buf::<Int>::new(…)`, Rust's type arguments on the type.
+        if p.is_sym(Sym::ColonColon) && p.is_ident_at(1) {
+            let written = p.text(Span { lo: callee_hi, hi: p.prev_hi() });
+            // A message is one line.
+            let written = if find_byte(written, b'\n') is None {
+                written
+            } else {
+                "::<…>".as_bytes()
+            };
+            let name = p.at(1);
+            let name = p.text(Span { lo: name.lo, hi: name.hi });
+            let m = String::from_fmt(
+                f"type arguments follow the function's name, not its type's: write `{name}{written}(…)`",
+            );
+            p.fail(m)
+        }
+    };
     if p.is_sym(Sym::LBrace) && p.reading.brace == Brace::Literal && p.starts_upper(last) {
         if p.is_sym_at(1, Sym::LBracket) {
             n = p.recast(n, Kind::ExprReflectLit);
@@ -1064,7 +1121,7 @@ fn for_rest(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     p.bump_kw();
     let lockstep = false;
     loop {
-        if p.is_ident() && p.word_at(1) == Word::In { p.bump() } else { pattern(p) };
+        if p.is_ident() && p.word_at(1) == Word::In { p.value_name("local") } else { pattern(p) };
         p.expect_kw(Word::In);
         let was = p.read_as(Brace::Body, Dots::Separator);
         expr(p);
@@ -1106,7 +1163,7 @@ fn closure_expr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     } else {
         opt_fn_rparams(p)
     };
-    if !p.eat_sym(Sym::OrOr) { comma_list(p, Sym::Pipe, Sym::Pipe, clause_param) };
+    if !p.eat_sym(Sym::OrOr) { comma_list(p, Sym::Pipe, Sym::Pipe, closure_param) };
     let tail = if p.eat_sym(Sym::Arrow) { ty_in(p, Place::Closure) } else { Tail::Bare };
     opt_row(p);
     if p.is_sym(Sym::LBrace) {
@@ -1118,6 +1175,25 @@ fn closure_expr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
         expr(p);
         p.reading = was
     };
+    p.close(n)
+}
+
+// `name` or a pattern, with its type or without: an or-pattern is written in parentheses, as `|` ends
+// the parameters.
+fn closure_param(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::Param);
+    let named = p.is_ident()
+        && (p.is_sym_at(1, Sym::Colon) || p.is_sym_at(1, Sym::Comma) || p.is_sym_at(1, Sym::Pipe));
+    if named {
+        p.value_name("parameter")
+    } else {
+        p.descend();
+        let n = p.open(Kind::Pattern);
+        pattern_alt(p);
+        p.close(n);
+        p.ascend()
+    };
+    if p.eat_sym(Sym::Colon) { item_ty(p) };
     p.close(n)
 }
 
@@ -1168,14 +1244,14 @@ fn pattern_alt(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
         Tok::Str | Tok::ByteStr => p.bump(),
         // `x @ p`: one alternative bound whole.
         Tok::Ident(_) if p.is_sym_at(1, Sym::At) => {
-            p.bump();
+            p.value_name("local");
             p.bump();
             pattern_alt(p)
         },
         Tok::Ident(Word::Wild | Word::True | Word::False) if !p.is_sym_at(1, Sym::ColonColon)
             && !p.is_sym_at(1, Sym::LParen) => p.bump_kw(),
         // A tuple.
-        Tok::Sym(Sym::LParen) => comma_list(p, Sym::LParen, Sym::RParen, pattern),
+        Tok::Sym(Sym::LParen) => pattern_list(p, Sym::LParen, Sym::RParen, pattern),
         _ => path_pattern(p),
     };
     p.close(n)
@@ -1184,22 +1260,44 @@ fn pattern_alt(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 // A binder, or a variant or a struct with what its fields match.
 fn path_pattern(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     stray_mut(p, "pattern binders");
+    // The first word of a path names a module or an enum.
+    if !p.is_sym_at(1, Sym::ColonColon) { p.value_name_at(0, "local") };
     p.ident();
     while p.eat_sym(Sym::ColonColon) {
         p.ident();
     };
     if p.is_sym(Sym::LParen) {
-        comma_list(p, Sym::LParen, Sym::RParen, pattern)
+        pattern_list(p, Sym::LParen, Sym::RParen, pattern)
     } else if p.is_sym(Sym::LBrace) {
-        struct_pattern_fields(p)
+        if !p.reading.bare { return struct_pattern_fields(p) };
+        if p.is_sym_at(1, Sym::DotDot)
+            || (p.is_ident_at(1) && (p.is_sym_at(2, Sym::Colon) || p.is_sym_at(2, Sym::Comma)))
+        {
+            p.fail_str(
+                "a struct pattern after `is` in a `for` head, a condition or a `match` scrutinee is parenthesised with its test, `(e is P { … })`: there `{` opens the body",
+            )
+        }
     }
+}
+
+// Patterns between delimiters, inside which a `{` is a struct pattern's again.
+fn pattern_list(p: &mut Parser, open: Sym, close: Sym, f: fn(&mut Parser)) with
+    Alloc,
+    Panic,
+    Syntax,
+    Fail,
+{
+    let was = p.reading;
+    p.reading.bare = false;
+    comma_list(p, open, close, f);
+    p.reading = was
 }
 
 // `[v](p)`, the variant a variant loop's binder `v` stands for, its place borrowed as `p`; else an
 // array or a slice, `[p, q, …]`, a rest among its elements (`array_elem`).
 fn bracket_pattern(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     if !(p.is_ident_at(1) && p.is_sym_at(2, Sym::RBracket) && p.is_sym_at(3, Sym::LParen)) {
-        return comma_list(p, Sym::LBracket, Sym::RBracket, array_elem)
+        return pattern_list(p, Sym::LBracket, Sym::RBracket, array_elem)
     };
     for _ in 0..4 { p.bump() };
     p.ident();
@@ -1220,7 +1318,7 @@ fn array_elem(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     let n = p.open(Kind::Pattern);
     if named {
         let n = p.open(Kind::PatternAlt);
-        p.bump();
+        p.value_name("local");
         p.bump();
         pattern_rest(p);
         p.close(n)
@@ -1260,10 +1358,7 @@ fn segment_width(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 fn range_end_at(p: &Parser, k: usize) -> Bool with Panic {
     match p.at(k).tok {
         Tok::Int(_) | Tok::Char => true,
-        Tok::Sym(Sym::Minus) => match p.at(k + 1).tok {
-            Tok::Int(_) => true,
-            _ => false,
-        },
+        Tok::Sym(Sym::Minus) => p.at(k + 1).tok is Tok::Int(_),
         _ => false,
     }
 }
@@ -1280,6 +1375,8 @@ fn struct_pattern_fields(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
         if p.eat_sym(Sym::DotDot) { break };
         let n = p.open(Kind::PatField);
         stray_mut(p, "pattern binders");
+        // `{ f }` alone binds a local `f`.
+        if !p.is_sym_at(1, Sym::Colon) { p.value_name_at(0, "local") };
         field_name(p, "a struct pattern");
         if p.eat_sym(Sym::Colon) { pattern(p) } else { end_of_field(p) };
         p.close(n);

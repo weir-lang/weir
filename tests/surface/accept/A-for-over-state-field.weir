@@ -1,0 +1,69 @@
+// surface-only A-for-over-state-field ✅ a `for` over a field of a handler's state, or of the value a `drop` body drops, binds the borrow first (surface.md §5), so its element reads need neither a fact nor `Panic`: an owned `Buf`, a table of a borrowed struct, a view, a `&mut Buf` written through, and one source of a lockstep loop
+//~ OUTCOME value 22
+//~ TRACE two left
+use std::buf::{Buf};
+
+struct Table {
+    rows: Buf<Int>,
+}
+
+effect Sum {
+    fn sum() -> Int;
+}
+
+handler Over(own: Buf<Int>, t: &Table, v: &[Int]) for Sum with Free {
+    fn sum() {
+        let s = 0;
+        for &x in &self.own { s +%= x }
+        for &x in &self.t.rows { s +%= x }
+        for &x in self.v { s +%= x }
+        for &x in &self.t.rows, i in 0.. { if i == 1 { s +%= x } }
+        s
+    }
+    finally {
+        let n = 0;
+        for &x in &self.own { n +%= x }
+        if n != 0 { event("own") }
+        let own = self.own;
+        destroy own
+    }
+}
+
+handler Raise(mut out: &mut Buf<Int>) for Sum {
+    fn sum() {
+        let s = 0;
+        for x in &mut *self.out {
+            *x +%= 1;
+            s +%= *x
+        }
+        s
+    }
+}
+
+struct Pile {
+    xs: Buf<Int>,
+} drop with Free in home {
+    let n = 0;
+    for &x in &self.xs { n +%= x }
+    if n == 2 { event("two left") }
+    let xs = self.xs;
+    destroy xs
+}
+
+fn main() -> Int with Alloc {
+    let t = Table { rows: Buf::new() };
+    t.rows.push(3);
+    t.rows.push(4);
+    let out: Buf<Int> = Buf::new();
+    out.push(7);
+    let s = {
+        with Over(Buf::new(), &t, &[1, 2]);
+        sum()
+    };
+    let raised = {
+        with Raise(&mut out);
+        sum()
+    };
+    let _left = Pile { xs: Buf::from_slice(&[2]) };
+    s +% raised
+}

@@ -5,12 +5,13 @@
 
 use super::BodyLowerer;
 use super::arith::compound_op;
+use super::array::is_place;
 use super::types::{Shape, View};
 use crate::surface::SRule;
 use crate::surface::lower::ity::ITy;
 use crate::surface::read::ast;
 use crate::syntax::RootEffect;
-use crate::syntax::{Builtin, BytesOp, Expr, IntTy, Len, Span};
+use crate::syntax::{Builtin, BytesOp, Expr, ExprKind, IntTy, Len, Span};
 
 /// An element or range operation on a `Buf<T>` or `&[T]` view.
 #[derive(Clone, Copy)]
@@ -23,6 +24,26 @@ enum ViewOp {
     Get,
     /// `v[i] = x`.
     Replace,
+}
+
+/// Whether `e` is a literal, or a path of names, fields, derefs and elements at an index that is
+/// one: it runs no code of the program's.
+fn path(e: &ast::Expr) -> bool {
+    match &e.kind {
+        ast::ExprKind::Name(_) | ast::ExprKind::Int(..) | ast::ExprKind::ByteStr(_) => true,
+        ast::ExprKind::Field(b, _) | ast::ExprKind::Unary(ast::UnOp::Deref, b) => path(b),
+        ast::ExprKind::Index {
+            base,
+            index: ast::IndexArg::Elem(i),
+        } => path(base) && path(i),
+        _ => false,
+    }
+}
+
+/// Whether a range without an end, or a compound assignment, may read place `e` twice. An
+/// element itself is no such base: it is read by value, and `&v[i]` is what a range views.
+pub(super) fn read_again(e: &ast::Expr) -> bool {
+    path(e) && !matches!(e.kind, ast::ExprKind::Index { .. })
 }
 
 /// The std function `op` calls on a buffer (`slice`: a slice view), `mutable`, `checked` under
@@ -69,6 +90,29 @@ impl BodyLowerer<'_> {
         let Some(view) = self.index_view(base, index, span) else {
             return self.error_node(span);
         };
+        // A range without an end reads its base twice, for its length too: a base that is no
+        // path of places is bound first, as `&e`'s operand is.
+        if let ast::IndexArg::Range { hi: None, .. } = index
+            && !view.is_array()
+            && !read_again(base)
+        {
+            let before = self.before();
+            let (e, t) = self.lower_expr(&Self::byte_view(base, view, mutable), None);
+            let place = self.hoist_borrowed_temp(before, e, &t, base.span);
+            // A scope of its own: a peek at the range leaves no local behind.
+            self.push_scope();
+            let out = (self.place_ast(&place, base.span))
+                .map(|b| self.lower_index_borrow(mutable, &b, index, span, expected));
+            self.pop_scope();
+            return out.unwrap_or_else(|| {
+                self.err(
+                    SRule::Type,
+                    span,
+                    "a range without an end (`v[a..]`) reads its base twice, and this base is a temporary after other code of the statement: bind it first, `let v = …;`, and use `v`",
+                );
+                self.error_node(span)
+            });
+        }
         match index {
             ast::IndexArg::Range { lo, hi }
                 if view.is_bytes() || !view.is_view() && !view.is_array() =>
@@ -116,6 +160,30 @@ impl BodyLowerer<'_> {
                 self.error_node(span)
             }
         }
+    }
+
+    /// `place`, a path of fields and derefs of a local, as the expression at `span` that lowers
+    /// to it: the local, a temporary, is bound in the innermost scope. `None` for no such path.
+    pub(super) fn place_ast(&mut self, place: &Expr, span: Span) -> Option<ast::Expr> {
+        let kind = match &place.kind {
+            ExprKind::Var(name) => {
+                let ty = self.ity(place.id).clone();
+                let name = self.bind_local(name, None, ty);
+                return Some(Self::name_ast(&name, span));
+            }
+            ExprKind::Field(b, f) => {
+                let name = f.to_string();
+                ast::ExprKind::Field(
+                    Box::new(self.place_ast(b, span)?),
+                    ast::Ident { name, span },
+                )
+            }
+            ExprKind::Deref(b, caps) if caps.is_empty() => {
+                ast::ExprKind::Unary(ast::UnOp::Deref, Box::new(self.place_ast(b, span)?))
+            }
+            _ => return None,
+        };
+        Some(ast::Expr { kind, span })
     }
 
     /// The element type a range of `base` holds, as a message names it, when `base` is an
@@ -237,8 +305,8 @@ impl BodyLowerer<'_> {
 
     /// `&v[lo..hi]` and `&mut v[lo..hi]` on a `Buf<T>` or a `[T]`: `buf_slice(&v, lo, hi)` and
     /// `buf_slice_mut(&mut v, lo, hi)` (`slice_sub` and `slice_sub_mut` on a slice), or the
-    /// `_checked` forms under `Panic`. A missing `lo` is `0`; a missing `hi` is `v.len`, so the base
-    /// must be a name, a field or a deref, which is evaluated twice.
+    /// `_checked` forms under `Panic`. A missing `lo` is `0`; a missing `hi` is `v.len`, `v` then a
+    /// path of places, evaluated twice (`lower_index_borrow`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn lower_view_slice(
         &mut self,
@@ -256,13 +324,7 @@ impl BodyLowerer<'_> {
         });
         let hi = match hi {
             Some(h) => h.clone(),
-            None if matches!(
-                base.kind,
-                ast::ExprKind::Name(_)
-                    | ast::ExprKind::Field(..)
-                    | ast::ExprKind::Unary(ast::UnOp::Deref, _)
-            ) =>
-            {
+            None => {
                 let len = ast::Ident {
                     name: "len".to_string(),
                     span,
@@ -271,14 +333,6 @@ impl BodyLowerer<'_> {
                     kind: ast::ExprKind::Field(Box::new(base.clone()), len),
                     span,
                 }
-            }
-            None => {
-                self.err(
-                    SRule::Type,
-                    span,
-                    "a range without an end (`v[a..]`), and a slice or byte method of a `Buf`, needs the `Buf` or slice in a place, and this one is a temporary: bind it first, `let v = …;`, and use `v`",
-                );
-                return self.error_node(span);
             }
         };
         let slice = view.shape == Shape::Slice;
@@ -355,10 +409,10 @@ impl BodyLowerer<'_> {
         Some(self.lower_expr(&Self::prim_ast(ast::Prim::Std(name), args, span), expected))
     }
 
-    /// `v[i] = x` on a `Buf<T>`. For a `copy` `T` it is `*(&mut v[i]) = x`: an element borrow,
-    /// no drop. Otherwise the new element is bound to a fresh local in a block, so the element it
-    /// replaces is destroyed by the implicit drops (surface.md §9). An `op=` binds the index and
-    /// reads the old element first, so `v` is borrowed one at a time.
+    /// `v[i] = x` on a `Buf<T>`: `x` is bound first, in each form. For a `copy` `T` it is
+    /// `*(&mut v[i]) = x`: an element borrow, no drop. Otherwise the element it replaces is bound
+    /// to a fresh local in a block, so the implicit drops destroy it (surface.md §9). An `op=`
+    /// binds the index next and reads the old element, so `v` is borrowed one at a time.
     #[allow(clippy::too_many_arguments)]
     fn lower_buf_assign(
         &mut self,
@@ -371,10 +425,13 @@ impl BodyLowerer<'_> {
         expected: Option<&ITy>,
     ) -> (Expr, ITy) {
         let copy = matches!(view.shape, Shape::Buf { copy_elem: true });
-        if matches!(op, ast::AssignOp::Set) && copy {
+        let bin = compound_op(op);
+        if bin.is_none() && copy || bin.is_some() && !is_place(base) {
             // `v[i] = x` is `*(&mut v[i]) = x`. The value is bound first, then the element borrow
             // (bound to a local, so the store is through a place), so `v` is not borrowed while `x`
-            // is evaluated.
+            // is evaluated. So is `v[i] op= x` where `v` holds an index or a call, run once; an
+            // `i` that may run code is then a statement of its own after `v`'s, so each may
+            // bind temporaries.
             self.next_b += 1;
             let k = self.next_b;
             let (bv, bp) = (format!("__bv{k}"), format!("__bp{k}"));
@@ -384,10 +441,18 @@ impl BodyLowerer<'_> {
                 init,
                 span,
             };
+            let mut stmts = vec![bind(bv.clone(), value.clone())];
+            let (mut base, mut idx) = (base.clone(), idx.clone());
+            if bin.is_some() && !path(&idx) {
+                let (ba, bi) = (format!("__ba{k}"), format!("__bi{k}"));
+                stmts.push(bind(ba.clone(), Self::byte_view(&base, view, true)));
+                stmts.push(bind(bi.clone(), idx));
+                (base, idx) = (Self::name_ast(&ba, span), Self::name_ast(&bi, span));
+            }
             let elem = ast::Expr {
                 kind: ast::ExprKind::Index {
-                    base: Box::new(base.clone()),
-                    index: ast::IndexArg::Elem(Box::new(idx.clone())),
+                    base: Box::new(base),
+                    index: ast::IndexArg::Elem(Box::new(idx)),
                 },
                 span,
             };
@@ -395,6 +460,7 @@ impl BodyLowerer<'_> {
                 kind: ast::ExprKind::Borrow(true, Box::new(elem)),
                 span,
             };
+            stmts.push(bind(bp.clone(), borrow));
             let target = ast::Expr {
                 kind: ast::ExprKind::Unary(ast::UnOp::Deref, Box::new(Self::name_ast(&bp, span))),
                 span,
@@ -409,7 +475,7 @@ impl BodyLowerer<'_> {
             };
             let block = ast::Expr {
                 kind: ast::ExprKind::Block(ast::Block {
-                    stmts: vec![bind(bv, value.clone()), bind(bp, borrow)],
+                    stmts,
                     tail: Some(Box::new(store)),
                     span,
                     end: span,
@@ -426,11 +492,17 @@ impl BodyLowerer<'_> {
             init,
             span,
         };
-        let mut stmts = Vec::new();
-        let (index, new_val) = match compound_op(op) {
-            None => (idx.clone(), value.clone()),
+        let bv = format!("__bv{k}");
+        if bin.is_none()
+            && let Some(elem) = self.peek(base, |bl, t| bl.view_elem(t))
+        {
+            self.let_types.insert(bv.clone(), elem);
+        }
+        let mut stmts = vec![bind(bv.clone(), value.clone())];
+        let (index, new_val) = match bin {
+            None => (idx.clone(), Self::name_ast(&bv, span)),
             Some(bin) => {
-                let (bi, bv) = (format!("__bi{k}"), format!("__bv{k}"));
+                let (bi, bx) = (format!("__bi{k}"), format!("__bx{k}"));
                 stmts.push(bind(bi.clone(), idx.clone()));
                 let old = ast::Expr {
                     kind: ast::ExprKind::Index {
@@ -439,16 +511,16 @@ impl BodyLowerer<'_> {
                     },
                     span,
                 };
-                stmts.push(bind(bv.clone(), old));
                 let new_val = ast::Expr {
                     kind: ast::ExprKind::Binary(
                         bin,
+                        Box::new(old),
                         Box::new(Self::name_ast(&bv, span)),
-                        Box::new(value.clone()),
                     ),
                     span,
                 };
-                (Self::name_ast(&bi, span), new_val)
+                stmts.push(bind(bx.clone(), new_val));
+                (Self::name_ast(&bi, span), Self::name_ast(&bx, span))
             }
         };
         let slice = view.shape == Shape::Slice;
@@ -585,7 +657,7 @@ impl BodyLowerer<'_> {
 
     /// `&b[lo..hi]` is `slice(view, lo, hi)` and `&mut b[lo..hi]` is `slice_mut(view, lo, hi)`. A
     /// missing `lo` is 0; a missing `hi` is the length `N` of a `[u8; N]`, and otherwise
-    /// `bytes_len` of the same view (so the base must be a place).
+    /// `bytes_len` of the same view, evaluated twice (`lower_index_borrow`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn lower_byte_slice(
         &mut self,
@@ -618,21 +690,7 @@ impl BodyLowerer<'_> {
                     kind: ast::ExprKind::Int(n, None),
                     span,
                 },
-                None if matches!(
-                    base.kind,
-                    ast::ExprKind::Name(_) | ast::ExprKind::Field(..) | ast::ExprKind::ByteStr(_)
-                ) =>
-                {
-                    Self::bytes_ast(BytesOp::Len, vec![view.clone()], span)
-                }
-                None => {
-                    self.err(
-                        SRule::Type,
-                        span,
-                        "a byte range without an end needs a place base",
-                    );
-                    return self.error_node(span);
-                }
+                None => Self::bytes_ast(BytesOp::Len, vec![view.clone()], span),
             },
         };
         let op = if mutable {
@@ -672,7 +730,9 @@ impl BodyLowerer<'_> {
         if view.is_array() {
             return self.lower_array_assign(op, base, view, idx, value, span, expected);
         }
-        if view.is_view() && !view.is_bytes() {
+        // `b[i] op= x` whose base holds an index or a call goes through one borrow of the byte.
+        let once = view.is_view() && compound_op(op).is_some() && !is_place(base);
+        if view.is_view() && !view.is_bytes() || once {
             return self.lower_buf_assign(op, base, view, idx, value, span, expected);
         }
         self.next_b += 1;

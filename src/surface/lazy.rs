@@ -163,7 +163,8 @@ pub(crate) fn lazy_use(module: &[String], key: &[String]) -> Option<&'static str
 }
 
 /// Each entry `ty__name` of the committed `.iface` text `iface` of a std module, in text order:
-/// its `ty`, its name, and whether it is a const. Of a module holding a prelude type's methods
+/// its `ty`, its name, and whether only its type's path names it: a const, or a function with no
+/// receiver (`ExitCode::from`). Of a module holding a prelude type's methods
 /// and consts, these are theirs where `ty` is the type (every one of them is `pub`, which
 /// tests/std.rs checks); the module's other entries' `ty` names no prelude type.
 pub(crate) fn prelude_names(iface: &str) -> impl Iterator<Item = (&str, &str, bool)> {
@@ -179,7 +180,7 @@ pub(crate) fn prelude_names(iface: &str) -> impl Iterator<Item = (&str, &str, bo
             let name = rest
                 .split(|c: char| !(c.is_alphanumeric() || c == '_'))
                 .next()?;
-            Some((ty, name, konst))
+            Some((ty, name, konst || !rest.contains("(__self:")))
         })
 }
 
@@ -649,6 +650,7 @@ mod tests {
         let iface = "# header\npub fn char__is_ascii(__self: char) -> Bool\n\n\
             pub fn Option__and<T, U>(__self: Option<T>) -> Option<U>\n\
             pub const ExitCode__SUCCESS: ExitCode = ExitCode { code: 0 }\n\
+            pub const fn ExitCode__from(code: u8) -> ExitCode\n\
             pub fn chars__x(__self: char) -> Bool\npub fn catch__std__result(f: Int) -> Int\n";
         let of = |ty: &str| {
             (prelude_names(iface).filter(|&(t, ..)| t == ty))
@@ -657,7 +659,7 @@ mod tests {
         };
         assert_eq!(of("char"), [("is_ascii", false)]);
         assert_eq!(of("Option"), [("and", false)]);
-        assert_eq!(of("ExitCode"), [("SUCCESS", true)]);
+        assert_eq!(of("ExitCode"), [("SUCCESS", true), ("from", true)]);
         assert!(of("Result").is_empty());
         assert_eq!(of("chars"), [("x", false)]);
     }

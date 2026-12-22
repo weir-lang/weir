@@ -1,0 +1,43 @@
+// surface-only A-exit-with-borrow-local ✅ §9.3: `return`, `break` and `continue` out of a `with` whose handler reads a local they leave, by a written `finally` or by the glue of its state, through nested `with`s and loops, and beside an operand: each is written after the `with`, and destroys there what the function still owns
+//~ OUTCOME value 7965
+//~ TRACE fin, l, l, fin, l, l, l, l, m, m, fin, i, i, fin, i, i, fin, i, i, fin, m, k, fin, l, m, l, fin, m, k, fin, l, m, l, fin, l, l, k, fin, l, l, x, k
+struct S { n: Str } drop { event(self.n) }
+struct K { r: &S } drop { event(self.r.n) }
+effect Nop { fn nop() -> Int; }
+handler H(b: &S) for Nop { fn nop() { 1 } finally { event("fin"); event(self.b.n) } }
+handler G(g: K) for Nop { fn nop() { 1 } }
+fn plain(c: Bool) -> Int { let l = S { n: "l" }; with H(&l) { if c { return 5 }; nop() } }
+fn glue(l: S, c: Bool) -> Int { with G(K { r: &l }) { if c { return 5 }; nop() } }
+fn rounds() -> Int {
+    let i = 0;
+    let t = 0;
+    loop {
+        i = i +% 1;
+        let l = S { n: "i" };
+        let r = with H(&l) {
+            if i == 2 { continue }
+            if i == 3 { break }
+            nop()
+        };
+        t = t +% r;
+    }
+    t *% 10 +% i
+}
+fn nested(c: Bool) -> Int {
+    let l = S { n: "l" };
+    let m = S { n: "m" };
+    with H(&l) { let _k = S { n: "k" }; with H(&m) { if c { return 5 }; nop() } }
+}
+fn owned(c: Bool) -> S {
+    let l = S { n: "l" };
+    with H(&l) { let k = S { n: "k" }; if c { return k }; S { n: "x" } }
+}
+fn main() -> Int {
+    let a = plain(true) +% plain(false);
+    let b = glue(S { n: "l" }, true) +% glue(S { n: "m" }, false);
+    let c = rounds();
+    let d = nested(true) +% nested(false);
+    let _ = owned(true);
+    let _ = owned(false);
+    a *% 1000 +% b *% 100 +% c *% 100 +% d *% 10 +% 5
+}

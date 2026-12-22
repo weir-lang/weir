@@ -1,0 +1,50 @@
+// surface-only A-closure-param-pattern ✅ a closure's parameter takes a pattern, `|p| e` being `|x| { let p = x; e }`: a borrow, a tuple by value or through a borrow, a struct, an array, nested ones, beside named and typed parameters, in each of the three closures and in one inside another; an owned part moves out and is dropped in the body (surface.md §5, decision 15804)
+//~ OUTCOME value 0
+//~ TRACE 5 32, 8 21, 12 9 10, 12 6, ab, 7, 22
+use std::iter::{Iterator};
+use std::string::{String};
+
+struct Pt: copy {
+    x: Int,
+    y: Int,
+}
+
+fn twice(f: fn((Int, Int)) -> Int) -> Int {
+    f((1, 2)) +% f((4, 5))
+}
+
+fn keep<F: Fn(&Pt, Int) -> Int>(f: F) -> F {
+    f
+}
+
+fn main() -> Int with Alloc, Panic {
+    let xs = [1, 2, 3];
+    let pairs = [(1, 10), (2, 11)];
+    let big = xs[..].iter().filter(|&x| *x > 1).map(|&x| x).sum();
+    event(String::from_fmt(f"{big} {pairs[..].iter().map(|(a, b)| *a * *b).sum()}"));
+
+    let up = xs[..].iter().enumerate().fold(0, |acc, (i, &x)| { *acc += i.wrap::<Int>() * x; });
+    let last = pairs[..].iter().fold(0, |acc, &p: &(Int, Int)| { *acc += p.1; });
+    event(String::from_fmt(f"{up} {last}"));
+
+    let named = twice(|p @ (a, _)| p.1 +% a -% 1);
+    event(String::from_fmt(f"{twice(|(a, b)| a +% b)} {twice(|(a, _): (Int, Int)| a +% 2)} {named}"));
+
+    let f = keep(|Pt { x, y }, k| (*x +% *y) *% k);
+    let boxed: Box<dyn Fn([Int; 3]) -> Int> = |[a, b, c]| a +% b +% c;
+    event(String::from_fmt(f"{f(&Pt { x: 1, y: 3 }, 3)} {boxed(xs)}"));
+
+    let owned = (String::from_str("a"), String::from_str("b"));
+    let join = Some(owned).map(|(a, b)| {
+        a.push_string(&b);
+        a
+    });
+    event(join.unwrap());
+
+    let deep = Some((1, (2, 4))).map(|(a, (b, c))| a +% b +% c);
+    event(String::from_fmt(f"{deep.unwrap()}"));
+
+    let inner = pairs[..].iter().map(|(a, _)| pairs[..].iter().map(|(_, b)| *a *% *b).max() ?? 0).max();
+    event(String::from_fmt(f"{inner.unwrap()}"));
+    0
+}

@@ -8,6 +8,8 @@
 mod caps;
 mod control;
 mod guards;
+mod leave;
+mod order;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -16,20 +18,22 @@ use super::{ExprTypes, SRule, SurfaceError};
 use crate::check::{Index, Role};
 use crate::syntax::{
     Block, BlockId, Builtin, CapArg, CapArgKind, CapParam, Child, ChildMut, Expr, ExprId, ExprKind,
-    FieldClause, FileId, Guard, HOME, ItemId, ItemNodes, Kind, MatchArm, MatchMode, Moved, Param,
-    Prefix, Program, Span, Stmt, Ty, TypeParam, needs_homed_let_annotation,
+    FieldClause, FileId, FnDecl, Guard, HOME, HandlerDecl, ItemId, ItemNodes, Kind, MatchArm,
+    MatchMode, Moved, Mutability, Param, Prefix, Program, Span, Stmt, Ty, TypeParam,
+    needs_homed_let_annotation,
 };
 
 use caps::CapScopes;
 use control::LoopFrame;
 use guards::{Guarded, Site};
+use leave::Deferred;
 
 /// The prefix of the binder lowering gives a surface `_` over a by-value payload (`__w1`, …):
 /// destroyed at its arm's end when the payload is destroyed implicitly, else `_` again
 /// (decision 4306).
 pub const WILD_SLOT: &str = "__w";
 
-/// Inserts every implicit `destroy` and unwind guard into `prog`, but in the leading items of
+/// Puts each body's operands in written order (`order.rs`), then inserts every implicit `destroy` and unwind guard into `prog`, but in the leading items of
 /// each list `done` counts (std's, elaborated with a `lower::StdBase`); `types` gives each
 /// lowered expression's type and receives the types of the expressions this pass adds. Returns
 /// the `S-Unwind` errors (surface.md §9.7).
@@ -57,26 +61,27 @@ pub fn elaborate(
     let mut bodies = Vec::new();
     let fns = prog.fns.iter().enumerate().skip(done.fns);
     for (i, f) in fns.filter(|(_, f)| user(f.span)) {
-        let body = pass.body(&f.tparams, &f.body, |elab| {
+        let body = pass.body(&f.tparams, &f.caps, &f.body, |elab| {
             if f.name == "main" || f.test {
                 elab.push_root_caps(&f.caps);
             } else {
                 elab.push_cap_params(&f.caps, Target::Boundary);
             }
             elab.push_param_scope(&f.params);
+            elab.unset_out_params(&f.params);
         });
         bodies.push((BodyAt::Fn(i), body));
     }
     let externs = prog.externs.iter().enumerate().skip(done.externs);
     for (i, x) in externs.filter(|(_, x)| user(x.span)) {
         let Some(xb) = &x.body else { continue };
-        let body = pass.body(&[], xb, |elab| elab.push_param_scope(&x.params));
+        let body = pass.body(&[], &[], xb, |elab| elab.push_param_scope(&x.params));
         bodies.push((BodyAt::Extern(i), body));
     }
     let handlers = prog.handlers.iter().enumerate().skip(done.handlers);
     for (i, h) in handlers.filter(|(_, h)| user(h.span)) {
         for (j, cl) in h.clauses.iter().enumerate() {
-            let body = pass.body(&h.tparams, &cl.body, |elab| {
+            let body = pass.body(&h.tparams, &h.caps, &cl.body, |elab| {
                 elab.push_cap_params(&h.caps, Target::Boundary);
                 elab.push_param_scope(&cl.params);
                 if let Some(k) = &cl.cont {
@@ -85,21 +90,24 @@ pub fn elaborate(
             });
             bodies.push((BodyAt::Clause(i, j), body));
         }
-        if let Some(fb) = &h.finally {
-            let body = pass.body(&h.tparams, fb, |elab| {
+        let finally = match &h.finally {
+            Some(fb) => Some(pass.body(&h.tparams, &h.caps, fb, |elab| {
                 elab.push_cap_params(&h.caps, Target::Boundary);
                 if let Some(cap) = &h.finally_cap {
                     elab.push_handler_cap(&h.name, cap);
                 }
-            });
-            bodies.push((BodyAt::Finally(i), body));
-        }
+                elab.push_field_scope(&h.fields, None);
+            })),
+            None => pass.state_drop(h),
+        };
+        bodies.extend(finally.map(|b| (BodyAt::Finally(i), b)));
     }
     let structs = prog.structs.iter().enumerate().skip(done.structs);
     for (i, s) in structs.filter(|(_, s)| user(s.span)) {
         if let Some(d) = &s.drop {
-            let body = pass.body(&s.tparams, &d.body, |elab| {
+            let body = pass.body(&s.tparams, &d.caps, &d.body, |elab| {
                 elab.push_cap_params(&d.caps, Target::Boundary);
+                elab.push_field_scope(&s.fields, Some(&d.body));
             });
             bodies.push((BodyAt::Drop(i), body));
         }
@@ -107,7 +115,7 @@ pub fn elaborate(
     // A `const` initialiser runs under the compile-time root (surface.md §7).
     let consts = prog.consts.iter().enumerate().skip(done.consts);
     for (i, c) in consts.filter(|(_, c)| user(c.span)) {
-        let body = pass.body(&[], &c.body, |elab| elab.push_root_caps(&c.caps));
+        let body = pass.body(&[], &c.caps, &c.body, |elab| elab.push_root_caps(&c.caps));
         bodies.push((BodyAt::Const(i), pass.initialiser(body, &c.ty)));
     }
     let Pass {
@@ -160,22 +168,61 @@ impl<'p> Pass<'_, 'p> {
     fn body(
         &mut self,
         tparams: &[TypeParam],
+        caps: &[CapParam],
         body: &Block,
         scope: impl FnOnce(&mut BodyElab<'_, 'p>),
     ) -> Block {
         self.ids.item = body.id.item;
-        let mut elab = BodyElab::new(
+        let mut body = body.clone();
+        order::order_body(
+            self.idx,
+            tparams,
+            caps,
+            self.types,
+            &mut self.ids,
+            &mut body,
+        );
+        let mut elab = self.elab(body.id.item, tparams);
+        scope(&mut elab);
+        elab.elaborate_body_root(&mut body);
+        body
+    }
+
+    fn elab<'s>(&'s mut self, item: ItemId, tparams: &'s [TypeParam]) -> BodyElab<'s, 'p> {
+        self.ids.item = item;
+        BodyElab::new(
             self.idx,
             self.try_exits,
             tparams,
             self.types,
             &mut self.ids,
             &mut self.errors,
-        );
-        scope(&mut elab);
-        let mut body = body.clone();
-        elab.elaborate_body_root(&mut body);
-        body
+        )
+    }
+
+    /// §9.9: the `finally` of handler `h`, which writes none, where a field is destroyed
+    /// implicitly: each such field in declaration order, at its declaration. `None` where no
+    /// field is, and where a linear one is, whose consumer only a written `finally` can name.
+    fn state_drop(&mut self, h: &HandlerDecl) -> Option<Block> {
+        let mut elab = self.elab(h.span.item, &h.tparams);
+        let linear = |f: &Param| elab.idx.is_linear_with(&f.ty, elab.tparams.into());
+        if h.fields.iter().any(linear) {
+            return None;
+        }
+        elab.push_field_scope(&h.fields, None);
+        let mut stmts = Vec::new();
+        for (id, f) in (0..h.fields.len()).rev().zip(&h.fields) {
+            if elab.slots[id].implicit {
+                elab.push_destroys(&[id], f.span, &mut stmts);
+            }
+        }
+        (!stmts.is_empty()).then(|| Block {
+            stmts,
+            tail: None,
+            span: h.span,
+            end: h.span,
+            id: elab.ids.block(),
+        })
     }
 
     /// A `const` of type `ty`'s elaborated body as its one expression (syntax.md `const`): a
@@ -275,12 +322,15 @@ fn kind_aborts(k: Kind, shielded: bool) -> bool {
 
 #[derive(Clone, Debug)]
 struct SlotInfo {
+    /// The binder's, or `self.f` for a field of the state a `finally` or drop glue ends.
     name: String,
+    /// The field, for such a slot: no binder, so it is moved out to be destroyed.
+    field: Option<String>,
     ty: Ty,
     implicit: bool,
     /// Its type's canonical abort consumer, when the slot is *abort-implicit* (§9.6): its type
-    /// is linear and designates one (`#[on_abort = g]`, R-Canonical). Rule 6 guards it with
-    /// `on_abort x`; rules 1–5 never touch it.
+    /// is linear and designates one (`#[on_abort = g]`, R-Canonical), or is a box of one. Rule 6
+    /// guards it with `on_abort x`, a box with the call written out; rules 1–5 never touch it.
     canon: Option<String>,
     /// `next_with_id` where it is declared: the targets that enclose its scope (`Target::encloses`).
     with_mark: u32,
@@ -290,7 +340,7 @@ struct SlotInfo {
 
 /// A body's record for the unwind guards (§9.6–9.7): its abort points, the moves of slots,
 /// and the sites a guard may wrap (statements and abort points), nested as written.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Trace {
     points: Vec<PointRec>,
     moves: Vec<MoveRec>,
@@ -316,6 +366,19 @@ struct Flow {
     /// Moves (indices into `Trace::moves`) whose value is still an operand nothing has taken
     /// yet on this path, ascending.
     inflight: Vec<usize>,
+    /// The slots whose storage is not initialised yet (R-Init), each with its fields that are:
+    /// a `let x: T;` local, not owned until it is, and an `&out` parameter, for its referent.
+    unset: BTreeMap<usize, BTreeSet<String>>,
+}
+
+/// What an assignment initialises, overwriting nothing.
+enum Init {
+    /// A slot's whole storage, or a moved-out field of `self`.
+    Whole(usize),
+    /// A field of a slot's uninitialised storage.
+    Field(usize, String),
+    /// What Core W refuses as R-Init: a path inside such a field, or a reflected field.
+    Refused,
 }
 
 impl Flow {
@@ -369,8 +432,15 @@ struct BodyElab<'a, 'p> {
     scopes: Vec<Scope>,
     /// The slots in scope by name, in declaration order: `lookup_slot` takes the last.
     in_scope: HashMap<String, Vec<usize>>,
+    /// The body's `&out` parameters, whose referents start uninitialised (`Flow::unset`).
+    entry_unset: BTreeMap<usize, BTreeSet<String>>,
     /// Every implicit slot (`SlotInfo::implicit`), ascending.
     implicit_slots: Vec<usize>,
+    /// The fields of `self` drop glue stores to whole, whose types are implicit, each with where
+    /// the last such store may still run: its start, or the end of the outermost loop it is in.
+    /// A join before that evens the field out (`join_moves`), since the store needs to know
+    /// whether an old value is there; no other join does, the glue's end taking what is left.
+    refills: BTreeMap<usize, u32>,
     /// Every abort-implicit slot (`SlotInfo::canon`), ascending.
     canon_slots: Vec<usize>,
     /// Capability bindings per lexical scope.
@@ -386,6 +456,8 @@ struct BodyElab<'a, 'p> {
     loops: Vec<LoopFrame>,
     /// `scope_depth` at the root of the current body (fn, clause, finally, drop, or closure).
     body_scope: usize,
+    /// The slots a closure's body captures are those below it (0 outside any).
+    captured: usize,
     next_temp: u32,
     /// The block tails that are this pass's own scope-end temporaries (`temp_tail`).
     temp_tails: HashSet<ExprId>,
@@ -393,6 +465,12 @@ struct BodyElab<'a, 'p> {
     closure_targets: BTreeMap<usize, Vec<Target>>,
     /// The implicit guards placed so far, by the expression each wraps (§9.6).
     guards: HashMap<ExprId, Guarded>,
+    /// The `with`s around the code visited whose exits are written after them, innermost last.
+    deferred: Vec<Deferred>,
+    /// What each local may borrow, by the locals its values named.
+    holds: BTreeMap<usize, BTreeSet<usize>>,
+    /// The error exits written after a `with` (`error_exit`).
+    moved_exits: HashSet<ExprId>,
     /// Counts site starts and scope ends, so a site knows which slots are still in scope.
     tick: u64,
     /// The `S-Unwind` errors reported, by slot and move, so each is reported once; and the
@@ -421,7 +499,12 @@ impl<'a, 'p> BodyElab<'a, 'p> {
             slots: Vec::new(),
             scopes: Vec::new(),
             in_scope: HashMap::new(),
+            entry_unset: BTreeMap::new(),
             implicit_slots: Vec::new(),
+            refills: BTreeMap::new(),
+            deferred: Vec::new(),
+            holds: BTreeMap::new(),
+            moved_exits: HashSet::new(),
             canon_slots: Vec::new(),
             cap_scopes: CapScopes::default(),
             closure_caps: 0,
@@ -430,6 +513,7 @@ impl<'a, 'p> BodyElab<'a, 'p> {
             shield: None,
             loops: Vec::new(),
             body_scope: 0,
+            captured: 0,
             next_temp: 0,
             temp_tails: HashSet::new(),
             closure_targets: BTreeMap::new(),
@@ -489,6 +573,37 @@ impl<'a, 'p> BodyElab<'a, 'p> {
         (self.idx.is_linear_with(ty, self.tparams.into())).then(|| g.clone())
     }
 
+    /// Whether slot `id` is a box of an abort-implicit struct, whose consumer takes the payload.
+    fn boxed_canon(&self, id: usize) -> bool {
+        let s = &self.slots[id];
+        s.canon.is_some() && matches!(s.ty, Ty::Boxed(..))
+    }
+
+    /// A guard the program wrote as the shorthand `on_abort x`, `x` a box: the call written out
+    /// (`push_consume`), or `S-Cap` where no binder here serves its consumer. `None` for any
+    /// other `x`, and inside `unsafe`, whose code writes what it frees (§9.8).
+    fn boxed_shorthand(&mut self, x: &str, span: Span) -> Option<Guard> {
+        let id = self.lookup_slot(x).filter(|&id| self.boxed_canon(id))?;
+        if self.unsafe_depth > 0 {
+            return None;
+        }
+        let mut stmts = Vec::new();
+        match self.canon_caps(id) {
+            Ok(caps) => self.push_consume(id, &caps, span, &mut stmts),
+            Err(effect) => {
+                let msg = self.canon_cap_msg(id, &effect, "where this may abort");
+                self.errors.push(SurfaceError::new(SRule::Cap, span, msg));
+            }
+        }
+        Some(Guard::Block(Block {
+            stmts,
+            tail: None,
+            span,
+            end: span,
+            id: self.ids.block(),
+        }))
+    }
+
     fn is_copy(&self, ty: &Ty) -> bool {
         self.idx.is_copy_with(ty, self.tparams.into())
     }
@@ -546,22 +661,82 @@ impl<'a, 'p> BodyElab<'a, 'p> {
         }
     }
 
-    fn declare_slot(&mut self, name: &str, ty: Ty) -> usize {
-        let implicit = self.is_implicit(&ty);
-        let canon = self.canon_consumer(&ty);
-        let unwind = implicit || canon.is_some();
-        let id = self.slots.len();
-        if canon.is_some() {
-            self.canon_slots.push(id);
+    /// The referent of each `&out` parameter of the function just entered starts uninitialised.
+    fn unset_out_params(&mut self, params: &[Param]) {
+        for p in params.iter().filter(|p| p.out) {
+            let id = self.lookup_slot(&p.name).expect("a parameter is a slot");
+            self.entry_unset.insert(id, BTreeSet::new());
         }
-        self.slots.push(SlotInfo {
+    }
+
+    /// The fields of `self` that a `finally` or drop glue owns, a slot each (core.md §3.2, R-With
+    /// clause 12), the last declared first: as a struct's are, they are destroyed in declaration
+    /// order, slots in reverse. A `finally` ends them, so its implicit ones are destroyed
+    /// where its locals are; `glue`, a struct's drop body, only moves them, its struct's fields
+    /// being destroyed after it. A linear one is the body's to consume, with no guard:
+    /// `on_abort x` names a local.
+    fn push_field_scope(&mut self, fields: &[Param], glue: Option<&Block>) {
+        self.scopes.push(Scope::default());
+        for f in fields.iter().rev() {
+            let slot = SlotInfo {
+                name: format!("self.{}", f.name),
+                field: Some(f.name.clone()),
+                ty: f.ty.clone(),
+                implicit: glue.is_none() && self.is_implicit(&f.ty),
+                canon: None,
+                with_mark: self.next_with_id,
+                closed: None,
+            };
+            self.push_slot(slot);
+        }
+        if let Some(b) = glue {
+            self.note_refills(Child::Block(b), None);
+        }
+    }
+
+    /// Records in `refills` the stores to a whole field of `self` under `n`, code of drop glue
+    /// whose outermost enclosing loop ends at `looped`.
+    fn note_refills(&mut self, n: Child<'_>, looped: Option<u32>) {
+        let mut looped = looped;
+        if let Child::Expr(e) = n {
+            match &e.kind {
+                ExprKind::Loop(..) | ExprKind::For { .. } => looped = looped.or(Some(e.span.hi)),
+                ExprKind::Assign(place, _) => {
+                    if let ExprKind::Field(b, f) = &place.kind
+                        && matches!(&b.kind, ExprKind::Var(x) if x == "self")
+                        && let Some(id) = self.lookup_slot(&format!("self.{f}"))
+                        && self.is_implicit(&self.slots[id].ty)
+                    {
+                        let at = self.refills.entry(id).or_default();
+                        *at = (*at).max(looped.unwrap_or(e.span.lo));
+                    }
+                }
+                _ => {}
+            }
+        }
+        n.children(|c| self.note_refills(c, looped));
+    }
+
+    fn declare_slot(&mut self, name: &str, ty: Ty) -> usize {
+        let slot = SlotInfo {
             name: name.to_string(),
+            field: None,
+            implicit: self.is_implicit(&ty),
+            canon: self.canon_consumer(&ty),
             ty,
-            implicit,
-            canon,
             with_mark: self.next_with_id,
             closed: None,
-        });
+        };
+        self.push_slot(slot)
+    }
+
+    fn push_slot(&mut self, slot: SlotInfo) -> usize {
+        let implicit = slot.implicit;
+        let unwind = implicit || slot.canon.is_some();
+        let id = self.slots.len();
+        if slot.canon.is_some() {
+            self.canon_slots.push(id);
+        }
         if implicit {
             self.implicit_slots.push(id);
         }
@@ -573,8 +748,9 @@ impl<'a, 'p> BodyElab<'a, 'p> {
             if unwind {
                 s.unwind.push(id);
             }
-            self.in_scope.entry(name.to_string()).or_default().push(id);
+            self.in_scope.entry(slot.name.clone()).or_default().push(id);
         }
+        self.slots.push(slot);
         id
     }
 
@@ -607,6 +783,7 @@ impl<'a, 'p> BodyElab<'a, 'p> {
     fn elaborate_body_root(&mut self, body: &mut Block) {
         let mut flow = Flow {
             owned: vec![true; self.slots.len()],
+            unset: std::mem::take(&mut self.entry_unset),
             ..Flow::default()
         };
         if self.scopes.is_empty() {
@@ -648,7 +825,12 @@ impl<'a, 'p> BodyElab<'a, 'p> {
                         flow.dead = true;
                     }
                     let id = self.declare_slot(&name, slot_ty);
-                    flow.set(id, true);
+                    self.note_holds(id, &init);
+                    let uninit = matches!(init.kind, ExprKind::Uninit);
+                    flow.set(id, !uninit);
+                    if uninit {
+                        flow.unset.insert(id, BTreeSet::new());
+                    }
                     if let ExprKind::Closure { .. } = &init.kind {
                         let mut targets = Vec::new();
                         self.outer_targets(Child::Expr(&init), &mut Vec::new(), &mut targets);
@@ -746,7 +928,23 @@ impl<'a, 'p> BodyElab<'a, 'p> {
             self.unsafe_destroys(ids, span, false);
         }
         for &id in ids {
-            let name = self.slots[id].name.clone();
+            let mut name = self.slots[id].name.clone();
+            if let Some(f) = self.slots[id].field.clone() {
+                // `destroy` names a local, so a field is moved out first, to its own name: the
+                // body's locals, declared after it, are gone where it is destroyed.
+                let state = self.mk_expr(ExprKind::Var("self".into()), Ty::Error, span);
+                let ty = self.slots[id].ty.clone();
+                name = f.clone();
+                let field = ExprKind::Field(Box::new(state), f);
+                let init = self.mk_expr(field, ty.clone(), span);
+                out.push(Stmt::Let {
+                    name: name.clone(),
+                    ty: temp_annotation(&ty, &init),
+                    ty_span: span,
+                    init,
+                    span,
+                });
+            }
             out.push(self.mk_destroy_stmt(name, span));
         }
     }
@@ -778,6 +976,144 @@ impl<'a, 'p> BodyElab<'a, 'p> {
         None
     }
 
+    /// What an assignment to `place` initialises on this path; `None` where it overwrites.
+    fn initialises(&self, place: &Expr, flow: &Flow) -> Option<Init> {
+        if let ExprKind::Field(b, f) = &place.kind
+            && matches!(&b.kind, ExprKind::Var(x) if x == "self")
+        {
+            let id = self.lookup_slot(&format!("self.{f}"))?;
+            return (!flow.get(id)).then_some(Init::Whole(id));
+        }
+        if flow.unset.is_empty() {
+            return None;
+        }
+        let mut root = place;
+        while let ExprKind::Field(b, _) | ExprKind::ReflectField(b, _) | ExprKind::Deref(b, _) =
+            &root.kind
+        {
+            root = b;
+        }
+        let ExprKind::Var(x) = &root.kind else {
+            return None;
+        };
+        let id = self.lookup_slot(x)?;
+        let set = flow.unset.get(&id)?;
+        // The slot's storage: the local, or what an `&out` parameter points at.
+        let storage = |e: &Expr| match &e.kind {
+            ExprKind::Var(_) => true,
+            ExprKind::Deref(b, _) => {
+                matches!(b.kind, ExprKind::Var(_)) && matches!(self.slots[id].ty, Ty::Borrow(..))
+            }
+            _ => false,
+        };
+        match &place.kind {
+            ExprKind::Field(b, f) if storage(b) => {
+                (!set.contains(f)).then(|| Init::Field(id, f.clone()))
+            }
+            _ if storage(place) => Some(Init::Whole(id)),
+            _ => Some(Init::Refused),
+        }
+    }
+
+    /// Records what an assignment, or a call's `&out` argument, initialised: storage is owned
+    /// once every field of its struct is set.
+    fn note_init(&self, init: Init, flow: &mut Flow) {
+        let id = match init {
+            Init::Whole(id) => id,
+            Init::Field(id, f) => {
+                let set = flow.unset.entry(id).or_default();
+                set.insert(f);
+                let ty = match &self.slots[id].ty {
+                    Ty::Borrow(_, referent, _) => referent,
+                    ty => ty,
+                };
+                if let Ty::Named(n, ..) = ty
+                    && let Some(s) = self.idx.struct_decl(n)
+                    && set.len() < s.fields.len()
+                {
+                    return;
+                }
+                id
+            }
+            Init::Refused => return,
+        };
+        flow.unset.remove(&id);
+        flow.set(id, true);
+    }
+
+    /// Whether an assignment to `place` stores over a value that is destroyed implicitly and is
+    /// not the body's own slot, which it could destroy first: a path inside one or behind a
+    /// borrow, or a local a closure captures, which its body borrows.
+    fn overwrites(&self, place: &Expr, flow: &Flow) -> bool {
+        let captured = |x: &str| {
+            let slot = self.lookup_slot(x);
+            slot.is_some_and(|id| id < self.captured && flow.get(id))
+        };
+        !flow.dead
+            && place.is_place()
+            && !matches!(&place.kind, ExprKind::Var(x) if !captured(x))
+            && self.is_implicit(self.expr_ty(place.id))
+            && self.initialises(place, flow).is_none()
+    }
+
+    /// §9.4 where `overwrites` holds: `place = value` pushes `let __tN = value;`, then
+    /// `let __oldM = replace(&mut place, __tN);`, to `out`, and becomes `destroy __oldM`. A
+    /// `value` that is a local is stored as it is.
+    fn elaborate_overwrite(
+        &mut self,
+        e: &mut Expr,
+        flow: &mut Flow,
+        t: &mut Trace,
+        out: &mut Vec<Stmt>,
+    ) {
+        let span = e.span;
+        let ExprKind::Assign(place, mut value) = std::mem::replace(&mut e.kind, ExprKind::Unit)
+        else {
+            unreachable!("`overwrites` judged an assignment")
+        };
+        if self.unsafe_depth > 0 {
+            let msg = "inside `unsafe { … }` nothing is destroyed implicitly, and this assignment would destroy the place's old value: write `let old = replace(&mut place, value);` and `destroy old`, so the destructions `unsafe` code runs are written in it";
+            self.errors
+                .push(SurfaceError::new(SRule::Unsafe, span, msg));
+        }
+        let ty = self.expr_ty(place.id).clone();
+        if !matches!(value.kind, ExprKind::Var(_)) {
+            let moves_start = t.moves.len();
+            self.visit_guarded(&mut value, span, flow, t);
+            self.note_never(value.id, flow);
+            flow.settle(moves_start);
+            let (tmp, tmp_id) = self.bind_temp(*value, ty.clone(), span, out);
+            flow.set(tmp_id, true);
+            *value = self.mk_expr(ExprKind::Var(tmp), ty.clone(), span);
+        }
+        let place_ty = Ty::Borrow(Mutability::Mut, Box::new(ty.clone()), None);
+        let place = self.mk_expr(ExprKind::Borrow(Mutability::Mut, place), place_ty, span);
+        let replace = ExprKind::Call {
+            callee: Builtin::Replace.name().to_string(),
+            targs: Vec::new(),
+            caps: Vec::new(),
+            args: vec![place, *value],
+        };
+        let mut replace = self.mk_expr(replace, ty.clone(), span);
+        let moves_start = t.moves.len();
+        self.visit_expr(&mut replace, flow, t);
+        flow.settle(moves_start);
+        self.next_temp += 1;
+        let old = format!("__old{}", self.next_temp);
+        out.push(Stmt::Let {
+            name: old.clone(),
+            ty: temp_annotation(&ty, &replace),
+            ty_span: span,
+            init: replace,
+            span,
+        });
+        let destroy = ExprKind::Destroy {
+            caps: None,
+            var: old,
+        };
+        *e = self.mk_expr(destroy, Ty::Unit, span);
+    }
+
     /// Visits `e`, a statement, tail or arm body of the innermost block, as a site for the
     /// guards of the block's implicit slots (§9.6).
     fn visit_guarded(&mut self, e: &mut Expr, origin: Span, flow: &mut Flow, t: &mut Trace) {
@@ -804,6 +1140,11 @@ impl<'a, 'p> BodyElab<'a, 'p> {
         out: &mut Vec<Stmt>,
     ) {
         let span = e.span;
+        if let ExprKind::Assign(place, _) = &e.kind
+            && self.overwrites(place, flow)
+        {
+            return self.elaborate_overwrite(e, flow, t, out);
+        }
         let Some(slot_id) = self.reassigned_owned_implicit(e, flow) else {
             self.visit_guarded(e, span, flow, t);
             self.note_never(e.id, flow);
@@ -865,7 +1206,12 @@ impl<'a, 'p> BodyElab<'a, 'p> {
                 let moves_start = t.moves.len();
                 self.visit_value(rhs, flow, t);
                 flow.settle(moves_start);
-                if let ExprKind::Var(x) = &lhs.kind
+                if let Some(id) = Self::place_root_var(lhs).and_then(|x| self.lookup_slot(x)) {
+                    self.note_holds(id, rhs);
+                }
+                if let Some(init) = self.initialises(lhs, flow) {
+                    self.note_init(init, flow);
+                } else if let ExprKind::Var(x) = &lhs.kind
                     && x != "self"
                     && let Some(id) = self.lookup_slot(x)
                 {
@@ -928,6 +1274,17 @@ impl<'a, 'p> BodyElab<'a, 'p> {
                     && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Var(_)));
                 let skip = usize::from(names_owner);
                 let site = self.visit_call_args(&mut args[skip..], &targets, span, flow, t);
+                if !flow.unset.is_empty()
+                    && let Some(f) = self.idx.fn_decl(callee)
+                {
+                    for (a, _) in args.iter().zip(&f.params).filter(|(_, p)| p.out) {
+                        if let ExprKind::Borrow(_, x) = &a.kind
+                            && let Some(init) = self.initialises(x, flow)
+                        {
+                            self.note_init(init, flow);
+                        }
+                    }
+                }
                 self.close_point(t, site, eid, flow);
             }
 
@@ -959,10 +1316,25 @@ impl<'a, 'p> BodyElab<'a, 'p> {
                 }
                 flow.settle(moves_start);
                 let handler: &str = handler;
-                self.with_body(cap, |s, at| s.handler_cap_sig(handler, at), body, flow, t);
+                let ty = self.expr_ty(eid).clone();
+                let deferred = self.defer_exits((handler, args), body, &ty, flow);
+                let before = deferred.is_some().then(|| flow.clone());
+                let deferred = self.run_deferred(deferred, body, flow, t, |s, body, flow, t| {
+                    let (wid, points) = (s.next_with_id, t.points.len());
+                    s.with_body(cap, |s, at| s.handler_cap_sig(handler, at), body, flow, t);
+                    if flow.dead && ty != Ty::Never {
+                        Self::answered(Target::With(wid), &t.points[points..], flow);
+                    }
+                });
                 if let Some(site) = site {
                     self.record_point(flow, t, &targets, moves_start, site);
-                    self.close_site(t, site, eid, flow);
+                }
+                let mut at = eid;
+                if let (Some(d), Some(before)) = (deferred, before) {
+                    at = self.leave_after(e, d, (ty, &before), t);
+                }
+                if let Some(site) = site {
+                    self.close_site(t, site, at, flow);
                 }
             }
 
@@ -1049,7 +1421,13 @@ impl<'a, 'p> BodyElab<'a, 'p> {
                             taken.extend(gt.moves.iter().map(|m| m.slot));
                         });
                     }
-                    Guard::Canonical(x, _) => taken.extend(self.lookup_slot(x)),
+                    Guard::Canonical(x, at) => {
+                        taken.extend(self.lookup_slot(x));
+                        let (x, at) = (x.clone(), *at);
+                        if let Some(written) = self.boxed_shorthand(&x, at) {
+                            *guard = written;
+                        }
+                    }
                 }
                 let points = t.points.len();
                 self.visit_value(inner, flow, t);
@@ -1079,7 +1457,7 @@ impl<'a, 'p> BodyElab<'a, 'p> {
                 let mut f_else = std::mem::take(flow);
                 self.elaborate_block(then_b, &mut f_then, t);
                 self.elaborate_block(else_b, &mut f_else, t);
-                let joins = self.join_moves(outer_slots, [&f_then, &f_else]);
+                let joins = self.join_moves(outer_slots, e.span, [&f_then, &f_else]);
                 for (b, f) in [(then_b, &mut f_then), (else_b, &mut f_else)] {
                     let here = Self::owned_of(&joins, f);
                     self.append_destroys_to_block(b, &here);
@@ -1108,7 +1486,7 @@ impl<'a, 'p> BodyElab<'a, 'p> {
                     self.elaborate_match_arm(arm, *mode, &scrut_ty, &mut aflow, t);
                     arm_flows.push(aflow);
                 }
-                let joins = self.join_moves(outer_slots, &arm_flows);
+                let joins = self.join_moves(outer_slots, e.span, &arm_flows);
                 for (arm, f) in arms.iter_mut().zip(&mut arm_flows) {
                     let here = Self::owned_of(&joins, f);
                     if !here.is_empty() {
@@ -1215,7 +1593,7 @@ impl<'a, 'p> BodyElab<'a, 'p> {
                     self.elaborate_arm_body(body, bs, &mut aflow, t);
                     arm_flows.push(aflow);
                 }
-                let joins = self.join_moves(outer_slots, &arm_flows);
+                let joins = self.join_moves(outer_slots, e.span, &arm_flows);
                 for (body, f) in bodies.iter_mut().zip(&mut arm_flows) {
                     let here = Self::owned_of(&joins, f);
                     if !here.is_empty() {
@@ -1260,13 +1638,14 @@ impl<'a, 'p> BodyElab<'a, 'p> {
     }
 
     /// §9.7: operands run in order, each value its own once evaluated, as in Rust. Where an
-    /// operand of `e` (a struct or array literal's, a call's, a perform's, a `new`'s) may abort
-    /// past `e` after an earlier one holds an implicit value, the operands up to the last such
-    /// one are bound first, `{ let __tN = a; …; e }` with `__tN` for `a`, so rule 6 guards each
-    /// value at the aborts after it. So are the operands up to the last that may exit (`return`,
-    /// `break`, `continue`, a `?`'s error exit) after an earlier operand borrows a place, which
-    /// the exit may destroy or consume (rule 3) while that borrow is in flight:
-    /// `f.write(b, f.size()?)` is `{ let __t1 = b; let __t2 = f.size()?; f.write(__t1, __t2) }`.
+    /// operand of `e` (a struct or array literal's, a call's, a perform's, a `new`'s, a `with`'s
+    /// handler's) may abort past `e` after an earlier one holds an implicit value, the operands
+    /// up to the last such one are bound first, `{ let __tN = a; …; e }` with `__tN` for `a`, so
+    /// rule 6 guards each value at the aborts after it. So are the operands up to the last that
+    /// may exit (`return`, `break`, `continue`, a `?`'s error exit) after an earlier operand
+    /// holds such a value, which the exit then destroys (rule 3), or borrows a place, which the
+    /// exit may destroy or consume while that borrow is in flight: `f.write(b, f.size()?)` is
+    /// `{ let __t1 = b; let __t2 = f.size()?; f.write(__t1, __t2) }`.
     /// A borrow of a place, a literal and a closure stay where they are: evaluating them later
     /// observes nothing. `true` when `e` was rewritten.
     fn bind_operands(&mut self, e: &mut Expr) -> bool {
@@ -1281,7 +1660,9 @@ impl<'a, 'p> BodyElab<'a, 'p> {
                     && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Var(_)));
                 args.iter_mut().skip(usize::from(names_owner)).collect()
             }
-            ExprKind::Perform { args, .. } => args.iter_mut().collect(),
+            ExprKind::Perform { args, .. } | ExprKind::With { args, .. } => {
+                args.iter_mut().collect()
+            }
             ExprKind::New { init, .. } => init.exprs_mut().collect(),
             _ => return false,
         };
@@ -1299,7 +1680,7 @@ impl<'a, 'p> BodyElab<'a, 'p> {
                     last = Some(i);
                 }
             }
-            if borrowed && has_exit(Child::Expr(op)) {
+            if (held || borrowed) && has_exit(Child::Expr(op)) {
                 last = Some(i);
             }
             let ty = self.expr_ty(op.id);
@@ -1377,6 +1758,22 @@ impl<'a, 'p> BodyElab<'a, 'p> {
         self.cap_scopes.pop();
     }
 
+    /// A `with` whose body never ends and whose type is no `!` ends where a clause gives it a
+    /// value: `flow` owns after it what each of `points`, its body's, that aborts to it
+    /// (`target`) owned.
+    fn answered(target: Target, points: &[PointRec], flow: &mut Flow) {
+        let mut left = points.iter().filter(|p| p.targets.contains(&target));
+        let Some(first) = left.next() else { return };
+        let mut owned = first.owned.clone();
+        for p in left {
+            for (o, q) in owned.iter_mut().zip(&p.owned) {
+                *o &= q;
+            }
+        }
+        flow.owned = owned;
+        flow.dead = false;
+    }
+
     fn visit_field_place(&mut self, e: &mut Expr, moving: bool, flow: &mut Flow, t: &mut Trace) {
         let span = e.span;
         let ExprKind::Field(base, _) = &mut e.kind else {
@@ -1386,11 +1783,20 @@ impl<'a, 'p> BodyElab<'a, 'p> {
             self.visit_value(base, flow, t);
             return;
         }
-        if moving
-            && let Some(root_name) = Self::place_root_var(base)
-            && root_name != "self"
-        {
-            self.move_named(root_name, span, true, flow, t);
+        if !moving {
+            return;
+        }
+        match Self::place_root_var(base) {
+            // A field of `self` moves out whole or not at all (W-Move).
+            Some("self") => {
+                if let ExprKind::Field(b, f) = &e.kind
+                    && matches!(b.kind, ExprKind::Var(_))
+                {
+                    self.move_named(&format!("self.{f}"), span, true, flow, t);
+                }
+            }
+            Some(root) => self.move_named(root, span, true, flow, t),
+            None => {}
         }
     }
 
@@ -1463,6 +1869,7 @@ impl<'a, 'p> BodyElab<'a, 'p> {
         }
         let outer_slot_len = self.slots.len();
         let saved_body_scope = self.body_scope;
+        let saved_captured = std::mem::replace(&mut self.captured, outer_slot_len);
         let saved_loops = std::mem::take(&mut self.loops);
         let saved_withs = std::mem::take(&mut self.active_withs);
         let saved_shield = self.shield.take();
@@ -1523,9 +1930,16 @@ impl<'a, 'p> BodyElab<'a, 'p> {
                     };
                     self.traced(|s, gt| s.elaborate_block(gb, &mut gflow, gt));
                 }
-                Some(Guard::Canonical(..)) => {}
+                Some(Guard::Canonical(x, at)) => {
+                    let (x, at) = (x.clone(), *at);
+                    if let Some(written) = self.boxed_shorthand(&x, at) {
+                        m.guard = Some(written);
+                    }
+                }
                 None if self.slots[id].canon.is_some() => {
-                    m.guard = Some(Guard::Canonical(m.name.clone(), mspan));
+                    let written = self.boxed_shorthand(&m.name, mspan);
+                    let shorthand = || Guard::Canonical(m.name.clone(), mspan);
+                    m.guard = Some(written.unwrap_or_else(shorthand));
                 }
                 None if self.slots[id].implicit => {
                     let mut stmts = Vec::new();
@@ -1549,6 +1963,7 @@ impl<'a, 'p> BodyElab<'a, 'p> {
         self.cap_scopes.pop();
         self.closure_caps = saved_closure_caps;
         self.body_scope = saved_body_scope;
+        self.captured = saved_captured;
         self.loops = saved_loops;
         self.active_withs = saved_withs;
         self.shield = saved_shield;

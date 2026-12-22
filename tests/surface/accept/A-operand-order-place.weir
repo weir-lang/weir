@@ -1,0 +1,53 @@
+// surface-only A-operand-order-place ✅ an assignment's value is evaluated before anything its place runs, a temporary of the value with it, and the place of `op=` is evaluated once: through a call, a method, an element of an element, of a `copy` and of an owned element; a value that stops leaves the index's code unrun (surface.md §5 "Order")
+//~ OUTCOME value 0
+//~ TRACE v 1, at 0, 1 2, v 2, at 1, 1 4, v 5, at 0, 6 4, v 1, at 1, 6 5, r 1, 1 2 13 4, c 1, i 0, 7, 3 0
+use std::buf::Buf;
+use std::string::String;
+
+struct S { a: [Int; 2] }
+struct Own { n: Int, b: Option<Box<Int>> }
+impl S { fn slot(&mut self, k: usize) -> &{self} mut Int with Alloc, Panic { say("at", k.wrap::<Int>()); &mut self.a[k] } }
+
+fn say(what: Str, k: Int) with Alloc { event(String::from_fmt(f"{what} {k}")) }
+fn v(k: &Int) -> Int with Alloc { say("v", *k); *k }
+fn at(xs: &mut [Int], k: usize) -> &{xs} mut Int with Alloc, Panic { say("at", k.wrap::<Int>()); &mut xs[k] }
+fn next(c: &mut usize) -> usize { *c +%= 1; *c -% 1 }
+fn row(c: &mut usize) -> usize with Alloc { say("r", (*c).wrap::<Int>()); next(c) }
+fn bump(k: &mut Int) -> Int { *k +%= 1; *k }
+fn own(k: Int) -> Own with Alloc { say("c", k); Own { n: k, b: None } }
+fn index(c: &mut Int) -> usize with Alloc { say("i", *c); *c = 1; 0 }
+fn fail() -> Own with Throw<Str> { throw("no") }
+fn store(a: &mut Buf<Own>, n: &mut Int) with Throw<Str>, Alloc, Panic { a[index(n)] = fail(); }
+
+fn main() -> Int with Alloc, Panic {
+    let xs = [0, 2];
+    let i: usize = 0;
+    let k = 0;
+    *at(&mut xs, next(&mut i)) = v(&bump(&mut k));
+    event(String::from_fmt(f"{xs[0]} {xs[1]}"));
+    *at(&mut xs, next(&mut i)) +%= v(&bump(&mut k));
+    event(String::from_fmt(f"{xs[0]} {xs[1]}"));
+    let s = S { a: xs };
+    *s.slot(0) += v(&5);
+    event(String::from_fmt(f"{s.a[0]} {s.a[1]}"));
+    *s.slot(1) +%= v(&1);
+    event(String::from_fmt(f"{s.a[0]} {s.a[1]}"));
+
+    let rows: Buf<Buf<Int>> = Buf::new();
+    rows.push(Buf::from_slice(&[1, 2]));
+    rows.push(Buf::from_slice(&[3, 4]));
+    let r: usize = 1;
+    rows[row(&mut r)][0] += 10;
+    event(String::from_fmt(f"{rows[0][0]} {rows[0][1]} {rows[1][0]} {rows[1][1]}"));
+
+    let owned: Buf<Own> = Buf::new();
+    owned.push(Own { n: 0, b: Some(Box::new(1)) });
+    let n = 0;
+    owned[index(&mut n)] = own(n +% 1);
+    owned[0].n = 7;
+    event(String::from_fmt(f"{owned[0].n}"));
+    n = 0;
+    let done = std::result::catch(|| store(&mut owned, &mut n));
+    event(String::from_fmt(f"{match done { Ok(_) => 2, Err(_) => 3 }} {n}"));
+    0
+}

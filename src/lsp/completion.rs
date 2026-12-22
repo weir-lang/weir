@@ -30,11 +30,11 @@ use crate::{Analysis, query};
 /// The words of the surface grammar offered where a name may start (surface.md); each is
 /// highlighted by `editors/nvim/syntax/weir.vim` (`tests/lsp.rs` checks it).
 pub const KEYWORDS: &[&str] = &[
-    "fn", "let", "mut", "if", "else", "match", "loop", "while", "for", "in", "return", "break",
-    "continue", "struct", "enum", "effect", "handler", "trait", "impl", "use", "pub", "const",
-    "extern", "limit", "within", "type", "with", "where", "requires", "ensures", "self", "Self",
-    "true", "false", "move", "dyn", "unsafe", "shield", "wrapping", "comptime", "resume", "cancel",
-    "destroy", "discard", "forget", "finally", "cont", "on_abort", "par", "as",
+    "fn", "let", "mut", "if", "else", "match", "loop", "while", "for", "in", "is", "return",
+    "break", "continue", "struct", "enum", "effect", "handler", "trait", "impl", "use", "pub",
+    "const", "extern", "limit", "within", "type", "with", "where", "requires", "ensures", "self",
+    "Self", "true", "false", "move", "dyn", "unsafe", "shield", "wrapping", "comptime", "resume",
+    "cancel", "destroy", "discard", "forget", "finally", "cont", "on_abort", "par", "as",
 ];
 
 /// The document's last analysis whose program elaborated, the user file of it the document

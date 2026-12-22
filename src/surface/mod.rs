@@ -5,6 +5,7 @@
 
 pub mod core_nav;
 pub mod drops;
+mod idle;
 mod lazy;
 mod load;
 pub mod lower;
@@ -83,6 +84,7 @@ named_enum! {
         UnusedImport => "S-UnusedImport",
         UnusedMut => "S-UnusedMut",
         UnusedItem => "S-UnusedItem",
+        UnusedHandler => "S-UnusedHandler",
     }
 }
 
@@ -115,7 +117,7 @@ impl SRule {
         match self {
             SRule::UnusedImport => v != Verdict::LoweringFailed,
             SRule::UnusedItem => v == Verdict::Accepted,
-            SRule::Match | SRule::UnusedVar | SRule::UnusedMut => true,
+            SRule::Match | SRule::UnusedVar | SRule::UnusedMut | SRule::UnusedHandler => true,
             SRule::Parse
             | SRule::Name
             | SRule::Cap
@@ -548,6 +550,10 @@ pub struct LoadOptions {
     pub std: StdLoad,
     /// What a program whose lowering fails keeps beside its errors.
     pub partial: Partial,
+    /// The committed `.iface`s of the entry's package are not read, so a call of one of its
+    /// `pub fn`s sees the callee's body, as a private one's does: what `weir interface --bless`
+    /// writes is a function of the package's bodies alone, never of the files it replaces.
+    pub blessing: bool,
 }
 
 /// What of std a surface program outside std loads and elaborates (§11): std's own modules, as
@@ -670,6 +676,9 @@ pub struct SourceFile {
     pub rooted: Vec<(String, Span)>,
     /// The names of its package's dependencies, which a path may start at as at `std`.
     pub deps: Vec<String>,
+    /// Whether it is in a package: `module` then starts with the package's name, and its `use`
+    /// paths after it.
+    pub package: bool,
     /// A header (§11): a module of the embedded std, in a program of another package, read for
     /// its declarations and its committed `pub fn` entries; the bodies its consumers' check
     /// needs none of are not loaded.
@@ -1273,13 +1282,8 @@ fn elaborate_files(
         false => roots_of.first().cloned().flatten(),
     };
     let packages = package_of(&files, &roots_of, core_entry);
-    let committed = committed_interfaces(
-        &mut files,
-        &roots_of,
-        entry_root.as_deref(),
-        loader,
-        opts.headers,
-    );
+    let committed =
+        committed_interfaces(&mut files, &roots_of, entry_root.as_deref(), loader, opts);
 
     let fail =
         |files, nav, warnings, errors, partial, base| -> (Elaboration, Lowered, Option<Rest>) {
@@ -1362,7 +1366,7 @@ fn elaborate_files(
         .map(|f| f.id)
         .collect();
     let none = lower::LeftOut::default();
-    let (nav, names, warnings, lowered) =
+    let (nav, names, mut warnings, lowered) =
         ready.lower(sources, &ast_files, &prelude, &opaque, &none, &judged);
     let nav = Arc::new(nav);
     // Every message, a surface error's too, names items as the author writes them: a Core W
@@ -1372,6 +1376,7 @@ fn elaborate_files(
     }
     let (mut errors, partial) = match lowered.map(|l| ready.program(l, &names, sources)) {
         Ok(Ok((program, values))) => {
+            warnings.extend(idle::idle_withs(&program, &judged));
             let elab = Elaboration {
                 files,
                 names: Some(names),
@@ -1500,6 +1505,7 @@ fn std_files(
                 uses,
                 rooted: Vec::new(),
                 deps: at.deps.into_keys().collect(),
+                package: at.root.is_some(),
                 header: false,
                 unsafe_denied: at.unsafe_denied,
             }
@@ -1507,7 +1513,11 @@ fn std_files(
         .collect();
     let root = Some(PathBuf::from(crate::stdlib::ROOT));
     let roots = vec![root; files.len()];
-    let committed = committed_interfaces(&mut files, &roots, None, &loader, headers);
+    let opts = LoadOptions {
+        headers,
+        ..LoadOptions::default()
+    };
+    let committed = committed_interfaces(&mut files, &roots, None, &loader, opts);
     (files, committed)
 }
 
@@ -1691,7 +1701,7 @@ fn rest(
         // a body left absent is poisoned too.
         let graph = crate::check::ConstGraph::new(&program);
         let absent: HashSet<ItemId> = (program.fns.iter())
-            .filter(|f| program.absent.contains(&f.name))
+            .filter(|f| program.absent.fns.contains(&f.name))
             .map(|f| f.span.item)
             .collect();
         let reaching: Vec<Span> = (program.consts.iter())
@@ -1816,17 +1826,18 @@ fn entries_of(path: &Path, text: &str) -> Arc<Entries> {
 }
 
 /// The committed `.iface` of each program file in a package, by `files`' order (`roots`: each
-/// one's package root); with `headers`, a std module that has one, in a program whose entry is
-/// of another package (its root is `entry_root`, `None` outside every package), becomes a
-/// header (`SourceFile::header`). The entry is `FileId::ENTRY` when it is a surface file; a
-/// Core W file's `use` lines load only modules (decision 2441). A file in a package without
-/// one has an empty one: its `pub fn`s are unpublished.
+/// one's package root), none for the entry's package when `opts` is `blessing`; with
+/// `headers`, a std module that has one, in a program whose entry is of another package (its
+/// root is `entry_root`, `None` outside every package), becomes a header
+/// (`SourceFile::header`). The entry is `FileId::ENTRY` when it is a surface file; a Core W
+/// file's `use` lines load only modules (decision 2441). A file in a package without one has
+/// an empty one: its `pub fn`s are unpublished.
 pub fn committed_interfaces(
     files: &mut [SourceFile],
     roots: &[Option<PathBuf>],
     entry_root: Option<&Path>,
     loader: &dyn Loader,
-    headers: bool,
+    opts: LoadOptions,
 ) -> Vec<Committed> {
     let same = |a: &Path, b: &Path| a == b || same_file(a, b);
     let mut out = Vec::new();
@@ -1834,15 +1845,18 @@ pub fn committed_interfaces(
         let Some(root) = roots.get(i).cloned().flatten() else {
             continue;
         };
+        let other = entry_root.is_none_or(|entry| !same(entry, &root));
+        if opts.blessing && !other {
+            continue;
+        }
         let iface = Path::new(&f.name).with_extension("iface");
         let text = loader.load(&iface);
-        let other = entry_root.is_none_or(|entry| !same(entry, &root));
         // Only std's `.iface` files are the binary's own: another package's may be stale.
         let std = crate::stdlib::is_std(Path::new(&f.name));
         // A module declaring a `const fn` is read whole: another package's `const` runs that
         // function's body and whatever it may reach of the module (core.md R-Comptime clause 8).
         let evaluable = |t: &str| t.lines().any(|l| l.starts_with("pub const fn "));
-        f.header = headers
+        f.header = opts.headers
             && std
             && f.id != FileId::ENTRY
             && other

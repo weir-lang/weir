@@ -58,6 +58,9 @@ impl BodyLowerer<'_> {
         em: &mut MatchEmit<'_>,
     ) -> Expr {
         let span = p.span().unwrap_or_default();
+        if !matches!(p, Pat::Any(_) | Pat::Or(_)) && self.box_by_value(occ, span, lent, em) {
+            return self.mk_bool(false, span);
+        }
         match p {
             Pat::Any(_) => self.mk_bool(true, span),
             Pat::Or(alts) => {
@@ -138,7 +141,7 @@ impl BodyLowerer<'_> {
         (span, tested): (Span, Option<Mutability>),
         em: &mut MatchEmit<'_>,
     ) -> Expr {
-        let occ_ty = em.occs[occ].ty.clone();
+        let occ_ty = self.unboxed(&em.occs[occ].ty);
         let sd = self.env.decls.struct_decl(st).cloned();
         let inst = match (self.infer.shallow_resolve(&occ_ty), &sd) {
             (ITy::Named(n, h, a), Some(_)) if n == st => Some((h.clone(), a.clone())),
@@ -210,7 +213,8 @@ impl BodyLowerer<'_> {
         };
         let tested = through.as_ref().map(|(m, _)| *m).or(lent);
         let through = through.map(|(_, inner)| inner);
-        let occ_ty = through.clone().unwrap_or_else(|| em.occs[occ].ty.clone());
+        let held_ty = through.clone().unwrap_or_else(|| em.occs[occ].ty.clone());
+        let occ_ty = self.unboxed(&held_ty);
         let Some((home, targs)) = self.enum_instance(&occ_ty, en, span) else {
             if !matches!(self.infer.shallow_resolve(&occ_ty), ITy::Error) {
                 let msg = format!(
@@ -223,8 +227,10 @@ impl BodyLowerer<'_> {
         };
         let mut scrut = self.occ_value(occ, span, em);
         if through.is_some() {
-            scrut = self.mk(ExprKind::Deref(Box::new(scrut), Vec::new()), span, occ_ty);
+            let deref = ExprKind::Deref(Box::new(scrut), Vec::new());
+            scrut = self.mk(deref, span, held_ty.clone());
         }
+        scrut = self.through_boxes(scrut, &held_ty, span).0;
         let ed = (self.env.decls.enum_decl(en).expect("declared")).clone();
         let sub = ISubst::new(subst_for(&ed.tparams, &targs));
         let mut arms = Vec::new();

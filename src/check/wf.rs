@@ -538,6 +538,11 @@ impl<'p> Checker<'p> {
             }
             self.check_targ_drops(ctx, what, (tp, arg, at), supplied_caps);
             for m in resolved {
+                if let reflect::Miss::Canon(e, args, why) = m
+                    && self.wants_absent(e, args, why)
+                {
+                    continue;
+                }
                 let (rule, msg, surface) = report(m);
                 let missing = self.missing_impl(m, at, served);
                 if let Some(i) = self.err_blamed(rule, at, msg, Vec::new(), Blame::new()) {

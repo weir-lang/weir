@@ -54,6 +54,7 @@ fn use_decl(p: &mut Parser) -> Kind with Alloc, Panic, Syntax, Fail {
         if p.is_sym(Sym::LBrace) {
             let n = p.open(Kind::UseList);
             comma_list(p, Sym::LBrace, Sym::RBrace, |p| {
+                no_glob(p);
                 p.ident();
                 use_alias(p)
             });
@@ -61,11 +62,20 @@ fn use_decl(p: &mut Parser) -> Kind with Alloc, Panic, Syntax, Fail {
             p.expect_sym(Sym::Semi);
             return Kind::Use
         };
+        no_glob(p);
         p.ident();
     };
     use_alias(p);
     p.expect_sym(Sym::Semi);
     Kind::Use
+}
+
+fn no_glob(p: &mut Parser) with Syntax, Fail {
+    if p.is_sym(Sym::Star) {
+        p.fail_str(
+            "there is no glob import: name the items, `use m::{f, T};`; an enum's name brings its variants",
+        )
+    }
 }
 
 // `as name` after an imported item or module, when it is there.
@@ -96,10 +106,8 @@ fn attrs(p: &mut Parser, on: Bearer) -> Words with Alloc, Panic, Syntax, Fail {
     while p.at_attr() {
         let start = p.span();
         let w = p.word_at(2);
-        let taken = match (w, on) {
-            (Word::Inline | Word::Builtin, _) | (Word::Test | Word::OnAbort, Bearer::Item) => true,
-            _ => false,
-        };
+        let taken = (w, on) is (Word::Inline | Word::Builtin, _)
+            | (Word::Test | Word::OnAbort, Bearer::Item);
         if !taken { attr_refused(p, w, on) };
         if !seen.add(w) && w != Word::Inline {
             p.bump();
@@ -182,10 +190,13 @@ fn item(p: &mut Parser) -> Kind with Alloc, Panic, Syntax, Fail {
             Kind::Enum
         },
         Word::Fn => {
+            if !public { p.value_name_at(1, "function") };
             fn_decl(p, Owner::Module);
             Kind::Fn
         },
         Word::Extern => {
+            // `extern "C" fn name`.
+            if !public { p.value_name_at(3, "function") };
             extern_decl(p);
             Kind::Extern
         },

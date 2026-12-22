@@ -284,6 +284,7 @@ fn shows_its_outputs(p: &Program) -> Result<(), String> {
             library: true,
             std: StdLoad::Reached,
             partial: weir::surface::Partial::Dropped,
+            blessing: false,
         },
     );
     let fails: Vec<String> = (p.shows.iter())
@@ -379,6 +380,7 @@ fn doc_examples_print_their_footers(doc: &str, least: usize) {
                 library: true,
                 std: StdLoad::Reached,
                 partial: weir::surface::Partial::Dropped,
+                blessing: false,
             };
             let an = Analysis::load("main.weir", main, files, options);
             (an, shows("text test").expect("a test run"))
@@ -461,6 +463,7 @@ fn example_tests_pass() {
             library: true,
             std: StdLoad::Reached,
             partial: weir::surface::Partial::Dropped,
+            blessing: false,
         };
         let an = Analysis::load(&path, &src, &FsLoader, options);
         let got = printed(&an, &shows("text test").expect("a test run")).text;
@@ -934,6 +937,7 @@ fn library() -> LoadOptions {
         library: true,
         std: StdLoad::Reached,
         partial: weir::surface::Partial::Dropped,
+        blessing: false,
     }
 }
 

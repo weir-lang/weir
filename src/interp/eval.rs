@@ -342,7 +342,16 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             ExprKind::Discard(x) => {
                 let v = self.take_var(&env, x)?;
                 self.discarded(x, &v)?;
+                let boxed = v.object().filter(|&o| self.objs[o].boxed);
                 self.give_up(x, v)?;
+                // A consumer takes a value moved out of its box (`unbox`), which frees the block.
+                if let Some(o) = boxed {
+                    let ty = self.objs[o].kind.name();
+                    return viol(
+                        Monitor::ExplicitDrop,
+                        format!("`{x}: {ty}` is discarded in its box, whose block is never freed"),
+                    );
+                }
                 Mode::Ret(Value::Unit)
             }
             ExprKind::Forget(x) => {
@@ -666,17 +675,20 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             && let Some(Bind::Cell(c)) = lookup(&env, callee)
         {
             let (cl, boxed) = match self.cell_val(c)? {
-                Value::Closure(cl) => (cl, false),
-                v @ (Value::Obj(_) | Value::Ref(..)) => (self.dyn_closure(v)?, true),
+                Value::Closure(cl) => (cl, None),
+                v @ (Value::Obj(_) | Value::Ref(..)) => {
+                    let (cl, o) = self.dyn_closure(v)?;
+                    (cl, Some(o))
+                }
                 _ => return ill(format!("`{callee}` is not callable")),
             };
-            let inline = !boxed && self.runs_inline(&cl, e);
+            let inline = boxed.is_none() && self.runs_inline(&cl, e);
             let ids = self.cap_args(&env, caps)?;
             return self.args(
                 e,
                 Operands::Exprs(args),
                 env,
-                Then::Closure(cl, ids, inline, frame),
+                Then::Closure(cl, ids, inline, frame, boxed),
             );
         }
         match resolved {

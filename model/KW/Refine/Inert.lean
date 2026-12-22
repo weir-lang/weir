@@ -365,7 +365,7 @@ no_register noop_argShape
 
 /-- `s` with the abort paths stopped at the `with`s they cross replaced by `X` (`St.crossing`), a
 field no invariant reads. -/
-def crossSt (s : St) (X : List (Int × Flow)) : St := { s with crossing := X }
+def crossSt (s : St) (X : List (Int × Flow × Nat)) : St := { s with crossing := X }
 
 /-- `m` changes nothing but the report and the crossing paths. -/
 def XD {α} (m : M α) : Prop := ∀ s, ∃ D X, (m.run s).2 = { s with diags := D, crossing := X }
@@ -419,15 +419,15 @@ syntax "xd_tac" : tactic
 macro_rules
   | `(tactic| xd_tac) => `(tactic| repeat (first | (with_reducible intro) | with_reducible apply xd_bind | with_reducible exact xd_pure _ | with_reducible exact xd_get | with_reducible exact xd_getCtx | with_reducible apply xd_forIn | with_reducible exact xd_probe _ | exact xd_modify fun _ => rfl | split | (dsimp only)))
 
-theorem xd_recordCrossing (blk : Expr → M Info) (t) : XD (recordCrossing blk t) := by
+theorem xd_recordCrossing (blk : Expr → M Info) (t l) : XD (recordCrossing blk t l) := by
   unfold recordCrossing; xd_tac
-theorem xd_crossFinally (blk : Expr → M Info) (f w e l) : XD (crossFinally blk f w e l) := by
+theorem xd_crossFinally (blk : Expr → M Info) (f u w e l) : XD (crossFinally blk f u w e l) := by
   unfold crossFinally; xd_tac
-theorem inert_crossFinally (blk : Expr → M Info) (fr_blk : ∀ e, Fr (blk e)) (f w e l) :
-    Inert (crossFinally blk f w e l) :=
-  inert_of_xd (fr_crossFinally blk fr_blk f w e l) (xd_crossFinally blk f w e l)
-theorem inert_recordCrossing (blk : Expr → M Info) (fr_blk : ∀ e, Fr (blk e)) (t) :
-    Inert (recordCrossing blk t) :=
-  inert_of_xd (fr_recordCrossing blk fr_blk t) (xd_recordCrossing blk t)
+theorem inert_crossFinally (blk : Expr → M Info) (fr_blk : ∀ e, Fr (blk e)) (f u w e l) :
+    Inert (crossFinally blk f u w e l) :=
+  inert_of_xd (fr_crossFinally blk fr_blk f u w e l) (xd_crossFinally blk f u w e l)
+theorem inert_recordCrossing (blk : Expr → M Info) (fr_blk : ∀ e, Fr (blk e)) (t l) :
+    Inert (recordCrossing blk t l) :=
+  inert_of_xd (fr_recordCrossing blk fr_blk t l) (xd_recordCrossing blk t l)
 
 end KW.Refine

@@ -707,21 +707,14 @@ impl Diag {
                 linear,
             } => {
                 let (p, v) = (sm.slice(place)?, sm.slice(value)?);
-                let call = format!("replace(&mut {p}, {v})");
-                // A surface statement drops the value it discards; Core W destroys explicitly.
-                let hint = match (sm.surface(), linear) {
-                    (true, false) => format!(
-                        ": write `{call};`, which stores the new value and hands back the old one, dropped there"
-                    ),
-                    (_, true) => {
-                        format!(": take the old value out, `let old = {call};`, and consume it")
+                let old = format!("`let old = replace(&mut {p}, {v});");
+                let hint = match linear {
+                    true => format!(": take the old value out, {old}`, and consume it"),
+                    false => {
+                        format!(": take the old value out and destroy it, {old} destroy old;`")
                     }
-                    (false, false) => format!(
-                        ": take the old value out and destroy it, `let old = {call}; destroy old;`"
-                    ),
                 };
-                let edit = (sm.surface() && !linear).then_some(call);
-                Some(Rewritten::one(assign, edit, hint))
+                Some(Rewritten::one(assign, None, hint))
             }
             Rewrite::Reborrow(at) => {
                 // `&*` binds looser than any expression of `&mut` type but a written `&mut x`.

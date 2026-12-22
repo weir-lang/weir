@@ -1233,8 +1233,8 @@ theorem mut_releasedOwner (i) : PS p md (releasedOwner i) fun _ => True := by un
 mut_register mut_releasedOwner
 theorem mut_unwindRelease (q t st l) : PS p md (unwindRelease q t st l) fun _ => True := by unfold unwindRelease; mut_tac
 mut_register mut_unwindRelease
-theorem mut_recordCrossing (blk : Expr → Check.M Info) (t) :
-    PS p md (recordCrossing blk t) fun _ => True := by
+theorem mut_recordCrossing (blk : Expr → Check.M Info) (t l) :
+    PS p md (recordCrossing blk t l) fun _ => True := by
   unfold recordCrossing; mut_tac
 mut_register mut_recordCrossing
 theorem mut_edgeCheck (blk : Expr → Check.M Info)
@@ -1278,8 +1278,8 @@ theorem mut_entryLoans (h a l) : PS p md (entryLoans h a l) fun _ => True := by
 mut_register mut_entryLoans
 theorem mut_entryCheck (h a l) : PS p md (entryCheck h a l) fun _ => True := by unfold entryCheck; mut_tac
 mut_register mut_entryCheck
-theorem mut_crossFinally (blk : Expr → Check.M Info) (f w e l) :
-    PS p md (crossFinally blk f w e l) fun _ => True := by
+theorem mut_crossFinally (blk : Expr → Check.M Info) (f u w e l) :
+    PS p md (crossFinally blk f u w e l) fun _ => True := by
   unfold crossFinally; mut_tac
 mut_register mut_crossFinally
 theorem mut_ownedOut (t o l) : PS p md (ownedOut t o l) fun _ => True := by unfold ownedOut; mut_tac

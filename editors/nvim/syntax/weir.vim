@@ -104,7 +104,7 @@ unlet s:builtins
 syn keyword weirItem        effect limit struct enum fn extern link handler trait impl type use as op drop finally cont for pub const canon comptime dyn test builtin inline
 syn keyword weirConditional if else match
 syn keyword weirRepeat      loop while
-syn keyword weirStatement   let with requires ensures where uninit return break continue resume cancel destroy discard forget new shield within unsafe par in on_abort wrapping move
+syn keyword weirStatement   let with requires ensures where uninit return break continue resume cancel destroy discard forget new shield within unsafe par in is on_abort wrapping move
 syn keyword weirKind        tail fallible raise terminal linear once
 syn keyword weirModifier    destruct copy fix affine shared strict cross region portable drops held keep names only except ground edges mut row reflect reserve
 syn keyword weirModifier    any unpinned quiet local terminates movable migrates invariant out inside captures default align owned from model always never

@@ -242,7 +242,10 @@ pub(super) fn lower_handler_sig(env: &mut Env, d: &Decl<'_, ast::Handler>) -> Ha
     let effect = env
         .resolve_effect_atom_in(d.file, &h.effect)
         .or_else(|| env.lookup_qual(d.file, &h.effect))
-        .unwrap_or_else(|| h.effect.name.name.clone());
+        .unwrap_or_else(|| {
+            env.unknown_qual(d.file, &h.effect, "effect", "");
+            h.effect.name.name.clone()
+        });
     let effect_args: Vec<(Ty, Span)> = (h.effect_args.iter())
         .map(|t| (lower_ty(env, t, TyScope::new(&tps)), t.span))
         .collect();
@@ -256,7 +259,10 @@ pub(super) fn lower_handler_sig(env: &mut Env, d: &Decl<'_, ast::Handler>) -> Ha
     {
         *reg_from = first.clone();
     }
-    let finally_cap = (h.finally.as_ref()).and_then(|fin| fin.cap.as_ref().map(|c| c.name.clone()));
+    // `finally[c]` shadows a capability `c` of the row, which its body may still take by effect.
+    let finally_cap = (h.finally.as_ref())
+        .and_then(|fin| fin.cap.as_ref())
+        .map(|c| choose_cap_name(&c.name, &mut caps.iter().map(|c| c.name.clone()).collect()));
     let ops = env.decls.effect(&effect).map_or(&[][..], |ed| &ed.ops[..]);
     let op_ix = first_index(ops, |o| &o.name);
     let clause_kinds = (h.clauses.iter())
@@ -931,7 +937,7 @@ fn lower_term(
 pub(super) const FACT_TERM: &str = "; a fact term's constant part is read at module scope: a term is a parameter's path, added once, plus constants, which may name `const`s and the module's types (`i + N`, not `i * N`, `N - i` or `T::N`)";
 
 /// Each of `params` with its Core W name (`Env::local_name`): a region owner, or a borrow of
-/// one, keeps its name.
+/// one, keeps its name, and a `_` after the first, which binds nothing, has one of its own.
 fn param_names(env: &Env, params: &[ast::Param]) -> Vec<(String, String)> {
     let owner = |t: &ast::TyKind| {
         matches!(
@@ -939,8 +945,12 @@ fn param_names(env: &Env, params: &[ast::Param]) -> Vec<(String, String)> {
             ast::TyKind::Arena | ast::TyKind::Tracked(_) | ast::TyKind::Pool(_)
         )
     };
-    (params.iter())
-        .map(|p| {
+    let mut blank = false;
+    (params.iter().enumerate())
+        .map(|(i, p)| {
+            if p.name.name == "_" && std::mem::replace(&mut blank, true) {
+                return ("_".to_string(), format!("__p{i}"));
+            }
             let is_owner = p.ty.as_ref().is_some_and(|t| match &t.kind {
                 ast::TyKind::Borrow { ty, .. } => owner(&ty.kind),
                 k => owner(k),

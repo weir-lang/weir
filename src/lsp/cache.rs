@@ -67,6 +67,7 @@ pub(super) fn analyse(
         library: !Role::of(Path::new(&doc.path), &doc.text).needs_main(),
         std: StdLoad::Whole,
         partial: crate::surface::Partial::Kept,
+        blessing: false,
     };
     let loader = OverlayLoader {
         docs,

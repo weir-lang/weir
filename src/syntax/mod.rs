@@ -37,7 +37,15 @@ macro_rules! scalar_ty {
     };
 }
 
-pub(crate) use {plain_ty, scalar_ty};
+/// The types that are handles into a region or its owner, through whose copies code writes one
+/// storage (R-TypeBound clause 8).
+macro_rules! region_handle_ty {
+    () => {
+        Ty::RRef(..) | Ty::Gen(..) | Ty::Rc(..) | Ty::Ptr(..) | Ty::Mem(_) | Ty::Owner(..)
+    };
+}
+
+pub(crate) use {plain_ty, region_handle_ty, scalar_ty};
 
 /// Writes each value to `$f` under `$f`'s own flags, as `write!` does not: `{:#}` of a node,
 /// Core W text (`raw`), is `{:#}` of every name in it.

@@ -31,11 +31,15 @@ pub(super) struct Site {
     /// capability no binder in scope there serves, each with that capability's effect: a guard
     /// here cannot call it (`canon_missing`).
     canon_missing: Vec<(usize, String)>,
+    /// The boxed ones whose consumer can be called there, each with the capabilities it takes:
+    /// Core W's shorthand names no box, so the guard writes the call (R-Canonical).
+    boxed: Vec<(usize, Rc<[String]>)>,
 }
 
-/// The implicit destroys one guard runs, and where they come from.
+/// The implicit destroys one guard runs, a boxed abort-implicit slot with the capabilities of
+/// its consumer's call, and where they come from.
 pub(super) struct Guarded {
-    slots: BTreeSet<usize>,
+    slots: BTreeMap<usize, Option<Rc<[String]>>>,
     origin: Span,
 }
 
@@ -59,12 +63,20 @@ impl<'a, 'p> BodyElab<'a, 'p> {
     pub(super) fn open_site(&mut self, t: &mut Trace, origin: Span, cands: Vec<usize>) -> usize {
         self.tick += 1;
         let mut canon_missing = Vec::new();
+        let mut boxed = Vec::new();
         let mut asked: Vec<(&str, Option<String>)> = Vec::new();
         for &y in &self.canon_slots {
             let s = &self.slots[y];
             let Some(g) = s.canon.as_deref().filter(|_| s.closed.is_none()) else {
                 continue;
             };
+            if self.boxed_canon(y) {
+                match self.canon_caps(y) {
+                    Ok(caps) => boxed.push((y, caps.into())),
+                    Err(effect) => canon_missing.push((y, effect)),
+                }
+                continue;
+            }
             let missing = match asked.iter().find(|(h, _)| *h == g) {
                 Some((_, m)) => m.clone(),
                 None => {
@@ -92,6 +104,7 @@ impl<'a, 'p> BodyElab<'a, 'p> {
             end_owned: None,
             in_unsafe: self.unsafe_depth > 0,
             canon_missing,
+            boxed,
         });
         t.open.push(id);
         id
@@ -184,10 +197,14 @@ impl<'a, 'p> BodyElab<'a, 'p> {
                 self.unsafe_destroys(&ids, site.origin, true);
             }
             let g = (self.guards.entry(site.at)).or_insert_with(|| Guarded {
-                slots: BTreeSet::new(),
+                slots: BTreeMap::new(),
                 origin: site.origin,
             });
-            g.slots.extend(here);
+            let caps = |y: usize| {
+                let boxed = site.boxed.iter().find(|(z, _)| *z == y);
+                boxed.map(|(_, caps)| caps.clone())
+            };
+            g.slots.extend(here.into_iter().map(|y| (y, caps(y))));
         }
         for &c in &site.children {
             self.place(t, c, &down);
@@ -286,23 +303,27 @@ impl<'a, 'p> BodyElab<'a, 'p> {
 
     /// `e on_abort { destroy y; … }` for `g`'s slots in reverse declaration order, an
     /// abort-implicit slot `x` among them by `on_abort x` (§9.6): each run of destroys is one
-    /// block, each consumer a guard of its own around the guards of the slots declared after
-    /// it, so they run innermost first. A guard the program wrote on `e` keeps its block,
-    /// followed by the first run's destroys.
+    /// block, in which a boxed one's consumer is called, each other consumer a guard of its own
+    /// around the guards of the slots declared after it, so they run innermost first. A guard
+    /// the program wrote on `e` keeps its block, followed by the first run's destroys.
     fn wrap_guard(&mut self, e: &mut Expr, g: &Guarded) {
-        let ids: Vec<usize> = g.slots.iter().rev().copied().collect();
+        let ids: Vec<usize> = g.slots.keys().rev().copied().collect();
         let mut rest = &ids[..];
         let mut written = matches!(e.kind, ExprKind::OnAbort(_, Guard::Block(_)));
         while let Some(&y) = rest.first() {
-            let guard = if self.slots[y].canon.is_some() {
+            let shorthand = |s: &Self, z: usize| s.slots[z].canon.is_some() && !s.boxed_canon(z);
+            let guard = if shorthand(self, y) {
                 rest = &rest[1..];
                 Guard::Canonical(self.slots[y].name.clone(), g.origin)
             } else {
-                let n = (rest.iter())
-                    .take_while(|&&z| self.slots[z].canon.is_none())
-                    .count();
+                let n = (rest.iter()).take_while(|&&z| !shorthand(self, z)).count();
                 let mut destroys = Vec::new();
-                self.push_destroys(&rest[..n], g.origin, &mut destroys);
+                for &z in &rest[..n] {
+                    match &g.slots[&z] {
+                        Some(caps) => self.push_consume(z, caps, g.origin, &mut destroys),
+                        None => self.push_destroys(&[z], g.origin, &mut destroys),
+                    }
+                }
                 rest = &rest[n..];
                 if written && let ExprKind::OnAbort(_, Guard::Block(b)) = &mut e.kind {
                     if let Some(tail) = b.tail.take() {

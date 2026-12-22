@@ -876,10 +876,10 @@ pub(crate) fn instantiate(
     shown.extend(cp.named.iter().cloned());
     // A copy of a function elaborated without its body has none either.
     let absent: Vec<String> = (cp.named.iter())
-        .filter(|(_, f)| prog.absent.contains(f))
+        .filter(|(_, f)| prog.absent.fns.contains(f))
         .map(|(n, _)| n.clone())
         .collect();
-    prog.absent.extend(absent);
+    prog.absent.fns.extend(absent);
     copied.seen = std::mem::take(&mut cp.seen);
     copied.effects = std::mem::take(&mut cp.effects);
     copied.fn_names = std::mem::take(&mut cp.fn_names);

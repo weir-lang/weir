@@ -60,6 +60,8 @@ pub struct Decls {
     variants: Table<(String, usize)>,
     /// Enum core_name -> its variants' surface names, in declaration order.
     variant_names: Table<Vec<String>>,
+    /// Variant surface name -> how many enums declare one so named.
+    variant_enums: Table<u32>,
     /// Enum core_name -> its variants' Core W names, in declaration order: known from the item
     /// registration on, before `enums` is.
     variant_cores: Table<Vec<String>>,
@@ -125,6 +127,7 @@ impl Default for Decls {
             variant_ix: Layered::default(),
             variants: Layered::default(),
             variant_names: Layered::default(),
+            variant_enums: Layered::default(),
             variant_cores: Layered::default(),
             conversions: Layered::default(),
             field_defaults: Layered::default(),
@@ -166,6 +169,7 @@ impl Decls {
             variant_ix: self.variant_ix.freeze(),
             variants: self.variants.freeze(),
             variant_names: self.variant_names.freeze(),
+            variant_enums: self.variant_enums.freeze(),
             variant_cores: self.variant_cores.freeze(),
             conversions: self.conversions.freeze(),
             field_defaults: self.field_defaults.freeze(),
@@ -257,6 +261,11 @@ impl Decls {
 
     /// Enum `en`'s variants' surface names, in declaration order.
     pub fn set_variant_names(&mut self, en: String, names: Vec<String>) {
+        for (i, n) in names.iter().enumerate() {
+            if !names[..i].contains(n) {
+                *self.variant_enums.or_default(n.clone()) += 1;
+            }
+        }
         self.variant_names.insert(en, names);
     }
 
@@ -583,6 +592,12 @@ impl Decls {
         self.variant_names.get(en)
     }
 
+    /// Whether several enums declare a variant named `name`, so which one a bare `name` is may
+    /// depend on the type of its position.
+    pub fn several_variants(&self, name: &str) -> bool {
+        self.variant_enums.get(name).is_some_and(|n| *n > 1)
+    }
+
     /// Every enum with its variants' surface names.
     pub fn variant_names(&self) -> impl Iterator<Item = (&String, &Vec<String>)> {
         self.variant_names.iter()
@@ -885,6 +900,7 @@ mod tests {
             tparams: Vec::new(),
             trait_args: Vec::new(),
             span: crate::syntax::Span::default(),
+            unwritten: false,
         };
         decls.impls_mut("Fn1".into()).push(info("Fn1__Clo__3_1"));
         decls.impls_mut("Fn1".into()).push(info("Fn1__Other"));

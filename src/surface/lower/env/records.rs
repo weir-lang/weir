@@ -111,11 +111,6 @@ impl Records {
         self.local_names.insert(core, shown);
     }
 
-    /// Local `core` as the program names it.
-    pub fn shown_local<'n>(&'n self, core: &'n str) -> &'n str {
-        self.local_names.get(core).map_or(core, String::as_str)
-    }
-
     pub fn generated_item(&mut self, g: GeneratedItem) {
         self.generated_items.push(g);
     }

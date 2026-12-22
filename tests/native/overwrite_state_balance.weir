@@ -1,0 +1,95 @@
+// Boxes, `Buf`s and an `Option` of them, overwritten in a field, through a borrow, in an element
+// and in a handler's state, and dropped with a handler's state on each way out of its `with`:
+// no block stays live at the end (surface.md §9.4, §9.9).
+use std::buf::{Buf};
+use std::result::{catch};
+use std::string::{String};
+
+struct Rec {
+    b: Box<Int>,
+    v: Buf<Int>,
+    o: Option<Box<Int>>,
+}
+
+fn buf(n: Int) -> Buf<Int> with Alloc {
+    let v: Buf<Int> = Buf::new();
+    v.push(n);
+    v
+}
+
+fn rec(n: Int) -> Rec with Alloc {
+    Rec { b: Box::new(n), v: buf(n), o: None }
+}
+
+fn put(o: &mut Option<Box<Int>>, n: Int, bad: Bool) with Alloc, Throw<Int> {
+    *o = Some(Box::new(if bad { throw(n) } else { n }))
+}
+
+effect Keep {
+    fn keep(n: Int);
+    fn sum() -> Int;
+}
+
+handler Held(mut r: Rec, all: Buf<Rec>, tag: String) for Keep with Alloc {
+    fn keep(n) {
+        self.r = rec(n);
+        self.r.o = Some(Box::new(n))
+    }
+    fn sum() {
+        *self.r.b
+    }
+}
+
+handler Early(r: Rec, mut last: Buf<Int>, quit: Bool) for Keep with Alloc {
+    fn keep(n) {
+        self.last = buf(n)
+    }
+    fn sum() {
+        *self.r.b
+    }
+    finally {
+        let _gone = self.last;
+        if self.quit { return () };
+        event("on")
+    }
+}
+
+fn state(bad: Bool) -> Int with Alloc, Throw<Int> {
+    let all: Buf<Rec> = Buf::new();
+    all.push(rec(1));
+    with Held(rec(2), all, String::from_str("tag")) {
+        keep(3);
+        if bad { throw(4) };
+        keep(5);
+        sum()
+    }
+}
+
+fn main() -> Int with Alloc, Panic {
+    let r = rec(1);
+    r.b = Box::new(2);
+    r.v = buf(3);
+    r.o = Some(Box::new(4));
+    let a = match catch(|| put(&mut r.o, 5, false)) {
+        Ok(_) => 0,
+        Err(e) => e,
+    };
+    let b = match catch(|| put(&mut r.o, 6, true)) {
+        Ok(_) => 0,
+        Err(e) => e,
+    };
+    let all: Buf<Rec> = Buf::new();
+    all.push(r);
+    all[0].b = Box::new(7);
+    all[0] = rec(8);
+    let c = catch(|| state(false)).unwrap_or(0);
+    let d = match catch(|| state(true)) {
+        Ok(_) => 0,
+        Err(e) => e,
+    };
+    let e = with Early(rec(9), buf(10), true) {
+        keep(11);
+        sum()
+    };
+    a +% b +% c +% d +% e +% *all[0].b +% all.len().wrap::<Int>() +% 14
+}

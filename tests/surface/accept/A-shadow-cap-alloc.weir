@@ -1,0 +1,71 @@
+// surface-only A-shadow-cap-alloc ✅ `new[m]`, `Box::new[m]`, `mk[m]()` and `destroy[m]` name the innermost allocator `m` under an enclosing `m`; and under `with m = FixedBuffer(…)`, which names a region of its own, `mk()` still allocates in the ambient region, through the enclosing `m` (§7)
+//~ OUTCOME value 8
+//~ TRACE two, two, two, free two, free two, free two, one, one, free one, free one
+use std::alloc::{FixedBuffer};
+
+struct P {
+    x: Int,
+}
+
+handler One for Alloc in up with up: Alloc {
+    fallible fn alloc(l: Layout) {
+        event("one");
+        up.alloc(l)
+    }
+    fn free(p: Mem) {
+        event("free one");
+        up.free(p)
+    }
+    fn resize(p: &mut Mem, l: Layout) {
+        up.resize(p, l)
+    }
+}
+
+handler Two(root: Int) for Alloc in up with up: Alloc {
+    fallible fn alloc(l: Layout) {
+        event("two");
+        let _r = self.root;
+        up.alloc(l)
+    }
+    fn free(p: Mem) {
+        event("free two");
+        up.free(p)
+    }
+    fn resize(p: &mut Mem, l: Layout) {
+        up.resize(p, l)
+    }
+}
+
+fn mk() -> Box<P> with Alloc {
+    Box::new(P { x: 3 })
+}
+
+fn named() with m: Alloc {
+    with m = Two(0) {
+        let a = new[m] P { x: 1 };
+        let b = Box::new[m](P { x: 2 });
+        let c = mk[m]();
+        destroy[m] c;
+        destroy[m] b;
+        destroy[m] a
+    }
+}
+
+fn region(buf: &mut [u8]) -> Int with m: Alloc, Process {
+    let k = mk();
+    let n = with m = FixedBuffer(buf, 0) {
+        let b = mk();
+        let c: Box<P> in m = Box::new(P { x: 2 });
+        let n = (*b).x +% (*c).x;
+        destroy c;
+        destroy b;
+        n
+    };
+    n +% (*k).x
+}
+
+fn main() -> Int with Alloc, Process {
+    named();
+    let a: [u8; 256] = [0; 256];
+    with One { region(&mut a) }
+}

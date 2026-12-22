@@ -183,7 +183,11 @@ pub fn around<'a>(an: &'a Analysis, ds: &[Diagnostic]) -> Option<Around<'a>> {
     // An absent function no `S-` error lies in was left so by the poison's cascade.
     let left_out = causes.len();
     causes.push(Cause::BodyLeftOut);
-    for f in prog.fns.iter().filter(|f| prog.absent.contains(&f.name)) {
+    for f in prog
+        .fns
+        .iter()
+        .filter(|f| prog.absent.fns.contains(&f.name))
+    {
         let site = Site::Item(f.span.item);
         if !faults.iter().any(|x| x.site == site) {
             faults.push(Fault {

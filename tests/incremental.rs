@@ -431,6 +431,7 @@ fn lsp_edit(name: &str, src: &str, edited: &str, headers: bool) -> (BTreeSet<Uni
         library: false,
         std: weir::surface::StdLoad::Whole,
         partial: weir::surface::Partial::Kept,
+        blessing: false,
     };
     let loader = weir::package::FsLoader;
     let an = Analysis::load(name, src, &loader, opts);
@@ -486,6 +487,7 @@ fn an_edit_adds_and_clears_unused_warnings_as_a_cold_analysis_does() {
         library: false,
         std: weir::surface::StdLoad::Whole,
         partial: weir::surface::Partial::Kept,
+        blessing: false,
     };
     let loader = weir::package::FsLoader;
     let warnings = |an: &Analysis| -> Vec<(String, u32)> {

@@ -117,6 +117,7 @@ fn run(load: &Load) -> Result<(), String> {
         library: matches!(load.read, Read::Library),
         std: StdLoad::Whole,
         partial: Partial::Kept,
+        blessing: false,
     };
     let whole = !load.path.starts_with("tests/surface");
     let shown = load.path.to_string_lossy();

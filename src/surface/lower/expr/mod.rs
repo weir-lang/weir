@@ -35,9 +35,9 @@ use super::ity::{ICapParam, ITy};
 use super::ty::{TpNames, TyScope, lower_bound_expr, lower_ty};
 use super::unused::{BinderId, Bits};
 use crate::syntax::{
-    ArrayOp, Block, BlockId, Builtin, CapArg, CapArgKind, CapParam, Child, Expr, ExprId, ExprKind,
-    GenOp, Guard, ItemId, ItemNodes, MAX_NESTING, MatchMode, Mutability, Param, SELF_PARAM, Span,
-    Stmt, Ty, TypeParam,
+    ArrayOp, Block, BlockId, Builtin, CapArg, CapArgKind, CapParam, Expr, ExprId, ExprKind, GenOp,
+    Guard, ItemId, ItemNodes, MAX_NESTING, Mutability, Param, SELF_PARAM, Span, Stmt, Ty,
+    TypeParam,
 };
 use arith::{Deferred, compound_op};
 use construct::PendingAlloc;
@@ -189,6 +189,9 @@ struct LoopInfo {
     /// The loop's label and the name the navigation index declares it by (`Target::Label`).
     label: Option<(String, Span)>,
     break_ty: ITy,
+    /// Whether a `break` leaves it with a value, or with none: it ends, whatever is known of
+    /// `break_ty` by then.
+    broken: bool,
 }
 
 /// A `comptime for` binder in scope (W-FieldLoop).
@@ -230,6 +233,16 @@ pub struct Local {
 fn local_core_name(locals: &[HashMap<String, Local>], name: &str) -> String {
     (locals.iter().rev().find_map(|s| s.get(name)))
         .map_or_else(|| name.to_string(), |l| l.core.clone())
+}
+
+/// The Core W name of region `name`: that of the binder of an `Alloc` or `Free` handler, which
+/// names the region it serves (`BodyLowerer::unshadowed_cap`), else its own.
+fn region_core_name(locals: &[HashMap<String, Local>], caps: &CapScope, name: &str) -> String {
+    let is_local = locals.iter().any(|s| s.contains_key(name));
+    (caps.lookup_by_name(name).filter(|_| !is_local))
+        .map(|c| c.arg_kind.to_string())
+        .filter(|core| caps.passed_as(core).and_then(|c| c.region.as_ref()) == Some(core))
+        .unwrap_or_else(|| name.to_string())
 }
 
 /// The names a parameter list `names` binds more than once, which W-Name reports.
@@ -310,7 +323,10 @@ pub struct FnRow {
 }
 
 /// Whether lowering `kind` is an evaluation a borrowed temporary may not be hoisted above
-/// (surface.md §5); exhaustive so a new Core W form must choose.
+/// (surface.md §5): one that runs code. Building a value (a literal, a struct's, an array's, a
+/// variant's: `BodyLowerer::builds_variant`, whose call only the declarations tell) runs only
+/// its parts, so it may stay in place after a temporary bound before it. Exhaustive so a new
+/// Core W form must choose.
 fn orders_temporaries(kind: &ExprKind) -> bool {
     match kind {
         // Unsizing only pairs a borrow with its length. Its operand orders its own effects.
@@ -381,92 +397,6 @@ fn orders_temporaries(kind: &ExprKind) -> bool {
     }
 }
 
-/// The place `kind` writes or borrows `&mut`, whose root local a borrowed temporary may not be
-/// bound above a read of (surface.md §5); exhaustive so a new Core W form must choose.
-fn written_place(kind: &ExprKind) -> Option<&Expr> {
-    match kind {
-        ExprKind::Assign(place, _) | ExprKind::Borrow(Mutability::Mut, place) => Some(place),
-        ExprKind::Match {
-            mode: MatchMode::Borrow(Mutability::Mut),
-            scrutinee,
-            ..
-        }
-        | ExprKind::VariantMatch {
-            mutability: Mutability::Mut,
-            scrutinee,
-            ..
-        }
-        | ExprKind::ReflectMatch {
-            mutability: Mutability::Mut,
-            scrutinee,
-            ..
-        } => Some(scrutinee),
-        // These end a local: a read moved after its end is a use after move, which Core W
-        // reports, so no order changes unseen.
-        ExprKind::Discard(_) | ExprKind::Forget(_) | ExprKind::Destroy { .. } => None,
-        ExprKind::Borrow(Mutability::Shared, _)
-        | ExprKind::Match { .. }
-        | ExprKind::VariantMatch { .. }
-        | ExprKind::ReflectMatch { .. }
-        | ExprKind::Unit
-        | ExprKind::Int(_)
-        | ExprKind::Bool(_)
-        | ExprKind::Str(_)
-        | ExprKind::ByteStr(_)
-        | ExprKind::Var(_)
-        | ExprKind::StructLit(..)
-        | ExprKind::New { .. }
-        | ExprKind::ArrayLit(_)
-        | ExprKind::Field(..)
-        | ExprKind::Deref(..)
-        | ExprKind::Call { .. }
-        | ExprKind::Perform { .. }
-        | ExprKind::If(..)
-        | ExprKind::With { .. }
-        | ExprKind::Activate { .. }
-        | ExprKind::Event(_)
-        | ExprKind::Loop(..)
-        | ExprKind::For { .. }
-        | ExprKind::Block(_)
-        | ExprKind::Shield(_)
-        | ExprKind::Within(..)
-        | ExprKind::Unsafe(_)
-        | ExprKind::OnAbort(..)
-        | ExprKind::Closure { .. }
-        | ExprKind::Dyn { .. }
-        | ExprKind::Binary(..)
-        | ExprKind::Resume(..)
-        | ExprKind::Cancel(_)
-        | ExprKind::Abort(_)
-        | ExprKind::Par { .. }
-        | ExprKind::Return(_)
-        | ExprKind::Break(..)
-        | ExprKind::Continue(_)
-        | ExprKind::IntLit(..)
-        | ExprKind::FloatLit(..)
-        | ExprKind::Char(_)
-        | ExprKind::Hole(..)
-        | ExprKind::Uninit
-        | ExprKind::Const(..)
-        | ExprKind::WithCanon { .. }
-        | ExprKind::FieldLoop { .. }
-        | ExprKind::ReflectField(..)
-        | ExprKind::Reflect(_)
-        | ExprKind::ReflectLit { .. } => None,
-    }
-}
-
-/// The local a place is rooted at: `x`, `x.f`, `*x`, `(*x).f`; none for a temporary's.
-fn place_root(place: &Expr) -> Option<&Expr> {
-    match &place.kind {
-        ExprKind::Var(_) => Some(place),
-        ExprKind::Field(b, _) | ExprKind::ReflectField(b, _) | ExprKind::Deref(b, _) => {
-            place_root(b)
-        }
-        _ => None,
-    }
-}
-
 /// Whether `e` is a `const` or a field path of one (`TABLE.xs`): a frozen value written out,
 /// whose rest needs no drop (W-Const clause 1).
 fn const_path(e: &Expr) -> bool {
@@ -477,24 +407,10 @@ fn const_path(e: &Expr) -> bool {
     }
 }
 
-/// The operand `kind` takes as a place, not as a value: a projection's or borrow's base. A
-/// borrowing `match` is not one: its scrutinee is a place expression (`*r`, `x.f`) whose own
-/// operand this finds, and a `&mut` local matched bare may write through the binders.
-fn place_operand(kind: &ExprKind) -> Option<&Expr> {
-    match kind {
-        ExprKind::Field(b, _)
-        | ExprKind::ReflectField(b, _)
-        | ExprKind::Deref(b, _)
-        | ExprKind::Borrow(_, b) => Some(b),
-        _ => None,
-    }
-}
-
-/// Where an operand a borrowed temporary may hold began: `evals` and the next `ExprId` then.
+/// Where an operand a borrowed temporary may hold began: `evals` then.
 #[derive(Clone, Copy)]
 pub(super) struct Before {
     evals: u32,
-    node: u32,
 }
 
 /// A statement being lowered (surface.md §5).
@@ -503,43 +419,6 @@ struct StmtFrame {
     start: u32,
     /// The `let`s of the temporaries `&e` of a non-place `e` bound before it.
     pre: Vec<Stmt>,
-    /// Each `Var` lowered from a local's name in it, nested statements' included, in order.
-    reads: Vec<Read>,
-    /// The `ExprId`s of each temporary bound in evaluation order: its reads run before it.
-    hoisted: Vec<std::ops::Range<u32>>,
-}
-
-impl StmtFrame {
-    /// The first of `roots`, the locals an operand from `least` on writes, that the statement
-    /// read before it outside the temporaries bound before it.
-    fn read_before<'e>(&self, least: u32, roots: &[&'e Expr]) -> Option<&'e Expr> {
-        roots.iter().copied().find(|root| {
-            let Ok(i) = self.reads.binary_search_by_key(&root.id.local, |r| r.node) else {
-                return false;
-            };
-            let binder = &self.reads[i].binder;
-            (self.reads.iter().take_while(|r| r.node < least)).any(|r| {
-                !r.assigned
-                    && r.binder == *binder
-                    && !self.hoisted.iter().any(|h| h.contains(&r.node))
-            })
-        })
-    }
-}
-
-/// A `Var` lowered from a name of a local, by its `ExprId`, and that local.
-struct Read {
-    node: u32,
-    binder: Binder,
-    /// It is (in) an assignment's place, which runs after the assigned value: no read before it.
-    assigned: bool,
-}
-
-/// A local's identity: its binder, else (one lowering bound) its Core W name.
-#[derive(PartialEq)]
-enum Binder {
-    Decl(Span),
-    Undeclared(String),
 }
 
 /// What lowering recorded per expression for `finalize` to pick up, by `ExprId`.
@@ -659,6 +538,8 @@ pub struct BodyLowerer<'a> {
     /// The element borrow an exclusive place `v[i].f` bound (`v[i]`'s span, the `__bN`, its
     /// type), which the read of a compound assignment's place reuses.
     place_elem: Option<(Span, String, ITy)>,
+    /// The type each generated `let`, by its name, expects of its value.
+    let_types: HashMap<String, ITy>,
     /// Per statement being lowered, innermost last (surface.md §5).
     temps: Vec<StmtFrame>,
     /// Non-literal expressions lowered so far: a temporary is bound before its statement only
@@ -767,6 +648,7 @@ impl<'a> BodyLowerer<'a> {
             recv_probe: None,
             seen: HashMap::new(),
             place_elem: None,
+            let_types: HashMap::new(),
             temps: Vec::new(),
             evals: 0,
             expr_itys: Vec::new(),
@@ -1011,16 +893,20 @@ impl<'a> BodyLowerer<'a> {
     /// fresh one when an enclosing capability still resolvable here is passed as `name`, which the
     /// new binder would shadow in Core W (decision 5190).
     fn unshadowed_cap(&mut self, name: &str) -> String {
-        let passed_as = |c: &CapEntry| matches!(&c.arg_kind, CapArgKind::Name(n) if n == name);
-        if self.caps.iter_live().any(passed_as) {
+        if self.caps.passed_as(name).is_some() {
             self.fresh_h(name)
         } else {
             name.to_string()
         }
     }
 
+    /// Whether the enclosing capability Core W passes as `name` serves the region it names.
+    fn names_own_region(&self, name: &str) -> bool {
+        (self.caps.passed_as(name)).is_some_and(|c| c.region.as_deref() == Some(name))
+    }
+
     fn mk(&mut self, kind: ExprKind, span: Span, ty: ITy) -> Expr {
-        if orders_temporaries(&kind) {
+        if orders_temporaries(&kind) && !self.builds_variant(&kind) {
             self.evals += 1;
         }
         let id = ExprId {
@@ -1092,9 +978,11 @@ impl<'a> BodyLowerer<'a> {
     fn lower_written_ty_in(&mut self, t: &ast::Ty, binder: Option<&str>) -> Ty {
         let locals = &self.locals;
         let value = |n: &str| local_core_name(locals, n);
+        let region = |n: &str| region_core_name(locals, &self.caps, n);
         let sc = TyScope::new(&self.tparams)
             .with_self(self.self_ty.as_ref())
-            .with_values(&value);
+            .with_values(&value)
+            .with_regions(&region);
         let sc = match binder {
             Some(b) => sc.elided_in(b),
             None => sc.in_region(self.caps.ambient_region()),
@@ -1280,7 +1168,8 @@ impl<'a> BodyLowerer<'a> {
     }
 
     /// Binds parameter `name` as `bind_param` does, unjudged when its list binds the name
-    /// twice (`twice`), which W-Name reports: Rust's liveness skips a duplicate binding.
+    /// twice (`twice`), which W-Name reports: Rust's liveness skips a duplicate binding. `_`
+    /// binds nothing, so each of several is a Core W parameter of its own.
     pub fn bind_listed_param(
         &mut self,
         twice: &[&str],
@@ -1288,6 +1177,12 @@ impl<'a> BodyLowerer<'a> {
         at: Option<Span>,
         ty: ITy,
     ) -> String {
+        if name == "_" && twice.contains(&name) {
+            self.next_b += 1;
+            let core = format!("__b{}", self.next_b);
+            self.bind_local_as(name, at, ty, core.clone());
+            return core;
+        }
         match twice.contains(&name) {
             true => self.unjudged(|s| s.bind_param(name, at, ty)),
             false => self.bind_param(name, at, ty),
@@ -1317,13 +1212,21 @@ impl<'a> BodyLowerer<'a> {
         self.env.nav.record_use(at, target);
     }
 
-    /// The capabilities a call writes in its `[…]`, each a use of its binder.
-    fn use_cap_args(&mut self, caps: &[CapArg]) {
-        for c in caps {
-            if let CapArgKind::Name(n) = &c.kind {
-                self.use_cap(n, c.span);
+    /// The capability `c` that a call, a `with`, a `new` or a `destroy` writes in its `[…]`, as
+    /// Core W passes it (`unshadowed_cap`); a use of its binder.
+    fn written_cap(&mut self, c: &CapArg) -> CapArg {
+        let mut c = c.clone();
+        if let CapArgKind::Name(n) = &c.kind {
+            self.use_cap(n, c.span);
+            if let Some(entry) = self.caps.lookup_by_name(n) {
+                c.kind = entry.arg_kind.clone();
             }
         }
+        c
+    }
+
+    fn written_caps(&mut self, caps: Option<&[CapArg]>) -> Option<Vec<CapArg>> {
+        Some(caps?.iter().map(|c| self.written_cap(c)).collect())
     }
 
     /// The local `id` names; the use is recorded against its binder.
@@ -1439,7 +1342,7 @@ impl<'a> BodyLowerer<'a> {
                 let wity = ITy::from_ty(&wt);
                 (Some(wt), Some(wity), t.span)
             }
-            None => (None, None, Span::default()),
+            None => (None, self.let_types.remove(&name.name), Span::default()),
         };
         self.push_stmt();
         let before = self.before();
@@ -1558,54 +1461,17 @@ impl<'a> BodyLowerer<'a> {
         self.temps.push(StmtFrame {
             start: self.evals,
             pre: Vec::new(),
-            reads: Vec::new(),
-            hoisted: Vec::new(),
         });
     }
 
-    /// Ends the innermost statement: the `let`s of its temporaries. Its reads are the enclosing
-    /// statement's too, as it runs where it stands there.
+    /// Ends the innermost statement: the `let`s of its temporaries.
     fn pop_stmt(&mut self) -> Vec<Stmt> {
-        let frame = self.temps.pop().expect("temps frame");
-        if let Some(outer) = self.temps.last_mut() {
-            outer.reads.extend(frame.reads);
-        }
-        frame.pre
-    }
-
-    /// Records `var`, the `Var` lowered from a name of the local bound at `at`, as a read.
-    fn record_read(&mut self, var: &Expr, at: Option<Span>) {
-        let (Some(frame), ExprKind::Var(core)) = (self.temps.last_mut(), &var.kind) else {
-            return;
-        };
-        let binder = at.map_or_else(|| Binder::Undeclared(core.clone()), Binder::Decl);
-        frame.reads.push(Read {
-            node: var.id.local,
-            binder,
-            assigned: false,
-        });
-    }
-
-    /// How many reads the innermost statement has recorded, for `assigned_since`.
-    fn reads_mark(&self) -> usize {
-        self.temps.last().map_or(0, |f| f.reads.len())
-    }
-
-    /// Marks the reads recorded since `mark` as an assignment's place, evaluated after its value.
-    fn assigned_since(&mut self, mark: usize) {
-        if let Some(frame) = self.temps.last_mut() {
-            for r in &mut frame.reads[mark..] {
-                r.assigned = true;
-            }
-        }
+        self.temps.pop().expect("temps frame").pre
     }
 
     /// Where the operand about to be lowered begins, for `hoist_borrowed_temp`.
     fn before(&self) -> Before {
-        Before {
-            evals: self.evals,
-            node: self.nodes.exprs,
-        }
+        Before { evals: self.evals }
     }
 
     /// Lowers `e`, evaluated zero or more times apart from its statement (a `while` condition,
@@ -1690,7 +1556,6 @@ impl<'a> BodyLowerer<'a> {
         self.push_stmt();
         let (_, ty) = self.lower_place_or_expr(e);
         let out = f(self, &ty);
-        // Not `pop_stmt`: the reads are undone with the rest.
         self.temps.pop();
         self.rollback(m);
         out
@@ -2013,16 +1878,19 @@ impl<'a> BodyLowerer<'a> {
                 caps,
                 args,
                 body,
-            } => self.lower_with(
-                binder.as_ref(),
-                target,
-                targs.as_deref(),
-                caps.as_deref(),
-                args.as_deref(),
-                body,
-                span,
-                expected,
-            ),
+            } => {
+                let caps = self.written_caps(caps.as_deref());
+                self.lower_with(
+                    binder.as_ref(),
+                    target,
+                    targs.as_deref(),
+                    caps.as_deref(),
+                    args.as_deref(),
+                    body,
+                    span,
+                    expected,
+                )
+            }
             // A closure literal where a `Box<dyn …>` is expected is boxed (surface.md §5).
             ast::ExprKind::Closure { .. }
                 if matches!(
@@ -2094,20 +1962,26 @@ impl<'a> BodyLowerer<'a> {
                 path,
                 targs,
                 init,
-            } => self.lower_new(cap.as_ref(), path, targs.as_deref(), init, span, expected),
+            } => {
+                let cap = cap.as_ref().map(|c| self.written_cap(c));
+                self.lower_new(cap.as_ref(), path, targs.as_deref(), init, span, expected)
+            }
             ast::ExprKind::Call {
                 callee,
                 targs,
                 caps,
                 args,
-            } => self.lower_call(
-                callee,
-                targs.as_deref(),
-                caps.as_deref(),
-                args,
-                span,
-                expected,
-            ),
+            } => {
+                let caps = self.written_caps(caps.as_deref());
+                self.lower_call(
+                    callee,
+                    targs.as_deref(),
+                    caps.as_deref(),
+                    args,
+                    span,
+                    expected,
+                )
+            }
             ast::ExprKind::MethodCall {
                 recv,
                 method,
@@ -2137,7 +2011,7 @@ impl<'a> BodyLowerer<'a> {
             ast::ExprKind::Destroy { caps, var } => {
                 let vname = self.var_name(var);
                 self.caps.mark_moved(&vname);
-                let core_caps = caps.clone();
+                let core_caps = self.written_caps(caps.as_deref());
                 self.typed(
                     ExprKind::Destroy {
                         caps: core_caps,
@@ -2193,6 +2067,9 @@ impl<'a> BodyLowerer<'a> {
                     self.err(SRule::Type, n.span, "`par` width type is unknown; annotate");
                 }
                 let index_ty = self.infer.shallow_resolve(&width_ty).clone();
+                self.use_cap(&cap.name, cap.span);
+                let core_cap = (self.caps.lookup_by_name(&cap.name))
+                    .map_or_else(|| cap.name.clone(), |c| c.arg_kind.to_string());
                 self.push_scope();
                 let var_core = self.bind_local(&var.name, Some(var.span), index_ty);
                 let (b, b_ty) = self.lower_block_in_current_scope(body, Some(&ITy::Unit));
@@ -2200,7 +2077,7 @@ impl<'a> BodyLowerer<'a> {
                 self.pop_scope();
                 self.typed(
                     ExprKind::Par {
-                        cap: cap.name.clone(),
+                        cap: core_cap,
                         cap_span: cap.span,
                         var: var_core,
                         n: Box::new(width),
@@ -2212,12 +2089,17 @@ impl<'a> BodyLowerer<'a> {
             }
             ast::ExprKind::Return(val) => {
                 let ret_ty = self.ret_ty.clone();
-                let core_val = self.lower_exit_value(val.as_deref(), Some(&ret_ty));
+                let (core_val, _) = self.lower_exit_value(val.as_deref(), Some(&ret_ty));
                 self.typed(ExprKind::Return(core_val), span, ITy::Never)
             }
             ast::ExprKind::Break(label, val) => {
                 let target = (self.exited_loop(label.as_ref())).map(|li| li.break_ty.clone());
-                let core_val = self.lower_exit_value(val.as_deref(), target.as_ref());
+                let (core_val, ty) = self.lower_exit_value(val.as_deref(), target.as_ref());
+                if !matches!(self.infer.shallow_resolve(&ty), ITy::Never)
+                    && let Some(li) = self.exited_loop(label.as_ref())
+                {
+                    li.broken = true;
+                }
                 self.typed(
                     ExprKind::Break(label.as_ref().map(|l| l.name.clone()), core_val),
                     span,
@@ -2332,16 +2214,26 @@ impl<'a> BodyLowerer<'a> {
 
     /// The operand of a borrow or of a deref, or a new owner an owned struct's literal takes
     /// (core.md R-Home clause 20), `e` the last thing lowered, begun at `before`: a non-place
-    /// is bound to a temporary before the statement when nothing of the statement was lowered
+    /// is bound to a temporary before the statement when no code of the statement was lowered
     /// before it, or when it evaluates nothing itself (surface.md §5), else left as is for Core
-    /// W to judge. One that writes a local the statement read before it is `S-Type`: bound
-    /// first, the write would run before the read.
+    /// W to judge. The operands written before it are bound ahead of it where the program could
+    /// tell, once the body is whole (`drops::order`).
     fn hoist_borrowed_temp(&mut self, before: Before, e: Expr, ty: &ITy, span: Span) -> Expr {
-        // A field of a temporary stays W-Type (R-project-temporary-borrow): binding
-        // the projection would drop the rest of the temporary at the `let`. A `const`'s rest
-        // needs no drop (W-Const clause 1), so a field of one is bound (`&TABLE.xs`).
-        if self.is_local_place(&e) || (matches!(e.kind, ExprKind::Field(..)) && !const_path(&e)) {
+        if self.is_local_place(&e) {
             return e;
+        }
+        // Of a field of a temporary the whole temporary is bound, and the field is a place of
+        // it: binding the projection would drop the rest of it at the `let`. A `const`'s rest
+        // needs no drop (W-Const clause 1), so a field of one is bound itself (`&TABLE.xs`).
+        if !const_path(&e)
+            && let ExprKind::Field(base, field) = e.kind
+        {
+            let (base_ty, base_span) = (self.ity(base.id).clone(), base.span);
+            let base = self.hoist_borrowed_temp(before, *base, &base_ty, base_span);
+            return Expr {
+                kind: ExprKind::Field(Box::new(base), field),
+                ..e
+            };
         }
         let Some(frame) = self.temps.last() else {
             return e;
@@ -2350,24 +2242,6 @@ impl<'a> BodyLowerer<'a> {
         let first = frame.start >= before.evals;
         if !first && !self.evaluates_nothing(&e) {
             return e;
-        }
-        let mut least = before.node;
-        if first {
-            let mut roots = Vec::new();
-            self.scan_writes(Child::Expr(&e), &mut least, &mut roots);
-            if let Some(ExprKind::Var(x)) = frame.read_before(least, &roots).map(|r| &r.kind) {
-                let what = match e.kind {
-                    ExprKind::Call { .. } | ExprKind::Perform { .. } => "call",
-                    _ => "expression",
-                };
-                let x = self.shown_local(x);
-                let msg = format!(
-                    "this {what} writes `{x}`, which the statement read before it; bind the {what} with `let` first"
-                );
-                self.err(SRule::Type, e.span, msg);
-                // An error node, so an operand around `e` reports no second write.
-                return self.error_node(e.span).0;
-            }
         }
         self.next_b += 1;
         let name = format!("__b{}", self.next_b);
@@ -2381,7 +2255,6 @@ impl<'a> BodyLowerer<'a> {
         // Only a temporary in evaluation order lets the next one follow it.
         if first {
             frame.start = self.evals;
-            frame.hoisted.push(least..var.id.local);
         }
         frame.pre.push(Stmt::Let {
             name,
@@ -2393,38 +2266,11 @@ impl<'a> BodyLowerer<'a> {
         var
     }
 
-    /// Lowers `least` to the least `ExprId` under `node` and collects the root local of each
-    /// place it writes (`written_place`) and each `&mut` local it uses as a value, which
-    /// reborrows the local's target for whatever takes it.
-    fn scan_writes<'e>(&self, node: Child<'e>, least: &mut u32, roots: &mut Vec<&'e Expr>) {
-        let place = match node {
-            Child::Expr(e) => {
-                *least = (*least).min(e.id.local);
-                if let Some(root) = written_place(&e.kind).and_then(place_root) {
-                    roots.push(root);
-                }
-                place_operand(&e.kind)
-            }
-            Child::Block(_) => None,
-        };
-        node.children(|c| {
-            if let Child::Expr(v) = c
-                && matches!(v.kind, ExprKind::Var(_))
-                && !place.is_some_and(|p| std::ptr::eq(p, v))
-                && let ITy::Borrow(Mutability::Mut, ..) = self.infer.shallow_resolve(self.ity(v.id))
-            {
-                roots.push(v);
-            }
-            self.scan_writes(c, least, roots);
-        });
-    }
-
-    /// Local `core` as the program names it.
-    fn shown_local<'n>(&'n self, core: &'n str) -> &'n str {
-        if core == SELF_PARAM {
-            return "self";
-        }
-        self.env.records.shown_local(core)
+    /// Whether `kind` is a variant built from its payload: written as a call, it runs no code
+    /// but its operands'.
+    fn builds_variant(&self, kind: &ExprKind) -> bool {
+        matches!(kind, ExprKind::Call { callee, caps, .. }
+            if caps.is_empty() && self.env.decls.is_variant(callee))
     }
 
     /// Whether `e` is a literal, a negative constant (`sub_proved(0, 1)` of `-1`, which the
@@ -2442,8 +2288,8 @@ impl<'a> BodyLowerer<'a> {
             || matches!(&e.kind, ExprKind::Var(n) if self.env.decls.is_variant(n))
             || matches!(&e.kind, ExprKind::ArrayLit(es) if es.iter().all(|x| self.evaluates_nothing(x)))
             || matches!(&e.kind, ExprKind::StructLit(_, _, fs) if fs.iter().all(|f| self.evaluates_nothing(&f.value)))
-            || matches!(&e.kind, ExprKind::Call { callee, caps, args, .. }
-                if (constant(callee) || self.env.decls.is_variant(callee) && caps.is_empty())
+            || matches!(&e.kind, ExprKind::Call { callee, args, .. }
+                if (constant(callee) || self.builds_variant(&e.kind))
                     && args.iter().all(|x| self.evaluates_nothing(x)))
     }
 
@@ -2636,9 +2482,9 @@ impl<'a> BodyLowerer<'a> {
         Some(self.typed(deref, elem.span, deref_ty))
     }
 
-    /// Binds value `e`, the first thing its statement evaluates (from `before`), to a temporary
+    /// Binds value `e`, the first thing its statement evaluates, to a temporary
     /// before the statement, in evaluation order.
-    fn bind_value_temp(&mut self, before: Before, e: Expr, ty: &ITy, span: Span) -> Expr {
+    fn bind_value_temp(&mut self, e: Expr, ty: &ITy, span: Span) -> Expr {
         self.next_b += 1;
         let name = format!("__b{}", self.next_b);
         self.made.push(Made::Temp {
@@ -2648,7 +2494,6 @@ impl<'a> BodyLowerer<'a> {
         let var = self.mk(ExprKind::Var(name.clone()), span, ty.clone());
         let frame = self.temps.last_mut().expect("temps frame");
         frame.start = self.evals;
-        frame.hoisted.push(before.node..var.id.local);
         frame.pre.push(Stmt::Let {
             name,
             ty: None,
@@ -2684,10 +2529,11 @@ impl<'a> BodyLowerer<'a> {
         }
         let element =
             !std::ptr::eq(fields, place) && matches!(fields.kind, ast::ExprKind::Index { .. });
-        let reads = self.reads_mark();
         if let Some(bin_op) = compound_op(op) {
+            if !element && !views::read_again(place) {
+                return self.lower_compound_once(op, bin_op, place, value, span, expected);
+            }
             let (place_expr, place_ty) = self.lower_place(place, PlaceUse::Assign, None);
-            self.assigned_since(reads);
             let (rhs_expr, _) = self.lower_binary(bin_op, place, value, span, Some(&place_ty));
             self.place_elem = None;
             let assign = ExprKind::Assign(Box::new(place_expr), Box::new(rhs_expr));
@@ -2700,11 +2546,9 @@ impl<'a> BodyLowerer<'a> {
         let before = self.before();
         if element && self.temps.last().is_some_and(|f| f.start >= before.evals) {
             let (val_expr, val_ty) = self.lower_expr(value, None);
-            let val = self.bind_value_temp(before, val_expr, &val_ty, value.span);
-            let reads = self.reads_mark();
+            let val = self.bind_value_temp(val_expr, &val_ty, value.span);
             let (place_expr, place_ty) = self.lower_place(place, PlaceUse::Assign, None);
             self.place_elem = None;
-            self.assigned_since(reads);
             self.infer.unify(&place_ty, &val_ty);
             let assign = ExprKind::Assign(Box::new(place_expr), Box::new(val));
             return self.typed(assign, span, ITy::Unit);
@@ -2748,7 +2592,6 @@ impl<'a> BodyLowerer<'a> {
                 lowered
             }
         };
-        self.assigned_since(reads);
         let (val_expr, val_ty) = self.lower_expr(value, Some(&place_ty));
         self.infer.unify(&place_ty, &val_ty);
         if let ExprKind::Var(x) = &place_expr.kind {
@@ -2759,6 +2602,53 @@ impl<'a> BodyLowerer<'a> {
             span,
             ITy::Unit,
         )
+    }
+
+    /// `place op= value` whose place holds a call, `*at(&mut v, i) += x`: the value is bound,
+    /// then the place lowered, what its calls yield in temporaries, and read again as the path
+    /// that leaves (`place_ast`), so each call runs once.
+    fn lower_compound_once(
+        &mut self,
+        op: ast::AssignOp,
+        bin_op: ast::BinOp,
+        place: &ast::Expr,
+        value: &ast::Expr,
+        span: Span,
+        expected: Option<&ITy>,
+    ) -> (Expr, ITy) {
+        // Inside another expression it is a statement of its own.
+        if (self.temps.last()).is_none_or(|f| f.start < self.evals) {
+            let kind = ast::ExprKind::Assign {
+                op,
+                place: Box::new(place.clone()),
+                value: Box::new(value.clone()),
+            };
+            let block = ast::Block {
+                stmts: Vec::new(),
+                tail: Some(Box::new(ast::Expr { kind, span })),
+                span,
+                end: span,
+            };
+            let kind = ast::ExprKind::Block(block);
+            return self.lower_expr(&ast::Expr { kind, span }, expected);
+        }
+        let (val_expr, val_ty) = self.lower_expr(value, None);
+        let val = self.bind_value_temp(val_expr, &val_ty, value.span);
+        let (place_expr, place_ty) = self.lower_place(place, PlaceUse::Assign, None);
+        self.place_elem = None;
+        self.push_scope();
+        let val = self.place_ast(&val, value.span).expect("a temporary");
+        let rhs = match self.place_ast(&place_expr, place.span) {
+            Some(again) => {
+                self.lower_binary(bin_op, &again, &val, span, Some(&place_ty))
+                    .0
+            }
+            // No place: Core W says so of the assignment.
+            None => self.error_node(span).0,
+        };
+        self.pop_scope();
+        let assign = ExprKind::Assign(Box::new(place_expr), Box::new(rhs));
+        self.typed(assign, span, ITy::Unit)
     }
 
     /// The type `expected` resolves to, or a fresh variable when there is none or it is `!`/`Error`.

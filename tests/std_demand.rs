@@ -22,7 +22,7 @@ use weir::check::UnitName;
 use weir::package::FsLoader;
 use weir::print::item_text;
 use weir::surface::{LoadOptions, Partial, StdLoad};
-use weir::syntax::{ItemRef, Program};
+use weir::syntax::{ItemRef, Program, Ty};
 
 struct Load {
     name: String,
@@ -70,6 +70,7 @@ fn cut(load: &Load) -> Result<(usize, usize), String> {
             library: false,
             std,
             partial: Partial::Dropped,
+            blessing: false,
         };
         Analysis::load(&shown, &src, &FsLoader, opts)
     };
@@ -136,6 +137,8 @@ fn cut(load: &Load) -> Result<(usize, usize), String> {
     }
     // A kept trait keeps every `canon` of it: none is ever found by elimination, and the one a
     // `canon` use resolves to (S-Coherence: at most one applies) is the whole program's.
+    // But a `copy` type's `Clone`, no impl's, is in either program where its type is (surface.md
+    // §10), and the whole one holds more types.
     let kept_effects: HashSet<&str> = d.effects.iter().map(|e| e.name.as_str()).collect();
     // A kept effect is a trait effect, with the bound handler a `canon` installation of it is
     // checked as, exactly when it is one in the whole program (`Unreached::traits`).
@@ -146,7 +149,11 @@ fn cut(load: &Load) -> Result<(usize, usize), String> {
             .collect()
     };
     same(bounds(w), bounds(d), "trait effects")?;
-    let kept = |c: &&weir::syntax::CanonDecl| kept_effects.contains(c.effect.as_str());
+    let copied = |c: &weir::syntax::CanonDecl| {
+        c.handler == "CopyClone__std__clone" && matches!(c.effect_args[0].0, Ty::Named(..))
+    };
+    let kept =
+        |c: &&weir::syntax::CanonDecl| kept_effects.contains(c.effect.as_str()) && !copied(c);
     for c in w.canons.iter().filter(kept) {
         let k = key(ItemRef::Canon(c));
         if !demand_names.contains(&k) {

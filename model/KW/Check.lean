@@ -2278,6 +2278,9 @@ structure Flow where
   dead : Bool := false
   /-- Per local holding continuations, its owner; a local not here is foreign (R-Escape). -/
   owners : List (Nat × Owner) := []
+  /-- The locals a join left unowned that one of its paths still owned (`Flow::maybe`), kept for a
+  field drop glue stores to again. -/
+  maybe : List Nat := []
   deriving Inhabited
 
 def Flow.get (f : Flow) (i : Nat) : Bool := f.owned.getD i false
@@ -3451,6 +3454,33 @@ end needs a `Spawn`, outside the fragment). -/
 def runsAtExit (h : HandlerDecl) : Bool :=
   h.clauses.any fun cl => !(nonTailResumes true cl.body).isEmpty || !(nonTailCancels true cl.body).isEmpty
 
+mutual
+/-- A `resume` or `cancel` of `e` runs inside a guard, a `with` or an activation, whose code runs
+where an abort or an exit unwinds it (`drives_covered`). -/
+def drivesCovered : Expr → Bool
+  | .onAbort _ a b => drives a || drivesCovered b
+  | .with_ _ _ _ _ as b => drives b || drivesCoveredList as
+  | .activate _ _ b => drives b
+  | .resume _ _ v => drivesCovered v
+  | .let_ _ _ _ e b | .seq _ e b | .bin _ _ e b | .genSet _ _ e b => drivesCovered e || drivesCovered b
+  | .if_ _ c a b => drivesCovered c || drivesCovered a || drivesCovered b
+  | .match_ _ _ x _ bs => drivesCovered x || drivesCoveredList bs
+  | .assign _ _ e | .abort _ e | .event _ e | .project _ e _ | .new _ _ e | .allocRef _ _ _ e
+  | .genNew _ _ e | .genGet _ _ e | .genFree _ _ _ e | .genLive _ _ e => drivesCovered e
+  | .call _ _ _ _ as | .perform _ _ _ as | .variant _ _ _ as | .fieldLit _ _ _ as => drivesCoveredList as
+  | _ => false
+def drivesCoveredList : List Expr → Bool
+  | [] => false
+  | e :: es => drivesCovered e || drivesCoveredList es
+/-- `e` resumes or cancels, anywhere. -/
+def drives (e : Expr) : Bool := !(nonTailResumes false e).isEmpty || !(nonTailCancels false e).isEmpty
+end
+
+/-- Code of `h` runs where an abort leaves its `with` (`unwinds_code`): `finally`, or what covers a
+clause's `resume` or `cancel`. The rest of the clause does not: the unwind skips it. -/
+def runsAtUnwind (h : HandlerDecl) : Bool :=
+  h.finBody.isSome || h.clauses.any fun cl => drivesCovered cl.body
+
 /-- R-FrameAlloc clause 8 at a `with` of `h` (instance `uid`, level `lv`): its body's cleanup
 may suspend on the instance (`e.cleanupOn`) while a clause's non-tail `cancel` unwinds it. -/
 def frameAllocCancelBad (h : HandlerDecl) (e : Eff) (uid : Nat) (lv : Int) : Bool :=
@@ -3487,8 +3517,9 @@ structure St where
   /-- The (kind, line) points `release` and `enterBackings` visited (`walkVisits`). -/
   visits : List (String × Nat) := []
   /-- The abort paths stopped at a `with` of this unit they cross, by its level, each on the state
-  the guards inside it leave (`Flow::unwinding`): that `with`'s exit runs `finally` on each. -/
-  crossing : List (Int × Flow) := []
+  the guards inside it leave (`Flow::unwinding`), and its abort point's line: that `with`'s exit
+  runs `finally` on each. -/
+  crossing : List (Int × Flow × Nat) := []
 
 abbrev M := StateM St
 
@@ -3750,7 +3781,8 @@ def mergePaths (a b : Flow) (line : Nat) : M Flow := do
   let bStores := b.stores.filter fun (h, o, _) => !a.stores.any fun (h', o', _) => h == h' && o == o'
   -- A missing owner is foreign, which joins to foreign.
   let owners := a.owners.filterMap fun (id, o) => (b.owners.lookup id).map fun q => (id, o.join q)
-  let mut out : Flow := { stores := a.stores ++ bStores, owners }
+  let maybe := uniq (a.maybe ++ b.maybe ++ (List.range n).filter fun id => a.get id != b.get id)
+  let mut out : Flow := { stores := a.stores ++ bStores, owners, maybe }
   let c ← getCtx
   for id in List.range n do
     let (x, y) := (a.get id, b.get id)
@@ -3971,11 +4003,11 @@ theorem unwindRelease_free {p : Program} (h : usesMut p = false) (t state line) 
 
 /-- An abort to level `t` stops at each `with` of this unit it crosses (`unwind_on`'s `stop`),
 whose exit runs `finally` on the path there (`crossFinally`): the state the guards inside that
-`with` leave (`unwind` to its level, its reports kept only, `probe`). -/
-def recordCrossing (blk : Expr → M Info) (t : Int) : M Unit := do
+`with` leave (`unwind` to its level, its reports kept only, `probe`), with the abort's `line`. -/
+def recordCrossing (blk : Expr → M Info) (t : Int) (line : Nat) : M Unit := do
   for w in (← getCtx).withs.filter (· > t) do
     if let .ok (st, _) ← probe (unwind blk w) then
-      modify fun s => { s with crossing := s.crossing ++ [(w, st)] }
+      modify fun s => { s with crossing := s.crossing ++ [(w, st, line)] }
 
 /-- R-Edge for A edges at one point: each abort is a path (`unwind`), and what it ends still owed,
 judged where it ends it after the guards it crossed by then ran, is reported here; each abort to
@@ -3992,7 +4024,7 @@ def edgeCheck (blk : Expr → M Info) (here : Eff) (site : String) (line : Nat) 
     let lands := (← getCtx).guardLands
     modifyCtx fun c => { c with guardLands := c.withs.contains t }
     let unwound ← unwind blk t
-    recordCrossing blk t
+    recordCrossing blk t line
     modifyCtx fun c => { c with guardLands := lands }
     match unwound with
     | .error none => errBlamed "W-GuardMoved" line s!"{site}: guard" [abort]
@@ -4208,16 +4240,18 @@ def entryCheck (here : Eff) (args : List (List Nat)) (line : Nat) : M (List (Nat
 
 /-- The abort paths stopped at the `with` at level `w` (`recordCrossing`), at its exit
 (`unwind_past`): on each, `finally`, of effect `fin`, runs on the path's own state with nothing
-held (`leave_with`'s `exit`), its entry and its point reported only (`probe`, decision 3751). The
+held (`leave_with`'s `exit`), what instance `used`'s fields borrow still owned, asked at the abort
+(`state_lost`, `ended_state_loan`), its entry and its point reported only (`probe`, decision 3751). The
 paths stopped at the `with`s outside it stay, with those set aside before its body (`earlier`). -/
-def crossFinally (blk : Expr → M Info) (fin : Eff) (w : Int) (earlier : List (Int × Flow))
-    (line : Nat) : M Unit := do
+def crossFinally (blk : Expr → M Info) (fin : Eff) (used : Option CapInfo) (w : Int)
+    (earlier : List (Int × Flow × Nat)) (line : Nat) : M Unit := do
   let cross := (← get).crossing
   modify fun s => { s with crossing := cross.filter (·.1 != w) ++ earlier }
-  for (w', st) in cross do
+  for (w', st, at_) in cross do
     if w' == w then
       probe do
         modifyFlow fun _ => st
+        if let some ci := used then capUse ci at_
         let _ ← entryCheck fin [] line
         pointCheck blk fin "finally" line
 
@@ -9386,9 +9420,11 @@ def chkKind : Nat → Expr → M Info
         let c ← getCtx
         let refill := (c.selfFields.getD []).lookup f
         let wasOwned ← match refill with
-          | some id => owned id
+          | some id => pure ((← owned id) || (← getFlow).maybe.contains id)
           | none => pure true
-        if let some id := refill then setOwned id true
+        if let some id := refill then
+          setOwned id true
+          modifyFlow fun f => { f with maybe := f.maybe.filter (· != id) }
         let (pt, _) ← placeTy q l
         expectTy pt i.ty rhs.line
         if wasOwned && mustDestroy p pt then err "W-ExplicitDrop" l
@@ -9905,7 +9941,8 @@ def chkWith : Nat → Nat → String → String → List String → List Expr �
         errBlamed "R-OnAbort" ((fin.edgeSite ONLY_A).getD finLine) s!"`finally` of `{hn}` aborts"
           [fin.abortsWhy fun _ => true, crossing]
     -- Each abort crossing the `with` runs `finally` on its own path (`leave_with`).
-    crossFinally (chkBlock n) fin myLevel earlier line
+    let used := if runsAtUnwind h then some info else none
+    crossFinally (chkBlock n) fin used myLevel earlier line
     -- `finally` runs as cleanup on a crossing abort: what it suspends on, a `cancel` re-enters.
     let eff := (((handled.join aeff).joinHere fin).join { loans := loans, cleanupOn := if !handled.aborts.isEmpty || !esc'.aborts.isEmpty then fin.suspOn else [] }).joinHere esc'
     -- Under a quiet answer bound a clause may destroy the body's value at `R`, where the body
@@ -10495,7 +10532,10 @@ def chkFnInst (fuel : Nat) (f : FnDecl) (sigs : List CapSig) : M Summary := do
 non-copy field is a pseudo-local, moved like a local (W-Move, R-Linear), and a borrow of a path of
 `self` depends on its state and on what its fields borrow, received in `*self` (`receiveSelf`). A
 fieldless struct's glue has no field paths, so it binds none of these nodes; nothing could reach
-them but `&self`. -/
+them but `&self`. A field's glue runs after the body, so only a linear one is owed there (`owes`,
+R-With clause 12): the pseudo-local of another that holds no borrow says whether it is there and
+no more, at a type that is neither copied nor owed (its reads are typed by the struct,
+`placeTy`). -/
 def ownGlueFields (s : StructDecl) : M Unit := do
   if s.fields.isEmpty then return
   let p ← prog
@@ -10504,7 +10544,8 @@ def ownGlueFields (s : StructDecl) : M Unit := do
   for fd in s.fields do
     let t := CTy.of fd.ty
     if !isCopy p t then
-      fs := fs ++ [(fd.name, ← newLocal ⟨fd.name, .selfField, t, lvl, fd.line⟩ true [])]
+      let slot := if isLinear p t || carriesBorrow p t then t else .nil
+      fs := fs ++ [(fd.name, ← newLocal ⟨fd.name, .selfField, slot, lvl, fd.line⟩ true [])]
   let st ← newLocal ⟨"self", .selfState, .struct "self", OUTER, 0⟩ true []
   let d ← newLocal ⟨"self", .referent, .unit, OUTER, 0⟩ true []
   modifyCtx fun c => { c with selfFields := some fs, selfState := some st, selfDeps := some d }

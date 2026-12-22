@@ -1,0 +1,92 @@
+// surface-only A-clone-copy-type ✅ a type declared `copy` is `Clone` by the copy, with no impl written (decision 15874): a struct, an enum, a tuple struct, a view and std's own, a generic one where its type arguments are `copy`; under an `Option`, as a field a derive clones, at a handler's and a function's `T: Clone`; a written impl of a `copy` type is its `Clone` instead
+//~ OUTCOME value 127
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{Order};
+use std::string::{String};
+
+struct Row: copy {
+    n: u32,
+}
+
+enum Side: copy {
+    Left,
+    Right(Int),
+}
+
+struct Meters(Int): copy;
+
+struct View: copy {
+    b: &[u8],
+}
+
+struct Pair<A, B>: copy {
+    a: A,
+    b: B,
+}
+
+struct Line {
+    side: Side,
+    row: Option<Row>,
+    text: String,
+}
+
+impl Clone for Line = DeriveClone;
+
+struct Counted: copy {
+    copies: Int,
+}
+
+impl Clone for Counted {
+    fn clone(&self) -> Counted {
+        Counted { copies: self.copies +% 1 }
+    }
+}
+
+effect Dup {
+    fn dup() -> Int;
+}
+
+handler Keeps<T: Clone + copy>(x: T) for Dup with Alloc {
+    fn dup() {
+        let _x = self.x.clone();
+        1
+    }
+}
+
+fn twice<T: Clone>(x: &T) -> (T, T) with Alloc {
+    (x.clone(), x.clone())
+}
+
+fn bit(b: Bool, n: Int) -> Int {
+    if b { n } else { 0 }
+}
+
+fn main() -> Int with Alloc, Panic {
+    let rows: Buf<Option<Row>> = Buf::new();
+    rows.resize(3, Some(Row { n: 7 }));
+    let a = bit(rows[2].map(|r| r.n) == Some(7), 1);
+    let sides: Buf<Side> = Buf::new();
+    sides.resize(2, Side::Right(4));
+    let b = match sides.first().cloned() {
+        Some(Side::Right(n)) => bit(n == 4, 2),
+        _ => 0,
+    };
+    let (m, n) = twice(&Meters(5));
+    let c = bit(m.0 +% n.0 == 10, 4);
+    let v = View { b: b"abc" };
+    let p = Pair { a: v.clone(), b: Row { n: 2 } }.clone();
+    let d = bit(p.a.b.len() == 3 && p.b.n == 2, 8);
+    let line = Line { side: Side::Left, row: Some(Row { n: 1 }), text: String::from_str("x") };
+    let copy = line.clone();
+    let e = match (copy.side, copy.row) {
+        (Side::Left, Some(r)) => bit(r.n == 1 && copy.text.byte_len() == 1, 16),
+        _ => 0,
+    };
+    let orders: Buf<Order> = Buf::new();
+    orders.resize(1, Order::Less);
+    let f = bit(orders[0] == Order::Less, 32);
+    let made = with Keeps(Side::Left) { dup() };
+    let g = bit(Counted { copies: 0 }.clone().copies == made, 64);
+    a +% b +% c +% d +% e +% f +% g
+}

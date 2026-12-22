@@ -20,9 +20,9 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | § | monitor | reject cases with its `UNCHECKED` line (*monitored*) | of them inside Kernel W (*model-diffed*) | in the Lean machine | theorems the row cites, each found under model/KW |
 |---|---|---|---|---|---|
 | 8.1 | `region-liveness` | 137 | 44 | yes | none |
-| 8.2 | `object-liveness` | 266 | 83 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.2 | `object-liveness` | 277 | 84 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.3 | `linear` | 134 | 55 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
-| 8.4 | `explicit-drop` | 89 | 31 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.4 | `explicit-drop` | 91 | 32 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.5 | `resume` | 23 | 14 | yes | `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.6 | `cleanup-escape` | 45 | 20 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.7 | `terminal-return` | 13 | 6 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
@@ -36,14 +36,14 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | 8.17 | `generation` | 5 | 4 | yes | none |
 | 8.18 | `shape` | 85 | 48 | yes | `w4_sound` |
 | 8.19 | `fact` | 175 | 0 | no | none |
-| 8.20 | `raw` | 94 | 0 | no | none |
+| 8.20 | `raw` | 96 | 0 | no | none |
 | 8.21 | `lock-thread` | 4 | 0 | no | none |
 | 8.22 | `effect-row` | 204 | 0 | no | none |
 | 8.23 | `frozen-referent` | 442 | 192 | yes | `w4_sound` |
 | 8.24 | `noalias` | 65 | 7 | yes | `w4_sound` |
 | 8.25 | `region-identity` | 70 | 9 | no | none |
 
-Corpus: 7000 cases, 4362 of them reject cases; 2956 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1544 cases, 1010 of them reject cases, 750 with an `UNCHECKED violation` line; 342 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
+Corpus: 7025 cases, 4381 of them reject cases; 2971 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1546 cases, 1012 of them reject cases, 752 with an `UNCHECKED violation` line; 343 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
 
 <!-- guarantees.py: end generated block -->
 
@@ -76,7 +76,7 @@ One row per monitor of core.md §8 (8.0 is the checker's state and 8.15 a case b
 - **proved:** on W₂ by `theorem w2_sound` (`check₂`) and `theorem kw_check_sound` (`KW.check`); on W₂ ∪ W₃ by `theorem w3_sound` and `theorem kw_check_sound_W3` (`KW.check`); on W₄ by `theorem w4_sound` (`check₂` only). `CellReal`, `KTy` and `UTy` carry it (core.md §9, "The §8 invariants").
 - **model-diffed:** yes (table).
 - **monitored:** yes (table). The monitor never fires on a `Halt` (core.md §8.3).
-- **rules only:** a canonical consumer that receives a boxed linear value as its contents may `discard` it, so the box's `free` never runs; neither checker nor monitor sees that storage (core.md §8.3 `[GAP]`, A-onabort-boxed; "needs a decision").
+- **rules only:** none stated: §8.3's `[GAP]` on a boxed value's canonical consumer is closed (decision 15920).
 
 ### 8.4 explicit-drop
 
@@ -85,7 +85,7 @@ One row per monitor of core.md §8 (8.0 is the checker's state and 8.15 a case b
 - **proved:** as linear (core.md §9 pairs §8.3 and §8.4): `theorem w2_sound`, `theorem kw_check_sound` (`KW.check`, W₂), `theorem w3_sound`, `theorem kw_check_sound_W3` (`KW.check`, W₂ ∪ W₃), `theorem w4_sound` (`check₂`, W₄, where destroying a struct destroys its fields; glue on a struct with fields is outside it).
 - **model-diffed:** yes (table).
 - **monitored:** yes (table). At a frame exit the monitor tests the top object only (core.md §8.4 *Observes*).
-- **rules only:** the §8.3 canonical-consumer shape (core.md §8.4 `[GAP]`). Not kept out at all: an arena held in a struct, enum or array dropped whole is handed back to its backing by neither the interpreter nor native code, a leak (docs/roadmap.md "Known issues").
+- **rules only:** none stated: §8.4 has no `[GAP]`. Not kept out at all: an arena held in a struct, enum or array dropped whole is handed back to its backing by neither the interpreter nor native code, a leak (docs/roadmap.md "Known issues").
 
 ### 8.5 resume
 

@@ -22,6 +22,8 @@ use crate::syntax::{FileId, Kind, Span};
 /// (`lazy::trigger`). A name `n` reached also reaches `n_checked`, the function a view or a `Buf`
 /// call takes under `Panic` (`lower_slice_fn_call`).
 const SUGAR: &[(&str, &[&str])] = &[
+    // A `copy` type is `Clone` by `CopyClone`, with no impl to name it (`impls::copy_clones`).
+    ("Clone", &["Clone", "CopyClone"]),
     // Passing a buffer borrow as a slice can involve no indexing syntax at all.
     ("Buf", &["as_slice", "as_mut_slice"]),
     ("==", &["Eq", "eq"]),

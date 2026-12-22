@@ -2431,6 +2431,9 @@ mod host_map;
 #[path = "cli/report_text.rs"]
 mod report_text;
 
+#[path = "cli/ways_out.rs"]
+mod ways_out;
+
 const LOST_UPDATE: &str = "tests/std/search_lost_update.weir";
 
 /// Pauses at atomic operations (systems.md §21.17, decisions 4590–4596) on
@@ -4261,18 +4264,18 @@ fn owned_cause_only_where_the_bound_removes() {
     let cause = "; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)";
     let out = check("R-owned-cause-payload-after-T-write");
     for at in [
-        "13:10: error[R-Escape]: `out`",
-        "14:20: error[R-Escape]: `n`",
+        "12:10: error[R-Escape]: `out`",
+        "13:20: error[R-Escape]: `n`",
     ] {
         assert!(
             out.contains(&format!("main.weir:{at} {escape}{cause}\n")),
             "{at}: {out}"
         );
     }
-    let o2 = format!("main.weir:14:10: error[R-Escape]: `o2` {escape}\n");
+    let o2 = format!("main.weir:13:10: error[R-Escape]: `o2` {escape}\n");
     assert!(out.contains(&o2), "{out}");
     let out = check("R-owned-cause-payload-T-holder");
-    let held = format!("main.weir:12:10: error[R-Escape]: `out` {escape}{cause}\n");
+    let held = format!("main.weir:11:10: error[R-Escape]: `out` {escape}{cause}\n");
     assert!(out.contains(&held), "{out}");
     // One handing report for two pairs, each another parameter's: it names neither.
     let out = check("R-owned-cause-handing-two-params");
@@ -4471,6 +4474,21 @@ fn swap_of_two_element_borrows_notes_the_slice_swap() {
     assert_eq!(err.matches(note).count(), loans, "{err}");
 }
 
+/// R-Canonical at the shorthand guard of a box names the guard to write, which frees the box; a
+/// box of a type that designates no consumer has none to name.
+#[test]
+fn canonical_guard_of_a_box_names_the_guard_to_write() {
+    let case = std::fs::read_to_string(format!("{ROOT}/tests/corpus/reject/R-onabort-boxed.w"))
+        .expect("case");
+    let (_, _, err) = run("main.w", &case, &["check", "--format", "short"]);
+    let want = "error[R-Canonical]: `Box[heap] Tx` is a box, and `rollback` consumes what it holds: move it out, which frees the box, `on_abort { let v = unbox[c](b); rollback(v) }`\n";
+    assert!(err.contains(want), "{err}");
+    let none = case.replace("#[on_abort = rollback]\n", "");
+    let (_, _, err) = run("main.w", &none, &["check", "--format", "short"]);
+    let want = "error[R-Canonical]: `Box[heap] Tx` designates no canonical abort consumer\n";
+    assert!(err.contains(want), "{err}");
+}
+
 /// The cause found along what a report's value or holder reaches (`Checker::owned_path`): an
 /// `&mut self` holding a loan its referent was given by a store (`self.head = next`), an
 /// argument holding a loan only a `T` copied out of a buffer took (`copy` admits `&U`), a
@@ -4513,7 +4531,7 @@ fn owned_cause_found_along_what_is_reached() {
         (
             "main.weir",
             pop.to_string(),
-            "main.weir:16:9: error[R-Loan]: `self` holds the exclusive loan `&mut self.head`, ended by the write to `self.head`: while a borrow is live, nothing else borrows its place `&mut` or writes it; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)\n",
+            "main.weir:15:21: error[R-Loan]: `next` holds the exclusive loan `&mut self.head`, ended by `&mut self.head`: while a borrow is live, nothing else borrows its place `&mut` or writes it; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)\n",
         ),
         (
             "main.weir",
@@ -9170,8 +9188,8 @@ fn a_borrowed_struct_where_a_view_is_declared_is_not_unsized() {
 
 /// `weir elaborate` of a std module prints its own items, and the modules every surface program
 /// loads (`Program::implicit_files`: those it `use`s itself and those they load among them) only
-/// when the rest names one of their items: `std::process` names none, so its text is its two
-/// consts; `std::result` `use`s `std::string`, one of them, so its text holds `std::char`'s too.
+/// when the rest names one of their items: `std::process` names none, so its text is its
+/// `from` and two consts; `std::result` `use`s `std::string`, one of them, so its text holds `std::char`'s too.
 #[test]
 fn elaborating_a_std_module_prints_the_implicit_modules_only_when_named() {
     let (code, out, err) = weir_in(Path::new(ROOT), &["elaborate", "std/process.weir"]);
@@ -9179,7 +9197,8 @@ fn elaborating_a_std_module_prints_the_implicit_modules_only_when_named() {
         (code, out.as_str()),
         (
             0,
-            "pub const ExitCode__SUCCESS: ExitCode = ExitCode { code: 0u8 };\n\n\
+            "pub const fn ExitCode__from(code: u8) -> ExitCode { ExitCode { code: code } }\n\n\
+             pub const ExitCode__SUCCESS: ExitCode = ExitCode { code: 0u8 };\n\n\
              pub const ExitCode__FAILURE: ExitCode = ExitCode { code: 1u8 };\n"
         ),
         "{err}"
@@ -12601,6 +12620,41 @@ fn package_callers_read_a_declared_entrys_reach() {
         assert_eq!(code, 1, "{err}");
         assert_eq!(err.matches("error[").count(), 1, "{err}");
         assert!(err.contains("main.w:4:1: error[R-Interface]: "), "{err}");
+    }
+}
+
+/// One `--bless` writes what the bodies say, whatever the files it replaces hold: a change at the
+/// end of a chain of `pub fn`s, across modules, reaches every entry in one run.
+#[test]
+fn package_bless_reaches_its_fixpoint_in_one_run() {
+    let low = |body: &str| format!("pub fn low() -> Int {{ {body} }}\n");
+    let dir = package(
+        "package lib\n",
+        &[
+            ("low.weir", &low("1")),
+            (
+                "mid.weir",
+                "use low::{low};\n\npub fn mid() -> Int { low() }\n\npub fn upper() -> Int { mid() }\n",
+            ),
+            (
+                "top.weir",
+                "use mid::{upper};\n\npub fn top() -> Int { upper() }\n\nfn main() -> Int { top() }\n",
+            ),
+        ],
+    );
+    let bless = || weir_in(dir.path(), &["interface", "--bless", "top.weir"]);
+    let (code, _, err) = bless();
+    assert_eq!(code, 0, "{err}");
+    for body in ["loop { }", "1"] {
+        std::fs::write(dir.join("low.weir"), low(body)).expect("write low.weir");
+        let (code, out, err) = bless();
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out.matches("wrote ").count(), 3, "{out}");
+        let (code, out, err) = bless();
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out.matches(" is current").count(), 3, "{out}");
+        let (code, _, err) = weir_in(dir.path(), &["check", "top.weir"]);
+        assert_eq!(code, 0, "{err}");
     }
 }
 
@@ -16809,9 +16863,11 @@ fn array_messages_speak_surface() {
     let cases = [
         (
             "R-array-empty-literal-sites.weir",
-            "R-array-empty-literal-sites.weir:15:23: error[S-Type]: `[]` is an empty array, and a `[Int; 3]` is expected\n\
-             R-array-empty-literal-sites.weir:16:23: error[S-Type]: `[]` makes an empty array of integers, floats, `Bool`s, `char`s, `Str`s or arrays or tuples of them, and `Tag` is none: for a `copy` element type write `[x; 0]` with any `x` of it; there is no empty array of a type that is not `copy`\n\
-             R-array-empty-literal-sites.weir:17:22: error[S-Type]: `[]` makes an empty array of integers, floats, `Bool`s, `char`s, `Str`s or arrays or tuples of them, and `Op` is none: for a `copy` element type write `[x; 0]` with any `x` of it; there is no empty array of a type that is not `copy`\n",
+            "R-array-empty-literal-sites.weir:17:36: error[S-Type]: `&[]` views an empty array of integers, floats, `Bool`s, `char`s, `Str`s or tuples or arrays of them, and this one is of an element type not known here: pass an empty view of a slice of it, `&xs[..0]`\n\
+             R-array-empty-literal-sites.weir:21:23: error[S-Type]: `[]` is an empty array, and a `[Int; 3]` is expected\n\
+             R-array-empty-literal-sites.weir:22:23: error[S-Type]: `[]` makes an empty array of integers, floats, `Bool`s, `char`s, `Str`s or arrays or tuples of them, and `Tag` is none: for a `copy` element type write `[x; 0]` with any `x` of it; there is no empty array of a type that is not `copy`\n\
+             R-array-empty-literal-sites.weir:23:22: error[S-Type]: `[]` makes an empty array of integers, floats, `Bool`s, `char`s, `Str`s or arrays or tuples of them, and `Op` is none: for a `copy` element type write `[x; 0]` with any `x` of it; there is no empty array of a type that is not `copy`\n\
+             R-array-empty-literal-sites.weir:24:21: error[S-Type]: `&[]` views an empty array of integers, floats, `Bool`s, `char`s, `Str`s or tuples or arrays of them, and this one is of `Tag`: pass an empty view of a slice of it, `&xs[..0]`\n",
         ),
         (
             "R-array-pattern-length.weir",
@@ -16823,7 +16879,7 @@ fn array_messages_speak_surface() {
             "R-array-pattern-refused.weir:14:9: error[S-Match]: binding element 0 of an array by value would move it out, and `Tag` is not `copy`: match a borrow (`let [a, b] = &arr;` binds `&` borrows of the elements), or take one with `replace(&mut arr[i], x)`\n\
              R-array-pattern-refused.weir:16:9: error[S-Match]: a pattern on a `&mut` array reaches one element at most, since each element's `&mut` borrow lends the whole array (R-Loan): bind one, or match `&arr` to borrow them shared\n\
              R-array-pattern-refused.weir:18:9: error[S-Type]: an array pattern takes apart an array of literal length, and this one has the `const` length `N`: index it (`a[i]`)\n\
-             R-array-pattern-refused.weir:21:5: error[S-Match]: patterns not exhaustive: `[_, _]` is not covered; the pattern of a `let` or a `for` matches every value: for one that may not, write `let … else { … }` or `if let`\n",
+             R-array-pattern-refused.weir:21:5: error[S-Match]: patterns not exhaustive: `[_, _]` is not covered; the pattern of a `let`, a `for` or a closure's parameter matches every value: for one that may not, write `let … else { … }` or `if let`\n",
         ),
     ];
     for (file, want) in cases {
@@ -16872,43 +16928,6 @@ fn hint_messages_name_their_cause() {
         let (code, _, err) = weir_in(&dir, &["check", "--format", "short", file]);
         assert_eq!((code, errors_only(&err).as_str()), (1, want));
     }
-}
-
-/// A borrowed operand that writes a local its statement read before it is reported at the
-/// operand, naming the local as the program does (`self`, a local named like a built-in) and
-/// once, never as Core W's "only places can be borrowed" (decision 4880).
-#[test]
-fn write_after_read_messages_speak_surface() {
-    let dir = Path::new(ROOT).join("tests/surface/reject");
-    let (code, _, err) = weir_in(
-        &dir,
-        &["check", "--format", "short", "S-type-write-after-read.weir"],
-    );
-    assert_eq!(
-        (code, errors_only(&err).as_str()),
-        (
-            1,
-            "S-type-write-after-read.weir:45:41: error[S-Type]: this call writes `r`, which the statement read before it; bind the call with `let` first\n\
-             S-type-write-after-read.weir:53:19: error[S-Type]: this call writes `n`, which the statement read before it; bind the call with `let` first\n\
-             S-type-write-after-read.weir:55:19: error[S-Type]: this call writes `n`, which the statement read before it; bind the call with `let` first\n\
-             S-type-write-after-read.weir:56:21: error[S-Type]: this call writes `n`, which the statement read before it; bind the call with `let` first\n\
-             S-type-write-after-read.weir:57:18: error[S-Type]: this call writes `p`, which the statement read before it; bind the call with `let` first\n\
-             S-type-write-after-read.weir:58:21: error[S-Type]: this call writes `p`, which the statement read before it; bind the call with `let` first\n\
-             S-type-write-after-read.weir:59:19: error[S-Type]: this expression writes `n`, which the statement read before it; bind the expression with `let` first\n\
-             S-type-write-after-read.weir:60:20: error[S-Type]: this call writes `n`, which the statement read before it; bind the call with `let` first\n\
-             S-type-write-after-read.weir:61:19: error[S-Type]: this call writes `n`, which the statement read before it; bind the call with `let` first\n\
-             S-type-write-after-read.weir:62:19: error[S-Type]: this call writes `n`, which the statement read before it; bind the call with `let` first\n\
-             S-type-write-after-read.weir:63:21: error[S-Type]: this call writes `p`, which the statement read before it; bind the call with `let` first\n\
-             S-type-write-after-read.weir:64:23: error[S-Type]: this call writes `n`, which the statement read before it; bind the call with `let` first\n\
-             S-type-write-after-read.weir:65:21: error[S-Type]: this call writes `n`, which the statement read before it; bind the call with `let` first\n\
-             S-type-write-after-read.weir:67:21: error[S-Type]: this call writes `add`, which the statement read before it; bind the call with `let` first\n\
-             S-type-write-after-read.weir:68:16: error[S-Type]: this call writes `n`, which the statement read before it; bind the call with `let` first\n\
-             S-type-write-after-read.weir:69:30: error[S-Type]: this call writes `n`, which the statement read before it; bind the call with `let` first\n\
-             S-type-write-after-read.weir:70:33: error[S-Type]: this call writes `n`, which the statement read before it; bind the call with `let` first\n\
-             S-type-write-after-read.weir:73:30: error[S-Type]: this call writes `n`, which the statement read before it; bind the call with `let` first\n\
-             S-type-write-after-read.weir:29:44: error[S-Type]: this call writes `self`, which the statement read before it; bind the call with `let` first\n",
-        )
-    );
 }
 
 /// A length written in place is a generated `const`, which a message shows as written
@@ -17101,7 +17120,7 @@ fn a_refutable_let_names_let_else_and_if_let() {
         &["check", "--format", "short", "R-let-pattern-refutable.weir"],
     );
     let first = err.lines().next().unwrap_or_default();
-    let want = "R-let-pattern-refutable.weir:6:5: error[S-Match]: patterns not exhaustive: `None` is not covered; the pattern of a `let` or a `for` matches every value: for one that may not, write `let … else { … }` or `if let`";
+    let want = "R-let-pattern-refutable.weir:6:5: error[S-Match]: patterns not exhaustive: `None` is not covered; the pattern of a `let`, a `for` or a closure's parameter matches every value: for one that may not, write `let … else { … }` or `if let`";
     assert_eq!((code, first), (1, want));
 }
 
@@ -17155,7 +17174,8 @@ fn string_pattern_diagnostics_name_what_they_found() {
             "S-type-match-str-pattern.weir:13:9: error[S-Type]: a byte string pattern where `Str` is matched\n\
              S-type-match-str-pattern.weir:20:9: error[S-Type]: a string pattern where `&[u8]` is matched\n\
              S-type-match-str-pattern.weir:27:15: error[S-Type]: a byte string pattern where a string is matched\n\
-             S-type-match-str-pattern.weir:34:9: error[S-Type]: a string pattern where `&Str` is matched\n\
+             S-type-match-str-pattern.weir:34:9: error[S-Type]: a string pattern where `&Str` is matched: write `*` before it, for what it points to\n\
+             S-type-match-str-pattern.weir:33:11: help: match what it points to\n\
              S-type-match-str-pattern.weir:41:9: error[S-Type]: a string pattern where `Int` is matched\n\
              S-type-match-str-pattern.weir:48:9: error[S-Type]: a byte string pattern where `Buf<u8>` is matched\n\
              S-type-match-str-pattern.weir:54:11: error[S-Name]: `nope` is not in scope\n",

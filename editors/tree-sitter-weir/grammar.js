@@ -161,6 +161,8 @@ module.exports = grammar({
     // `ensures V(…) =>`: a guard's pattern, or a call in a fact term until `=>` (parse.rs
     // `at_guard` looks past the `)`).
     [$._struct_name, $.struct_pattern],
+    // `if x is S { … }`: a struct pattern, or `S` and the body (parse.rs `bare_pattern`).
+    [$._pattern_alt, $.struct_pattern],
     [$._expression, $._pattern_alt],
     [$.arguments, $.tuple_struct_pattern],
     [$._literal, $.negative_literal],
@@ -621,6 +623,7 @@ module.exports = grammar({
         field('right', $._expression),
       )),
       $.membership_expression,
+      $.pattern_test_expression,
     ),
 
     // An origin range's bound: `path ± int` or an integer.
@@ -976,10 +979,13 @@ module.exports = grammar({
     _path: $ => choice($.identifier, $.scoped_identifier),
 
     scoped_identifier: $ => seq(
-      field('path', choice($._path, $.generic_function)),
+      field('path', choice($._path, alias($._path_word, $.identifier), $.generic_function)),
       '::',
       field('name', $.identifier),
     ),
+
+    // `resume::held(3)`: a word that starts an expression names a module before `::`.
+    _path_word: _ => choice('new', 'destroy', 'forget', 'discard', 'cancel', 'resume'),
 
     // `f::<T>`, `Simd::<f32, 4>`: a path with type arguments, before a call or a `::op`.
     generic_function: $ => seq(
@@ -1059,6 +1065,7 @@ module.exports = grammar({
       $.reference_expression,
       $.binary_expression,
       $.membership_expression,
+      $.pattern_test_expression,
       $.range_expression,
       $.on_abort_expression,
       $.closure_expression,
@@ -1268,6 +1275,14 @@ module.exports = grammar({
       field('end', $._expression),
     )),
 
+    // `e is p`: a pattern that binds nothing, tested as a `Bool`. In a condition the `{` after it
+    // opens the body (parse.rs `bare_pattern`), which GLR decides as it does a struct literal's.
+    pattern_test_expression: $ => prec.left(PREC.compare, seq(
+      field('value', $._expression),
+      'is',
+      field('pattern', $._pattern),
+    )),
+
     range_expression: $ => prec.left(PREC.range, seq(
       field('start', $._expression),
       field('operator', choice('..', '..=')),
@@ -1295,7 +1310,7 @@ module.exports = grammar({
     ),
 
     closure_parameter: $ => seq(
-      field('pattern', $.identifier),
+      field('pattern', $._pattern_alt),
       optional(seq(':', field('type', $._type))),
     ),
 
@@ -1447,7 +1462,8 @@ module.exports = grammar({
       $.or_pattern,
     ),
 
-    or_pattern: $ => prec.left(seq($._pattern, '|', $._pattern)),
+    // Above a comparison's precedence, so `e is A | B` tests both and is no `|` of `Bool`s.
+    or_pattern: $ => prec.left(PREC.bitor, seq($._pattern, '|', $._pattern)),
 
     _pattern_alt: $ => choice(
       '_',

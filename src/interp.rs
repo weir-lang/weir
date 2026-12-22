@@ -649,9 +649,10 @@ enum Then<'p> {
     /// A function, and the frame argument the check marked at its call (`Index::frame_arg`).
     Fn(&'p FnDecl, Vec<Ty>, Ids, Option<usize>),
     /// A closure, whether its call is by name in the activation its literal made it in, where
-    /// the check runs its body (its activation's points are that activation's), and its call's
-    /// frame argument.
-    Closure(Shared<Closure<'p>>, Ids, bool, Option<usize>),
+    /// the check runs its body (its activation's points are that activation's), its call's
+    /// frame argument, and the box a `dyn` call found before its arguments, which must be there
+    /// when its body starts (R-Dyn clause 10).
+    Closure(Shared<Closure<'p>>, Ids, bool, Option<usize>, Option<Id>),
     Extern(&'p ExternDecl),
     /// The op and the perform expression, which a blocked `Lock.with_lock` evaluates again.
     Perform(Id, &'p str, &'p Expr),
@@ -2850,7 +2851,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// The closure of a `dyn` box `v` (the box, or a borrow of it), which must be live. A call
     /// through a borrow is a use of it: its walk sees the box written since a shared borrow of
     /// it was taken (frozen-referent).
-    fn dyn_closure(&mut self, v: Value<'p>) -> R<Shared<Closure<'p>>> {
+    fn dyn_closure(&mut self, v: Value<'p>) -> R<(Shared<Closure<'p>>, Id)> {
         let v = match v {
             // Calling through a borrow neither moves nor copies the box.
             Value::Ref(p, a) => {
@@ -2864,7 +2865,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         };
         self.check_obj(o)?;
         match (self.objs[o].kind, self.objs[o].fields.first()) {
-            (ObjKind::Dyn, Some(Some(Value::Closure(cl)))) => Ok(cl.clone()),
+            (ObjKind::Dyn, Some(Some(Value::Closure(cl)))) => Ok((cl.clone(), o)),
             _ => ill("a call of a value that is not callable"),
         }
     }
@@ -3626,7 +3627,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     _ => self.call_fn(f, targs, caps, vals),
                 }
             }
-            Then::Closure(c, caps, inline, frame) => {
+            Then::Closure(c, caps, inline, frame, boxed) => {
+                if let Some(o) = boxed {
+                    self.check_obj(o)?;
+                }
                 // R-FrameAlloc clause 12: a suspending `dyn` call's callee frame is a chunk of
                 // the `Alloc` it supplies, taken at every such call the checker records. The
                 // call's own mark is read first: most calls take no frame, and it spares them

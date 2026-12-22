@@ -133,7 +133,7 @@ impl<'s> Parser<'s> {
         self.stray_mut("locals");
         // `let x …` binds a name; anything else is an irrefutable pattern (`let (a, b) = t;`).
         if self.binds_name(&[Sym::Colon, Sym::Assign, Sym::Semi]) {
-            self.ident()?;
+            self.value_name("local")?;
         } else {
             self.pattern()?;
         }
@@ -294,8 +294,8 @@ impl<'s> Parser<'s> {
     }
 
     /// `a < b`; a chain `lo <= i < hi` of one direction, left-nested `ExprBinary`s the build
-    /// reads as one chain; or a membership `x in lo..hi` (`ExprIn`). Neither chains with the
-    /// other (surface.md §5).
+    /// reads as one chain; a membership `x in lo..hi` (`ExprIn`); or a pattern test `e is p`
+    /// (`ExprIs`). None chains with another (surface.md §5).
     fn cmp_expr(&mut self) -> PResult<()> {
         let m = self.begin();
         self.bit_or_expr()?;
@@ -310,8 +310,24 @@ impl<'s> Parser<'s> {
             });
             self.end(m, SyntaxKind::ExprIn);
             r?;
-            if self.cmp_op().is_some() || self.is_kw("in") {
+            if self.cmp_op().is_some() || self.is_kw("in") || self.is_kw("is") {
                 return self.err_here("`x in lo..hi` does not chain: join it with `&&`");
+            }
+            return Ok(());
+        }
+        // No identifier follows an operand but a word that goes on with it, so `is` is this one
+        // here and a name wherever a name may stand.
+        if self.is_kw("is") {
+            self.bump_kw();
+            let bare = std::mem::replace(&mut self.bare_pattern, !self.allow_struct_lit);
+            let r = self.pattern();
+            self.bare_pattern = bare;
+            self.end(m, SyntaxKind::ExprIs);
+            r?;
+            if self.cmp_op().is_some() || self.is_kw("in") || self.is_kw("is") {
+                return self.err_here(
+                    "`e is p` does not chain: join it with `&&`, or parenthesise it to compare its `Bool`",
+                );
             }
             return Ok(());
         }
@@ -334,6 +350,9 @@ impl<'s> Parser<'s> {
             }
             if self.is_kw("in") {
                 return self.err_here("`in` does not chain with a comparison: join them with `&&`");
+            }
+            if self.is_kw("is") {
+                return self.err_here("`is` does not chain with a comparison: join them with `&&`");
             }
             Ok(())
         })();
@@ -817,6 +836,23 @@ impl<'s> Parser<'s> {
                 self.end(m, kind);
                 r
             }
+            // `resume::held(3)`: the first word of a path names a module or a type.
+            TokenKind::Ident if self.is_sym_at(1, Sym::ColonColon) => {
+                self.name_or_call_or_struct()
+            }
+            // `new(3)`: a call of a function so named, which only its path reaches.
+            TokenKind::Ident
+                if matches!(
+                    self.word(),
+                    "new" | "destroy" | "forget" | "discard" | "cancel" | "resume"
+                ) && self.is_sym_at(1, Sym::LParen) =>
+            {
+                let w = self.word();
+                let form = super::expr_form(w).expect("a word that starts an expression");
+                self.err_here(format!(
+                    "`{w}` starts an expression, `{form}`, so `{w}(…)` calls no function of that name: call a `pub` one by its module's path, `m::{w}(…)`, and an op by its effect, `E.{w}(…)`"
+                ))
+            }
             TokenKind::Ident => match self.word() {
                 "true" | "false" => self.sub(SyntaxKind::ExprLit, |p| {
                     p.bump_kw();
@@ -1014,6 +1050,11 @@ impl<'s> Parser<'s> {
             self.end(m, path_kind);
             return Err(e);
         }
+        if has_targs && self.is_sym(Sym::ColonColon) && self.peek_at(1).kind == TokenKind::Ident {
+            let e = self.type_turbofish(callee_hi);
+            self.end(m, path_kind);
+            return Err(e);
+        }
         let upper = starts_upper(last);
         if upper && self.allow_struct_lit && self.is_sym(Sym::LBrace) {
             let (r, kind) = if self.is_sym_at(1, Sym::LBracket) {
@@ -1042,6 +1083,37 @@ impl<'s> Parser<'s> {
         }
         self.end(m, path_kind);
         Ok(())
+    }
+
+    /// `Buf::<Int>::new(…)`, Rust's type arguments on the type (from `at` to the cursor, at the
+    /// `::` before the method's name): Weir writes them after the method, `Buf::new::<Int>(…)`.
+    fn type_turbofish(&self, at: u32) -> SurfaceError {
+        let targs = &self.src[at as usize..self.prev_hi as usize];
+        let method = self.peek_at(1).text(self.src);
+        // A message is one line.
+        let shown = if targs.contains('\n') {
+            "::<…>"
+        } else {
+            targs
+        };
+        let msg = format!(
+            "type arguments follow the function's name, not its type's: write `{method}{shown}(…)`"
+        );
+        let mut e = SurfaceError::new(SRule::Parse, self.span(), msg);
+        if self.is_sym_at(2, Sym::LParen) {
+            let end = self.peek_at(1).hi;
+            let moved = Span {
+                lo: at,
+                hi: self.prev_hi,
+                ..self.span()
+            };
+            e.fix = Some(Box::new(super::super::super::EditFix {
+                title: format!("write `{method}{shown}`"),
+                applicable: true,
+                edits: vec![(moved, String::new()), (self.point(end), targs.to_string())],
+            }));
+        }
+        e
     }
 
     /// `name(::name)*[::<τ̄>]`: what `new` and `with` name.
@@ -1203,7 +1275,7 @@ impl<'s> Parser<'s> {
             // elements (`array_elem`); `[v]` alone is also a variant binder's pattern
             // (`build/expr.rs`).
             if p.is_sym(Sym::LBracket) {
-                return p.comma_list(Sym::LBracket, Sym::RBracket, Self::array_elem);
+                return p.pattern_list(Sym::LBracket, Sym::RBracket, Self::array_elem);
             }
             // `..=b` or `..b`: a range open below.
             if (p.is_sym(Sym::DotDotEq) || p.is_sym(Sym::DotDot)) && p.range_end_at(1) {
@@ -1232,7 +1304,7 @@ impl<'s> Parser<'s> {
             // `x @ p`: one alternative bound whole.
             if p.peek().kind == TokenKind::Ident && p.is_sym_at(1, Sym::At) {
                 p.stray_mut("pattern binders");
-                p.ident()?;
+                p.value_name("local")?;
                 p.bump();
                 return p.pattern_alt();
             }
@@ -1245,20 +1317,45 @@ impl<'s> Parser<'s> {
             }
             // A tuple: `(p, q, …)`.
             if p.is_sym(Sym::LParen) {
-                return p.comma_list(Sym::LParen, Sym::RParen, Self::pattern);
+                return p.pattern_list(Sym::LParen, Sym::RParen, Self::pattern);
             }
             p.stray_mut("pattern binders");
-            p.ident()?;
+            // The first word of a path names a module or an enum.
+            match p.is_sym_at(1, Sym::ColonColon) {
+                true => p.name()?,
+                false => p.value_name("local")?,
+            }
             while p.eat_sym(Sym::ColonColon) {
                 p.ident()?;
             }
             if p.is_sym(Sym::LParen) {
-                p.comma_list(Sym::LParen, Sym::RParen, Self::pattern)?;
-            } else if p.is_sym(Sym::LBrace) {
+                p.pattern_list(Sym::LParen, Sym::RParen, Self::pattern)?;
+            } else if p.is_sym(Sym::LBrace) && !p.bare_pattern {
                 p.struct_pattern_fields()?;
+            } else if p.is_sym(Sym::LBrace)
+                && (p.is_sym_at(1, Sym::DotDot)
+                    || p.peek_at(1).kind == TokenKind::Ident
+                        && (p.is_sym_at(2, Sym::Colon) || p.is_sym_at(2, Sym::Comma)))
+            {
+                return p.err_here(
+                    "a struct pattern after `is` in a `for` head, a condition or a `match` scrutinee is parenthesised with its test, `(e is P { … })`: there `{` opens the body",
+                );
             }
             Ok(())
         })
+    }
+
+    /// Patterns between delimiters, inside which a `{` is a struct pattern's again.
+    fn pattern_list(
+        &mut self,
+        open: Sym,
+        close: Sym,
+        item: fn(&mut Self) -> PResult<()>,
+    ) -> PResult<()> {
+        let bare = std::mem::replace(&mut self.bare_pattern, false);
+        let r = self.comma_list(open, close, item);
+        self.bare_pattern = bare;
+        r
     }
 
     /// One element of an array pattern: a pattern, the rest `..` or `x @ ..`, a `..` that the
@@ -1291,7 +1388,7 @@ impl<'s> Parser<'s> {
             }
             p.sub(SyntaxKind::PatternAlt, |p| {
                 p.stray_mut("pattern binders");
-                p.ident()?;
+                p.value_name("local")?;
                 p.bump();
                 rest(p)
             })
@@ -1351,6 +1448,10 @@ impl<'s> Parser<'s> {
             }
             self.sub(SyntaxKind::PatField, |p| {
                 p.stray_mut("pattern binders");
+                // `{ f }` alone binds a local `f`.
+                if !p.is_sym_at(1, Sym::Colon) {
+                    p.value_name_at(0, "local");
+                }
                 p.field_ident("a struct pattern")?;
                 if p.eat_sym(Sym::Colon) {
                     p.pattern()?;
@@ -1409,7 +1510,7 @@ impl<'s> Parser<'s> {
         let mut lockstep = false;
         loop {
             if self.peek().kind == TokenKind::Ident && self.word_at(1) == "in" {
-                self.ident()?;
+                self.value_name("local")?;
             } else {
                 self.pattern()?;
             }
@@ -1472,7 +1573,13 @@ impl<'s> Parser<'s> {
         if !self.eat_sym(Sym::OrOr) {
             self.comma_list(Sym::Pipe, Sym::Pipe, |p| {
                 p.sub(SyntaxKind::Param, |p| {
-                    p.ident()?;
+                    // A name, or a pattern: an or-pattern only in parentheses, as `|` ends the
+                    // parameters.
+                    if p.binds_name(&[Sym::Colon, Sym::Comma, Sym::Pipe]) {
+                        p.value_name("parameter")?;
+                    } else {
+                        p.nested(|p| p.sub(SyntaxKind::Pattern, Self::pattern_alt))?;
+                    }
                     if p.eat_sym(Sym::Colon) {
                         p.item_ty()?;
                     }

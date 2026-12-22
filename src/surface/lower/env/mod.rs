@@ -221,6 +221,9 @@ pub struct TraitImplInfo {
     /// Where the `impl` is written, which a duplicate's S-Coherence notes; a closure's, the
     /// closure literal.
     pub span: Span,
+    /// The `Clone` of a `copy` type that writes none (`copy_clones`): its method yields to any
+    /// the program wrote.
+    pub unwritten: bool,
 }
 
 /// The outermost constructor of a type, which two types unify only if they share (a struct's
@@ -378,6 +381,8 @@ pub struct ModuleInfo {
     pub loaded: HashMap<Vec<String>, FileId>,
     /// Its package's dependencies' names, the roots a path may start at beside `std`.
     pub deps: Vec<String>,
+    /// Whether it is in a package, whose name `path` then starts with.
+    pub package: bool,
     /// `Some` when its package's manifest does not permit `unsafe` in it (S-Unsafe).
     pub unsafe_denied: Option<UnsafeDenied>,
 }
@@ -827,11 +832,19 @@ impl Env {
         self.report.err(rule, span, msg);
     }
 
+    /// Whether `unresolved` would name a `use` for `id`: std or a loaded module declares a `pub`
+    /// item of its name.
+    pub fn has_import(&self, id: &ast::Ident) -> bool {
+        crate::stdlib::module_of(&id.name).is_some()
+            || !self.scope.importable(id.span.file, &id.name).is_empty()
+    }
+
     /// `S-Name` for `id`, a name its use cannot resolve, with `msg` the report, once per name and
-    /// file. The one rule for std's `use` hint at every use: it is given only when nothing of
-    /// that name is in the file's scope in any namespace (`Scope::binds_name`), since a name in
-    /// scope that is another kind of item (an effect `Log`, an enum `Reverse` called as its
-    /// variant) is not std's item, and its `use` would collide with it.
+    /// file. The one rule for the `use` hint at every use, a loaded module's item before std's:
+    /// it is given only when nothing of that name is in the file's scope in any namespace
+    /// (`Scope::binds_name`), since a name in scope that is another kind of item (an effect
+    /// `Log`, an enum `Reverse` called as its variant) is not the item the `use` would bring in,
+    /// and would collide with it.
     pub fn unresolved(&mut self, id: &ast::Ident, msg: String) {
         let file = id.span.file;
         // An item the file imports only by an alias (`{Buf as B}`): its own name is unbound.
@@ -844,8 +857,24 @@ impl Env {
                 self.report.wrong_kind(id, msg)
             }
             (_, true) => self.report.wrong_kind(id, msg),
-            (None, false) => self.report.unresolved(id, msg),
+            (None, false) => match self.import_hint(id) {
+                None => self.report.unresolved(id, msg),
+                Some(hint) => self.report.wrong_kind(id, format!("{msg}{hint}")),
+            },
         }
+    }
+
+    /// The `use` of a loaded module's item named `id`, as the tail of a message.
+    fn import_hint(&self, id: &ast::Ident) -> Option<String> {
+        let name = &id.name;
+        Some(match &self.scope.importable(id.span.file, name)[..] {
+            [] => return None,
+            [path] => {
+                let module = path.rsplit_once("::").map_or("", |(m, _)| m);
+                format!("; it is `{path}`: add `use {module}::{{{name}}};`")
+            }
+            paths => format!("; import the one meant of `{}`", paths.join("`, `")),
+        })
     }
 
     pub fn check_vis(&mut self, from_file: FileId, entry: &ItemEntry, name: &str, span: Span) {
@@ -1011,6 +1040,11 @@ impl Env {
     /// name, the import of the std trait of that name, loaded or not, else empty.
     pub fn qual_why(&self, from_file: FileId, q: &ast::QualName) -> String {
         if q.module.is_empty() {
+            if !self.scope.binds_name(from_file, &q.name.name)
+                && let Some(hint) = self.import_hint(&q.name)
+            {
+                return hint;
+            }
             // From all of std, not the loaded modules: rule L leaves most programs without
             // `std::debug`, `std::string` and `std::codec`.
             return match crate::stdlib::trait_module_of(&q.name.name) {
@@ -1525,9 +1559,8 @@ impl Env {
         }
     }
 
-    /// The variant `path` writes of the enum `ty` names (through borrows) when no name in scope
-    /// is it: `V`, or `E::V` with `E` the enum's declared name (decision 4295). Visibility is
-    /// the variant's.
+    /// The variant `path` writes of the enum `ty` names (through borrows): `V`, or `E::V` with
+    /// `E` the enum's declared name (decision 4295). Visibility is the variant's.
     pub fn variant_of_type(
         &mut self,
         path: &[ast::Ident],
@@ -1540,13 +1573,15 @@ impl Env {
             return None;
         };
         let v = match path {
-            // A built-in type's name is step 3's (surface.md §11 "Variant names").
-            [v] if !builtin_type(&v.name) => v,
+            [v] => v,
             [e, v] if e.name == self.scope.declared_name(en) => v,
             _ => return None,
         };
         let core = self.decls.variant_core(en, &v.name)?.to_string();
         self.check_core_vis(v.span.file, &core, &v.name, v.span);
+        if path.len() == 1 {
+            self.use_variant_import(v.span.file, &v.name, &core);
+        }
         self.nav.record_use(v.span, Target::Item(core.clone()));
         Some((en.clone(), core))
     }
@@ -1625,9 +1660,10 @@ impl Env {
             [e, v] => (Some(e.name.as_str()), v),
             _ => return String::new(),
         };
+        let file = v.span.file;
         let mut found: Vec<(String, &str)> = (self.decls.variant_names())
             .filter(|(_, names)| names.contains(&v.name))
-            .map(|(en, _)| (self.scope.item_path(en), self.scope.declared_name(en)))
+            .map(|(en, _)| (self.scope.path_from(file, en), self.scope.declared_name(en)))
             .filter(|(_, name)| en_written.is_none_or(|w| w == *name))
             .collect();
         found.sort();

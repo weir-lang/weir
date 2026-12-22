@@ -356,7 +356,7 @@ theorem with_traceA {m l : Nat} {c hn : String} {caps : List String} {a : Expr} 
                       · exact Keeps.refl _
                       · exact hk
                     -- `finally` on each crossing path reports only (decision 3751)
-                    apply wpi_bind (inert_crossFinally _ (fr_chkBlock m) _ _ _ _)
+                    apply wpi_bind (inert_crossFinally _ (fr_chkBlock m) _ _ _ _ _)
                     intro _ s25x _ hs25x
                     wp_leq; intro eff heff
                     wp_leq; intro quiet hquiet

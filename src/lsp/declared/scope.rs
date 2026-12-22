@@ -107,7 +107,9 @@ fn enter<'a>(n: &Node, src: &'a str, offset: u32, scope: &mut Scope<'a>) {
     for c in n.child_nodes().filter(|c| c.hi <= offset) {
         match c.kind {
             K::Param if binds_params => {
-                if let Some(name) = decl::name(c, src) {
+                if let Some(pattern) = c.child_node(K::Pattern) {
+                    pattern_binders(pattern, src, c.hi, locals);
+                } else if let Some(name) = decl::name(c, src) {
                     bind(locals, name, decl::param_binder(c), c.hi, name);
                 }
             }

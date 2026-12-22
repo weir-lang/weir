@@ -1,0 +1,32 @@
+// surface-only A-operand-order-shared ✅ what an operand reads behind a handle, and what it moves, is what it yields at its turn: a field read through an `Rc`, a `Ref` or an `Atomic`, by a value, a payload or a compound assignment, is bound before a later operand a handle is given to; a moved value a later operand only reads stays (surface.md §5 "Order")
+//~ OUTCOME value 0
+//~ TRACE 1 2, 2 3, 1 2, 1 2, 5, 3 3
+use std::buf::Buf;
+use std::string::String;
+
+struct Cell { n: Int }
+struct Has { c: Rc<Cell> }
+struct Node: forget { n: Int }
+
+fn next(c: &Rc<Cell>) -> Int { c.n +%= 1; c.n }
+fn up<r>(n: Ref<Node> in r) -> Int { n.n +%= 1; n.n }
+fn show(a: Int, b: &Int) with Alloc { event(String::from_fmt(f"{a} {*b}")) }
+fn some(a: Option<Int>, b: &Int) with Alloc { show(a ?? 0, b) }
+fn take(v: Buf<Int>, n: &Int) with Alloc { show(v.len().wrap::<Int>(), n) }
+fn len(v: &Buf<Int>) -> Int { v.len().wrap::<Int>() }
+
+fn main() -> Int with Alloc {
+    let c = rc(Cell { n: 1 });
+    show(c.n, &next(&c));
+    some(Some(c.n), &next(&c));
+    let h = Has { c: rc(Cell { n: 1 }) };
+    show(h.c.n, &next(&h.c));
+    let a = arena();
+    let r = alloc_ref(a, Node { n: 1 });
+    show(r.n, &up(r));
+    h.c.n +%= next(&h.c) -% 1;
+    event(String::from_fmt(f"{h.c.n}"));
+    let v: Buf<Int> = Buf::from_slice(&[7, 8, 9]);
+    take(v, &len(&v));
+    0
+}

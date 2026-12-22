@@ -10,7 +10,7 @@ use super::{BodyLowerer, PlaceUse, RecvProbe, Seen, indexed_place};
 use crate::surface::SRule;
 use crate::surface::lower::Made;
 use crate::surface::lower::caps::{CapEffect, CapEntry, resolve_bare_op, resolve_cap_param};
-use crate::surface::lower::closure::FN_TRAITS;
+use crate::surface::lower::closure::{FN_TRAITS, PLACEHOLDER};
 use crate::surface::lower::env::{Env, HandlerAnswer, is_expr_form, subst_for, ty_head};
 use crate::surface::lower::ity::{ICapParam, IRegion, ISubst, ITy, fmt_ity, subst_ty_to_ity};
 use crate::surface::lower::ty::TpNames;
@@ -247,15 +247,23 @@ impl BodyLowerer<'_> {
             }
         }
         let Some(hsig) = self.env.decls.handler(&h_name).cloned() else {
-            self.err(SRule::Name, h_span, format!("unknown handler `{h_name}`"));
+            let msg = format!("unknown handler `{h_name}`");
+            match target {
+                [one] => self.env.unresolved(one, msg),
+                _ => self.err(SRule::Name, h_span, msg),
+            }
             return self.error_node(span);
         };
 
         // A binder that names the region its `Alloc` or `Free` serves is that region's name too,
-        // which the surface shadows as Core W does, so it keeps its written name.
+        // which a type written under it means (`region_core_name`). One that shadows another
+        // such binder keeps its name: the outer region has no name here in Core W either, and
+        // its diagnostics tell the two apart (`p#2`).
         let names_region = Env::is_region_effect(&hsig.effect) && hsig.attrs.region_from.is_none();
         let (surface_name, cap_name) = match binder {
-            Some(b) if names_region => (b.name.clone(), b.name.clone()),
+            Some(b) if names_region && self.names_own_region(&b.name) => {
+                (b.name.clone(), b.name.clone())
+            }
             Some(b) => (b.name.clone(), self.unshadowed_cap(&b.name)),
             None => {
                 let h = self.fresh_h(&h_name);
@@ -283,7 +291,8 @@ impl BodyLowerer<'_> {
         if let Some(arg_exprs) = args {
             for (i, a) in arg_exprs.iter().enumerate() {
                 let p_exp = (hsig.fields.get(i)).map(|p| self.infer.resolve(&inst.ty(&p.ty)));
-                let (ae, at) = self.lower_expr(a, p_exp.as_ref());
+                let declared = hsig.fields.get(i).map(|p| ITy::from_ty(&p.ty));
+                let (ae, at) = self.lower_arg(a, declared.as_ref(), &hsig.tparams, p_exp.as_ref());
                 if let Some(pe) = &p_exp {
                     self.infer.unify(pe, &at);
                 }
@@ -675,6 +684,23 @@ impl BodyLowerer<'_> {
                 (Err(_), None) => {}
             }
             self.read_local(&callee_name);
+            // A closure stored in a struct holds what it captures, and no field holds a `fn`
+            // value (W-FnValue).
+            if local.core.starts_with(PLACEHOLDER) {
+                let msg = format!(
+                    "a closure passed for an `Fn` bound cannot call `{callee_name}`, a callback of the code around it, which lives only for the call it was passed to: call it from a `for` loop over the items"
+                );
+                self.err(SRule::Type, callee.span, msg);
+                for a in args {
+                    let _ = self.lower_expr(a, None);
+                }
+                let ret = match self.infer.shallow_resolve(&local.ty) {
+                    ITy::Fn(_, _, _, ret, _, _) => (**ret).clone(),
+                    _ => ITy::Error,
+                };
+                self.unify_expected(expected, &ret);
+                return (self.error_node(span).0, ret);
+            }
             return self.lower_local_call(&local.core, local.ty, targs, caps, args, span, expected);
         }
         // Core W forms parsed as calls: `event(e)`, `abort(v)` (no item takes either name).
@@ -723,6 +749,17 @@ impl BodyLowerer<'_> {
         if !unseen
             && (self.env.decls.has_fn(&callee_name) || self.env.decls.has_extern(&callee_name))
         {
+            if let ast::ExprKind::Name(id) = &callee.kind
+                && targs.is_none()
+                && caps.is_none()
+                && let Some(msg) = self.op_or_import(id, &callee_name, args.len())
+            {
+                self.err(SRule::Name, id.span, msg);
+                for a in args {
+                    let _ = self.lower_expr(a, None);
+                }
+                return self.error_node(span);
+            }
             return self.lower_fn_call(&callee_name, targs, caps, args, span, expected);
         }
         if !unseen && self.env.decls.is_variant(&callee_name) {
@@ -809,24 +846,13 @@ impl BodyLowerer<'_> {
                         "effect operations take no capability list",
                     );
                 }
-                let cap_str = cap_entry
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| cap_entry.arg_kind.to_string());
                 if let ast::ExprKind::Name(id) = &callee.kind {
                     self.env.nav.record_use(
                         id.span,
                         Target::Op(cap_entry.effect.name().to_string(), id.name.clone()),
                     );
                 }
-                return self.lower_perform(
-                    &cap_str,
-                    &cap_entry,
-                    &callee_name,
-                    args,
-                    span,
-                    expected,
-                );
+                return self.lower_perform(&cap_entry, &callee_name, args, span, expected);
             }
             Err(e) => {
                 match e.provider {
@@ -855,16 +881,17 @@ impl BodyLowerer<'_> {
         }
 
         let msg = format!("unknown function `{callee_name}`");
-        // A std function's name: reported once per file, naming its `use` when nothing of that
-        // name is in scope (`Env::unresolved`): the name as written, which a callee resolved to an
-        // item of another kind (an enum called as its variant) holds.
+        // The name of a `pub` item of std's or of a loaded module: reported once per file, naming
+        // its `use` when nothing of that name is in scope (`Env::unresolved`): the name as
+        // written, which a callee resolved to an item of another kind (an enum called as its
+        // variant) holds.
         let hidden = match &callee.kind {
             ast::ExprKind::Name(id) => self.env.hidden_variant(id, &callee_name, &msg),
             _ => None,
         };
         match (&callee.kind, hidden) {
             (_, Some(e)) => self.errors.push(e),
-            (ast::ExprKind::Name(id), None) if crate::stdlib::module_of(&id.name).is_some() => {
+            (ast::ExprKind::Name(id), None) if self.env.has_import(id) => {
                 self.env.unresolved(id, msg)
             }
             (_, None) => self.err(SRule::Name, callee.span, msg),
@@ -958,12 +985,7 @@ impl BodyLowerer<'_> {
         let mut core_args = Vec::new();
         for (i, a) in args.iter().enumerate() {
             let p_exp = pts.get(i).map(|pt| self.infer.resolve(&inst.ity(pt)));
-            let before = self.before();
-            let (ae, at) = self.lower_expr(a, p_exp.as_ref());
-            let (ae, at) = match pts.get(i) {
-                Some(pt) => self.weaken_arg(pt, &[], before, ae, at),
-                None => (ae, at),
-            };
+            let (ae, at) = self.lower_arg(a, pts.get(i), &[], p_exp.as_ref());
             if let Some(pe) = &p_exp {
                 self.infer.unify(pe, &at);
             }
@@ -1485,9 +1507,10 @@ impl BodyLowerer<'_> {
         self.typed(perform, span, resolved_ret)
     }
 
+    /// Op `op_name` performed on `cap_entry`, named as Core W passes it: the written name may be
+    /// an enclosing capability's there (`unshadowed_cap`).
     fn lower_perform(
         &mut self,
-        cap_name: &str,
         cap_entry: &CapEntry,
         op_name: &str,
         args: &[ast::Expr],
@@ -1495,7 +1518,8 @@ impl BodyLowerer<'_> {
         expected: Option<&ITy>,
     ) -> (Expr, ITy) {
         if cap_entry.effect == CapEffect::Root(RootEffect::Lock) && op_name == "with_lock" {
-            return self.lower_lock_perform(cap_name, args, span, expected);
+            let lock = cap_entry.arg_kind.to_string();
+            return self.lower_lock_perform(&lock, args, span, expected);
         }
 
         let op_info = self
@@ -1530,12 +1554,7 @@ impl BodyLowerer<'_> {
         let mut core_args = Vec::new();
         for (i, a) in args.iter().enumerate() {
             let p_exp = pts.get(i).map(|t| self.infer.resolve(t));
-            let before = self.before();
-            let (ae, at) = self.lower_expr(a, p_exp.as_ref());
-            let (ae, at) = match declared.get(i) {
-                Some(p) => self.weaken_arg(p, &tparams, before, ae, at),
-                None => (ae, at),
-            };
+            let (ae, at) = self.lower_arg(a, declared.get(i), &tparams, p_exp.as_ref());
             if let Some(pe) = &p_exp {
                 self.infer.unify(pe, &at);
             }
@@ -1546,7 +1565,7 @@ impl BodyLowerer<'_> {
         self.unify_expected(expected, &resolved_ret);
         self.typed(
             ExprKind::Perform {
-                cap: cap_name.to_string(),
+                cap: cap_entry.arg_kind.to_string(),
                 op: op_name.to_string(),
                 args: core_args,
             },
@@ -1569,7 +1588,7 @@ impl BodyLowerer<'_> {
             self.use_cap(&cap_id.name, cap_id.span);
         }
         if let ast::ExprKind::Name(cap_id) = &recv.kind
-            && let Some((cap_name, cap_entry)) = self.perform_target(cap_id, method, span)
+            && let Some(cap_entry) = self.perform_target(cap_id, method, span)
         {
             if let Some(ts) = targs
                 && !ts.is_empty()
@@ -1580,7 +1599,7 @@ impl BodyLowerer<'_> {
                     "effect operations take no type arguments",
                 );
             }
-            return self.lower_perform(&cap_name, &cap_entry, &method.name, args, span, expected);
+            return self.lower_perform(&cap_entry, &method.name, args, span, expected);
         }
         // A stored closure's row is supplied by effect where it is pulled: a capability the
         // enclosing function names is not in its scope (design decision 74).
@@ -1601,6 +1620,37 @@ impl BodyLowerer<'_> {
         self.lower_receiver_method_call(recv, method, targs, args, span, expected)
     }
 
+    /// The `S-Name` of a call `id(…)` of `args` arguments, `core` the function this file imports
+    /// as `id`, that an op of a capability in scope could answer too: the import would win and the
+    /// error, if any, speak of its row or its types. An effect the file neither declares nor
+    /// imports is the prelude's, whose names an import shadows; a function whose own row performs
+    /// the op wraps it (`std::time::sleep`); and a trait's op is called on a value.
+    fn op_or_import(&self, id: &ast::Ident, core: &str, args: usize) -> Option<String> {
+        let (scope, decls) = (&self.env.scope, &self.env.decls);
+        let module = scope.module(id.span.file)?;
+        if module.items.contains_key(&id.name) || !module.imported_items.contains_key(&id.name) {
+            return None;
+        }
+        let effect = (self.caps.performing(self.env, &id.name).iter())
+            .map(|c| c.effect.name())
+            .find(|e| {
+                !decls.is_trait(e)
+                    && scope.names_item(id.span.file, e)
+                    && (decls.op_decl(e, &id.name)).is_some_and(|op| op.params.len() == args)
+            })?;
+        let performs = |e: &str| decls.op_decl(e, &id.name).is_some();
+        if (decls.fn_sig(core)).is_some_and(|f| f.caps.iter().any(|c| performs(&c.effect))) {
+            return None;
+        }
+        let (op, function, effect) = (&id.name, scope.item_path(core), {
+            // The name this file gives it, an alias's too.
+            scope.name_in(id.span.file, effect).unwrap_or(effect)
+        });
+        Some(format!(
+            "`{op}` is both the function `{function}`, which this file imports, and an op of `{effect}`, in scope here: write `{effect}.{op}(…)` for the op, or import the function by another name, `{op} as …`"
+        ))
+    }
+
     /// The capability `x.op(…)` performs on, `x` a name: the capability the program named `x`
     /// (a `with x = …`, a row's `x: E`, `finally[x]`), else the one §7 supplies for effect `x`.
     /// A row atom `with E` is named after its effect, so `E.op()` takes a capability providing
@@ -1610,7 +1660,7 @@ impl BodyLowerer<'_> {
         id: &ast::Ident,
         method: &ast::Ident,
         span: Span,
-    ) -> Option<(String, CapEntry)> {
+    ) -> Option<CapEntry> {
         let named = self.caps.lookup_by_name(&id.name).cloned();
         let by_effect = match (&named, self.local(&id.name)) {
             (Some(e), _) if e.binder.is_some() => None,
@@ -1618,13 +1668,11 @@ impl BodyLowerer<'_> {
             (_, Some(_)) => None,
         };
         match (named, by_effect) {
-            (Some(e), Some((n, _))) if self.caps.frame_of(&n) <= self.caps.frame_of(&id.name) => {
-                Some((id.name.clone(), e))
-            }
+            (Some(e), Some(by)) if !self.caps.is_inside(&by, &e) => Some(e),
             (Some(e), None) => {
                 let op = Target::Op(e.effect.name().to_string(), method.name.clone());
                 self.env.nav.record_use(method.span, op);
-                Some((id.name.clone(), e))
+                Some(e)
             }
             (_, by_effect) => by_effect,
         }
@@ -1639,7 +1687,7 @@ impl BodyLowerer<'_> {
         eff_id: &ast::Ident,
         method: &ast::Ident,
         span: Span,
-    ) -> Option<(String, CapEntry)> {
+    ) -> Option<CapEntry> {
         let file = eff_id.span.file;
         if !self.env.peek_effect_in(file, &eff_id.name) {
             return None;
@@ -1663,7 +1711,7 @@ impl BodyLowerer<'_> {
             infer.trial_unify_up_to_regions(w, g)
         });
         let entry = match found.map(|c| c.kind) {
-            Ok(CapArgKind::Name(n)) => self.caps.lookup_by_name(&n).cloned().map(|e| (n, e)),
+            Ok(CapArgKind::Name(n)) => self.caps.passed_as(&n).cloned(),
             _ => None,
         };
         if entry.is_none() {
@@ -1799,7 +1847,6 @@ impl BodyLowerer<'_> {
         };
         self.method_on(recv, lowered, None, method, targs, args, span, expected);
         let found = self.recv_probe.take().map_or(PlaceUse::Read, |p| p.found);
-        // Not `pop_stmt`: the reads are undone with the rest.
         self.temps.pop();
         self.rollback(mark);
         if known {
@@ -1991,9 +2038,13 @@ impl BodyLowerer<'_> {
             None => (base_ty.clone(), lowered),
         };
         let required = self.env.decls.traits_declaring(mname).cloned();
-        let required_resolves = (required.as_deref().into_iter().flatten())
-            .any(|tr| self.trait_resolves(tr, &self_ty, method.span));
-        if let Some((p, resolves)) = self.pick_provided(&self_ty, method) {
+        let provided = self.pick_provided(&self_ty, method);
+        let yields = provided.as_ref().is_some_and(|(_, resolves)| *resolves);
+        let required_resolves = (required.as_deref().into_iter().flatten()).any(|tr| {
+            self.trait_resolves(tr, &self_ty, method.span)
+                && !(yields && self.by_unwritten_impl(tr, &self_ty, method.span))
+        });
+        if let Some((p, resolves)) = provided {
             // A provided method of a trait that neither the receiver's type nor a bound gives it,
             // where its own `iter()` makes an iterator that has it: a range is a value, not an
             // iterator (surface.md §5), so `(a..b).step_by(k)` is `(a..b).iter().step_by(k)`.

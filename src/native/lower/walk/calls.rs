@@ -162,20 +162,14 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             .ok_or_else(|| Outside::at(format!("unknown function `{callee}`"), span))?;
         let inst_targs: Vec<Ty> = targs.iter().map(|(t, _)| self.subst_ty(t)).collect();
         let fn_tsub = subst_for(&fdecl.tparams, &inst_targs);
-        let mut cap_ids = Vec::with_capacity(caps.len());
-        let mut call_args = Vec::with_capacity(caps.len() + args.len());
-        let mut shielded = Vec::new();
+        let mut given = Given::default();
         for (i, c) in caps.iter().enumerate() {
-            let (cid, cptr) = self.site_cap(c, span)?;
+            let cap = self.site_cap(c, span)?;
             if self.cap_arg_shielded(c) {
-                shielded.push(i);
+                given.shielded.push(i);
             }
-            cap_ids.push(cid);
-            call_args.push(cptr);
+            given.caps.push(cap);
         }
-        let mut closures = Vec::new();
-        let mut arg_tys = Vec::with_capacity(args.len());
-        let mut arg_rids = Vec::with_capacity(args.len());
         self.hold_operands();
         for (i, (a, p)) in args.iter().zip(&fdecl.params).enumerate() {
             let exp_pt = p.ty.subst_ty(&fn_tsub);
@@ -198,24 +192,44 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     if c.suspends
                         || (c.template).is_some_and(|t| self.cx.specialises(&fdecl.name, t)) =>
                 {
-                    closures.push((i, c.func.clone(), c.shielded()))
+                    (given.closures).push((i, c.func.clone(), c.shielded()))
                 }
                 c => self.hand_off(c),
             }
-            call_args.push(op);
-            arg_tys.push(aty);
-            arg_rids.push(arid);
+            given.args.push((op, aty, arid));
         }
         self.take_operands();
+        for (a, (_, _, region)) in args.iter().zip(&mut given.args) {
+            if region.is_none() {
+                *region = owner_var(a)
+                    .and_then(|v| self.lookup_var(v))
+                    .and_then(|vb| vb.region_id.clone());
+            }
+        }
+        self.call_fn(fdecl, &inst_targs, given, frame, span)
+    }
 
+    /// The call of `fdecl` at type arguments `inst_targs` on what it is `given`, evaluated;
+    /// `frame`: R-FrameAlloc clause 5 names it.
+    pub(in crate::native::lower) fn call_fn(
+        &mut self,
+        fdecl: &'p FnDecl,
+        inst_targs: &[Ty],
+        given: Given,
+        frame: bool,
+        span: Span,
+    ) -> ExprRes {
+        let Given {
+            caps,
+            shielded,
+            args,
+            closures,
+        } = given;
+        let fn_tsub = subst_for(&fdecl.tparams, inst_targs);
+        let (cap_ids, mut call_args): (Vec<CapId>, Vec<Operand>) = caps.into_iter().unzip();
         let mut reg_map: BTreeMap<String, String> = BTreeMap::new();
-        for (i, p) in fdecl.params.iter().enumerate() {
-            if let Some(r) = &arg_rids[i] {
-                reg_map.insert(p.name.clone(), r.clone());
-            } else if let Some(v) = owner_var(&args[i])
-                && let Some(vb) = self.lookup_var(v)
-                && let Some(r) = &vb.region_id
-            {
+        for (p, (_, _, region)) in fdecl.params.iter().zip(&args) {
+            if let Some(r) = region {
                 reg_map.insert(p.name.clone(), r.clone());
             }
         }
@@ -233,9 +247,10 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 reg_map.entry(b.clone()).or_insert(r);
             }
         }
-        for (p, aty) in fdecl.params.iter().zip(&arg_tys) {
+        for (p, (_, aty, _)) in fdecl.params.iter().zip(&args) {
             collect_region_pairs(&p.ty, aty, &mut reg_map);
         }
+        call_args.extend(args.into_iter().map(|(op, ..)| op));
         // A callee's `_` that nothing above fixed is its caller's.
         if let Some(r) = self.reg_subst.get(AMBIENT) {
             reg_map.entry(AMBIENT.into()).or_insert_with(|| r.clone());
@@ -255,17 +270,17 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         for (i, p) in fdecl.params.iter().enumerate() {
             if matches!(p.ty.subst_ty(&fn_tsub), Ty::Owner(RegionClass::Pool, ..))
                 && let Some(cell) = (reg_map.get(&p.name)).and_then(|r| self.pool_places.get(r))
-                && !matches!(&call_args[caps.len() + i], Operand::Place(a) if a == cell)
+                && !matches!(&call_args[cap_ids.len() + i], Operand::Place(a) if a == cell)
             {
                 let cell = cell.clone();
-                let op = call_args[caps.len() + i].clone();
+                let op = call_args[cap_ids.len() + i].clone();
                 self.assign(cell, Rvalue::Use(op));
             }
         }
         for (i, preg) in pool_regs.iter().enumerate() {
             let pp = self.pool_places[preg].clone();
             let p_addr = self.addr_of_place(pp);
-            call_args.insert(caps.len() + i, p_addr);
+            call_args.insert(cap_ids.len() + i, p_addr);
         }
         let ret_ty = fdecl
             .ret
@@ -274,7 +289,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         let ret_mty = self.cx.mir_ty(&ret_ty, span)?;
 
         let mut arena_regs = Vec::new();
-        for t in &inst_targs {
+        for t in inst_targs {
             let mut regs = Vec::new();
             t.regions(&mut regs);
             for r in regs {
@@ -290,7 +305,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             shielded,
             closures,
         };
-        let sym = self.cx.instantiate_fn(fdecl, &inst_targs, &cap_ids, spec)?;
+        let sym = (self.cx).instantiate_fn(fdecl, inst_targs, &cap_ids, spec)?;
         // R-FrameAlloc clause 5: the callee's frame is a chunk of the `Alloc` this call supplies
         // for its first, taken here and given back once the call is done, whether or not the
         // frame pass finds a recursive step call to put in it (the interpreter takes it alike).

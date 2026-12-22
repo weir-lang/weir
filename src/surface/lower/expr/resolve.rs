@@ -296,7 +296,7 @@ impl BodyLowerer<'_> {
     pub(super) fn cap_arg_region<'c>(&'c self, c: &'c CapArg) -> Option<&'c str> {
         match &c.kind {
             CapArgKind::Region(r, _) => Some(r),
-            CapArgKind::Name(n) => self.caps.lookup_by_name(n)?.region.as_deref(),
+            CapArgKind::Name(n) => self.caps.passed_as(n)?.region.as_deref(),
         }
     }
 
@@ -450,12 +450,18 @@ impl BodyLowerer<'_> {
         span: Span,
         depth: usize,
     ) -> bool {
+        self.cap_in_scope(effect, want, span)
+            || self.match_canonical_impl_within(effect, want, span, Some(depth))
+    }
+
+    /// Whether a capability in scope provides `effect` at `want`. Inference keeps what the match
+    /// unified, as `cap_resolves` does.
+    pub(super) fn cap_in_scope(&mut self, effect: &str, want: &[ITy], span: Span) -> bool {
         let infer = &mut self.infer;
-        let in_scope = resolve_cap_param(&self.caps, effect, want, None, &[], span, &mut |w, g| {
+        resolve_cap_param(&self.caps, effect, want, None, &[], span, &mut |w, g| {
             infer.trial_unify_up_to_regions(w, g)
         })
-        .is_ok();
-        in_scope || self.match_canonical_impl_within(effect, want, span, Some(depth))
+        .is_ok()
     }
 
     /// `match_canonical_impl`, and with `bounds` = `Some(depth)` an impl matches only when each
@@ -770,7 +776,6 @@ impl BodyLowerer<'_> {
         installed: &mut Vec<InstalledImpl>,
     ) -> Vec<CapArg> {
         if let Some(cs) = explicit {
-            self.use_cap_args(cs);
             return cs.to_vec();
         }
         // A trait capability whose `Self` is still open (`Sum<Self::Item>` beside the

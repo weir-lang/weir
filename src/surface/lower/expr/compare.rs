@@ -4,9 +4,9 @@
 
 use super::BodyLowerer;
 use super::apply::LoweredRecv;
-use crate::surface::SRule;
 use crate::surface::lower::ity::ITy;
 use crate::surface::read::ast;
+use crate::surface::{EditFix, SRule};
 use crate::syntax::{
     BinOp, Expr, ExprKind, MatchArm, MatchMode, Mutability, Span, Stmt, VariantPat,
 };
@@ -29,6 +29,54 @@ enum Compared {
     Open,
 }
 
+/// Whether `e` is a number, `char` or `Bool` literal.
+fn is_literal(e: &Expr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::Int(_)
+            | ExprKind::IntLit(..)
+            | ExprKind::FloatLit(..)
+            | ExprKind::Char(_)
+            | ExprKind::Bool(_)
+    )
+}
+
+/// The edit that reads what `e` points to through `depth` borrows: `*x`, or `*(a ?? b)` where a
+/// `*` before `e` would take less than the whole of it.
+pub(super) fn read_through(e: &ast::Expr, depth: usize, title: &str) -> EditFix {
+    let stars = "*".repeat(depth);
+    let point = |at: u32| Span {
+        lo: at,
+        hi: at,
+        ..e.span
+    };
+    let binds_tight = match &e.kind {
+        // `__` is in no name a program writes: this one holds an operand of elaboration's.
+        ast::ExprKind::Name(id) => !id.name.contains("__"),
+        ast::ExprKind::Path(_)
+        | ast::ExprKind::Field(..)
+        | ast::ExprKind::Index { .. }
+        | ast::ExprKind::Call { .. }
+        | ast::ExprKind::MethodCall { .. }
+        | ast::ExprKind::Try(_)
+        | ast::ExprKind::Borrow(..)
+        | ast::ExprKind::Unary(ast::UnOp::Deref, _) => true,
+        _ => false,
+    };
+    let edits = match binds_tight {
+        true => vec![(point(e.span.lo), stars)],
+        false => vec![
+            (point(e.span.lo), format!("{stars}(")),
+            (point(e.span.hi), ")".to_string()),
+        ],
+    };
+    EditFix {
+        title: title.to_string(),
+        applicable: true,
+        edits,
+    }
+}
+
 /// How the surface writes comparison operator `op`.
 fn op_text(op: ast::BinOp) -> &'static str {
     match op {
@@ -43,13 +91,15 @@ fn op_text(op: ast::BinOp) -> &'static str {
 
 impl BodyLowerer<'_> {
     /// `l op r` (`core` the Core W operator, `negated` for `!=`) on operands of one type
-    /// `op_ty`, which `lower_arith_operands` lowered.
+    /// `op_ty`, which `lower_arith_operands` lowered from `written`; none
+    /// for a string pattern's test, whose types are known to agree.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn lower_comparison(
         &mut self,
         op: ast::BinOp,
         core: BinOp,
         negated: bool,
+        written: Option<[&ast::Expr; 2]>,
         [l, r]: [Expr; 2],
         op_ty: &ITy,
         span: Span,
@@ -74,6 +124,37 @@ impl BodyLowerer<'_> {
                 self.infer.zonk_lossy(&r_ty),
             );
             self.err(SRule::Type, span, msg);
+            return self.error_node(span);
+        }
+        // `x > 1` with `x: &Int`: a comparison goes through the borrows of both sides alike, and
+        // a literal has none.
+        // A `-1` is settled later: it is known by its text.
+        let negative = |e: &ast::Expr| {
+            matches!(&e.kind, ast::ExprKind::Unary(ast::UnOp::Neg, n)
+                if matches!(n.kind, ast::ExprKind::Int(..) | ast::ExprKind::Float(..)))
+        };
+        let literal = |e: &Expr, k: usize| is_literal(e) || written.is_some_and(|w| negative(w[k]));
+        let beside_literal = match (written, literal(&l, 0), literal(&r, 1)) {
+            (Some([lhs, _]), false, true) => Some((lhs, op_ty)),
+            (Some([_, rhs]), true, false) => Some((rhs, &r_ty)),
+            _ => None,
+        };
+        if let Some((borrowed, ty)) = beside_literal
+            && let Compared::Number(depth @ 1..) | Compared::Bool(depth @ 1..) = self.compared(ty)
+        {
+            let stars = "*".repeat(depth);
+            let msg = format!(
+                "`{}` compares two values of one type, and here a literal with a `{}`: write `{stars}` before the borrow, for what it points to",
+                op_text(op),
+                self.infer.zonk_lossy(ty),
+            );
+            let fix = read_through(borrowed, depth, "compare what it points to");
+            // The middle operand of `0 <= x < 10` is one mistake in two comparisons.
+            let told = (self.errors.iter())
+                .any(|e| (e.fix.as_ref()).is_some_and(|f| f.edits == fix.edits));
+            if !told {
+                self.err_fix(SRule::Type, span, msg, fix);
+            }
             return self.error_node(span);
         }
         // The temporaries the operands are bound to, in order.

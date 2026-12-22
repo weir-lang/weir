@@ -15,8 +15,10 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `match m.get(&k) { Some(v) => *v, None => 0 }` | `m.get(&k).copied() ?? 0`; `cloned()` for a `Clone` value | 1 |
 | `m.get(&String::from_str(w))`, or `get_mut(&w)` then `insert(w, 1)` with `w` made from bytes: an owned key built to look one up | `m.get_view(w.as_bytes())`, `m.get_or_insert_view(b, \|b\| (key, 0))`: a `String` or `Buf<u8>` key looked up by its bytes, a struct key by a view of its own (`std::cmp::KeyView`), the key made only on a miss | 1 |
 | `match o { Some(s) => s, None => String::new() }` | `o ?? String::new()`: an owning or costly default is made only on `None` | 1 |
+| `match op { Add \| Sub => true, _ => false }`, a function of five lines for one such test, `if let P = e { true } else { false }` | `op is Add \| Sub`, any pattern that binds nothing: `(w, on) is (Inline, _)`, `&b[..] is [b'0', b'x' \| b'b', ..]`; `!(o is None)`. A test used at several places, or a `pub` one, keeps its name, its body the one line | 1 |
 | `match r { Ok(_) => { … }, Err(_) => () }`, a payload never read | `if r.is_ok() { … }`; `if send(fd, &b) == Ok(1) { … }` for the one success that counts | 1 |
 | `loop { match c.next() { Some(x) => { … }, None => break } }` | `while let Some(x) = c.next() { … }` | 1 |
+| `\|p\| p.0 +% p.1`, `\|x\| *x`, a closure whose first line takes its parameter apart | `\|(a, b)\| a +% b`, `\|&x\| x`: a closure's parameter takes the pattern a `let` does | 1 |
 | `Some(x) => *x`, `let y = *r;` after binding a borrow of a `copy` value | `Some(&x) => x`, `while let (Some(&x), Some(&y)) = (a.get(i), b.get(j))`, `for &x in &xs`: the `&` pattern copies through the borrow | 1 |
 | `match op() { Ok(_) => (), Err(f) => abort(…f…) }` | `if let Err(f) = op() { abort(…f…) }` | 1 |
 | `match o { Some(v) => v, None => Panic.panic("m") }` | `o.expect("m")` (`Option` has it too) | 1 |
@@ -51,12 +53,16 @@ It grows with the language. When a review rewrites code that checked into a bett
 | a hand-written `Simd` loop where `std::scan` has the kernel; `v >> Simd::splat(4)` with `Panic` in the row; a table as a `load` from a view | `std::scan`; `v >> 4`; `const T: [u8; 16] = […]` and `Simd::from_array(T)` | 9 |
 | a handler installed inside library code | the effect in the function's row; the handler in `main` or the test | 7 |
 | `with A { with B { with C { … } } }` where all three last to the end of the block | `with A; with B; with C;`, a line each, then the work; braces where a handler must finish earlier, or around one short call | 7 |
-| an `enum` of policies matched at every use in a hot loop, or a policy handed down as a parameter, where one choice holds for the whole run | an effect with one handler per policy, installed where the choice is made: `if dense { with Table(&mut t) { search() } } else { with Sparse(&mut m) { search() } }`; each handler gets its own instance, with no branch per operation | 29 |
-| `replace(&mut c.cur, b)` with `cur: Box<T>` behind an `Rc`, an `&` or a `shared` receiver | `cur: Mutex<Box<T>>` changed in `with_lock`, the value kept inline, or an exclusive receiver | 10 |
+| an `enum` of policies matched at every use in a hot loop, or a policy handed down as a parameter, where one choice holds for the whole run | an effect with one handler per policy, installed where the choice is made: `if dense { with Table(t) { search() } } else { with Sparse(m) { search() } }`; each handler gets its own instance, with no branch per operation | 29 |
+| `replace(&mut self.head, node);`, `let _old = replace(p, v);`: a `replace` whose result is dropped | `self.head = node;`, `*p = v;`: an assignment drops the old value; `replace` where it is wanted | 10 |
+| a handler borrowing a `&mut Buf` or `&mut HashMap` its installer made only to lend it, or a `finally` that only destroys its fields | the handler owns it, `handler Sparse(mut best: HashMap<K, V>) for Seen with Alloc`: its state is dropped where the `with` ends; a borrow where the installer reads it after | 10 |
+| `c.cur = b` with `cur: Box<T>` behind an `Rc`, an `&` or a `shared` receiver | `cur: Mutex<Box<T>>` changed in `with_lock`, the value kept inline, or an exclusive receiver | 10 |
 | an op answering `&*self.h` or `&mut *self.h` with `h: &mut T`, `&self.n` of a `mut` field, `&self.v` with `v: T` a handler's type parameter | `h: &T` and `self.h` where the handler only reads; `peek(f: fn(&T) -> R)` answering `f(self.h)`, `poke(f: fn(&mut T) -> R)`, where it writes; `self.n` by copy where the value is small | 11 |
 | `f(b, g(b))` with `b: &mut T` and `g` writing through it (`put_raw(b, put8(b, i, n), v)`) | `let j = g(b); f(b, j)`: the inner call first, its result bound | 12 |
 | `&self.n`, `&mut self.n` of a `mut` field in a `shared` handler's clause | `self.n` read by copy; `let s = self.s; s.hi = …; self.s = s`; lend only fields not declared `mut`, or lend the field inward to a callback (§11) | 13 |
+| `println(&"text")`, `println(f"text")` with no hole, `m.get(&"key")`, `v.contains(&3)` | `println("text")`, `m.get("key")`, `v.contains(3)`: a literal, and a `Str` value, is lent where the callee declares a `&T` | 14 |
 | `eval(&**a)` with `a: &Box<Expr>`, `size(&*m)` with `m: &mut T`, at a call | `eval(a)`, `size(m)`: a call weakens the reference to the one it declares | 14 |
+| `Neg(b) => match &**b { Neg(inner) => …, _ => … }`, `match &**t { … }` with `t: &Box<Ty>` | `Neg(Neg(inner)) => …`, `match t { … }`: through a borrow a pattern reaches what a box holds | 14 |
 | `destroy old` (or an implicit drop, or a discarded `Some(v)`) of a value that frees, inside code within `realtime` | `dead.retire_or_abort(old)` into a `std::retire::Reclaimer` made before the limited code; `dead.reclaim()` after it | 15 |
 | `r.unwrap()` or `r.expect("m")` on a `Result` inside code within `realtime` or in a `terminal` clause | `r.ok().unwrap()`, `r.ok().expect("m")` or a `match`: `Result`'s own run the error's `Debug` to show it, which may diverge (`R-Residual`, `R-Conform`) | 15 |
 | `f: Box<dyn Fn(&[T]) -> T>` built with `Box::new(\|xs\| …)` | `f: Box<dyn Fn(&[T]) -> T>` built with `f: \|xs: &[T]\| …` | 16 |
@@ -287,7 +293,7 @@ fn main() -> u64 with Alloc, Panic {
 //> trace:
 ```
 
-A range with no end needs a place as its base: `&mut buf.as_bytes_mut()[a..]` and `&buf.as_bytes()[a..]` are `S-Type` ("a byte range without an end needs a place base"), so bind the view first, `let v = buf.as_bytes(); &v[a..]`.
+A range with no end takes any base, `&buf.as_bytes()[a..]` and `&rows[i][..]` too: a base that is no path of names and fields is bound once before the statement, as the operand of `&` is.
 
 Every halt with a message is a perform of `Panic` (a checked form without it in scope is `S-Cap`), a `requires` is a fact the caller proves before the call, never a run-time test, and `loop {}` is the only stop that needs no capability.
 
@@ -452,6 +458,36 @@ fn main() with Alloc, Stdout {
 //> trace:
 ```
 
+A capability is the one in scope where code is *written*. A closure handed to a function performs on the handlers around the closure, so installing one around the call changes nothing in it: in `fn each(f: fn(Int)) { with Skip { f(1) } }` the `Skip` never runs, which `S-UnusedHandler` says at the `with`. Where the callee is to supply the effect, its callback's type names it, `f: fn(Int) with Refuse`, and the closure then performs on the `Skip`; where one caller's handler should decide, the loop is written at the caller, under its handler.
+
+```weir
+effect Refuse {
+    raise fn refuse(why: Str);
+}
+
+// Ends the item that refuses, and only that one.
+handler Skip(mut skipped: &mut Int) for Refuse -> Unit {
+    fn refuse(why) {
+        event(why);
+        *self.skipped +%= 1
+    }
+}
+
+// Runs `f` on each of `xs`; an item it refuses is skipped. How many were.
+fn each(xs: &[Int], f: fn(Int) with Refuse) -> Int {
+    let skipped = 0;
+    for &x in xs { with Skip(&mut skipped) { f(x) } }
+    skipped
+}
+
+fn main() -> Int {
+    each(&[1, -2, 3], |x| { if x < 0 { refuse("negative") } })
+}
+
+//> outcome: value 1
+//> trace: negative
+```
+
 A `tail` clause performs its op itself and passes the answer on: a call of a function whose row names an effect, even one whose ops are all `tail` (`Journal.key()`), fails R-Conform in the clause ("edges {S} escape").
 
 ## 8. Bytes are literals
@@ -567,9 +603,7 @@ impl Cache {
     }
 
     fn refresh(&self, v: Int) with Alloc, Lock {
-        self.cur.with_lock(|b| {
-            replace(b, Box::new(v));
-        });
+        self.cur.with_lock(|b| { *b = Box::new(v) });
     }
 }
 
@@ -579,7 +613,7 @@ struct Slot {
 
 impl Slot {
     fn set(&mut self, v: Int) with Alloc {
-        replace(&mut self.cur, Box::new(v));
+        self.cur = Box::new(v);
     }
 }
 
@@ -1044,7 +1078,7 @@ fn main() -> Int with Alloc {
 
 ## 19. One `impl` block for a container, its `drops` bound on the block
 
-A container over `T` writes its methods in one `impl<T: drops {Alloc}>` block: each method keeps the bound only where its row names `Alloc` (surface.md §10, decision 10066), so `push` and `new`, which allocate, are bounded and `len`, `get` and `pop`, which destroy no `T`, are not, and a caller of `len` needs no `Alloc`. A method that destroys a `T` (dropping a popped element, a `replace` over a slot) writes `with Alloc`; without it each call with a `T` that owns memory is ``error[R-TypeBound]``, whose message names the method and the edit. Two blocks, `impl<T>` for the methods without `Alloc` and the bounded one, are the same program and still valid.
+A container over `T` writes its methods in one `impl<T: drops {Alloc}>` block: each method keeps the bound only where its row names `Alloc` (surface.md §10, decision 10066), so `push` and `new`, which allocate, are bounded and `len`, `get` and `pop`, which destroy no `T`, are not, and a caller of `len` needs no `Alloc`. A method that destroys a `T` (dropping a popped element, assigning over a slot) writes `with Alloc`; without it each call with a `T` that owns memory is ``error[R-TypeBound]``, whose message names the method and the edit. Two blocks, `impl<T>` for the methods without `Alloc` and the bounded one, are the same program and still valid.
 A method needing a bound the block does not give (`T: Eq` for one method) goes in an `impl` block of its own: an inherent method cannot add a `where` bound on its impl's parameter (``S-Name: `T` is a parameter of the enclosing `impl` ``). And `x.clone()` of a `T` cannot be served by a region-generic `Alloc in r`, so a method that would clone a key for its caller takes a closure that makes it instead (`HashMap::get_or_insert_from(&k, |k| (key, v))`). A cursor over the container's entries holds `&Buf<Entry<K, V>>`, not `&Self`, to yield two borrows of one entry, `(&e.k, &e.v)`: through `&Self` the field is no place an `Iterator` may lend from (R-HandOut).
 
 ```weir
@@ -1085,7 +1119,7 @@ fn main() -> usize with Alloc {
 //> trace:
 ```
 
-A container that moves `T` values between its own places, as a linked list's nodes do (`replace(&mut self.head, Some(Box::new(Node { val: v, next: old })))`), writes `impl<T: owned + drops {Alloc}>`: without `owned` a `T` may hold a borrow, and the move is refused, often at many lines at once (R-Loan, R-Store, R-Escape, R-ShapeStable). Each of those reports says what it refused, then that a value of `T` counts as holding a borrow unless its bound says `owned`, and suggests the bound at `T`'s declaration; where one bound causes several, each says how many. The Stack above needs none, since its `Buf` does the moving.
+A container that moves `T` values between its own places, as a linked list's nodes do (`self.head = Some(Box::new(Node { val: v, next: old }))`), writes `impl<T: owned + drops {Alloc}>`: without `owned` a `T` may hold a borrow, and the move is refused, often at many lines at once (R-Loan, R-Store, R-Escape, R-ShapeStable). Each of those reports says what it refused, then that a value of `T` counts as holding a borrow unless its bound says `owned`, and suggests the bound at `T`'s declaration; where one bound causes several, each says how many. The Stack above needs none, since its `Buf` does the moving.
 
 An `Iterator` whose items borrow the container says so in its item type, `type Item = &T;`, and holds the container as a `&` field and its position as a `usize`; `next` copies that field into a local and borrows through it:
 
@@ -1644,7 +1678,7 @@ effect Seen {
 }
 
 // A table over every place, for a search that reaches most of them.
-handler Table(mut best: &mut Buf<u32>) for Seen with Panic {
+handler Table(mut best: Buf<u32>) for Seen with Free, Panic {
     fn improve(p, d) {
         let better = d < self.best[p];
         if better { self.best[p] = d };
@@ -1653,7 +1687,7 @@ handler Table(mut best: &mut Buf<u32>) for Seen with Panic {
 }
 
 // A hash map of the places reached, for a search that reaches few of many.
-handler Sparse(best: &mut HashMap<usize, u32>) for Seen with Alloc {
+handler Sparse(mut best: HashMap<usize, u32>) for Seen with Alloc {
     fn improve(p, d) {
         let b = self.best.get_or_insert(p, u32::MAX);
         let better = d < *b;
@@ -1687,10 +1721,10 @@ fn fewest(goal: usize, limit: usize) -> Option<u32> with Alloc, Panic {
     if limit <= 1 << 16 {
         let best: Buf<u32> = Buf::new();
         best.resize(limit + 1, u32::MAX);
-        with Table(&mut best) { steps(goal, limit) }
+        with Table(best) { steps(goal, limit) }
     } else {
         let best: HashMap<usize, u32> = HashMap::new();
-        with Sparse(&mut best) { steps(goal, limit) }
+        with Sparse(best) { steps(goal, limit) }
     }
 }
 

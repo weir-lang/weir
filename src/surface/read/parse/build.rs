@@ -610,7 +610,11 @@ impl<'s> Builder<'s> {
     }
 
     fn param(&self, n: &Node) -> Param {
-        let name = self.first_ident(n);
+        self.param_named(self.first_ident(n), n)
+    }
+
+    /// The parameter `n`, named `name`: its own name, or the one its pattern is bound from.
+    fn param_named(&self, name: Ident, n: &Node) -> Param {
         let inner = n.child_node(SyntaxKind::Ty).map(|t| self.ty(t));
         // `name: &out T`: the `&` and `out` tokens are direct children of the fn parameter.
         let out = self.has_kw(n, "out");

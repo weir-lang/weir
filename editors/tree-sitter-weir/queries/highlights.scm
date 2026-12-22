@@ -208,6 +208,7 @@
 ] @keyword.control.repeat
 
 (membership_expression "in" @keyword.operator)
+(pattern_test_expression "is" @keyword.operator)
 
 [
   "return"

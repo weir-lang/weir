@@ -4513,10 +4513,7 @@ fn parse(b: &[u8], end: usize) -> Option<Request> with Panic {
 // Whether the connection ends after the reply to req.
 fn closes(req: Option<Request>) -> Bool {
     let Some(q) = req else { return true };
-    match q.conn {
-        Close => true,
-        _ => false,
-    }
+    q.conn is Close
 }
 
 // Writes the status line and headers for a reply with a body of len bytes;
@@ -4917,7 +4914,7 @@ fn main() -> Int with Alloc, Panic {
     };
     v.sort();
     v.retain(|x: &Int| *x % 2 == 1);
-    let at = match v.binary_search(&5) {
+    let at = match v.binary_search(5) {
         Ok(i) => i.wrap::<Int>(),
         Err(_) => -1,
     };
@@ -5829,7 +5826,7 @@ fn main() -> ExitCode with Sys, Env, Alloc, Stdout, Stderr {
     let n = args_len();
     if n == 0 {
         Stderr.write("usage: wc file...\n");
-        return ExitCode { code: 2 }
+        return ExitCode::from(2)
     };
     let failed = false;
     with Blocking {

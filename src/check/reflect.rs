@@ -805,6 +805,34 @@ impl<'p> Checker<'p> {
         out
     }
 
+    /// Whether `canon effect<args>` does not resolve, for `why`, for want of an impl a rejected
+    /// program wrote and an error of its own left out (`Absent::impls`): that error is reported.
+    pub(super) fn wants_absent(&self, effect: &str, args: &[Ty], why: &Unresolved<'_>) -> bool {
+        let impls = &self.idx.program().absent.impls;
+        if impls.is_empty() {
+            return false;
+        }
+        let miss = |m: &Miss<'_>| match m {
+            Miss::Canon(e, args, why) => self.wants_absent(e, args, why),
+            _ => false,
+        };
+        match why {
+            Unresolved::Undeclared => args.first().is_some_and(|t| {
+                let t = t.erase_args();
+                (impls.iter()).any(|(e, of)| e == effect && of.eq_up_to_regions(&t))
+            }),
+            Unresolved::Param { miss: m, .. } | Unresolved::Handler { miss: m, .. } => miss(m),
+            Unresolved::Cap {
+                effect, args, why, ..
+            } => self.wants_absent(effect, args, why),
+            Unresolved::Again { .. }
+            | Unresolved::Regions { .. }
+            | Unresolved::Bound { .. }
+            | Unresolved::Served { .. }
+            | Unresolved::Limit { .. } => false,
+        }
+    }
+
     /// R-Canon at `at` for `miss`: when it is a missing `std::debug::Debug` or
     /// `std::string::Display` of a struct or enum declared in the package of `at`'s file (not
     /// std's), the impl its author writes (`Diag::impl_help`), with why `DeriveDebug` does not
@@ -1943,12 +1971,14 @@ impl<'p> Checker<'p> {
             if !args.iter().any(has_error)
                 && let Some(why) = self.canon_unresolved(effect, &args, served.unwrap_or(AMBIENT))
             {
-                let msg = format!(
-                    "no canonical handler of `{effect}<{}>` is declared for every instance{}",
-                    show_tys(&args),
-                    why.because()
-                );
-                self.err(Rule::Canon, span, msg);
+                if !self.wants_absent(effect, &args, &why) {
+                    let msg = format!(
+                        "no canonical handler of `{effect}<{}>` is declared for every instance{}",
+                        show_tys(&args),
+                        why.because()
+                    );
+                    self.err(Rule::Canon, span, msg);
+                }
             } else if !args.iter().any(has_error) {
                 let at = if at == AMBIENT {
                     self.ambient_reg()

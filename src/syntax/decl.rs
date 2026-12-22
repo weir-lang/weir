@@ -695,14 +695,25 @@ pub struct Program {
     /// What the program's packages commit (R-Interface): read from `.iface` files beside the
     /// program's files, never written in Core W.
     pub interfaces: Interfaces,
-    /// The functions a rejected surface program's elaboration left without a body, as a header's
-    /// are (surface.md §1 "Errors of every phase"): an `S-` error stands in the body, so the
-    /// check takes each by its signature alone, never checks it, and its callers assume what
-    /// they would of a header's. Empty in every program that elaborated.
-    pub absent: BTreeSet<String>,
+    /// What a rejected surface program's elaboration left out. Empty in every program that
+    /// elaborated.
+    pub absent: Absent,
     /// The std items elaboration left out because nothing the program's own files reach names
     /// them (surface.md §11): empty for every other program.
     pub unreached: Arc<Unreached>,
+}
+
+/// What an `S-` error left out of a rejected surface program (surface.md §1 "Errors of every
+/// phase"), which the check of the rest does not report again.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Absent {
+    /// The functions left without a body, as a header's are: the error stands in the body, so
+    /// the check takes each by its signature alone, never checks it, and its callers assume
+    /// what they would of a header's.
+    pub fns: BTreeSet<String>,
+    /// The trait impls left out, each by its trait effect and its target without arguments
+    /// (`Ty::erase_args`): a requirement only they would meet is no error of its own.
+    pub impls: BTreeSet<(String, Ty)>,
 }
 
 /// What a demand-driven elaboration left out of a program (surface.md §11, decision 11040):

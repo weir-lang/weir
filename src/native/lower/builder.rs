@@ -41,9 +41,8 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             checker_regions: HashMap::new(),
             clause_self: None,
             drop_self: None,
-            moved_self_fields: HashSet::new(),
+            field_flags: Vec::new(),
             guards: Vec::new(),
-            held_ops: Vec::new(),
             loops: Vec::new(),
             outer_loops: Vec::new(),
             ret_exit: None,
@@ -421,6 +420,14 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             None => _ = self.var_at.insert(name.clone(), vec![at]),
         }
         scope.push((name, vb));
+    }
+
+    /// Opens a scope of the bindings `pop_scope` returned.
+    pub(super) fn push_scope(&mut self, scope: Vec<(String, VarBinding)>) {
+        self.scopes.push(Vec::with_capacity(scope.len()));
+        for (name, vb) in scope {
+            self.push_var(name, vb);
+        }
     }
 
     /// Leaves the innermost scope's bindings, which it returns.

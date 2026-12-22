@@ -284,13 +284,13 @@ enum Raw {
 }
 
 impl Raw {
-    /// Whether `raw`, a `Ptr`, `Mem` or region owner, reaches its region for this
-    /// question.
-    fn counts(self, raw: &Ty) -> bool {
+    /// Whether `handle`, a region handle or owner, reaches its region for this question.
+    fn counts(self, handle: &Ty) -> bool {
         match self {
-            Raw::No | Raw::Copies => false,
-            Raw::Writers => true,
-            Raw::All => !matches!(raw, Ty::Owner(..)),
+            Raw::No => matches!(handle, Ty::RRef(..) | Ty::Gen(..) | Ty::Rc(..)),
+            Raw::Copies => matches!(handle, Ty::RRef(..) | Ty::Gen(..)),
+            Raw::Writers => matches!(handle, region_handle_ty!()),
+            Raw::All => !matches!(handle, Ty::Owner(..)),
         }
     }
 }
@@ -857,7 +857,7 @@ impl<'p> Index<'p> {
                 out(Storage::Param(n.clone()));
             }
             Ty::RRef(r, t) | Ty::Gen(r, t) | Ty::Rc(_, r, t) => {
-                if !(raw == Raw::Copies && matches!(ty, Ty::Rc(..))) {
+                if raw.counts(ty) {
                     out(Storage::Region(r.clone()));
                 }
                 self.ref_regions_in(t, how, out, seen);
@@ -1453,7 +1453,13 @@ impl<'p> Index<'p> {
         match ty {
             // An erroneous type is opaque.
             plain_ty!() => *ty != Ty::Error,
-            Ty::Fd | Ty::Group | Ty::Mem(_) | Ty::Borrow(..) => true,
+            Ty::Group | Ty::Borrow(..) => true,
+            // A descriptor lends its mapping's bytes (`map_bytes`), a block its own (`mem_ptr`).
+            Ty::Fd | Ty::Mem(_) => {
+                let byte = Ty::Fixed(IntTy::U8);
+                out.extend([Ty::Slice(Box::new(byte.clone())), byte]);
+                true
+            }
             Ty::Boxed(_, t) | Ty::Mutex(t) | Ty::Atomic(t) | Ty::Array(_, t) => {
                 self.parts_in(t, out, seen)
             }

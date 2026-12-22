@@ -14,6 +14,26 @@ impl<'s> Builder<'s> {
         self.block(body.expect("a parsed body"))
     }
 
+    /// Pattern `p` of a binder that is a name in the elaborated form: that name, at the
+    /// pattern, and the `let p = name;` its scope starts with.
+    fn bind_pattern(&self, name: String, p: &Node) -> (Ident, Stmt) {
+        let pattern = self.pattern(p);
+        let span = pattern.span();
+        let var = Ident { name, span };
+        let init = Expr {
+            kind: ExprKind::Name(var.clone()),
+            span,
+        };
+        let bind = Stmt::LetPat {
+            pattern,
+            ty: None,
+            init,
+            els: None,
+            span,
+        };
+        (var, bind)
+    }
+
     pub(super) fn block(&self, n: &Node) -> Block {
         let mut scopes = Vec::new();
         let mut stmts = Vec::new();
@@ -382,6 +402,34 @@ impl<'s> Builder<'s> {
             }
             SyntaxKind::ExprBinary if super::chain::is_chain(n) => return self.chain(n),
             SyntaxKind::ExprIn => return self.membership(n),
+            SyntaxKind::ExprIs => {
+                let mut nodes = n.child_nodes();
+                let scrutinee = self.expr(nodes.next().unwrap());
+                let pattern = self.pattern(nodes.next().unwrap());
+                // `&v[..] is p` tests the view the borrow makes, as `match &v[..]` does.
+                let (borrow, scrutinee) = match scrutinee.kind {
+                    ExprKind::Borrow(m, inner) => (Some(m), inner),
+                    _ => (None, Box::new(scrutinee)),
+                };
+                let answer = |pattern: Pattern, b: bool| Arm {
+                    pattern,
+                    guard: None,
+                    body: Expr {
+                        kind: ExprKind::Bool(b),
+                        span,
+                    },
+                    span,
+                };
+                ExprKind::Match {
+                    borrow,
+                    scrutinee,
+                    arms: vec![
+                        answer(pattern, true),
+                        answer(Pattern::Wildcard(span), false),
+                    ],
+                    form: MatchForm::Is,
+                }
+            }
             SyntaxKind::ExprBinary => {
                 let mut exprs = n.child_nodes().map(|c| self.expr(c));
                 let lhs = exprs.next().unwrap();
@@ -571,26 +619,8 @@ impl<'s> Builder<'s> {
                 // `for p in e { b }` is `for __for in e { let p = __for; b }` (surface.md §5).
                 let var = match n.child_node(SyntaxKind::Pattern) {
                     Some(p) => {
-                        let pattern = self.pattern(p);
-                        let var = Ident {
-                            name: "__for".to_string(),
-                            span: pattern.span(),
-                        };
-                        let init = Expr {
-                            kind: ExprKind::Name(var.clone()),
-                            span: var.span,
-                        };
-                        let span = pattern.span();
-                        body.stmts.insert(
-                            0,
-                            Stmt::LetPat {
-                                pattern,
-                                ty: None,
-                                init,
-                                els: None,
-                                span,
-                            },
-                        );
+                        let (var, bind) = self.bind_pattern("__for".to_string(), p);
+                        body.stmts.insert(0, bind);
                         var
                     }
                     None => self.first_ident(n),
@@ -678,9 +708,17 @@ impl<'s> Builder<'s> {
             SyntaxKind::ExprWith => self.with_body(n, self.block_in(n)),
             SyntaxKind::ExprClosure => {
                 let rparams = self.rparams_in(n);
-                let params = n
-                    .child_nodes_of(SyntaxKind::Param)
-                    .map(|p| self.param(p))
+                // `|p| b` is `|__arg0| { let p = __arg0; b }` (surface.md §5).
+                let mut binds = Vec::new();
+                let params = (n.child_nodes_of(SyntaxKind::Param).enumerate())
+                    .map(|(i, p)| match p.child_node(SyntaxKind::Pattern) {
+                        Some(pattern) => {
+                            let (name, bind) = self.bind_pattern(format!("__arg{i}"), pattern);
+                            binds.push(bind);
+                            self.param_named(name, p)
+                        }
+                        None => self.param(p),
+                    })
                     .collect();
                 let ret = n.child_node(SyntaxKind::Ty).map(|t| {
                     let mut ty = self.ty(t);
@@ -713,7 +751,20 @@ impl<'s> Builder<'s> {
                         )
                     })
                     .unwrap();
-                let body = Box::new(self.expr(body_node));
+                let mut body = Box::new(self.expr(body_node));
+                if !binds.is_empty() {
+                    let span = body.span;
+                    let block = Block {
+                        stmts: binds,
+                        tail: Some(body),
+                        span,
+                        end: span,
+                    };
+                    body = Box::new(Expr {
+                        kind: ExprKind::Block(block),
+                        span,
+                    });
+                }
                 ExprKind::Closure {
                     rparams,
                     params,

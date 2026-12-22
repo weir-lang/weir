@@ -1,0 +1,40 @@
+// surface-only A-operand-order-borrow ✅ a borrow no later operand writes by name stays in place, so the facts that prove an access through `&toks` hold beside a temporary that writes another local, and `&self.toks` is lent while one writes another field; a value read through a pointer that is set again is bound first, and so is the address it leads to (surface.md §5 "Order")
+//~ OUTCOME value 314223
+//~ TRACE ad, 1
+use std::buf::Buf;
+use std::string::String;
+
+struct Ids { n: Int }
+struct Cx { toks: Buf<Int>, ids: Ids }
+
+impl Ids { fn next(&mut self) -> Int { self.n +%= 1; self.n } }
+impl Cx {
+    fn count(&mut self) -> Int { count(&self.toks, &self.ids.next()) }
+}
+
+fn count(toks: &Buf<Int>, id: &Int) -> Int { toks.len().wrap::<Int>() *% 10 +% *id }
+
+fn node(toks: &Buf<Int>, at: usize, id: &Int) -> Int requires at < toks.len { toks[at] *% 10 +% *id }
+fn first(s: &[u8], _n: &Int) { event(s) }
+
+fn sum(ids: Ids) -> Int with Alloc {
+    let toks: Buf<Int> = Buf::new();
+    toks.push(3);
+    toks.push(4);
+    let sum = 0;
+    for i in 0..toks.len() { sum = sum *% 100 +% node(&toks, i, &ids.next()) }
+    let cx = Cx { toks, ids };
+    sum *% 100 +% cx.count()
+}
+
+fn main() -> Int with Alloc {
+    let (a, b): (&[u8], &[u8]) = (b"ad", b"be");
+    let r = &a;
+    first(*r, &{ r = &b; 1 });
+    let one = 1;
+    let q = &one;
+    let two = 2;
+    let shown = *q +% *&{ q = &two; 0 };
+    event(String::from_fmt(f"{shown}"));
+    sum(Ids { n: 0 })
+}

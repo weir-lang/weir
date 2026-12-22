@@ -620,7 +620,8 @@ impl BodyLowerer<'_> {
                     return self.error_node(span);
                 }
                 self.unify_expected(expected, &ITy::Bool);
-                self.lower_comparison(op, core, negated, [l_expr, r_expr], &op_ty, span)
+                let written = Some([lhs, rhs]);
+                self.lower_comparison(op, core, negated, written, [l_expr, r_expr], &op_ty, span)
             }
             OpClass::Wrap(core) => {
                 let (l_expr, r_expr, op_ty) = self.lower_arith_operands(lhs, rhs, expected);

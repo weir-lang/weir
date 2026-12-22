@@ -343,9 +343,9 @@ impl<'p> Decls<'p> {
     }
     /// Whether function `f` has no body to check: a header's (surface.md §11), declared by its
     /// committed entry with no body loaded, or one a rejected surface program's elaboration left
-    /// absent (`Program::absent`).
+    /// absent (`Absent::fns`).
     pub(in crate::check) fn opaque(&self, f: &str) -> bool {
-        self.prog.absent.contains(f)
+        self.prog.absent.fns.contains(f)
             || (self.prog.interfaces.entries.get(f)).is_some_and(|e| e.opaque)
     }
     /// `found`, the lookup of item `n`; one of an item elaboration left out as unreached is an

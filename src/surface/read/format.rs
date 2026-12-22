@@ -825,7 +825,7 @@ fn sep<'a>(src: &str, (a, ak): At<'_>, (b, bk): At<'_>) -> Doc<'a> {
         // `fn(A)`, `Some(x)`, `[v](p)`) glues to its head.
         (_, S(Sym::LParen)) if matches!(bk, K::Ty | K::PatternAlt) => match a.kind {
             TokenKind::Ident => true,
-            TokenKind::Kw => !matches!(a.text(src), "for" | "let" | "in" | "pub"),
+            TokenKind::Kw => !matches!(a.text(src), "for" | "let" | "in" | "is" | "pub"),
             // `[v](p)` glues; `x @ (a | b)` and a tuple pattern's `, (` keep their space.
             TokenKind::Sym(s) => bk == K::PatternAlt && s == Sym::RBracket,
             _ => false,
@@ -1173,6 +1173,7 @@ impl<'a> Fmt<'a> {
                         _ => self.node(n),
                     },
                     K::Pattern if parent == K::Arm => self.alternatives(n),
+                    K::Pattern if parent == K::ExprIs => Doc::Indent(vec![self.alternatives(n)]),
                     _ => self.node(n),
                 },
             };

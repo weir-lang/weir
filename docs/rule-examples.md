@@ -1825,19 +1825,20 @@ error[W-Move]: use of moved value `f`
 
 ## W-Name
 
-From tests/surface/reject/R-array-len-type-param.weir.
+From tests/surface/reject/R-surface-for-counter-like-variant.weir.
 
 ```weir
-struct Node<K: copy>: copy { keys: [K; 512 / size_of::<K>()] }
-fn main() -> usize { 0 }
+enum E { nn, B }
+fn main() -> Int { let t = 0; for nn in 0..4 { t +%= nn }; t }
 ```
 
 ```text
-error[W-Name]: unknown type `K`
- --> example.weir:1:56
+error[W-Name]: value or region `nn` is named like the variant `nn`
+ --> example.weir:2:35
   |
-1 | struct Node<K: copy>: copy { keys: [K; 512 / size_of::<K>()] }
-  |                                                        ^
+2 | fn main() -> Int { let t = 0; for nn in 0..4 { t +%= nn }; t }
+  |                                   ^^
+  = rename it, a bare `nn` is the variant
 ```
 
 ## W-Root

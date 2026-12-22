@@ -71,6 +71,8 @@ Annotations:
 
 **A-canonical-consumer-tail-only** ✅ `#[on_abort = rollback]` with `rollback[db]` performing only `db.log`, `db` supplied as `query: fallible`
 
+**R-drop-glue-refill-branch** ❌ W-ExplicitDrop: in drop glue, a store over a field moved on only one path drops the old value on the other; it was judged only where every path still owned the field, and the run stopped at explicit-drop
+
 **R-edge-call-helper-queries** ❌ R-Edge a linear `Tx` unguarded across `audit[db]`, which performs `db.query`
 
 **A-edge-call-tail-only-helper** ✅ a linear `Tx` unguarded across `audit[db]`, which performs only `db.log`, `db` supplied as `query: fallible`
@@ -1022,6 +1024,34 @@ Shared setup: `let mut budget = engine.reclaimer.reserve(4)?;` runs outside the 
 **R-ambient-glue-element-arg** ❌ R-Residual: a function within `{ Alloc, diverge }` destroys a `Buf<Noisy>`, whose glue destroys its elements with `destroy_raw`, and `Noisy`'s glue calls an extern (decision 680)
 
 **R-bound-groundcharge-par** ❌ R-GroundCharge, R-Bound: a `par` inside `within realtime { … }` in a handler's `finally`
+
+**A-dyn-callee-argument-uses** ✅ R-Dyn: clause 10, an argument may call the box it is an argument to, `mut` or not, and give the name of the borrow the call goes through another value: the box the call found stays
+
+**R-dyn-callee-captured** ❌ R-Loan: R-Dyn clause 10, the closure an argument calls replaces the box it captured, a field of a struct, which the call goes through a borrow of
+
+**R-dyn-callee-destroyed** ❌ R-Escape: R-Dyn clause 10, an argument destroys the box it is an argument to, or hands it to a callee that does
+
+**R-dyn-callee-mut-ref** ❌ R-Escape: R-Dyn clause 10, a `dyn mut` box called through an `&mut` while an argument destroys the box and names another by the borrow
+
+**R-dyn-callee-replaced** ❌ R-Loan: R-Dyn clause 10, an argument of a call of a boxed closure replaces and destroys the box the call found: it was accepted, and the body ran on a freed block
+
+**R-exit-with-borrow-abort** ❌ R-Escape: an abort crossing a `with` runs the guards inside it, then its `finally`, which reads the `l` a guard destroyed
+
+**R-exit-with-borrow-break** ❌ R-Escape: a `break` out of a `with` whose state's glue, run by its `finally`, reads `l`, destroyed before the `break`
+
+**R-exit-with-borrow-continue** ❌ R-Escape: a `continue` out of a `with` whose `finally` reads `l`, destroyed before the `continue`
+
+**R-exit-with-borrow-nested** ❌ R-Escape: a `return` is asked of every `with` it crosses, here the outer of two, whose `finally` reads `l`
+
+**A-exit-with-borrow-outlives** ✅ R-With: a `return`, and a `break` recorded before the `with`, where what the `finally` borrows is still owned: the exits joined at one target are each asked at their own point
+
+**R-exit-with-borrow-return** ❌ R-Escape: a `return` out of a `with` whose `finally` reads what it borrows, after `l` was destroyed; it was accepted, and read `l` freed
+
+**R-exit-with-resume-guard** ❌ R-Escape: a `return` out of a `with` whose clause guards its `resume`: the guard runs as the exit unwinds the clause, and reads `l`
+
+**A-exit-with-resume-skipped** ✅ R-With: clause 16, an exit skips a clause's code after its `resume`, so what that code reads may be gone: `after` runs only where the body ends
+
+**R-exit-with-resume-within** ❌ R-Escape: a `return` out of a `with` whose clause resumes inside a `with` of its own, whose `finally` reads `l` as the exit crosses it
 
 **A-extern-declared-row-realtime** ✅ an extern with a declared empty row is called from `realtime` code one call deep
 
@@ -1980,7 +2010,9 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **R-linear-boxed** ❌ R-Linear
 
-**A-onabort-boxed** ✅ R-Canonical
+**R-onabort-boxed** ❌ R-Canonical: `t.throw("x") on_abort b` with `b: Box[_] Tx`: the shorthand names a value whose own type designates its consumer. `Tx`'s would take what the box holds and leave its block unfreed; A-onabort-boxed-unboxed moves it out first
+
+**A-onabort-boxed-unboxed** ✅ R-Canonical: a boxed linear value is guarded by moving it out, `on_abort { let v = unbox[c](b); g(v) }`, which frees the box where the shorthand (R-onabort-boxed) would leave it: a heap box under a user allocator whose `free` is seen, one of an enum's payload, and one in an arena and in a pool, which free nothing themselves
 
 **A-once-cancel-after-diverge** ✅ R-Conform
 
@@ -4498,6 +4530,12 @@ Each case is inside the fragment and decides one place `KW.check` and weir disag
 
 **A-dead-block-result-param-kernel** ✅ R-Escape: `g` throws before its tail `&a`, so its body's path is dead at its end and the result borrows nothing
 
+**A-dead-cond-branch-capability** ✅ R-Escape: a branch whose condition is `true` or `false` on every path performs on a capability, reads a local, and holds a loop
+
+**R-dead-counted-body-type** ❌ W-Type: an `Int` local given a `Str` in the body of a counted `for`, and of a `par`, on a path that has ended
+
+**A-dead-counted-body-typed** ✅ W-Type: a counted `for` and a `par` on a dead path have their bodies checked: the loop and the `with` in them have types
+
 **R-dead-if-branch-borrow-kernel** ❌ W-Type: after a `panic` in a condition, `z` is an `if` of two blocks on a dead path, so `&z` is an `&!` where `get` takes an `&Int`
 
 **A-dead-if-branches-kernel** ✅ W-Type: after a `panic`, an `if` whose branches are `0` and `()`: both are blocks on a dead path, of type `!`
@@ -5481,6 +5519,10 @@ Recorded precision gaps closed without a clause: a call's write-back stores noth
 **A-exec-task-from-task-outer-capture** ✅ R-Escape: a task spawned from a task captures a local declared before the executor's `with`
 
 **R-loan-excl-self-referent-mut-field** ❌ R-Loan: the boundary of A-loan-excl-self-referent-other-field, `q` declared `mut`
+
+**R-store-byte-view-fd** ❌ R-Escape: R-Store clause 4, a callee stores a `&u8` read out of a mapping descriptor's view, and the descriptor is closed before the byte is read
+
+**R-store-byte-view-mem** ❌ R-Escape: R-Store clause 4, a callee stores a `&u8` into an allocator's block, and the block is freed before the byte is read
 
 **R-store-mut-holder-lands** ❌ R-Loan: a callee handed `&mut s`, `s` an `&mut d`, stores `&c.n` through it into `d`, which still holds it after `&mut c`
 
@@ -6720,6 +6762,8 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 **R-terminal-clause-suspends** ❌ R-Conform
 
 **A-with-body-never** ✅ W-Type
+
+**A-with-body-never-ends** ✅ W-Type: a `with` every path of whose body leaves by `return` is `!`, whatever type the body's last expression has
 
 #### L.6 Thread-affine tokens (C4b, decision 88)
 
@@ -11881,6 +11925,8 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 
 **R-binder-cap-like-variant** ❌ W-Name A capability parameter spelled like a variant: the placed field `(Nil)` read the variant in the checker and the capability at run time (decision 271; ill-formed run)
 
+**R-binder-for-like-variant** ❌ W-Name As R-binder-local-like-variant with a counted `for`'s binder, which the check did not read (decision 15984; ill-formed run). Native code read the variant wherever `Empty` is a bare value: a loop summing it gave 0, or IR of the wrong type.
+
 **R-binder-local-like-cap** ❌ W-Name, R-Par A `finally` local spelled like the handler's `Threads` capability: `par[w]` resolved to the capability in the checker and to the closure at run time (decision 271; ill-formed run)
 
 **R-binder-local-like-variant** ❌ W-Name A local spelled like a nullary variant: a placed operand (`alloc_ref`, a placed literal's field) read the variant in the checker and the local at run time (decision 271; ill-formed run)
@@ -11894,6 +11940,8 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 **A-binder-reserved-region-spelling-cap-tparam** ✅ W-Name A capability spelled `heap` and a type parameter spelled `home`: neither is a value or region binder, and no written region reads them, so decision 3790's ban leaves both; `_` binds nothing and stays a wildcard
 
 **R-binder-self-closure** ❌ W-Name A local closure spelled `self` in drop glue: the interpreter's `self.n` then projects the closure (decision 271; ill-formed run)
+
+**R-binder-self-for** ❌ W-Name As R-binder-self-let with a counted `for`'s binder: the check reads `self.n` as the handler's field, the run finds the counter (decision 15984; ill-formed run)
 
 **R-binder-self-let** ❌ W-Name A `let` in drop glue spelled `self` shadowed the glue's `self` at run time while the checker read every `self.q` as the glue's field (decision 271; object-liveness when run unchecked)
 
@@ -13514,6 +13562,8 @@ A `const`'s initialiser is checked as a body under the compile-time root (`Alloc
 **R-const-row** ❌ R-Bound
 
 **R-const-row-realtime** ❌ R-Bound, R-BoundSupply
+
+**R-const-shadow-for** ❌ W-Name As R-const-shadow-local with a counted `for`'s binder. Static only: the body read the `const`, so the loop made 160 of 0, 1, 2 and 3 (decision 15984).
 
 **R-const-shadow-local** ❌ W-Name
 

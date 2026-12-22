@@ -105,7 +105,22 @@ typedef struct WeirPool {
 } WeirPool;
 _Static_assert(sizeof(WeirPool) == 40, "pool layout");
 
-static const char **trace_buf = NULL;
+// Text by address and length: a `Str` may hold a NUL.
+typedef struct {
+    const char *p;
+    size_t n;
+} Text;
+
+// A `Str`: its length is the word before its bytes (`intern_str` in llvm.rs).
+static Text str_text(const char *s) {
+    int64_t n;
+    memcpy(&n, s - sizeof n, sizeof n);
+    return (Text){ s, (size_t)n };
+}
+
+static Text c_text(const char *s) { return (Text){ s, strlen(s) }; }
+
+static Text *trace_buf = NULL;
 static size_t trace_len = 0;
 static size_t trace_cap = 0;
 
@@ -478,10 +493,10 @@ static void rt_wake(void) {
     if (__atomic_load_n(&seq_waiting, __ATOMIC_SEQ_CST)) pthread_cond_broadcast(&rt_cond);
 }
 
-static void push_trace(const char *s) {
+static void push_trace(Text s) {
     if (trace_len == trace_cap) {
         size_t ncap = trace_cap ? trace_cap * 2 : 16;
-        const char **nbuf = (const char **)realloc(trace_buf, ncap * sizeof(const char *));
+        Text *nbuf = (Text *)realloc(trace_buf, ncap * sizeof(Text));
         if (!nbuf) abort();
         trace_buf = nbuf;
         trace_cap = ncap;
@@ -489,14 +504,13 @@ static void push_trace(const char *s) {
     trace_buf[trace_len++] = s;
 }
 
-static void push_fmt(const char *prefix, const char *msg) {
+static void push_fmt(const char *prefix, Text msg) {
     size_t plen = strlen(prefix);
-    size_t mlen = strlen(msg);
-    char *s = (char *)malloc(plen + mlen + 1);
+    char *s = (char *)malloc(plen + msg.n);
     if (!s) abort();
     memcpy(s, prefix, plen);
-    memcpy(s + plen, msg, mlen + 1);
-    push_trace(s);
+    memcpy(s + plen, msg.p, msg.n);
+    push_trace((Text){ s, plen + msg.n });
 }
 
 // Whether the binary prints the outcome report (`--report`, decision 4210): the program's
@@ -515,37 +529,33 @@ static int report = 0;
 void weir_rt_event(const char *s) {
     if (!report) return;
     rt_enter();
-    push_trace(s);
+    push_trace(str_text(s));
     rt_leave();
 }
 
 void weir_rt_signal(const char *s) {
     if (!report) return;
     rt_enter();
-    push_fmt("signal:", s);
+    push_fmt("signal:", str_text(s));
     rt_leave();
 }
 
 // The root `Stderr.write(s)`: to fd 2, or with `--report` a `stderr:` event of `s` without its
 // final `\n`, which the trace's separator stands for (decision 4212), as the interpreter's.
 void weir_rt_stderr(const char *s) {
+    Text t = str_text(s);
     rt_enter();
     if (report) {
-        size_t n = strlen(s);
-        char *e = (char *)malloc(7 + n + 1);
-        if (!e) abort();
-        memcpy(e, "stderr:", 7);
-        memcpy(e + 7, s, n + 1);
-        if (n > 0 && e[7 + n - 1] == '\n') e[7 + n - 1] = 0;
-        push_trace(e);
+        if (t.n > 0 && t.p[t.n - 1] == '\n') t.n--;
+        push_fmt("stderr:", t);
     } else {
-        stream_put(stderr, &err_failed, s, strlen(s));
+        stream_put(stderr, &err_failed, t.p, t.n);
     }
     rt_leave();
 }
 
 // The length of the well-formed UTF-8 sequence at `p[0..n)` (Unicode Table 3-7), 0 when there is
-// none there; a NUL counts as none, so the trace stays a C string.
+// none there; a NUL counts as none, as in the interpreter's `trace_text`.
 static size_t utf8_seq(const unsigned char *p, size_t n) {
     unsigned char c = p[0];
     if (c >= 0x01 && c <= 0x7F) return 1;
@@ -596,13 +606,12 @@ void weir_rt_stderr_bytes(const char *b, int64_t n) {
         rt_leave();
         return;
     }
-    char *s = (char *)malloc(7 + 3 * len + 1);
+    char *s = (char *)malloc(7 + 3 * len);
     if (!s) abort();
     memcpy(s, "stderr:", 7);
     size_t o = 7 + trace_text(s + 7, p, len);
     if (o > 7 && s[o - 1] == '\n') o--;
-    s[o] = 0;
-    push_trace(s);
+    push_trace((Text){ s, o });
     rt_leave();
 }
 
@@ -613,9 +622,9 @@ void weir_rt_event_bytes(const char *b, int64_t n) {
     size_t len = n > 0 ? (size_t)n : 0;
     char *s = (char *)malloc(3 * len + 1);
     if (!s) abort();
-    s[trace_text(s, (const unsigned char *)b, len)] = 0;
+    Text t = { s, trace_text(s, (const unsigned char *)b, len) };
     rt_enter();
-    push_trace(s);
+    push_trace(t);
     rt_leave();
 }
 
@@ -644,13 +653,13 @@ static void print_trace(void) {
     fputs("trace: ", stdout);
     for (size_t i = 0; i < trace_len; i++) {
         if (i > 0) fputs(", ", stdout);
-        fputs(trace_buf[i], stdout);
+        fwrite(trace_buf[i].p, 1, trace_buf[i].n, stdout);
     }
     fputc('\n', stdout);
 }
 
 // The escape of byte `c` in a quoted message, written to `e` (6 bytes): `"` and `\` escaped,
-// `\n`, `\r`, `\t`, any other control as `\u{<hex>}`, the rest as it is; its length.
+// `\0`, `\n`, `\r`, `\t`, any other control as `\u{<hex>}`, the rest as it is; its length.
 // Async-signal-safe: `halt_now` uses it.
 static size_t quote_byte(char *e, unsigned char c) {
     static const char hex[] = "0123456789abcdef";
@@ -659,6 +668,9 @@ static size_t quote_byte(char *e, unsigned char c) {
     case '\\':
         e[0] = '\\';
         e[1] = (char)c;
+        return 2;
+    case 0:
+        memcpy(e, "\\0", 2);
         return 2;
     case '\n':
         memcpy(e, "\\n", 2);
@@ -682,10 +694,10 @@ static size_t quote_byte(char *e, unsigned char c) {
     return n;
 }
 
-static void print_quoted(FILE *to, const char *s) {
+static void print_quoted(FILE *to, Text s) {
     char e[6];
     fputc('"', to);
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) fwrite(e, 1, quote_byte(e, *p), to);
+    for (size_t i = 0; i < s.n; i++) fwrite(e, 1, quote_byte(e, (unsigned char)s.p[i]), to);
     fputc('"', to);
 }
 
@@ -697,19 +709,19 @@ static void print_quoted(FILE *to, const char *s) {
 // ends here). The first thread to finish its line writes it, and one finishing meanwhile pauses
 // until that thread's `_exit`; the line is made before that test, so a thread whose halt
 // overflows its stack while making it ends in `on_fault` instead of pausing.
-__attribute__((noreturn)) static void halt_now(const char *s) {
+__attribute__((noreturn)) static void halt_now(Text s) {
     static char halting = 0;
     char line[HALT_LINE_MAX];
     memcpy(line, "halt \"", 6);
     size_t o = 6;
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    for (size_t i = 0; i < s.n; i++) {
         // Room for this byte's escape (at most 6), then `…`, the quote and the newline (5).
         if (o + 6 + 5 > sizeof line) {
             memcpy(line + o, "\xe2\x80\xa6", 3);
             o += 3;
             break;
         }
-        o += quote_byte(line + o, *p);
+        o += quote_byte(line + o, (unsigned char)s.p[i]);
     }
     line[o++] = '"';
     line[o++] = '\n';
@@ -733,7 +745,7 @@ static void streams_end(int status) {
     char msg[128];
     snprintf(msg, sizeof msg, "%s: %s", out_failed ? "standard output" : "standard error",
              strerror(e));
-    halt_now(msg);
+    halt_now(c_text(msg));
 }
 
 // Ends the run with outcome `what` (`halt`, `unwind`, `inconclusive (deadlock)`, …), message `s`
@@ -741,7 +753,7 @@ static void streams_end(int status) {
 // 4441), and `status`: with `--report` its outcome line and the trace on stdout, else the same
 // line without `outcome: ` on stderr. The lock is kept to the end, so no other thread prints
 // after it.
-__attribute__((noreturn)) static void exit_with(const char *what, const char *s, const char *at,
+__attribute__((noreturn)) static void exit_with(const char *what, const Text *s, const char *at,
                                                 int status) {
     rt_exit_begin();
     FILE *to = report ? stdout : stderr;
@@ -754,7 +766,7 @@ __attribute__((noreturn)) static void exit_with(const char *what, const char *s,
     fputs(what, to);
     if (s) {
         fputc(' ', to);
-        print_quoted(to, s);
+        print_quoted(to, *s);
     }
     if (at) fprintf(to, " at %s", at);
     fputc('\n', to);
@@ -773,13 +785,22 @@ __attribute__((noreturn)) static void exit_with(const char *what, const char *s,
 // extent ends the process while another thread holds the runtime blocked writing to a full
 // pipe, whose buffered output is then lost, as C's `abort` loses it. Another thread may still
 // write in the instant before the `_exit`.
-__attribute__((noreturn))
-void weir_rt_halt(const char *s) {
-    if (report || alloc_count_path) exit_with("halt", s, NULL, STATUS_FAILED);
+__attribute__((noreturn)) static void halt_text(Text s) {
+    if (report || alloc_count_path) exit_with("halt", &s, NULL, STATUS_FAILED);
     if ((rt_depth > 0 || pthread_mutex_trylock(&rt_lock) == 0) && ftrylockfile(stdout) == 0) {
         out_flush_locked();
     }
     halt_now(s);
+}
+
+__attribute__((noreturn))
+void weir_rt_halt(const char *s) {
+    halt_text(str_text(s));
+}
+
+// The runtime's own halt, `s` a C string.
+__attribute__((noreturn)) static void rt_halt(const char *s) {
+    halt_text(c_text(s));
 }
 
 // The run ends for the machine's sake, not the program's: the interpreter's `inconclusive`
@@ -797,7 +818,7 @@ __attribute__((noreturn)) static void exit_inconclusive(const char *what) {
 // larger request is an allocation failure like any other (systems.md §grow, decision 554).
 static void *rt_malloc(size_t n) {
     void *p = n <= PTRDIFF_MAX ? malloc(n) : NULL;
-    if (!p) weir_rt_halt("out of memory");
+    if (!p) rt_halt("out of memory");
     alloc_count++;
     return p;
 }
@@ -847,7 +868,7 @@ static void *harness_alloc_aligned(size_t n, size_t align) {
 static void *rt_alloc_aligned(size_t n, size_t align) {
     if (align <= MALLOC_ALIGN) return rt_malloc(n);
     void *p = harness_alloc_aligned(n, align);
-    if (!p) weir_rt_halt("out of memory");
+    if (!p) rt_halt("out of memory");
     alloc_count++;
     return p;
 }
@@ -861,11 +882,15 @@ static void write_alloc_count(void) {
 
 // A root `Panic`'s panic: halts with `s` at `at`, the user's code's `SourceMap::site` (null
 // where none reached it), as the interpreter's `Stop::Fatal` does.
-__attribute__((noreturn))
-void weir_rt_fatal(const char *s, const char *at) {
+__attribute__((noreturn)) static void fatal_text(Text s, const char *at) {
     rt_exit_begin();
     push_fmt("fatal:", s);
-    exit_with("halt", s, at, STATUS_FAILED);
+    exit_with("halt", &s, at, STATUS_FAILED);
+}
+
+__attribute__((noreturn))
+void weir_rt_fatal(const char *s, const char *at) {
+    fatal_text(str_text(s), at);
 }
 
 // A root `Panic`'s failed bounds check (decision 4442): `weir_rt_fatal` with the message the
@@ -875,7 +900,7 @@ void weir_rt_fatal_bounds(int64_t index, int64_t len, const char *at) {
     char msg[96];
     snprintf(msg, sizeof msg, "index out of bounds: the len is %llu but the index is %llu",
              (unsigned long long)len, (unsigned long long)index);
-    weir_rt_fatal(msg, at);
+    fatal_text(c_text(msg), at);
 }
 
 // The most bytes of a `panic_detail` the halt copies (`PANIC_DETAIL_MAX` in syntax/builtin.rs).
@@ -889,23 +914,24 @@ void weir_rt_fatal_detail(const char *m, const char *b, int64_t n, const char *a
     size_t len = n > 0 ? (size_t)n : 0;
     int cut = len > PANIC_DETAIL_MAX;
     if (cut) len = PANIC_DETAIL_MAX;
-    size_t ml = strlen(m);
-    char *s = (char *)malloc(ml + 2 + 3 * len + 3 + 1);
-    if (!s) weir_rt_fatal(m, at);
-    memcpy(s, m, ml);
-    memcpy(s + ml, ": ", 2);
-    size_t o = ml + 2 + trace_text(s + ml + 2, (const unsigned char *)b, len);
+    Text what = str_text(m);
+    char *s = (char *)malloc(what.n + 2 + 3 * len + 3);
+    if (!s) fatal_text(what, at);
+    memcpy(s, what.p, what.n);
+    memcpy(s + what.n, ": ", 2);
+    size_t o = what.n + 2;
+    o += trace_text(s + o, (const unsigned char *)b, len);
     if (cut) {
         memcpy(s + o, "\xe2\x80\xa6", 3);
         o += 3;
     }
-    s[o] = 0;
-    weir_rt_fatal(s, at);
+    fatal_text((Text){ s, o }, at);
 }
 
 __attribute__((noreturn))
 void weir_rt_unwind(const char *s) {
-    exit_with("unwind", s, NULL, STATUS_FAILED);
+    Text t = str_text(s);
+    exit_with("unwind", &t, NULL, STATUS_FAILED);
 }
 
 // `main`'s value: with `--report`, its outcome line, the value printed between these two, then
@@ -1055,7 +1081,7 @@ void weir_rt_out_bool(uint8_t b) {
 
 void weir_rt_out_str(const char *s) {
     if (!out_begin()) return;
-    print_quoted(stdout, s);
+    print_quoted(stdout, str_text(s));
     out_end();
 }
 
@@ -1141,7 +1167,7 @@ static void out_elems(const char *p, const int64_t *dims, int64_t depth, uint8_t
         }
         case 5:
             memcpy(&s, p, sizeof s);
-            print_quoted(stdout, s);
+            print_quoted(stdout, str_text(s));
             break;
         default: fputs(tag, stdout); break;
         }
@@ -1196,7 +1222,7 @@ static int64_t fresh_id(void) {
 __attribute__((noreturn))
 void weir_rt_par_escape(void) {
     rt_exit_begin();
-    weir_rt_halt("abort `abort` escaped a `par` branch");
+    rt_halt("abort `abort` escaped a `par` branch");
 }
 
 // A frame chunk's size (`src/layout.rs` `FRAME_CHUNK`: 2048 bytes aligned to 16), the smallest
@@ -1217,7 +1243,7 @@ static inline int chunk_keep(void *p, int cls, uint64_t size);
 void *weir_rt_heap_alloc(uint64_t size, uint64_t align) {
     void *p;
     if (__builtin_expect(size >= ((uint64_t)1 << FRAME_CHUNK_LOG), 0)) {
-        if (size > PTRDIFF_MAX) weir_rt_halt("out of memory");
+        if (size > PTRDIFF_MAX) rt_halt("out of memory");
         if (size == ((uint64_t)1 << FRAME_CHUNK_LOG) && (p = chunk_take(0, size, align))) {
             goto counted;
         }
@@ -1268,11 +1294,11 @@ void weir_rt_heap_free(void *p) {
 __attribute__((noinline)) static void *heap_realloc_big(void *p, uint64_t old, uint64_t size,
                                                         uint64_t align) {
     if (old == 0) {
-        if (size > PTRDIFF_MAX) weir_rt_halt("out of memory");
+        if (size > PTRDIFF_MAX) rt_halt("out of memory");
         return rt_alloc_aligned((size_t)size, (size_t)align);
     }
     void *q = size <= PTRDIFF_MAX ? realloc(p, size ? (size_t)size : 8) : NULL;
-    if (!q) weir_rt_halt("out of memory");
+    if (!q) rt_halt("out of memory");
     if (align > MALLOC_ALIGN && ((uintptr_t)q & (uintptr_t)(align - 1)) != 0) {
         void *r = rt_alloc_aligned(size ? (size_t)size : 8, (size_t)align);
         memcpy(r, q, (size_t)(old < size ? old : size));
@@ -1492,7 +1518,7 @@ void *weir_rt_frame_chunk_over(WeirBacking backing, void *env, uint64_t size, ui
     uint64_t osize = (fsize + size - 1) / size * size;
     uint64_t oalign = falign > align ? falign : align;
     WeirOverFrame *o = (WeirOverFrame *)malloc(sizeof(WeirOverFrame));
-    if (!o) weir_rt_halt("out of memory");
+    if (!o) rt_halt("out of memory");
     void *frame = backing(env, NULL, osize, oalign);
     o->frame = frame;
     o->size = osize;
@@ -1631,7 +1657,7 @@ void *weir_rt_root_backing(void *env, void *p, uint64_t size, uint64_t align) {
     if (!p) {
         void *c = chunk_take(cls, size, align);
         if (c) return c;
-        if (size > PTRDIFF_MAX) weir_rt_halt("out of memory");
+        if (size > PTRDIFF_MAX) rt_halt("out of memory");
         return rt_alloc_aligned(size ? (size_t)size : 1, (size_t)align);
     }
     if (!chunk_keep(p, cls, size)) free(p);
@@ -1698,13 +1724,13 @@ static inline size_t arena_chunk_align(const WeirArena *a) {
 // huge alignments segments of their own); the chunk alignment and size sequence stay as they are.
 __attribute__((noinline))
 void *weir_rt_arena_refill_aligned(WeirArena *a, uint64_t size, uint64_t align) {
-    if (size > PTRDIFF_MAX - 64 || align > PTRDIFF_MAX / 4) weir_rt_halt("out of memory");
+    if (size > PTRDIFF_MAX - 64 || align > PTRDIFF_MAX / 4) rt_halt("out of memory");
     if (align == 0) align = 1;
     size_t need = size ? (size_t)size : 8;
     need = (need + 7) & ~(size_t)7;
     size_t first = (size_t)arena_pad(CHUNK_HDR, (size_t)align);
-    if (need > PTRDIFF_MAX - first) weir_rt_halt("out of memory");
-    if (!a->backing) weir_rt_halt("an arena with no backing allocator");
+    if (need > PTRDIFF_MAX - first) rt_halt("out of memory");
+    if (!a->backing) rt_halt("an arena with no backing allocator");
     WeirChunk *bump = arena_bump_chunk(a);
     if (align > CHUNK_ALIGN_CAP) {
         size_t bytes = first + need;
@@ -1844,7 +1870,7 @@ void weir_rt_pool_init(WeirPool *p, WeirBacking backing, void *env) {
 // The backing of a header a move left behind: an allocation through it halts.
 static void *pool_moved_backing(void *env, void *p, uint64_t size, uint64_t align) {
     (void)env, (void)p, (void)size, (void)align;
-    weir_rt_halt("stale pool handle");
+    rt_halt("stale pool handle");
 }
 
 // Poisons the header a move copied elsewhere (native lowering's `relocate_pool`): with no
@@ -1866,7 +1892,7 @@ int64_t weir_rt_pool_alloc(WeirPool *p, uint64_t size, uint64_t align) {
     } else {
         if (p->len == p->cap) {
             // A handle's slot index is 32 bits: a table of 2^32 slots is full.
-            if (p->cap > UINT32_MAX / 2) weir_rt_halt("out of memory");
+            if (p->cap > UINT32_MAX / 2) rt_halt("out of memory");
             uint32_t ncap = p->cap ? p->cap * 2 : 16;
             WeirPoolSlot *nslots = (WeirPoolSlot *)p->backing(
                 p->env, NULL, (uint64_t)ncap * sizeof(WeirPoolSlot), _Alignof(WeirPoolSlot));
@@ -2451,7 +2477,7 @@ static int64_t progress_total(void) {
 }
 
 static void *arena_bump(WeirArena *a, size_t n) {
-    if (n > PTRDIFF_MAX) weir_rt_halt("out of memory");
+    if (n > PTRDIFF_MAX) rt_halt("out of memory");
     n = (n + 7) & ~(size_t)7;
     if (a->cur && (size_t)(a->end - a->cur) >= n) {
         void *p = a->cur;
@@ -2487,7 +2513,7 @@ void weir_rt_slots_init(WeirSlots *t) {
 }
 
 __attribute__((noinline, cold)) static void rt_gone(void) {
-    weir_rt_halt("a `Slots` table used after `slot_drop`");
+    rt_halt("a `Slots` table used after `slot_drop`");
 }
 
 static inline WeirSlotsRt *rt_of(WeirSlots *t) {
@@ -2955,7 +2981,7 @@ static DevWorker dev_workers[WEIR_DEV_MAX_WORKERS] = {
 static void *raw_grow(void *p, size_t n, size_t size) {
     size_t bytes;
     void *q = __builtin_mul_overflow(n, size, &bytes) || bytes > PTRDIFF_MAX ? NULL : realloc(p, bytes);
-    if (!q) weir_rt_halt("out of memory");
+    if (!q) rt_halt("out of memory");
     return q;
 }
 
@@ -2967,11 +2993,11 @@ static int dev_me(void) {
     if (dev_w >= 0) return 0;
     int w = 0;
     while (w < WEIR_DEV_MAX_WORKERS && dev_workers[w].taken) w++;
-    if (w == WEIR_DEV_MAX_WORKERS) weir_rt_halt("too many threads use the device");
+    if (w == WEIR_DEV_MAX_WORKERS) rt_halt("too many threads use the device");
     int r = weir_dev_attach(w);
     if (r < 0) {
         if (weir_dev_exhausted(-r)) return -r;
-        weir_rt_halt("a device worker could not be attached");
+        rt_halt("a device worker could not be attached");
     }
     dev_workers[w].taken = 1;
     dev_w = w;
@@ -3633,7 +3659,7 @@ static inline __attribute__((always_inline)) void slot_park_in(WeirSlots *t, con
                                                                  WeirFrame *k, int64_t group) {
     WeirSlotsRt *rt = rt_of(t);
     int64_t i = slot_key(rt, w);
-    if (i < 0) weir_rt_halt("park with a stale waker");
+    if (i < 0) rt_halt("park with a stale waker");
     WeirSlot *s = slot_at(rt, i);
     label_in(rt, k);
     s->cont = k;
@@ -3647,7 +3673,7 @@ static inline __attribute__((always_inline)) void slot_park_in(WeirSlots *t, con
         slot_free(rt, my_shard(rt), i);
         ready_push(rt, k, 0);
     } else {
-        weir_rt_halt("park with a stale waker");
+        rt_halt("park with a stale waker");
     }
 }
 
@@ -3744,7 +3770,7 @@ static WeirFrame *next_nap(WeirSlotsRt *rt, WeirShard *me, int64_t *inflight) {
 int64_t weir_rt_slot_next(WeirSlots *t) {
     WeirSlotsRt *rt = rt_of(t);
     WeirShard *me = my_shard(rt);
-    if (__atomic_load_n(&me->hand, __ATOMIC_RELAXED)) weir_rt_halt("`slot_next` with a continuation in hand");
+    if (__atomic_load_n(&me->hand, __ATOMIC_RELAXED)) rt_halt("`slot_next` with a continuation in hand");
     me->none_inflight = -1;
     me->reap_owes = 0; // it looks for work itself
     int64_t inflight = 0;
@@ -3830,7 +3856,7 @@ static void held_put(WeirFrame *k, WeirCompletion c) {
 static void held_take(WeirFrame *k, WeirCompletion *c) {
     int64_t i = -(int64_t)k->slot - 1;
     pthread_mutex_lock(&held_lock);
-    if (i >= held_len || held[i].k != k) weir_rt_halt("a held completion's record is gone");
+    if (i >= held_len || held[i].k != k) rt_halt("a held completion's record is gone");
     *c = held[i].c;
     held[i] = (WeirHeld){NULL, {0, held_free, 0}};
     held_free = i + 1;
@@ -3844,14 +3870,14 @@ WeirFrame *weir_rt_slot_take(WeirSlots *t) {
     WeirSlotsRt *rt = rt_of(t);
     WeirShard *me = my_shard(rt);
     WeirFrame *k = me->hand;
-    if (!k) weir_rt_halt("`slot_take` with nothing taken");
+    if (!k) rt_halt("`slot_take` with nothing taken");
     __atomic_store_n(&me->hand, NULL, __ATOMIC_RELAXED);
     taken = (WeirCompletion){0, 0, 0}; // a continuation without a completion takes none
     if (k->slot > 0) {
         int64_t i = k->slot - 1;
         WeirSlot *s = i < __atomic_load_n(&rt->len, __ATOMIC_ACQUIRE) ? slot_at(rt, i) : NULL;
         if (!s || slot_state(s) != SLOT_DONE || s->cont != k) {
-            weir_rt_halt("`slot_take` of a continuation whose completion entry is gone");
+            rt_halt("`slot_take` of a continuation whose completion entry is gone");
         }
         WeirCompletion c = s->done;
         slot_free(rt, me, i);
@@ -3873,12 +3899,12 @@ enum { SLOT_JOINED = INT32_MIN };
 void weir_rt_slot_drive(WeirFrame *k, uint8_t cancel) {
     if (k->slot == SLOT_JOINED) {
         k->slot = 0;
-        if (cancel) weir_rt_halt("cancel of a group's join");
+        if (cancel) rt_halt("cancel of a group's join");
         return;
     }
     WeirCompletion c;
     held_take(k, &c);
-    if (cancel) weir_rt_halt("cancel of a completed op's continuation");
+    if (cancel) rt_halt("cancel of a completed op's continuation");
     taken = c;
 }
 
@@ -3902,7 +3928,7 @@ void weir_rt_slot_done(WeirSlots *t) {
     WeirShard *me = my_shard(rt);
     int found = running_dec(me, &left);
     for (WeirShard *s = shards_of(rt); s && !found; s = shard_next(s)) found = running_dec(s, &left);
-    if (!found) weir_rt_halt("`slot_done` with nothing running");
+    if (!found) rt_halt("`slot_done` with nothing running");
     progress_bump();
     if (left == 0) quiet_notify(rt, me);
 }
@@ -3924,7 +3950,7 @@ WeirFrame *weir_rt_slot_take_parked(WeirSlots *t) {
                 best_gen = g;
             }
         }
-        if (best < 0) weir_rt_halt("`slot_take_parked` with nothing parked");
+        if (best < 0) rt_halt("`slot_take_parked` with nothing parked");
         WeirSlot *s = slot_at(rt, best);
         if (!slot_cas(s, best_gen, SLOT_PARKED, SLOT_FREE)) continue;
         WeirFrame *k = s->cont;
@@ -3959,7 +3985,7 @@ static int64_t group_walks = 0;
 static WeirSlot *group_at(WeirSlotsRt *rt, const WeirWaker *g) {
     int64_t i = slot_key(rt, g);
     WeirSlot *s = i >= 0 ? slot_at(rt, i) : NULL;
-    if (!s || slot_state(s) != SLOT_GROUP) weir_rt_halt("a group of another table");
+    if (!s || slot_state(s) != SLOT_GROUP) rt_halt("a group of another table");
     return s;
 }
 
@@ -4031,7 +4057,7 @@ void weir_rt_slot_group_join(WeirSlots *t, const WeirWaker *g, WeirFrame *k, Wei
     k->slot = SLOT_JOINED;
     rt_enter();
     int64_t old = __atomic_load_n(&s->group_live, __ATOMIC_ACQUIRE);
-    if (old & GROUP_JOINED) weir_rt_halt("a join of a group closed or joined");
+    if (old & GROUP_JOINED) rt_halt("a join of a group closed or joined");
     s->cont = k;
     __atomic_store_n(&s->group, (int32_t)pw, __ATOMIC_RELAXED);
     // A task of a cancelled group parks in this join (its group word names a live group: the task
@@ -4067,7 +4093,7 @@ void weir_rt_slot_group_close(WeirSlots *t, const WeirWaker *g) {
     WeirSlotsRt *rt = rt_of(t);
     WeirSlot *s = group_at(rt, g);
     if (__atomic_load_n(&s->group_live, __ATOMIC_ACQUIRE) != 0) {
-        weir_rt_halt("`slot_group_close` of a group with a task not ended");
+        rt_halt("`slot_group_close` of a group with a task not ended");
     }
     // A cancel's walk holds the runtime lock from its first slot read to its last, and a group
     // slot it saw, or queued by its word, must stay that group's until it ends, or a scope opened
@@ -4125,7 +4151,7 @@ WeirFrame *weir_rt_slot_take_joined_parked(WeirSlots *t) {
     WeirSlotsRt *rt = rt_of(t);
     for (;;) {
         int64_t gen = 0, i = joined_parked(rt, &gen);
-        if (i < 0) weir_rt_halt("`slot_take_joined_parked` with no task of a joined group parked");
+        if (i < 0) rt_halt("`slot_take_joined_parked` with no task of a joined group parked");
         WeirSlot *s = slot_at(rt, i);
         if (!slot_cas(s, gen, SLOT_PARKED, SLOT_FREE)) continue;
         WeirFrame *k = s->cont;
@@ -4155,11 +4181,11 @@ void weir_rt_slot_drop(WeirSlots *t) {
         open = 1;
         holding |= (__atomic_load_n(&s->group_live, __ATOMIC_ACQUIRE) & GROUP_JOINED) != 0;
     }
-    if (holding) weir_rt_halt("`slot_drop` of a table holding continuations");
+    if (holding) rt_halt("`slot_drop` of a table holding continuations");
     if (__atomic_load_n(&rt->blocking, __ATOMIC_SEQ_CST) > 0) {
-        weir_rt_halt("`slot_drop` of a table with a blocking call");
+        rt_halt("`slot_drop` of a table with a blocking call");
     }
-    if (open) weir_rt_halt("`slot_drop` of a table with a group not closed");
+    if (open) rt_halt("`slot_drop` of a table with a group not closed");
     if (rt->cancel_fd1) weir_dev_cancel_fd_close((int)rt->cancel_fd1 - 1);
     WeirSlotsRt **at = &live_tables;
     while (*at != rt) at = &(*at)->live_next;
@@ -4281,7 +4307,7 @@ static WeirDesc *desc_open(int64_t fd) {
 // The open descriptor `fd` names; a closed or unknown one is ill, as in the interpreter.
 static WeirDesc *desc_of(int64_t fd) {
     WeirDesc *d = desc_open(fd);
-    if (!d) weir_rt_halt("a device op names no open descriptor");
+    if (!d) rt_halt("a device op names no open descriptor");
     return d;
 }
 
@@ -5580,7 +5606,7 @@ static WeirCompletion device_complete(const WeirPending *p) {
     case WEIR_DEV_ACCEPT: {
         WeirDesc *l = desc_of(pending_fd(p));
         if (l->kind != DESC_LISTENER || l->stopped) return res_err(EINVAL);
-        if (l->npend == 0) weir_rt_halt("an accept with no pending connection completed");
+        if (l->npend == 0) rt_halt("an accept with no pending connection completed");
         return res_ok(backlog_pop(l));
     }
     case WEIR_DEV_RECV: {
@@ -5691,7 +5717,7 @@ static WeirCompletion device_complete(const WeirPending *p) {
         (void)desc_of(pending_fd(p));
         return res_ok(p->x);
     default:
-        weir_rt_halt("unknown device op");
+        rt_halt("unknown device op");
     }
 }
 
@@ -5707,7 +5733,7 @@ static int dev_timer(int64_t op) {
 static void slot_publish(WeirSlot *s, int64_t gen, int64_t from) {
     while (!slot_cas(s, gen, from, SLOT_INFLIGHT)) {
         int64_t tag = slot_tag(s);
-        if (tag_gen(tag) != gen || tag_state(tag) != SLOT_NOTIFIED) weir_rt_halt("submit with a stale waker");
+        if (tag_gen(tag) != gen || tag_state(tag) != SLOT_NOTIFIED) rt_halt("submit with a stale waker");
         from = SLOT_NOTIFIED;
         s->woken = s->pend.op == WEIR_DEV_PARK_TIMEOUT;
     }
@@ -5736,7 +5762,7 @@ void weir_rt_slot_submit(WeirSlots *t, const WeirWaker *w, WeirFrame *k, int64_t
     if (dev_real) fd_sync_seen(&p);
     WeirSlotsRt *rt = rt_of(t);
     int64_t i = slot_key(rt, w);
-    if (i < 0) weir_rt_halt("submit with a stale waker");
+    if (i < 0) rt_halt("submit with a stale waker");
     WeirSlot *s = slot_at(rt, i);
     label_in(rt, k);
     int64_t gw = __atomic_load_n(&s->group, __ATOMIC_RELAXED);
@@ -5744,7 +5770,7 @@ void weir_rt_slot_submit(WeirSlots *t, const WeirWaker *w, WeirFrame *k, int64_t
     // A `Notified` slot's notification is dropped, but a timed park keeps it: it starts woken. A
     // parked or used slot is a stale waker.
     if (tag_gen(tag) != w->gen || (from != SLOT_EMPTY && from != SLOT_NOTIFIED)) {
-        weir_rt_halt("submit with a stale waker");
+        rt_halt("submit with a stale waker");
     }
     s->cont = k;
     s->pend = p;
@@ -6712,7 +6738,7 @@ void weir_rt_sys_run(int64_t op, void *a, void *b, int64_t len, void *b2, int64_
     if (op == WEIR_DEV_GETRANDOM) {
         if (dev_real) {
             if (weir_dev_getrandom(b, (uint64_t)len) != 0) {
-                weir_rt_halt("the device's entropy could not be read (getrandom)");
+                rt_halt("the device's entropy could not be read (getrandom)");
             }
         } else {
             rt_enter();
@@ -6824,7 +6850,7 @@ uint8_t weir_rt_sys_run_in(WeirSlots *t, int64_t op, void *a, void *b, int64_t l
         int64_t fd1 = __atomic_load_n(&rt->cancel_fd1, __ATOMIC_SEQ_CST);
         if (!fd1) {
             int fd = weir_dev_cancel_fd();
-            if (fd < 0) weir_rt_halt("a `sys_run_in` cancel descriptor could not be made");
+            if (fd < 0) rt_halt("a `sys_run_in` cancel descriptor could not be made");
             int64_t none = 0;
             if (__atomic_compare_exchange_n(&rt->cancel_fd1, &none, (int64_t)fd + 1, 0,
                                             __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
@@ -7151,7 +7177,7 @@ static void on_fault(int sig, siginfo_t *si, void *ctx) {
     if (raised && guard_main && guard_lo == guard_hi) guard_read_main();
 #endif
     // A thread overflowing while another halts (or overflows) pauses until that one's `_exit`.
-    if (raised && at >= guard_lo && at < guard_hi) halt_now("stack overflow");
+    if (raised && at >= guard_lo && at < guard_hi) halt_now(c_text("stack overflow"));
     // Any other fault takes the default action when its instruction runs again; a sent signal has none.
     signal(sig, SIG_DFL);
     if (!raised) raise(sig);
@@ -7226,7 +7252,7 @@ static void run_branch(WeirBranch *b) {
     if (b->frame) {
         b->branch(b->env, b->index, b->frame, 1, &b->unw);
         while (b->branch(b->env, b->index, b->frame, 0, &b->unw)) {
-            weir_rt_halt("par branch suspended in threaded mode");
+            rt_halt("par branch suspended in threaded mode");
         }
     } else {
         b->branch(b->env, b->index, NULL, 1, &b->unw);
@@ -7342,7 +7368,7 @@ static void *par_block(int64_t n, size_t size) {
     size_t bytes;
     void *p = NULL;
     if (!__builtin_mul_overflow((size_t)n, size, &bytes) && bytes <= PTRDIFF_MAX) p = malloc(bytes);
-    if (!p) weir_rt_halt("out of memory");
+    if (!p) rt_halt("out of memory");
     return p;
 }
 
@@ -7384,7 +7410,7 @@ static void *par_threaded(int64_t n, WeirBranchFn branch, void *env, unsigned ch
     // Deep step chains: a resumed task runs on the branch's own stack.
     pthread_attr_setstacksize(&attr, 8u << 20);
     for (int64_t b = 1; b < n; b++) {
-        if (pthread_create(&tids[b], &attr, branch_thread, &bs[b]) != 0) weir_rt_halt("thread start failed");
+        if (pthread_create(&tids[b], &attr, branch_thread, &bs[b]) != 0) rt_halt("thread start failed");
     }
     pthread_attr_destroy(&attr);
     par_mode = 1;
@@ -7490,7 +7516,7 @@ void *weir_rt_par(int64_t n, WeirBranchFn branch, void *env, int64_t frame_size,
         size_t bytes;
         if (__builtin_mul_overflow((size_t)n, (size_t)stride, &bytes) || bytes > PTRDIFF_MAX
             || !(frames = (unsigned char *)harness_alloc_aligned(bytes, (size_t)al))) {
-            weir_rt_halt("out of memory");
+            rt_halt("out of memory");
         }
     }
     void *u = threadable ? par_threaded(n, branch, env, frames, stride)
@@ -7966,9 +7992,9 @@ void weir_rt_init(int argc, char **argv) {
     if (!dev || strcmp(dev, "sim") != 0) {
         if (weir_dev_init(WEIR_DEV_MAX_WORKERS) < 0) {
 #if defined(__APPLE__)
-            weir_rt_halt("the device backend did not start (WEIR_DEVICE: sim or kqueue)");
+            rt_halt("the device backend did not start (WEIR_DEVICE: sim or kqueue)");
 #else
-            weir_rt_halt("the device backend did not start (WEIR_DEVICE: sim, uring or epoll)");
+            rt_halt("the device backend did not start (WEIR_DEVICE: sim, uring or epoll)");
 #endif
         }
         dev_real = 1;
@@ -8026,8 +8052,8 @@ void weir_rt_confine(int64_t held) {
 #endif
     if (alloc_count_path) {
         alloc_count_file = fopen(alloc_count_path, "wb");
-        if (!alloc_count_file) weir_rt_halt("--confine: the --alloc-count-file did not open");
+        if (!alloc_count_file) rt_halt("--confine: the --alloc-count-file did not open");
     }
     const char *why = weir_dev_confine(held);
-    if (why) weir_rt_halt(why);
+    if (why) rt_halt(why);
 }

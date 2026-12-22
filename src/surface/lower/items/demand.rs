@@ -238,6 +238,13 @@ pub(super) struct Demand<'n> {
     pending: PerPass<BTreeSet<usize>>,
     /// Reached `Early` declarations not yet scanned.
     early: Vec<Item>,
+    /// The unwritten `canon` of each `copy` type, by the type's item.
+    copies: FxMap<Item, usize>,
+    /// The first unwritten `canon`.
+    unwritten: usize,
+    /// Whether `Clone` is reached: from the start where an earlier set declares it, whose
+    /// items may resolve it at a type of this one.
+    clone: bool,
     /// The item whose declaration is scanned (`enter`), by its dense index, and what each one
     /// scanned names.
     from: Option<u32>,
@@ -250,11 +257,14 @@ pub(super) struct Demand<'n> {
 impl<'n> Demand<'n> {
     /// The reach over `early` and the body passes' lists (`bodies`), its roots marked: every
     /// root entry, every `Early` declaration `early_root` holds of, and a `canon` or
-    /// `link`/`model` handler serving an effect no `Early` list holds (the prelude's).
+    /// `link`/`model` handler serving an effect no `Early` list holds (the prelude's). A
+    /// `canon` from index `unwritten` on, a `copy` type's `Clone` that no impl writes
+    /// (`impls::copy_clones`), is reached where its type and `Clone` are, whoever asks for it.
     pub(super) fn new(
         early: &'n Early,
         bodies: PerPass<Vec<Entry<'n, '_>>>,
         early_root: impl Fn(crate::syntax::Span) -> bool,
+        unwritten: usize,
         prior: &'n FxMap<String, FileId>,
     ) -> Self {
         let mut named: FxMap<&'n str, Item> = FxMap::default();
@@ -279,7 +289,7 @@ impl<'n> Demand<'n> {
                 Some(&e) => with_effect[e].push(item),
                 None => roots.push(item),
             };
-        for (i, c) in early.canons.iter().enumerate() {
+        for (i, c) in early.canons[..unwritten].iter().enumerate() {
             serve(&c.effect, Item::Canon(i), &mut roots);
         }
         for (pass, list) in bodies.iter() {
@@ -309,7 +319,7 @@ impl<'n> Demand<'n> {
                 .map(|(i, _)| Item::Effect(i)),
         );
         roots.extend(
-            (early.canons.iter().enumerate())
+            (early.canons[..unwritten].iter().enumerate())
                 .filter(|(_, c)| early_root(c.span))
                 .map(|(i, _)| Item::Canon(i)),
         );
@@ -331,6 +341,13 @@ impl<'n> Demand<'n> {
         for (k, n) in lens.enumerate() {
             base[k + 1] = base[k] + n as u32;
         }
+        let copies: FxMap<Item, usize> = (early.canons.iter().enumerate().skip(unwritten))
+            .filter_map(|(i, c)| match &c.effect_args[0].0 {
+                Ty::Named(n, ..) => Some((*named.get(&**n)?, i)),
+                _ => None,
+            })
+            .collect();
+        let clone = !copies.is_empty() && !named.contains_key(super::impls::CLONE);
         let mut demand = Demand {
             named,
             with_effect,
@@ -338,6 +355,9 @@ impl<'n> Demand<'n> {
             names: bodies.map(|_, list| list.iter().map(|e| e.name).collect()),
             pending: PerPass::default(),
             early: Vec::new(),
+            copies,
+            unwritten,
+            clone,
             from: None,
             edges: Named {
                 base,
@@ -376,6 +396,11 @@ impl<'n> Demand<'n> {
         if !self.reached.insert(item) {
             return;
         }
+        if self.clone
+            && let Some(&i) = self.copies.get(&item)
+        {
+            self.mark(Item::Canon(i));
+        }
         match item {
             Item::Body(pass, i) => {
                 self.pending.get_mut(pass).insert(i);
@@ -384,6 +409,14 @@ impl<'n> Demand<'n> {
                 self.early.push(item);
                 for k in 0..self.with_effect[e].len() {
                     self.mark(self.with_effect[e][k]);
+                }
+                if self.named.get(super::impls::CLONE) == Some(&item) {
+                    self.clone = true;
+                    let copies: Vec<usize> = (self.copies.iter())
+                        .filter(|(t, _)| self.reached.contains(t))
+                        .map(|(_, &i)| i)
+                        .collect();
+                    copies.into_iter().for_each(|i| self.mark(Item::Canon(i)));
                 }
             }
             Item::Bound(_) | Item::Enum(_) | Item::Canon(_) => self.early.push(item),
@@ -437,6 +470,7 @@ impl<'n> Demand<'n> {
                 Item::Bound(i) => self.bound_item(&early.bounds[i]),
                 Item::Enum(i) => self.enum_decl(&early.enums[i]),
                 Item::Effect(i) => self.effect_decl(&early.effects[i]),
+                Item::Canon(i) if self.unwritten <= i => self.unwritten_canon(&early.canons[i]),
                 Item::Canon(i) => self.canon_decl(&early.canons[i]),
                 Item::Body(..) => unreachable!("a body is pending, not early"),
             }
@@ -694,6 +728,17 @@ impl<'n> Demand<'n> {
             }
             for (e, _) in row.iter().flatten() {
                 self.reach(e);
+            }
+        }
+    }
+
+    /// Reaches what `c`, a `canon` no impl writes, names; no code of the program names it, so
+    /// nothing it names is thereby used (`edges`).
+    fn unwritten_canon(&mut self, c: &CanonDecl) {
+        let bounds = (c.tparams.iter()).flat_map(|tp| tp.bound.canon.iter().map(|b| &b.effect));
+        for n in [&c.effect, &c.handler].into_iter().chain(bounds) {
+            if let Some(&item) = self.named.get(n.as_str()) {
+                self.mark(item);
             }
         }
     }

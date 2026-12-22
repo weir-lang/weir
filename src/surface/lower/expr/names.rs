@@ -19,21 +19,17 @@ impl<'a> BodyLowerer<'a> {
             {
                 self.caps.mark_moved(SELF_PARAM);
                 self.unify_expected(expected, &ty);
-                let (var, ty) = self.typed(ExprKind::Var(SELF_PARAM.into()), span, ty);
-                self.record_read(&var, None);
-                return (var, ty);
+                return self.typed(ExprKind::Var(SELF_PARAM.into()), span, ty);
             }
             // A handler's state is no value: Core W types `self` whole as an error, and
             // the `Field` arm reads `self.f` from the clause context.
             let ty = self.self_ty.as_ref().map_or(ITy::Error, ITy::from_ty);
             return self.typed(ExprKind::Var("self".into()), span, ty);
         }
-        if let Some(Local { ty, at, core, .. }) = self.use_local(id) {
+        if let Some(Local { ty, core, .. }) = self.use_local(id) {
             self.caps.mark_moved(&core);
             self.unify_expected(expected, &ty);
-            let (var, ty) = self.typed(ExprKind::Var(core), span, ty);
-            self.record_read(&var, at);
-            return (var, ty);
+            return self.typed(ExprKind::Var(core), span, ty);
         }
         let resolved_item = self.env.lookup_in_file(id.span.file, id);
         if resolved_item.is_none() && self.env.report.ambiguous_at(id.span) {
@@ -87,11 +83,9 @@ impl<'a> BodyLowerer<'a> {
             return self.error_node(span);
         }
         // If it's a capability in scope used as a value, pass it through so Core W reports R-Cap/R-NoMove
-        if self.caps.lookup_by_name(&id.name).is_some() {
-            return (
-                self.mk(ExprKind::Var(id.name.clone()), span, ITy::Error),
-                ITy::Error,
-            );
+        if let Some(c) = self.caps.lookup_by_name(&id.name) {
+            let core = c.arg_kind.to_string();
+            return self.typed(ExprKind::Var(core), span, ITy::Error);
         }
         // A variant of the expected enum no name in scope is (decision 4295).
         let path = std::slice::from_ref(id);
@@ -165,9 +159,9 @@ impl<'a> BodyLowerer<'a> {
         }
         let hint = self.env.variant_hint(path);
         let msg = format!("`{}` is not in scope{hint}", id.name);
-        // A std item's name: reported once per file, naming its `use` when nothing of that name
-        // is in scope (`Env::unresolved`).
-        if hint.is_empty() && crate::stdlib::module_of(&id.name).is_some() {
+        // The name of a `pub` item of std's or of a loaded module: reported once per file, naming
+        // its `use` when nothing of that name is in scope (`Env::unresolved`).
+        if hint.is_empty() && self.env.has_import(id) {
             self.env.unresolved(id, msg);
         } else {
             self.err(SRule::Name, id.span, msg);

@@ -2119,10 +2119,6 @@ impl<'p> Checker<'p> {
         };
         let mut eff = il.eff;
         eff.join(ih.eff);
-        if flow.dead {
-            ctx.scopes.pop();
-            return ExprInfo::new(Ty::Unit, eff);
-        }
         let counter = Counter {
             var: var.to_string(),
             span: var_span,
@@ -2361,7 +2357,6 @@ impl<'p> Checker<'p> {
                 // Storing into a moved-out field of an owned `self` re-initialises it.
                 let refill =
                     self_field(place).and_then(|f| ctx.self_fields.as_ref().and_then(|m| m.get(f)));
-                let was_owned = !initialising && refill.is_none_or(|id| flow.get(id));
                 let may_hold = !initialising && refill.is_none_or(|id| flow.may_own(id));
                 if let Some(id) = refill {
                     self.renew(ctx, flow, id);
@@ -2380,7 +2375,7 @@ impl<'p> Checker<'p> {
                 {
                     self.expect_ty(&pt, &rt, rhs.span);
                 }
-                if was_owned && self.must_destroy(&pt) {
+                if may_hold && self.must_destroy(&pt) {
                     let msg = format!(
                         "assigning over a place of type `{pt}` drops its old value implicitly"
                     );
@@ -4193,6 +4188,7 @@ impl<'p> Checker<'p> {
             );
             self.err_noted(rule, span, msg, LocalInfo::held_note(l));
         }
+        self.crossed_withs_use(ctx, flow, (what, target_scope), span);
         let mut state = flow.fork();
         // A jump to a loop that crosses no `with` runs only the scope ends a block
         // end runs with its facts, so the target keeps what held at the jump (R-OverflowFact

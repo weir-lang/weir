@@ -541,6 +541,7 @@ impl<'s> Parser<'s> {
             return Ok(());
         }
         if self.peek().kind != TokenKind::Ident {
+            self.no_lifetime()?;
             return self.expected("type");
         }
         let (n, _) = self.ident()?;
@@ -940,7 +941,7 @@ impl<'s> Parser<'s> {
     /// A clause parameter: `name`, its type the op's, or `name: T`, checked against it.
     pub(super) fn clause_param(&mut self) -> PResult<()> {
         self.sub(SyntaxKind::Param, |p| {
-            p.ident()?;
+            p.value_name("parameter")?;
             if p.eat_sym(Sym::Colon) {
                 p.item_ty()?;
             }
@@ -964,7 +965,7 @@ impl<'s> Parser<'s> {
     /// A fn-item parameter: `name: &out T` is a `&mut T` the callee must initialise (R-Init).
     fn fn_param(&mut self) -> PResult<()> {
         self.sub(SyntaxKind::Param, |p| {
-            p.ident()?;
+            p.value_name("parameter")?;
             p.expect_sym(Sym::Colon)?;
             if p.is_sym(Sym::Amp) && p.word_at(1) == "out" && !matches!(p.word_at(2), "" | "mut") {
                 p.bump();

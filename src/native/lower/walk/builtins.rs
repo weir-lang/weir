@@ -495,8 +495,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 let val = self.temp_local(elem_mty, Rvalue::Use(vop));
                 let depth = self.guards.len();
                 if self.destroy_runs(&elem_ty, None) {
-                    let g = UnwindGuard::Destroy(val, elem_ty.clone(), span);
-                    self.guards.push((g, self.scopes.len() - 1));
+                    self.guard(UnwindGuard::Destroy(val, elem_ty.clone(), span));
                 }
                 let trapped = self.trap_unless(&cap, ok, msg, span, |_| {});
                 self.guards.truncate(depth);

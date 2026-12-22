@@ -50,7 +50,7 @@ use bodies::{
     lower_struct_item, lower_trait_impl_item, opaque_fn,
 };
 use demand::{Demand, Early, Entry, Item, Kept, Named, Pass, PerPass};
-use impls::{generic_methods, lower_impls};
+use impls::{absent_impls, copy_clones, generic_methods, lower_impls};
 use materialise::{Materialised, materialise};
 use sigs::{
     header_sig, lower_extern_sig, lower_fn_sig, lower_handler_sig, provided_sig, register_template,
@@ -916,6 +916,17 @@ fn lower_set(
     for (id, c) in canons {
         prog.canons.push(d.rebased(c, id));
     }
+    prog.absent
+        .impls
+        .extend(absent_impls(&mut env, &left_out.impls));
+    let unwritten = prog.canons.len() - start.canons;
+    let copies = copy_clones(&mut env, &d);
+    for (at, c) in copies {
+        let id = ItemId(prog.items.len() as u32);
+        prog.items.push(Default::default());
+        d.origins.push((id, at));
+        prog.canons.push(d.rebased(c, id));
+    }
 
     // Passes 5 to 7: the bodies of the items the program reaches (`demand`), each pass's in its
     // list's order: handlers and trait impls first, so that a handler's inferred answer is known
@@ -1065,7 +1076,7 @@ fn lower_set(
         instances: Vec::new(),
         failed_bodies,
     };
-    let mut demand = Demand::new(&early, bodies, |s| root_file(s.file), prior);
+    let mut demand = Demand::new(&early, bodies, |s| root_file(s.file), unwritten, prior);
     // The private items of the judged files, each judged by whether a root reaches it
     // (`unused::unreached`), with what its warning says.
     let judged_items = judge_items(&env, &d, &tasks, &mut demand);
@@ -1140,7 +1151,7 @@ fn lower_set(
                     let mut f_decl = opaque_fn(&env, &mut out.prog, t);
                     if left_out.absent.contains(&t.ast.body.span) {
                         f_decl.test = t.test;
-                        out.prog.absent.insert(f_decl.name.clone());
+                        out.prog.absent.fns.insert(f_decl.name.clone());
                     }
                     f_decl
                 }
@@ -1299,9 +1310,11 @@ fn lower_set(
             }
         }
     }
-    for (c, kept) in canons.into_iter().zip(kept_canons) {
+    for (i, (c, kept)) in canons.into_iter().zip(kept_canons).enumerate() {
         match kept {
             true => p.canons.push(c),
+            // One no impl writes is of the program only where its type is.
+            false if unwritten <= i => {}
             false => {
                 unreached_traits(&c.tparams, &mut unreached.traits);
                 unreached.traits.insert(c.effect);

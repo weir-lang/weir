@@ -248,7 +248,7 @@ impl<'p> Checker<'p> {
     /// until its `with` ends, so this code may not use that storage meanwhile, even to read it.
     /// A block's tasks are in scope until its end is checked, so those of a block whose end
     /// this is count.
-    fn child_written_use(&mut self, ctx: &Ctx, flow: &Flow, id: usize, span: Span) {
+    pub(super) fn child_written_use(&mut self, ctx: &Ctx, flow: &Flow, id: usize, span: Span) {
         if !ctx.has_children {
             return;
         }

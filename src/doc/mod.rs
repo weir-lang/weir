@@ -198,6 +198,7 @@ pub fn load(
         library: true,
         std: StdLoad::Whole,
         partial: crate::surface::Partial::Dropped,
+        blessing: false,
     };
     let (path, src) = match target {
         Target::File(p) => {

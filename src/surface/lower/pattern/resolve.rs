@@ -24,8 +24,8 @@ fn int_bounds(t: &ITy) -> Option<IntDom> {
 
 /// Resolves one arm's pattern; reports through `env` (S-Name) and `errors`. `self_head` is
 /// the Core W name of the type `Self` names, in an `impl`. `ty` is the scrutinee's type when an arm
-/// writes a variant no name in scope is (`needs_type`): a variant `V` or `E::V` of the enum it
-/// is then resolves by it (decision 4295).
+/// needs it (`needs_type`): a bare `V` its enum declares is that variant, whatever a name in
+/// scope is, and `E::V` is by it where no name in scope is it (decision 4295).
 pub(in crate::surface::lower) fn resolve(
     env: &mut Env,
     p: &ast::Pattern,
@@ -42,15 +42,14 @@ pub(in crate::surface::lower) fn resolve(
     pat
 }
 
-/// Whether `p` writes a variant `V` or `E::V` that no name in scope resolves, a bare prelude or
-/// built-in name some enum also declares a variant of (`shadowed_variant`'s hint), an integer
-/// pattern, whose coverage the type's values bound, or an array pattern, which is a slice's
-/// at a view, so the scrutinee's type may (`resolve`).
+/// Whether `p` writes a variant `V` or `E::V` that no name in scope resolves, a bare `V` that
+/// several enums declare, an integer pattern, whose coverage the type's values bound, or an
+/// array pattern, which is a slice's at a view, so the scrutinee's type may (`resolve`).
 pub(in crate::surface::lower) fn needs_type(env: &Env, p: &ast::Pattern) -> bool {
     match p {
         ast::Pattern::Variant { path, args, .. } => {
             !env.peek_variant_path(path)
-                || matches!(path.as_slice(), [v] if env.scope.names_shadowed_builtin(&v.name))
+                || matches!(path.as_slice(), [v] if env.decls.several_variants(&v.name))
                 || args.iter().flatten().any(|a| needs_type(env, a))
         }
         ast::Pattern::Struct { fields, .. } => fields.iter().any(|(_, a)| needs_type(env, a)),
@@ -77,7 +76,7 @@ fn int_pat(
 ) -> Pat {
     let t = suf
         .map(ITy::Fixed)
-        .or_else(|| ty.map(|t| strip_borrows(t).clone()));
+        .or_else(|| ty.map(|t| matched(t).clone()));
     let dom = t.as_ref().and_then(int_bounds);
     if let (Some((min, max, _)), Some(t)) = (dom, &t)
         && let Some(v) = [lo, hi].into_iter().find(|v| !(min..=max).contains(v))
@@ -120,7 +119,7 @@ fn range_pat(
         let suf = ends().find_map(|p| int(p)?.1);
         let dom = (suf
             .map(ITy::Fixed)
-            .or_else(|| ty.map(|t| strip_borrows(t).clone())))
+            .or_else(|| ty.map(|t| matched(t).clone())))
         .as_ref()
         .and_then(int_bounds);
         let ab = match (lo.and_then(int), hi.and_then(int), dom) {
@@ -299,22 +298,18 @@ fn resolve_inner(
                 ([s, v], Some(head)) if s.name == "Self" => env.type_variant(head, v),
                 _ => None,
             };
-            let resolved = self_variant
+            // A bare name is first the variant of the enum matched (surface.md §11).
+            let bare = match (path.as_slice(), ty) {
+                ([_], Some(t)) => env.variant_of_type(path, matched(t)),
+                _ => None,
+            };
+            let resolved = (self_variant.or(bare))
                 .or_else(|| env.resolve_variant_path(path))
                 .or_else(|| {
-                    env.report
-                        .clean_since(reported)
-                        .then(|| env.variant_of_type(path, ty?))
+                    (path.len() > 1 && env.report.clean_since(reported))
+                        .then(|| env.variant_of_type(path, matched(ty?)))
                         .flatten()
                 });
-            // `None =>` where the scrutinee's enum has its own `None` (surface.md §11).
-            if let [id] = path.as_slice()
-                && resolved.as_ref().is_none_or(|(_, v)| *v == id.name)
-                && let Some(e) = ty.and_then(|t| env.shadowed_variant(id, t))
-            {
-                env.report.push(e);
-                return Pat::Any(None);
-            }
             let Some((en, variant)) = resolved else {
                 // `N(p, …)`, `N` a tuple struct: what a variant's lookup reported is not of it.
                 if let Some(parts) = args
@@ -347,7 +342,7 @@ fn resolve_inner(
             .collect();
             let arity = fields.len();
             // Each field's type at the scrutinee's instance, for the variants inside.
-            let field_tys: Vec<ITy> = match ty.map(strip_borrows) {
+            let field_tys: Vec<ITy> = match ty.map(matched) {
                 Some(ITy::Named(n, _, targs)) if *n == en => {
                     let sub = subst_for(&decl.tparams, targs);
                     (fields.iter()).map(|t| subst_ty_to_ity(t, &sub)).collect()
@@ -394,7 +389,7 @@ fn resolve_inner(
             let st = st.expect("resolved");
             let mut args: Vec<Option<Rc<Pat>>> = vec![None; decl.fields.len()];
             // Each field's type at the scrutinee's instance, for the variants inside.
-            let sub = match ty.map(strip_borrows) {
+            let sub = match ty.map(matched) {
                 Some(ITy::Named(n, _, targs)) if *n == st => Some(subst_for(&decl.tparams, targs)),
                 _ => None,
             };
@@ -546,7 +541,7 @@ pub(super) fn array_pat(
             return Pat::Any(None);
         }
     }
-    let shape = ty.map(strip_borrows);
+    let shape = ty.map(matched);
     let elem = match shape {
         Some(ITy::Array(_, t) | ITy::Slice(t)) => Some(&**t),
         _ => None,
@@ -865,6 +860,15 @@ fn written(path: &[Ident]) -> String {
         .map(|i| i.name.as_str())
         .collect::<Vec<_>>()
         .join("::")
+}
+
+/// The type a pattern that takes a value apart or tests it does so at, at a position of type
+/// `ty`: through every borrow and box (surface.md §5).
+fn matched(mut ty: &ITy) -> &ITy {
+    while let ITy::Borrow(_, inner, _) | ITy::Boxed(_, inner) = ty {
+        ty = inner;
+    }
+    ty
 }
 
 /// `ty` through every borrow.

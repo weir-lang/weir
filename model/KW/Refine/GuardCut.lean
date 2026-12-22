@@ -810,12 +810,12 @@ theorem winv_landsSt {p : Program} {s : St} (b : Bool) (hw : WInv p s) : WInv p 
 
 /-- `edgeCheck` records the paths an abort stops at the `with`s it crosses (`recordCrossing`,
 decision 3751): a field no invariant reads. -/
-theorem ctl_crossSt {p : Program} (s : St) (X : List (Int × Check.Flow)) : Ctl p s (crossSt s X) :=
+theorem ctl_crossSt {p : Program} (s : St) (X : List (Int × Check.Flow × Nat)) : Ctl p s (crossSt s X) :=
   ⟨keeps_triv rfl rfl rfl rfl rfl rfl rfl, rfl, rfl, rfl, rfl, rfl, rfl,
     ⟨Nat.le_refl _, fun _ _ h => h⟩, fun _ _ => rfl, AbExt.of_eq rfl, rfl, rfl,
     fun _ _ _ _ _ h => OrigOn.of_eq h rfl, ⟨rfl, rfl, rfl, rfl⟩⟩
 
-theorem winv_crossSt {p : Program} {s : St} (X : List (Int × Check.Flow)) (hw : WInv p s) :
+theorem winv_crossSt {p : Program} {s : St} (X : List (Int × Check.Flow × Nat)) (hw : WInv p s) :
     WInv p (crossSt s X) :=
   ⟨⟨hw.prog, hw.mute, hw.abKeys, hw.withsLt, hw.pendLe, hw.pendSz, hw.pendFresh, hw.pendNG,
     hw.abPend, hw.guardIds, hw.flowSz, hw.bindSz, hw.bindLe, hw.guardLe, hw.abSz, hw.outer,
@@ -860,7 +860,7 @@ theorem qs_edgeCheck_ctlS {p : Program} {n : Nat} {here : Eff} {site : String} {
   · intro _; fr_tac
   refine qs_mono (qs_unwind_ctl hB (winv_landsSt (a.ctx.withs.contains t) hwa))
     fun r a1 ⟨hm2, hok⟩ _ _ => ?_
-  refine qs_xd (fr_recordCrossing _ (fr_chkBlock n) _) (xd_recordCrossing _ _) (fun _ => by fr_tac)
+  refine qs_xd (fr_recordCrossing _ (fr_chkBlock n) _ _) (xd_recordCrossing _ _ _) (fun _ => by fr_tac)
     fun X => ?_
   qs_bindc; apply qs_modifyCtx; intro _ _
   show QS _ (landsSt (crossSt a1 X) a.ctx.guardLands) _

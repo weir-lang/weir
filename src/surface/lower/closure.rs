@@ -47,6 +47,10 @@ pub fn literal_rows(prog: &Program) -> impl Iterator<Item = (Span, &[CapParam])>
         .map(|h| (h.span, h.caps.as_slice()))
 }
 
+/// What a captured local is named by in a closure-trait literal's body while it is lowered,
+/// before its own Core W name.
+pub const PLACEHOLDER: &str = "__cap_";
+
 /// The note an error a closure-trait literal's body causes ends with.
 pub const NOTE: &str = "a stored closure is supplied its row per call, by effect, where it is pulled: it names no capability, its `Alloc` or `Free` serves the region its puller's serves, and its row holds no effect that lends";
 

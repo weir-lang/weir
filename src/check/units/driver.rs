@@ -1298,6 +1298,7 @@ mod tests {
                 library: false,
                 std: crate::surface::StdLoad::Reached,
                 partial: crate::surface::Partial::Dropped,
+                blessing: false,
             };
             let an = crate::Analysis::load("t.weir", src, &crate::surface::NoFiles, mode);
             let prog = an.program().expect("elaborates");
@@ -1315,6 +1316,7 @@ mod tests {
             library: true,
             std: crate::surface::StdLoad::Reached,
             partial: crate::surface::Partial::Dropped,
+            blessing: false,
         };
         let path = format!("{}/cmp.weir", crate::stdlib::ROOT);
         let cmp = (crate::stdlib::FILES.iter())

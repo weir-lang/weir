@@ -132,6 +132,8 @@ pub struct TyScope<'a> {
     pub unwritten: &'a str,
     /// The Core W name of the value an origin path starts from (`Env::local_name`).
     pub value: &'a dyn Fn(&str) -> String,
+    /// The Core W name of a region written by name.
+    pub region_core: &'a dyn Fn(&str) -> String,
 }
 
 impl<'a> TyScope<'a> {
@@ -143,6 +145,7 @@ impl<'a> TyScope<'a> {
             region: AMBIENT,
             unwritten: AMBIENT,
             value: &str::to_string,
+            region_core: &str::to_string,
         }
     }
 
@@ -161,6 +164,13 @@ impl<'a> TyScope<'a> {
 
     pub fn with_values(self, value: &'a dyn Fn(&str) -> String) -> Self {
         TyScope { value, ..self }
+    }
+
+    pub fn with_regions(self, region_core: &'a dyn Fn(&str) -> String) -> Self {
+        TyScope {
+            region_core,
+            ..self
+        }
     }
 
     pub fn in_region<'b>(self, region: &'b str) -> TyScope<'b>
@@ -184,8 +194,10 @@ impl<'a> TyScope<'a> {
 
     /// The region a constructor with region slot `reg` takes: as written, else `unwritten`.
     fn slot(&self, reg: &Option<ast::Region>) -> String {
-        reg.as_ref()
-            .map_or_else(|| self.unwritten.to_string(), |r| r.name.clone())
+        reg.as_ref().map_or_else(
+            || self.unwritten.to_string(),
+            |r| (self.region_core)(&r.name),
+        )
     }
 }
 
@@ -498,7 +510,7 @@ pub fn lower_row(
         if let Some(r) = &ra.region {
             record_region_use(env, r);
         }
-        let region = ra.region.as_ref().map(|r| r.name.clone());
+        let region = ra.region.as_ref().map(|r| (sc.region_core)(&r.name));
         let mut bound = ra.bound.clone();
         if site.fills_default()
             && !ast::writes_policy(&bound)
@@ -1009,7 +1021,7 @@ pub fn lower_ty(env: &mut Env, ty: &ast::Ty, sc: TyScope<'_>) -> Ty {
             Ty::Error
         }
         ast::TyKind::Named { path, args, region } => {
-            let reg = region.as_ref().map(|r| r.name.clone());
+            let reg = region.as_ref().map(|r| (sc.region_core)(&r.name));
             // `I::X`, `Self::X`: an associated type (surface.md §10).
             if let [owner, name] = &path[..]
                 && args.is_empty()
@@ -1038,12 +1050,13 @@ pub fn lower_ty(env: &mut Env, ty: &ast::Ty, sc: TyScope<'_>) -> Ty {
             {
                 return Ty::Group;
             }
-            // A name no scope resolves is left to Core W (W-Name), unless std declares it:
-            // then it is reported here, once per file, naming its `use` when nothing of that
-            // name is in scope (`Env::unresolved`).
+            // A name no scope resolves is left to Core W (W-Name), unless std or a loaded
+            // module declares it: then it is reported here, once per file, naming its `use`
+            // when nothing of that name is in scope (`Env::unresolved`).
             if let [one] = &path[..]
-                && crate::stdlib::module_of(&one.name).is_some()
+                && !env.scope.names_own_item(one.span.file, &one.name)
                 && !env.scope.is_prelude(&one.name)
+                && env.has_import(one)
                 && env.lookup_in_file(one.span.file, one).is_none()
             {
                 env.unresolved(one, format!("unknown type `{}`", one.name));

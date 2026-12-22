@@ -334,7 +334,7 @@ theorem qs_edgeCheck_sim {p : Program} {n : Nat} {here : Eff} {site : String} {l
   · intro _; fr_tac
   refine qs_mono (qs_and (qs_and (qs_unwind_ctl hB hwa) (qs_unwind_sim hwa hP'))
     (qs_unwind_fr hB hF hwa)) fun r a1 ⟨⟨⟨hm2, hok⟩, hsim⟩, hfu⟩ _ _ => ?_
-  refine qs_xd (fr_recordCrossing _ (fr_chkBlock n) _) (xd_recordCrossing _ _) (fun _ => by fr_tac)
+  refine qs_xd (fr_recordCrossing _ (fr_chkBlock n) _ _) (xd_recordCrossing _ _ _) (fun _ => by fr_tac)
     fun X => ?_
   qs_bindc; apply qs_modifyCtx; intro _ _
   show QS _ (landsSt (crossSt a1 X) b0) _

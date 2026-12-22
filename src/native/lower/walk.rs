@@ -38,7 +38,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         let ret_reach = self.ret_exit.as_ref().is_some_and(|r| r.reach);
         match res {
             Some(op) => {
-                self.cleanup_scopes_from(0);
+                self.leave_scopes(0, Leaving::Exit)?;
                 if ret_reach {
                     let dst = Place::local(ret_dst, ret_mty);
                     self.assign(dst, Rvalue::Use(op));
@@ -476,13 +476,11 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 Ok(Lowered::of(Some(Operand::Place(fplace)), fty))
             }
             ExprKind::Field(..) | ExprKind::Deref(..) | ExprKind::ReflectField(..) => {
-                if let ExprKind::Field(b, f) = &e.kind
-                    && matches!(&b.kind, ExprKind::Var(v) if v == "self")
-                {
-                    self.moved_self_fields.insert(f.clone());
-                }
                 let (place, pty) = self.lower_place(e)?;
                 let dst = self.temp_local(place.ty, Rvalue::Use(Operand::Place(place.clone())));
+                if let Some(f) = self_field(e) {
+                    self.note_self_field(f, &pty, true);
+                }
                 if (matches!(pty, Ty::Owner(RegionClass::Arena, ..))
                     || self.cx.has_arena_owner(&pty))
                     && !self.cx.is_bitcopy_type(&pty)
@@ -524,6 +522,9 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 // The old value is dropped where the new one is stored.
                 self.drop_place(lplace.clone(), &lty);
                 self.assign(lplace, Rvalue::Use(rv));
+                if let Some(f) = self_field(lhs) {
+                    self.note_self_field(f, &lty, false);
+                }
                 Ok(Lowered::of(Some(Operand::Unit), Ty::Unit))
             }
             ExprKind::If(cond, then_b, else_b) => {
@@ -785,8 +786,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 Ok(Lowered::of(op, ty))
             }
             ExprKind::OnAbort(inner, guard) => {
-                self.guards
-                    .push((UnwindGuard::Written(guard), self.scopes.len() - 1));
+                self.guard(UnwindGuard::Written(guard));
                 let res = self.lower_expr_full(inner, expected)?;
                 self.guards.pop();
                 Ok(res)
@@ -818,11 +818,8 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     MirTy::Ptr,
                     Rvalue::Use(Operand::local(self_lid, MirTy::Ptr)),
                 );
-                self.run_unwind_guards()?;
-                if self.cur.is_some() {
-                    self.cleanup_scopes_from(0);
-                    self.emit_return_err(Operand::local(unw_loc, MirTy::Ptr));
-                }
+                self.leave_scopes(0, Leaving::Unwind)?;
+                self.emit_return_err(Operand::local(unw_loc, MirTy::Ptr));
                 Ok(Lowered::of(None, Ty::Never))
             }
             ExprKind::Closure {
@@ -1321,8 +1318,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             if let Some((val, ty)) = pending
                 && self.destroy_runs(ty, None)
             {
-                let g = UnwindGuard::Destroy(val, ty.clone(), c.span);
-                self.guards.push((g, self.scopes.len() - 1));
+                self.guard(UnwindGuard::Destroy(val, ty.clone(), c.span));
             }
             let trapped = self.trap_unless(&c.cap, ok, msg, c.span, |_| {});
             self.guards.truncate(depth);
@@ -1782,6 +1778,14 @@ pub(super) fn payload_place(
     let (off, mty) = layout.fields[i];
     let place = scrut.clone().project(PlaceElem::EnumPayload(off, mty));
     (place, ty)
+}
+
+/// The field `e` is of `self` itself.
+fn self_field(e: &Expr) -> Option<&str> {
+    match &e.kind {
+        ExprKind::Field(b, f) if matches!(&b.kind, ExprKind::Var(v) if v == "self") => Some(f),
+        _ => None,
+    }
 }
 
 /// A `char` constant: its scalar value as the `u32` it lowers to (R-Char).

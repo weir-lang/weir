@@ -77,6 +77,19 @@ pub(super) fn written(e: &ast::Expr) -> Option<String> {
     }
 }
 
+/// Whether `e` is a literal of a scalar type: a number, `-` before one included, a `Bool`, a
+/// `char` or a `Str`.
+fn is_literal(e: &ast::Expr) -> bool {
+    use ast::ExprKind::{Bool, Byte, Char, Float, Int, Str, Unary};
+    match &e.kind {
+        Unary(ast::UnOp::Neg, x) => matches!(x.kind, Int(..) | Float(..)),
+        kind => matches!(
+            kind,
+            Bool(_) | Int(..) | Byte(_) | Char(_) | Float(..) | Str(_)
+        ),
+    }
+}
+
 impl BodyLowerer<'_> {
     /// A call of std function `name` (a Core W name) that sugar elaborates to: `S-Name` when the
     /// program loads no module defining it, which only a `Slice` the program names without
@@ -177,12 +190,8 @@ impl BodyLowerer<'_> {
         for (i, a) in args.iter().enumerate() {
             let param = sig.params.get(first + i);
             let p_exp = param.map(|p| self.infer.resolve(&inst.ty(&p.ty)));
-            let before = self.before();
-            let (ae, at) = self.lower_expr(a, p_exp.as_ref());
-            let (ae, at) = match param {
-                Some(p) => self.weaken_arg(&ITy::from_ty(&p.ty), sig.tparams, before, ae, at),
-                None => (ae, at),
-            };
+            let declared = param.map(|p| ITy::from_ty(&p.ty));
+            let (ae, at) = self.lower_arg(a, declared.as_ref(), sig.tparams, p_exp.as_ref());
             if let Some(pe) = &p_exp
                 && !self.infer.unify(pe, &at)
             {
@@ -240,6 +249,66 @@ impl BodyLowerer<'_> {
         (
             self.wrap_installed_impls(call_expr, &ret, installed, span),
             ret,
+        )
+    }
+
+    /// Call argument `a` of a parameter the callee declares of type `declared`, in its own terms
+    /// over its type parameters `tparams`, and this call instantiates at `param` (both `None`
+    /// past the last parameter): lent where a reference is declared (`lend_arg`), then weakened
+    /// to that reference (`weaken_arg`).
+    pub(super) fn lower_arg(
+        &mut self,
+        a: &ast::Expr,
+        declared: Option<&ITy>,
+        tparams: &[TypeParam],
+        param: Option<&ITy>,
+    ) -> (Expr, ITy) {
+        let Some(declared) = declared else {
+            return self.lower_expr(a, param);
+        };
+        let before = self.before();
+        let lent = matches!(
+            self.infer.shallow_resolve(declared),
+            ITy::Borrow(Mutability::Shared, ..)
+        );
+        let (e, t) = match lent {
+            true => self.lend_arg(a, param),
+            false => self.lower_expr(a, param),
+        };
+        self.weaken_arg(declared, tparams, before, e, t)
+    }
+
+    /// Argument `a` where a `&T` is declared, `param` as instantiated. With `T` a scalar or still
+    /// open, a literal is borrowed, `&a` (`println("a")`, `v.contains(3)`), and so is any `Str`,
+    /// a view already as a `&[u8]` is (surface.md §8).
+    fn lend_arg(&mut self, a: &ast::Expr, param: Option<&ITy>) -> (Expr, ITy) {
+        let Some(ITy::Borrow(_, p, _)) = param.map(|t| self.infer.shallow_resolve(t)) else {
+            return self.lower_expr(a, param);
+        };
+        let (scalar, text) = match self.infer.shallow_resolve(p) {
+            ITy::Var(_) | ITy::Str => (true, true),
+            ITy::Int | ITy::Fixed(_) | ITy::Float(_) | ITy::Bool | ITy::Char => (true, false),
+            _ => (false, false),
+        };
+        if scalar && is_literal(a) {
+            return self.lower_borrow(false, a, a.span, param);
+        }
+        let before = self.before();
+        let (e, t) = self.lower_expr(a, param);
+        if !text || !matches!(self.infer.shallow_resolve(&t), ITy::Str) {
+            return (e, t);
+        }
+        let e = self.hoist_borrowed_temp(before, e, &t, a.span);
+        if !self.is_local_place(&e) && *self.ity(e.id) != ITy::Error {
+            let msg = "this `Str` is lent, `&…`, as its parameter is a `&T`, and code the statement ran before it leaves no place to keep it: bind the arguments that run code with `let` before the statement, in order, `let s = …;`, and pass `s`";
+            self.err(SRule::Type, a.span, msg.to_string());
+            return self.error_node(a.span);
+        }
+        let ty = ITy::Borrow(Mutability::Shared, Box::new(t), None);
+        self.typed(
+            ExprKind::Borrow(Mutability::Shared, Box::new(e)),
+            a.span,
+            ty,
         )
     }
 
@@ -580,6 +649,9 @@ impl BodyLowerer<'_> {
                 resolving.push(tr);
             }
         }
+        if resolving.len() > 1 {
+            resolving.retain(|tr| !self.by_unwritten_impl(tr, base_ty, span));
+        }
         let resolving = self.prefer_named(span.file, resolving, |tr: &String| tr.as_str());
         match resolving[..] {
             [] => candidates.first().cloned(),
@@ -621,6 +693,23 @@ impl BodyLowerer<'_> {
         let resolves = self.cap_resolves(tr, &want, span, CANON_BOUND_DEPTH);
         self.infer.rollback_to(snap);
         resolves
+    }
+
+    /// Whether trait `tr` serves `Self = base_ty` only by an impl the program did not write
+    /// (`TraitImplInfo::unwritten`): no capability in scope does.
+    pub(super) fn by_unwritten_impl(&mut self, tr: &str, base_ty: &ITy, span: Span) -> bool {
+        let head = Head::of(self.infer.shallow_resolve(base_ty));
+        let unwritten = head.is_some()
+            && (self.env.decls.impls_of(tr))
+                .is_some_and(|i| i.candidates(head.as_ref()).iter().any(|i| i.unwritten));
+        if !unwritten {
+            return false;
+        }
+        let snap = self.infer.snapshot();
+        let want = self.env.decls.effect_iargs(tr, vec![base_ty.clone()]);
+        let in_scope = self.cap_in_scope(tr, &want, span);
+        self.infer.rollback_to(snap);
+        !in_scope
     }
 
     /// Of the traits that resolve for a call in `file`, the ones `file` declares or imports, if
@@ -866,19 +955,14 @@ impl BodyLowerer<'_> {
         for (i, a) in args.iter().enumerate() {
             let param = msig.params.get(i + offset);
             let p_exp = param.map(|p| self.infer.resolve(&subst_ty_to_ity(&p.ty, &sub)));
-            let before = self.before();
-            let (ae, at) = self.lower_expr(a, p_exp.as_ref());
-            let (ae, at) = match (bound.and_then(|b| b.get(i)), param) {
+            let (declared, tps) = match (bound.and_then(|b| b.get(i)), param) {
                 (Some(written), _) => {
                     let tps = item_tparams.as_deref().unwrap_or_default();
-                    self.weaken_arg(&ITy::from_ty(written), tps, before, ae, at)
+                    (Some(ITy::from_ty(written)), tps)
                 }
-                (None, Some(p)) => {
-                    let declared = ITy::from_ty(&p.ty);
-                    self.weaken_arg(&declared, &tr_sig.tparams, before, ae, at)
-                }
-                (None, None) => (ae, at),
+                (None, p) => (p.map(|p| ITy::from_ty(&p.ty)), &tr_sig.tparams[..]),
             };
+            let (ae, at) = self.lower_arg(a, declared.as_ref(), tps, p_exp.as_ref());
             if let Some(pe) = &p_exp {
                 self.infer.unify(pe, &at);
             }

@@ -596,6 +596,7 @@ fn prints_its_footer((path, src): &StdProgram) -> Result<(), String> {
         library: false,
         std: StdLoad::Reached,
         partial: weir::surface::Partial::Dropped,
+        blessing: false,
     };
     let an = Analysis::load(path, src, &FsLoader, headers);
     let sm = an.sources();

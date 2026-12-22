@@ -61,6 +61,15 @@ enum Filing {
     Of,
     /// By the name a perform names it by (`CapScope::lookup_by_name`).
     Named,
+    /// By the name Core W passes it by, where that is another (`CapScope::passed_as`).
+    Renamed,
+}
+
+impl CapEntry {
+    /// Whether Core W passes it as `core`.
+    fn is_passed_as(&self, core: &str) -> bool {
+        matches!(&self.arg_kind, CapArgKind::Name(n) if n == core)
+    }
 }
 
 /// Tracks capabilities in scope, ambient region, and moved region owner locals.
@@ -76,6 +85,8 @@ pub struct CapScope {
     provides: HashMap<String, Vec<Slot>>,
     of: HashMap<String, Vec<Slot>>,
     named: HashMap<String, Vec<Slot>>,
+    /// Those whose Core W name is not the written one, by it (`BodyLowerer::unshadowed_cap`).
+    renamed: HashMap<String, Vec<Slot>>,
     /// Every filing of a capability in scope, in binding order, for `pop_frame` to undo.
     filed: Vec<(Filing, String)>,
     /// Stack of active region owners from `with s { … }` in the current body.
@@ -112,6 +123,7 @@ impl CapScope {
                 Filing::Provides => &mut self.provides,
                 Filing::Of => &mut self.of,
                 Filing::Named => &mut self.named,
+                Filing::Renamed => &mut self.renamed,
             };
             if let Some(slots) = index.get_mut(&key) {
                 slots.pop();
@@ -123,7 +135,7 @@ impl CapScope {
     }
 
     /// Binds `entry` in the innermost frame, filed by each effect its effect includes
-    /// (`env.includes`), its effect, and its name.
+    /// (`env.includes`), its effect, and its names.
     pub fn bind(&mut self, env: &Env, entry: CapEntry) {
         let frame = self.frames.len() - 1;
         let at = self.frames.last().expect("cap frame").len();
@@ -133,6 +145,7 @@ impl CapScope {
                 Filing::Provides => &mut self.provides,
                 Filing::Of => &mut self.of,
                 Filing::Named => &mut self.named,
+                Filing::Renamed => &mut self.renamed,
             };
             index.entry(key.to_string()).or_default().push(slot);
             self.filed.push((filing, key.to_string()));
@@ -152,6 +165,11 @@ impl CapScope {
         file(Filing::Of, entry.effect.name());
         if let Some(name) = &entry.name {
             file(Filing::Named, name);
+        }
+        if let CapArgKind::Name(core) = &entry.arg_kind
+            && entry.name.as_ref() != Some(core)
+        {
+            file(Filing::Renamed, core);
         }
         self.frames.last_mut().expect("cap frame").push(entry);
     }
@@ -278,18 +296,24 @@ impl CapScope {
             .filter(move |c| c.owner_local.as_ref().is_none_or(|o| !moved.contains(o)))
     }
 
+    /// The innermost live capability written `name`. How Core W names it is its `arg_kind`.
     pub fn lookup_by_name(&self, name: &str) -> Option<&CapEntry> {
         self.live_at(self.named.get(name)).next()
     }
 
-    /// The frame of the innermost live capability named `name`: a larger frame is inner.
-    pub fn frame_of(&self, name: &str) -> Option<usize> {
-        let moved = &self.moved_owners;
-        let slots = self.named.get(name).into_iter().flatten().rev();
-        slots
-            .map(|&(f, i)| (f, &self.frames[f as usize][i as usize]))
-            .find(|(_, c)| c.owner_local.as_ref().is_none_or(|o| !moved.contains(o)))
-            .map(|(f, _)| f as usize)
+    /// The live capability Core W passes as `core`, the innermost of them.
+    pub fn passed_as(&self, core: &str) -> Option<&CapEntry> {
+        (self.live_at(self.named.get(core)))
+            .chain(self.live_at(self.renamed.get(core)))
+            .find(|c| c.is_passed_as(core))
+    }
+
+    /// Whether `a`, a capability in scope, is bound in a frame inside `b`'s.
+    pub fn is_inside(&self, a: &CapEntry, b: &CapEntry) -> bool {
+        let frame = |of: &CapEntry| {
+            (self.frames.iter()).rposition(|f| f.iter().any(|c| c.arg_kind == of.arg_kind))
+        };
+        frame(a) > frame(b)
     }
 
     pub fn is_owner(&self, name: &str) -> bool {

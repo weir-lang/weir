@@ -4,6 +4,8 @@
 
 use super::sigs::{binders, lower_item_caps};
 use super::*;
+use crate::surface::lower::env::decls::Decls as EnvDecls;
+use crate::syntax::Destr;
 
 /// Lowers `impl` blocks' signatures: an inherent method is a function `T__m`, an inherent const
 /// a `const` `T__N` appended to `consts`, a trait impl a handler `Tr__T` and its `canon`
@@ -204,6 +206,7 @@ pub(super) fn lower_impls<'a>(
                         tparams: caps.tparams.clone(),
                         trait_args: lowered_tr_args,
                         span,
+                        unwritten: false,
                     };
                     (env.decls).declare_named_impl(handler_name.clone(), tr_core.clone(), named);
                     insert_impl_handler(env, &handler_name, &tr_core, imp, effect_args, caps, span);
@@ -392,12 +395,179 @@ pub(super) fn lower_impls<'a>(
                     tparams,
                     trait_args: lowered_tr_args,
                     span,
+                    unwritten: false,
                 });
             }
         }
     }
     (inherent_tasks, trait_impl_tasks, canons)
 }
+
+/// Each trait impl of `impls`, left out for an error of its own, by its trait effect and its
+/// target without arguments (`Absent::impls`); what its head reports was reported with it.
+pub(super) fn absent_impls(env: &mut Env, impls: &[(FileId, ast::Impl)]) -> Vec<(String, Ty)> {
+    let reported = env.report.mark();
+    let mut out = Vec::new();
+    for (file, imp) in impls {
+        let Some((tr, _)) = &imp.trait_ else {
+            continue;
+        };
+        let Some(tr_core) = env.lookup_qual(*file, tr) else {
+            continue;
+        };
+        let tps = TpNames::of_ast(&imp.tparams);
+        let target = lower_ty(env, &imp.ty, TyScope::new(&tps));
+        out.push((tr_core, target.erase_args()));
+    }
+    env.report.rollback(reported);
+    out
+}
+
+/// `Clone` and its named impl for a `copy` type, `std::clone`'s.
+pub(super) const CLONE: &str = "Clone__std__clone";
+const COPY_CLONE: &str = "CopyClone__std__clone";
+
+/// `canon Clone<X> = CopyClone<X>;` for each struct and enum of `d` declared `copy` that no
+/// impl of `Clone` names (surface.md §10), registered as a written impl is, with its item's span: a
+/// generic one where its type arguments are `copy`. None for a type `CopyClone` does not admit
+/// (`copies_write`), nor where the program takes no `CopyClone`.
+pub(super) fn copy_clones(env: &mut Env, d: &Decls<'_>) -> Vec<(Span, CanonDecl)> {
+    if env.decls.named_impl(COPY_CLONE).is_none() {
+        return Vec::new();
+    }
+    let structs = (d.structs.iter()).map(|s| (s.span, &s.cname, &s.ast.name, &s.ast.attrs));
+    let enums = (d.enums.iter()).map(|e| (e.span, &e.cname, &e.ast.name, &e.ast.attrs));
+    let mut out = Vec::new();
+    for (item, cname, name, attrs) in structs.chain(enums) {
+        if !TypeAttrs::of(attrs).copy {
+            continue;
+        }
+        let head = Head::Named(cname.clone());
+        let written = (env.decls.impls_of(CLONE))
+            .is_some_and(|impls| !impls.candidates(Some(&head)).is_empty());
+        let (tparams, held) = named_parts(&env.decls, cname).expect("declared");
+        let mut writes = Writes {
+            decls: &env.decls,
+            seen: FxSet::default(),
+        };
+        if written || (held.iter()).any(|t| writes.walk(t, false)) {
+            continue;
+        }
+        let mut tparams = tparams.to_vec();
+        for tp in &mut tparams {
+            // `copy` is `forget`, movable and without glue: what the declaration admits beyond
+            // that (`T: linear`, `T: fix`) is no bound a `copy` parameter writes.
+            let bound = &mut tp.bound;
+            bound.copy = true;
+            bound.fix = false;
+            bound.drops = None;
+            bound.destr = bound.destr.filter(|d| *d == Destr::Forget);
+            bound.span.get_or_insert(tp.span);
+        }
+        let ty =
+            super::super::closure::Closure::self_ty(cname, &tparams, env.decls.is_homed(cname));
+        env.decls.impls_mut(CLONE.to_string()).push(TraitImplInfo {
+            handler_name: COPY_CLONE.to_string(),
+            target_ty: ty.clone(),
+            tparams: tparams.clone(),
+            trait_args: Vec::new(),
+            span: name.span,
+            unwritten: true,
+        });
+        let canon = CanonDecl {
+            tparams,
+            effect: CLONE.to_string(),
+            effect_span: name.span,
+            effect_args: vec![(ty.clone(), name.span)],
+            handler: COPY_CLONE.to_string(),
+            handler_span: name.span,
+            targs: vec![(ty, name.span)],
+            span: name.span,
+        };
+        out.push((item, canon));
+    }
+    out
+}
+
+/// The type parameters of struct or enum `name` and the types its values hold.
+fn named_parts<'e>(decls: &'e EnvDecls, name: &str) -> Option<(&'e [TypeParam], Vec<&'e Ty>)> {
+    if let Some(s) = decls.struct_decl(name) {
+        return Some((&s.tparams, s.fields.iter().map(|f| &f.ty).collect()));
+    }
+    let e = decls.enum_decl(name)?;
+    let held = (e.variants.iter()).flat_map(|v| v.fields.iter().map(|(t, _)| t));
+    Some((&e.tparams, held.collect()))
+}
+
+/// Whether copies of a value write one storage, which `T: copy` admits no type of (R-TypeBound
+/// clause 8), as the checker's `copies_write` answers: it reaches an `&mut` or a region handle.
+struct Writes<'e> {
+    decls: &'e EnvDecls,
+    /// The instances entered, each with whether it was behind a shared borrow.
+    seen: FxSet<(Ty, bool)>,
+}
+
+impl Writes<'_> {
+    /// `frozen`: `t` is behind a shared borrow, where an `&mut` is read as an `&` and only a
+    /// `Mutex` that can be handed a borrow to keep is written.
+    fn walk(&mut self, t: &Ty, frozen: bool) -> bool {
+        match t {
+            crate::syntax::region_handle_ty!() => true,
+            Ty::Borrow(Mutability::Mut, t, _) => !frozen || self.walk(t, true),
+            Ty::Borrow(Mutability::Shared, t, _) => self.walk(t, true),
+            Ty::Mutex(t) => frozen && self.holds_borrow(t) || self.walk(t, false),
+            Ty::Boxed(_, t) | Ty::Array(_, t) | Ty::Slice(t) => self.walk(t, frozen),
+            Ty::Named(..) => {
+                self.enter(t, frozen) && self.held(t).iter().any(|t| self.walk(t, frozen))
+            }
+            crate::syntax::scalar_ty!()
+            | Ty::Param(_)
+            | Ty::Cont(..)
+            | Ty::Queue(..)
+            | Ty::Atomic(_)
+            | Ty::Slots(..)
+            | Ty::Fn(_)
+            | Ty::Dyn(..) => false,
+        }
+    }
+
+    /// Whether a value of type `t`, or of one its type parameters take, may hold a borrow.
+    fn holds_borrow(&self, t: &Ty) -> bool {
+        fn holds(w: &Writes<'_>, t: &Ty, seen: &mut FxSet<Ty>) -> bool {
+            match t {
+                Ty::Borrow(..) | Ty::Param(_) | Ty::Dyn(..) | Ty::Fn(_) => true,
+                Ty::Named(..) => {
+                    seen.len() < INSTANCES
+                        && seen.insert(t.clone())
+                        && w.held(t).iter().any(|t| holds(w, t, seen))
+                }
+                _ => t.args().any(|(_, a)| holds(w, a, seen)),
+            }
+        }
+        holds(self, t, &mut FxSet::default())
+    }
+
+    /// Whether instance `t` is met for the first time, among at most `INSTANCES`.
+    fn enter(&mut self, t: &Ty, frozen: bool) -> bool {
+        self.seen.len() < INSTANCES && self.seen.insert((t.clone(), frozen))
+    }
+
+    /// The types a value of named type `t` holds, at its arguments.
+    fn held(&self, t: &Ty) -> Vec<Ty> {
+        let Ty::Named(n, _, args) = t else {
+            return Vec::new();
+        };
+        let Some((tparams, held)) = named_parts(self.decls, n) else {
+            return Vec::new();
+        };
+        let sub = subst_for(tparams, args);
+        held.into_iter().map(|t| t.subst_ty(&sub)).collect()
+    }
+}
+
+/// The instances `Writes` enters at most: more only where a type's use is expansive, which
+/// W-Type refuses (clause 13).
+const INSTANCES: usize = 1000;
 
 /// Records what trait impl `i`, which the declaration passes do not take (`materialise`), would
 /// declare: its handler's name, numbered as lowering numbers it so that the impls after it keep

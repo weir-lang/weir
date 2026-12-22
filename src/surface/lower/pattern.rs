@@ -503,6 +503,26 @@ pub(super) enum Tree {
     Fail,
 }
 
+impl Tree {
+    /// The occurrence a node tests or takes apart, and the pattern first doing so; none for a
+    /// leaf, a guard and a chain's step, and for a slice, which takes no box apart.
+    pub(super) fn node(&self) -> Option<(&Occ, Span)> {
+        match self {
+            Tree::Switch { occ, span, .. }
+            | Tree::Int { occ, span, .. }
+            | Tree::Bool { occ, span, .. }
+            | Tree::Str { occ, span, .. }
+            | Tree::Struct { occ, span, .. }
+            | Tree::Array { occ, span, .. } => Some((occ, *span)),
+            Tree::Leaf { .. }
+            | Tree::Guard { .. }
+            | Tree::Test { .. }
+            | Tree::Slice { .. }
+            | Tree::Fail => None,
+        }
+    }
+}
+
 /// A `Tree::Slice`'s classes as the emitter reads them: its cases, `var` and `default`.
 pub(super) type SliceCases<'t> = (
     &'t [(usize, Tree)],

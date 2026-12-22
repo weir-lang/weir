@@ -10,6 +10,8 @@ mod bind;
 mod cgu;
 #[path = "native/claims.rs"]
 mod claims;
+#[path = "native/cleanup.rs"]
+mod cleanup;
 mod common;
 #[path = "native/confine.rs"]
 mod confine;
@@ -35,6 +37,8 @@ mod inline;
 mod link;
 #[path = "native/map.rs"]
 mod map;
+#[path = "native/nul_text.rs"]
+mod nul_text;
 #[path = "native/pool_moves.rs"]
 mod pool_moves;
 #[path = "native/scan.rs"]
@@ -1018,6 +1022,33 @@ fn ptr_offset_wraps_differential() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native/ptr_offset_wraps.weir");
     let src = std::fs::read_to_string(&path).expect("read case");
     inside("ptr_offset_wraps.weir", &file_analysis(&path, &src));
+}
+
+/// Values that own boxes and `Buf`s, dropped where an assignment overwrites a place that holds
+/// one and where a `with` ends a handler's state, by its value, an abort across it and a
+/// `return` out of its `finally` (surface.md §9.4, §9.9): every block is freed once, natively as
+/// interpreted (the differential compares each run's live blocks), and the counts are stated.
+#[test]
+fn overwrites_and_handler_state_free_what_they_drop() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native/overwrite_state_balance.weir");
+    let src = std::fs::read_to_string(&path).expect("read case");
+    let an = file_analysis(&path, &src);
+    let inside = inside("overwrite_state_balance.weir", &an);
+    let bin = Bin::compile(&inside.ir, BuildOpts::O0);
+    let dir = Scratch::new("overwrite-balance");
+    let file = dir.join("allocs");
+    let count = ["--report", "--alloc-count-file", &file.to_string_lossy()];
+    let out = (bin.command(Device::Sim, None).rt(&count))
+        .output_within(RUN_LIMIT)
+        .expect("run");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "outcome: value 47\ntrace: \n"
+    );
+    let text = std::fs::read_to_string(&file).expect("allocation count written");
+    let (made, live) = text.trim().split_once(' ').expect("two counts");
+    assert_eq!((made, live), ("51", "0"), "allocations, live blocks");
 }
 
 /// Owning iteration under a user `Alloc` handler (`tests/native/alloc_handler_owning_iter.weir`):

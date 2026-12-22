@@ -192,8 +192,8 @@ fr_register fr_releasedOwner
 theorem fr_unwindRelease (p t st l) : Fr (unwindRelease p t st l) := by unfold unwindRelease; fr_tac
 fr_register fr_unwindRelease
 set_option hygiene false in
-theorem fr_recordCrossing (blk : Expr → M Info) (fr_blk : ∀ e, Fr (blk e)) (t) :
-    Fr (recordCrossing blk t) := by
+theorem fr_recordCrossing (blk : Expr → M Info) (fr_blk : ∀ e, Fr (blk e)) (t l) :
+    Fr (recordCrossing blk t l) := by
   unfold recordCrossing; fr_tac
 fr_register fr_recordCrossing
 set_option hygiene false in
@@ -231,8 +231,8 @@ fr_register fr_entryLoans
 theorem fr_entryCheck (h a l) : Fr (entryCheck h a l) := by unfold entryCheck; fr_tac
 fr_register fr_entryCheck
 set_option hygiene false in
-theorem fr_crossFinally (blk : Expr → M Info) (fr_blk : ∀ e, Fr (blk e)) (f w e l) :
-    Fr (crossFinally blk f w e l) := by
+theorem fr_crossFinally (blk : Expr → M Info) (fr_blk : ∀ e, Fr (blk e)) (f u w e l) :
+    Fr (crossFinally blk f u w e l) := by
   unfold crossFinally; fr_tac
 fr_register fr_crossFinally
 theorem fr_lendCheck (w l) : Fr (lendCheck w l) := by

@@ -289,8 +289,8 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     /// `T { [f]: value }` or `[v] { [f]: value }` (W-FieldLoop clause 5), unrolled: `value`
     /// once per field in declaration order with `f` bound to it and naming its type, each
     /// result held in a local the literal owns. Each evaluated field is guarded
-    /// (`UnwindGuard::Field`) until the literal completes, so an abort out of a later field's
-    /// copy, or a structured exit (`exit_literal_fields`), destroys it, last field first.
+    /// (`UnwindGuard::Field`) until the literal completes, so an abort or a structured exit out
+    /// of a later field's copy destroys it, last field first.
     /// `[v] {}` (no clause) is the variant with no field.
     pub(super) fn lower_reflect_lit(
         &mut self,
@@ -340,8 +340,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             let mty = self.cx.mir_ty(&fty, span)?;
             let val = self.temp_local(mty, Rvalue::Use(coerce_to(&fty, op)));
             if self.destroy_runs(&fty, None) {
-                let g = UnwindGuard::Field(val, fty, span);
-                self.guards.push((g, self.scopes.len() - 1));
+                self.guard(UnwindGuard::Field(val, fty, span));
             }
             ops.push(Operand::local(val, mty));
         }

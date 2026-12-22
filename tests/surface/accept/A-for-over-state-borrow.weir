@@ -1,0 +1,73 @@
+// surface-only A-for-over-state-borrow ✅ a `for` over a field of a handler's state loops as it does over a local of the field's type (surface.md §5): a field that is a borrow, of a `Buf`, a view or a `&mut`, and one of a borrowed struct; a range of the field and the field twice in one loop, with no `Panic`; and with `Panic`, a body that pushes to what it loops over; a `drop` body's `self` alike
+//~ OUTCOME value 57
+//~ TRACE three
+use std::buf::{Buf};
+
+struct Rows {
+    of: &Buf<Int>,
+}
+
+effect Sum {
+    fn sum() -> Int;
+}
+
+handler Over(rows: &Buf<Int>, v: &[Int], r: &Rows) for Sum {
+    fn sum() {
+        let s = 0;
+        for x in &self.rows { s +%= *x }
+        for &x in &self.v { s +%= x }
+        for &x in &self.r.of { s +%= x }
+        for &x in &self.rows[..] { s +%= x }
+        for &x in &self.rows, &y in &self.rows { s +%= x *% y }
+        s
+    }
+}
+
+handler Checked(rows: &Buf<Int>) for Sum with Panic {
+    fn sum() {
+        let s = 0;
+        for x in &self.rows { s += *x }
+        s
+    }
+}
+
+handler Grow(mut rows: &mut Buf<Int>) for Sum with Alloc, Panic {
+    fn sum() {
+        let n = 0;
+        for &x in &self.rows {
+            if n == 0 { self.rows.push(x) }
+            n += 1
+        }
+        for x in &mut self.rows { *x += 1 }
+        for &x in &self.rows { n += x }
+        n
+    }
+}
+
+struct Pile {
+    xs: &Buf<Int>,
+} drop {
+    let n = 0;
+    for x in &self.xs { n +%= *x }
+    if n == 3 { event("three") }
+}
+
+fn main() -> Int with Alloc, Panic {
+    let b = Buf::from_slice(&[1, 2]);
+    let rows = Rows { of: &b };
+    let _pile = Pile { xs: &b };
+    let over = {
+        with Over(&b, &[10, 20], &rows);
+        sum()
+    };
+    let checked = {
+        with Checked(&b);
+        sum()
+    };
+    let grown: Buf<Int> = Buf::from_slice(&[1, 3]);
+    let grow = {
+        with Grow(&mut grown);
+        sum()
+    };
+    over + checked + grow
+}

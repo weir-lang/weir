@@ -551,6 +551,9 @@ struct FinallyRun<'a> {
     /// The instance node, when code of its runs at the exit (`finally`, a clause's code after
     /// its `resume`, its fields' glue): it writes through the `&mut`s the state holds.
     writer: Option<usize>,
+    /// The instance node, when code of its runs where a path leaves the `with` before the body's
+    /// end (`reads_at_exit`): it reads what the fields borrow.
+    reader: Option<usize>,
 }
 
 /// What ends with a `with` at `span`, named `what`: its instance
@@ -1577,6 +1580,7 @@ impl<'p> Checker<'p> {
             state: &state_held,
             entry: &exit_entry,
             writer,
+            reader: reads_at_exit(h).then_some(node),
         };
         // ω_esc: clause edges through outer capabilities propagate past the `with`; an abort
         // to this `with` itself ends there. A clause that runs on its perform site took its own
@@ -1766,6 +1770,65 @@ impl<'p> Checker<'p> {
             self.region_write(ctx, flow, r.clone(), span);
         }
         (out, after)
+    }
+
+    /// R-Escape at an exit `what` taken in state `flow` to a target whose scope is
+    /// `target_scope`: the code each `with` it crosses runs there (`reads_at_exit`) reads what
+    /// the fields borrow, which must still be owned, as at the `with`'s end (`check_with`'s
+    /// `cap_use`; R-With clause 16). Asked where the exit is taken:
+    /// its state is joined with the target's other exits, some of which never entered the
+    /// `with`. A loan ended by then is `ended_state_loan`'s, since a `with` crossed first may
+    /// end one too.
+    pub(super) fn crossed_withs_use(
+        &mut self,
+        ctx: &Ctx,
+        flow: &Flow,
+        (what, target_scope): (&str, usize),
+        span: Span,
+    ) {
+        for &d in ctx.with_scopes.iter().rev().filter(|&&d| target_scope < d) {
+            let of = (ctx.scopes.get(d - 1).and_then(|s| s.iter().next()))
+                .and_then(|(_, b)| match b {
+                    Binding::Cap(c) => Some((c.node?, self.idx.handler(c.handler.as_deref()?)?)),
+                    _ => None,
+                })
+                .filter(|(_, h)| reads_at_exit(h));
+            if let Some((node, h)) = of {
+                self.state_lost(ctx, flow, (node, &h.name), what, span);
+            }
+        }
+    }
+
+    /// R-Escape: the exit code of the `with` of `handler`, whose instance is `node`, runs on
+    /// `flow`, left by `what`, where a value its fields borrow is gone.
+    fn state_lost(
+        &mut self,
+        ctx: &Ctx,
+        flow: &Flow,
+        (node, handler): (usize, &str),
+        what: &str,
+        span: Span,
+    ) {
+        let of = BTreeSet::from([node]);
+        if let Some(o) = self.lost_dep(ctx, flow, (&Ty::Unit, false), &of, None) {
+            let msg = format!(
+                "the exit of the `with` of `{handler}`, which {what} runs, depends on {}: let the `with` answer what to do next, and do it after the `with`",
+                ctx.locals[o].lost()
+            );
+            self.err(Rule::Escape, span, msg);
+        }
+    }
+
+    /// R-Loan where a path leaves the `with` early, on its state `flow`: the instance's code
+    /// that runs there (`FinallyRun::reader`) reads what the fields borrow, no loan of which may
+    /// have ended.
+    fn ended_state_loan(&mut self, ctx: &Ctx, flow: &Flow, run: &FinallyRun, span: Span) {
+        if let Some(node) = run.reader
+            && let Some(o) = ctx.lost_loan(flow, &BTreeSet::from([node]))
+        {
+            let who = format!("the exit of the `with` of `{}`", run.handler);
+            self.report_ended_loan(ctx, (&who, None), o, span, None);
+        }
     }
 
     /// R-OnAbort: an abort crossing the `with` of `handler` (`at` shows where, if an edge site
@@ -4205,6 +4268,8 @@ impl<'p> Checker<'p> {
             let values: Vec<_> = (vals.iter())
                 .map(|v| (&v.ty, &v.origins, v.val_span))
                 .collect();
+            let at = vals.first().map_or(end.span, |v| v.span);
+            self.ended_state_loan(ctx, &ef, run, at);
             let (e, after) =
                 self.run_finally(ctx, &mut ef, (run, tasks), &values, &label, end.span);
             out.join(e);
@@ -4241,6 +4306,10 @@ impl<'p> Checker<'p> {
                 let values: Vec<_> = (carried.values.iter())
                     .map(|(t, o, s)| (t, o, *s))
                     .collect();
+                c.ended_state_loan(ctx, ab, run, at);
+                if let Some(node) = run.reader {
+                    c.state_lost(ctx, ab, (node, run.handler), "an abort", at);
+                }
                 out.join(
                     c.run_finally(ctx, ab, (run, tasks), &values, &carrying, end.span)
                         .0,

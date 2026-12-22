@@ -19,7 +19,7 @@
 //!         *n +%= 1;
 //!     };
 //!     for (w, n) in &counts { if *n > 1 { event(*w) } };
-//!     counts.get(&"red").copied() ?? 0
+//!     counts.get("red").copied() ?? 0
 //! }
 //!
 //! //> outcome: value 3
@@ -33,8 +33,7 @@
 //! takes the key by reference and makes the owned key only on a miss: hashbrown's `entry_ref`,
 //! the fix for `entry` cloning a key a hit throws away. An `Entry` enum holding `&mut` into the
 //! map is not offered: its vacant arm's `insert` would answer a borrow into an enum payload
-//! (R-ShapeStable). Bind the answer before a compound assignment (`let n = m.get_or_insert(k, 0);
-//! *n += 1;`): `*m.get_or_insert(k, 0) += 1` evaluates the place twice, which is R-Loan.
+//! (R-ShapeStable). `*m.get_or_insert(k, 0) += 1` counts, as Rust's `*m.entry(k).or_insert(0) += 1`.
 //!
 //! A key type with a borrowed form, its `std::cmp::KeyView` (`&[u8]` for `String` and `Buf<u8>`
 //! keys, one of your own for a struct key), is looked up by it with one hash and no key made:
@@ -496,7 +495,7 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
     /// fn main() -> Int with Alloc {
     ///     let ages: HashMap<Str, Int> = HashMap::new();
     ///     ages.insert("ada", 36);
-    ///     ages.get(&"bob").copied() ?? -1
+    ///     ages.get("bob").copied() ?? -1
     /// }
     ///
     /// //> outcome: value -1
@@ -512,7 +511,7 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
     /// fn main() -> Int with Alloc {
     ///     let ages: HashMap<Str, Int> = HashMap::new();
     ///     ages.insert("ada", 36);
-    ///     let ada = ages.get(&"ada");
+    ///     let ada = ages.get("ada");
     ///     ages.insert("bob", 41);
     ///     ada.copied() ?? 0
     /// }
@@ -542,9 +541,9 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
     /// fn main() -> Int with Alloc {
     ///     let stock: HashMap<Str, Int> = HashMap::new();
     ///     stock.insert("bolts", 40);
-    ///     if let Some(n) = stock.get_mut(&"bolts") { *n -%= 15 };
-    ///     if stock.get_mut(&"nuts").is_none() { event("no nuts") };
-    ///     stock.get(&"bolts").copied() ?? 0
+    ///     if let Some(n) = stock.get_mut("bolts") { *n -%= 15 };
+    ///     if stock.get_mut("nuts").is_none() { event("no nuts") };
+    ///     stock.get("bolts").copied() ?? 0
     /// }
     ///
     /// //> outcome: value 25
@@ -722,8 +721,8 @@ impl<K: Hash + Eq + drops {Free}, V: drops {Free}, r> HashMap<K, V> in r {
     ///     m.insert("a", 1);
     ///     m.insert("b", 2);
     ///     m.insert("c", 3);
-    ///     println(&m.remove(&"a"));
-    ///     println(&m.remove(&"a"));
+    ///     println(&m.remove("a"));
+    ///     println(&m.remove("a"));
     ///     for (k, _v) in &m { event(*k) };
     ///     m.len()
     /// }
@@ -1030,17 +1029,16 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
     /// captured value into the map). One hash, one probe; on a hit `k` and `v` are destroyed and
     /// nothing is allocated. Expected O(1), amortised.
     ///
-    /// A compound assignment reads and writes its place, so `*m.get_or_insert(k, 0) +%= 1` calls
-    /// `get_or_insert` twice, and the second call ends the first answer's loan (`R-Loan`); bind
-    /// the answer first, as the module's example does:
+    /// A compound assignment evaluates its place once, so one call counts:
     ///
-    /// ```weir error R-Loan
+    /// ```weir
     /// use std::map::{HashMap};
     ///
-    /// fn main() -> usize with Alloc {
+    /// fn main() -> Int with Alloc {
     ///     let m: HashMap<Str, Int> = HashMap::new();
     ///     *m.get_or_insert("hits", 0) +%= 1;
-    ///     m.len()
+    ///     *m.get_or_insert("hits", 0) +%= 1;
+    ///     *m.get_or_insert("hits", 0)
     /// }
     /// ```
     pub fn get_or_insert(&mut self, k: K, v: V) -> &mut V with Alloc in r {
@@ -1076,7 +1074,7 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
 
     /// The value for `k`, made by `make()` and inserted with `k` when there is none: Rust's
     /// `entry(k).or_insert_with(make)`, so `m.get_or_insert_with(k, || Buf::new()).push(x)`
-    /// groups (to count, bind the answer first: see the module). One hash, one probe; on a hit
+    /// groups (to count, `get_or_insert`). One hash, one probe; on a hit
     /// `k` is destroyed, `make` does not run and nothing is allocated. On a miss the table's
     /// growth and the entry's room are taken before `make` runs, so a refused allocation runs
     /// no `make`. Expected O(1), amortised.
@@ -1091,7 +1089,7 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
     ///     let by_len: HashMap<usize, Buf<Str>> = HashMap::new();
     ///     let words = ["fig", "kiwi", "pear", "plum", "yam"];
     ///     for w in &words { by_len.get_or_insert_with(w.len(), || Buf::new()).push(*w) };
-    ///     by_len.get(&4).map(|b| b.len()) ?? 0
+    ///     by_len.get(4).map(|b| b.len()) ?? 0
     /// }
     ///
     /// //> outcome: value 3
@@ -1259,7 +1257,7 @@ impl<K: Hash + Eq + owned + drops {Alloc}, V: owned + drops {Alloc}, r> HashMap<
     /// fn main() -> Int with Alloc {
     ///     let names = ["ann", "bo", "ann"];
     ///     let m: HashMap<Str, Int> = HashMap::from_iter(names.iter().copied().zip((1..4).iter()));
-    ///     m.get(&"ann").copied() ?? 0
+    ///     m.get("ann").copied() ?? 0
     /// }
     ///
     /// //> outcome: value 3

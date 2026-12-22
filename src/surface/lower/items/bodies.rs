@@ -80,10 +80,11 @@ impl ClauseSetup {
         Target::Op(self.hsig.effect.clone(), name.to_string())
     }
 
-    /// The capability `finally(name)` binds: the handler's own effect at its arguments.
+    /// The capability `finally[name]` binds: the handler's own effect at its arguments.
     fn finally_cap(&self, name: &ast::Ident) -> CapEntry {
+        let core = self.hsig.finally_cap.as_ref().unwrap_or(&name.name);
         CapEntry {
-            arg_kind: CapArgKind::Name(name.name.clone()),
+            arg_kind: CapArgKind::Name(core.clone()),
             name: Some(name.name.clone()),
             effect: CapEffect::of(&self.hsig.effect),
             args: self.args.iter().map(ITy::from_ty).collect(),

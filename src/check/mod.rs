@@ -220,8 +220,8 @@ use vecset::{VecMap, VecSet};
 use view::View;
 use walk::*;
 pub use walk::{
-    FreeMemo, any_expr, clause_may_answer, drives_outside_tail, free_names, tail_drives,
-    walk_block, with_free_names,
+    FreeMemo, any_expr, clause_may_answer, drives_outside_tail, free_names, passes_answer,
+    reads_at_exit, tail_drives, walk_block, with_free_names,
 };
 pub(crate) use walk::{Node, walk_nodes};
 use withfacts::{AtExit, WithSite, renamed};

@@ -1116,6 +1116,8 @@ pub enum MatchForm {
     /// `let p = e else { d };` and the rest of its block: `p =>` the rest and `_ => { d }`,
     /// which must diverge.
     LetElse,
+    /// `e is p`: `p => true` and `_ => false`, `p` binding nothing and `e`, a place, only read.
+    Is,
 }
 
 #[derive(Clone, Debug, PartialEq)]

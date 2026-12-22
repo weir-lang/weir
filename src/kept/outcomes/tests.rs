@@ -11,6 +11,7 @@ const OPTS: LoadOptions = LoadOptions {
     library: false,
     std: StdLoad::Reached,
     partial: Partial::Dropped,
+    blessing: false,
 };
 
 /// A program whose tests `ta` and `tb` reach `a` and `b`; `a` reads `K`, runs under handler

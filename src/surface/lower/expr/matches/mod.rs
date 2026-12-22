@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::BodyLowerer;
+use super::compare::read_through;
 use crate::surface::SRule;
 use crate::surface::drops::WILD_SLOT;
 use crate::surface::lower::caps::Moved;
@@ -175,6 +176,10 @@ impl BodyLowerer<'_> {
         span: Span,
         expected: Option<&ITy>,
     ) -> (Expr, ITy) {
+        if form == ast::MatchForm::Is && self.binds_after_is(&arms[0].pattern) {
+            self.lower_expr(scrutinee, None);
+            return (self.error_node(span).0, ITy::Bool);
+        }
         for a in arms {
             self.env.uses.shape(&a.pattern);
         }
@@ -186,15 +191,29 @@ impl BodyLowerer<'_> {
             _ => false,
         };
         if arms.iter().any(|a| reflects(&a.pattern)) {
+            // A test never moves its place, and a variant loop's match is by borrow alone.
+            let borrow = borrow.or_else(|| {
+                (form == ast::MatchForm::Is && !self.is_borrow(scrutinee))
+                    .then_some(Mutability::Shared)
+            });
             return self.lower_variant_match(borrow, scrutinee, arms, span, expected);
         }
         // The `else` of a form that has one is its last arm.
         let els = match form {
             ast::MatchForm::Match | ast::MatchForm::Let => None,
-            ast::MatchForm::IfLet | ast::MatchForm::LetElse => Some(arms.len() - 1),
+            ast::MatchForm::IfLet | ast::MatchForm::LetElse | ast::MatchForm::Is => {
+                Some(arms.len() - 1)
+            }
         };
         let mut unreached_else = None;
         let mut perrs = Vec::new();
+        // `e is p` answers a `Bool` and leaves `e` as it was: a place is read through a borrow.
+        let borrow = match (form, borrow) {
+            (ast::MatchForm::Is, None) => {
+                self.read_by_test(scrutinee).then_some(Mutability::Shared)
+            }
+            (_, b) => b,
+        };
         // A range borrowed (`match &v[..]`) is the view it makes (`lower_scrutinee`).
         let viewed = match (borrow, &scrutinee.kind) {
             (
@@ -305,10 +324,13 @@ impl BodyLowerer<'_> {
             } else if let Some(w) = empty_missing.unwrap_or(cov.missing) {
                 let fix = match form {
                     ast::MatchForm::Let => {
-                        "; the pattern of a `let` or a `for` matches every value: for one that \
-                         may not, write `let … else { … }` or `if let`"
+                        "; the pattern of a `let`, a `for` or a closure's parameter matches every \
+                         value: for one that may not, write `let … else { … }` or `if let`"
                     }
-                    ast::MatchForm::Match | ast::MatchForm::IfLet | ast::MatchForm::LetElse => "",
+                    ast::MatchForm::Match
+                    | ast::MatchForm::IfLet
+                    | ast::MatchForm::LetElse
+                    | ast::MatchForm::Is => "",
                 };
                 let msg = format!("patterns not exhaustive: `{w}` is not covered{fix}");
                 perrs.push((SRule::Match, span, msg));
@@ -320,6 +342,10 @@ impl BodyLowerer<'_> {
                 // A pattern that matches every value leaves its `else` unreached, unreported.
                 if els == Some(i) {
                     unreached_else = els;
+                    if form == ast::MatchForm::Is {
+                        let msg = "this pattern matches every value, so the test is always `true`";
+                        self.warn(SRule::Match, arms[0].pattern.span(), msg);
+                    }
                     continue;
                 }
                 // A warning (design decision 91): the arm changes nothing the match does. Its
@@ -458,6 +484,55 @@ impl BodyLowerer<'_> {
         (e, resolved)
     }
 
+    /// Reports each name `p`, the pattern of an `e is p`, would bind (`S-Match`): nothing could
+    /// read it. Whether there is one. `[v]` of a variant loop's binder `v` binds none.
+    fn binds_after_is(&mut self, p: &ast::Pattern) -> bool {
+        let mut names = Vec::new();
+        p.binders(&mut names);
+        names.retain(|n| self.reflect_binder(&n.name).is_none());
+        for n in &names {
+            let msg = format!(
+                "a pattern after `is` binds nothing, and `{0}` is a binder: write `_`, compare a value with `==`, or take it with `if let`",
+                n.name
+            );
+            self.err(SRule::Match, n.span, msg);
+        }
+        !names.is_empty()
+    }
+
+    fn is_borrow(&mut self, e: &ast::Expr) -> bool {
+        self.peek(e, |s, t| {
+            matches!(s.infer.shallow_resolve(t), ITy::Borrow(..))
+        })
+    }
+
+    /// Whether `e is p` borrows `e`, a place whose value is not `copy`, or not known to be: a
+    /// `copy` one reads the same through a borrow.
+    fn read_by_test(&mut self, e: &ast::Expr) -> bool {
+        let lent = |s: &Self, t: &ITy| {
+            let t = s.infer.resolve(t);
+            !matches!(t, ITy::Error | ITy::Borrow(..))
+                && !s.infer.is_literal(&t)
+                && !s.infer.is_float_literal(&t)
+                && !s.ity_is_copy(&t)
+        };
+        match &e.kind {
+            ast::ExprKind::Index {
+                index: ast::IndexArg::Range { .. },
+                ..
+            } => true,
+            // Read as a value, an owner's element is an error with no type.
+            ast::ExprKind::Index { base, .. } => {
+                let elem = self.peek(base, |s, t| s.view_elem(t).map(|t| lent(s, &t)));
+                elem.unwrap_or_else(|| self.peek(e, lent))
+            }
+            ast::ExprKind::Name(_)
+            | ast::ExprKind::Field(..)
+            | ast::ExprKind::Unary(ast::UnOp::Deref, _) => self.peek(e, lent),
+            _ => false,
+        }
+    }
+
     /// Reports the `else` block of a `let … else`, lowered as `body`, when control may pass it
     /// (`S-Type`): the code after the `let` reads what its pattern binds.
     fn else_leaves(&mut self, form: ast::MatchForm, body: &Expr, span: Span) {
@@ -540,6 +615,25 @@ impl BodyLowerer<'_> {
         false
     }
 
+    /// Whether `e` is an array's element, or a field path that starts at one or at a temporary.
+    fn lent_from(&mut self, e: &ast::Expr) -> bool {
+        let mut at = e;
+        while let ast::ExprKind::Field(base, _) = &at.kind {
+            at = base;
+        }
+        match &at.kind {
+            ast::ExprKind::Index {
+                base,
+                index: ast::IndexArg::Elem(_),
+            } => self.view_of(base).is_array(),
+            ast::ExprKind::Name(_)
+            | ast::ExprKind::Path(_)
+            | ast::ExprKind::Index { .. }
+            | ast::ExprKind::Unary(ast::UnOp::Deref, _) => false,
+            _ => !std::ptr::eq(at, e),
+        }
+    }
+
     /// The scrutinee: lowered as a place in a borrowing `match`, else by value. Two scrutinees
     /// arrive borrowed already, the last component being that borrow's type, and are held in
     /// `__pN` and tested as `*__pN`: `&v[i]`/`&mut v[i]` on a view is the element borrow
@@ -569,6 +663,12 @@ impl BodyLowerer<'_> {
             {
                 let span = scrutinee.span;
                 let (e, t) = self.lower_index_borrow(m.is_mut(), base, index, span, None);
+                let inner = self.deref_ty(&t);
+                return (borrow, e, inner, Some(t));
+            }
+            // An element of an array, or what a temporary holds, is lent as `&e` lends it.
+            if self.lent_from(scrutinee) {
+                let (e, t) = self.lower_borrow(m.is_mut(), scrutinee, scrutinee.span, None);
                 let inner = self.deref_ty(&t);
                 return (borrow, e, inner, Some(t));
             }
@@ -615,6 +715,11 @@ impl BodyLowerer<'_> {
     }
 
     fn emit_tree(&mut self, t: &pattern::Tree, em: &mut MatchEmit<'_>) -> (Expr, ITy) {
+        if let Some((occ, span)) = t.node()
+            && self.box_by_value(occ, span, em.lent(occ), em)
+        {
+            return self.error_node(span);
+        }
         match t {
             pattern::Tree::Leaf { arm, binds } => self.emit_leaf(*arm, binds, em),
             pattern::Tree::Guard {
@@ -783,10 +888,34 @@ impl BodyLowerer<'_> {
         }
     }
 
+    /// Reports a literal's pattern, `what`, where a `ty` is matched, with the `*` that reaches the
+    /// value when the scrutinee itself is a borrow of one.
+    fn misfit(&mut self, what: &str, ty: &ITy, occ: &Occ, span: Span, em: &MatchEmit<'_>) {
+        let ty = self.infer.resolve(ty);
+        let msg = format!("{what} pattern where `{}` is matched", ty.user_shown());
+        let (mut held, mut depth) = (&ty, 0);
+        while let ITy::Borrow(_, inner, _) = held {
+            (held, depth) = (inner, depth + 1);
+        }
+        let read = matches!(
+            held,
+            ITy::Int | ITy::Fixed(_) | ITy::Char | ITy::Bool | ITy::Str
+        ) || self.infer.is_literal(held);
+        if !occ.is_empty() || em.borrow.is_some() || depth == 0 || !read {
+            return self.err(SRule::Type, span, msg);
+        }
+        let msg = format!(
+            "{msg}: write `{}` before it, for what it points to",
+            "*".repeat(depth)
+        );
+        let fix = read_through(em.scrutinee, depth, "match what it points to");
+        self.err_fix(SRule::Type, span, msg, fix);
+    }
+
     /// Reports an integer test of a value of another type, or a `char` test of a non-`char`
     /// (`S-Type`), once per test.
     fn int_fits(&mut self, occ: &Occ, chars: bool, span: Span, em: &MatchEmit<'_>) {
-        let ty = em.occs[occ].ty.clone();
+        let ty = self.unboxed(&em.occs[occ].ty);
         // An unsuffixed literal scrutinee (`match 0`) is an integer before it defaults (4893).
         if chars {
             self.infer.default_literal(&ty);
@@ -800,11 +929,7 @@ impl BodyLowerer<'_> {
         };
         if !fits {
             let what = if chars { "a `char`" } else { "an integer" };
-            let msg = format!(
-                "{what} pattern where `{}` is matched",
-                self.infer.resolve(&ty).user_shown()
-            );
-            self.err(SRule::Type, span, msg);
+            self.misfit(what, &ty, occ, span, em);
         }
     }
 
@@ -812,7 +937,7 @@ impl BodyLowerer<'_> {
     /// (a `&[u8]`), one still unknown taking that type; reports `S-Type` once per test
     /// otherwise.
     fn str_fits(&mut self, occ: &Occ, bytes: bool, span: Span, em: &MatchEmit<'_>) -> bool {
-        let ty = em.occs[occ].ty.clone();
+        let ty = self.unboxed(&em.occs[occ].ty);
         let fits = match self.infer.shallow_resolve(&ty).clone() {
             ITy::Error => true,
             ITy::Str => !bytes,
@@ -831,12 +956,7 @@ impl BodyLowerer<'_> {
             _ => false,
         };
         if !fits {
-            let msg = format!(
-                "{} pattern where `{}` is matched",
-                pattern::str_shown(bytes),
-                self.infer.resolve(&ty).user_shown()
-            );
-            self.err(SRule::Type, span, msg);
+            self.misfit(pattern::str_shown(bytes), &ty, occ, span, em);
         }
         fits
     }
@@ -855,8 +975,7 @@ impl BodyLowerer<'_> {
         if !fits {
             return self.error_node(span).0;
         }
-        let ty = em.occs[occ].ty.clone();
-        let value_e = self.occ_value(occ, span, em);
+        let (value_e, ty) = self.tested_value(occ, span, em);
         let kind = match bytes {
             true => ast::ExprKind::ByteStr(value.to_vec()),
             false => ast::ExprKind::Str(String::from_utf8_lossy(value).into_owned()),
@@ -864,8 +983,61 @@ impl BodyLowerer<'_> {
         let (lit, _) = self.lower_expr(&ast::Expr { kind, span }, Some(&ty));
         let op_ty = self.infer.resolve(&ty);
         let eq = [value_e, lit];
-        self.lower_comparison(ast::BinOp::Eq, BinOp::Eq, false, eq, &op_ty, span)
+        self.lower_comparison(ast::BinOp::Eq, BinOp::Eq, false, None, eq, &op_ty, span)
             .0
+    }
+
+    /// `ty` through every box.
+    fn unboxed(&self, ty: &ITy) -> ITy {
+        let mut ty = self.infer.shallow_resolve(ty);
+        while let ITy::Boxed(_, inner) = ty {
+            ty = self.infer.shallow_resolve(inner);
+        }
+        ty.clone()
+    }
+
+    /// The place `place`, of type `ty`, through every box it is: `*place` for each.
+    fn through_boxes(&mut self, mut place: Expr, ty: &ITy, span: Span) -> (Expr, ITy) {
+        let mut ty = self.infer.shallow_resolve(ty).clone();
+        while let ITy::Boxed(_, inner) = ty {
+            ty = self.infer.shallow_resolve(&inner).clone();
+            let deref = ExprKind::Deref(Box::new(place), Vec::new());
+            place = self.mk(deref, span, ty.clone());
+        }
+        (place, ty)
+    }
+
+    /// The place a test at `occ` reads or takes apart, and its type: the value there, or what
+    /// it holds when it is a box (surface.md §5), reached through a borrow (`box_by_value`).
+    fn tested_value(&mut self, occ: &[u32], span: Span, em: &MatchEmit<'_>) -> (Expr, ITy) {
+        let place = self.occ_value(occ, span, em);
+        let ty = em.occs[occ].ty.clone();
+        self.through_boxes(place, &ty, span)
+    }
+
+    /// Reports a pattern that tests or takes apart what an owned box at `occ` holds (`lent`,
+    /// the borrow a tree reaches `occ` through, is none), `S-Match`: through a borrow it reads
+    /// the box's payload in place, while by value it would move out of the box, which only
+    /// `Box::into_inner` does.
+    fn box_by_value(
+        &mut self,
+        occ: &[u32],
+        span: Span,
+        lent: Option<Mutability>,
+        em: &MatchEmit<'_>,
+    ) -> bool {
+        let ty = &em.occs[occ].ty;
+        if lent.is_some() || !matches!(self.infer.shallow_resolve(ty), ITy::Boxed(..)) {
+            return false;
+        }
+        let msg = format!(
+            "a pattern reaches what a `{}` holds only through a borrow, and here the box is \
+             matched by value: match on a borrow (`match &e`), or move the value out of the box \
+             first (`Box::into_inner(b)`)",
+            self.infer.resolve(ty).user_shown()
+        );
+        self.err(SRule::Match, span, msg);
+        true
     }
 
     /// The value at `occ`, a place: its local after its test (through it in a borrowing
@@ -874,7 +1046,7 @@ impl BodyLowerer<'_> {
         let st = &em.occs[occ];
         let ty = st.ty.clone();
         if let Some(f) = st.field.clone() {
-            let base = self.occ_value(&occ[..occ.len() - 1], span, em);
+            let (base, _) = self.tested_value(&occ[..occ.len() - 1], span, em);
             return self.mk(ExprKind::Field(Box::new(base), f), span, ty);
         }
         let local = st
@@ -905,7 +1077,7 @@ impl BodyLowerer<'_> {
         then: &pattern::Tree,
         em: &mut MatchEmit<'_>,
     ) -> (Expr, ITy) {
-        let occ_ty = em.occs[occ].ty.clone();
+        let occ_ty = self.unboxed(&em.occs[occ].ty);
         let Some(sd) = self.env.decls.struct_decl(st).cloned() else {
             return self.error_node(span);
         };
@@ -996,7 +1168,7 @@ impl BodyLowerer<'_> {
         then: &pattern::Tree,
         em: &mut MatchEmit<'_>,
     ) -> (Expr, ITy) {
-        let occ_ty = em.occs[occ].ty.clone();
+        let occ_ty = self.unboxed(&em.occs[occ].ty);
         let elem = match self.infer.shallow_resolve(&occ_ty).clone() {
             ITy::Array(n, t) if n.value() == Some(len as u64) => *t,
             ITy::Var(_) => {
@@ -1065,7 +1237,7 @@ impl BodyLowerer<'_> {
         let mut stmts = Vec::new();
         let mut children = Vec::new();
         for i in read {
-            let place = self.occ_value(occ, span, em);
+            let (place, _) = self.tested_value(occ, span, em);
             let lent = ITy::Borrow(lend, Box::new(occ_ty.clone()), None);
             let arr = self.mk(ExprKind::Borrow(lend, Box::new(place)), span, lent);
             let at = self.mk(ExprKind::Int(i as i64), span, ITy::Fixed(IntTy::Usize));
@@ -1294,15 +1466,10 @@ impl BodyLowerer<'_> {
         span: Span,
         em: &MatchEmit<'_>,
     ) -> Expr {
-        let ty = em.occs[occ].ty.clone();
-        let value = self.occ_value(occ, span, em);
+        let (value, ty) = self.tested_value(occ, span, em);
         let Some((op, lit)) = test else {
             if !self.infer.unify(&ty, &ITy::Bool) {
-                let msg = format!(
-                    "a `Bool` pattern where `{}` is matched",
-                    self.infer.resolve(&ty).user_shown()
-                );
-                self.err(SRule::Type, span, msg);
+                self.misfit("a `Bool`", &ty, occ, span, em);
             }
             return value;
         };
@@ -1355,10 +1522,11 @@ impl BodyLowerer<'_> {
             ITy::Borrow(m, inner, _) if lent.is_none() => Some((*m, (**inner).clone())),
             _ => None,
         };
-        let occ_ty = match &through {
+        let held_ty = match &through {
             Some((_, inner)) => inner.clone(),
             None => em.occs[occ].ty.clone(),
         };
+        let occ_ty = self.unboxed(&held_ty);
         let Some((home, targs)) = self.enum_instance(&occ_ty, en, span) else {
             // An error type was reported where it arose.
             if !matches!(self.infer.shallow_resolve(&occ_ty), ITy::Error) {
@@ -1380,8 +1548,9 @@ impl BodyLowerer<'_> {
         let lend = through.as_ref().map(|(m, _)| *m).or(lent);
         if through.is_some() {
             let deref = ExprKind::Deref(Box::new(scrut), Vec::new());
-            scrut = self.mk(deref, span, occ_ty.clone());
+            scrut = self.mk(deref, span, held_ty.clone());
         }
+        scrut = self.through_boxes(scrut, &held_ty, span).0;
         // By value, a struct's field is tested in place: a non-`copy` one through a shared
         // borrow, which binds nothing it holds (surface.md §5 "Patterns").
         let mut mode = lend.map_or(MatchMode::Value, MatchMode::Borrow);

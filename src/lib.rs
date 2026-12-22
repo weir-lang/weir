@@ -300,6 +300,7 @@ impl Analysis {
                 uses: Default::default(),
                 rooted: Vec::new(),
                 deps: Vec::new(),
+                package: false,
                 header: false,
                 // A Core W file's gate is the package pass's (`package::Packages`).
                 unsafe_denied: None,
@@ -308,12 +309,16 @@ impl Analysis {
                 .parent()
                 .unwrap_or(std::path::Path::new(""));
             let root = loader.package(dir).map(|p| p.root);
+            let opts = LoadOptions {
+                headers: false,
+                ..opts
+            };
             committed.extend(surface::committed_interfaces(
                 &mut files,
-                &[root],
-                None,
+                std::slice::from_ref(&root),
+                root.as_deref(),
                 loader,
-                false,
+                opts,
             ));
         }
         if loader.is_some() || !committed.is_empty() {

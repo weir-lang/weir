@@ -439,6 +439,7 @@ impl Loading<'_> {
             bodies,
             std,
         });
+        let package = at.root.is_some();
         self.bases.push(at.base);
         self.roots_of.push(at.root);
         let deps = at.deps.keys().cloned().collect();
@@ -455,6 +456,7 @@ impl Loading<'_> {
             uses: HashMap::new(),
             rooted: Vec::new(),
             deps,
+            package,
             header: false,
             unsafe_denied: at.unsafe_denied,
         });
@@ -703,7 +705,8 @@ impl Loading<'_> {
     /// Whether a file outside std names a method or const of each prelude type, by
     /// `PRELUDE_TYPE_MODULES`' order: its module is loaded only then (decision 8700). The names
     /// are its committed `.iface`'s, which every module of it has (tests/std.rs reads them too); a
-    /// method by its name, a const by its path (`f64::PI`, decision 10490). Reads what the files
+    /// method by its name, a const or a function with no receiver by its path (`f64::PI`,
+    /// `ExitCode::from`; decision 10490). Reads what the files
     /// outside std write into `written`, which the lazy lines' names read too.
     fn prelude_named(&self, sources: &SourceMap, written: &mut Option<lazy::Written>) -> Vec<bool> {
         // Each module's `.iface` read once, though `std::num` and `std::math` hold several types'.
@@ -827,7 +830,7 @@ pub(super) struct Place {
     /// The directory its `use` paths start from.
     base: PathBuf,
     /// Its package's root, when it is in one.
-    root: Option<PathBuf>,
+    pub(super) root: Option<PathBuf>,
     /// Its package's dependencies, which `use` paths starting with their names load from.
     pub(super) deps: BTreeMap<String, DepRoot>,
     /// Whether its package's manifest denies its module `unsafe` (S-Unsafe).

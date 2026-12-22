@@ -383,6 +383,62 @@ pub fn drives_outside_tail(b: &Block) -> bool {
     !(non_tail_resumes(b).is_empty() && non_tail_cancels(b).is_empty())
 }
 
+/// Whether code of `h` runs where an exit or an abort leaves its `with` before the body's end:
+/// `finally`, or what encloses a clause's `resume` or `cancel` (a guard, a `with`, an activation),
+/// which the unwind of the body runs. The rest of the clause is skipped (R-With clause 16).
+pub fn reads_at_exit(h: &HandlerDecl) -> bool {
+    h.finally.is_some() || h.clauses.iter().any(|cl| drives_covered(&cl.body))
+}
+
+/// Whether a `resume` or `cancel` of clause body `b` is inside code that runs where it unwinds.
+fn drives_covered(b: &Block) -> bool {
+    let drives = |b: &Block| {
+        any_expr(b, |e| {
+            matches!(e.kind, ExprKind::Resume(..) | ExprKind::Cancel(_))
+        })
+    };
+    any_expr(b, |e| match &e.kind {
+        ExprKind::OnAbort(x, _) => {
+            matches!(x.kind, ExprKind::Resume(..) | ExprKind::Cancel(_)) || {
+                let mut found = false;
+                Child::Expr(x).children(|c| found |= drives_in(c));
+                found
+            }
+        }
+        ExprKind::With { body, .. }
+        | ExprKind::WithCanon { body, .. }
+        | ExprKind::Activate { body, .. }
+        | ExprKind::Closure { body, .. } => drives(body),
+        ExprKind::Par { .. } | ExprKind::Dyn { .. } => {
+            let mut found = false;
+            Child::Expr(e).children(|c| found |= drives_in(c));
+            found
+        }
+        _ => false,
+    })
+}
+
+/// Whether `n` resumes or cancels, anywhere in it.
+fn drives_in(n: Child<'_>) -> bool {
+    let mut found = matches!(n, Child::Expr(e)
+        if matches!(e.kind, ExprKind::Resume(..) | ExprKind::Cancel(_)));
+    n.children(|c| found = found || drives_in(c));
+    found
+}
+
+/// Whether each clause of `h` leaves the `with`'s value to its body, whatever the value's type:
+/// it returns to its perform site, or its value is a tail `resume`'s. Syntactic, for the lowering.
+pub fn passes_answer(h: &HandlerDecl) -> bool {
+    h.clauses.iter().all(|cl| match cl.kind {
+        Kind::Tail | Kind::Terminal => true,
+        Kind::Fallible => !any_expr(&cl.body, |e| matches!(e.kind, ExprKind::Abort(_))),
+        Kind::Once | Kind::Linear => {
+            !clause_may_answer(cl) && !drives_outside_tail(&cl.body) && writes_resume(&cl.body)
+        }
+        Kind::Raise => false,
+    })
+}
+
 /// Lowering needs checked types in these handlers or in the code only their checks reach.
 /// An edit can change this without changing the handler's summary (`reach_canons`).
 pub(super) fn canon_needs_check(h: &HandlerDecl) -> bool {
@@ -405,12 +461,13 @@ pub(super) fn canon_needs_check(h: &HandlerDecl) -> bool {
 
 /// What a `with` of `h` reads of its clause bodies' syntax beside its `WithFacts`: per clause,
 /// whether it writes `resume` (`moves_body`, read by `site_precheck` and `sig_why`), whether
-/// it drives outside its tail position (`Index::handler_frames`, `runs_at_exit`), and the
+/// it drives outside its tail position (`Index::handler_frames`, `runs_at_exit`) and under code
+/// an unwind runs (`reads_at_exit`), and the
 /// capabilities a suspending one performs on (every name; no check reads them since decision
 /// 13500, only the memo's comparison). The memo keys every check reading `h` on it
 /// as on a declaration (`memo::same_handler`): a clause edit changing it changes what each
 /// `with` of `h` finds, whatever the handler's summary (decision 9997).
-pub(super) fn with_syntax(h: &HandlerDecl) -> Vec<(bool, bool, BTreeSet<&str>)> {
+pub(super) fn with_syntax(h: &HandlerDecl) -> Vec<(bool, [bool; 2], BTreeSet<&str>)> {
     (h.clauses.iter())
         .map(|cl| {
             let mut performs = BTreeSet::new();
@@ -423,7 +480,7 @@ pub(super) fn with_syntax(h: &HandlerDecl) -> Vec<(bool, bool, BTreeSet<&str>)> 
             }
             (
                 writes_resume(&cl.body),
-                drives_outside_tail(&cl.body),
+                [drives_outside_tail(&cl.body), drives_covered(&cl.body)],
                 performs,
             )
         })
@@ -860,6 +917,7 @@ pub(super) fn binders_in_block<'a>(b: &'a Block, out: &mut Vec<Binder<'a>>) {
         Node::Expr(e) => match &e.kind {
             ExprKind::With { cap, .. } => out.push((cap, e.span, Ns::Cap)),
             ExprKind::Par { var, .. } => out.push((var, e.span, Ns::Value)),
+            ExprKind::For { var, var_span, .. } => out.push((var, *var_span, Ns::Value)),
             ExprKind::Closure {
                 rparams,
                 caps,

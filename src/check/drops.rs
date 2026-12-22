@@ -1327,7 +1327,7 @@ impl<'p> Checker<'p> {
             // argument: the guarded expression is checked as written.
             Guard::Canonical(v, vspan) => match self.owned_value(ctx, fl, v, *vspan) {
                 Some((id, ty)) => {
-                    let eff = self.canonical_call(ctx, fl, (id, &ty), (x, v, *vspan));
+                    let eff = self.canonical_call(ctx, fl, &ty, (x, v, *vspan));
                     self.consume_local(ctx, fl, id);
                     eff.unwrap_or_default()
                 }
@@ -1458,7 +1458,7 @@ impl<'p> Checker<'p> {
         self.err_blamed(Rule::Migrate, at, msg, notes, blame);
     }
 
-    /// A canonical guard's consumer called on local `id`, the `ty` value `v`, in `flow`, checked
+    /// A canonical guard's consumer called on the local `v` of type `ty`, in `flow`, checked
     /// as the call `g[c̄](v)` written there (`check_fn_call`), with `c̄` the capabilities in
     /// scope that serve its capability parameters (R-Canonical, R-OnAbort clause 5). Returns
     /// its effect; `None` when no consumer or capability resolves, which is reported.
@@ -1467,25 +1467,30 @@ impl<'p> Checker<'p> {
         &mut self,
         ctx: &mut Ctx,
         flow: &mut Flow,
-        (id, ty): (usize, &Ty),
+        ty: &Ty,
         (x, v, span): (ExprId, &str, Span),
     ) -> Option<Eff> {
         let (s, s_args) = match ty {
             Ty::Named(n, _, a) => (self.idx.struct_decl(n), a.as_slice()),
-            Ty::Boxed(_, inner) if let Ty::Named(n, _, a) = &**inner => {
-                (self.idx.struct_decl(n), a.as_slice())
-            }
             _ => (None, &[][..]),
         };
-        let Some(g) = s
-            .and_then(|s| s.on_abort.as_deref())
-            .and_then(|g| self.idx.fn_decl(g))
-        else {
-            self.err(
-                Rule::Canonical,
-                span,
-                format!("`{ty}` designates no canonical abort consumer"),
-            );
+        let consumer = |s: &StructDecl| self.idx.fn_decl(s.on_abort.as_deref()?);
+        let Some(g) = s.and_then(consumer) else {
+            // The payload's consumer would take it and leave the box's block unfreed.
+            let payload = match ty {
+                Ty::Boxed(_, inner) if let Ty::Named(n, ..) = &**inner => {
+                    self.idx.struct_decl(n).and_then(consumer)
+                }
+                _ => None,
+            };
+            let msg = match payload {
+                Some(g) => format!(
+                    "`{ty}` is a box, and `{}` consumes what it holds: move it out, which frees the box, `on_abort {{ let v = unbox[c]({v}); {}(v) }}`",
+                    g.name, g.name
+                ),
+                None => format!("`{ty}` designates no canonical abort consumer"),
+            };
+            self.err(Rule::Canonical, span, msg);
             return None;
         };
         let sub = subst_for(&g.tparams, s_args);
@@ -1514,20 +1519,8 @@ impl<'p> Checker<'p> {
             id: x,
         };
         let targs: Vec<(Ty, Span)> = s_args.iter().map(|t| (t.clone(), span)).collect();
-        // A boxed value is handed to its consumer as its payload, the same object (the
-        // interpreter's `call_fn` on it): for the call, `v` is a local of that type.
-        let boxed = match ty {
-            Ty::Boxed(_, inner) => Some(std::mem::replace(
-                ctx.locals[id].ty_mut(),
-                (**inner).clone(),
-            )),
-            _ => None,
-        };
         let call = (g.name.as_str(), None);
         let info = self.check_fn_call(ctx, flow, call, &targs, &caps, &[arg], span, None);
-        if let Some(t) = boxed {
-            ctx.locals[id].set_ty(t);
-        }
         if !info.eff.aborts.is_empty() {
             let why = info.eff.aborts_why(|_| true);
             self.err_blamed(

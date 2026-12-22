@@ -24,7 +24,8 @@ enum Hit<'a> {
 /// The poisoned items of one program, keyed by spans of its surface tree.
 #[derive(Default)]
 pub(super) struct Poison {
-    /// What lowering leaves out: the absent bodies, the removed items' names.
+    /// What lowering leaves out: the absent bodies, the removed impls, the other removed items'
+    /// names.
     left_out: LeftOut,
     /// The removed items: a top-level item by its span, an inherent method by its name's.
     removed: HashSet<Span>,
@@ -133,7 +134,14 @@ impl Poison {
                     if let ItemKind::Struct(s) = &item.kind {
                         self.remove_defaults(files, at, s);
                     }
-                    self.removed.insert(item.span)
+                    let new = self.removed.insert(item.span);
+                    if let ItemKind::Impl(i) = &item.kind
+                        && new
+                        && i.trait_.is_some()
+                    {
+                        self.left_out.impls.push((at.file, i.clone()));
+                    }
+                    new
                 }
                 None => return false,
             };

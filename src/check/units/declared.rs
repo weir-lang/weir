@@ -598,6 +598,7 @@ mod tests {
             library: true,
             std: crate::surface::StdLoad::Reached,
             partial: crate::surface::Partial::Dropped,
+            blessing: false,
         };
         let modules = (crate::stdlib::FILES.iter()).filter(|(p, _)| p.ends_with(".weir"));
         let (mut read, mut committed) = (0, 0);

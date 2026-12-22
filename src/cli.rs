@@ -200,7 +200,8 @@ impl Command {
     /// a program of another package (surface.md §11); every other module, a dependency's too,
     /// is loaded whole by every command. A run, an exploration, a build and the Core W a
     /// program elaborates to need std's bodies too, and `--bless` writes every loaded package
-    /// file's interface, so it reads every body. A query and `--blame` load the whole of std
+    /// file's interface, so it reads every body, its own package's in place of their committed
+    /// interfaces (`LoadOptions::blessing`). A query and `--blame` load the whole of std
     /// (`StdLoad::Whole`): their answer about a std item, a caller in std included, is
     /// the one std's every item gives; every other command loads of std what the program names
     /// (decision 8700) and elaborates what it reaches.
@@ -227,6 +228,7 @@ impl Command {
             library,
             std,
             partial: crate::surface::Partial::Dropped,
+            blessing: matches!(self, Command::Interface(IfaceMode::Bless)),
         }
     }
 

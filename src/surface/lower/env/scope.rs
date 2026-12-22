@@ -106,6 +106,7 @@ impl Scope {
                     unsafe_denied: sf.and_then(|sf| sf.unsafe_denied.clone()),
                     loaded: sf.map(|sf| sf.uses.clone()).unwrap_or_default(),
                     deps: sf.map(|sf| sf.deps.clone()).unwrap_or_default(),
+                    package: sf.is_some_and(|sf| sf.package),
                     ..Default::default()
                 },
             );
@@ -320,6 +321,68 @@ impl Scope {
         })
     }
 
+    /// The paths of the `pub` items named `name` that loaded modules declare, std's, the entry
+    /// and `from` aside, in order: what a `use` in `from` could bring in.
+    pub fn importable(&self, from: FileId, name: &str) -> Vec<String> {
+        let mut found: Vec<String> = (self.modules.iter())
+            .filter(|&(&f, m)| f != from && f != FileId::ENTRY && !m.path.is_empty())
+            .filter(|&(&f, m)| !self.in_std(f) && m.items.get(name).is_some_and(|e| e.public))
+            .filter_map(|(&f, _)| {
+                Some(format!("{}::{name}", self.module_from(from, f)?.join("::")))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// The path a `use` in `from` names module `to` by: one it loads it by already; else, in one
+    /// package, the path after the package's name; else through the dependency its package
+    /// reaches `to`'s by, under the name its `dep` line gives. `None` where no `use` would load it.
+    fn module_from(&self, from: FileId, to: FileId) -> Option<Vec<String>> {
+        let (a, b) = (self.modules.get(&from)?, self.modules.get(&to)?);
+        if self.in_std(to) {
+            return Some(b.path.clone());
+        }
+        let loaded = (a.loaded.iter()).filter(|&(_, f)| *f == to).map(|(p, _)| p);
+        if let Some(path) = loaded.min_by_key(|p| (p.len(), *p)) {
+            return Some(path.clone());
+        }
+        if !b.package {
+            return (!a.package).then(|| b.path.clone());
+        }
+        let (package, rest) = b.path.split_first()?;
+        if a.package && a.path.first() == Some(package) {
+            return Some(rest.to_vec());
+        }
+        let own = |m: &ModuleInfo| {
+            m.package == a.package && (!a.package || m.path.first() == a.path.first())
+        };
+        let dep = (self
+            .modules
+            .values()
+            .filter(|m| own(m))
+            .flat_map(|m| &m.loaded))
+        .filter(|&(path, f)| {
+            let to = self.modules.get(f);
+            path.len() > 1 && to.is_some_and(|t| t.package && t.path.first() == Some(package))
+        })
+        .map(|(path, _)| &path[0])
+        .min()?;
+        Some([std::slice::from_ref(dep), rest].concat())
+    }
+
+    /// Item `core` as `from` would import it (`module_from`), else its `item_path`.
+    pub fn path_from(&self, from: FileId, core: &str) -> String {
+        let module = (self.home_file(core))
+            .filter(|f| *f != FileId::ENTRY)
+            .and_then(|f| self.module_from(from, f))
+            .filter(|m| !m.is_empty());
+        match module {
+            Some(m) => format!("{}::{}", m.join("::"), self.declared_name(core)),
+            None => self.item_path(core),
+        }
+    }
+
     /// Whether `core` is a user item declared outside std.
     pub fn declared_outside_std(&self, core: &str) -> bool {
         (self.item_vis.get(core))
@@ -369,14 +432,6 @@ impl Scope {
             true => format!("{enum_core}__0{name}"),
             false => self.mangle(file, name),
         }
-    }
-
-    /// Whether some module's enum declares a variant named `name`, a prelude item's or a
-    /// built-in type's name: a bare `name` is then the prelude's or the built-in's, and where
-    /// that enum is expected it gets `shadowed_variant`'s hint.
-    pub fn names_shadowed_builtin(&self, name: &str) -> bool {
-        (self.prelude_names.contains_key(name) || builtin_type(name))
-            && self.shared_variants.keys().any(|(_, n)| n == name)
     }
 
     /// How messages name `file`'s module: its path, else its stem.

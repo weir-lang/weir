@@ -717,9 +717,14 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         let Lowered {
             op: mut res,
             ty: bty,
-            closure,
+            mut closure,
             ..
         } = sub.lower_block_typed(body, with_ty)?;
+        // A body checked `!` never completes, whatever type its value lowers to: its caller
+        // reads none.
+        if with_ty == Some(&Ty::Never) {
+            (res, closure) = (None, None);
+        }
         // A literal the body made as its value has its environment in the body's frame, which
         // ends with the body: the body copies it into a slot of this function's, which the value
         // then names (decision 154: a `with` may yield a closure naming none of its own).
@@ -749,8 +754,6 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             ));
             env_out = Some(env_mty);
         }
-        self.moved_self_fields
-            .extend(sub.moved_self_fields.iter().cloned());
         let used_slots = sub.with_exit_slots.clone();
         if let Some(op) = res {
             if bty != Ty::Never {
@@ -760,6 +763,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         } else {
             sub.emit_unreachable();
         }
+        let fields = sub.body_fields();
         let mfn = sub.finish();
         self.cx.push_fn(mfn);
         let closure = match (closure, env_out) {
@@ -778,6 +782,12 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             (Some(c), None) => Some(self.closure_past_with(c, span)?),
             (None, _) => None,
         };
+        for (f, does) in fields {
+            match does {
+                BodyField::Sets(moved) => self.set_field_flag(&f, moved),
+                BodyField::ByAddress => call_args.push(self.field_flag_addr(&f)),
+            }
+        }
         Ok(WithBody {
             args: call_args,
             ty: bty,

@@ -57,7 +57,7 @@ impl<'p> Checker<'p> {
                 let note = Note {
                     span,
                     msg: format!(
-                        "`{}` is released here, through its backing",
+                        "`{0}` is released here, through its backing: declare `{0}` in a block of its own, inside the one that holds what its contents borrow",
                         ctx.locals[id].label()
                     ),
                     surface: None,

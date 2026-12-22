@@ -239,6 +239,7 @@ mod tests {
             library: false,
             std: crate::surface::StdLoad::Reached,
             partial: crate::surface::Partial::Dropped,
+            blessing: false,
         },
         path: "main.weir",
         src: "fn main() {}",

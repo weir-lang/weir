@@ -168,9 +168,10 @@ impl ExprInfo {
         if let Some(own) = self.cond.take() {
             return Some(own.split(flow.clone()));
         }
+        // Code on it is checked as code after a `return` is: in the state the path ended in.
         let ended = || Flow {
             dead: true,
-            ..Flow::default()
+            ..flow.clone()
         };
         let either = || Branches {
             when_true: flow.clone(),

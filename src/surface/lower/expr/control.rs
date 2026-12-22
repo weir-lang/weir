@@ -407,7 +407,7 @@ impl BodyLowerer<'_> {
         let none_arm = if returns_option {
             let none = Self::name_ast("None", span);
             let ret_ty = self.ret_ty.clone();
-            let value = self.lower_exit_value(Some(&none), Some(&ret_ty));
+            let (value, _) = self.lower_exit_value(Some(&none), Some(&ret_ty));
             let exit = self.mk(ExprKind::Return(value), span, ITy::Never);
             self.per.try_exits.insert(exit.id);
             self.made.push(Made::TryExit {
@@ -553,6 +553,7 @@ impl BodyLowerer<'_> {
         self.in_closure && matches!(ret, ITy::Var(_))
     }
 
+    /// `if cond { then } else { els }`; `els` is a block, or the `if` or `match` of an `else if`.
     pub(super) fn lower_if(
         &mut self,
         cond: &ast::Expr,
@@ -561,7 +562,19 @@ impl BodyLowerer<'_> {
         span: Span,
         expected: Option<&ITy>,
     ) -> (Expr, ITy) {
-        let (cond_expr, cond_ty) = self.lower_expr(cond, Some(&ITy::Bool));
+        let cond = self.lower_expr(cond, Some(&ITy::Bool));
+        self.lower_if_on(cond, then, els, span, expected)
+    }
+
+    /// `lower_if` whose condition is lowered already, with its type.
+    fn lower_if_on(
+        &mut self,
+        (cond_expr, cond_ty): (Expr, ITy),
+        then: &ast::Block,
+        els: Option<&ast::Expr>,
+        span: Span,
+        expected: Option<&ITy>,
+    ) -> (Expr, ITy) {
         self.infer.unify(&ITy::Bool, &cond_ty);
         match els {
             None => {
@@ -589,18 +602,18 @@ impl BodyLowerer<'_> {
                 let then_moved = self.caps.end_branch(saved_moved);
                 let (else_b, else_ty) = match &els_expr.kind {
                     ast::ExprKind::Block(eb) => self.lower_block(eb, branch_exp.as_ref()),
-                    ast::ExprKind::If { .. } => {
-                        let (if_e, if_t) = self.lower_expr(els_expr, branch_exp.as_ref());
-                        let b = self.mk_block(
-                            Vec::new(),
-                            Some(Box::new(if_e)),
-                            els_expr.span,
-                            els_expr.span,
-                        );
-                        (b, if_t)
-                    }
+                    // An `else if`'s condition runs only where the conditions before it failed,
+                    // so its temporaries are its own, as a `while`'s are; an `else if let`'s
+                    // live as long as what its pattern binds.
                     _ => {
-                        let (e_inner, e_t) = self.lower_scoped(els_expr, branch_exp.as_ref());
+                        let (e_inner, e_t) = match &els_expr.kind {
+                            ast::ExprKind::If { cond, then, els } => {
+                                let cond = self.lower_scoped(cond, Some(&ITy::Bool));
+                                let (els, at) = (els.as_deref(), els_expr.span);
+                                self.lower_if_on(cond, then, els, at, branch_exp.as_ref())
+                            }
+                            _ => self.lower_scoped(els_expr, branch_exp.as_ref()),
+                        };
                         let b = self.mk_block(
                             Vec::new(),
                             Some(Box::new(e_inner)),
@@ -637,17 +650,21 @@ impl BodyLowerer<'_> {
             self.env.nav.record_decl(Target::Label(at), at);
             (l.name.clone(), at)
         });
-        self.loops.push(LoopInfo { label, break_ty });
+        self.loops.push(LoopInfo {
+            label,
+            break_ty,
+            broken: false,
+        });
     }
 
     /// The loop a `break` or `continue` leaves: the one `label` names, recorded as a use of its
     /// label, else the innermost.
-    pub(super) fn exited_loop(&mut self, label: Option<&ast::Ident>) -> Option<&LoopInfo> {
+    pub(super) fn exited_loop(&mut self, label: Option<&ast::Ident>) -> Option<&mut LoopInfo> {
         let Some(l) = label else {
-            return self.loops.last();
+            return self.loops.last_mut();
         };
-        let named = |li: &&LoopInfo| li.label.as_ref().is_some_and(|(n, _)| *n == l.name);
-        let li = self.loops.iter().rev().find(named)?;
+        let named = |li: &&mut LoopInfo| li.label.as_ref().is_some_and(|(n, _)| *n == l.name);
+        let li = self.loops.iter_mut().rev().find(named)?;
         if let Some((_, at)) = &li.label {
             self.env
                 .nav
@@ -669,9 +686,10 @@ impl BodyLowerer<'_> {
         };
         self.enter_loop(label, break_ty.clone());
         let (b, _) = self.lower_block(body, None);
-        self.loops.pop();
+        let broken = self.loops.pop().is_some_and(|l| l.broken);
         let out_ty = match self.infer.shallow_resolve(&break_ty) {
-            ITy::Var(_) => ITy::Never,
+            // Nothing leaves it; a `break`'s type may still be unsolved, as a literal's is.
+            ITy::Var(_) if !broken => ITy::Never,
             resolved => resolved.clone(),
         };
         self.typed(
@@ -747,7 +765,7 @@ impl BodyLowerer<'_> {
         &mut self,
         val: Option<&ast::Expr>,
         target: Option<&ITy>,
-    ) -> Option<Box<Expr>> {
+    ) -> (Option<Box<Expr>>, ITy) {
         let (ve, vt) = match val {
             Some(v) => {
                 let before = self.before();
@@ -764,7 +782,7 @@ impl BodyLowerer<'_> {
         if let Some(t) = target {
             self.infer.unify(t, &vt);
         }
-        ve
+        (ve, vt)
     }
 
     /// `for var in source { body }`: a Core W counted `for` for a range and for a `Buf<T>`. A range
@@ -900,6 +918,16 @@ impl BodyLowerer<'_> {
         {
             return self.lower_for_chunks(label, var, recv, args, body, span, expected);
         }
+        if let Some((held, range)) = self.state_range(iter) {
+            let each = ast::ExprKind::ForEach {
+                label: label.cloned(),
+                var: var.clone(),
+                iter: Box::new(range),
+                body: body.clone(),
+            };
+            let whole = block(vec![held], Some(mk(each, span)), span);
+            return self.lower_expr(&mk(ast::ExprKind::Block(whole), span), expected);
+        }
         let (place, borrowed) = loop_source(iter);
         let view = self.view_of(place);
         let array = view.is_array();
@@ -951,8 +979,17 @@ impl BodyLowerer<'_> {
             let pull = pull_loop(&it, label, var, source, body, span);
             return self.lower_expr(&pull, expected);
         }
-        // An index can change in the body; read the source once, even for `&rows[i]`.
-        if (borrowed.is_some() || view.borrow.is_some()) && !stable_path(place) {
+        // An index can change in the body; read the source once, even for `&rows[i]`. A `Panic`
+        // checks each read of a field of a handler's state, so the body may write it, as it may
+        // a local it loops over.
+        let unnamed = !array && self.under_state(place) && !self.caps.has(RootEffect::Panic);
+        if (borrowed.is_some() || view.borrow.is_some()) && (!stable_path(place) || unnamed) {
+            // A place that is a borrow is reborrowed: a borrow of it would be no view.
+            let source = match (borrowed, view.borrow) {
+                (Some(m), Some(_)) => reborrow(m, place, iter.span),
+                (None, Some(m)) if unnamed => reborrow(m, place, iter.span),
+                _ => iter.clone(),
+            };
             self.next_b += 1;
             let c = format!("__c{}", self.next_b);
             self.made.push(Made::Temp {
@@ -968,7 +1005,7 @@ impl BodyLowerer<'_> {
                 },
                 span,
             );
-            let whole = block(vec![let_(&c, iter.clone(), iter.span)], Some(each), span);
+            let whole = block(vec![let_(&c, source, iter.span)], Some(each), span);
             return self.lower_expr(&mk(ast::ExprKind::Block(whole), span), expected);
         }
         let Some(mutable) = borrowed.or(view.borrow) else {
@@ -1050,6 +1087,62 @@ impl BodyLowerer<'_> {
         self.lower_for(label, var, source, body, span, expected)
     }
 
+    /// Whether `place` is a path from the `self` of a handler's clause or `finally`, or of a
+    /// `drop` body: no fact names what it holds (core.md R-EntryFact), so a loop that must prove
+    /// its reads binds the borrow first and its facts name the local.
+    fn under_state(&self, place: &ast::Expr) -> bool {
+        match &place.kind {
+            ast::ExprKind::Name(id) => id.name == "self" && !self.in_method,
+            ast::ExprKind::Field(base, _) => self.under_state(base),
+            _ => false,
+        }
+    }
+
+    /// A source `&place[lo..hi]`, `place` a path `under_state`, where no `Panic` checks the
+    /// range: the `let` that binds `place`'s borrow, and the range of that local, whose bounds
+    /// its facts prove.
+    fn state_range(&mut self, e: &ast::Expr) -> Option<(ast::Stmt, ast::Expr)> {
+        let ast::ExprKind::Borrow(mutable, range) = &e.kind else {
+            return None;
+        };
+        let ast::ExprKind::Index {
+            base,
+            index: index @ ast::IndexArg::Range { .. },
+        } = &range.kind
+        else {
+            return None;
+        };
+        if !self.under_state(base) || self.caps.has(RootEffect::Panic) {
+            return None;
+        }
+        let view = self.view_of(base);
+        if !view.is_view() {
+            return None;
+        }
+        self.next_b += 1;
+        let c = format!("__c{}", self.next_b);
+        self.made.push(Made::Temp {
+            name: c.clone(),
+            of: base.span,
+        });
+        let held = match view.borrow {
+            Some(_) => reborrow(*mutable, base, base.span),
+            None => mk(ast::ExprKind::Borrow(*mutable, base.clone()), base.span),
+        };
+        let of_local = ast::ExprKind::Index {
+            base: Box::new(name(&c, base.span)),
+            index: index.clone(),
+        };
+        let of_local = Box::new(mk(of_local, range.span));
+        let lent = mk(ast::ExprKind::Borrow(*mutable, of_local), e.span);
+        Some((let_(&c, held, base.span), lent))
+    }
+
+    /// Whether a length fact can name `place`.
+    fn named(&self, place: &ast::Expr) -> bool {
+        stable_path(place) && !self.under_state(place)
+    }
+
     /// One counted loop. Bind all its elements before introducing any pattern names: a
     /// binder may shadow a later source, never another binder in the same header.
     pub(super) fn lower_for_zip(
@@ -1067,12 +1160,21 @@ impl BodyLowerer<'_> {
             name: i.clone(),
             at: span,
         });
+        let ranges: Vec<_> = (clauses.iter())
+            .map(|c| match &c.source {
+                ast::ZipSource::Items(e) => self.state_range(e),
+                ast::ZipSource::Range { .. } => None,
+            })
+            .collect();
         let mut lets = Vec::new();
         let mut binds = Vec::new();
         let mut patterns = Vec::new();
         let mut names = std::collections::HashMap::new();
         let mut ids = Vec::new();
         let mut sized = Vec::new();
+        // Each shared source that is a path `under_state`, and the local its borrow is held in:
+        // written again it is that local, so their lengths are one.
+        let mut states: Vec<(ast::Expr, ast::Expr)> = Vec::new();
         let panics = self.caps.has(RootEffect::Panic);
         for (k, c) in clauses.iter().enumerate() {
             c.pattern.binders(&mut ids);
@@ -1094,23 +1196,30 @@ impl BodyLowerer<'_> {
                     return self.error_node(span);
                 }
                 ast::ZipSource::Range { lo, hi: None } => {
-                    if let ast::ExprKind::Int(0, None | Some(IntTy::Usize)) = lo.kind {
-                        name(&i, lo.span)
-                    } else {
+                    let from = match lo.kind {
+                        ast::ExprKind::Int(0, _) => None,
+                        _ => Some(name(&local, lo.span)),
+                    };
+                    let Some(value) = self.lockstep_value(lo, from.clone(), &i) else {
+                        return self.error_node(span);
+                    };
+                    if from.is_some() {
                         lets.push(let_(&local, (**lo).clone(), lo.span));
                         self.made.push(Made::Temp {
                             name: local.clone(),
                             of: lo.span,
                         });
-                        let sum = ast::ExprKind::Binary(
-                            ast::BinOp::Add,
-                            Box::new(name(&local, lo.span)),
-                            Box::new(name(&i, lo.span)),
-                        );
-                        mk(sum, lo.span)
                     }
+                    value
                 }
                 ast::ZipSource::Items(e) => {
+                    let e = match &ranges[k] {
+                        Some((held, range)) => {
+                            lets.push(held.clone());
+                            range
+                        }
+                        None => &**e,
+                    };
                     let (place, borrowed) = loop_source(e);
                     let view = self.view_of(place);
                     let indexed = view.is_view() || view.is_array();
@@ -1133,31 +1242,35 @@ impl BodyLowerer<'_> {
                         return self.error_node(span);
                     };
                     // A Buf's length facts name its place, not another borrow of that place.
-                    let base =
-                        if !panics && matches!(view.shape, Shape::Buf { .. }) && stable_path(place)
+                    let base = if !panics
+                        && matches!(view.shape, Shape::Buf { .. })
+                        && self.named(place)
+                    {
+                        place.clone()
+                    } else if let Some((_, held)) =
+                        (states.iter()).find(|(p, _)| !panics && !mutable && same_path(p, place))
+                    {
+                        held.clone()
+                    } else {
+                        let held = if view.borrow.is_some()
+                            && (mutable || borrowed.is_some())
+                            && !borrows_range(e)
                         {
-                            place.clone()
+                            reborrow(mutable, place, e.span)
                         } else {
-                            let held = if view.borrow.is_some()
-                                && (mutable || borrowed.is_some())
-                                && !borrows_range(e)
-                            {
-                                let deref =
-                                    ast::ExprKind::Unary(ast::UnOp::Deref, Box::new(place.clone()));
-                                mk(
-                                    ast::ExprKind::Borrow(mutable, Box::new(mk(deref, e.span))),
-                                    e.span,
-                                )
-                            } else {
-                                (**e).clone()
-                            };
-                            lets.push(let_(&local, held, e.span));
-                            self.made.push(Made::Temp {
-                                name: local.clone(),
-                                of: e.span,
-                            });
-                            name(&local, e.span)
+                            e.clone()
                         };
+                        lets.push(let_(&local, held, e.span));
+                        self.made.push(Made::Temp {
+                            name: local.clone(),
+                            of: e.span,
+                        });
+                        let held = name(&local, e.span);
+                        if !mutable && self.under_state(place) {
+                            states.push((place.clone(), held.clone()));
+                        }
+                        held
+                    };
                     let at = ast::ExprKind::Index {
                         base: Box::new(base.clone()),
                         index: ast::IndexArg::Elem(Box::new(name(&i, e.span))),
@@ -1238,22 +1351,7 @@ impl BodyLowerer<'_> {
                         Box::new(len(local, *at)),
                         Box::new(len(first, *at)),
                     );
-                    // A local or function named `panic` must not intercept the length check.
-                    let cap = self.perform_cap("Panic", &[], *at);
-                    let msg = self.mk(
-                        ExprKind::Str("lockstep `for` sources differ in length".into()),
-                        *at,
-                        ITy::Str,
-                    );
-                    let call = self.mk(
-                        ExprKind::Perform {
-                            cap,
-                            op: "panic".into(),
-                            args: vec![msg],
-                        },
-                        *at,
-                        ITy::Never,
-                    );
+                    let call = self.panic_node("lockstep `for` sources differ in length", *at);
                     let test = ast::ExprKind::If {
                         cond: Box::new(mk(differ, *at)),
                         then: block(Vec::new(), Some(self.lowered_ast(call)), *at),
@@ -1288,6 +1386,86 @@ impl BodyLowerer<'_> {
         };
         let whole = block(lets, Some(mk(each, span)), span);
         self.lower_expr(&mk(ast::ExprKind::Block(whole), span), expected)
+    }
+
+    /// The value a lockstep counter `lo..` has at index `i`: `from + i`, `from` the local that
+    /// holds `lo`, or `i` alone where that is `0`, in `lo`'s integer type `D`. A `D` narrower
+    /// than an index halts exactly where the sum leaves its range: a signed one, whose start may
+    /// be negative, is added in `Int`. `None`, reported, with no `Panic` to halt with.
+    fn lockstep_value(
+        &mut self,
+        lo: &ast::Expr,
+        from: Option<ast::Expr>,
+        i: &str,
+    ) -> Option<ast::Expr> {
+        let at = lo.span;
+        let i = name(i, at);
+        let add = |from: Option<ast::Expr>, i: ast::Expr| match from {
+            Some(from) => {
+                let sum = ast::ExprKind::Binary(ast::BinOp::Add, Box::new(from), Box::new(i));
+                mk(sum, at)
+            }
+            None => i,
+        };
+        let convert = |to: &str, op: &str, x: ast::Expr| {
+            let callee = ast::ExprKind::Path(vec![ident(to, at), ident(op, at)]);
+            let call = ast::ExprKind::Call {
+                callee: Box::new(mk(callee, at)),
+                targs: None,
+                caps: None,
+                args: vec![x],
+            };
+            mk(call, at)
+        };
+        let to = match &lo.kind {
+            ast::ExprKind::Int(_, to) => to.map(ITy::Fixed),
+            _ => Some(self.peek(lo, |s, t| s.infer.shallow_resolve(t).clone())),
+        };
+        let (to, wide) = match to {
+            Some(ITy::Fixed(IntTy::Usize)) | None => return Some(add(from, i)),
+            Some(ITy::Fixed(IntTy::U64)) => return Some(add(from, convert("u64", "from", i))),
+            Some(ITy::Fixed(to @ (IntTy::I8 | IntTy::I16 | IntTy::I32))) => (to.name(), true),
+            Some(ITy::Fixed(to)) => (to.name(), false),
+            Some(ITy::Int) => ("Int", false),
+            Some(_) => return Some(add(from, i)),
+        };
+        if let Err(mut e) = self.resolve_panic_cap_quiet(at) {
+            e.msg = format!(
+                "a lockstep counter of type `{to}` traps where it leaves `{to}`'s range, which needs `Panic`, and none is in scope; a counter from `0` is a `usize` and needs none"
+            );
+            self.push_missing(e, RootEffect::Panic.name(), None, &[], None);
+            return None;
+        }
+        let msg = format!("lockstep `for` counter past the range of `{to}`");
+        let mut narrow = |to: &str, x: ast::Expr| {
+            let past = self.panic_node(&msg, at);
+            let past = Box::new(self.lowered_ast(past));
+            let x = convert(to, "try_from", x);
+            mk(ast::ExprKind::Coalesce(Box::new(x), past), at)
+        };
+        Some(match (wide, from) {
+            (true, Some(from)) => {
+                let i = narrow("Int", i);
+                narrow(to, add(Some(convert("Int", "from", from)), i))
+            }
+            (_, from) => {
+                let i = narrow(to, i);
+                add(from, i)
+            }
+        })
+    }
+
+    /// `Panic.panic(msg)`, through the capability in scope: no local or function named `panic`
+    /// intercepts it.
+    fn panic_node(&mut self, msg: &str, at: Span) -> Expr {
+        let cap = self.perform_cap(RootEffect::Panic.name(), &[], at);
+        let msg = self.mk(ExprKind::Str(msg.into()), at, ITy::Str);
+        let call = ExprKind::Perform {
+            cap,
+            op: "panic".into(),
+            args: vec![msg],
+        };
+        self.mk(call, at, ITy::Never)
     }
 
     /// Whether the element type of array `place` still holds an unsolved variable (an
@@ -1672,6 +1850,26 @@ fn borrows_range(e: &ast::Expr) -> bool {
             ..
         }
     )
+}
+
+/// `&*place` (`&mut *place`), `place` a borrow.
+fn reborrow(mutable: bool, place: &ast::Expr, span: Span) -> ast::Expr {
+    let deref = ast::ExprKind::Unary(ast::UnOp::Deref, Box::new(place.clone()));
+    mk(
+        ast::ExprKind::Borrow(mutable, Box::new(mk(deref, span))),
+        span,
+    )
+}
+
+/// Whether `a` and `b` are one path of a name and fields.
+fn same_path(a: &ast::Expr, b: &ast::Expr) -> bool {
+    match (&a.kind, &b.kind) {
+        (ast::ExprKind::Name(a), ast::ExprKind::Name(b)) => a.name == b.name,
+        (ast::ExprKind::Field(a, f), ast::ExprKind::Field(b, g)) => {
+            f.name == g.name && same_path(a, b)
+        }
+        _ => false,
+    }
 }
 
 fn stable_path(e: &ast::Expr) -> bool {

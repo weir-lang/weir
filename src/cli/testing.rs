@@ -912,6 +912,7 @@ mod tests {
         library: false,
         std: StdLoad::Reached,
         partial: Partial::Dropped,
+        blessing: false,
     };
 
     /// Test `ta` passes, `tf` halts.

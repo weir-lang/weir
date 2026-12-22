@@ -105,7 +105,7 @@ theorem qs_edgeCheck_fr {p : Program} {n : Nat} {here : Eff} {site : String} {li
   refine qs_mono (qs_and (qs_unwind_ctl hB (winv_landsSt (a.ctx.withs.contains t) hwa))
     (qs_unwind_fr hB hF (winv_landsSt (a.ctx.withs.contains t) hwa)))
     fun r a1 ⟨⟨hm2, hok⟩, hfu⟩ _ _ => ?_
-  refine qs_xd (fr_recordCrossing _ (fr_chkBlock n) _) (xd_recordCrossing _ _) (fun _ => by fr_tac)
+  refine qs_xd (fr_recordCrossing _ (fr_chkBlock n) _ _) (xd_recordCrossing _ _ _) (fun _ => by fr_tac)
     fun X => ?_
   qs_bindc; apply qs_modifyCtx; intro _ _
   show QS _ (landsSt (crossSt a1 X) a.ctx.guardLands) _

@@ -871,7 +871,13 @@ impl<'p> Checker<'p> {
                 let msg = if n == "self" {
                     format!("{ns} `self`: `self` names the state of a handler or drop glue")
                 } else if let Some(item) = item {
-                    format!("{ns} `{n}` is named like the {item} `{n}`")
+                    let read = match item {
+                        "reserved region" => "a type's region",
+                        _ => "a bare",
+                    };
+                    format!(
+                        "{ns} `{n}` is named like the {item} `{n}`: rename it, {read} `{n}` is the {item}"
+                    )
                 } else {
                     match *ns_of.entry(n).or_insert(ns) {
                         first if first != ns => {

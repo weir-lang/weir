@@ -1591,9 +1591,6 @@ impl<'p> Checker<'p> {
             }
         };
         let mut eff = ni.eff;
-        if flow.dead {
-            return ExprInfo::new(Ty::Unit, eff);
-        }
         let width = self.affine_of(ctx, flow, n);
         if width.is_some_and(|w| w.term.is_none() && w.offset < 1) {
             self.err(Rule::Par, n.span, "a `par` runs at least one branch");

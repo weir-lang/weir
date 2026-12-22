@@ -1,9 +1,29 @@
-//! Structured exits: `return`, `break` and `continue` through scopes and `with` bodies, and the scope ends they run.
+//! Structured exits: `return`, `break` and `continue` through scopes and `with` bodies; and what
+//! leaving scopes runs, on those exits and on an unwind (`leave_scopes`).
 
 use std::ops::ControlFlow;
 
 use super::*;
 use crate::syntax::Child;
+
+/// Why code leaves scopes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Leaving {
+    /// The function's normal end, or a structured exit: no `on_abort` guard runs (W-Exit
+    /// clause 4).
+    Exit,
+    Unwind,
+}
+
+/// How much of each scope stack is open at a point of the code: what code written there sees,
+/// wherever it is lowered (`FnBuilder::at_site`).
+#[derive(Clone, Copy)]
+pub(super) struct Site {
+    scopes: usize,
+    caps: usize,
+    shields: usize,
+    refl: usize,
+}
 
 impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     pub(super) fn loop_target_ty(&self, loop_idx: usize) -> Ty {
@@ -55,16 +75,83 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         self.emit_scope_ends(ends);
     }
 
-    /// An exit or unwind leaves the scopes from `target_depth` in: each one's held operands,
-    /// the innermost list first and a list's in the order evaluated, then its bindings.
-    pub(super) fn cleanup_scopes_from(&mut self, target_depth: usize) {
-        let mut ends = Vec::new();
-        for depth in (target_depth..self.scopes.len()).rev() {
-            let held = self.held_ops.iter().rev().filter(|(d, _)| *d == depth);
-            ends.extend(held.flat_map(|(_, ops)| ops.iter().cloned()));
-            ends.extend(self.scope_ends(&self.scopes[depth], None));
+    /// Code leaves the scopes from `target` in, innermost first, as the interpreter pops their
+    /// frames: what each expression evaluated in the scope has waiting (`guards`), the
+    /// innermost first, then the scope's bindings. No current block after it: a guard did not
+    /// end.
+    pub(super) fn leave_scopes(&mut self, target: usize, by: Leaving) -> Res<()> {
+        // None is in force while one runs: cleanup does not abort (R-OnAbort clause 1).
+        let guards = std::mem::take(&mut self.guards);
+        let mut waiting = guards.iter().rev().peekable();
+        'scopes: for depth in (target..self.scopes.len()).rev() {
+            while let Some((g, site)) = waiting.next_if(|(_, s)| s.scopes > depth) {
+                self.leave_guard(g, *site, by)?;
+                if self.cur.is_none() {
+                    break 'scopes;
+                }
+            }
+            let ends = self.scope_ends(&self.scopes[depth], None);
+            self.emit_scope_ends(ends);
         }
-        self.emit_scope_ends(ends);
+        self.guards = guards;
+        Ok(())
+    }
+
+    /// What leaving guard `g`, installed at `site`, runs.
+    fn leave_guard(&mut self, g: &UnwindGuard<'p>, site: Site, by: Leaving) -> Res<()> {
+        match g {
+            UnwindGuard::Operands(arenas) => self.emit_scope_ends(arenas.clone()),
+            UnwindGuard::Written(_) | UnwindGuard::Destroy(..) if by == Leaving::Exit => {}
+            UnwindGuard::Written(Guard::Block(b)) => {
+                self.at_site(site, |s| s.lower_block(b, Some(&Ty::Unit)).map(drop))?
+            }
+            UnwindGuard::Written(Guard::Canonical(v, at)) => {
+                self.at_site(site, |s| s.run_canonical_guard(v, *at))?
+            }
+            UnwindGuard::Destroy(val, ty, at) | UnwindGuard::Field(val, ty, at) => {
+                self.at_site(site, |s| s.emit_destroy_value(*val, ty, None, *at))?
+            }
+        }
+        Ok(())
+    }
+
+    fn site(&self) -> Site {
+        Site {
+            scopes: self.scopes.len(),
+            caps: self.cap_scopes.len(),
+            shields: self.shields.len(),
+            refl: self.refl.len(),
+        }
+    }
+
+    /// Lowers with `f`, here, code written at `site`: a name means what it means there, not what
+    /// a scope opened since binds it to. The owners the code moves are where they were for what
+    /// is lowered next, which runs on paths that did not run it.
+    fn at_site(&mut self, site: Site, f: impl FnOnce(&mut Self) -> Res<()>) -> Res<()> {
+        let mut scopes = Vec::new();
+        while self.scopes.len() > site.scopes {
+            scopes.extend(self.pop_scope());
+        }
+        let caps = self.cap_scopes.split_off(site.caps);
+        let shields = self.shields.split_off(site.shields);
+        let refl = self.refl.split_off(site.refl);
+        let owners = self.owners_mark();
+        f(self)?;
+        self.restore_moved_owners(&owners);
+        self.refl.extend(refl);
+        self.shields.extend(shields);
+        self.cap_scopes.extend(caps);
+        for scope in scopes.into_iter().rev() {
+            self.push_scope(scope);
+        }
+        Ok(())
+    }
+
+    /// `g` waits, in the innermost scope, for the code lowered next, until `self.guards` is cut
+    /// back past it.
+    pub(super) fn guard(&mut self, g: UnwindGuard<'p>) {
+        let site = self.site();
+        self.guards.push((g, site));
     }
 
     /// Destroys the arenas that `scope_ends` collected.
@@ -92,7 +179,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     /// Starts an operand list: each operand `hold_operand` adds waits in it for the ones
     /// evaluated after it, until `take_operands`.
     pub(super) fn hold_operands(&mut self) {
-        self.held_ops.push((self.scopes.len() - 1, Vec::new()));
+        self.guard(UnwindGuard::Operands(Vec::new()));
     }
 
     /// The evaluated operand `op` of type `ty` waits for the operands after it: an exit or
@@ -101,14 +188,16 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         if let Operand::Place(p) = op
             && let Some(a) = self.dropped_arena(p.clone(), ty)
         {
-            let list = self.held_ops.last_mut().expect("an open operand list");
-            list.1.push(a);
+            let Some((UnwindGuard::Operands(list), _)) = self.guards.last_mut() else {
+                unreachable!("an operand held outside an operand list");
+            };
+            list.push(a);
         }
     }
 
     /// The operands of the innermost list are evaluated: what they are for takes them.
     pub(super) fn take_operands(&mut self) {
-        self.held_ops.pop();
+        self.guards.pop();
     }
 
     pub(super) fn emit_structured_exit(
@@ -138,8 +227,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     let exit_bb = rt.exit_bb;
                     let vop = coerce_to_mir(&mty, vop);
                     self.assign(Place::local(dst, mty), Rvalue::Use(vop));
-                    self.exit_literal_fields(0)?;
-                    self.cleanup_scopes_from(0);
+                    self.leave_scopes(0, Leaving::Exit)?;
                     self.terminate(Terminator::Goto(exit_bb));
                     return Ok(());
                 }
@@ -160,8 +248,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     let out_place = Place::deref(plid, mty);
                     self.assign(out_place, Rvalue::Use(vop));
                 }
-                self.exit_literal_fields(0)?;
-                self.cleanup_scopes_from(0);
+                self.leave_scopes(0, Leaving::Exit)?;
                 self.emit_return_exit(code);
                 Ok(())
             }
@@ -187,8 +274,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     let scope_depth = self.loops[local_idx].scope_depth;
                     let vop = coerce_to_mir(&mty, vop);
                     self.assign(Place::local(dst, mty), Rvalue::Use(vop));
-                    self.exit_literal_fields(scope_depth)?;
-                    self.cleanup_scopes_from(scope_depth);
+                    self.leave_scopes(scope_depth, Leaving::Exit)?;
                     self.terminate(Terminator::Goto(exit_bb));
                     return Ok(());
                 }
@@ -213,8 +299,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     let out_place = Place::deref(plid, mty);
                     self.assign(out_place, Rvalue::Use(vop));
                 }
-                self.exit_literal_fields(0)?;
-                self.cleanup_scopes_from(0);
+                self.leave_scopes(0, Leaving::Exit)?;
                 self.emit_return_exit(code);
                 Ok(())
             }
@@ -225,8 +310,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     let hdr_bb = self.loops[local_idx].hdr_bb;
                     self.loops[local_idx].has_continue = true;
                     let scope_depth = self.loops[local_idx].scope_depth;
-                    self.exit_literal_fields(scope_depth)?;
-                    self.cleanup_scopes_from(scope_depth);
+                    self.leave_scopes(scope_depth, Leaving::Exit)?;
                     self.terminate(Terminator::Goto(hdr_bb));
                     return Ok(());
                 }
@@ -236,31 +320,11 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     .position(|s| s.key == ExitTargetKey::Continue(loop_idx))
                     .ok_or_else(|| Outside::at("missing `with` continue slot", span))?;
                 let code = self.with_exit_slots[slot_idx].code;
-                self.exit_literal_fields(0)?;
-                self.cleanup_scopes_from(0);
+                self.leave_scopes(0, Leaving::Exit)?;
                 self.emit_return_exit(code);
                 Ok(())
             }
         }
-    }
-
-    /// A structured exit to scope depth `depth` (W-Exit) leaves the reflected literals whose
-    /// guards lie at or above it: each destroys the fields it has evaluated, innermost
-    /// literal and last field first (W-FieldLoop clause 5).
-    pub(super) fn exit_literal_fields(&mut self, depth: usize) -> Res<()> {
-        let crossed: Vec<(LocalId, Ty, Span)> = (self.guards.iter().rev())
-            .filter_map(|(g, d)| match g {
-                UnwindGuard::Field(v, t, s) if *d >= depth => Some((*v, t.clone(), *s)),
-                _ => None,
-            })
-            .collect();
-        for (v, t, s) in crossed {
-            if self.cur.is_none() {
-                break;
-            }
-            self.emit_destroy_value(v, &t, None, s)?;
-        }
-        Ok(())
     }
 }
 

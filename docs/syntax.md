@@ -255,7 +255,7 @@ Storage behind `&T` is read-only, as in Rust: a write (`p = e`, `&mut p`, `match
 | `discard x` | consume a linear value without running anything; only a linear value (R-Forget: `forget` a `forget` value, `destroy` anything else), and not one that owns a `Cont` or `Queue` (R-Linear) |
 | `forget x` | skip destruction (R-Forget: `forget` types only) |
 | `e on_abort { … }` | guard: the block runs if `e` aborts, consuming the linear values it names (R-OnAbort) |
-| `e on_abort x` | shorthand: run `x`'s canonical consumer (R-Canonical) |
+| `e on_abort x` | shorthand: run `x`'s canonical consumer (R-Canonical), which `x`'s own type names: for a box `b` of such a value write `on_abort { let v = unbox[c](b); g(v) }` |
 | `resume k(v)` / `cancel k` | consume a continuation `k : Cont[T, kind]`: `v : T`; `cancel` only when `kind` is not `linear` (R-Conform). Only on a continuation the code owns, in a clause or `finally` (R-ContCapture) |
 | `within B { … }` | the block, checked as a call of a local function within `B` (R-Residual, R-BoundSupply); the `effect-row` monitor holds what it runs to `B` |
 | `shield { … }` | `once` suspensions inside, through capabilities bound outside it, become `linear` (uncancellable); `cancel` of one halts |

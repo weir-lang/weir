@@ -412,8 +412,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let obj = &self.objs[o];
         let ty = obj.kind.name();
         match self.unmet(o) {
-            // The fields only: a canonical consumer receives a boxed value as its contents'
-            // type, so the top object's own storage is not this monitor's to judge.
+            // Its own box is judged once it is given up (`eval`'s `Discard`).
             Some(Monitor::Linear) => {
                 match (obj.fields.iter().flatten()).find_map(|f| self.abandoned(f)) {
                     Some(what) => viol(

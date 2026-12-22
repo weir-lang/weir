@@ -3378,9 +3378,18 @@ impl<'p> Checker<'p> {
         let held: Vec<usize> = std::iter::once(id)
             .chain(got.iter().filter_map(|c| c.node))
             .collect();
+        let borrowed = (site.filter(|_| boxed && !args.is_empty()))
+            .map(|site| self.hold_callee(ctx, flow, (id, callee), &lty, (site, span)));
         let footed = (&pts[..], &[][..], &[][..]);
         let types = (ArgTypes::Deferred, Seed::NONE);
         let mut a = self.check_args_footed(ctx, flow, footed, types, args, span, &what, &held);
+        if let Some(mark) = borrowed {
+            let callee_id = ctx.pending[mark];
+            let (t, o) = (ctx.locals[callee_id].ty(), flow.origins(callee_id));
+            self.value_deps(ctx, flow, (t, o), "the callee of this call", span);
+            self.child_written_use(ctx, flow, callee_id, span);
+            ctx.release(flow, mark);
+        }
         // A callback's or `dyn` box's body stores no borrow (W-ClosureBorrow clause 5, R-Dyn
         // clause 4), so none of its arguments stores into another.
         if closure.is_some() {
@@ -3426,7 +3435,10 @@ impl<'p> Checker<'p> {
             self.cap_instance_check((cb_caps, &got), &[], (&inst, &cb_region), span, &what);
         }
         let mut eff = std::mem::take(&mut a.eff);
-        self.check_deps(ctx, flow, id, span);
+        // What a `dyn` call found before its arguments was asked after them, above.
+        if borrowed.is_none() {
+            self.check_deps(ctx, flow, id, span);
+        }
         // A closure passed here may run during this call: its edges are taken here.
         let mut here = call_eff(&got, None, Reach::default(), ctx.shield);
         for c in a.closures.iter().flatten() {
@@ -3525,6 +3537,37 @@ impl<'p> Checker<'p> {
         let mut origins = ctx.reach_atoms(flow, &a.all_origins());
         origins.extend(ran);
         ExprInfo::new(cb_ret, eff).with_origins(origins)
+    }
+
+    /// R-Dyn clause 10: a call of `dyn` box `callee`, or of a borrow of one (local `id` of type
+    /// `ty`), finds the box before its arguments run, so it holds a shared borrow of it while
+    /// they do, as an argument `&callee` before them would. Returns the pending operand's mark.
+    fn hold_callee(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        (id, callee): (usize, &str),
+        ty: &Ty,
+        (site, span): (ExprId, Span),
+    ) -> usize {
+        let at = |kind| Expr {
+            kind,
+            span,
+            id: site,
+        };
+        let name = at(ExprKind::Var(callee.to_string()));
+        let (place, t) = match ty {
+            Ty::Borrow(_, t, _) => (at(ExprKind::Deref(Box::new(name), Vec::new())), &**t),
+            t => (name, t),
+        };
+        // What the box holds, through a borrow of it what that borrow holds, and the box's loan.
+        let mut origins = self.place_origins(ctx, flow, &place);
+        origins.extend(flow.origins(id).iter().copied());
+        // The loan is known by the call's id and named by `place`.
+        self.take_loan(ctx, flow, &place, &place, false, false, &mut origins);
+        let info = ExprInfo::of(Ty::Borrow(Mutability::Shared, Box::new(t.clone()), None))
+            .with_origins(origins);
+        ctx.hold(flow, &info, || format!("the callee {callee}"), span)
     }
 
     /// Whether type parameter `p`'s bound names a trait with a `call` op (`std::fun`'s

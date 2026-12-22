@@ -1,0 +1,80 @@
+// surface-only A-overwrite-places ✅ `place = value` drops the place's old value wherever `&mut place` could be taken: a field of a local, a nested one, one behind `&mut self`, `*p`, a box's target and its field, a field of a `Buf`'s and of an array's element, a local and a field a closure captures, a handler's `mut` field in a clause (surface.md §9.4); the value runs first, the old one is dropped after the store
+//~ OUTCOME value 12
+//~ TRACE local, new, old, inner, method, deref, box, target, buf, array, closure, once, local2, state, --, state2, x, local3, once2, d2, e2, x, in2, m2
+use std::buf::{Buf};
+
+struct S {
+    n: Str,
+} drop {
+    event(self.n)
+}
+
+struct In {
+    s: S,
+}
+
+struct P {
+    a: S,
+    b: In,
+    c: Box<In>,
+    k: Int,
+}
+
+impl P {
+    fn put(&mut self, s: S) {
+        self.a = s
+    }
+}
+
+fn made(n: Str) -> S {
+    event("new");
+    S { n }
+}
+
+fn point(p: &mut S) {
+    *p = S { n: "x" }
+}
+
+effect Keep {
+    fn keep(n: Str);
+}
+
+handler Kept(mut s: S) for Keep {
+    fn keep(n) {
+        self.s = S { n }
+    }
+}
+
+fn main() -> Int with Alloc, Panic {
+    let e = P {
+        a: S { n: "local" },
+        b: In { s: S { n: "inner" } },
+        c: Box::new(In { s: S { n: "box" } }),
+        k: 5,
+    };
+    e.a = S { n: "old" };
+    e.a = made("method");
+    e.b.s = S { n: "in2" };
+    e.put(S { n: "deref" });
+    point(&mut e.a);
+    e.c.s = S { n: "target" };
+    *e.c = In { s: S { n: "m2" } };
+    let v: Buf<In> = Buf::new();
+    v.push(In { s: S { n: "buf" } });
+    v[0].s = S { n: "e2" };
+    let arr = [In { s: S { n: "array" } }];
+    arr[0].s = S { n: "d2" };
+    let q = In { s: S { n: "closure" } };
+    let set = |n: Str| { q.s = S { n } };
+    set("once");
+    set("once2");
+    let w = S { n: "local2" };
+    let whole = |n: Str| { w = S { n } };
+    whole("local3");
+    with Kept(S { n: "state" }) {
+        keep("state2");
+        event("--")
+    }
+    if w.n == "local3" { event(e.a.n) };
+    e.k +% 7
+}

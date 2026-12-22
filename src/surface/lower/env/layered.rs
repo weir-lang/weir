@@ -115,10 +115,6 @@ impl<K: Hash + Eq + Clone, V: Clone> Layered<K, V> {
         base.chain((self.own.iter()).filter_map(|(k, v)| Some((k, v.as_ref()?))))
     }
 
-    pub fn keys(&self) -> impl Iterator<Item = &K> + Clone {
-        self.iter().map(|(k, _)| k)
-    }
-
     pub fn values(&self) -> impl Iterator<Item = &V> + Clone {
         self.iter().map(|(_, v)| v)
     }

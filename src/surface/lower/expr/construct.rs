@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::apply::FnBound;
 use super::resolve::{ALLOC, missing_cap};
-use super::{BodyLowerer, Local};
+use super::{BodyLowerer, Local, region_core_name};
 use crate::prelude::HEAP;
 use crate::surface::SRule;
 use crate::surface::lower::caps::{CapEffect, CapEntry, CapScope};
@@ -263,7 +263,11 @@ impl BodyLowerer<'_> {
         };
         let sname = ident.name.clone();
         let Some(sd) = self.env.decls.struct_decl(&sname).cloned() else {
-            self.err(SRule::Name, ident.span, format!("unknown struct `{sname}`"));
+            let msg = format!("unknown struct `{sname}`");
+            match path {
+                [one] if self.env.has_import(one) => self.env.unresolved(one, msg),
+                _ => self.err(SRule::Name, ident.span, msg),
+            }
             return self.error_node(span);
         };
         self.check_literal_vis(&sname, &ident, fields);
@@ -682,6 +686,38 @@ impl BodyLowerer<'_> {
         self.env.decls.retract_closures(dropped);
     }
 
+    /// Reports a name a closure's parameter pattern binds that another of its `params` has too:
+    /// `body` opens with one `let` a pattern (`|p| e`, surface.md §5), which would shadow it. Two
+    /// plain parameters of one name are Core W's W-Name.
+    fn report_shared_binders(&mut self, params: &[ast::Param], body: &ast::Expr) {
+        let ast::ExprKind::Block(b) = &body.kind else {
+            return;
+        };
+        let mut seen: HashSet<&str> = params.iter().map(|p| p.name.name.as_str()).collect();
+        for s in &b.stmts {
+            let ast::Stmt::LetPat { pattern, init, .. } = s else {
+                return;
+            };
+            if !matches!(&init.kind, ast::ExprKind::Name(n) if n.name.starts_with("__arg")) {
+                return;
+            }
+            let mut own = Vec::new();
+            pattern.binders(&mut own);
+            // A variant's name binds nothing.
+            own.retain(|b| {
+                let item = self.env.lookup_in_file(b.span.file, b);
+                !item.is_some_and(|c| self.env.decls.is_variant(&c))
+            });
+            for b in &own {
+                if seen.contains(b.name.as_str()) {
+                    let msg = format!("`{}` is bound by two parameters of one closure", b.name);
+                    self.err(SRule::Match, b.span, msg);
+                }
+            }
+            seen.extend(own.iter().map(|b| b.name.as_str()));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn lower_closure(
         &mut self,
@@ -714,10 +750,14 @@ impl BodyLowerer<'_> {
         for p in params {
             taken.insert(p.name.name.clone());
         }
+        self.report_shared_binders(params, body);
 
         let mut cap_binders: Vec<Option<Span>> = Vec::new();
         let mut icaps: Vec<ICapParam> = if !row.is_empty() {
-            let sc = TyScope::new(&self.tparams).with_self(self.self_ty.as_ref());
+            let region = |n: &str| region_core_name(&self.locals, &self.caps, n);
+            let sc = TyScope::new(&self.tparams)
+                .with_self(self.self_ty.as_ref())
+                .with_regions(&region);
             let (cs, _) = lower_row(self.env, row, sc, &mut taken, RowSite::Closure);
             cap_binders = cs.iter().map(|c| c.binder).collect();
             cs.iter().map(ICapParam::from_cap_param).collect()
@@ -977,7 +1017,7 @@ impl BodyLowerer<'_> {
         self.push_scope();
         let mut placeholders: HashMap<String, (String, String, ITy)> = HashMap::new();
         for (name, l) in visible {
-            let ph = format!("__cap_{}", l.core);
+            let ph = format!("{}{}", closure::PLACEHOLDER, l.core);
             placeholders.insert(ph.clone(), (name.clone(), l.core.clone(), l.ty.clone()));
             let shadow = Local { core: ph, ..l };
             self.locals.last_mut().expect("scope").insert(name, shadow);
@@ -1123,6 +1163,7 @@ impl BodyLowerer<'_> {
             tparams: tparams.clone(),
             trait_args,
             span,
+            unwritten: false,
         };
         (self.env.decls.impls_mut(bound.trait_core.clone())).push(info);
         let mut row_caps = row_caps;
@@ -1391,7 +1432,7 @@ impl BodyLowerer<'_> {
         let mut tys: Vec<&ITy> = param_tys.iter().collect();
         crate::check::walk_block(block, &mut |e: &Expr| {
             if let ExprKind::Var(x) = &e.kind
-                && !x.starts_with("__cap_")
+                && !x.starts_with(closure::PLACEHOLDER)
             {
                 tys.push(self.ity(e.id));
             }

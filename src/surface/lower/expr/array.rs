@@ -23,7 +23,7 @@ fn borrow(mutable: bool, e: ast::Expr) -> ast::Expr {
 }
 
 /// Whether `e` names a place the checker reads in place: a local, a field of one, a deref.
-fn is_place(e: &ast::Expr) -> bool {
+pub(super) fn is_place(e: &ast::Expr) -> bool {
     match &e.kind {
         ast::ExprKind::Name(_) => true,
         ast::ExprKind::Field(b, _) => is_place(b),
@@ -303,9 +303,9 @@ impl BodyLowerer<'_> {
     }
 
     /// `a[i] = x` and `a[i] op= x`. The element is replaced (`array_replace`) and the old one
-    /// bound to a local the implicit drops destroy (surface.md §9). A `copy` element's `x` is
-    /// bound first, and for `op=` the index next, then the element read `a[i] op x` that is
-    /// stored, so `a` and `i` are evaluated once and `a` is not lent while `x` is. A non-`copy`
+    /// bound to a local the implicit drops destroy (surface.md §9). `x` is bound first, and for
+    /// `op=` the index next, then the element read `a[i] op x` that is stored, so `a` and `i` are
+    /// evaluated once and `a` is not lent while `x` is. A non-`copy`
     /// element's `op=`, or one of an array that is not a place (an element of an outer array),
     /// is written through its borrow `&mut a[i]`.
     #[allow(clippy::too_many_arguments)]
@@ -369,13 +369,12 @@ impl BodyLowerer<'_> {
             }
         } else {
             let mut i = idx.clone();
-            let (mut stmts, mut x) = match copy {
-                true => {
-                    let bv = format!("__bv{k}");
-                    (vec![bind(&bv, value.clone())], Self::name_ast(&bv, span))
-                }
-                false => (Vec::new(), value.clone()),
-            };
+            let bv = format!("__bv{k}");
+            if !copy && let Some(elem) = self.peek(base, |bl, t| bl.view_elem(t)) {
+                self.let_types.insert(bv.clone(), elem);
+            }
+            let mut stmts = vec![bind(&bv, value.clone())];
+            let mut x = Self::name_ast(&bv, span);
             if let Some(bin) = bin {
                 let (bi, bx) = (format!("__bi{k}"), format!("__bx{k}"));
                 stmts.push(ast::Stmt::Let {
@@ -752,8 +751,20 @@ impl BodyLowerer<'_> {
         // `&[]` at an `&[T]` is `&[z; 0]` viewed, `z` the literal `[]` at a `[T; 0]` repeats.
         if let ast::ExprKind::ArrayList(es) = &inner.kind
             && es.is_empty()
-            && let Some(z) = Self::empty_elem(&self.infer.resolve(&elem), inner.span)
         {
+            let elem = self.infer.resolve(&elem);
+            let Some(z) = Self::empty_elem(&elem, inner.span) else {
+                // An element type a later argument would settle has no name to show yet.
+                let of = match self.infer.has_unsolved(&elem) {
+                    true => "an element type not known here".to_string(),
+                    false => format!("`{elem}`"),
+                };
+                let msg = format!(
+                    "`&[]` views an empty array of integers, floats, `Bool`s, `char`s, `Str`s or tuples or arrays of them, and this one is of {of}: pass an empty view of a slice of it, `&xs[..0]`"
+                );
+                self.err(SRule::Type, span, msg);
+                return Some(self.error_node(span));
+            };
             let len = Box::new(mk(ast::ExprKind::Int(0, None), inner.span));
             let elem = Box::new(z);
             let rep = mk(ast::ExprKind::ArrayRepeat { elem, len }, inner.span);

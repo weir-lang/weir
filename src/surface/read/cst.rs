@@ -147,6 +147,8 @@ pub enum SyntaxKind {
     ExprRange,
     /// `x in lo..hi` or `x in lo..=hi`: whether `x` lies in the range (its `..` is its own token).
     ExprIn,
+    /// `e is p`: whether `e` matches the pattern `p`, which binds nothing.
+    ExprIs,
     /// `a ?? b`: the payload of an `Option`, else `b`.
     ExprCoalesce,
     ExprTry,

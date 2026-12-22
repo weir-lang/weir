@@ -980,6 +980,7 @@ fn server_load() -> weir::surface::LoadOptions {
         library: false,
         std: weir::surface::StdLoad::Whole,
         partial: weir::surface::Partial::Kept,
+        blessing: false,
     }
 }
 
@@ -4138,7 +4139,7 @@ fn completion_over_the_protocol() {
     );
     let consts = after(&mut client, "    let k = ExitCode::");
     let labels: Vec<&str> = consts.iter().map(|(l, ..)| l.as_str()).collect();
-    assert_eq!(labels, ["SUCCESS", "FAILURE"], "{consts:?}");
+    assert_eq!(labels, ["from", "SUCCESS", "FAILURE"], "{consts:?}");
     assert_eq!(labelled(&consts, "FAILURE").0, 21, "{consts:?}");
     let module = after(&mut client, "    let k = std::buf::");
     assert_eq!(labelled(&module, "Buf").0, 22, "{module:?}");
@@ -4970,6 +4971,7 @@ impl Tr for Item {
         library: false,
         std: weir::surface::StdLoad::Whole,
         partial: weir::surface::Partial::Kept,
+        blessing: false,
     };
     let an = Analysis::load(main_path.to_str().expect("a path"), main, &FsLoader, opts);
     assert!(an.report().is_ok(), "{:?}", an.program().err());
@@ -5269,6 +5271,7 @@ impl dbg::Debug for Item = DeriveDebug;
         library: false,
         std: weir::surface::StdLoad::Whole,
         partial: weir::surface::Partial::Kept,
+        blessing: false,
     };
     let an = Analysis::load(main_path.to_str().expect("a path"), main, &FsLoader, opts);
     let checked = lsp::completion::Checked {
@@ -6346,6 +6349,7 @@ fn completion_imports_from_the_documents_package() {
         library: false,
         std: weir::surface::StdLoad::Whole,
         partial: weir::surface::Partial::Kept,
+        blessing: false,
     };
     let an = Analysis::load(path.to_str().expect("a path"), main, &FsLoader, opts);
     let checked = Checked {

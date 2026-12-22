@@ -30,6 +30,32 @@ pub fn tuple_field_index(name: &str) -> Option<&str> {
     (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(digits)
 }
 
+/// The expression that `word` starts, wherever one may stand, as its reader would write it
+/// (`Parser::primary`); `None` for a word some position still reads as a name.
+fn expr_form(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "break" => "break",
+        "cancel" => "cancel k",
+        "continue" => "continue",
+        "destroy" => "destroy x",
+        "discard" => "discard x",
+        "for" => "for x in xs { … }",
+        "forget" => "forget x",
+        "if" => "if c { … }",
+        "loop" => "loop { … }",
+        "match" => "match x { … }",
+        "new" => "new T { … }",
+        "resume" => "resume k(v)",
+        "return" => "return x",
+        "shield" => "shield { … }",
+        "unsafe" => "unsafe { … }",
+        "while" => "while c { … }",
+        "with" => "with H { … }",
+        "wrapping" => "wrapping { … }",
+        _ => return None,
+    })
+}
+
 /// The letter case that sorts names: uppercase a type or variant, lowercase a region or binder.
 pub(super) fn starts_upper(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_uppercase())
@@ -106,6 +132,9 @@ struct Parser<'s> {
     /// `{` consumed minus `}` consumed: where a failed member's recovery resumes.
     brace_depth: i32,
     allow_struct_lit: bool,
+    /// In a pattern after `is` where no struct literal may stand, outside its delimiters: a `{`
+    /// opens the body.
+    bare_pattern: bool,
     /// Off in a `for` head and an index, where `..` is their own separator.
     allow_range: bool,
     /// The next `ty` is a whole parameter's or field's type (`item_ty`).
@@ -139,6 +168,7 @@ impl<'s> Parser<'s> {
             depth: 0,
             brace_depth: 0,
             allow_struct_lit: true,
+            bare_pattern: false,
             allow_range: true,
             item_ty: false,
             closure_ret: false,
@@ -587,12 +617,24 @@ impl<'s> Parser<'s> {
 
     fn ident(&mut self) -> PResult<(&'s str, Span)> {
         if self.peek().kind != TokenKind::Ident {
+            self.no_lifetime()?;
             return self.expected("identifier");
         }
         let sp = self.span();
         let name = self.peek().text(self.src);
         self.bump();
         Ok((name, sp))
+    }
+
+    /// `S-Parse` at a label, where a name or a type is read: a Rust lifetime.
+    fn no_lifetime(&self) -> PResult<()> {
+        if self.peek().kind != TokenKind::Label {
+            return Ok(());
+        }
+        let name = self.peek().text(self.src);
+        self.err_here(format!(
+            "`{name}` is a loop's label, not a name: Weir has no lifetime parameters, so drop it; a borrow's origin is inferred, or written `&{{x}} T`"
+        ))
     }
 
     /// `ident` naming a field of a struct written with braces, `what` it is: a name `_` and
@@ -607,6 +649,39 @@ impl<'s> Parser<'s> {
             self.errors.push(SurfaceError::new(SRule::Parse, span, msg));
         }
         Ok((name, span))
+    }
+
+    /// `ident` naming a value read by that name alone, `what` it is (`value_name_at`).
+    fn value_name(&mut self, what: &str) -> PResult<()> {
+        self.value_name_at(0, what);
+        self.ident().map(drop)
+    }
+
+    /// The token `k` ahead names a value read by that name alone, `what` it is: a word that
+    /// starts an expression wherever one may stand (`primary`) is not read as it there.
+    /// Recorded; parsing goes on. A `pub` function is also called by its module's path.
+    fn value_name_at(&mut self, k: usize, what: &str) {
+        let t = self.peek_at(k);
+        let name = t.text(self.src);
+        let Some(form) = expr_form(name).filter(|_| t.kind == TokenKind::Ident) else {
+            return;
+        };
+        let span = Span {
+            lo: t.lo,
+            hi: t.hi,
+            ..self.span()
+        };
+        let path = match what {
+            "function" => {
+                "; a method may have it (`T::new(…)`, `x.destroy()`), and a `pub` function, which other modules call by its path (`m::new(…)`)"
+            }
+            _ => "",
+        };
+        let msg = format!(
+            "`{name}` starts an expression, `{form}`, which a use of {} of that name would read as: choose another name{path}",
+            crate::syntax::articled(what)
+        );
+        self.errors.push(SurfaceError::new(SRule::Parse, span, msg));
     }
 
     fn decl_name(&mut self, what: &str) -> PResult<()> {

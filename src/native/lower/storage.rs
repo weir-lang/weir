@@ -138,8 +138,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         let depth = self.guards.len();
         for &(val, ty) in owned {
             if self.destroy_runs(ty, None) {
-                let g = UnwindGuard::Destroy(val, ty.clone(), span);
-                self.guards.push((g, self.scopes.len() - 1));
+                self.guard(UnwindGuard::Destroy(val, ty.clone(), span));
             }
         }
         let size = Operand::Fixed(IntTy::Usize, size as i128);

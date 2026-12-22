@@ -1,0 +1,123 @@
+// surface-only A-pattern-through-box ✅ through a borrow a pattern matches what a `Box` holds: a variant, a struct, a tuple, an array and a literal inside a boxed payload, at any depth, at the scrutinee and in a tuple of references, `&mut` binders writing in place; a name binds the box itself (surface.md §5, decision 15803)
+//~ OUTCOME value 0
+//~ TRACE 11 2 112 3, 15 6 77 8, 50 3 32 8 6
+use std::buf::{Buf};
+use std::string::{String};
+
+struct Pt { x: Int, y: Box<Int> }
+
+enum Ty {
+    Int,
+    Named(Buf<u8>, Bool),
+    Opt(Box<Ty>),
+    Pair(Box<Ty>, Box<Ty>),
+    At(Box<Pt>),
+    Lit(Box<Int>),
+    Arr(Box<[Int; 2]>),
+    Tup(Box<(Int, Bool)>),
+}
+
+enum Dom { Fields(Box<Ty>), Range }
+
+fn dom(d: &Dom) -> Int {
+    match d {
+        Fields(Named(n, true)) => n.len().wrap::<Int>(),
+        Fields(Opt(Int)) => 2,
+        Fields(Opt(Opt(inner))) => 100 +% ty(inner),
+        Fields(t) => ty(t),
+        Range => 4,
+    }
+}
+
+fn ty(t: &Ty) -> Int {
+    match t {
+        Pair(Int, Lit(n)) => **n,
+        Pair(a, b) => ty(a) +% ty(b),
+        At(Pt { x: 1, y: 2 }) => 12,
+        At(Pt { x, y }) => *x +% **y,
+        Lit(7) => 77,
+        Lit(n) => **n,
+        Arr([a, b]) => *a *% *b,
+        Tup((n, true)) => *n,
+        Tup((_, false)) => 8,
+        _ => 0,
+    }
+}
+
+fn bump(t: &mut Ty) {
+    match t {
+        Pair(At(Pt { x: a, .. }), At(Pt { x: b, .. })) => {
+            *a +%= 1;
+            *b +%= 2;
+        },
+        Opt(Opt(inner)) => bump(inner),
+        Opt(inner) => bump(inner),
+        At(Pt { x, .. }) => {
+            *x = 50;
+        },
+        _ => (),
+    }
+}
+
+fn root(b: &Box<Ty>) -> Int {
+    match b {
+        Int => 1,
+        Opt(Int) => 2,
+        other => ty(other),
+    }
+}
+
+fn own(b: Box<Ty>) -> Int with Free {
+    let n = match &b {
+        Opt(Int) => 1,
+        Int => 4,
+        _ => 5,
+    };
+    if let Opt(x) = &b { n +% root(x) *% 2 } else { n }
+}
+
+fn two(a: &Box<Ty>, b: &Option<Box<Ty>>) -> Int {
+    match (a, b) {
+        (Int, None) => 1,
+        (Opt(x), Some(Lit(n))) => root(x) +% **n +% 1,
+        (_, Some(Int)) if root(a) > 0 => 8,
+        _ => 6,
+    }
+}
+
+fn opt(t: Ty) -> Ty with Alloc {
+    Ty::Opt(Box::new(t))
+}
+
+fn lit(n: Int) -> Ty with Alloc {
+    Ty::Lit(Box::new(n))
+}
+
+fn at(x: Int, y: Int) -> Ty with Alloc {
+    Ty::At(Box::new(Pt { x, y: Box::new(y) }))
+}
+
+fn main() -> Int with Alloc {
+    let pair = Ty::Pair(Box::new(at(3, 0)), Box::new(at(5, 0)));
+    bump(&mut pair);
+    let opt_int = dom(&Dom::Fields(Box::new(opt(Ty::Int))));
+    let deep = dom(&Dom::Fields(Box::new(opt(opt(at(1, 2))))));
+    let named = dom(&Dom::Fields(Box::new(Ty::Named(b"abc".to_buf(), true))));
+    event(String::from_fmt(f"{ty(&pair)} {opt_int} {deep} {named}"));
+
+    let arr = Ty::Arr(Box::new([3, 5]));
+    let (yes, no) = (Ty::Tup(Box::new((6, true))), Ty::Tup(Box::new((6, false))));
+    event(String::from_fmt(f"{ty(&arr)} {ty(&yes)} {ty(&lit(7))} {ty(&no)}"));
+
+    let q = opt(opt(at(1, 2)));
+    bump(&mut q);
+    let x = match &q {
+        Opt(Opt(At(Pt { x, y: 2 }))) => *x,
+        _ => 0,
+    };
+    let (one, int) = (Box::new(opt(Ty::Int)), Box::new(Ty::Int));
+    let own_opt = own(Box::new(opt(Ty::Int)));
+    let some = Some(Box::new(lit(30)));
+    event(String::from_fmt(f"{x} {own_opt} {two(&one, &some)} {two(&int, &Some(Box::new(Ty::Int)))} {two(&int, &some)}"));
+    0
+}

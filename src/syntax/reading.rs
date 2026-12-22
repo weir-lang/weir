@@ -384,6 +384,12 @@ fn generated_kind(word: &str) -> Option<(&'static str, &'static str)> {
         ("the index of the `for` loop", "_")
     } else if word == "__for" {
         ("the item of a `for` loop", "_")
+    } else if numbered("__arg") {
+        ("the closure's argument", "_")
+    } else if numbered("__old") {
+        ("the old value", "the old value")
+    } else if numbered("__o") {
+        ("an operand evaluated already", "_")
     } else if temps.iter().any(|p| numbered(p)) {
         ("a temporary", "_")
     } else {

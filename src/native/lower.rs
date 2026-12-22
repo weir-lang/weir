@@ -57,6 +57,7 @@ mod dynbox;
 mod exits;
 mod hframe;
 mod layout;
+mod moved;
 mod resumptive;
 mod storage;
 mod suspend;
@@ -67,12 +68,13 @@ use checks::{Conversion, STALE_HANDLE, coerce_int_op, coerce_to, coerce_to_mir};
 use closures::{ClosureTemplate, TemplateKey, Visible};
 use drops::GlueDecl;
 use dynbox::{DynCaps, DynKey};
-use exits::{Exit, LoopRef};
+use exits::{Exit, Leaving, LoopRef, Site};
 use hframe::{HField, makes_tasks, tags_unwinds, takes_from_runtime};
 use layout::{
     DropQuery, box_payload, cap_param_regions, collect_region_pairs, drops_arena, is_slice_view,
     mangle_inst, mangle_ty,
 };
+use moved::{BodyField, FieldAt};
 use resumptive::ClauseKinds;
 use tasks::{DriveCtx, DriveOut, Groups};
 
@@ -464,6 +466,18 @@ struct CallSpec {
     shielded: Vec<usize>,
     /// Callback parameters specialised to the closure literal passed (index, function, and the
     /// suspending captures a `shield` covers where it is passed: `ClosureInfo::shielded`).
+    closures: Vec<(usize, String, Vec<usize>)>,
+}
+
+/// What a call of a function passes it, evaluated (`FnBuilder::call_fn`).
+#[derive(Default)]
+struct Given {
+    caps: Vec<(CapId, Operand)>,
+    /// `CallSpec::shielded`.
+    shielded: Vec<usize>,
+    /// Each argument, its type, and the region it owns or borrows the owner of.
+    args: Vec<(Operand, Ty, Option<String>)>,
+    /// `CallSpec::closures`.
     closures: Vec<(usize, String, Vec<usize>)>,
 }
 
@@ -2056,7 +2070,7 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
             if cl.kind == Kind::Terminal {
                 fb.emit_unreachable();
             } else {
-                fb.cleanup_scopes_from(0);
+                fb.leave_scopes(0, Leaving::Exit)?;
                 if ret_info.reach {
                     fb.assign(Place::local(ret_dst, final_mty), Rvalue::Use(op));
                     fb.terminate(Terminator::Goto(ret_bb));
@@ -2511,7 +2525,8 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         }
     }
 
-    /// A struct glue's body: its `drop` block, then the glue of each field it did not move out.
+    /// A struct glue's body: its `drop` block, then, on each path, the glue of each field still
+    /// in `self`.
     fn struct_glue_body(
         &mut self,
         s: &'p StructDecl,
@@ -2551,10 +2566,8 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             reach: false,
             terminal: false,
         });
-        let mut moved_fields = HashSet::new();
         if let Some(d) = &s.drop {
             let res = self.lower_block(&d.body, Some(&Ty::Unit))?;
-            moved_fields = std::mem::take(&mut self.moved_self_fields);
             let ret_reach = self.ret_exit.as_ref().is_some_and(|r| r.reach);
             if res.is_some() && self.cur.is_some() {
                 self.terminate(Terminator::Goto(ret_bb));
@@ -2579,15 +2592,27 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         }
         self.glue_fields = true;
         for (fi, f) in s.fields.iter().enumerate() {
-            if moved_fields.contains(&f.name) {
+            let at = self.field_at(&f.name, ret_bb);
+            let fty = homed(&f.ty, home.as_deref()).subst_ty(&self.ty_subst);
+            if matches!(at, FieldAt::Moved) || !self.destroy_runs(&fty, None) {
                 continue;
             }
-            let fty = homed(&f.ty, home.as_deref()).subst_ty(&self.ty_subst);
-            if self.destroy_runs(&fty, None) {
-                let fplace = self.struct_ptr_field(self_lid, mname, fi);
-                let mty = self.cx.mir_ty(&fty, f.ty_span)?;
-                let tmp = self.temp_local(mty, Rvalue::Use(Operand::Place(fplace)));
-                self.emit_destroy_value(tmp, &fty, None, f.ty_span)?;
+            let next = match at {
+                FieldAt::Either(flag) => {
+                    let (held, next) = (self.new_block(), self.new_block());
+                    self.branch(Operand::local(flag, MirTy::Bool), next, held);
+                    self.cur = Some(held);
+                    Some(next)
+                }
+                _ => None,
+            };
+            let fplace = self.struct_ptr_field(self_lid, mname, fi);
+            let mty = self.cx.mir_ty(&fty, f.ty_span)?;
+            let tmp = self.temp_local(mty, Rvalue::Use(Operand::Place(fplace)));
+            self.emit_destroy_value(tmp, &fty, None, f.ty_span)?;
+            if let Some(next) = next {
+                self.terminate(Terminator::Goto(next));
+                self.cur = Some(next);
             }
         }
         self.emit_return_ok(Operand::Unit);
@@ -2654,7 +2679,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     }
 
     /// The guards of a task's `move(…)` list, first entry first, each as an `on_abort` guard
-    /// runs (`run_unwind_guards`); an unguarded entry needs nothing (R-Held clause 9).
+    /// runs; an unguarded entry needs nothing (R-Held clause 9).
     fn lower_start_guards(&mut self, moves: &'p [Moved]) -> Res<()> {
         for m in moves {
             match &m.guard {
@@ -2773,15 +2798,19 @@ type ExprRes = Res<Lowered>;
 /// The places of the pool and arena owners in scope, by region (`FnBuilder::owners_mark`).
 type OwnerMark = (HashMap<String, Place>, HashMap<String, Place>);
 
-/// What an unwind leaving the function runs: a written `on_abort` guard, or the destruction
-/// of the value a `new` or `rc` allocates for, if the allocation aborts (R-Edge clause 11).
+/// What waits while an expression is evaluated, for an unwind or a structured exit out of it
+/// (`FnBuilder::leave_scopes`).
 #[derive(Clone)]
 enum UnwindGuard<'p> {
+    /// A written `on_abort` guard, which an unwind runs.
     Written(&'p Guard),
+    /// The value a `new` or `rc` allocates for, which an unwind destroys (R-Edge clause 11).
     Destroy(LocalId, Ty, Span),
-    /// A reflected literal's evaluated field (W-FieldLoop clause 5): destroyed on an unwind,
-    /// as `Destroy`, and on a structured exit out of the literal (`exit_literal_fields`).
+    /// A reflected literal's evaluated field (W-FieldLoop clause 5), which either destroys.
     Field(LocalId, Ty, Span),
+    /// The arenas the evaluated operands of an operand list own, in the order evaluated, which
+    /// either releases.
+    Operands(Vec<Place>),
 }
 
 #[derive(Clone)]
@@ -2921,12 +2950,10 @@ struct FnBuilder<'c, 'a, 'p> {
 
     clause_self: Option<(LocalId, LayoutId, &'p HandlerDecl, Option<MirTy>)>,
     drop_self: Option<(LocalId, &'p StructDecl, Vec<Ty>, Option<String>)>,
-    moved_self_fields: HashSet<String>,
-    /// Enclosing unwind guards (innermost last).
-    guards: Vec<(UnwindGuard<'p>, usize)>,
-    /// Operand lists under evaluation (innermost last), each with the scope it is in and the
-    /// arenas its evaluated operands own: `cleanup_scopes_from` releases them with that scope.
-    held_ops: Vec<(usize, Vec<Place>)>,
+    /// The flag of each field of `drop_self` the `drop` block moves out or stores (`moved.rs`).
+    field_flags: Vec<(String, LocalId)>,
+    /// What waits for the code lowered now (innermost last), each with where it is written.
+    guards: Vec<(UnwindGuard<'p>, Site)>,
     loops: Vec<LoopTarget>,
     outer_loops: Vec<(Option<String>, Ty, MirTy)>,
     ret_exit: Option<RetTarget>,
@@ -2981,36 +3008,10 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         self.branch_cold(unw_op.clone(), err_bb, ok_bb);
 
         self.cur = Some(err_bb);
-        self.run_unwind_guards()?;
-        if self.cur.is_some() {
-            self.cleanup_scopes_from(0);
-            self.emit_return_err(unw_op);
-        }
+        self.leave_scopes(0, Leaving::Unwind)?;
+        self.emit_return_err(unw_op);
 
         self.cur = Some(ok_bb);
-        Ok(())
-    }
-
-    /// An unwind leaving this function: the enclosing `on_abort` guards run innermost first.
-    fn run_unwind_guards(&mut self) -> Res<()> {
-        let saved_guards = std::mem::take(&mut self.guards);
-        for (g, _) in saved_guards.iter().rev() {
-            match g {
-                UnwindGuard::Written(Guard::Block(b)) => {
-                    let _ = self.lower_block(b, Some(&Ty::Unit))?;
-                }
-                UnwindGuard::Written(Guard::Canonical(v, at)) => {
-                    self.run_canonical_guard(v, *at)?
-                }
-                UnwindGuard::Destroy(val, ty, span) | UnwindGuard::Field(val, ty, span) => {
-                    self.emit_destroy_value(*val, ty, None, *span)?;
-                }
-            }
-            if self.cur.is_none() {
-                break;
-            }
-        }
-        self.guards = saved_guards;
         Ok(())
     }
 
@@ -3022,9 +3023,6 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             .clone();
         let (sname, stargs) = match &vb.ty {
             Ty::Named(n, _, args) => (n.as_str(), args.as_slice()),
-            Ty::Boxed(_, inner) if let Ty::Named(n, _, args) = &**inner => {
-                (n.as_str(), args.as_slice())
-            }
             other => return Err(format!("`{other}` has no canonical consumer").into()),
         };
         let sdecl = self
@@ -3043,30 +3041,20 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             .ok_or_else(|| format!("unknown canonical consumer `{cname}`"))?;
 
         let sub = subst_for(&fdecl.tparams, stargs);
-        let mut cap_ids = Vec::new();
-        let mut call_args = Vec::new();
-        for cp in &fdecl.caps {
+        let mut given = Given::default();
+        for (i, cp) in fdecl.caps.iter().enumerate() {
             let eff = EffectKey::param(self.cx.idx, cp, &sub);
             let cb = (self.lookup_cap_by_effect(&eff)).ok_or_else(|| {
                 outside(format_args!("no `{eff}` capability for `{cname}`"), span)
             })?;
-            cap_ids.push(cb.id);
-            call_args.push(cb.ptr);
+            if cb.shielded && self.cx.cap_suspends(&cb.id) {
+                given.shielded.push(i);
+            }
+            given.caps.push((cb.id, cb.ptr));
         }
-
-        let place = self.var_place(&vb)?;
-        let arg_op = if matches!(vb.ty, Ty::Boxed(..)) {
-            let smname = self.cx.ensure_struct_layout(sdecl, stargs)?;
-            Operand::Place(place.project(PlaceElem::Deref(MirTy::Struct(smname))))
-        } else {
-            Operand::Place(place)
-        };
-        call_args.push(arg_op);
-
-        let spec = CallSpec::default();
-        let sym = (self.cx).instantiate_fn(fdecl, stargs, &cap_ids, spec)?;
-        self.call_fallible(MirTy::Unit, Callee::Fn(sym), call_args);
-        Ok(())
+        let arg = Operand::Place(self.var_place(&vb)?);
+        given.args.push((arg, vb.ty.clone(), vb.region_id.clone()));
+        self.call_fn(fdecl, stargs, given, false, span).map(drop)
     }
 }
 

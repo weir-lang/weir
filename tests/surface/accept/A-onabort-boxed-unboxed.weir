@@ -1,0 +1,91 @@
+// surface A-onabort-boxed-unboxed
+// A box of an abort-implicit struct is guarded with its consumer's call written out, the box freed first, for a guard the program wrote as `on_abort b` too: a heap box, an enum's payload and an arena's
+//~ OUTCOME value ()
+//~ TRACE rollback, written, last, rollback, first, plain, rollback, payload, rollback, arena, commit, moved
+use std::result::{catch};
+
+effect Db {
+    fn log(m: Str);
+}
+
+handler DbLog for Db {
+    fn log(m: Str) {
+        event(m)
+    }
+}
+
+#[on_abort = rollback]
+struct Tx: linear {}
+
+struct S {
+    n: Str,
+} drop {
+    event(self.n)
+}
+
+enum Held: linear {
+    One(Box<Tx>),
+    Zero,
+}
+
+fn commit(tx: Tx) with Db {
+    log("commit");
+    discard tx
+}
+
+fn rollback(tx: Tx) with Db {
+    log("rollback");
+    discard tx
+}
+
+fn written() with Alloc, Db, Throw {
+    let b = Box::new(Tx {});
+    throw("written") on_abort b;
+    commit(Box::into_inner(b))
+}
+
+fn plain() with Alloc, Db, Throw {
+    let _first = S { n: "first" };
+    let b = Box::new(Tx {});
+    let _last = S { n: "last" };
+    throw("plain");
+    commit(Box::into_inner(b))
+}
+
+fn payload(h: Held) with Free, Db, Throw {
+    match h {
+        One(b) => {
+            throw("payload");
+            commit(Box::into_inner(b))
+        },
+        Zero => (),
+    }
+}
+
+fn in_arena(bad: Bool) with Alloc, Db, Throw {
+    let s = arena();
+    with s {
+        let b: Box<Tx> in s = Box::new(Tx {});
+        if bad { throw("arena") };
+        commit(Box::into_inner(b))
+    }
+}
+
+fn moved<r>(b: Box<Tx> in r, bad: Bool) -> Box<Tx> in r with Free in r, Db, Throw {
+    if bad { throw("moved") };
+    b
+}
+
+fn shown(r: Result<Unit, Str>) {
+    if let Err(m) = r { event(m) }
+}
+
+fn main() with Alloc {
+    with DbLog;
+    shown(catch(|| written()));
+    shown(catch(|| plain()));
+    shown(catch(|| payload(One(Box::new(Tx {})))));
+    shown(catch(|| in_arena(true)));
+    shown(catch(|| commit(Box::into_inner(moved(Box::new(Tx {}), false)))));
+    event("moved")
+}

@@ -40,15 +40,26 @@ impl<'s> Parser<'s> {
     fn use_decl(&mut self) -> PResult<()> {
         self.expect_kw("use")?;
         self.ident()?;
+        let glob = |p: &Self| {
+            p.err_here(
+                "there is no glob import: name the items, `use m::{f, T};`; an enum's name brings its variants",
+            )
+        };
         while self.eat_sym(Sym::ColonColon) {
             if self.is_sym(Sym::LBrace) {
                 self.sub(SyntaxKind::UseList, |p| {
                     p.comma_list(Sym::LBrace, Sym::RBrace, |p| {
+                        if p.is_sym(Sym::Star) {
+                            return glob(p);
+                        }
                         p.ident()?;
                         p.use_alias()
                     })
                 })?;
                 return self.expect_sym(Sym::Semi);
+            }
+            if self.is_sym(Sym::Star) {
+                return glob(self);
             }
             self.ident()?;
         }
@@ -214,8 +225,19 @@ impl<'s> Parser<'s> {
             }
             "struct" => (SyntaxKind::Struct, Self::struct_decl),
             "enum" => (SyntaxKind::Enum, Self::enum_decl),
-            "fn" => (SyntaxKind::Fn, |p| p.fn_decl(false, false)),
-            "extern" => (SyntaxKind::Extern, Self::extern_decl),
+            "fn" => {
+                if !public {
+                    self.value_name_at(1, "function");
+                }
+                (SyntaxKind::Fn, |p| p.fn_decl(false, false))
+            }
+            "extern" => {
+                // `extern "C" fn name`.
+                if !public {
+                    self.value_name_at(3, "function");
+                }
+                (SyntaxKind::Extern, Self::extern_decl)
+            }
             "handler" => (SyntaxKind::Handler, Self::handler_decl),
             "trait" => (SyntaxKind::Trait, Self::trait_decl),
             "impl" if public => return self.err_here("`pub` is not written on `impl`"),

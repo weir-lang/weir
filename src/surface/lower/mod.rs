@@ -75,11 +75,13 @@ pub struct Output {
 }
 
 /// What a rejected program's lowering leaves out (surface.md §1 "Errors of every phase"): the
-/// functions lowered without their bodies, by their bodies' spans, named in `Program::absent`;
-/// and the names of the items removed from the files, which a type may not name.
+/// functions lowered without their bodies, by their bodies' spans, and the trait impls removed
+/// from the files, by their heads, both named in `Program::absent`; and the names of the other
+/// items removed, which a type may not name.
 #[derive(Default)]
 pub struct LeftOut {
     pub absent: HashSet<Span>,
+    pub impls: Vec<(FileId, ast::Impl)>,
     pub removed: HashSet<String>,
 }
 /// The committed entries of the functions headers declare (surface.md §11 "Headers"), by file

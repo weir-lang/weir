@@ -74,6 +74,8 @@ pub struct Reading: copy {
     // In the body, starting with `within`, of a closure whose result type is a `fn` type: where a
     // `with` in a block's place most likely meant to limit that type.
     pub limited: Bool,
+    // In a pattern after `is` in such a head, outside its delimiters: a `{` opens the body.
+    pub bare: Bool,
 }
 
 // Where recovery looks for the next member.
@@ -135,7 +137,12 @@ impl Parser {
             prev_hi: 0,
             depth: 0,
             braces: 0,
-            reading: Reading { brace: Brace::Literal, dots: Dots::Range, limited: false },
+            reading: Reading {
+                brace: Brace::Literal,
+                dots: Dots::Range,
+                limited: false,
+                bare: false,
+            },
             told: None,
             row_end: None,
             tree: Builder::new(toks.len() * 2),
@@ -169,10 +176,7 @@ impl Parser {
     }
 
     pub fn is_eof(&self) -> Bool {
-        match self.cur.tok {
-            Eof => true,
-            _ => false,
-        }
+        self.cur.tok is Eof
     }
 
     pub fn is_ident(&self) -> Bool {
@@ -425,10 +429,46 @@ impl Parser {
 
     // An identifier, consumed: where it is.
     pub fn ident(&mut self) -> Span with Alloc, Panic, Syntax, Fail {
-        if !self.is_ident() { self.expected("identifier") };
+        if !self.is_ident() {
+            self.no_lifetime();
+            self.expected("identifier")
+        };
         let s = self.span();
         self.bump();
         s
+    }
+
+    // `ident` naming a value, `what` it is, read by that name alone: a word that starts an expression
+    // is not read as it there. The parse goes on.
+    pub fn value_name(&mut self, what: Str) with Alloc, Panic, Syntax, Fail {
+        self.value_name_at(0, what);
+        self.ident();
+    }
+
+    // The same of the token `n` ahead, which is not read. A `pub` function is also called by its
+    // module's path.
+    pub fn value_name_at(&mut self, n: usize, what: Str) with Alloc, Panic, Syntax {
+        let t = self.at(n);
+        let w = t.tok.word();
+        let form = w.expression() ?? return;
+        let path = if what == "function" {
+            "; a method may have it (`T::new(…)`, `x.destroy()`), and a `pub` function, which other modules call by its path (`m::new(…)`)"
+        } else {
+            ""
+        };
+        let m = String::from_fmt(
+            f"`{w.text()}` starts an expression, `{form}`, which a use of a {what} of that name would read as: choose another name{path}",
+        );
+        self.note(Span { lo: t.lo, hi: t.hi }, m)
+    }
+
+    // Fails at a label, where a name or a type is read: a Rust lifetime.
+    pub fn no_lifetime(&mut self) with Alloc, Panic, Syntax, Fail {
+        let Label = self.tok() else { return };
+        let m = String::from_fmt(
+            f"`{self.text(self.span())}` is a loop's label, not a name: Weir has no lifetime parameters, so drop it; a borrow's origin is inferred, or written `&{{x}} T`",
+        );
+        self.fail(m)
     }
 
     // Enters one level of nesting; `ascend` leaves it.
@@ -458,7 +498,7 @@ impl Parser {
     // Reads expressions as `brace` and `dots` say until `reading` is set back to the answer.
     pub fn read_as(&mut self, brace: Brace, dots: Dots) -> Reading {
         let was = self.reading;
-        self.reading = Reading { brace, dots, limited: was.limited };
+        self.reading = Reading { brace, dots, limited: was.limited, bare: was.bare };
         was
     }
 

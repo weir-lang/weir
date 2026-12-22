@@ -1323,7 +1323,9 @@ impl Packages {
     /// emptied. Another package's `.iface` is its own to bless, a path dependency's as a fetched
     /// git package's (whose interfaces are its publisher's): one that is not current refuses
     /// the whole blessing, naming the package and the command to run there, and nothing is
-    /// written. The caller checks that the program has no diagnostics but R-Interface ones.
+    /// written. The caller checks that the program has no diagnostics but R-Interface ones, of a
+    /// load that did not read the package's own `.iface`s (`LoadOptions::blessing`): one run
+    /// then writes what every later run would.
     pub fn bless(&self, an: &Analysis) -> Result<Vec<(PathBuf, bool)>, String> {
         let Ok(interfaces) = an.interfaces() else {
             return Err("the program does not check".to_string());
@@ -1487,6 +1489,7 @@ mod tests {
             // Every item of every module, not what this program reaches of them (surface.md §11).
             std: crate::surface::StdLoad::Whole,
             partial: crate::surface::Partial::Dropped,
+            blessing: false,
         };
         let an = Analysis::load("t.weir", &uses, &crate::surface::NoFiles, mode);
         let prog = an
