@@ -1,0 +1,289 @@
+// Expressions and blocks (docs/surface.md §5): each form goes to the module that lowers it, with
+// the type its context expects, and comes back as a node whose type is `Cx::ty`'s.
+//
+// An expected type only guides: a literal takes its width from it, a `None` its argument. What
+// it unifies with is unified where the form is lowered, so a callback's result, a branch's or a
+// block's needs nothing done by the form around it.
+use elab::builtins;
+use elab::call;
+use elab::closure;
+use elab::control;
+use elab::core::{BlockId, Node, NodeId, Stmt, Written};
+use elab::cx::{Cx};
+use elab::fail;
+use elab::hir;
+use elab::hir::{Expr, ExprId};
+use elab::infer::{Lit};
+use elab::install;
+use elab::interp;
+use elab::loops;
+use elab::make;
+use elab::matching;
+use elab::name::{Name};
+use elab::op;
+use elab::place;
+use elab::place::{Use};
+use elab::reflect;
+use elab::sig_ty::{in_body};
+use elab::types::{BOOL, BYTES, CHAR, NEVER, STR, Ty, TyId, UNIT};
+use elab::view;
+use refuse::{Refuse};
+use table::{Span, rows};
+use token::{IntTy};
+
+pub fn expr(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+    cx.deeper(1);
+    let n = form(cx, e, want);
+    cx.shallower(1);
+    n
+}
+
+fn form(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+    match cx.hir.get(e) {
+        Expr::Unit => cx.mk(Node::Unit, UNIT),
+        Expr::Bool(b) => cx.mk(Node::Bool(b), BOOL),
+        Expr::Char(c) => cx.mk(Node::Char(c), CHAR),
+        Expr::Str(s) => cx.mk(Node::Str(s), STR),
+        Expr::ByteStr(s) => cx.mk(Node::ByteStr(s), BYTES),
+        Expr::Int(n, suffix) => int(cx, n, suffix, false, want),
+        Expr::Byte(b) => int(cx, u64::from(b), None, true, want),
+        Expr::Float(digits, suffix) => {
+            let ty = match (suffix, wanted_form(cx, want)) {
+                (Some(f), _) => cx.types.of(Ty::Float(f)),
+                (None, Some(Ty::Float(f))) => cx.types.of(Ty::Float(f)),
+                (None, _) => cx.infer.literal(&mut cx.types, Lit::Float),
+            };
+            let n = cx.mk(Node::Float(digits, suffix), ty);
+            cx.expect(want, n)
+        },
+        Expr::Interp(ps) => interp::text(cx, ps, want),
+        Expr::Name(n) => place::name(cx, n, cx.hir.at(e), want),
+        Expr::Path(p) => place::path(cx, p, want),
+        Expr::Const(c) => place::constant(cx, elab::types::ConstId(c), want),
+        Expr::Lowered(n) => NodeId(n),
+        Expr::Tuple(es) => make::tuple(cx, es, want),
+        Expr::Call(c) => call::call(cx, c, want),
+        Expr::CallFn(f, args) => call::known(cx, f, args, want),
+        Expr::CallOp(o, args) => builtins::call(cx, o, None, None, args, want),
+        Expr::Proved(o, args) => builtins::call(cx, o, None, Some(Span::none()), args, want),
+        Expr::Method(m) => call::method(cx, m, want),
+        Expr::Struct(s) => make::fields(cx, s, want),
+        Expr::New(n) => make::new(cx, n, want),
+        Expr::Field(_, _) => place::place(cx, e, Use::Read, want),
+        Expr::Unary(hir::UnOp::Deref, _) => place::place(cx, e, Use::Read, want),
+        Expr::Unary(o, x) => op::unary(cx, o, x, want),
+        Expr::Borrow(m, x) => place::borrow(cx, m, x, want),
+        Expr::Binary(o, a, b) => op::binary(cx, o, a, b, want),
+        Expr::Assign(o, p, v) => place::assign(cx, o, p, v),
+        Expr::Try(x) => fail::try_(cx, x, want),
+        Expr::Coalesce(a, b) => fail::coalesce(cx, a, b, want),
+        Expr::Index(x, i) => view::read(cx, x, i, want),
+        Expr::Range(r) => make::range(cx, r, want),
+        Expr::Repeat(x, n) => view::repeat(cx, x, n, want),
+        Expr::Array(es) => view::array(cx, es, want),
+        Expr::If(c, t, f) => control::if_(cx, c, t, f, want),
+        Expr::Match(m) => matching::match_(cx, m, want),
+        Expr::Loop(l, b) => control::loop_(cx, l, b, want),
+        Expr::While(l, c, b) => control::while_(cx, l, c, b),
+        Expr::WhileLet(l, m) => control::while_let(cx, l, m),
+        Expr::Count(c) => control::count(cx, c),
+        Expr::For(f) => loops::each(cx, f),
+        Expr::Lockstep(f) => loops::lockstep(cx, f),
+        Expr::FieldLoop(f) => reflect::field_loop(cx, f),
+        Expr::ReflectField(x, f) => reflect::field(cx, x, f, want),
+        Expr::ReflectLit(d, i) => reflect::literal(cx, d, i, want),
+        Expr::ReflectMatch(m, x, a) => reflect::match_(cx, m, x, a, want),
+        Expr::Block(b) => {
+            let (b, ty) = block(cx, b, want);
+            cx.mk(Node::Block(b), ty)
+        },
+        Expr::Wrapping(b) => {
+            let was = cx.here.wrapping;
+            cx.here.wrapping = true;
+            let (b, ty) = block(cx, b, want);
+            cx.here.wrapping = was;
+            cx.mk(Node::Block(b), ty)
+        },
+        Expr::Shield(b) => {
+            let (b, ty) = block(cx, b, want);
+            cx.mk(Node::Shield(b), ty)
+        },
+        Expr::Within(l, b) => install::within(cx, l, b, want),
+        Expr::Unsafe(b) => {
+            let (b, ty) = block(cx, b, want);
+            cx.mk(Node::Unsafe(b), ty)
+        },
+        Expr::With(w) => install::with(cx, w, want),
+        Expr::Closure(c) => closure::literal(cx, c, want),
+        Expr::Dyn(m, c) => closure::boxed(cx, m, c, want),
+        Expr::OnAbort(x, g) => install::on_abort(cx, x, g, want),
+        Expr::Destroy(c, x) => install::destroy(cx, c, x),
+        Expr::Forget(x) => install::forget(cx, x),
+        Expr::Discard(x) => install::discard(cx, x),
+        Expr::Resume(k, x) => install::resume(cx, k, x, want),
+        Expr::Cancel(k) => install::cancel(cx, k),
+        Expr::Par(p) => install::par(cx, p, want),
+        Expr::Return(v) => control::return_(cx, v),
+        Expr::Break(l, v) => control::break_(cx, l, v),
+        Expr::Continue(l) => cx.mk(Node::Continue(l), NEVER),
+        Expr::Uninit => {
+            let t = cx.wanted(want);
+            cx.mk(Node::Uninit, t)
+        },
+    }
+}
+
+// The form of the type expected, if one is.
+pub fn wanted_form(cx: &Cx, want: Option<TyId>) -> Option<Ty> with Panic {
+    if let Some(w) = want { Some(cx.form_of(w)) } else { None }
+}
+
+// An integer literal: of its suffix, of the integer type expected, or a variable that a later use
+// may still fix.
+fn int(cx: &mut Cx, n: u64, suffix: Option<IntTy>, byte: Bool, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+{
+    let ty = match (suffix, wanted_form(cx, want)) {
+        (Some(i), _) => cx.types.of(Ty::Fixed(i)),
+        (None, Some(Ty::Fixed(i))) => cx.types.of(Ty::Fixed(i)),
+        (None, Some(Ty::Int)) => elab::types::INT,
+        (None, _) => cx.infer.literal(&mut cx.types, if byte { Lit::Byte } else { Lit::Int }),
+    };
+    let n = cx.mk(Node::Int(n, suffix), ty);
+    cx.expect(want, n)
+}
+
+// `e` with temporaries of its own: an arm's body, a loop's test, a branch that is no block.
+pub fn scoped(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+    let from = cx.here.stmts.len();
+    let s = cx.begin();
+    let n = expr(cx, e, want);
+    cx.end(s);
+    if cx.here.stmts.len() == from { return n };
+    let ty = cx.ty(n);
+    let b = cx.block_from(from, Some(n));
+    cx.mk(Node::Block(b), ty)
+}
+
+// `e` alone as a block.
+pub fn as_block(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> (BlockId, TyId) with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    if let Expr::Block(b) = cx.hir.get(e) { return block(cx, b, want) };
+    let n = scoped(cx, e, want);
+    let ty = cx.ty(n);
+    (cx.block_from(cx.here.stmts.len(), Some(n)), ty)
+}
+
+// A block in a scope of its own.
+pub fn block(cx: &mut Cx, b: hir::Block, want: Option<TyId>) -> (BlockId, TyId) with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let d = cx.open();
+    let out = block_here(cx, b, want, false);
+    cx.close(d);
+    out
+}
+
+// A block in the scope it is in. `body`: a function's, whose tail weakens to its result as a
+// `return`'s value does.
+pub fn block_here(cx: &mut Cx, b: hir::Block, want: Option<TyId>, body: Bool) -> (
+    BlockId,
+    TyId,
+) with Alloc, Panic, Refuse {
+    let from = cx.here.stmts.len();
+    let leaves = false;
+    for i in 0..b.stmts.count() {
+        match rows(&cx.hir.stmts, b.stmts)[i] {
+            hir::Stmt::Let(name, ty, init) => let_(cx, name, ty, init),
+            hir::Stmt::LetAt(name, t, init) => {
+                let n = wanted(cx, TyId(t), init);
+                let core = cx.bind(name, TyId(t));
+                cx.here.stmts.push(Stmt::Let(core, Written::No, n))
+            },
+            hir::Stmt::LetPat(p, ty, init, els) => {
+                // The rest of the block is the arm, so what `p` binds lives to the block's end.
+                let at = b.stmts.at + u32::try_from(i + 1).expect("a block's statement");
+                let rest = hir::Block {
+                    stmts: Span { at, len: b.stmts.at + b.stmts.len - at },
+                    tail: b.tail,
+                };
+                let n = matching::let_(cx, matching::Let { pattern: p, ty, init, els, rest }, want);
+                let ty = cx.ty(n);
+                return (cx.block_from(from, Some(n)), ty)
+            },
+            hir::Stmt::Expr(e) => {
+                let s = cx.begin();
+                let n = expr(cx, e, None);
+                cx.end(s);
+                cx.here.stmts.push(Stmt::Expr(n));
+                if let Ty::Never = cx.form(n) { leaves = true }
+            },
+        }
+    };
+    let Some(t) = b.tail else {
+        // One that ends in a statement of type `!` has it too.
+        if leaves { return (cx.block_from(from, None), NEVER) };
+        if let Some(w) = want {
+            cx.unify(w, UNIT);
+        };
+        return (cx.block_from(from, None), UNIT)
+    };
+    let s = cx.begin();
+    let before = cx.before();
+    let n = expr(cx, t, want);
+    if body { if let Some(w) = want { n = call::weaken(cx, w, Span::none(), before, n) } };
+    cx.end(s);
+    cx.expect(want, n);
+    let ty = cx.ty(n);
+    (cx.block_from(from, Some(n)), ty)
+}
+
+// `let name [: ty] = init;`, added to the block being lowered after its temporaries.
+pub fn let_(cx: &mut Cx, name: Name, ty: Option<hir::TypeId>, init: ExprId) with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let (n, how, of) = if let Some(t) = ty {
+        let w = written(cx, t);
+        (wanted(cx, w, init), Written::Yes(w), w)
+    } else {
+        let s = cx.begin();
+        let n = expr(cx, init, None);
+        cx.end(s);
+        let literal = cx.infer.lit(&cx.types, cx.ty(n)).is_some();
+        (n, if literal { Written::Literal } else { Written::No }, cx.ty(n))
+    };
+    let core = cx.bind(name, of);
+    cx.here.stmts.push(Stmt::Let(core, how, n))
+}
+
+// The value of a `let` of type `t`, its temporaries before it.
+fn wanted(cx: &mut Cx, t: TyId, init: ExprId) -> NodeId with Alloc, Panic, Refuse {
+    let s = cx.begin();
+    let before = cx.before();
+    let n = expr(cx, init, Some(t));
+    let n = call::weaken(cx, t, Span::none(), before, n);
+    cx.end(s);
+    cx.unify(t, cx.ty(n));
+    n
+}
+
+// A type written in the body.
+pub fn written(cx: &mut Cx, t: hir::TypeId) -> TyId with Alloc, Panic, Refuse {
+    in_body(cx, t)
+}
+
+// An item's body: a function's, whose value is of type `ret`.
+pub fn body(cx: &mut Cx, b: hir::Block, ret: TyId) -> BlockId with Alloc, Panic, Refuse {
+    cx.here.ret = ret;
+    let (out, ty) = block_here(cx, b, Some(ret), true);
+    cx.unify(ret, ty);
+    out
+}

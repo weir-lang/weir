@@ -1,0 +1,680 @@
+// The elaborator's types: Core W's, interned, so a type is a `TyId`, comparing two is comparing
+// numbers, and a type written a thousand times in std is one row. A type may hold inference
+// variables (`Ty::Var`, `Region::Var`), whose solutions are `infer`'s: a row never changes.
+//
+// Parameters are kept by name, as Core W prints them; `Types::subst` replaces a declaration's
+// parameters all at once, so a callee's `T` never meets its caller's.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use ast::{BoundAttr, BoundOptIn, Count, Edges, GroundSpec, Kind, Lane, Mutability, RegionClass};
+use elab::name::{Name};
+use table::{Interned, List, Lists};
+use token::{FloatTy, IntTy};
+
+pub struct TyId(pub u32): forget copy;
+
+// Rows of the program's tables (elab::prog).
+// A struct or an enum.
+pub struct DataId(pub u32): forget copy;
+
+// An effect or a trait.
+pub struct EffectId(pub u32): forget copy;
+
+pub struct ConstId(pub u32): forget copy;
+
+pub struct LimitId(pub u32): forget copy;
+
+impl Eq for TyId = DeriveEq;
+impl Hash for TyId = DeriveHash;
+impl Eq for DataId = DeriveEq;
+impl Hash for DataId = DeriveHash;
+impl Eq for EffectId = DeriveEq;
+impl Hash for EffectId = DeriveHash;
+impl Eq for ConstId = DeriveEq;
+impl Hash for ConstId = DeriveHash;
+impl Eq for LimitId = DeriveEq;
+impl Hash for LimitId = DeriveHash;
+
+pub enum Region: forget copy {
+    // `_`: the caller's.
+    Ambient,
+    // The struct's or enum's own, in its fields' types.
+    Home,
+    // An owner's own, in the types it lists: `home` too, whatever holds the owner.
+    Owned,
+    Heap,
+    // A region parameter, a region owner or a reserved region, by its name.
+    Named(Name),
+    Var(u32),
+}
+
+pub enum Len: forget copy {
+    Lit(u64),
+    Const(ConstId),
+}
+
+pub enum Ty: forget copy {
+    Unit,
+    Int,
+    Bool,
+    Char,
+    Str,
+    Never,
+    Fixed(IntTy),
+    Float(FloatTy),
+    // A struct or enum at its type arguments, in its home when it has one (R-Home).
+    Named(DataId, Option<Region>, List<TyId>),
+    Boxed(Region, TyId),
+    // A borrow, and what a result that is one borrows; of a `Slice`, a view.
+    Borrow(Mutability, TyId, Origins),
+    RRef(Region, TyId),
+    Ptr(Region, TyId),
+    Mem(Region),
+    Slice(TyId),
+    Gen(Region, TyId),
+    Rc(Count, Region, TyId),
+    Cont(TyId, Kind),
+    Queue(TyId, Kind),
+    NewQueue,
+    Waker,
+    Fd,
+    Group,
+    Atomic(TyId),
+    Mutex(TyId),
+    Slots(TyId, Kind),
+    NewSlots,
+    // A region owner and its release list.
+    Owner(RegionClass, List<TyId>),
+    Fn(FnTyId),
+    // `Box[r] dyn [mut] [&] fn …`; `true`: marked `&`.
+    Dyn(Region, Mutability, Bool, FnTyId),
+    // A type parameter, or the type of the field a `comptime` binder stands for.
+    Param(Name),
+    Simd(Len, Lane),
+    Mask(Len, Lane),
+    Array(Len, TyId),
+    Var(u32),
+}
+
+// `&{self.f[i]} T`: what a result borrows, none when unwritten.
+pub struct Origins(pub u32): forget copy;
+
+pub const NO_ORIGINS: Origins = Origins(0);
+
+pub struct Origin: forget copy {
+    pub path: List<Name>,
+    pub range: Range,
+}
+
+pub enum Range: forget copy {
+    Whole,
+    At(Term),
+    Span(Term, Term),
+}
+
+// `path ± consts ± offset` (ast::FactTerm): `path` empty for a constant.
+pub struct Term: forget copy {
+    pub path: List<Name>,
+    pub negative: Bool,
+    pub offset: u64,
+    pub consts: List<Addend>,
+}
+
+pub struct Addend: forget copy {
+    pub negative: Bool,
+    pub value: ConstId,
+}
+
+pub struct FnTyId(pub u32): forget copy;
+
+pub struct FnTy: forget copy {
+    pub regions: List<Name>,
+    pub caps: List<CapParam>,
+    pub params: List<TyId>,
+    pub ret: TyId,
+    pub limit: Option<BoundExpr>,
+    pub portable: Bool,
+}
+
+// A capability parameter: `name: E<args>[region] bound`.
+pub struct CapParam: forget copy {
+    pub name: Name,
+    pub effect: EffectId,
+    pub args: List<TyId>,
+    // Written, or `_` for one that serves a region.
+    pub region: Option<Region>,
+    pub bound: BoundId,
+    pub reserve: Bool,
+}
+
+pub struct BoundId(pub u32): forget copy;
+
+// The bound a row's atom writes, or its effect's default gives (docs/surface.md §3).
+pub const NO_BOUND: BoundId = BoundId(0);
+
+pub struct Bound: forget copy {
+    pub kinds: List<OpKind>,
+    pub attrs: List<BoundAttr>,
+    pub opt_in: List<BoundOptIn>,
+    pub row: Option<List<RowAtom>>,
+    pub inside: List<Inside>,
+}
+
+pub struct OpKind: forget copy {
+    pub op: Name,
+    pub kind: Kind,
+}
+
+pub enum RowAtom: forget copy {
+    Effect(EffectId),
+    // `diverge` and the other ground atoms a row writes.
+    Ground(Name),
+    Rest(Option<List<EffectId>>, Option<GroundSpec>),
+}
+
+pub enum Inside: forget copy {
+    Name(Name),
+    Captures,
+}
+
+// `a + b`: a limit's expression, its terms met.
+pub struct BoundExpr(pub List<BoundTerm>): forget copy;
+
+pub enum BoundTerm: forget copy {
+    Named(LimitId),
+    Parts(Option<Listed>, Option<GroundSpec>, Option<Edges>),
+}
+
+// `names any`, `names only { … }`, `names except { … }`.
+pub enum Listed: forget copy {
+    Any,
+    Only(List<EffectId>),
+    Except(List<EffectId>),
+}
+
+impl Eq for Region = DeriveEq;
+impl Hash for Region = DeriveHash;
+impl Eq for Len = DeriveEq;
+impl Hash for Len = DeriveHash;
+impl Eq for Ty = DeriveEq;
+impl Hash for Ty = DeriveHash;
+impl Eq for Origins = DeriveEq;
+impl Hash for Origins = DeriveHash;
+impl Eq for Origin = DeriveEq;
+impl Hash for Origin = DeriveHash;
+impl Eq for Range = DeriveEq;
+impl Hash for Range = DeriveHash;
+impl Eq for Term = DeriveEq;
+impl Hash for Term = DeriveHash;
+impl Eq for Addend = DeriveEq;
+impl Hash for Addend = DeriveHash;
+impl Eq for FnTyId = DeriveEq;
+impl Hash for FnTyId = DeriveHash;
+impl Eq for FnTy = DeriveEq;
+impl Hash for FnTy = DeriveHash;
+impl Eq for CapParam = DeriveEq;
+impl Hash for CapParam = DeriveHash;
+impl Eq for BoundId = DeriveEq;
+impl Hash for BoundId = DeriveHash;
+impl Eq for Bound = DeriveEq;
+impl Hash for Bound = DeriveHash;
+impl Eq for OpKind = DeriveEq;
+impl Hash for OpKind = DeriveHash;
+impl Eq for RowAtom = DeriveEq;
+impl Hash for RowAtom = DeriveHash;
+impl Eq for Inside = DeriveEq;
+impl Hash for Inside = DeriveHash;
+impl Eq for BoundExpr = DeriveEq;
+impl Hash for BoundExpr = DeriveHash;
+impl Eq for BoundTerm = DeriveEq;
+impl Hash for BoundTerm = DeriveHash;
+impl Eq for Listed = DeriveEq;
+impl Hash for Listed = DeriveHash;
+
+// The types every program has, at the numbers `Types::new` gives them.
+pub const UNIT: TyId = TyId(0);
+pub const INT: TyId = TyId(1);
+pub const BOOL: TyId = TyId(2);
+pub const CHAR: TyId = TyId(3);
+pub const STR: TyId = TyId(4);
+pub const NEVER: TyId = TyId(5);
+pub const U8: TyId = TyId(6);
+pub const U32: TyId = TyId(7);
+pub const U64: TyId = TyId(8);
+pub const USIZE: TyId = TyId(9);
+pub const F32: TyId = TyId(10);
+pub const F64: TyId = TyId(11);
+// `&Slice u8`.
+pub const BYTES: TyId = TyId(13);
+
+pub const NO_TYS: List<TyId> = List(0);
+
+// What a type mentions, so a walk looking for something skips a type without it: an inference
+// variable, a type parameter, a region that is a name or `home`.
+pub const VARS: u8 = 1;
+pub const PARAMS: u8 = 2;
+pub const REGIONS: u8 = 4;
+
+// What `Types::rebuild` puts in a type's leaves; one handler a use: a callee's parameters at its
+// call's arguments (`Bind`), what inference has solved (elab::infer).
+pub effect Leaves {
+    // The type to rebuild in place of variable `v`, if any is.
+    fn var(v: u32) -> Option<TyId>;
+    // The type for parameter `n`, taken as it is.
+    fn param(n: Name) -> Option<TyId>;
+    fn region(r: Region) -> Region;
+}
+
+pub struct Types {
+    rows: Interned<Ty>,
+    // What each row mentions.
+    marks: Buf<u8>,
+    tys: Lists<TyId>,
+    fns: Interned<FnTy>,
+    bounds: Interned<Bound>,
+    pub caps: Lists<CapParam>,
+    pub names: Lists<Name>,
+    pub origins: Lists<Origin>,
+    pub addends: Lists<Addend>,
+    pub effects: Lists<EffectId>,
+    pub kinds: Lists<OpKind>,
+    pub attrs: Lists<BoundAttr>,
+    pub opt_ins: Lists<BoundOptIn>,
+    pub atoms: Lists<RowAtom>,
+    pub insides: Lists<Inside>,
+    pub terms: Lists<BoundTerm>,
+}
+
+impl Types {
+    pub fn new() -> Types with Alloc, Panic {
+        let t = Types {
+            rows: Interned::new(),
+            marks: Buf::new(),
+            tys: Lists::new(),
+            fns: Interned::new(),
+            bounds: Interned::new(),
+            caps: Lists::new(),
+            names: Lists::new(),
+            origins: Lists::new(),
+            addends: Lists::new(),
+            effects: Lists::new(),
+            kinds: Lists::new(),
+            attrs: Lists::new(),
+            opt_ins: Lists::new(),
+            atoms: Lists::new(),
+            insides: Lists::new(),
+            terms: Lists::new(),
+        };
+        let slice = TyId(12);
+        for (ty, id) in [
+            (Ty::Unit, UNIT),
+            (Ty::Int, INT),
+            (Ty::Bool, BOOL),
+            (Ty::Char, CHAR),
+            (Ty::Str, STR),
+            (Ty::Never, NEVER),
+            (Ty::Fixed(IntTy::U8), U8),
+            (Ty::Fixed(IntTy::U32), U32),
+            (Ty::Fixed(IntTy::U64), U64),
+            (Ty::Fixed(IntTy::Usize), USIZE),
+            (Ty::Float(FloatTy::F32), F32),
+            (Ty::Float(FloatTy::F64), F64),
+            (Ty::Slice(U8), slice),
+            (Ty::Borrow(Mutability::Shared, slice, NO_ORIGINS), BYTES),
+        ] { if t.of(ty) != id { Panic.panic("a well-known type is not where its number says") } };
+        t.bound(Bound {
+            kinds: List(0),
+            attrs: List(0),
+            opt_in: List(0),
+            row: None,
+            inside: List(0),
+        });
+        t
+    }
+
+    pub fn of(&mut self, t: Ty) -> TyId with Alloc, Panic {
+        let i = self.rows.id(t);
+        if usize::from(i) == self.marks.len() {
+            let m = self.mentions(t);
+            self.marks.push(m)
+        };
+        TyId(i)
+    }
+
+    pub fn get(&self, t: TyId) -> Ty with Panic {
+        self.rows.row(t.0)
+    }
+
+    // Whether `t` mentions one of `what`.
+    pub fn has(&self, t: TyId, what: u8) -> Bool with Panic {
+        self.marks[usize::from(t.0)] & what != 0
+    }
+
+    pub fn list(&mut self, ts: &[TyId]) -> List<TyId> with Alloc, Panic {
+        self.tys.list(ts)
+    }
+
+    pub fn tys(&self, l: List<TyId>) -> &[TyId] with Panic {
+        self.tys.get(l)
+    }
+
+    pub fn fn_ty(&mut self, f: FnTy) -> TyId with Alloc, Panic {
+        let i = self.fns.id(f);
+        self.of(Ty::Fn(FnTyId(i)))
+    }
+
+    // `f` alone, for a closure's box.
+    pub fn fn_id(&mut self, f: FnTy) -> FnTyId with Alloc, Panic {
+        FnTyId(self.fns.id(f))
+    }
+
+    pub fn fn_of(&self, f: FnTyId) -> FnTy with Panic {
+        self.fns.row(f.0)
+    }
+
+    // Origins as written, none of them (`&{} T`) included; `origins_of` reads them back.
+    pub fn origins_from(&mut self, os: &[Origin]) -> Origins with Alloc, Panic {
+        Origins(self.origins.list(os).0 + 1)
+    }
+
+    pub fn origins_of(&self, o: Origins) -> &[Origin] with Panic {
+        self.origins.get(List(o.0 - 1))
+    }
+
+    pub fn bound(&mut self, b: Bound) -> BoundId with Alloc, Panic {
+        BoundId(self.bounds.id(b))
+    }
+
+    pub fn bound_of(&self, b: BoundId) -> Bound with Panic {
+        self.bounds.row(b.0)
+    }
+
+    pub fn borrow(&mut self, m: Mutability, t: TyId) -> TyId with Alloc, Panic {
+        self.of(Ty::Borrow(m, t, NO_ORIGINS))
+    }
+
+    // `&[T]`, `&mut [T]`.
+    pub fn view(&mut self, m: Mutability, elem: TyId) -> TyId with Alloc, Panic {
+        let s = self.of(Ty::Slice(elem));
+        self.borrow(m, s)
+    }
+
+    // What a borrow, box, count or region reference points at: what `*` and `.` reach through.
+    pub fn pointee(&self, t: TyId) -> Option<TyId> with Panic {
+        match self.get(t) {
+            Ty::Borrow(_, u, _) | Ty::Boxed(_, u) | Ty::RRef(_, u) | Ty::Rc(_, _, u) => Some(u),
+            _ => None,
+        }
+    }
+
+    // `t` past every borrow.
+    pub fn stripped(&self, t: TyId) -> TyId with Panic {
+        let t = t;
+        while let Ty::Borrow(_, u, _) = self.get(t) { t = u };
+        t
+    }
+
+    fn mentions(&self, t: Ty) -> u8 with Panic {
+        match t {
+            Ty::Var(_) => VARS,
+            Ty::Param(_) => PARAMS,
+            Ty::Named(_, r, ts) => {
+                let m = self.all(ts);
+                if let Some(r) = r { m |= region_mark(r) };
+                m
+            },
+            Ty::Boxed(r, u) | Ty::RRef(r, u) | Ty::Ptr(r, u) | Ty::Gen(r, u) | Ty::Rc(_, r, u) => {
+                region_mark(r) | self.mark(u)
+            },
+            Ty::Borrow(_, u, _) | Ty::Slice(u) | Ty::Array(_, u) | Ty::Atomic(u) => self.mark(u),
+            Ty::Mutex(u) | Ty::Cont(u, _) | Ty::Queue(u, _) | Ty::Slots(u, _) => self.mark(u),
+            Ty::Mem(r) => region_mark(r),
+            Ty::Owner(_, ts) => self.all(ts),
+            Ty::Fn(f) => self.fn_mark(f),
+            Ty::Dyn(r, _, _, f) => region_mark(r) | self.fn_mark(f),
+            Ty::Unit | Ty::Int | Ty::Bool | Ty::Char | Ty::Str | Ty::Never | Ty::Fixed(_) => 0,
+            Ty::Float(_) | Ty::NewQueue | Ty::Waker | Ty::Fd | Ty::Group | Ty::NewSlots => 0,
+            Ty::Simd(_, _) | Ty::Mask(_, _) => 0,
+        }
+    }
+
+    fn mark(&self, t: TyId) -> u8 with Panic {
+        self.marks[usize::from(t.0)]
+    }
+
+    fn all(&self, ts: List<TyId>) -> u8 with Panic {
+        let m: u8 = 0;
+        for &t in self.tys(ts) { m |= self.mark(t) };
+        m
+    }
+
+    fn fn_mark(&self, f: FnTyId) -> u8 with Panic {
+        let f = self.fn_of(f);
+        let m = self.all(f.params) | self.mark(f.ret);
+        for &c in self.caps.get(f.caps) {
+            m |= self.all(c.args);
+            if let Some(r) = c.region { m |= region_mark(r) }
+        };
+        m
+    }
+
+    // `t` with the leaves `Leaves` gives, its regions as they are written, outermost first; a part
+    // that mentions none of `what` is kept unread.
+    pub fn rebuild(&mut self, t: TyId, what: u8) -> TyId with Alloc, Panic, Leaves {
+        if !self.has(t, what) { return t };
+        match self.get(t) {
+            Ty::Var(v) => {
+                let Some(u) = var(v) else { return t };
+                self.rebuild(u, what)
+            },
+            Ty::Param(n) => param(n) ?? t,
+            Ty::Named(d, r, ts) => {
+                let r = if let Some(r) = r { Some(region(r)) } else { None };
+                let ts = self.rebuild_all(ts, what);
+                self.of(Ty::Named(d, r, ts))
+            },
+            Ty::Boxed(r, u) => {
+                let r = region(r);
+                let u = self.rebuild(u, what);
+                self.of(Ty::Boxed(r, u))
+            },
+            Ty::Borrow(m, u, o) => {
+                let u = self.rebuild(u, what);
+                self.of(Ty::Borrow(m, u, o))
+            },
+            Ty::RRef(r, u) => {
+                let r = region(r);
+                let u = self.rebuild(u, what);
+                self.of(Ty::RRef(r, u))
+            },
+            Ty::Ptr(r, u) => {
+                let r = region(r);
+                let u = self.rebuild(u, what);
+                self.of(Ty::Ptr(r, u))
+            },
+            Ty::Mem(r) => {
+                let r = region(r);
+                self.of(Ty::Mem(r))
+            },
+            Ty::Slice(u) => {
+                let u = self.rebuild(u, what);
+                self.of(Ty::Slice(u))
+            },
+            Ty::Gen(r, u) => {
+                let r = region(r);
+                let u = self.rebuild(u, what);
+                self.of(Ty::Gen(r, u))
+            },
+            Ty::Rc(c, r, u) => {
+                let r = region(r);
+                let u = self.rebuild(u, what);
+                self.of(Ty::Rc(c, r, u))
+            },
+            Ty::Cont(u, k) => {
+                let u = self.rebuild(u, what);
+                self.of(Ty::Cont(u, k))
+            },
+            Ty::Queue(u, k) => {
+                let u = self.rebuild(u, what);
+                self.of(Ty::Queue(u, k))
+            },
+            Ty::Atomic(u) => {
+                let u = self.rebuild(u, what);
+                self.of(Ty::Atomic(u))
+            },
+            Ty::Mutex(u) => {
+                let u = self.rebuild(u, what);
+                self.of(Ty::Mutex(u))
+            },
+            Ty::Slots(u, k) => {
+                let u = self.rebuild(u, what);
+                self.of(Ty::Slots(u, k))
+            },
+            Ty::Owner(c, ts) => {
+                let ts = self.rebuild_all(ts, what);
+                self.of(Ty::Owner(c, ts))
+            },
+            Ty::Fn(f) => {
+                let f = self.rebuild_fn(f, what);
+                self.of(Ty::Fn(f))
+            },
+            Ty::Dyn(r, m, holds, f) => {
+                let r = region(r);
+                let f = self.rebuild_fn(f, what);
+                self.of(Ty::Dyn(r, m, holds, f))
+            },
+            Ty::Array(n, u) => {
+                let u = self.rebuild(u, what);
+                self.of(Ty::Array(n, u))
+            },
+            _ => t,
+        }
+    }
+
+    pub fn rebuild_all(&mut self, l: List<TyId>, what: u8) -> List<TyId> with Alloc, Panic, Leaves {
+        if self.all(l) & what == 0 { return l };
+        let out: Buf<TyId> = Buf::new();
+        for i in 0..self.tys(l).len() {
+            let t = self.tys(l)[i];
+            out.push(self.rebuild(t, what))
+        };
+        self.list(&out)
+    }
+
+    fn rebuild_fn(&mut self, f: FnTyId, what: u8) -> FnTyId with Alloc, Panic, Leaves {
+        let f = self.fn_of(f);
+        let params = self.rebuild_all(f.params, what);
+        let ret = self.rebuild(f.ret, what);
+        let caps = self.rebuild_caps(f.caps, what);
+        FnTyId(
+            self.fns.id(FnTy {
+                regions: f.regions,
+                caps,
+                params,
+                ret,
+                limit: f.limit,
+                portable: f.portable,
+            }),
+        )
+    }
+
+    pub fn rebuild_caps(&mut self, l: List<CapParam>, what: u8) -> List<CapParam> with
+        Alloc,
+        Panic,
+        Leaves,
+    {
+        let out: Buf<CapParam> = Buf::new();
+        for i in 0..self.caps.get(l).len() {
+            let c = self.caps.get(l)[i];
+            if let Some(r) = c.region { c.region = Some(region(r)) };
+            c.args = self.rebuild_all(c.args, what);
+            out.push(c)
+        };
+        self.caps.list(&out)
+    }
+
+    // `t`, region `from` in it read as `to`.
+    pub fn rehomed(&mut self, t: TyId, from: Region, to: Region) -> TyId with Alloc, Panic {
+        with Rehome(from, to);
+        self.rebuild(t, REGIONS)
+    }
+
+    // `t` with its declaration's parameters at `b`.
+    pub fn subst(&mut self, t: TyId, b: &Binds) -> TyId with Alloc, Panic {
+        with Bind(b);
+        self.rebuild(t, PARAMS | REGIONS)
+    }
+
+    pub fn subst_all(&mut self, l: List<TyId>, b: &Binds) -> List<TyId> with Alloc, Panic {
+        with Bind(b);
+        self.rebuild_all(l, PARAMS | REGIONS)
+    }
+
+    pub fn subst_caps(&mut self, l: List<CapParam>, b: &Binds) -> List<CapParam> with Alloc, Panic {
+        with Bind(b);
+        self.rebuild_caps(l, PARAMS | REGIONS)
+    }
+}
+
+fn region_mark(r: Region) -> u8 {
+    match r {
+        Region::Var(_) => VARS | REGIONS,
+        Region::Home | Region::Named(_) | Region::Ambient => REGIONS,
+        Region::Heap | Region::Owned => 0,
+    }
+}
+
+// What a declaration's parameters stand for at one use of it. `_` and `home` are regions of the
+// declaration too: the ambient region of the call, and the home of the value.
+pub struct Binds {
+    pub types: Buf<(Name, TyId)>,
+    pub regions: Buf<(Name, Region)>,
+    pub ambient: Region,
+    pub home: Region,
+}
+
+impl Binds {
+    pub fn new() -> Binds with Alloc {
+        Binds {
+            types: Buf::new(),
+            regions: Buf::new(),
+            ambient: Region::Ambient,
+            home: Region::Home,
+        }
+    }
+}
+
+handler Rehome(from: Region, to: Region) for Leaves {
+    fn var(_v) {
+        None
+    }
+    fn param(_n) {
+        None
+    }
+    fn region(r) {
+        if r == self.from { self.to } else { r }
+    }
+}
+
+handler Bind(b: &Binds) for Leaves {
+    fn var(_v) {
+        None
+    }
+    fn param(n) {
+        let b = self.b;
+        for &(m, t) in &b.types { if m == n { return Some(t) } };
+        None
+    }
+    fn region(r) {
+        match r {
+            Region::Ambient => self.b.ambient,
+            Region::Home => self.b.home,
+            Region::Named(n) => {
+                let b = self.b;
+                for &(m, s) in &b.regions { if m == n { return s } };
+                r
+            },
+            Region::Heap | Region::Owned | Region::Var(_) => r,
+        }
+    }
+}

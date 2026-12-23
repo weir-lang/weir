@@ -1,6 +1,7 @@
 //! The native backend written in Weir (`selfhost/compile.weir`, docs/research/selfhost-native.md)
-//! against `weir build`: over every accept case and every example it either refuses the program or
-//! compiles it to one that prints the same, ends the same and exits the same.
+//! against `weir run` and `weir build`: over every accept case and every example it either refuses
+//! the program or compiles it to one that prints the same, ends the same and exits the same. Where the
+//! two part, `weir run` is right.
 //!
 //! A refusal is counted, never a failure, so the count of programs compiled is pinned: it may only
 //! rise, and raising it is part of the change that adds what they use. Every program compiled has
@@ -26,7 +27,10 @@ use weir::Analysis;
 use weir::native::{self, BuildOpts, EmitOpts, OptLevel, compile_llvm};
 
 /// How many of `programs` the backend compiles.
-const COMPILED: usize = 1834;
+const COMPILED: usize = 1839;
+
+/// How many of `surface_programs` the whole compiler, `selfhost/weirc.weir`, compiles.
+const COMPILED_WHOLE: usize = 1546;
 
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -86,6 +90,47 @@ struct Ran {
 const RUN_LIMIT: Duration = Duration::from_secs(5);
 const RUN_MEMORY: &str = "4194304";
 
+/// What a run printed, the site of a halt cut.
+fn without_sites(out: &[u8]) -> String {
+    let text = String::from_utf8_lossy(out);
+    let lines = text.lines().map(|l| match l.rsplit_once("\" at ") {
+        Some((said, _)) if l.starts_with("outcome: halt ") => format!("{said}\""),
+        _ => l.to_string(),
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// The machine steps `weir run` may take for one program: most take under a thousandth.
+const RUN_FUEL: &str = "3000000";
+
+/// What `weir run` prints for `p`, its `coin()`s answering as `coins` says; `None` when its fuel
+/// ran out first.
+fn interpreted(dir: &Path, p: &Program, coins: &str) -> Option<String> {
+    // A generated program has no file yet.
+    let file = match root().join(&p.path) {
+        f if f.exists() => f,
+        _ => {
+            let f = dir.join("run.w");
+            std::fs::write(&f, &p.src).expect("write the program");
+            f
+        }
+    };
+    let mut args = vec!["run", "--max-fuel", RUN_FUEL];
+    if !coins.is_empty() {
+        args.extend(["--coins", coins]);
+    }
+    args.push(utf8(&file));
+    let out = Command::new(env!("CARGO_BIN_EXE_weir"))
+        .current_dir(dir)
+        .env("WEIR_DEVICE", "sim")
+        .args(args)
+        .output()
+        .expect("run weir");
+    let said = without_sites(&out.stdout);
+    let ended = |l: &str| l.starts_with("outcome: ") && !l.starts_with("outcome: inconclusive");
+    said.lines().any(ended).then_some(said)
+}
+
 /// Runs program `which` of the batch `exe`, its `coin()`s answering as `coins` says
 /// (`WEIR_RT=--coins`), on the simulated device, so that it finds nothing an earlier run left;
 /// `None` when a limit ended it.
@@ -110,13 +155,8 @@ fn ran(exe: &Path, which: &str, coins: &str) -> Option<Ran> {
         out => out.expect("run a compiled program"),
     };
     out.status.code()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let lines = text.lines().map(|l| match l.rsplit_once("\" at ") {
-        Some((said, _)) if l.starts_with("outcome: halt ") => format!("{said}\""),
-        _ => l.to_string(),
-    });
     Some(Ran {
-        said: lines.collect::<Vec<_>>().join("\n"),
+        said: without_sites(&out.stdout),
         code: out.status.code(),
         heap: std::fs::read_to_string(&counts).unwrap_or_default(),
     })
@@ -138,11 +178,15 @@ enum Verdict {
 /// The IR the backend `exe` makes of the Core W file `file` of directory `dir`, its mid-level code
 /// checked; or its verdict, of the program `name`.
 fn emitted(exe: &Path, name: &str, dir: &Path, file: &str) -> Result<String, Verdict> {
-    let out = Command::new(exe)
+    // One that never ends takes memory until the host has none.
+    let ended = Command::new(exe)
         .current_dir(dir)
         .args(["--check", file])
-        .output()
-        .expect("run the backend");
+        .output_within(Duration::from_secs(300));
+    let out = match ended {
+        Ok(out) => out,
+        Err(e) => return Err(Verdict::Wrong(format!("{name}: the backend: {e}"))),
+    };
     let said = String::from_utf8_lossy(&out.stderr).into_owned();
     match out.status.code() {
         Some(0) => Ok(String::from_utf8(out.stdout).expect("the IR is UTF-8")),
@@ -185,10 +229,11 @@ fn runtime(dir: &Path) {
 
 /// `ir` as the object `<sym>.o` of `dir`, its `main` renamed `sym`.
 fn object(dir: &Path, sym: &str, ir: &str) -> Result<(), String> {
-    let main = "define i32 @main(";
+    // At a line's start: the compiler's own IR holds the text in a string too.
+    let main = "\ndefine i32 @main(";
     assert_eq!(ir.matches(main).count(), 1, "one C `main`");
     let file = format!("{sym}.ll");
-    let text = ir.replace(main, &format!("define i32 @{sym}("));
+    let text = ir.replace(main, &format!("\ndefine i32 @{sym}("));
     std::fs::write(dir.join(&file), text).expect("write the IR");
     clang(dir, &["-O0", "-Wno-override-module", "-c", &file])
 }
@@ -253,7 +298,8 @@ fn compared(rt: &Path, programs: &[(&Program, &String)]) -> Vec<Verdict> {
                 continue;
             }
             Some(Err(e)) => Err(format!("only the backend compiles it: {e}")),
-            Some(Ok(want)) => object(dir.path(), &format!("t{k}"), &want),
+            Some(Ok(want)) => object(dir.path(), &format!("t{k}"), &want)
+                .map_err(|e| format!("clang refuses `weir build`'s IR: {e}")),
         };
         let got = object(dir.path(), &format!("m{k}"), ir);
         let got = got.map_err(|e| format!("clang refuses the IR: {e}"));
@@ -315,6 +361,17 @@ fn agree(exe: &Path, k: usize, p: &Program) -> Verdict {
             return Verdict::Wrong(format!("{at}: `weir build`'s binary did not run: {want:?}"));
         }
         let got = ran(exe, &format!("m{k}"), coins);
+        // `weir run` has the say: a fault both compilers share is one of the backend's too, and one
+        // of `weir build` alone is not the backend's.
+        if let Some(said) = interpreted(exe.parent().expect("a directory"), p, coins) {
+            if got.as_ref().is_none_or(|g| g.said != said) {
+                return Verdict::Wrong(format!("{at}: got {got:?}, `weir run` {said:?}"));
+            }
+            if want.said != said {
+                eprintln!("{at}: `weir build` {:?}, `weir run` {said:?}", want.said);
+                continue;
+            }
+        }
         if got.as_ref() != Some(&want) {
             return Verdict::Wrong(format!("{at}: got {got:?}, `weir build` {want:?}"));
         }
@@ -328,11 +385,20 @@ fn agree(exe: &Path, k: usize, p: &Program) -> Verdict {
 /// What the backend makes of each of `programs`, held against what `weir build` does.
 fn judge(programs: &[Program]) -> Vec<Verdict> {
     let exe = backend();
-    let mut verdicts = par_map(programs, |p| {
+    judge_ir(programs, |p| {
         let dir = Scratch::new("selfhost-native");
         std::fs::write(dir.join("p.w"), &p.core).expect("write the program");
         emitted(&exe.exe, &p.name, dir.path(), "p.w")
-    });
+    })
+}
+
+/// What becomes of each of `programs` by the IR `emit` makes of it, held against what `weir build`
+/// does.
+fn judge_ir(
+    programs: &[Program],
+    emit: impl Fn(&Program) -> Result<String, Verdict> + Sync,
+) -> Vec<Verdict> {
+    let mut verdicts = par_map(programs, emit);
     let compiled: Vec<usize> = (0..programs.len())
         .filter(|&i| verdicts[i].is_ok())
         .collect();
@@ -384,11 +450,37 @@ fn programs() -> Vec<PathBuf> {
     files
 }
 
-/// How many of `programs` the backend compiles as `weir build` does, the ones it refuses, each
-/// after what it said, and what is wrong with the others.
-fn sorted(programs: &[Program]) -> (usize, Vec<String>, Vec<String>) {
+/// Every tracked `.weir` program of the suites' cases and the examples.
+fn surface_programs() -> Vec<PathBuf> {
+    let mut files = common::surface_example_files();
+    for dir in [
+        "selfhost",
+        "tests/cli",
+        "tests/native",
+        "tests/rust-oracle/borrowck",
+        "tests/rust-oracle/closures",
+        "tests/rust-oracle/miri-both",
+        "tests/rust-oracle/miri-sb",
+        "tests/rust-oracle/miri-tb",
+        "tests/rust-oracle/moves",
+        "tests/rust-oracle/nll",
+        "tests/rust-oracle/span",
+        "tests/selfhost_elab",
+        "tests/std",
+        "tests/surface/accept",
+    ] {
+        let of = common::case_files_ext(root(), dir, "weir");
+        assert!(!of.is_empty(), "no program in {dir}");
+        files.extend(of);
+    }
+    files
+}
+
+/// How many of `programs` are compiled as `weir build` does by their `verdicts`, the ones refused,
+/// each after what was said, and what is wrong with the others.
+fn sorted(programs: &[Program], verdicts: Vec<Verdict>) -> (usize, Vec<String>, Vec<String>) {
     let (mut compiled, mut refused, mut wrong) = (0, Vec::new(), Vec::new());
-    for (v, p) in judge(programs).into_iter().zip(programs) {
+    for (v, p) in verdicts.into_iter().zip(programs) {
         match v {
             Verdict::Same => compiled += 1,
             Verdict::Refused(why) => refused.push(format!("{}\t{}", why.trim_end(), p.name)),
@@ -412,13 +504,43 @@ fn write_refusals(mut refused: Vec<String>) {
 fn compiles_as_weir_build_or_refuses() {
     let programs = par_map(&programs(), |f| Program::file(f));
     let programs: Vec<Program> = programs.into_iter().flatten().collect();
-    let (compiled, refused, wrong) = sorted(&programs);
+    let (compiled, refused, wrong) = sorted(&programs, judge(&programs));
     let of = compiled + refused.len();
     write_refusals(refused);
     no_drift(&wrong);
     assert_eq!(
         compiled, COMPILED,
         "programs compiled, of {of}: raise `COMPILED` when it rose, never lower it"
+    );
+}
+
+/// The whole compiler, from `.weir` text to IR: every tracked program `weir check` accepts either
+/// compiles to one that runs as `weir run`'s, or is refused with a name for what is missing. A
+/// halt, or IR that clang refuses, is wrong.
+#[test]
+fn the_compiler_compiles_or_refuses_every_program() {
+    let dir = Scratch::new("selfhost-weirc");
+    let exe = dir.join("weirc");
+    let built = weir(&["build", "selfhost/weirc.weir", "-o", utf8(&exe)]);
+    assert!(built.status.success(), "weirc: {built:?}");
+    let programs = par_map(&surface_programs(), |f| Program::file(f));
+    let programs: Vec<Program> = programs.into_iter().flatten().collect();
+    let verdicts = judge_ir(&programs, |p| {
+        // It is run at the root, where `std/` is.
+        match emitted(&exe, &p.name, root(), &p.name) {
+            Err(Verdict::Refused(why)) if !why.contains("outside the slice: ") => Err(
+                Verdict::Wrong(format!("{}: refused without a name: {why}", p.name)),
+            ),
+            v => v,
+        }
+    });
+    let (compiled, refused, wrong) = sorted(&programs, verdicts);
+    let of = compiled + refused.len();
+    write_refusals(refused);
+    no_drift(&wrong);
+    assert_eq!(
+        compiled, COMPILED_WHOLE,
+        "programs compiled, of {of}: raise `COMPILED_WHOLE` when it rose, never lower it"
     );
 }
 
@@ -446,7 +568,7 @@ fn generated_programs_run_the_same() {
         (accepted.then(|| Program::load(name, "p.w".into(), src))).flatten()
     });
     let programs: Vec<Program> = programs.into_iter().flatten().collect();
-    let (compiled, refused, wrong) = sorted(&programs);
+    let (compiled, refused, wrong) = sorted(&programs, judge(&programs));
     println!(
         "selfhost generated: {compiled} compiled of {} accepted",
         programs.len()
@@ -500,7 +622,12 @@ fn link(ir: &str, exe: &Path) {
 /// The backend's IR of `selfhost/<main>.weir`, whose Core W is written in `dir`.
 fn selfhost_ir(exe: &Path, dir: &Scratch, main: &str) -> String {
     let p = Program::file(&root().join(format!("selfhost/{main}.weir"))).expect("it elaborates");
-    std::fs::write(dir.join("whole.w"), p.core).expect("write its Core W");
+    ir_of(exe, dir, main, &p.core)
+}
+
+/// The backend's IR of program `main`, whose Core W is `core`, written in `dir`.
+fn ir_of(exe: &Path, dir: &Scratch, main: &str, core: &str) -> String {
+    std::fs::write(dir.join("whole.w"), core).expect("write its Core W");
     match emitted(exe, main, dir.path(), "whole.w") {
         Ok(ir) => ir,
         Err(Verdict::Refused(w) | Verdict::Wrong(w)) => panic!("{main}: {w}"),
@@ -514,8 +641,15 @@ fn selfhost_ir(exe: &Path, dir: &Scratch, main: &str) -> String {
 /// binary prints, and exits as it does.
 fn agrees_on_the_corpus(main: &str) {
     let dir = Scratch::new("selfhost-native-stage");
+    let ir = selfhost_ir(&backend().exe, &dir, main);
+    runs_as_weir_build(&dir, main, &ir);
+}
+
+/// The program `ir` is linked into prints on every corpus file what `weir build -O`'s binary of
+/// `selfhost/<main>.weir` prints, and exits as it does.
+fn runs_as_weir_build(dir: &Scratch, main: &str, ir: &str) {
     let (mine, theirs) = (dir.join("mine"), dir.join("theirs"));
-    link(&selfhost_ir(&backend().exe, &dir, main), &mine);
+    link(ir, &mine);
     let src = format!("selfhost/{main}.weir");
     let built = weir(&["build", "-O", &src, "-o", utf8(&theirs)]);
     assert!(built.status.success(), "{main}: {built:?}");
@@ -545,6 +679,47 @@ fn stage_round_trip_agrees_on_every_corpus_file() {
     agrees_on_the_corpus("roundtrip");
 }
 
+/// What the compiler `exe` makes of `selfhost/<main>.weir`, its mid-level code checked.
+fn compiled(exe: &Path, main: &str) -> String {
+    let out = Command::new(exe)
+        .current_dir(root())
+        .args(["--check", &format!("selfhost/{main}.weir")])
+        .output()
+        .expect("run the compiler");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{main}: {}: {said}", out.status);
+    String::from_utf8(out.stdout).expect("the IR is UTF-8")
+}
+
+/// From `.weir` text to a binary by a program written in Weir and clang alone. `weir build` makes
+/// the first `selfhost/weirc.weir`; it makes the second from its own source, and the second the
+/// third: the second's and the third's IR are one text. What the second makes of the lexer and the
+/// round trip runs as `weir build`'s, and what it makes of the backend compiles as `weir build`'s.
+#[test]
+fn stage_compiler_compiles_itself() {
+    let dir = Scratch::new("selfhost-native-bootstrap");
+    let (first, second) = (dir.join("first"), dir.join("second"));
+    let built = weir(&["build", "-O", "selfhost/weirc.weir", "-o", utf8(&first)]);
+    assert!(built.status.success(), "weirc: {built:?}");
+    let ir = compiled(&first, "weirc");
+    link(&ir, &second);
+    let again = compiled(&second, "weirc");
+    if ir != again {
+        let line = (ir.lines().zip(again.lines())).position(|(a, b)| a != b);
+        panic!("the third stage's IR differs from the second's, first at line {line:?}");
+    }
+    for main in ["lex", "roundtrip"] {
+        runs_as_weir_build(&dir, main, &compiled(&second, main));
+    }
+    let compile = dir.join("compile");
+    link(&compiled(&second, "compile"), &compile);
+    let theirs = selfhost_ir(&backend().exe, &dir, "lex");
+    assert!(
+        selfhost_ir(&compile, &dir, "lex") == theirs,
+        "the backend it compiles makes other IR of the lexer"
+    );
+}
+
 /// The backend compiled by itself is the backend: the first is `weir build`'s, the second what the
 /// first makes of the backend's own Core W, the third what the second makes; the second's and the
 /// third's IR are one text.
@@ -570,25 +745,6 @@ fn the_mid_level_checker_finds_faults() {
         "{}",
         String::from_utf8_lossy(&out.stdout)
     );
-}
-
-/// `selfhost/native/op.weir` names every built-in once, as lowered or as refused: a call of one it
-/// lacked would be taken for a call of a local of that name.
-#[test]
-fn every_built_in_is_lowered_or_refused() {
-    let table = std::fs::read_to_string(root().join("selfhost/native/op.weir"))
-        .expect("read the built-ins' table");
-    let mut got: Vec<&str> = (table.lines())
-        .filter_map(|l| {
-            let l = l.trim_start();
-            let name = l.strip_prefix("Named { name: \"").or(l.strip_prefix('"'))?;
-            name.split_once('"').map(|(name, _)| name)
-        })
-        .collect();
-    let mut want: Vec<&str> = weir::syntax::Builtin::all().map(|b| b.name()).collect();
-    got.sort_unstable();
-    want.sort_unstable();
-    assert_eq!(got, want);
 }
 
 /// `selfhost/native/prelude.weir` holds the prelude's Core W without its comments.

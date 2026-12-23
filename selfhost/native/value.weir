@@ -1,15 +1,16 @@
 // What the built-ins' modules share: a value's place, the prelude's `Option`, a counted loop, and
 // the panic a failed check performs.
 use std::buf::{Buf};
+use table::{rows};
 use native::types::{TyId, Ty, NEVER, UNIT};
-use native::index::{Index, ExprId, Call, CapUse, Item, Name, EffectId, rows};
+use native::index::{Index, ExprId, Call, CapUse, Item, Name, EffectId};
 use native::lower::{Cx, Bound};
 use native::layout::{Tag};
 use native::insts::{Cap};
 use native::expr::{Out, To, expr};
 use native::call::{capability, perform_on};
 use native::mir::{Code, Val, Rep, Rt, Test, Label, Inst as Do, load, past, test, first, second};
-use native::refuse::{Refuse};
+use refuse::{Refuse};
 
 pub const OOB: Str = "index out of bounds";
 
@@ -86,12 +87,18 @@ pub fn is_variant(cx: &Cx, t: TyId, v: u32, p: Val) -> Val with Panic, Code {
     }
 }
 
-// An `Option` being answered, open where it is `Some`.
-pub struct Choice: forget copy {
+// An `Option` being answered, open where it is `Some`. It is `linear` until `some` ends it, so a
+// branch left without its join does not compile.
+#[on_abort = unanswered]
+pub struct Choice: linear {
     ty: TyId,
     at: Val,
     none: Label,
     done: Label,
+}
+
+fn unanswered(c: Choice) {
+    discard c
 }
 
 // Starts the code reached where `ok` holds, whose value `some` answers.
@@ -111,24 +118,30 @@ pub fn if_some(cx: &mut Cx, idx: &Index, elem: TyId, ok: Val, to: To) -> Choice 
 
 // `Some(v)` where the code `if_some` started ends, else `None`.
 pub fn some(cx: &mut Cx, idx: &Index, c: Choice, v: Val) -> Out with Alloc, Panic, Code, Refuse {
-    cx.layout(idx, c.ty);
-    let f = cx.layouts.part(idx, &mut cx.types, c.ty, SOME, 0);
-    store(cx, idx, f.ty, v, past(c.at, f.at));
-    mark(cx, c.ty, SOME, c.at);
-    put(Do::Jump(c.done));
-    put(Do::Label(c.none));
-    mark(cx, c.ty, NONE, c.at);
-    put(Do::Jump(c.done));
-    put(Do::Label(c.done));
-    Out { ty: c.ty, val: c.at }
+    let Choice { ty, at, none, done } = c;
+    cx.layout(idx, ty);
+    let f = cx.layouts.part(idx, &mut cx.types, ty, SOME, 0);
+    store(cx, idx, f.ty, v, past(at, f.at));
+    mark(cx, ty, SOME, at);
+    put(Do::Jump(done));
+    put(Do::Label(none));
+    mark(cx, ty, NONE, at);
+    put(Do::Jump(done));
+    put(Do::Label(done));
+    Out { ty, val: at }
 }
 
-// A loop over `0..n`, in the turn whose index is `at`.
-pub struct Turn: forget copy {
+// A loop over `0..n`, in the turn whose index is `at`, which `next_turn` ends.
+#[on_abort = unturned]
+pub struct Turn: linear {
     pub at: Val,
     count: Val,
     again: Label,
     done: Label,
+}
+
+fn unturned(t: Turn) {
+    discard t
 }
 
 pub fn count_to(n: Val) -> Turn with Code {
@@ -144,10 +157,11 @@ pub fn count_to(n: Val) -> Turn with Code {
 }
 
 pub fn next_turn(t: Turn) with Code {
-    let i = native::mir::bin(native::mir::Bin::Add, Rep::I64, t.at, Val::Bits(1));
-    put(Do::Store(Rep::I64, i, t.count, 8));
-    put(Do::Jump(t.again));
-    put(Do::Label(t.done))
+    let Turn { at, count, again, done } = t;
+    let i = native::mir::bin(native::mir::Bin::Add, Rep::I64, at, Val::Bits(1));
+    put(Do::Store(Rep::I64, i, count, 8));
+    put(Do::Jump(again));
+    put(Do::Label(done))
 }
 
 // The operand `i` of a built-in, `None` where evaluating it does not come back.
@@ -194,7 +208,7 @@ pub fn given(cx: &mut Cx, idx: &Index, c: Call) -> Buf<Bound> with Alloc, Panic,
 // The first capability a built-in is given: `None` for a proved form, which needs none.
 pub fn panic_of(cx: &mut Cx, idx: &Index, c: Call) -> Option<Bound> with Alloc, Panic, Code {
     let cs: &[CapUse] = rows(&idx.cap_uses, c.caps);
-    if cs.len() == 0 { None } else { Some(capability(cx, idx, cs[0])) }
+    if cs.is_empty() { None } else { Some(capability(cx, idx, cs[0])) }
 }
 
 fn is_root(c: Bound) -> Bool {

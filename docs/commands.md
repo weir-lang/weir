@@ -1096,7 +1096,7 @@ Refuses the main checkout (rule 34; `WEIR_GATE_HERE=1` overrides), then check (s
 
 - every route matrix whole (`just matrices` on check's release build, whose cache holds the samples check ran: a HOLE row not in `tests/matrices/known-holes.txt` fails it;
   at 21e13b48c 172,686 programs, 2,934 CPU-s past the samples' 268, 1,592 s on 2 hyperthreads; decision 7902);
-- what is written in Weir against the Rust it mirrors (`cargo test --profile gate --test selfhost`, `--test selfhost_fmt` and `--test selfhost_native`, [below](#just-background));
+- what is written in Weir against the Rust it mirrors (`cargo test --profile gate --test selfhost`, `--test selfhost_fmt`, `--test selfhost_elab` and `--test selfhost_native`, [below](#just-background));
 - `mutants-owed` (what no earlier pass covered, from base on), with `--no-defer`: every mutant judged;
 - 100000-program sweep;
 - 10-minute fuzzer on seed (fresh from /dev/urandom unless given, printed);
@@ -1117,7 +1117,9 @@ Its `selfhost` step is `cargo test --profile gate --test selfhost`, the front en
 syntax the Weir one lacks is that step's finding, never a landing's failure, and the report names every file on which the two differ, with the first difference.
 Its `selfhost_fmt` step is the same of the surface reader and `weir fmt`, `selfhost/surface/` against `src/surface/read/`: `cargo test --profile gate --test selfhost_fmt`.
 `selfhost/roundtrip.known` lists the corpus files known to differ (a listed file that agrees fails too) and `selfhost/std_names.weir` what the Weir one must know of std; `WEIR_BLESS=1` rewrites both.
+Its `selfhost_elab` step is `--test selfhost_elab`, the elaborator written in Weir: `weirc --core` prints what `weir elaborate` prints for every program of `selfhost/`, `examples/` and the surface accept cases.
 Its `selfhost_native` step is `--test selfhost_native`, the native backend written in Weir (`selfhost/compile.weir`) against `weir build`: every accept case and example it compiles, and generated programs, print, exit and allocate the same; and it compiles the lexer, the round trip and itself.
+That step also has `weirc` compile itself to a fixed point, and every tracked program from its source: each runs as `weir build`'s does or is refused by name.
 `WEIR_NATIVE_START` and `WEIR_NATIVE_N` choose the generated programs' seeds, and `WEIR_SELFHOST_REFUSALS=<file>` writes what each refused program is refused for.
 It exits 0 once it ran to its end, whatever it found: findings are the report's, filed as test gaps and backlog items at the next session's start.
 It exits 1 when it cannot run, writing no report: `refs/weir/mutated` unset (`git update-ref refs/weir/mutated <commit>` sets the base), a background tree it cannot make or reset, or another run holding its own lock, `<git common dir>/weir-background/lock` (not the landing's).

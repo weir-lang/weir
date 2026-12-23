@@ -1,0 +1,529 @@
+// The declarations of a program as Core W's tree (elab::emit): each item's own text, with its
+// types, bounds, facts and limits. A block in one is `emit::block`'s.
+use std::buf::{Buf};
+use std::string::{String};
+use ast;
+use ast::{Ty as CoreTy};
+use elab::cx::{Cx};
+use elab::emit::{block};
+use elab::name::{Name};
+use elab::prog;
+use elab::prog::{Fact, Held, Item, Param, Shape, Sort, TParam};
+use elab::served::{served};
+use elab::types::{BoundExpr, BoundId, BoundTerm, CapParam, DataId, EffectId, FnTyId, Inside};
+use elab::types::{Len, Listed, NO_BOUND, NO_ORIGINS, Origin, Range, Region, RowAtom, Term, Ty, TyId};
+use refuse::{Refuse};
+use table::{List, Span, rows};
+
+pub fn text(cx: &Cx, n: Name) -> String with Alloc, Panic {
+    String::from_utf8_bytes(cx.names.text(n)).expect("a name is UTF-8")
+}
+
+pub fn maybe(cx: &Cx, n: Option<Name>) -> Option<String> with Alloc, Panic {
+    if let Some(n) = n { Some(text(cx, n)) } else { None }
+}
+
+fn texts(cx: &Cx, ns: &[Name]) -> Buf<String> with Alloc, Panic {
+    let out: Buf<String> = Buf::new();
+    for &n in ns { out.push(text(cx, n)) };
+    out
+}
+
+// `as N`, where elaboration gave the declaration another name than the program.
+fn shown(cx: &Cx, core: Name, name: Name) -> Option<String> with Alloc, Panic {
+    if core == name { None } else { Some(text(cx, name)) }
+}
+
+fn region(cx: &Cx, r: Region) -> String with Alloc, Panic {
+    match r {
+        Region::Named(n) => text(cx, n),
+        Region::Ambient => String::from_str("_"),
+        Region::Home | Region::Owned => String::from_str("home"),
+        Region::Heap => String::from_str("heap"),
+        Region::Var(_) => Panic.panic("a region that inference left open"),
+    }
+}
+
+fn effect_name(cx: &Cx, e: EffectId) -> String with Alloc, Panic {
+    text(cx, cx.prog.effect(e).core)
+}
+
+fn effect_names(cx: &Cx, es: List<EffectId>) -> Buf<String> with Alloc, Panic {
+    let out: Buf<String> = Buf::new();
+    for &e in cx.types.effects.get(es) { out.push(effect_name(cx, e)) };
+    out
+}
+
+fn atom_name(cx: &Cx, a: RowAtom) -> String with Alloc, Panic {
+    match a {
+        RowAtom::Effect(e) => effect_name(cx, e),
+        RowAtom::Ground(n) => text(cx, n),
+        RowAtom::Rest(_, _) => Panic.panic("only a bound's row has a wildcard"),
+    }
+}
+
+pub fn item(cx: &Cx, i: Item) -> ast::Item with Alloc, Panic, Refuse {
+    match i {
+        Item::Fn(f) => function(cx, cx.prog.fn_of(f)),
+        Item::Const(c) => {
+            let r = cx.prog.const_of(c);
+            ast::Item::Const(ast::ConstDecl {
+                public: r.public,
+                name: text(cx, r.core),
+                ty: ty(cx, r.ty),
+                body: block(cx, r.body.expect("a `const` reached has its value")),
+            })
+        },
+        Item::Data(d) => data(cx, d),
+        Item::Effect(e) => effect(cx, cx.prog.effect(e)),
+        Item::Handler(h) => handler(cx, cx.prog.handler(h)),
+        Item::Limit(l) => {
+            let l = cx.prog.limits[usize::from(l.0)];
+            ast::Item::Limit(ast::LimitItem { name: text(cx, l.core), expr: limit(cx, l.expr) })
+        },
+        Item::Canon(c) => {
+            let c = cx.prog.canon(c);
+            ast::Item::Canon(ast::CanonDecl {
+                tparams: tparams(cx, c.tparams),
+                effect: effect_name(cx, c.effect),
+                effect_args: tys(cx, c.args),
+                handler: text(cx, cx.prog.handler(c.handler).core),
+                targs: tys(cx, c.targs),
+            })
+        },
+        Item::Variant(_, _) | Item::Builtin(_) => Panic.panic("no item of its own is printed"),
+    }
+}
+
+fn function(cx: &Cx, r: prog::Fn) -> ast::Item with Alloc, Panic, Refuse {
+    let name = text(cx, r.core);
+    let (params, ret) = (params(cx, r.params), ty(cx, r.ret));
+    if let Some(l) = r.linkage {
+        return ast::Item::Extern(ast::ExternDecl {
+            abi: l.abi,
+            name,
+            params,
+            ret,
+            row: if let Some(l) = l.row {
+                let out: Buf<String> = Buf::new();
+                for &a in cx.types.atoms.get(l) { out.push(atom_name(cx, a)) };
+                Some(out)
+            } else {
+                None
+            },
+            link: if let Some(s) = l.link { Some(Buf::from_slice(cx.names.text(s))) } else { None },
+            body: if let Some(b) = r.body { Some(block(cx, b)) } else { None },
+        })
+    };
+    let requires: Buf<ast::Require> = Buf::new();
+    for &f in rows(&cx.prog.facts, r.requires) { requires.push(fact(cx, f)) };
+    ast::Item::Fn(ast::FnDecl {
+        public: r.public,
+        evaluable: r.evaluable,
+        test: r.test,
+        inline: r.inline,
+        name,
+        caps: caps(cx, r.caps),
+        params,
+        ret,
+        limit: if let Some(l) = r.limit { Some(limit(cx, l)) } else { None },
+        requires,
+        ensures: ensures(cx, r.ensures),
+        body: block(cx, r.body.expect("a function reached has its body")),
+        tparams: tparams(cx, r.tparams),
+    })
+}
+
+fn effect(cx: &Cx, r: prog::Effect) -> ast::Item with Alloc, Panic, Refuse {
+    let parents: Buf<String> = Buf::new();
+    for &p in rows(&cx.prog.parents, r.parents) { parents.push(effect_name(cx, p)) };
+    let ops: Buf<ast::OpDecl> = Buf::new();
+    for &o in rows(&cx.prog.ops, r.ops) {
+        ops.push(ast::OpDecl {
+            kind: o.kind,
+            name: text(cx, o.name),
+            params: params(cx, o.params),
+            ret: ty(cx, o.ret),
+            row: if let Some(es) = o.row { Some(effect_names(cx, es)) } else { None },
+            terminates: o.terminates,
+            ensures: ensures(cx, o.ensures),
+        })
+    };
+    ast::Item::Effect(ast::EffectDecl {
+        name: text(cx, r.core),
+        parents,
+        ops,
+        tparams: tparams(cx, r.tparams),
+    })
+}
+
+fn handler(cx: &Cx, r: prog::Handler) -> ast::Item with Alloc, Panic, Refuse {
+    let clauses: Buf<ast::Clause> = Buf::new();
+    for &c in rows(&cx.prog.clauses, r.clauses) {
+        clauses.push(ast::Clause {
+            kind: c.kind,
+            inline: c.inline,
+            op: text(cx, c.op),
+            params: params(cx, c.params),
+            cont: maybe(cx, c.cont),
+            body: block(cx, c.body.expect("a handler reached has its clauses' bodies")),
+        })
+    };
+    let (finally, finally_cap) = if let Some((c, b)) = r.finally {
+        (Some(block(cx, b)), maybe(cx, c))
+    } else {
+        (None, None)
+    };
+    ast::Item::Handler(ast::HandlerDecl {
+        name: text(cx, r.core),
+        effect: effect_name(cx, r.effect),
+        caps: caps(cx, r.caps),
+        fields: params(cx, r.fields),
+        attrs: ast::HandlerAttrs {
+            recv: r.recv,
+            policy: r.policy,
+            dispatch: if r.cross { ast::Dispatch::Cross } else { ast::Dispatch::Same },
+            fix: r.fix,
+            destr: r.destr,
+            region_from: maybe(cx, r.serves),
+        },
+        foreign: r.foreign,
+        clauses,
+        finally,
+        finally_cap,
+        tparams: tparams(cx, r.tparams),
+        effect_args: tys(cx, r.args),
+    })
+}
+
+fn data(cx: &Cx, d: DataId) -> ast::Item with Alloc, Panic, Refuse {
+    let r = cx.prog.data(d);
+    match r.shape {
+        Shape::Struct(fs) => {
+            let fields: Buf<ast::Param> = Buf::new();
+            for f in rows(&cx.prog.fields, fs) { fields.push(param(cx, f.param)) };
+            let invariant: Buf<ast::Require> = Buf::new();
+            for &f in rows(&cx.prog.facts, r.invariant) { invariant.push(fact(cx, f)) };
+            let drop = if let Some(g) = r.drop {
+                let body = block(cx, g.body.expect("a struct reached has its `drop`'s body"));
+                Some(ast::DropDecl { caps: caps(cx, g.caps), body })
+            } else {
+                None
+            };
+            ast::Item::Struct(ast::StructDecl {
+                name: text(cx, r.core),
+                shown: shown(cx, r.core, r.name),
+                destr: r.destr,
+                fix: r.fix,
+                affine: r.affine,
+                copy: r.copy,
+                align: r.align,
+                unsafe_portable: listed(cx, r.unsafe_portable),
+                invariant,
+                fields,
+                on_abort: if let Some(f) = r.on_abort {
+                    Some(text(cx, cx.prog.fn_of(f).core))
+                } else {
+                    None
+                },
+                drop,
+                tparams: tparams(cx, r.tparams),
+            })
+        },
+        Shape::Enum(vs) => {
+            let variants: Buf<ast::VariantDecl> = Buf::new();
+            for v in rows(&cx.prog.variants, vs) {
+                variants.push(ast::VariantDecl {
+                    name: text(cx, v.core),
+                    shown: shown(cx, v.core, v.name),
+                    fields: tys(cx, v.fields),
+                })
+            };
+            ast::Item::Enum(ast::EnumDecl {
+                name: text(cx, r.core),
+                shown: shown(cx, r.core, r.name),
+                destr: r.destr,
+                fix: r.fix,
+                affine: r.affine,
+                copy: r.copy,
+                align: r.align,
+                variants,
+                tparams: tparams(cx, r.tparams),
+            })
+        },
+    }
+}
+
+fn listed(cx: &Cx, ns: Option<Span<Name>>) -> Option<Buf<String>> with Alloc, Panic {
+    if let Some(ns) = ns { Some(texts(cx, rows(&cx.prog.names, ns))) } else { None }
+}
+
+pub fn tparams(cx: &Cx, ps: Span<TParam>) -> Buf<ast::TypeParam> with Alloc, Panic, Refuse {
+    let out: Buf<ast::TypeParam> = Buf::new();
+    for p in rows(&cx.prog.tparams, ps) {
+        let canon: Buf<ast::CanonBound> = Buf::new();
+        for c in rows(&cx.prog.canon_bounds, p.canon) {
+            canon.push(ast::CanonBound { effect: effect_name(cx, c.effect), args: tys(cx, c.args) })
+        };
+        let reflect = if let Some(r) = p.reflect {
+            Some(ast::ReflectBound {
+                structs_only: r.structs_only,
+                traits: effect_names(cx, r.traits),
+            })
+        } else {
+            None
+        };
+        let bound = ast::TypeBoundDecl {
+            sort: match p.sort {
+                Sort::Type => ast::ParamSort::Type,
+                Sort::Region => ast::ParamSort::Region,
+            },
+            destr: p.destr,
+            copy: p.copy,
+            portable: p.portable,
+            fix: p.fix,
+            owned: p.owned,
+            drops: listed(cx, p.drops),
+            reflect,
+            canon,
+        };
+        let default = if let Some(t) = p.default { Some(ty(cx, t)) } else { None };
+        out.push(ast::TypeParam { name: text(cx, p.name), bound, default })
+    };
+    out
+}
+
+pub fn caps(cx: &Cx, l: List<CapParam>) -> Buf<ast::CapParam> with Alloc, Panic, Refuse {
+    let out: Buf<ast::CapParam> = Buf::new();
+    for &c in cx.types.caps.get(l) { out.push(cap_param(cx, c)) };
+    out
+}
+
+fn cap_param(cx: &Cx, c: CapParam) -> ast::CapParam with Alloc, Panic, Refuse {
+    ast::CapParam {
+        name: text(cx, c.name),
+        effect: effect_name(cx, c.effect),
+        region: if let Some(r) = c.region { Some(region(cx, r)) } else { None },
+        bound: bound(cx, c.bound),
+        binder: true,
+        effect_args: tys(cx, c.args),
+        reserve: c.reserve,
+    }
+}
+
+// The capabilities of a function type or a closure literal, each that is one region's with it.
+pub fn fn_caps(cx: &Cx, l: List<CapParam>) -> Buf<ast::CapParam> with Alloc, Panic, Refuse {
+    let out: Buf<ast::CapParam> = Buf::new();
+    for &c in cx.types.caps.get(l) {
+        let c = c;
+        if c.region.is_none() && served(cx, c.effect) { c.region = Some(Region::Ambient) };
+        out.push(cap_param(cx, c))
+    };
+    out
+}
+
+fn bound(cx: &Cx, b: BoundId) -> ast::BoundDecl with Alloc, Panic {
+    let r = cx.types.bound_of(b);
+    let kinds: Buf<ast::OpKind> = Buf::new();
+    for k in cx.types.kinds.get(r.kinds) {
+        kinds.push(ast::OpKind { op: text(cx, k.op), kind: k.kind })
+    };
+    let row = if let Some(l) = r.row {
+        let atoms: Buf<ast::BoundRowAtom> = Buf::new();
+        for &a in cx.types.atoms.get(l) {
+            atoms.push(match a {
+                RowAtom::Effect(_) | RowAtom::Ground(_) => ast::BoundRowAtom::Name(
+                    atom_name(cx, a),
+                ),
+                RowAtom::Rest(except, ground) => {
+                    let except = if let Some(es) = except {
+                        Some(effect_names(cx, es))
+                    } else {
+                        None
+                    };
+                    ast::BoundRowAtom::Rest(except, ground)
+                },
+            })
+        };
+        Some(atoms)
+    } else {
+        None
+    };
+    let inside: Buf<ast::Inside> = Buf::new();
+    for &i in cx.types.insides.get(r.inside) {
+        inside.push(match i {
+            Inside::Name(n) => ast::Inside::Name(text(cx, n)),
+            Inside::Captures => ast::Inside::Captures,
+        })
+    };
+    ast::BoundDecl {
+        kinds,
+        attrs: Buf::from_slice(cx.types.attrs.get(r.attrs)),
+        opt_in: Buf::from_slice(cx.types.opt_ins.get(r.opt_in)),
+        row,
+        inside,
+        written: b != NO_BOUND,
+    }
+}
+
+pub fn limit(cx: &Cx, l: BoundExpr) -> ast::BoundExpr with Alloc, Panic {
+    let terms: Buf<ast::BoundTerm> = Buf::new();
+    for &t in cx.types.terms.get(l.0) {
+        terms.push(match t {
+            BoundTerm::Named(l) => {
+                ast::BoundTerm::Named(text(cx, cx.prog.limits[usize::from(l.0)].core))
+            },
+            BoundTerm::Parts(names, ground, edges) => {
+                let names = match names {
+                    None => None,
+                    Some(Listed::Any) => Some(ast::BoundNames::Any),
+                    Some(Listed::Only(es)) => Some(ast::BoundNames::Only(effect_names(cx, es))),
+                    Some(Listed::Except(es)) => Some(ast::BoundNames::Except(effect_names(cx, es))),
+                };
+                ast::BoundTerm::Parts(names, ground, edges)
+            },
+        })
+    };
+    ast::BoundExpr { terms }
+}
+
+fn term(cx: &Cx, t: Term) -> ast::FactTerm with Alloc, Panic {
+    let consts: Buf<ast::FactConst> = Buf::new();
+    for a in cx.types.addends.get(t.consts) {
+        let name = text(cx, cx.prog.const_of(a.value).core);
+        consts.push(ast::FactConst { negative: a.negative, name })
+    };
+    ast::FactTerm {
+        path: texts(cx, cx.types.names.get(t.path)),
+        negative: t.negative,
+        offset: t.offset,
+        consts,
+    }
+}
+
+fn fact(cx: &Cx, f: Fact) -> ast::Require with Alloc, Panic {
+    ast::Require { lhs: term(cx, f.lhs), op: f.op, rhs: term(cx, f.rhs) }
+}
+
+fn ensures(cx: &Cx, fs: Span<Fact>) -> Buf<ast::Ensure> with Alloc, Panic {
+    let out: Buf<ast::Ensure> = Buf::new();
+    for &f in rows(&cx.prog.facts, fs) {
+        let guard = if let Some((d, v, binder)) = f.guard {
+            let variant = text(cx, cx.prog.variant(d, v).core);
+            Some(ast::PayloadGuard { variant, binder: text(cx, binder) })
+        } else {
+            None
+        };
+        out.push(ast::Ensure { guard, fact: fact(cx, f) })
+    };
+    out
+}
+
+pub fn params(cx: &Cx, ps: Span<Param>) -> Buf<ast::Param> with Alloc, Panic, Refuse {
+    let out: Buf<ast::Param> = Buf::new();
+    for &p in rows(&cx.prog.params, ps) { out.push(param(cx, p)) };
+    out
+}
+
+fn param(cx: &Cx, p: Param) -> ast::Param with Alloc, Panic, Refuse {
+    let held = match p.held {
+        Held::No => ast::Held::No,
+        Held::Task => ast::Held::Task,
+        Held::Group(g) => ast::Held::Group(text(cx, g)),
+    };
+    let of = ty(cx, p.ty);
+    ast::Param {
+        name: text(cx, p.name),
+        ty: of,
+        held,
+        keep: p.keep,
+        mutable: p.mutable,
+        out: p.out,
+    }
+}
+
+pub fn tys(cx: &Cx, l: List<TyId>) -> Buf<CoreTy> with Alloc, Panic, Refuse {
+    let out: Buf<CoreTy> = Buf::new();
+    for &t in cx.types.tys(l) { out.push(ty(cx, t)) };
+    out
+}
+
+fn len(cx: &Cx, n: Len) -> ast::Len with Alloc, Panic {
+    match n {
+        Len::Lit(n) => ast::Len::Lit(n),
+        Len::Const(c) => ast::Len::Const(text(cx, cx.prog.const_of(c).core)),
+    }
+}
+
+fn fn_ty(cx: &Cx, f: FnTyId) -> ast::FnTy with Alloc, Panic, Refuse {
+    let f = cx.types.fn_of(f);
+    ast::FnTy {
+        rparams: texts(cx, cx.types.names.get(f.regions)),
+        caps: fn_caps(cx, f.caps),
+        params: tys(cx, f.params),
+        ret: ty(cx, f.ret),
+        limit: if let Some(l) = f.limit { Some(limit(cx, l)) } else { None },
+        portable: f.portable,
+    }
+}
+
+fn origin(cx: &Cx, o: Origin) -> ast::OriginPath with Alloc, Panic {
+    let range = match o.range {
+        Range::Whole => None,
+        Range::At(t) => Some(ast::OriginRange::At(term(cx, t))),
+        Range::Span(lo, hi) => Some(ast::OriginRange::Span(term(cx, lo), term(cx, hi))),
+    };
+    ast::OriginPath { path: texts(cx, cx.types.names.get(o.path)), range }
+}
+
+pub fn ty(cx: &Cx, t: TyId) -> CoreTy with Alloc, Panic, Refuse {
+    match cx.types.get(t) {
+        Ty::Unit => CoreTy::Unit,
+        Ty::Int => CoreTy::Int,
+        Ty::Bool => CoreTy::Bool,
+        Ty::Char => CoreTy::Char,
+        Ty::Str => CoreTy::Str,
+        Ty::Never => CoreTy::Never,
+        Ty::Fixed(i) => CoreTy::Fixed(i),
+        Ty::Float(f) => CoreTy::Float(f),
+        Ty::Named(d, home, args) => {
+            let home = if let Some(r) = home { Some(region(cx, r)) } else { None };
+            CoreTy::Named(text(cx, cx.prog.data(d).core), home, tys(cx, args))
+        },
+        Ty::Boxed(r, u) => CoreTy::Boxed(region(cx, r), Box::new(ty(cx, u))),
+        Ty::Borrow(m, u, o) => {
+            let from = if o == NO_ORIGINS {
+                None
+            } else {
+                let out: Buf<ast::OriginPath> = Buf::new();
+                for &x in cx.types.origins_of(o) { out.push(origin(cx, x)) };
+                Some(out)
+            };
+            CoreTy::Borrow(m, Box::new(ty(cx, u)), from)
+        },
+        Ty::RRef(r, u) => CoreTy::RRef(region(cx, r), Box::new(ty(cx, u))),
+        Ty::Ptr(r, u) => CoreTy::Ptr(region(cx, r), Box::new(ty(cx, u))),
+        Ty::Mem(r) => CoreTy::Mem(region(cx, r)),
+        Ty::Slice(u) => CoreTy::Slice(Box::new(ty(cx, u))),
+        Ty::Gen(r, u) => CoreTy::Gen(region(cx, r), Box::new(ty(cx, u))),
+        Ty::Rc(c, r, u) => CoreTy::Rc(c, region(cx, r), Box::new(ty(cx, u))),
+        Ty::Cont(u, k) => CoreTy::Cont(Box::new(ty(cx, u)), k),
+        Ty::Queue(u, k) => CoreTy::Queue(Box::new(ty(cx, u)), k),
+        Ty::NewQueue => CoreTy::NewQueue,
+        Ty::Waker => CoreTy::Waker,
+        Ty::Fd => CoreTy::Fd,
+        Ty::Group => CoreTy::Group,
+        Ty::Atomic(u) => CoreTy::Atomic(Box::new(ty(cx, u))),
+        Ty::Mutex(u) => CoreTy::Mutex(Box::new(ty(cx, u))),
+        Ty::Slots(u, k) => CoreTy::Slots(Box::new(ty(cx, u)), k),
+        Ty::NewSlots => CoreTy::NewSlots,
+        Ty::Owner(c, ts) => CoreTy::Owner(c, None, tys(cx, ts)),
+        Ty::Fn(f) => CoreTy::Fn(Box::new(fn_ty(cx, f))),
+        Ty::Dyn(r, m, h, f) => CoreTy::Dyn(region(cx, r), m, h, Box::new(fn_ty(cx, f))),
+        Ty::Param(n) => CoreTy::Param(text(cx, n)),
+        Ty::Simd(n, l) => CoreTy::Simd(len(cx, n), l),
+        Ty::Mask(n, l) => CoreTy::Mask(len(cx, n), l),
+        Ty::Array(n, u) => CoreTy::Array(len(cx, n), Box::new(ty(cx, u))),
+        Ty::Var(_) => cx.later("a type that inference left open"),
+    }
+}

@@ -1,0 +1,510 @@
+// Which capability a perform or a call is given (docs/surface.md §7, §10): the innermost in scope
+// whose effect is, or includes, the one needed, whose arguments unify, and which serves the region
+// asked for; for a trait none in scope serves, the canonical impl's, installed around the
+// construct (`with canon`).
+//
+// An impl is found by unifying its `canon`'s arguments with those wanted, up to regions, which
+// also gives the trait's associated types. Asking whether one is there (`resolves`) follows the
+// impls' own bounds; using one does not, the program being accepted.
+use std::buf::{Buf};
+use ast::{RegionCap};
+use elab::core::{Cap, Node, NodeId, WithCanon};
+use elab::cx::{Bound, Cx};
+use elab::infer::{Lit};
+use elab::name::{ALLOC, FREE, Name, PANIC};
+use elab::place::{bind_types};
+use elab::prog::{Kin, Sort, TParam};
+use elab::rowtab::{Row, row_here, supplies};
+use elab::types::{Binds, CapParam, EffectId, NO_BOUND, NO_TYS, Region, Ty, TyId};
+use refuse::{Refuse};
+use table::{List, Span, rows};
+
+// A canonical installation a construct needs around it, the outermost first.
+pub struct Installed: forget copy {
+    name: Name,
+    effect: EffectId,
+    targs: List<TyId>,
+    caps: Span<Cap>,
+}
+
+// How many impls deep `resolves` follows their bounds; past it a bound is taken as holding.
+const DEPTH: u32 = 8;
+
+// Whether `e` serves a region: `Alloc` and `Free`.
+pub fn serves_region(cx: &Cx, e: EffectId) -> Bool with Panic {
+    e == cx.prelude_effect(ALLOC) || e == cx.prelude_effect(FREE)
+}
+
+// The capability in scope for `e<args>`, serving `region` when `e` serves one.
+pub fn find(cx: &mut Cx, e: EffectId, args: List<TyId>, region: Region) -> Option<Bound> with
+    Alloc,
+    Panic,
+{
+    let regional = serves_region(cx, e);
+    for i in (0..cx.here.caps.len()).iter().rev() {
+        let c = cx.here.caps[i];
+        if !cx.prog.includes(c.effect, e) { continue };
+        if let Some(o) = c.owner { if cx.here.moved.contains(&o) { continue } };
+        if regional && cx.infer.region(c.region ?? Region::Ambient) != region { continue };
+        if cx.infer.matches(&cx.types, args, c.args) { return Some(c) }
+    };
+    None
+}
+
+// The `Panic` in scope, if one is.
+pub fn panic_cap(cx: &mut Cx) -> Option<Cap> with Alloc, Panic {
+    let e = cx.prelude_effect(PANIC);
+    Some(find(cx, e, NO_TYS, Region::Ambient)?.cap)
+}
+
+// `find`, for a form that `weir check` accepted, so one is in scope.
+pub fn need(cx: &mut Cx, e: EffectId, args: List<TyId>, region: Region) -> Bound with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    if let Some(c) = find(cx, e, args, region) { return c };
+    let name = cx.prog.effect(e).name;
+    // An operand looked at apart is not told the region expected, which may be the one served.
+    if !cx.infer.on_trial() { cx.later_of("the capability of", name) };
+    let (cap, name) = (Cap::Name(name), Some(name));
+    Bound { cap, name, written: false, effect: e, args, region: None, owner: None, depth: 0 }
+}
+
+// How a perform names capability `c`.
+pub fn text(cx: &mut Cx, c: Cap) -> Name with Alloc, Panic {
+    match c {
+        Cap::Name(n) => n,
+        Cap::Region(r, k) => cx.names.suffixed(r, match k {
+            RegionCap::Alloc => ".alloc",
+            RegionCap::Free => ".free",
+        }),
+    }
+}
+
+// How many of `ps` are types.
+pub fn arity(cx: &Cx, ps: Span<TParam>) -> usize with Panic {
+    let n = 0;
+    for p in rows(&cx.prog.tparams, ps) { if let Sort::Type = p.sort { n += 1 } };
+    n
+}
+
+// `args` with the defaults of the parameters of `e` they leave out.
+pub fn filled(cx: &mut Cx, e: EffectId, args: List<TyId>) -> List<TyId> with Alloc, Panic {
+    let ps = cx.prog.effect(e).tparams;
+    let given = cx.types.tys(args).len();
+    if arity(cx, ps) <= given { return args };
+    let b = Binds::new();
+    let out: Buf<TyId> = Buf::from_slice(cx.types.tys(args));
+    let k = 0;
+    for i in 0..ps.count() {
+        let p = rows(&cx.prog.tparams, ps)[i];
+        let Sort::Type = p.sort else { continue };
+        if given <= k {
+            let Some(t) = p.default else { break };
+            out.push(cx.types.subst(t, &b))
+        };
+        b.types.push((p.name, out[k]));
+        k += 1
+    };
+    cx.types.list(&out)
+}
+
+// The arguments of trait `e` at `Self = this`, a variable for each other; a literal's type is its
+// default, a trait's `Self` being one type.
+pub fn at_self(cx: &mut Cx, e: EffectId, this: TyId) -> List<TyId> with Alloc, Panic {
+    let out: Buf<TyId> = Buf::new();
+    out.push(this);
+    for _ in 1..arity(cx, cx.prog.effect(e).tparams) { out.push(cx.fresh_ty()) };
+    cx.types.list(&out)
+}
+
+// Whether trait `e` has a capability at `Self = this`, in scope or canonical; inference is left as
+// it was.
+pub fn implements(cx: &mut Cx, e: EffectId, this: TyId) -> Bool with Alloc, Panic {
+    let s = cx.infer.trial();
+    let this = cx.infer.default_literal(&cx.types, this);
+    let want = at_self(cx, e, this);
+    let ok = resolves(cx, e, want, DEPTH);
+    cx.infer.undo(s);
+    ok
+}
+
+// Whether what trait `e` has at `Self = this` is what a type's being `copy` gives it, which no
+// `impl` writes: no capability in scope serves it.
+pub fn unwritten(cx: &mut Cx, e: EffectId, this: TyId) -> Bool with Alloc, Panic {
+    let Ty::Named(d, _, _) = cx.form_of(this) else { return false };
+    let c = cx.prog.data(d).cloned ?? return false;
+    if cx.prog.canon(c).effect != e { return false };
+    let s = cx.infer.trial();
+    let want = at_self(cx, e, this);
+    let scoped = find(cx, e, want, cx.ambient()).is_some();
+    cx.infer.undo(s);
+    !scoped
+}
+
+fn resolves(cx: &mut Cx, e: EffectId, want: List<TyId>, depth: u32) -> Bool with Alloc, Panic {
+    find(cx, e, want, cx.ambient()).is_some() || canonical(cx, e, want, Some(depth))
+}
+
+// Whether a canonical impl of trait `e` serves `want`, `Self` first, and unifies them with its
+// arguments; with `depth`, only one whose bounds resolve too. On `false` inference is as it was.
+pub fn canonical(cx: &mut Cx, e: EffectId, want: List<TyId>, depth: Option<u32>) -> Bool with
+    Alloc,
+    Panic,
+{
+    let this = cx.infer.shallow(&cx.types, cx.types.tys(want)[0]);
+    match cx.types.get(this) {
+        Ty::Param(p) => return bounded(cx, e, p, want),
+        Ty::Var(_) => return serves_literal(cx, e, this),
+        Ty::Never => return false,
+        _ => (),
+    };
+    let kin = cx.kin(e, this);
+    let next = cx.prog.kin_of(kin);
+    loop {
+        let Some(id) = next else {
+            // One for every type serves a struct too.
+            if kin.for_data.is_none() { return false };
+            kin.for_data = None;
+            next = cx.prog.kin_of(kin);
+            continue
+        };
+        let c = cx.prog.canon(id);
+        next = c.kin;
+        if kin.for_data.is_none() && !may_match(cx, this, cx.types.tys(c.args)[0]) { continue };
+        let s = cx.infer.trial();
+        let b = fresh(cx, c.tparams);
+        let got = cx.types.subst_all(c.args, &b);
+        if cx.infer.matches(&cx.types, want, got) {
+            determine(cx, c.tparams, &b);
+            if let Some(d) = depth {
+                if !bounds_hold(cx, c.tparams, &b, d) {
+                    cx.infer.undo(s);
+                    continue
+                }
+            };
+            cx.infer.keep(s);
+            return true
+        };
+        cx.infer.undo(s)
+    }
+}
+
+// Whether type `t` may be one an impl for `of`, no struct or enum, serves, by their outermost
+// forms alone.
+fn may_match(cx: &Cx, t: TyId, of: TyId) -> Bool with Panic {
+    cx.types.get(of) is Ty::Param(_) || !(cx.types.get(t) is Ty::Named(_, _, _))
+}
+
+// The parameters `ps` at variables.
+fn fresh(cx: &mut Cx, ps: Span<TParam>) -> Binds with Alloc, Panic {
+    let targs: Buf<TyId> = Buf::new();
+    for _ in 0..arity(cx, ps) { targs.push(cx.fresh_ty()) };
+    let targs = cx.types.list(&targs);
+    instance(cx, ps, targs)
+}
+
+// What a callee's parameters `ps` are at `targs`, its regions fresh and `_` the call's.
+pub fn instance(cx: &mut Cx, ps: Span<TParam>, targs: List<TyId>) -> Binds with Alloc, Panic {
+    let b = Binds::new();
+    bind_types(cx, &mut b, ps, targs);
+    let here = cx.ambient();
+    b.ambient = cx.infer.fresh_region(here);
+    b.regions.push((elab::name::CALLER, b.ambient));
+    for i in 0..ps.count() {
+        let p = rows(&cx.prog.tparams, ps)[i];
+        if let Sort::Region = p.sort { b.regions.push((p.name, cx.infer.fresh_region(here))) }
+    };
+    b
+}
+
+// Whether a bound of the item's parameter `p` gives trait `e`, whose arguments it then fixes; or
+// what a `comptime` binder's field reflects does.
+fn bounded(cx: &mut Cx, e: EffectId, p: Name, want: List<TyId>) -> Bool with Alloc, Panic {
+    let some = false;
+    for i in 0..cx.here.tparams.count() {
+        let q = rows(&cx.prog.tparams, cx.here.tparams)[i];
+        if q.name != p { continue };
+        for k in 0..q.canon.count() {
+            let c = rows(&cx.prog.canon_bounds, q.canon)[k];
+            if c.effect != e { continue };
+            some = true;
+            if fixes(cx, want, c.args) { return true }
+        }
+    };
+    if some { return true };
+    for &r in cx.here.reflected.iter().rev() {
+        if !r.field || r.name != p { continue };
+        let Some(ts) = r.traits else { return true };
+        return cx.types.effects.get(ts).contains(&e)
+    };
+    false
+}
+
+// Unifies a trait's arguments after `Self` in `want` with those a bound writes.
+pub fn fixes(cx: &mut Cx, want: List<TyId>, written: List<TyId>) -> Bool with Alloc, Panic {
+    let n = cx.types.tys(written).len();
+    let all = cx.types.tys(want);
+    let rest: Buf<TyId> = Buf::from_slice(&all[1..]);
+    if n < rest.len() { rest.truncate(n) };
+    let rest = cx.types.list(&rest);
+    cx.infer.matches(&cx.types, rest, written)
+}
+
+// Whether every integer type has its own impl of `e`, a trait of `Self` alone, and no capability
+// of it is in scope: the literal of type `t` then keeps its type open, whichever it settles to.
+pub fn serves_literal(cx: &Cx, e: EffectId, t: TyId) -> Bool with Panic {
+    match cx.infer.lit(&cx.types, t) {
+        Some(Lit::Int | Lit::Byte) => (),
+        _ => return false,
+    };
+    for c in &cx.here.caps { if cx.prog.includes(c.effect, e) { return false } };
+    let row = cx.prog.effect(e);
+    if arity(cx, row.tparams) != 1 { return false };
+    let Some(tr) = row.of_trait else { return false };
+    if tr.row.is_some() { return false };
+    let ints = 0;
+    let next = cx.prog.kin_of(Kin { of: e, for_data: None });
+    while let Some(id) = next {
+        let c = cx.prog.canon(id);
+        next = c.kin;
+        if arity(cx, c.tparams) != 0 { continue };
+        match cx.types.get(cx.types.tys(c.args)[0]) {
+            Ty::Int | Ty::Fixed(_) => ints += 1,
+            _ => (),
+        }
+    };
+    ints == INTEGERS
+}
+
+// `Int` and the fixed widths, signed and not.
+const INTEGERS: Int = 11;
+
+// Whether each bound of `ps`, instantiated `b`, whose type is known resolves, `depth` deep.
+fn bounds_hold(cx: &mut Cx, ps: Span<TParam>, b: &Binds, depth: u32) -> Bool with Alloc, Panic {
+    if depth == 0 { return true };
+    for i in 0..ps.count() {
+        let p = rows(&cx.prog.tparams, ps)[i];
+        for k in 0..p.canon.count() {
+            let c = rows(&cx.prog.canon_bounds, p.canon)[k];
+            let Some(want) = wanted(cx, p.name, c.effect, c.args, b) else { continue };
+            if !resolves(cx, c.effect, want, depth - 1) { return false }
+        }
+    };
+    true
+}
+
+// The arguments bound `e<args>` of parameter `p` asks for at `b`; none while `p` is open.
+fn wanted(cx: &mut Cx, p: Name, e: EffectId, args: List<TyId>, b: &Binds) -> Option<List<TyId>> with
+    Alloc,
+    Panic,
+{
+    let t = cx.types.of(Ty::Param(p));
+    let t = cx.types.subst(t, b);
+    let t = cx.infer.shallow(&cx.types, t);
+    if let Ty::Var(_) = cx.types.get(t) { return None };
+    let out: Buf<TyId> = Buf::new();
+    out.push(t);
+    let args = cx.types.subst_all(args, b);
+    out.extend_from_slice(cx.types.tys(args));
+    let out = cx.types.list(&out);
+    Some(filled(cx, e, out))
+}
+
+// Solves what the bounds of `ps` determine at `b`: an `I: Iterator<Item = T>` whose `I` is known
+// gives `T`, which may give another bound its type; until none does.
+pub fn determine(cx: &mut Cx, ps: Span<TParam>, b: &Binds) with Alloc, Panic {
+    let left: Buf<(Name, EffectId, List<TyId>)> = Buf::new();
+    for i in 0..ps.count() {
+        let p = rows(&cx.prog.tparams, ps)[i];
+        for c in rows(&cx.prog.canon_bounds, p.canon) { left.push((p.name, c.effect, c.args)) }
+    };
+    let before = left.len() + 1;
+    while left.len() < before {
+        before = left.len();
+        let open: Buf<(Name, EffectId, List<TyId>)> = Buf::new();
+        for &(p, e, args) in &left {
+            let Some(want) = wanted(cx, p, e, args, b) else {
+                open.push((p, e, args));
+                continue
+            };
+            if find(cx, e, want, cx.ambient()).is_none() {
+                canonical(cx, e, want, None);
+            }
+        };
+        left = open
+    }
+}
+
+// The region a value of type `t` lives in, where its type names one.
+fn home(cx: &Cx, t: TyId) -> Option<Region> with Panic {
+    let r = match cx.form_of(t) {
+        Ty::Named(_, r, _) => r?,
+        Ty::Boxed(r, _) | Ty::Rc(_, r, _) | Ty::Dyn(r, _, _, _) => r,
+        _ => return None,
+    };
+    match cx.infer.region(r) {
+        Region::Ambient | Region::Var(_) => None,
+        r => Some(r),
+    }
+}
+
+// The arguments `args` of `e`, each open literal's type at its default but a `Self` that any integer
+// type serves as.
+fn defaulted(cx: &mut Cx, e: EffectId, args: List<TyId>) -> List<TyId> with Alloc, Panic {
+    let out: Buf<TyId> = Buf::new();
+    for i in 0..cx.types.tys(args).len() {
+        let t = cx.types.tys(args)[i];
+        let keep = i == 0 && serves_literal(cx, e, t);
+        out.push(if keep { t } else { cx.infer.default_literal(&cx.types, t) })
+    };
+    cx.types.list(&out)
+}
+
+// The capability of trait `e` at `want`: one in scope, else its canonical impl's, which is added to
+// `installed` with the capabilities its row takes.
+pub fn of_trait(
+    cx: &mut Cx,
+    e: EffectId,
+    want: List<TyId>,
+    installed: &mut Buf<Installed>,
+) -> Cap with Alloc, Panic, Refuse {
+    if let Some(c) = find(cx, e, want, cx.ambient()) { return c.cap };
+    let this = cx.types.tys(want)[0];
+    let want = defaulted(cx, e, want);
+    if !canonical(cx, e, want, None) { cx.later_of("the impl of", cx.prog.effect(e).name) };
+    let tr = cx.prog.effect(e).of_trait.expect("a canonical impl is a trait's");
+    // The row serves the region the value is in (docs/core.md R-Canon clause 8).
+    let at = home(cx, this) ?? cx.ambient();
+    let row: Buf<EffectId> = if tr.row.is_some() {
+        let r = row_at(cx, e, this);
+        supplies(cx, e, r)
+    } else {
+        Buf::from_slice(cx.types.effects.get(tr.effects))
+    };
+    let caps: Buf<Cap> = Buf::new();
+    for &e in &row {
+        let args = filled(cx, e, NO_TYS);
+        caps.push(need(cx, e, args, at).cap)
+    };
+    let caps = cx.cap_list(&caps);
+    let name = cx.handler_name();
+    installed.push(Installed { name, effect: e, targs: want, caps });
+    Cap::Name(name)
+}
+
+// The row type `t` has as an implementer of `e`.
+fn row_at(cx: &mut Cx, e: EffectId, t: TyId) -> Row with Alloc, Panic, Refuse {
+    let t = cx.infer.settle(&mut cx.types, t);
+    match row_here(cx, e, t) {
+        Some(r) => r,
+        None => cx.later_of("the row of a type as", cx.prog.effect(e).name),
+    }
+}
+
+// `n` inside its canonical installations.
+pub fn wrapped(cx: &mut Cx, n: NodeId, installed: &Buf<Installed>) -> NodeId with Alloc, Panic {
+    let n = n;
+    for &c in installed.iter().rev() {
+        let ty = cx.ty(n);
+        let body = cx.block_from(cx.here.stmts.len(), Some(n));
+        let form = WithCanon { cap: c.name, effect: c.effect, targs: c.targs, caps: c.caps, body };
+        n = cx.mk(Node::WithCanon(form), ty)
+    };
+    n
+}
+
+// The capabilities a callee's row takes at `b`: from the scope, or canonical impls'.
+pub fn supplied(
+    cx: &mut Cx,
+    ps: List<CapParam>,
+    b: &Binds,
+    installed: &mut Buf<Installed>,
+) -> Buf<Cap> with Alloc, Panic, Refuse {
+    let n = cx.types.caps.get(ps).len();
+    // A trait's whose `Self` another capability determines comes after it.
+    let late: Buf<usize> = Buf::new();
+    let found: Buf<(usize, Cap)> = Buf::new();
+    for i in 0..n {
+        let p = cx.types.caps.get(ps)[i];
+        if opens(cx, p, b) { late.push(i) } else { given(cx, p, i, b, installed, &mut found) }
+    };
+    for &i in &late {
+        let p = cx.types.caps.get(ps)[i];
+        given(cx, p, i, b, installed, &mut found)
+    };
+    let out: Buf<Cap> = Buf::new();
+    for i in 0..n { for &(k, c) in &found { if k == i { out.push(c) } } };
+    out
+}
+
+// Adds to `found` what the `i`th parameter of a row takes: a capability, or for a row the callee is
+// generic in, one for each effect of the row its argument has.
+fn given(
+    cx: &mut Cx,
+    p: CapParam,
+    i: usize,
+    b: &Binds,
+    installed: &mut Buf<Installed>,
+    found: &mut Buf<(usize, Cap)>,
+) with Alloc, Panic, Refuse {
+    let Some(s) = cx.rowful.slot(p.effect) else {
+        return found.push((i, one(cx, p, b, installed)))
+    };
+    let t = cx.types.of(Ty::Param(s.param));
+    let t = cx.types.subst(t, b);
+    let r = row_at(cx, s.of, t);
+    for k in 0..cx.types.effects.get(r.0).len() {
+        let q = CapParam {
+            name: p.name,
+            effect: cx.types.effects.get(r.0)[k],
+            args: NO_TYS,
+            region: None,
+            bound: NO_BOUND,
+            reserve: false,
+        };
+        found.push((i, one(cx, q, b, installed)))
+    }
+}
+
+fn is_trait(cx: &Cx, e: EffectId) -> Bool with Panic {
+    let r = cx.prog.effect(e);
+    r.of_trait.is_some()
+}
+
+fn opens(cx: &mut Cx, p: CapParam, b: &Binds) -> Bool with Alloc, Panic {
+    if !is_trait(cx, p.effect) { return false };
+    let t = cx.types.subst(cx.types.tys(p.args)[0], b);
+    if let Ty::Var(_) = cx.form_of(t) { cx.infer.lit(&cx.types, t).is_none() } else { false }
+}
+
+fn one(cx: &mut Cx, p: CapParam, b: &Binds, installed: &mut Buf<Installed>) -> Cap with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let args = cx.types.subst_all(p.args, b);
+    let args = filled(cx, p.effect, args);
+    let args = defaulted(cx, p.effect, args);
+    if is_trait(cx, p.effect) { return of_trait(cx, p.effect, args, installed) };
+    // One tied to a region already is chosen by it; else the innermost ambient one is.
+    let slot = match p.region ?? Region::Ambient {
+        Region::Named(n) => named(b, n),
+        r => r,
+    };
+    let at = match cx.infer.region(slot) {
+        Region::Ambient | Region::Var(_) => cx.ambient(),
+        r => r,
+    };
+    let c = need(cx, p.effect, args, at);
+    if let Some(r) = c.region {
+        cx.infer.unify_region(if let Region::Ambient = slot { b.ambient } else { slot }, r);
+    };
+    c.cap
+}
+
+fn named(b: &Binds, n: Name) -> Region {
+    for &(m, r) in &b.regions { if m == n { return r } };
+    Region::Named(n)
+}

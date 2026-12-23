@@ -1,0 +1,363 @@
+// Values built (docs/surface.md §5, §11): structs, variants, tuples, ranges and `new`.
+use std::buf::{Buf};
+use elab::call::{weaken};
+use elab::core::{Call, Callee, Cap, Init, New, NewInit, Node, NodeId, Waiting};
+use elab::cx::{Bound, Cx, Pending};
+use elab::hir;
+use elab::hir::{ExprId};
+use elab::lower::{expr, wanted_form};
+use elab::name::{ALLOC, NONE, Name, SELF_TY, tuple_core};
+use elab::place::{constant, member, own, own_variant};
+use elab::prog::{Item};
+use elab::scope::{Resolved};
+use elab::types::{DataId, EffectId, NO_TYS, Region, Ty, TyId};
+use elab::view::{std_call};
+use refuse::{Refuse};
+use table::{List, Span, put, rows};
+
+// A struct or an enum at a literal: its type arguments and its home.
+struct Made: forget copy {
+    targs: List<TyId>,
+    home: Option<Region>,
+    ty: TyId,
+}
+
+// The instance of `d` at written type arguments or variables, unified with the type expected.
+// `placed`: the region of the allocation it is built in.
+fn instance(
+    cx: &mut Cx,
+    d: DataId,
+    ts: Option<Span<hir::TypeId>>,
+    placed: Option<Region>,
+    want: Option<TyId>,
+) -> Made with Alloc, Panic, Refuse {
+    let r = cx.prog.data(d);
+    let targs = elab::call::targs(cx, r.tparams, 0, ts);
+    let home = if r.homed {
+        let here = cx.ambient();
+        Some(placed ?? cx.infer.fresh_region(here))
+    } else {
+        None
+    };
+    let ty = cx.types.of(Ty::Named(d, home, targs));
+    if let Some(w) = want {
+        cx.unify(w, ty);
+    };
+    Made { targs, home, ty }
+}
+
+// Variant `i` of `d`; `args` is none where it is written without parentheses.
+pub fn variant(
+    cx: &mut Cx,
+    d: DataId,
+    i: u32,
+    ts: Option<Span<hir::TypeId>>,
+    args: Option<Span<ExprId>>,
+    want: Option<TyId>,
+) -> NodeId with Alloc, Panic, Refuse {
+    let m = instance(cx, d, ts, None, want);
+    if args.is_none() && cx.types.tys(m.targs).is_empty() {
+        return cx.mk(Node::Variant(d, i), m.ty)
+    };
+    let args = payload(cx, d, i, m, args ?? Span::none());
+    let callee = Callee::Variant(d, i);
+    cx.mk(Node::Call(Call { callee, targs: m.targs, caps: Span::none(), args }), m.ty)
+}
+
+fn payload(cx: &mut Cx, d: DataId, i: u32, m: Made, args: Span<ExprId>) -> Span<NodeId> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let fields = cx.prog.variant(d, i).fields;
+    let given: Buf<NodeId> = Buf::new();
+    for k in 0..args.count() {
+        let t = cx.types.tys(fields)[k];
+        let t = member(cx, d, m.home, m.targs, t);
+        let n = expr(cx, cx.hir.nth(args, k), Some(t));
+        cx.unify(t, cx.ty(n));
+        given.push(n)
+    };
+    cx.list(&given)
+}
+
+// `S { f: e, … }`.
+pub fn fields(cx: &mut Cx, s: hir::StructLit, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    placed(cx, s, None, want)
+}
+
+// `S { f: e, … }` in region `r`.
+pub fn placed(cx: &mut Cx, s: hir::StructLit, r: Option<Region>, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let d = named(cx, s.path);
+    let m = instance(cx, d, s.targs, r, want);
+    let inits = named_fields(cx, d, m, s.fields);
+    cx.mk(Node::Struct(d, m.targs, inits), m.ty)
+}
+
+fn named(cx: &mut Cx, p: hir::Path) -> DataId with Alloc, Panic, Refuse {
+    let (last, alone) = cx.hir.last(p);
+    if alone && last == SELF_TY { return own(cx) };
+    let Some(Resolved::Item(Item::Data(d))) = cx.resolve(p) else {
+        cx.later("a literal of this path")
+    };
+    d
+}
+
+fn named_fields(cx: &mut Cx, d: DataId, m: Made, fs: Span<hir::Init>) -> Span<Init> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let out: Buf<Init> = Buf::new();
+    for k in 0..fs.count() {
+        let f = rows(&cx.hir.inits, fs)[k];
+        let p = cx.prog.field_named(d, f.name).expect("the struct has the field").param;
+        out.push(init(cx, d, m, p.name, p.ty, f.value))
+    };
+    defaulted(cx, d, &mut out)
+}
+
+// `N(e, …)`: a struct whose fields are its positions'.
+pub fn positional(
+    cx: &mut Cx,
+    d: DataId,
+    ts: Option<Span<hir::TypeId>>,
+    args: Span<ExprId>,
+    want: Option<TyId>,
+) -> NodeId with Alloc, Panic, Refuse {
+    let m = instance(cx, d, ts, None, want);
+    let out: Buf<Init> = Buf::new();
+    let fs = cx.prog.fields_of(d);
+    for k in 0..args.count() {
+        let p = rows(&cx.prog.fields, fs)[k].param;
+        out.push(init(cx, d, m, p.name, p.ty, cx.hir.nth(args, k)))
+    };
+    let inits = defaulted(cx, d, &mut out);
+    cx.mk(Node::Struct(d, m.targs, inits), m.ty)
+}
+
+fn init(cx: &mut Cx, d: DataId, m: Made, name: Name, declared: TyId, e: ExprId) -> Init with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let t = member(cx, d, m.home, m.targs, declared);
+    let before = cx.before();
+    let n = expr(cx, e, Some(t));
+    let n = weaken(cx, declared, cx.prog.data(d).tparams, before, n);
+    cx.unify(t, cx.ty(n));
+    // The owner a struct holds serves its home: a new one is bound first, so that the home is a
+    // region with a name.
+    if let (Ty::Owner(_, _), Some(home)) = (cx.types.get(declared), m.home) {
+        n = cx.hoist(before, n);
+        if let Node::Var(x) = cx.core.get(n) {
+            cx.infer.unify_region(home, Region::Named(x));
+        }
+    };
+    Init { name, value: n }
+}
+
+// A literal's fields: those given, then the default of each it does not give.
+fn defaulted(cx: &mut Cx, d: DataId, given: &mut Buf<Init>) -> Span<Init> with Alloc, Panic {
+    let fs = cx.prog.fields_of(d);
+    let written = given.len();
+    for k in 0..fs.count() {
+        let f = rows(&cx.prog.fields, fs)[k];
+        let Some(c) = f.default else { continue };
+        let there = false;
+        for g in &given[..written] { if g.name == f.param.name { there = true } };
+        if !there {
+            let value = constant(cx, c, None);
+            given.push(Init { name: f.param.name, value })
+        }
+    };
+    put(&mut cx.core.inits, &given[..])
+}
+
+// `(a, b)`: `std::tuple`'s struct of its arity.
+pub fn tuple(cx: &mut Cx, es: Span<ExprId>, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let Some(Item::Data(d)) = cx.prog.item(tuple_core(es.len)) else { cx.later("a tuple") };
+    positional(cx, d, None, es, want)
+}
+
+// `lo..hi` as a value.
+pub fn range(cx: &mut Cx, r: hir::RangeExpr, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let name = if r.inclusive { "range_inclusive__std__iter" } else { "range__std__iter" };
+    let e = std_call(cx, name, &[r.lo, r.hi]);
+    expr(cx, e, want)
+}
+
+// The `Alloc` an allocation takes and the region it serves; `waits`: the region is one the
+// value's flow fixes, and the `Alloc` is picked then.
+pub struct Serving: forget copy {
+    pub cap: Cap,
+    pub region: Region,
+    waits: Bool,
+}
+
+// The region `c`, an `Alloc` written at a call, serves.
+pub fn served(cx: &Cx, c: Cap) -> Region with Panic {
+    match c {
+        Cap::Region(r, _) => Region::Named(r),
+        Cap::Name(_) => {
+            let b = cx.here.caps.iter().rev().find(|b| b.cap == c);
+            b.and_then(|b| b.region) ?? cx.ambient()
+        },
+    }
+}
+
+// The `Alloc` a box takes: the one written, else the one serving the region expected, else the
+// ambient region's; with none of these it waits.
+pub fn serving(cx: &mut Cx, written: Option<hir::Cap>, want: Option<Region>) -> Serving with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    if let Some(c) = written {
+        let cap = cx.cap_given(c);
+        return Serving { cap, region: served(cx, cap), waits: false }
+    };
+    let alloc = cx.prelude_effect(ALLOC);
+    let want = if let Some(r) = want { Some(cx.infer.region(r)) } else { None };
+    let open = want is None | Some(Region::Var(_));
+    let here = cx.ambient();
+    let region = if open { here } else { want ?? here };
+    if let Some(cap) = serves(cx, alloc, region) { return Serving { cap, region, waits: false } };
+    if !open { cx.later("an allocation in a region no `Alloc` serves") };
+    let region = want ?? cx.infer.fresh_region(here);
+    Serving { cap: Cap::Name(NONE), region, waits: true }
+}
+
+// The innermost `Alloc` in scope that serves `r`.
+pub fn serves(cx: &Cx, alloc: EffectId, r: Region) -> Option<Cap> {
+    innermost(cx, |c| c.effect == alloc && c.region == Some(r))
+}
+
+// The innermost capability in scope that `fits` and whose handler has not moved.
+pub fn innermost(cx: &Cx, fits: fn(&Bound) -> Bool) -> Option<Cap> {
+    for c in cx.here.caps.iter().rev() { if fits(c) && is_live(cx, c) { return Some(c.cap) } };
+    None
+}
+
+fn is_live(cx: &Cx, c: &Bound) -> Bool {
+    let Some(o) = c.owner else { return true };
+    !cx.here.moved.contains(&o)
+}
+
+// Allocation `form` of type `ty`, which takes `s`: made now, or once its region is known.
+pub fn allocate(cx: &mut Cx, s: Serving, form: Node, ty: TyId) -> NodeId with Alloc, Panic {
+    if !s.waits { return cx.mk(form, ty) };
+    let alloc = cx.prelude_effect(ALLOC);
+    let from = cx.here.serving.len();
+    let i = cx.here.caps.len();
+    while 0 < i {
+        i -= 1;
+        let c = cx.here.caps[i];
+        if c.effect == alloc && is_live(cx, &c) {
+            if let Some(r) = c.region { cx.here.serving.push((r, c.cap)) }
+        }
+    };
+    let row = u32::try_from(cx.here.pending.len()).expect("a body has fewer than 2^32 boxes");
+    let to = cx.here.serving.len();
+    cx.here.pending.push(Pending { form, region: s.region, from, to });
+    cx.mk(Node::Waits(Waiting::Alloc(row)), ty)
+}
+
+// What an allocation that waited is, its region settled.
+pub fn allocated(cx: &Cx, row: u32) -> Node with Panic, Refuse {
+    let p = cx.here.pending[usize::from(row)];
+    let region = cx.infer.settled_region(p.region);
+    for i in p.from..p.to {
+        let (r, cap) = cx.here.serving[i];
+        if r != region { continue };
+        return match p.form {
+            Node::New(n) => Node::New(New { cap, targs: n.targs, init: n.init }),
+            Node::Dyn(_, m, holds, c) => Node::Dyn(cap, m, holds, c),
+            n => n,
+        }
+    };
+    cx.later("an allocation in a region no `Alloc` serves")
+}
+
+// What a box is expected to hold, and its region.
+fn expected_box(cx: &Cx, want: Option<TyId>) -> (Option<TyId>, Option<Region>) with Panic {
+    match wanted_form(cx, want) {
+        Some(Ty::Boxed(r, t)) => (Some(t), Some(r)),
+        _ => (None, None),
+    }
+}
+
+// `new S { … }`, `new V(…)`.
+pub fn new(cx: &mut Cx, n: hir::NewExpr, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+    let (held, r) = expected_box(cx, want);
+    let s = serving(cx, n.cap, r);
+    let (m, init) = match n.init {
+        hir::New::Fields(fs) => {
+            let d = named(cx, n.path);
+            let m = instance(cx, d, n.targs, Some(s.region), held);
+            let fs = named_fields(cx, d, m, fs);
+            (m, NewInit::Struct(d, fs))
+        },
+        hir::New::Args(args) => {
+            let (d, i) = variant_named(cx, n.path);
+            let m = instance(cx, d, n.targs, Some(s.region), held);
+            let args = payload(cx, d, i, m, args);
+            (m, NewInit::Variant(d, i, Some(args)))
+        },
+        hir::New::Bare => {
+            let (d, i) = variant_named(cx, n.path);
+            let m = instance(cx, d, n.targs, Some(s.region), held);
+            // Written with parentheses where it takes type arguments, as outside a `new`.
+            let args = if cx.types.tys(m.targs).is_empty() { None } else { Some(Span::none()) };
+            (m, NewInit::Variant(d, i, args))
+        },
+    };
+    let form = Node::New(New { cap: s.cap, targs: m.targs, init });
+    boxed(cx, s, form, m.ty, want)
+}
+
+fn variant_named(cx: &mut Cx, p: hir::Path) -> (DataId, u32) with Alloc, Panic, Refuse {
+    if let Some(v) = own_variant(cx, p) { return v };
+    let Some(Resolved::Item(Item::Variant(d, i))) = cx.resolve(p) else {
+        cx.later("a `new` of this path")
+    };
+    (d, i)
+}
+
+// `Box::new(e)`.
+pub fn box_new(cx: &mut Cx, cap: Option<hir::Cap>, e: ExprId, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let (held, r) = expected_box(cx, want);
+    let s = serving(cx, cap, r);
+    let n = expr(cx, e, held);
+    let form = Node::New(New { cap: s.cap, targs: NO_TYS, init: NewInit::Value(n) });
+    boxed(cx, s, form, cx.ty(n), want)
+}
+
+fn boxed(cx: &mut Cx, s: Serving, form: Node, held: TyId, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+{
+    let ty = cx.types.of(Ty::Boxed(s.region, held));
+    let n = allocate(cx, s, form, ty);
+    cx.expect(want, n)
+}

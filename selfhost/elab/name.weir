@@ -1,0 +1,458 @@
+// The elaborator's text: every identifier and literal once, a number each. Core W names are made
+// here too (`Buf__std__buf`), so an item, a local or a capability is compared, hashed and kept as
+// four bytes from the reader to the printer.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::map::{HashMap};
+use std::string::{String};
+use builtin;
+use builtin::{Op};
+use table::{List, Lists};
+
+// A text, by its number: the empty one is `NONE`.
+pub struct Name(pub u32): forget copy;
+
+impl Eq for Name = DeriveEq;
+impl Hash for Name = DeriveHash;
+
+pub const NONE: Name = Name(0);
+
+// Where what each name binds is, by its place in the caller's list: the innermost of several. A
+// scope that ends unbinds its names, the last bound first.
+pub struct Innermost {
+    at: HashMap<Name, u32>,
+}
+
+impl Innermost {
+    pub fn new() -> Innermost with Alloc {
+        Innermost { at: HashMap::new() }
+    }
+
+    // `n` binds what is at `i`; the place it hides, which `unbind` takes back.
+    pub fn bind(&mut self, n: Name, i: usize) -> Option<u32> with Alloc, Panic {
+        self.at.insert(n, u32::try_from(i).expect("fewer than 2^32 in scope"))
+    }
+
+    pub fn unbind(&mut self, n: Name, hidden: Option<u32>) with Free {
+        match hidden {
+            Some(i) => if let Some(at) = self.at.get_mut(&n) { *at = i },
+            None => {
+                self.at.remove(&n);
+            },
+        }
+    }
+
+    pub fn get(&self, n: Name) -> Option<usize> {
+        Some(usize::from(*self.at.get(&n)?))
+    }
+}
+
+// The names the elaborator itself writes or looks for, each the `Name` after the one before it.
+const KNOWN: [Str; 99] = [
+    "self",
+    "Self",
+    "_",
+    "main",
+    "std",
+    "result",
+    "len",
+    "true",
+    "false",
+    "heap",
+    "home",
+    "caller",
+    "ct",
+    "captures",
+    "__self",
+    "Self_",
+    "Int",
+    "char",
+    "Unit",
+    "u8",
+    "usize",
+    "f32",
+    "f64",
+    "Arena",
+    "Tracked",
+    "Pool",
+    "Box",
+    "Ref",
+    "Gen",
+    "Ptr",
+    "Mem",
+    "Rc",
+    "Arc",
+    "Atomic",
+    "Mutex",
+    "Group",
+    "Cont",
+    "Queue",
+    "Simd",
+    "Mask",
+    "Option",
+    "Some",
+    "None",
+    "Result",
+    "Ok",
+    "Err",
+    "Layout",
+    "Ordering",
+    "Alloc",
+    "Free",
+    "Panic",
+    "panic",
+    "Throw",
+    "throw",
+    "exit",
+    "Lock",
+    "with_lock",
+    "event",
+    "abort",
+    "type_name",
+    "BITS",
+    "MIN",
+    "MAX",
+    "call",
+    "expect",
+    "unwrap",
+    "iter",
+    "as_bytes",
+    "as_mut_slice",
+    "chunks_exact",
+    "name",
+    "Buf__std__buf",
+    "Buf__std__buf__as_slice",
+    "Buf__std__buf__as_mut_slice",
+    "String__std__string",
+    "Clone__std__clone",
+    "CopyClone__std__clone",
+    "Eq__std__cmp",
+    "eq",
+    "Ord__std__cmp",
+    "cmp",
+    "Order__std__cmp",
+    "std__iter",
+    "Iterator__std__iter",
+    "effect",
+    "forward",
+    "Tuple2__std__tuple",
+    "Tuple3__std__tuple",
+    "Tuple4__std__tuple",
+    "Tuple5__std__tuple",
+    "Tuple6__std__tuple",
+    "Fn0",
+    "Fn1",
+    "Fn2",
+    "Fn3",
+    "Fn0__std__fun",
+    "Fn1__std__fun",
+    "Fn2__std__fun",
+    "Fn3__std__fun",
+];
+
+// The name of `text`, one of `KNOWN`: any other stops the build.
+const fn known(text: Str) -> Name with Panic {
+    for k in &KNOWN, i in 1u32.. { if *k == text { return Name(i) } };
+    Panic.panic(text)
+}
+
+// Each is in `KNOWN` once, so `Names::new` gives it the number it has here.
+const _: Unit = once();
+
+fn once() with Panic {
+    for k in &KNOWN, i in 1u32.. { if known(*k) != Name(i) { Panic.panic(*k) } }
+}
+
+// What a program writes with a meaning of its own.
+pub const SELF: Name = known("self");
+pub const SELF_TY: Name = known("Self");
+pub const WILD: Name = known("_");
+pub const MAIN: Name = known("main");
+pub const STD: Name = known("std");
+pub const RESULT_PLACE: Name = known("result");
+pub const LEN: Name = known("len");
+pub const TRUE: Name = known("true");
+pub const FALSE: Name = known("false");
+pub const HEAP: Name = known("heap");
+pub const HOME: Name = known("home");
+pub const CALLER: Name = known("caller");
+pub const CT: Name = known("ct");
+pub const CAPTURES: Name = known("captures");
+
+// A receiver in Core W, and a trait's receiver type.
+pub const SELF_PARAM: Name = known("__self");
+pub const SELF_PARAM_TY: Name = known("Self_");
+
+// The built-in types, and the prelude's.
+pub const INT: Name = known("Int");
+pub const CHAR: Name = known("char");
+pub const UNIT: Name = known("Unit");
+pub const U8: Name = known("u8");
+pub const USIZE: Name = known("usize");
+pub const F32: Name = known("f32");
+pub const F64: Name = known("f64");
+pub const ARENA: Name = known("Arena");
+pub const TRACKED: Name = known("Tracked");
+pub const POOL: Name = known("Pool");
+pub const BOX: Name = known("Box");
+pub const REF: Name = known("Ref");
+pub const GEN: Name = known("Gen");
+pub const PTR: Name = known("Ptr");
+pub const MEM: Name = known("Mem");
+pub const RC: Name = known("Rc");
+pub const ARC: Name = known("Arc");
+pub const ATOMIC: Name = known("Atomic");
+pub const MUTEX: Name = known("Mutex");
+pub const GROUP: Name = known("Group");
+pub const CONT: Name = known("Cont");
+pub const QUEUE: Name = known("Queue");
+pub const SIMD: Name = known("Simd");
+pub const MASK: Name = known("Mask");
+pub const OPTION: Name = known("Option");
+pub const SOME: Name = known("Some");
+pub const NONE_VARIANT: Name = known("None");
+pub const RESULT: Name = known("Result");
+pub const OK: Name = known("Ok");
+pub const ERR: Name = known("Err");
+pub const LAYOUT: Name = known("Layout");
+pub const ORDERING: Name = known("Ordering");
+
+// The prelude's effects, and the ops lowering performs.
+pub const ALLOC: Name = known("Alloc");
+pub const FREE: Name = known("Free");
+pub const PANIC: Name = known("Panic");
+pub const PANIC_OP: Name = known("panic");
+pub const THROW: Name = known("Throw");
+pub const THROW_OP: Name = known("throw");
+pub const EXIT_OP: Name = known("exit");
+pub const LOCK: Name = known("Lock");
+pub const WITH_LOCK: Name = known("with_lock");
+
+// The built-in functions, consts and methods.
+pub const EVENT: Name = known("event");
+pub const ABORT: Name = known("abort");
+pub const TYPE_NAME: Name = known("type_name");
+pub const BITS: Name = known("BITS");
+pub const MIN: Name = known("MIN");
+pub const MAX: Name = known("MAX");
+pub const CALL: Name = known("call");
+pub const EXPECT: Name = known("expect");
+pub const UNWRAP: Name = known("unwrap");
+pub const ITER: Name = known("iter");
+pub const AS_BYTES: Name = known("as_bytes");
+pub const AS_MUT_SLICE: Name = known("as_mut_slice");
+pub const CHUNKS_EXACT: Name = known("chunks_exact");
+// `b.name`, `b` a `comptime` binder.
+pub const NAME: Name = known("name");
+
+// Items of std by their Core W names, and the ops lowering calls on them.
+pub const BUF: Name = known("Buf__std__buf");
+pub const BUF_AS_SLICE: Name = known("Buf__std__buf__as_slice");
+pub const BUF_AS_MUT_SLICE: Name = known("Buf__std__buf__as_mut_slice");
+pub const STRING: Name = known("String__std__string");
+pub const CLONE: Name = known("Clone__std__clone");
+pub const COPY_CLONE: Name = known("CopyClone__std__clone");
+pub const EQ: Name = known("Eq__std__cmp");
+pub const EQ_OP: Name = known("eq");
+pub const ORD: Name = known("Ord__std__cmp");
+pub const CMP: Name = known("cmp");
+pub const ORDER: Name = known("Order__std__cmp");
+pub const STD_ITER: Name = known("std__iter");
+pub const ITERATOR: Name = known("Iterator__std__iter");
+pub const EFFECT: Name = known("effect");
+pub const FORWARD: Name = known("forward");
+
+const TUPLES: [Name; 5] = [
+    known("Tuple2__std__tuple"),
+    known("Tuple3__std__tuple"),
+    known("Tuple4__std__tuple"),
+    known("Tuple5__std__tuple"),
+    known("Tuple6__std__tuple"),
+];
+
+// The struct a tuple of `n` parts is.
+pub fn tuple_core(n: u32) -> Name with Panic {
+    TUPLES[usize::from(n) - 2]
+}
+
+// The traits of a closure of no argument to three, by the names a program writes and by Core W's.
+pub const FNS: [Name; 4] = [known("Fn0"), known("Fn1"), known("Fn2"), known("Fn3")];
+pub const FN_CORES: [Name; 4] = [
+    known("Fn0__std__fun"),
+    known("Fn1__std__fun"),
+    known("Fn2__std__fun"),
+    known("Fn3__std__fun"),
+];
+
+impl Eq for Fresh = DeriveEq;
+
+// What a generated name is for: `Fresh::Borrow` numbers `__b1`, `__b2`, … in each item.
+// `Names::made_as` answers it, so no name's text is read to learn what made it.
+pub enum Fresh: forget copy {
+    // A borrowed temporary.
+    Borrow,
+    // A position a compiled `match` holds.
+    Place,
+    // A handler or canonical installation's capability.
+    Handler,
+    // A component a `_` matched by value, which the drop pass ends or makes `_` again.
+    Wild,
+    // What the drop pass binds.
+    Temp,
+    // A boxed closure called where it is held.
+    Callee,
+    // A value an assignment took out of its place.
+    Old,
+    // The loop a `with` answers its exits from.
+    Leave,
+    // Of an assignment to an element: what holds it, a borrow of the element, the value, the
+    // index, what `op=` stores, and the element itself.
+    Holder,
+    Target,
+    Value,
+    Index,
+    Sum,
+    Element,
+    // An array an element is taken of.
+    Array,
+    // The operand of a `?`.
+    Tried,
+    // Of a `for`: what is counted over, its element, its index, the iterator, and what a lockstep
+    // one counts with and binds.
+    Over,
+    Each,
+    Step,
+    Iter,
+    Zip,
+    Item,
+    // An operand of a chain of comparisons.
+    Compared,
+    // A parameter written as a pattern.
+    Argument,
+    // An operand bound to keep the order it is written in.
+    Ordered,
+    // An enclosing local as a closure's body names it until its captures are known.
+    Captured,
+}
+
+impl Fresh {
+    fn prefix(self) -> Str {
+        match self {
+            Borrow => "__b",
+            Place => "__p",
+            Handler => "__h",
+            Wild => "__w",
+            Temp => "__t",
+            Callee => "__bc",
+            Old => "__old",
+            Leave => "__leave",
+            Holder => "__ba",
+            Target => "__bp",
+            Value => "__bv",
+            Index => "__bi",
+            Sum => "__bx",
+            Element => "__bo",
+            Array => "__ab",
+            Tried => "__q",
+            Over => "__c",
+            Each => "__e",
+            Step => "__i",
+            Iter => "__it",
+            Zip => "__z",
+            Item => "__item",
+            Compared => "__cmp",
+            Argument => "__arg",
+            Ordered => "__o",
+            Captured => "__cap_",
+        }
+    }
+}
+
+pub struct Names {
+    // Each text's bytes are an interned list.
+    texts: Lists<u8>,
+    made: HashMap<Name, (Fresh, u32)>,
+    // The built-in each name is, by its number; none after the last built-in's.
+    ops: Buf<Option<Op>>,
+}
+
+impl Names {
+    pub fn new() -> Names with Alloc, Panic {
+        let n = Names { texts: Lists::new(), made: HashMap::new(), ops: Buf::new() };
+        for s in &KNOWN {
+            n.of(s.as_bytes());
+        };
+        builtin::each(|o| {
+            let at = usize::from(n.of(o.name().as_bytes()).0);
+            n.ops.resize(n.ops.len().max(at + 1), None);
+            n.ops[at] = Some(o)
+        });
+        n
+    }
+
+    // The built-in of Core W named `n`.
+    pub fn op(&self, n: Name) -> Option<Op> {
+        let at = usize::from(n.0);
+        if at < self.ops.len() { self.ops[at] } else { None }
+    }
+
+    pub fn of(&mut self, text: &[u8]) -> Name with Alloc, Panic {
+        Name(self.texts.list(text).0)
+    }
+
+    pub fn text(&self, n: Name) -> &[u8] with Panic {
+        self.texts.get(List(n.0))
+    }
+
+    // `a__b`: item `a` of module `b`, method `b` of type `a`.
+    pub fn joined(&mut self, a: Name, b: Name) -> Name with Alloc, Panic {
+        let t: Buf<u8> = Buf::new();
+        t.extend_from_slice(self.text(a));
+        t.extend_from_str("__");
+        t.extend_from_slice(self.text(b));
+        self.of(&t)
+    }
+
+    // `a` with `suffix` after it.
+    pub fn suffixed(&mut self, a: Name, suffix: Str) -> Name with Alloc, Panic {
+        let t: Buf<u8> = Buf::new();
+        t.extend_from_slice(self.text(a));
+        t.extend_from_str(suffix);
+        self.of(&t)
+    }
+
+    // The `n`th name of its kind in an item.
+    pub fn fresh(&mut self, f: Fresh, n: u32) -> Name with Alloc, Panic {
+        let x = self.of(String::from_fmt(f"{f.prefix()}{n}").as_bytes());
+        self.made.insert(x, (f, n));
+        x
+    }
+
+    // The `k`th of those the form numbered `n` makes.
+    pub fn fresh_part(&mut self, f: Fresh, n: u32, k: u32) -> Name with Alloc, Panic {
+        let x = self.of(String::from_fmt(f"{f.prefix()}{n}_{k}").as_bytes());
+        self.made.insert(x, (f, n));
+        x
+    }
+
+    // What stands for the local `x` in a closure's body.
+    pub fn captured(&mut self, x: Name) -> Name with Alloc, Panic {
+        let t: Buf<u8> = Buf::new();
+        t.extend_from_str(Fresh::Captured.prefix());
+        t.extend_from_slice(self.text(x));
+        let y = self.of(&t);
+        self.made.insert(y, (Fresh::Captured, 0));
+        y
+    }
+
+    // What `n` was generated as, and its number; `None` for a name that was written.
+    pub fn made_as(&self, n: Name) -> Option<(Fresh, u32)> {
+        self.made.get(&n).copied()
+    }
+
+    // The field `_i` of a tuple or a tuple struct.
+    pub fn position(&mut self, i: usize) -> Name with Alloc, Panic {
+        let t = String::from_fmt(f"_{i}");
+        self.of(t.as_bytes())
+    }
+}

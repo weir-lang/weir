@@ -1,0 +1,167 @@
+// What waited for inference, once an item's body is lowered (docs/surface.md §5, §8): each node's
+// type settled, the forms that a type picks made, and the `let` types Core W must read written
+// down. It goes over the item's rows, not its tree.
+use std::buf::{Buf};
+use elab::core::{BlockId, Mark, Node, NodeId, Stmt, Waiting, Written};
+use elab::cx::{Cx};
+use elab::make::{allocated};
+use elab::name::{Name, WILD};
+use elab::op::{arith_node, negative};
+use elab::types::{Region, Ty, TyId};
+use elab::walk::{Part, under};
+use refuse::{Refuse};
+use table::{Span, rows};
+use token::{FloatTy};
+
+pub fn settle(cx: &mut Cx, from: Mark) with Alloc, Panic, Refuse {
+    let end = cx.core.mark();
+    for i in from.nodes..end.nodes {
+        let n = NodeId(i);
+        let ty = cx.infer.settle(&mut cx.types, cx.ty(n));
+        // Open still is an answer that no clause gives a type: any type, so its value ends as one
+        // of a type parameter does.
+        let ty = if cx.types.get(ty) is Ty::Var(_) { cx.types.of(Ty::Param(WILD)) } else { ty };
+        cx.core.set_ty(n, ty);
+        node(cx, n, ty)
+    };
+    for i in from.blocks..end.blocks {
+        let b = cx.core.block_of(BlockId(i));
+        lets(cx, b.stmts)
+    }
+}
+
+fn node(cx: &mut Cx, n: NodeId, ty: TyId) with Alloc, Panic, Refuse {
+    match cx.core.get(n) {
+        // A literal says its width where Core W has no context to give it one.
+        Node::Int(v, None) => {
+            if let Ty::Fixed(i) = cx.types.get(ty) { cx.core.set(n, Node::Int(v, Some(i))) }
+        },
+        Node::Float(d, None) => {
+            if let Ty::Float(FloatTy::F32) = cx.types.get(ty) {
+                cx.core.set(n, Node::Float(d, Some(FloatTy::F32)))
+            }
+        },
+        Node::Waits(Waiting::Arith(a)) => {
+            let form = if let Some(b) = a.b {
+                arith_node(cx, a.op, a.a, b, a.panic, a.wrapping)
+            } else if let Node::Int(k, _) = cx.core.get(a.a) {
+                negative(cx, k, ty)
+            } else {
+                Panic.panic("a negated literal")
+            };
+            cx.core.set(n, form)
+        },
+        Node::Waits(Waiting::Alloc(i)) => {
+            let form = allocated(cx, i);
+            cx.core.set(n, form);
+            node(cx, n, ty)
+        },
+        Node::New(w) => {
+            w.targs = cx.infer.settle_all(&mut cx.types, w.targs);
+            cx.core.set(n, Node::New(w))
+        },
+        Node::Call(c) => {
+            let targs = cx.infer.settle_all(&mut cx.types, c.targs);
+            c.targs = targs;
+            cx.core.set(n, Node::Call(c))
+        },
+        Node::Struct(d, targs, fs) => {
+            let targs = cx.infer.settle_all(&mut cx.types, targs);
+            cx.core.set(n, Node::Struct(d, targs, fs))
+        },
+        Node::With(w) => {
+            w.targs = cx.infer.settle_all(&mut cx.types, w.targs);
+            cx.core.set(n, Node::With(w))
+        },
+        Node::WithCanon(w) => {
+            w.targs = cx.infer.settle_all(&mut cx.types, w.targs);
+            cx.core.set(n, Node::WithCanon(w))
+        },
+        Node::Closure(c) => {
+            for i in 0..c.params.count() {
+                let at = usize::from(c.params.at) + i;
+                let t = cx.infer.settle(&mut cx.types, cx.core.params[at].ty);
+                cx.core.params[at].ty = t
+            };
+            c.caps = cx.infer.settle_caps(&mut cx.types, c.caps);
+            c.ret = cx.infer.settle(&mut cx.types, c.ret);
+            cx.core.set(n, Node::Closure(c))
+        },
+        _ => (),
+    }
+}
+
+// The type of a `let` that wrote none is written where Core W would read another: a home other
+// than the one it fills in, a literal's width.
+fn lets(cx: &mut Cx, ss: Span<Stmt>) with Alloc, Panic {
+    for i in 0..ss.count() {
+        let Stmt::Let(name, how, n) = cx.core.stmt(ss, i) else { continue };
+        let ty = cx.ty(n);
+        let write = match how {
+            Written::Yes(_) => false,
+            Written::Held => true,
+            Written::Literal => cx.types.get(ty) is Ty::Fixed(_),
+            Written::No => homed(cx, ty, Region::Ambient),
+        };
+        if write && !owns_inside(cx, ty, n) {
+            cx.core.stmts[usize::from(ss.at) + i] = Stmt::Let(name, Written::Yes(ty), n)
+        }
+    }
+}
+
+// Whether a `let` of type `ty` bound to `n` says its type.
+pub fn annotated(cx: &Cx, ty: TyId, n: NodeId) -> Bool with Alloc, Panic {
+    homed(cx, ty, Region::Ambient) && !owns_inside(cx, ty, n)
+}
+
+// Whether `ty` names an owner that `n` binds, which is out of scope at the `let`.
+fn owns_inside(cx: &Cx, ty: TyId, n: NodeId) -> Bool with Alloc, Panic {
+    let owners: Buf<Name> = Buf::new();
+    regions(cx, ty, &mut owners);
+    !owners.is_empty() && binds(cx, Part::Node(n), &owners)
+}
+
+fn binds(cx: &Cx, q: Part, names: &Buf<Name>) -> Bool with Panic {
+    if let Part::Block(b) = q {
+        for s in rows(&cx.core.stmts, cx.core.block_of(b).stmts) {
+            if let Stmt::Let(x, _, _) = s { if names.contains(x) { return true } }
+        }
+    };
+    let at = under(q);
+    while let Some(x) = at.next(&cx.core) { if binds(cx, x, names) { return true } };
+    false
+}
+
+// The regions `t` names.
+fn regions(cx: &Cx, t: TyId, out: &mut Buf<Name>) with Alloc, Panic {
+    match cx.types.get(t) {
+        Ty::Named(_, at, args) => {
+            if let Some(Region::Named(r)) = at { out.push(r) };
+            for &a in cx.types.tys(args) { regions(cx, a, out) }
+        },
+        Ty::Boxed(r, u) | Ty::RRef(r, u) | Ty::Ptr(r, u) | Ty::Gen(r, u) | Ty::Rc(_, r, u) => {
+            if let Region::Named(r) = r { out.push(r) };
+            regions(cx, u, out)
+        },
+        Ty::Mem(Region::Named(r)) | Ty::Dyn(Region::Named(r), _, _, _) => out.push(r),
+        Ty::Borrow(_, u, _) | Ty::Slice(u) | Ty::Atomic(u) | Ty::Mutex(u) => regions(cx, u, out),
+        Ty::Array(_, u) => regions(cx, u, out),
+        _ => (),
+    }
+}
+
+// Whether a home in `t` is another than the one Core W fills in where `home` is.
+fn homed(cx: &Cx, t: TyId, home: Region) -> Bool with Panic {
+    match cx.types.get(t) {
+        Ty::Named(_, at, args) => {
+            if let Some(r) = at { if r != home { return true } };
+            for &a in cx.types.tys(args) { if homed(cx, a, home) { return true } };
+            false
+        },
+        Ty::Boxed(r, u) | Ty::RRef(r, u) | Ty::Ptr(r, u) | Ty::Gen(r, u) => homed(cx, u, r),
+        Ty::Rc(_, r, u) => homed(cx, u, r),
+        Ty::Borrow(_, u, _) | Ty::Slice(u) | Ty::Atomic(u) | Ty::Mutex(u) => homed(cx, u, home),
+        Ty::Array(_, u) => homed(cx, u, home),
+        _ => false,
+    }
+}

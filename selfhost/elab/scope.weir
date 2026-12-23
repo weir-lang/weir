@@ -1,0 +1,276 @@
+// What a name means in a file (docs/surface.md §11): the modules a program loads, the items each
+// declares and what each `use` brings. The tables are filled once, when every file is declared,
+// and a lookup is one probe a step; the steps are in the order the surface gives them.
+//
+// The program is accepted, so nothing here checks: a private item, two imports of one name and a
+// name that means nothing are never met, and a lookup that fails answers `None` for its caller to
+// try what the name is otherwise (a local, an op, a variant of the expected type).
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::map::{HashMap};
+use elab::builtin::{is_type};
+use elab::hir::{FileId, Hir, Path};
+use elab::name::{Name, Names, NONE, STD};
+use elab::prog::{Item, Prog};
+use elab::types::{DataId};
+use table::{rows};
+
+pub struct Module: forget copy {
+    // Its path, its segments joined by `__` (`std__buf`); `NONE` for an entry outside any
+    // package, whose items keep their names.
+    pub path: Name,
+    // The name its package's modules' paths start with; `NONE` outside any.
+    pub package: Name,
+    pub std: Bool,
+    // Loaded for what the program writes, with no `use` of it needed, or by one so loaded.
+    pub implied: Bool,
+}
+
+// `name` in file `file`.
+pub struct Key: forget copy {
+    pub file: u32,
+    pub name: Name,
+}
+
+impl Eq for Key = DeriveEq;
+impl Hash for Key = DeriveHash;
+
+// The variants of a name one step finds: naming one of several is an error the program has not,
+// so where there are several the name is resolved by the type expected.
+enum Found: forget copy {
+    One(DataId, u32),
+    Several,
+}
+
+pub struct Scopes {
+    modules: Buf<Module>,
+    by_path: HashMap<Name, u32>,
+    prelude: HashMap<Name, Item>,
+    // An item each file declares, and one it imports by name, but a variant.
+    declared: HashMap<Key, Item>,
+    imported: HashMap<Key, Item>,
+    // The variants its enums declare or a `use` names, then those of the enums it imports.
+    variants: HashMap<Key, Found>,
+    enum_variants: HashMap<Key, Found>,
+    // The modules a `use` names.
+    aliases: HashMap<Key, u32>,
+    // The packages a file's own depends on, by the name its manifest gives each.
+    roots: HashMap<Key, Name>,
+}
+
+// What a path's last segment is of.
+pub enum Resolved: forget copy {
+    Item(Item),
+    // `T::x`, `x` no variant: a method or a const of type `T`, or of a built-in type.
+    Member(Item, Name),
+    Builtin(Name, Name),
+}
+
+impl Scopes {
+    pub fn new() -> Scopes with Alloc {
+        Scopes {
+            modules: Buf::new(),
+            by_path: HashMap::new(),
+            prelude: HashMap::new(),
+            declared: HashMap::new(),
+            imported: HashMap::new(),
+            variants: HashMap::new(),
+            enum_variants: HashMap::new(),
+            aliases: HashMap::new(),
+            roots: HashMap::new(),
+        }
+    }
+
+    // Adds the file loaded next.
+    pub fn add_module(&mut self, m: Module) -> FileId with Alloc, Panic {
+        let i = u32::try_from(self.modules.len()).expect("a program has fewer than 2^32 files");
+        self.modules.push(m);
+        FileId(i)
+    }
+
+    // Path `path` names the module of file `f`.
+    pub fn name_module(&mut self, path: Name, f: FileId) with Alloc {
+        self.by_path.insert(path, f.0);
+    }
+
+    // File `f` is of a module loaded without a `use`.
+    pub fn imply(&mut self, f: FileId) with Panic {
+        self.modules[usize::from(f.0)].implied = true
+    }
+
+    // How many files there are.
+    pub fn len(&self) -> usize {
+        self.modules.len()
+    }
+
+    pub fn module(&self, f: FileId) -> Module with Panic {
+        self.modules[usize::from(f.0)]
+    }
+
+    pub fn package_of(&self, f: FileId) -> Option<Name> with Panic {
+        let n = self.module(f).package;
+        if n == NONE { None } else { Some(n) }
+    }
+
+    pub fn module_at(&self, path: Name) -> Option<FileId> {
+        Some(FileId(*self.by_path.get(&path)?))
+    }
+
+    pub fn declare_prelude(&mut self, name: Name, i: Item) with Alloc {
+        self.prelude.insert(name, i);
+    }
+
+    pub fn is_prelude(&self, name: Name) -> Bool {
+        self.prelude.contains_key(&name)
+    }
+
+    // The prelude's item so named.
+    pub fn given(&self, name: Name) -> Option<Item> {
+        self.prelude.get(&name).copied()
+    }
+
+    pub fn declare(&mut self, f: FileId, name: Name, i: Item) with Alloc {
+        self.declared.insert(Key { file: f.0, name }, i);
+    }
+
+    pub fn declare_variant(&mut self, f: FileId, name: Name, d: DataId, i: u32) with Alloc {
+        add(&mut self.variants, Key { file: f.0, name }, d, i)
+    }
+
+    // File `f` names package `of` as `alias`.
+    pub fn add_root(&mut self, f: FileId, alias: Name, of: Name) with Alloc {
+        self.roots.insert(Key { file: f.0, name: alias }, of);
+    }
+
+    // `use a::m [as bound];`.
+    pub fn import_module(&mut self, f: FileId, bound: Name, m: FileId) with Alloc {
+        self.aliases.insert(Key { file: f.0, name: bound }, m.0);
+    }
+
+    // `use m::{name as bound};`: an enum brings its variants too.
+    pub fn import(&mut self, prog: &Prog, f: FileId, m: FileId, name: Name, bound: Name) with
+        Alloc,
+        Panic,
+    {
+        let to = Key { file: f.0, name: bound };
+        let from = Key { file: m.0, name };
+        if let Some(&i) = self.declared.get(&from) {
+            self.imported.insert(to, i);
+            if let Item::Data(d) = i {
+                let vs = prog.variants_of(d);
+                for i in 0..vs.len {
+                    let v = prog.variants[usize::from(vs.at + i)];
+                    add(&mut self.enum_variants, Key { file: f.0, name: v.name }, d, i)
+                }
+            }
+            return
+        };
+        if let Some(&Found::One(d, i)) = self.variants.get(&from) {
+            add(&mut self.variants, to, d, i)
+        }
+    }
+
+    // What a bare `name` means as an item: one the file declares or imports, then the prelude's,
+    // then the one variant so named (steps 2 to 5).
+    pub fn item(&self, names: &Names, f: FileId, name: Name) -> Option<Item> with Panic {
+        let k = Key { file: f.0, name };
+        if let Some(&i) = self.declared.get(&k) { return Some(i) };
+        if let Some(&i) = self.imported.get(&k) { return Some(i) };
+        if let Some(&i) = self.prelude.get(&name) { return Some(i) };
+        if is_type(names.text(name)) { return None };
+        let found = self.variants.get(&k) ?? self.enum_variants.get(&k)?;
+        match *found {
+            Found::One(d, i) => Some(Item::Variant(d, i)),
+            Found::Several => None,
+        }
+    }
+
+    // Whether file `f` declares or imports item `i`, under any name.
+    pub fn names_item(&self, f: FileId, i: Item) -> Bool {
+        let has = |m: &HashMap<Key, Item>| m.iter().any(|(k, v)| k.file == f.0 && *v == i);
+        has(&self.declared) || has(&self.imported)
+    }
+
+    // The module `segs` names from file `f`: one a `use` binds, or a full path.
+    pub fn named_module(&self, names: &mut Names, f: FileId, segs: &[Name]) -> Option<FileId> with
+        Alloc,
+        Panic,
+    {
+        if segs.len() == 1 {
+            let k = Key { file: f.0, name: segs[0] };
+            if let Some(&m) = self.aliases.get(&k) { return Some(FileId(m)) }
+        };
+        let path = joined(names, segs);
+        if segs[0] == STD { return self.module_at(path) };
+        // One of the file's package, or of a package it depends on.
+        let own = self.module(f).package;
+        if own == NONE { return self.module_at(path) };
+        if let Some(m) = self.module_at(names.joined(own, path)) { return Some(m) };
+        let root = *self.roots.get(&Key { file: f.0, name: segs[0] })?;
+        if segs.len() == 1 { return None };
+        let rest = joined(names, &segs[1..]);
+        self.module_at(names.joined(root, rest))
+    }
+
+    // What `p` names from file `f`: `X`, `m::X`, `E::V`, `m::E::V`, or a member of a type.
+    pub fn resolve(
+        &self,
+        names: &mut Names,
+        hir: &Hir,
+        prog: &Prog,
+        f: FileId,
+        p: Path,
+    ) -> Option<Resolved> with Alloc, Panic {
+        let segs = rows(&hir.names, p.segs);
+        let n = segs.len();
+        let last = segs[n - 1];
+        if n == 1 { return Some(Resolved::Item(self.item(names, f, last)?)) };
+        // `char` is the type where the file names no module or type of its own so, as in `std::char`
+        // itself.
+        if n == 2 && is_type(names.text(segs[0])) {
+            let k = Key { file: f.0, name: segs[0] };
+            let own = self.declared.get(&k);
+            if own.is_none() { own = self.imported.get(&k) };
+            let named = match own {
+                Some(Item::Data(_)) => true,
+                _ => self.aliases.contains_key(&k),
+            };
+            if !named { return Some(Resolved::Builtin(segs[0], last)) }
+        };
+        if let Some(m) = self.named_module(names, f, &segs[..n - 1]) {
+            let k = Key { file: m.0, name: last };
+            if let Some(&i) = self.declared.get(&k) { return Some(Resolved::Item(i)) };
+            let Found::One(d, i) = *self.variants.get(&k)? else { return None };
+            return Some(Resolved::Item(Item::Variant(d, i)))
+        };
+        let head = segs[n - 2];
+        let of = if n == 2 {
+            self.item(names, f, head)?
+        } else {
+            let m = self.named_module(names, f, &segs[..n - 2])?;
+            *self.declared.get(&Key { file: m.0, name: head })?
+        };
+        if let Item::Data(d) = of {
+            if let Some(i) = prog.variant_named(d, last) {
+                return Some(Resolved::Item(Item::Variant(d, i)))
+            }
+        };
+        Some(Resolved::Member(of, last))
+    }
+}
+
+fn add(to: &mut HashMap<Key, Found>, k: Key, d: DataId, i: u32) with Alloc {
+    let f = match to.get(&k) {
+        None => Found::One(d, i),
+        Some(&Found::One(e, j)) if e == d && i == j => Found::One(d, i),
+        Some(_) => Found::Several,
+    };
+    to.insert(k, f);
+}
+
+// `a__b__c`, how a module's path is kept.
+pub fn joined(names: &mut Names, segs: &[Name]) -> Name with Alloc, Panic {
+    let n = segs[0];
+    for i in 1..segs.len() { n = names.joined(n, segs[i]) };
+    n
+}

@@ -1,0 +1,81 @@
+// The ends surface.md §9 writes: a box given to its struct's consumer, a field a `drop` stores to
+// again, a handler's fields, an exit past an operand that holds a value.
+use std::string::{String};
+
+#[on_abort = rollback]
+struct Tx: linear {
+    n: Int,
+}
+
+fn rollback(t: Tx) with Stdout {
+    let Tx { n } = t;
+    Stdout.write("rolled back\n");
+    let _ = n;
+}
+
+fn commit(t: Tx) {
+    let Tx { n } = t;
+    let _ = n;
+}
+
+fn risky(n: Int) -> Int with Throw<Int> {
+    if n > 2 { throw(n) };
+    n
+}
+
+fn boxed(n: Int) -> Result<Int, Int> with Alloc, Stdout {
+    let b = Box::new(Tx { n: n });
+    let s = String::from_str("held");
+    let r: Result<Int, Int> = if n > 5 { Err(n) } else { Ok(n) };
+    let v = r?;
+    event(&s);
+    commit(Box::into_inner(b));
+    Ok(v)
+}
+
+fn guarded(n: Int) -> Int with Alloc, Stdout, Throw<Int> {
+    let b = Box::new(Tx { n: n });
+    let s = String::from_str("mid");
+    let c = Box::new(Tx { n: n +% 1 });
+    let x = risky(n);
+    commit(Box::into_inner(c));
+    event(&s);
+    let y = risky(x +% 1);
+    commit(Box::into_inner(b));
+    x +% y
+}
+
+struct Two {
+    a: String,
+    b: String,
+} drop with Alloc in home {
+    let a = self.a;
+    event(&a);
+    if a.byte_len() > 3 {
+        destroy a;
+        self.a = String::new()
+    } else {
+        self.a = a
+    };
+    for i in 0..2 { if i == 1 { self.b = String::new() } }
+}
+
+effect Count {
+    fn next() -> Int;
+}
+
+handler Counter(mut n: Int, name: String, last: String) for Count with Free {
+    fn next() {
+        self.n +%= 1;
+        event(&self.name);
+        self.n
+    }
+}
+
+fn main() -> Int with Alloc, Stdout {
+    let t = Two { a: String::from_str("aaaa"), b: String::from_str("b") };
+    t.b = String::from_str("c");
+    let k = with Counter(0, String::from_str("nm"), String::new()) { Count.next() +% Count.next() };
+    let r = boxed(3).unwrap_or(0);
+    k +% r
+}

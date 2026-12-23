@@ -1,0 +1,244 @@
+// The built-ins over raw memory (docs/systems.md §3): their operands and results. The `Alloc` or
+// `Free` one performs through is the innermost in scope that serves its pointer's region.
+use ast::{Mutability};
+use builtin;
+use elab::builtins::{Made, given, placed};
+use elab::core::{Cap};
+use elab::cx::{Cx};
+use elab::hir::{ExprId};
+use elab::lower::{wanted_form};
+use elab::make::{innermost, served, serves};
+use elab::name::{ALLOC, FREE, LAYOUT};
+use elab::types::{BOOL, CHAR, NO_TYS, Region, Ty, TyId, U32, U8, UNIT, USIZE};
+use refuse::{Refuse};
+
+// A raw pointer's region and what it points at.
+struct Raw: forget copy {
+    region: Region,
+    of: TyId,
+}
+
+fn raw(cx: &Cx, t: TyId) -> Raw with Panic, Refuse {
+    let Ty::Ptr(region, of) = cx.form_of(t) else { cx.later("a raw pointer of this type") };
+    Raw { region, of }
+}
+
+fn ptr(cx: &mut Cx, r: Region, t: TyId) -> TyId with Alloc, Panic {
+    cx.types.of(Ty::Ptr(r, t))
+}
+
+// What a `Ptr<T>` expected points at, and its region.
+fn expected(cx: &Cx, want: Option<TyId>) -> Option<Raw> with Panic {
+    let Some(Ty::Ptr(region, of)) = wanted_form(cx, want) else { return None };
+    Some(Raw { region, of })
+}
+
+// The capability `free_raw` and the like take for region `r`: an `Alloc` or, `frees`, a `Free`.
+fn through(cx: &mut Cx, m: &mut Made, r: Region, frees: Bool) with Alloc, Panic, Refuse {
+    if m.capped { return };
+    let r = known(cx, r);
+    let alloc = cx.prelude_effect(ALLOC);
+    let free = cx.prelude_effect(FREE);
+    let c = innermost(cx, |c| {
+        c.region == Some(r) && (c.effect == alloc || frees && c.effect == free)
+    });
+    m.caps.push(c ?? cx.later("raw storage in a region nothing serves"))
+}
+
+// A region inference has not fixed is the ambient one.
+fn known(cx: &Cx, r: Region) -> Region with Panic {
+    match cx.infer.region(r) {
+        Region::Var(_) => cx.ambient(),
+        r => r,
+    }
+}
+
+// The type a call makes storage of: the one written, else the one expected.
+fn element(cx: &mut Cx, m: &mut Made, want: Option<TyId>) -> TyId with Alloc, Panic {
+    let t = if let Some(t) = m.first() {
+        t
+    } else if let Some(p) = expected(cx, want) {
+        p.of
+    } else {
+        cx.fresh_ty()
+    };
+    m.infers(t);
+    t
+}
+
+// The result's type, the operands lowered into `m`.
+pub fn operands(
+    cx: &mut Cx,
+    m: &mut Made,
+    o: builtin::Raw,
+    es: &[ExprId],
+    want: Option<TyId>,
+) -> TyId with Alloc, Panic, Refuse {
+    match o {
+        AllocRef | LeakRef => {
+            let (r, t) = placed(cx, m, es, want);
+            cx.types.of(Ty::RRef(r, t))
+        },
+        AllocRaw => {
+            let t = element(cx, m, want);
+            let at = if let Some(p) = expected(cx, want) {
+                known(cx, p.region)
+            } else {
+                cx.ambient()
+            };
+            let r = if m.capped {
+                served(cx, m.caps[0])
+            } else {
+                let alloc = cx.prelude_effect(ALLOC);
+                let Some(c) = serves(cx, alloc, at) else {
+                    cx.later("raw storage in a region nothing serves")
+                };
+                m.caps.push(c);
+                at
+            };
+            sizes(cx, m, es);
+            ptr(cx, r, t)
+        },
+        PtrOffset | PtrTag => {
+            let t = m.arg(cx, es[0], same(cx, want));
+            sizes(cx, m, &es[1..]);
+            t
+        },
+        PtrRead => {
+            let t = m.arg(cx, es[0], None);
+            raw(cx, t).of
+        },
+        PtrWrite => {
+            let t = m.arg(cx, es[0], None);
+            m.arg(cx, es[1], Some(raw(cx, t).of));
+            UNIT
+        },
+        PtrRef | PtrMut => {
+            let t = m.arg(cx, es[0], None);
+            let of = raw(cx, t).of;
+            cx.types.borrow(borrows(o is PtrMut), of)
+        },
+        PtrCopy | PtrMove => {
+            let t = m.arg(cx, es[0], None);
+            m.arg(cx, es[1], Some(t));
+            sizes(cx, m, &es[2..]);
+            UNIT
+        },
+        FreeRaw => {
+            let t = m.arg(cx, es[0], None);
+            through(cx, m, raw(cx, t).region, true);
+            sizes(cx, m, &es[1..]);
+            UNIT
+        },
+        DestroyRaw => {
+            m.arg(cx, es[0], None);
+            UNIT
+        },
+        ResizeRaw | ReallocRaw => {
+            let moves = o is ReallocRaw;
+            let same = if moves { same(cx, want) } else { None };
+            let t = m.arg(cx, es[0], same);
+            through(cx, m, raw(cx, t).region, false);
+            sizes(cx, m, &es[1..]);
+            if moves { t } else { BOOL }
+        },
+        PtrSlice | PtrSliceMut => {
+            let t = m.arg(cx, es[0], None);
+            let of = raw(cx, t).of;
+            sizes(cx, m, &es[1..]);
+            cx.types.view(borrows(o is PtrSliceMut), of)
+        },
+        SlicePtr => {
+            let t = held(cx, m, es[0]);
+            let Ty::Slice(u) = cx.types.get(t) else { cx.later("a pointer to this view") };
+            let r = if let Some(p) = expected(cx, want) { p.region } else { cx.ambient() };
+            ptr(cx, r, u)
+        },
+        BytesStorage => {
+            for &e in es {
+                m.arg(cx, e, None);
+            };
+            ptr(cx, cx.ambient(), U8)
+        },
+        PtrAlignOffset => {
+            m.arg(cx, es[0], None);
+            sizes(cx, m, &es[1..]);
+            USIZE
+        },
+        PtrTagOf => {
+            m.arg(cx, es[0], None);
+            USIZE
+        },
+        PtrIsNull => {
+            m.arg(cx, es[0], None);
+            BOOL
+        },
+        PtrNull => {
+            let t = element(cx, m, want);
+            let r = if let Some(p) = expected(cx, want) { p.region } else { cx.ambient() };
+            ptr(cx, r, t)
+        },
+        PtrFromAddr => {
+            let t = element(cx, m, want);
+            sizes(cx, m, es);
+            let r = cx.names.of(b"foreign");
+            ptr(cx, Region::Named(r), t)
+        },
+        MemPtr | MemIntoPtr => {
+            let t = held(cx, m, es[0]);
+            let r = if let Ty::Mem(r) = cx.types.get(t) { r } else { cx.ambient() };
+            ptr(cx, r, U8)
+        },
+        MemFromPtr => {
+            let t = m.arg(cx, es[0], None);
+            sizes(cx, m, &es[1..]);
+            cx.types.of(Ty::Mem(raw(cx, t).region))
+        },
+        LayoutOf | LayoutArray => {
+            let t = if let Some(t) = m.first() { t } else { cx.fresh_ty() };
+            m.infers(t);
+            sizes(cx, m, es);
+            layout(cx)
+        },
+        SizeOf | AlignOf => {
+            let t = if let Some(t) = m.first() { t } else { cx.fresh_ty() };
+            m.infers(t);
+            USIZE
+        },
+        LayoutNew => {
+            sizes(cx, m, es);
+            layout(cx)
+        },
+        CharFromU32 => {
+            m.arg(cx, es[0], Some(U32));
+            CHAR
+        },
+    }
+}
+
+fn layout(cx: &mut Cx) -> TyId with Alloc, Panic {
+    given(cx, LAYOUT, NO_TYS)
+}
+
+// Operand `e`; its type past every borrow.
+fn held(cx: &mut Cx, m: &mut Made, e: ExprId) -> TyId with Alloc, Panic, Refuse {
+    let t = m.arg(cx, e, None);
+    let t = cx.infer.shallow(&cx.types, t);
+    while let Ty::Borrow(_, u, _) = cx.types.get(t) { t = cx.infer.shallow(&cx.types, u) };
+    t
+}
+
+fn sizes(cx: &mut Cx, m: &mut Made, es: &[ExprId]) with Alloc, Panic, Refuse {
+    for &e in es {
+        m.arg(cx, e, Some(USIZE));
+    }
+}
+
+// The type expected of a call that answers its pointer operand's.
+fn same(cx: &Cx, want: Option<TyId>) -> Option<TyId> with Panic {
+    if expected(cx, want).is_some() { want } else { None }
+}
+
+fn borrows(exclusive: Bool) -> Mutability {
+    if exclusive { Mutability::Mut } else { Mutability::Shared }
+}

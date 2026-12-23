@@ -1,0 +1,268 @@
+// `e?` and `a ?? b` (docs/surface.md §5, §9): each a `match` on an `Option` or a `Result` whose
+// failing arm leaves, by a `return`, a `throw`, or whatever `b` does.
+use std::buf::{Buf};
+use ast::{MatchMode};
+use elab::cap;
+use elab::control::{exit};
+use elab::core::{Arm, Call, Callee, Cap, Node, NodeId, Pat, Stmt, Written};
+use elab::cx::{Cx};
+use elab::hir::{Expr, ExprId};
+use elab::lower::{expr, scoped};
+use elab::matching::{around};
+use elab::name::{ERR, Fresh, NONE_VARIANT, Name, OK, OPTION, RESULT, SOME, THROW, THROW_OP};
+use elab::place;
+use elab::place::{Use};
+use elab::prog::{Item};
+use elab::types::{DataId, NEVER, Region, Ty, TyId, UNIT};
+use refuse::{Refuse};
+use table::{Span, put, rows};
+
+// The prelude's `Option` or `Result`.
+fn given(cx: &Cx, name: Name) -> DataId with Panic {
+    let Some(Item::Data(d)) = cx.scopes.given(name) else { Panic.panic("the prelude's type") };
+    d
+}
+
+fn of(cx: &mut Cx, name: Name, args: &[TyId]) -> TyId with Alloc, Panic {
+    let args = cx.types.list(args);
+    cx.types.of(Ty::Named(given(cx, name), None, args))
+}
+
+pub fn result(cx: &mut Cx, ok: TyId, err: TyId) -> TyId with Alloc, Panic {
+    of(cx, RESULT, &[ok, err])
+}
+
+// The type argument `i` of `t`, when it is a `name`.
+fn argument(cx: &Cx, t: TyId, name: Name, i: usize) -> Option<TyId> with Panic {
+    let Ty::Named(d, _, args) = cx.form_of(t) else { return None };
+    if d == given(cx, name) { Some(cx.types.tys(args)[i]) } else { None }
+}
+
+// The regions `t` names, solutions followed.
+fn regions(cx: &Cx, t: TyId, out: &mut Buf<Region>) with Alloc, Panic {
+    match cx.form_of(t) {
+        Ty::Named(_, home, args) => {
+            if let Some(r) = home { out.push(cx.infer.region(r)) };
+            for &a in cx.types.tys(args) { regions(cx, a, out) }
+        },
+        Ty::Boxed(r, u) | Ty::RRef(r, u) | Ty::Ptr(r, u) | Ty::Gen(r, u) | Ty::Rc(_, r, u) => {
+            out.push(cx.infer.region(r));
+            regions(cx, u, out)
+        },
+        Ty::Mem(r) | Ty::Dyn(r, _, _, _) => out.push(cx.infer.region(r)),
+        Ty::Borrow(_, u, _) | Ty::Atomic(u) | Ty::Mutex(u) | Ty::Cont(u, _) => regions(cx, u, out),
+        Ty::Queue(u, _) | Ty::Slots(u, _) | Ty::Slice(u) | Ty::Array(_, u) => regions(cx, u, out),
+        _ => (),
+    }
+}
+
+// What `x` is lowered expecting where the whole is expected in a region, `want`, and the payload
+// of `x` names one its call leaves open: the call takes its region from there.
+pub fn placed(cx: &mut Cx, x: ExprId, want: Option<TyId>) -> Option<TyId> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let want = want?;
+    let rs: Buf<Region> = Buf::new();
+    regions(cx, want, &mut rs);
+    let elsewhere = false;
+    for &r in &rs { if cx.infer.settled_region(r) != Region::Ambient { elsewhere = true } };
+    if !elsewhere { return None };
+    let (name, open) = cx.tried(|cx: &mut Cx| {
+        let n = place::place(cx, x, Use::Read, None);
+        let (name, payload) = if let Some(p) = argument(cx, cx.ty(n), RESULT, 0) {
+            (RESULT, Some(p))
+        } else {
+            (OPTION, argument(cx, cx.ty(n), OPTION, 0))
+        };
+        let rs: Buf<Region> = Buf::new();
+        if let Some(p) = payload { regions(cx, p, &mut rs) };
+        (name, rs.iter().any(|r| *r is Region::Var(_)))
+    });
+    if !open { return None };
+    if name == OPTION { return Some(of(cx, OPTION, &[want])) };
+    let e = cx.fresh_ty();
+    Some(of(cx, RESULT, &[want, e]))
+}
+
+// The operand `x`; one whose region the whole's type gives is bound first, its type written, so
+// that Core W reads the region from it.
+pub fn operand(cx: &mut Cx, x: ExprId, hint: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+    let n = expr(cx, x, hint);
+    let Some(h) = hint else { return n };
+    cx.unify(h, cx.ty(n));
+    let name = cx.temp_name(Fresh::Tried);
+    cx.here.stmts.push(Stmt::Let(name, Written::Held, n));
+    cx.mk(Node::Var(name), cx.ty(n))
+}
+
+// `match on { good(__v) => __v, bad(b) => body }`, of type `ty`.
+fn split(
+    cx: &mut Cx,
+    on: NodeId,
+    of: Name,
+    good: Name,
+    bad: Name,
+    b: Option<Name>,
+    body: NodeId,
+    ty: TyId,
+) -> NodeId with Alloc, Panic {
+    let v = cx.names.of(b"__v");
+    let whole = cx.mk(Node::Var(v), ty);
+    let first = arm(cx, of, good, Some(v), whole);
+    let second = arm(cx, of, bad, b, body);
+    let arms = put(&mut cx.core.arms, &[first, second]);
+    cx.mk(Node::Match(MatchMode::Value, on, arms), ty)
+}
+
+// `variant(b) => body` of the prelude's `of`.
+pub fn arm(cx: &mut Cx, of: Name, variant: Name, b: Option<Name>, body: NodeId) -> Arm with
+    Alloc,
+    Panic,
+{
+    let data = given(cx, of);
+    let variant = cx.prog.variant_named(data, variant).expect("the prelude's variant");
+    let binders = if let Some(b) = b { put(&mut cx.core.names, &[b]) } else { Span::none() };
+    let pats = put(&mut cx.core.pats, &[Pat { data, variant, binders }]);
+    Arm { pats, body }
+}
+
+// The type expected of a payload: `()` and `!` fix none.
+fn payload(cx: &mut Cx, want: Option<TyId>) -> TyId with Alloc, Panic {
+    if let Some(w) = want {
+        let t = cx.infer.shallow(&cx.types, w);
+        if t != UNIT && t != NEVER { return w }
+    };
+    cx.fresh_ty()
+}
+
+// `a ?? b`: `b` runs where `a` is `None`, as that arm's body.
+pub fn coalesce(cx: &mut Cx, a: ExprId, b: ExprId, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let from = cx.here.stmts.len();
+    let w = payload(cx, want);
+    let hint = placed(cx, a, want);
+    if let Some(h) = hint { if argument(cx, h, OPTION, 0).is_none() { hint = None } };
+    let on = operand(cx, a, hint);
+    let ty = if let Some(p) = argument(cx, cx.ty(on), OPTION, 0) {
+        cx.unify(w, p);
+        p
+    } else {
+        let o = of(cx, OPTION, &[w]);
+        cx.unify(o, cx.ty(on));
+        w
+    };
+    let other = scoped(cx, b, Some(ty));
+    cx.unify(ty, cx.ty(other));
+    let n = split(cx, on, OPTION, SOME, NONE_VARIANT, None, other, ty);
+    cx.expect(want, n);
+    if cx.here.stmts.len() == from { n } else { around(cx, from, n) }
+}
+
+// How an error of one type becomes one of another: the enum and its `from` variant.
+struct Conversion: forget copy {
+    of: TyId,
+    data: DataId,
+    variant: u32,
+}
+
+// The `from` variant of the enum `to` that holds an `error`.
+fn conversion(cx: &mut Cx, error: TyId, to: TyId) -> Option<Conversion> with Alloc, Panic {
+    let Ty::Named(data, _, _) = cx.form_of(to) else { return None };
+    for k in 0..cx.prog.data(data).converts.count() {
+        let variant = rows(&cx.prog.converts, cx.prog.data(data).converts)[k];
+        let field = cx.types.tys(cx.prog.variant(data, variant).fields)[0];
+        if same(cx, error, field) { return Some(Conversion { of: to, data, variant }) }
+    };
+    None
+}
+
+// Whether `a` and `b` are one type up to regions, nothing solved.
+fn same(cx: &mut Cx, a: TyId, b: TyId) -> Bool with Alloc, Panic {
+    let t = cx.infer.trial();
+    let ok = matches(cx, a, b);
+    cx.infer.undo(t);
+    ok
+}
+
+fn matches(cx: &mut Cx, a: TyId, b: TyId) -> Bool with Alloc, Panic {
+    let a = cx.types.list(&[a]);
+    let b = cx.types.list(&[b]);
+    cx.infer.matches(&cx.types, a, b)
+}
+
+// `V(n)`, a value of the enum type `t`.
+fn wrapped(cx: &mut Cx, t: TyId, d: DataId, i: u32, n: NodeId) -> NodeId with Alloc, Panic {
+    let Ty::Named(_, _, targs) = cx.form_of(t) else { Panic.panic("an enum") };
+    let args = cx.list(&[n]);
+    let callee = Callee::Variant(d, i);
+    cx.mk(Node::Call(Call { callee, targs, caps: Span::none(), args }), t)
+}
+
+// `Ok(n)` or `Err(n)`, as `variant` says, of the `Result` type `t`.
+pub fn in_result(cx: &mut Cx, t: TyId, variant: Name, n: NodeId) -> NodeId with Alloc, Panic {
+    let d = given(cx, RESULT);
+    let i = cx.prog.variant_named(d, variant).expect("the prelude's variant");
+    wrapped(cx, t, d, i, n)
+}
+
+pub fn try_(cx: &mut Cx, x: ExprId, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+    let from = cx.here.stmts.len();
+    let hint = placed(cx, x, want);
+    let on = operand(cx, x, hint);
+    let n = if let Some(p) = argument(cx, cx.ty(on), OPTION, 0) {
+        let none = cx.hir.expr(Expr::Name(NONE_VARIANT), cx.hir.at(x));
+        let v = exit(cx, Some(none), cx.here.ret);
+        let leave = cx.mk(Node::Return(v, true), NEVER);
+        split(cx, on, OPTION, SOME, NONE_VARIANT, None, leave, p)
+    } else {
+        let ok = payload(cx, want);
+        let error = cx.fresh_ty();
+        let r = of(cx, RESULT, &[ok, error]);
+        cx.unify(r, cx.ty(on));
+        let e = cx.names.of(b"__e");
+        let leave = leave(cx, e, error);
+        split(cx, on, RESULT, OK, ERR, Some(e), leave, ok)
+    };
+    cx.expect(want, n);
+    if cx.here.stmts.len() == from { n } else { around(cx, from, n) }
+}
+
+// Leaves with the error `e`: as the `Err` of a function that answers a `Result`, else through a
+// `Throw`; converted where the error's type is another.
+fn leave(cx: &mut Cx, e: Name, error: TyId) -> NodeId with Alloc, Panic, Refuse {
+    let ret = cx.here.ret;
+    if let Some(d) = argument(cx, ret, RESULT, 1) {
+        let c = if matches(cx, error, d) { None } else { conversion(cx, error, d) };
+        let v = cx.mk(Node::Var(e), error);
+        if let Some(c) = c { v = wrapped(cx, c.of, c.data, c.variant, v) };
+        let v = in_result(cx, ret, ERR, v);
+        return cx.mk(Node::Return(Some(v), true), NEVER)
+    };
+    let throw = cx.prelude_effect(THROW);
+    let args = cx.types.list(&[error]);
+    let v = cx.mk(Node::Var(e), error);
+    let b = if let Some(b) = cap::find(cx, throw, args, Region::Ambient) {
+        b
+    } else {
+        // The one enum thrown here that the error converts to.
+        let found: Option<Conversion> = None;
+        for i in 0..cx.here.caps.len() {
+            let b = cx.here.caps[i];
+            if !cx.prog.includes(b.effect, throw) { continue };
+            let to = cx.types.tys(b.args)[0];
+            if let Some(c) = conversion(cx, error, to) { found = Some(c) }
+        };
+        let Some(c) = found else { cx.later("a `?` that no `Throw` takes") };
+        v = wrapped(cx, c.of, c.data, c.variant, v);
+        let args = cx.types.list(&[c.of]);
+        cap::need(cx, throw, args, Region::Ambient)
+    };
+    let Cap::Name(name) = b.cap else { Panic.panic("a `Throw` serves no region") };
+    let args = cx.list(&[v]);
+    cx.mk(Node::Perform(name, THROW_OP, args), NEVER)
+}

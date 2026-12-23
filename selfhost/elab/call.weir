@@ -1,0 +1,682 @@
+// Calls (docs/surface.md §5, §7, §10): what the callee is, its type arguments, its arguments in
+// their parameters' types, then the capabilities it is given, which the arguments' types may pick.
+//
+// A method is picked by the receiver's type alone (`Target`), through every borrow: a built-in's,
+// an inherent one, a trait's, then, on a box or a count, one of what it holds.
+use std::buf::{Buf};
+use ast::{Mutability};
+use builtin::{Array, Op};
+use elab::builtins;
+use elab::builtins::{Pass};
+use elab::cap;
+use elab::cap::{Installed, instance, supplied, wrapped};
+use elab::closure;
+use elab::core::{Call, Callee, Cap, FnId, Node, NodeId};
+use elab::cx::{Callback, Cx};
+use elab::emit::{name_of};
+use elab::fail;
+use elab::hir;
+use elab::hir::{Expr, ExprId, FnRow};
+use elab::lower::{expr, written};
+use elab::make;
+use elab::matching::{around};
+use elab::name::{CALL, EXPECT, ITER, Name, UNWRAP};
+use elab::place;
+use elab::place::{Use};
+use elab::prog::{Item, Shape, Sort, TParam};
+use elab::scope::{Resolved};
+use elab::sig::{head};
+use elab::trait_call;
+use elab::trait_call::{Through};
+use elab::types::{Binds, CapParam, NO_TYS, Region, Ty, TyId};
+use elab::view;
+use elab::view::{has_elem};
+use refuse::{Refuse};
+use table::{List, Span, put, rows};
+
+pub fn call(cx: &mut Cx, c: hir::Call, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+    let found = match cx.hir.get(c.callee) {
+        Expr::Name(n) => {
+            if cx.local(n).is_some() { return local(cx, n, c, want) };
+            let i = cx.scopes.item(&cx.names, cx.here.file, n);
+            if let Some(i) = i { cx.whole(i) };
+            match i {
+                Some(i) => i,
+                None => return builtins::bare(cx, n, c, want),
+            }
+        },
+        Expr::Path(p) => {
+            if trait_call::is_param(cx, p) { return trait_call::associated(cx, p, c, want) };
+            if let Some((d, i)) = place::own_variant(cx, p) {
+                return make::variant(cx, d, i, c.targs, Some(c.args), want)
+            };
+            match cx.resolve(p) {
+                Some(Resolved::Item(i)) => i,
+                Some(Resolved::Builtin(of, n)) => {
+                    return if let Some(n) = builtins::of_type(cx, of, n, c, want) {
+                        n
+                    } else {
+                        trait_call::associated(cx, p, c, want)
+                    }
+                },
+                _ => return trait_call::associated(cx, p, c, want),
+            }
+        },
+        _ => return value(cx, c, want),
+    };
+    match found {
+        Item::Fn(f) => named_fn(cx, f, c, want),
+        Item::Variant(d, i) => make::variant(cx, d, i, c.targs, Some(c.args), want),
+        Item::Builtin(n) => {
+            let o = cx.names.op(n) ?? cx.later_of("a call of", n);
+            builtins::call(cx, o, c.targs, c.caps, c.args, want)
+        },
+        Item::Data(d) if cx.prog.data(d).shape is Shape::Struct(_) => {
+            make::positional(cx, d, c.targs, c.args, want)
+        },
+        // An item that is not called hides no op of its name.
+        i => {
+            let n = name_of(cx, i);
+            trait_call::bare_op(cx, n, c.args, want) ?? cx.later_of("a call of", n)
+        },
+    }
+}
+
+// A call of `f` as `c` writes it.
+pub fn named_fn(cx: &mut Cx, f: FnId, c: hir::Call, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let targs = targs(cx, cx.prog.fn_of(f).tparams, 0, c.targs);
+    apply(cx, f, targs, None, c.args, c.caps, want)
+}
+
+// The program's function of row `f`, which lowering calls for a form that stands for it.
+pub fn known(cx: &mut Cx, f: FnRow, args: Span<ExprId>, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let core = cx.hir.fn_row(f).name;
+    for g in &cx.prog.fns, i in 0u32.. {
+        if g.from == Some(f) { return whole_fn(cx, FnId(i), args, want) }
+    };
+    cx.later_of("the function", core)
+}
+
+// `known`, by the function's Core W name, `range__std__slice`.
+pub fn known_core(cx: &mut Cx, core: Str, args: Span<ExprId>, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let n = cx.names.of(core.as_bytes());
+    let Some(Item::Fn(f)) = cx.prog.item(n) else { cx.later_of("the function", n) };
+    whole_fn(cx, f, args, want)
+}
+
+fn whole_fn(cx: &mut Cx, f: FnId, args: Span<ExprId>, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    cx.whole(Item::Fn(f));
+    let targs = targs(cx, cx.prog.fn_of(f).tparams, 0, None);
+    apply(cx, f, targs, None, args, None, want)
+}
+
+// The type arguments of a callee over `ps`: a variable for each of its first `inferred` and for
+// each not written.
+pub fn targs(
+    cx: &mut Cx,
+    ps: Span<TParam>,
+    inferred: usize,
+    ts: Option<Span<hir::TypeId>>,
+) -> List<TyId> with Alloc, Panic, Refuse {
+    let out: Buf<TyId> = Buf::new();
+    let ts = ts ?? Span::none();
+    let k = 0;
+    for i in 0..ps.count() {
+        if let Sort::Region = rows(&cx.prog.tparams, ps)[i].sort { continue };
+        out.push(
+            if inferred <= k && k - inferred < ts.count() {
+                written(cx, rows(&cx.hir.type_lists, ts)[k - inferred])
+            } else {
+                cx.fresh_ty()
+            },
+        );
+        k += 1
+    };
+    cx.types.list(&out)
+}
+
+// Operands already lowered, as the arguments of a row.
+pub fn lowered(cx: &mut Cx, ns: &[NodeId], rest: Span<ExprId>) -> Span<ExprId> with Alloc, Panic {
+    let out: Buf<ExprId> = Buf::new();
+    for n in ns { out.push(cx.hir.expr(Expr::Lowered(n.0), 0)) };
+    out.extend_from_slice(rows(&cx.hir.expr_lists, rest));
+    put(&mut cx.hir.expr_lists, &out)
+}
+
+// A call of `f`; `recv` is a method's receiver, lowered.
+pub fn apply(
+    cx: &mut Cx,
+    f: FnId,
+    targs: List<TyId>,
+    recv: Option<NodeId>,
+    args: Span<ExprId>,
+    caps: Option<Span<hir::Cap>>,
+    want: Option<TyId>,
+) -> NodeId with Alloc, Panic, Refuse {
+    let sig = cx.prog.fn_of(f);
+    let b = instance(cx, sig.tparams, targs);
+    let given: Buf<NodeId> = Buf::new();
+    if let Some(n) = recv {
+        let t = rows(&cx.prog.params, sig.params)[0].ty;
+        let t = cx.types.subst(t, &b);
+        cx.unify(t, cx.ty(n));
+        given.push(n)
+    };
+    if let Some(w) = want {
+        let ret = cx.types.subst(sig.ret, &b);
+        cx.unify(w, ret);
+    };
+    callbacks(cx, sig.tparams, sig.caps, &b);
+    for i in 0..args.count() {
+        let p = rows(&cx.prog.params, sig.params)[given.len()];
+        let n = argument(cx, cx.hir.nth(args, i), p.ty, sig.tparams, &b);
+        // An owner is the region its parameter names.
+        if let Ty::Owner(_, _) = cx.types.get(p.ty) {
+            if let Node::Var(x) = cx.core.get(n) { b.regions.push((p.name, Region::Named(x))) }
+        };
+        given.push(n)
+    };
+    cap::determine(cx, sig.tparams, &b);
+    let installed: Buf<Installed> = Buf::new();
+    let caps = given_caps(cx, caps, sig.caps, &b, &mut installed);
+    // Again: an argument may have named a region of the result.
+    let ret = cx.types.subst(sig.ret, &b);
+    if let Some(w) = want {
+        cx.unify(w, ret);
+    };
+    let args = cx.list(&given);
+    let caps = cx.cap_list(&caps);
+    let n = cx.mk(Node::Call(Call { callee: Callee::Fn(f), targs, caps, args }), ret);
+    wrapped(cx, n, &installed)
+}
+
+// Argument `e` for a parameter declared `of` over `ps`, which `b` instantiates.
+pub fn argument(cx: &mut Cx, e: ExprId, of: TyId, ps: Span<TParam>, b: &Binds) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let t = cx.types.subst(of, b);
+    let before = cx.before();
+    let n = lent(cx, e, of, t);
+    let n = weaken(cx, of, ps, before, n);
+    cx.unify(t, cx.ty(n));
+    n
+}
+
+// `e` for a parameter declared `of`, `t` in this call. Where that is a `&T` of a scalar `T`, or one
+// still open, a literal is borrowed, and so is any `Str`, a view already (docs/surface.md §8).
+fn lent(cx: &mut Cx, e: ExprId, of: TyId, t: TyId) -> NodeId with Alloc, Panic, Refuse {
+    let Ty::Borrow(Mutability::Shared, _, _) = cx.form_of(of) else { return expr(cx, e, Some(t)) };
+    let Ty::Borrow(_, p, _) = cx.form_of(t) else { return expr(cx, e, Some(t)) };
+    let (scalar, text) = match cx.form_of(p) {
+        Ty::Var(_) | Ty::Str => (true, true),
+        Ty::Int | Ty::Fixed(_) | Ty::Float(_) | Ty::Bool | Ty::Char => (true, false),
+        _ => (false, false),
+    };
+    if scalar && is_literal(cx, e) { return place::borrow(cx, Mutability::Shared, e, Some(t)) };
+    let before = cx.before();
+    let n = expr(cx, e, Some(t));
+    if !text || cx.form(n) != Ty::Str { return n };
+    let n = cx.hoist(before, n);
+    if !cx.core.is_place(n) { cx.later("a `Str` lent where no `let` can hold it") };
+    place::one_borrow(cx, Mutability::Shared, n)
+}
+
+fn is_literal(cx: &Cx, e: ExprId) -> Bool with Panic {
+    match cx.hir.get(e) {
+        Expr::Bool(_) | Expr::Int(_, _) | Expr::Byte(_) | Expr::Char(_) => true,
+        Expr::Float(_, _) | Expr::Str(_) => true,
+        Expr::Unary(hir::UnOp::Neg, x) => cx.hir.get(x) is Expr::Int(_, _) | Expr::Float(_, _),
+        _ => false,
+    }
+}
+
+// The capabilities a call is given: as written, else those its callee's row takes at `b`.
+fn given_caps(
+    cx: &mut Cx,
+    caps: Option<Span<hir::Cap>>,
+    row: List<CapParam>,
+    b: &Binds,
+    installed: &mut Buf<Installed>,
+) -> Buf<Cap> with Alloc, Panic, Refuse {
+    if let Some(cs) = caps { named(cx, cs) } else { supplied(cx, row, b, installed) }
+}
+
+// Notes each parameter of `ps` whose bound a closure may meet and whose type is open at `b`.
+fn callbacks(cx: &mut Cx, ps: Span<TParam>, row: List<CapParam>, b: &Binds) with Alloc, Panic {
+    for i in 0..cx.types.caps.get(row).len() {
+        let c = cx.types.caps.get(row)[i];
+        if !closure::is_closure_trait(cx, c.effect) { continue };
+        let args = cx.types.subst_all(c.args, b);
+        callback(cx, c.effect, args)
+    };
+    for i in 0..ps.count() {
+        let p = rows(&cx.prog.tparams, ps)[i];
+        for k in 0..p.canon.count() {
+            let c = rows(&cx.prog.canon_bounds, p.canon)[k];
+            if !closure::is_closure_trait(cx, c.effect) { continue };
+            let args: Buf<TyId> = Buf::new();
+            args.push(cx.types.of(Ty::Param(p.name)));
+            args.extend_from_slice(cx.types.tys(c.args));
+            let args = cx.types.list(&args);
+            let args = cx.types.subst_all(args, b);
+            callback(cx, c.effect, args)
+        }
+    }
+}
+
+fn callback(cx: &mut Cx, of: elab::types::EffectId, args: List<TyId>) with Alloc, Panic {
+    let ty = cx.types.tys(args)[0];
+    if let Ty::Var(_) = cx.form_of(ty) { cx.here.callbacks.push(Callback { ty, of, args }) }
+}
+
+// Capabilities as written.
+pub fn named(cx: &Cx, cs: Span<hir::Cap>) -> Buf<Cap> with Alloc, Panic {
+    let out: Buf<Cap> = Buf::new();
+    for &c in rows(&cx.hir.caps, cs) { out.push(cx.cap_given(c)) };
+    out
+}
+
+// `f(…)`, `f` a local: a callback, a boxed closure or a borrow of one, or a value whose type has an
+// `Fn` bound or impl.
+fn local(cx: &mut Cx, f: Name, c: hir::Call, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let l = cx.local(f).expect("the caller found it");
+    let Some(sig) = function(cx, l.ty) else {
+        let before = cx.before();
+        let n = place::place(cx, c.callee, Use::Read, None);
+        return closure::call(cx, before, n, c.args, want)
+    };
+    let sig = cx.types.fn_of(sig);
+    let b = Binds::new();
+    let here = cx.ambient();
+    for i in 0..cx.types.names.get(sig.regions).len() {
+        let r = cx.types.names.get(sig.regions)[i];
+        b.regions.push((r, cx.infer.fresh_region(here)))
+    };
+    let given: Buf<NodeId> = Buf::new();
+    for i in 0..c.args.count() {
+        let of = cx.types.tys(sig.params)[i];
+        given.push(argument(cx, cx.hir.nth(c.args, i), of, Span::none(), &b))
+    };
+    let installed: Buf<Installed> = Buf::new();
+    let caps = given_caps(cx, c.caps, sig.caps, &b, &mut installed);
+    let ret = cx.types.subst(sig.ret, &b);
+    if let Some(w) = want {
+        cx.unify(w, ret);
+    };
+    let args = cx.list(&given);
+    let caps = cx.cap_list(&caps);
+    let callee = Callee::Local(l.core);
+    let n = cx.mk(Node::Call(Call { callee, targs: NO_TYS, caps, args }), ret);
+    wrapped(cx, n, &installed)
+}
+
+// The signature a value of type `t` is called at, as a callback or a boxed closure is.
+fn function(cx: &Cx, t: TyId) -> Option<elab::types::FnTyId> with Panic {
+    match cx.form_of(t) {
+        Ty::Fn(f) | Ty::Dyn(_, _, _, f) => Some(f),
+        Ty::Borrow(_, u, _) => match cx.form_of(u) {
+            Ty::Dyn(_, _, _, f) => Some(f),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// How a boxed closure that is no local is bound to be called.
+enum Held: forget copy {
+    Box(Mutability),
+    Borrowed,
+}
+
+// `(e)(…)`: a boxed closure in a place is borrowed first, `{ let __bcN = &e; __bcN(…) }`; any
+// other value is called through its type's `Fn` bound or impl.
+fn value(cx: &mut Cx, c: hir::Call, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+    let held = cx.tried(|cx: &mut Cx| {
+        let n = expr(cx, c.callee, None);
+        match cx.form(n) {
+            Ty::Dyn(_, m, _, _) => Some(Held::Box(m)),
+            Ty::Borrow(_, u, _) if cx.form_of(u) is Ty::Dyn(_, _, _, _) => Some(Held::Borrowed),
+            _ => None,
+        }
+    });
+    let Some(held) = held else {
+        let before = cx.before();
+        let n = place::place(cx, c.callee, Use::Read, None);
+        return closure::call(cx, before, n, c.args, want)
+    };
+    let name = cx.callee_name();
+    let at = cx.hir.at(c.callee);
+    let init = match held {
+        Held::Box(m) => cx.hir.expr(Expr::Borrow(m, c.callee), at),
+        Held::Borrowed => c.callee,
+    };
+    let callee = cx.hir.expr(Expr::Name(name), at);
+    let c = c;
+    c.callee = callee;
+    let again = cx.hir.expr(Expr::Call(c), at);
+    let stmts = put(&mut cx.hir.stmts, &[hir::Stmt::Let(name, None, init)]);
+    let b = cx.hir.expr(Expr::Block(hir::Block { stmts, tail: Some(again) }), at);
+    expr(cx, b, want)
+}
+
+// `n`, begun at `before`, as a parameter written `declared` takes it: an array or a buffer borrowed
+// is viewed, a `&mut` weakens to `&`, a `&Box<T>` to `&T` (docs/surface.md §8). `ps`: the callee's
+// parameters, whose own a `&P` takes any borrow as it is.
+pub fn weaken(cx: &mut Cx, declared: TyId, ps: Span<TParam>, before: u32, n: NodeId) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let Ty::Borrow(to, p, _) = cx.form_of(declared) else { return n };
+    let n = if let Ty::Slice(_) = cx.form_of(p) { unsized(cx, before, n, to) } else { n };
+    let Ty::Borrow(from, a, _) = cx.form(n) else { return n };
+    let layers = 1usize;
+    if is_named(cx, p, ps) {
+        while let Ty::Boxed(_, u) = cx.form_of(a) {
+            a = u;
+            layers += 1
+        }
+    };
+    let weakens = to == Mutability::Shared && from == Mutability::Mut;
+    if !weakens && layers == 1 { return n };
+    // `&**&b` is `&*b`.
+    let n = match cx.core.get(n) {
+        Node::Borrow(m, x) if m == to && cx.core.is_place(x) => {
+            layers -= 1;
+            x
+        },
+        _ => {
+            let n = cx.hoist(before, n);
+            if !cx.core.is_place(n) { return n };
+            n
+        },
+    };
+    for _ in 0..layers { n = place::one_deref(cx, n) };
+    place::one_borrow(cx, to, n)
+}
+
+// `n` where a `&[T]`, or with `to` a `&mut [T]`, is wanted: a borrowed array's or buffer's view, a
+// `&mut` reborrowed shared before a shared one is made; any other value as it is.
+pub fn unsized(cx: &mut Cx, before: u32, n: NodeId, to: Mutability) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let Ty::Borrow(from, a, _) = cx.form(n) else { return n };
+    if to == Mutability::Mut && from == Mutability::Shared { return n };
+    let elem = match cx.form_of(a) {
+        Ty::Array(_, u) => Some(u),
+        Ty::Named(d, _, _) if view::is_buf(cx, d) => None,
+        _ => return n,
+    };
+    let n = if to == Mutability::Shared && from == Mutability::Mut {
+        let x = if let Node::Borrow(_, x) = cx.core.get(n) {
+            x
+        } else {
+            let x = cx.hoist(before, n);
+            place::one_deref(cx, x)
+        };
+        place::one_borrow(cx, to, x)
+    } else {
+        n
+    };
+    let Some(u) = elem else {
+        let args = lowered(cx, &[n], Span::none());
+        return known_core(
+            cx,
+            match to {
+                Mutability::Mut => "Buf__std__buf__as_mut_slice",
+                Mutability::Shared => "Buf__std__buf__as_slice",
+            },
+            args,
+            None,
+        )
+    };
+    let ty = cx.types.view(to, u);
+    let o = if to == Mutability::Mut { Array::ViewMut } else { Array::View };
+    cx.op(Op::Array(o), &[n], ty)
+}
+
+// Whether a parameter's pointee names a type that is no `Box`: no variable, and none of `ps`.
+fn is_named(cx: &Cx, p: TyId, ps: Span<TParam>) -> Bool with Panic {
+    match cx.form_of(p) {
+        Ty::Var(_) | Ty::Boxed(_, _) => false,
+        Ty::Param(n) => {
+            for q in rows(&cx.prog.tparams, ps) { if q.name == n { return false } };
+            true
+        },
+        _ => true,
+    }
+}
+
+// What a method call names.
+enum Target: forget copy {
+    Builtin(Pass),
+    Inherent(FnId, hir::Recv),
+    Trait(Through),
+    // A closure's `call`.
+    Closure,
+    // A function of `std::iter` over an iterator lent `&mut`.
+    Iterator(FnId),
+    // A method of what the receiver, a box or a count, holds.
+    Pointee,
+}
+
+// How its method takes the receiver: `None`: as it is.
+fn taken(cx: &Cx, t: Target, name: Name) -> Option<hir::Recv> with Panic {
+    match t {
+        Target::Builtin(Pass::AsIs) | Target::Pointee => None,
+        Target::Builtin(Pass::As(r)) => Some(r),
+        Target::Inherent(_, r) => Some(r),
+        Target::Trait(t) => trait_call::recv(cx, t, name),
+        Target::Closure | Target::Iterator(_) => Some(hir::Recv::Borrow(Mutability::Mut)),
+    }
+}
+
+// The method `m` names on a receiver of type `t`.
+fn target(cx: &mut Cx, m: hir::Method, t: TyId) -> Target with Alloc, Panic, Refuse {
+    if let Some(p) = builtins::receiver(cx, t, m.name) { return Target::Builtin(p) };
+    let u = peeled(cx, t).0;
+    // A literal is of its default type where that has the method.
+    let of = if cx.infer.lit(&cx.types, u).is_some() { default(cx, u) } else { u };
+    if let Some(h) = head(cx, of) {
+        if let Some(f) = cx.prog.method(h, m.name) {
+            cx.whole(Item::Fn(f));
+            let from = cx.prog.fn_of(f).from.expect("a method has its text");
+            if let Some(r) = cx.hir.fn_row(from).recv {
+                if u != of {
+                    cx.unify(u, of);
+                };
+                return Target::Inherent(f, r)
+            }
+        }
+    };
+    if m.name == CALL && closure::has_call(cx, u) { return Target::Closure };
+    if let Some(t) = trait_call::find(cx, m, t) { return Target::Trait(t) };
+    match cx.form_of(u) {
+        Ty::Boxed(_, _) | Ty::Rc(_, _, _) => Target::Pointee,
+        _ => {
+            let f = if m.targs.is_none() { view::iterates(cx, m.name, u) } else { None };
+            Target::Iterator(f ?? cx.later_of("method", m.name))
+        },
+    }
+}
+
+fn default(cx: &mut Cx, t: TyId) -> TyId with Alloc, Panic {
+    let s = cx.infer.trial();
+    let d = cx.infer.default_literal(&cx.types, t);
+    cx.infer.undo(s);
+    d
+}
+
+// `t` past every borrow, and how many there are.
+pub fn peeled(cx: &Cx, t: TyId) -> (TyId, usize) with Panic {
+    let t = cx.infer.shallow(&cx.types, t);
+    let depth = 0usize;
+    while let Ty::Borrow(_, u, _) = cx.types.get(t) {
+        t = cx.infer.shallow(&cx.types, u);
+        depth += 1
+    };
+    (t, depth)
+}
+
+// `x.m(…)`: a perform on capability `x`, else a method of `x`'s type.
+pub fn method(cx: &mut Cx, m: hir::Method, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+    if let Expr::Name(x) = cx.hir.get(m.recv) {
+        // A capability the program names `x` comes before a value of that name.
+        let named = if let Some(c) = cx.cap_written(x) { c.written } else { false };
+        if named || cx.local(x).is_none() {
+            if let Some(n) = trait_call::perform(cx, x, m, want) { return n }
+        }
+    };
+    if let Some(n) = view::method(cx, m, want) { return n };
+    // The operand of `.expect(…)` and of `.unwrap()` is found its region as `?`'s is.
+    if m.name == EXPECT || m.name == UNWRAP {
+        if let Some(h) = fail::placed(cx, m.recv, want) {
+            let from = cx.here.stmts.len();
+            let before = cx.before();
+            let n = fail::operand(cx, m.recv, Some(h));
+            let n = on(cx, m, before, n, want);
+            return around(cx, from, n)
+        }
+    };
+    if has_elem(cx, m.recv) {
+        if let Some(mutability) = element(cx, m) {
+            let recv = cx.hir.expr(Expr::Borrow(mutability, m.recv), 0);
+            return method(
+                cx,
+                hir::Method { recv, name: m.name, targs: m.targs, args: m.args },
+                want,
+            )
+        }
+    };
+    let before = cx.before();
+    let n = place::place(cx, m.recv, Use::Read, None);
+    on(cx, m, before, n, want)
+}
+
+// The borrow method `m` takes of its receiver, a place with an index step on its path, so that no
+// element is copied; `None` where it reads it. A range is a view, borrowed whatever its method.
+fn element(cx: &mut Cx, m: hir::Method) -> Option<Mutability> with Alloc, Panic, Refuse {
+    let ranged = cx.hir.get(m.recv) is Expr::Index(_, hir::Index::Range(_, _));
+    // A view's own form (`elab::view`), no method of a type.
+    if ranged && m.name == ITER { return Some(Mutability::Shared) };
+    let found = cx.tried(|cx: &mut Cx| {
+        let n = place::place(cx, m.recv, Use::Borrow(Mutability::Shared), None);
+        let at = cx.ty(n);
+        loop {
+            let of = target(cx, m, at);
+            let Target::Pointee = of else { break taken(cx, of, m.name) };
+            at = place::target(cx, peeled(cx, at).0).expect("a pointer")
+        }
+    });
+    match found {
+        Some(hir::Recv::Borrow(m)) => Some(m),
+        _ if ranged => Some(Mutability::Shared),
+        _ => None,
+    }
+}
+
+// Method `m` on the lowered receiver `n`, begun at `before`.
+pub fn on(cx: &mut Cx, m: hir::Method, before: u32, n: NodeId, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    loop {
+        let t = cx.ty(n);
+        let depth = peeled(cx, t).1;
+        match target(cx, m, t) {
+            Target::Builtin(p) => {
+                let n = match p {
+                    Pass::As(hir::Recv::Borrow(_)) if 0 < depth => n,
+                    Pass::As(r) => receiver(cx, before, n, depth, r),
+                    Pass::AsIs => n,
+                };
+                return builtins::method(cx, t, m, before, n, want)
+            },
+            Target::Inherent(f, r) => {
+                let n = receiver(cx, before, n, depth, r);
+                let ps = cx.prog.fn_of(f).tparams;
+                let own = cx.hir.fn_row(cx.prog.fn_of(f).from.expect("its text")).tparams;
+                let targs = targs(cx, ps, outer(cx, ps, own), m.targs);
+                return apply(cx, f, targs, Some(n), m.args, None, want)
+            },
+            Target::Trait(t) => return trait_call::through(cx, t, m, before, n, want),
+            Target::Closure => return closure::call(cx, before, n, m.args, want),
+            Target::Iterator(f) => {
+                let n = receiver(cx, before, n, depth, hir::Recv::Borrow(Mutability::Mut));
+                let targs = targs(cx, cx.prog.fn_of(f).tparams, 0, None);
+                return apply(cx, f, targs, Some(n), m.args, None, want)
+            },
+            Target::Pointee => {
+                n = cx.hoist(before, n);
+                n = place::derefs(cx, before, n, depth);
+                n = place::one_deref(cx, n)
+            },
+        }
+    }
+}
+
+// How many of `ps`, a method's type parameters, are not its `own`: its type's, inferred.
+fn outer(cx: &Cx, ps: Span<TParam>, own: Span<hir::TParam>) -> usize with Panic {
+    let n = 0;
+    for p in rows(&cx.prog.tparams, ps) {
+        let Sort::Type = p.sort else { continue };
+        for q in rows(&cx.hir.tparams, own) { if q.name == p.name { return n } };
+        n += 1
+    };
+    n
+}
+
+// Receiver `n`, `depth` borrows above its own type, as a method taking `r` is given it.
+pub fn receiver(cx: &mut Cx, before: u32, n: NodeId, depth: usize, r: hir::Recv) -> NodeId with
+    Alloc,
+    Panic,
+{
+    let to = match r {
+        hir::Recv::Value => {
+            // An owner taken whole serves its region no more.
+            if let (Node::Var(x), Ty::Owner(_, _)) = (cx.core.get(n), cx.form(n)) {
+                cx.here.moved.push(x)
+            };
+            return place::derefs(cx, before, n, depth)
+        },
+        hir::Recv::Borrow(m) => m,
+    };
+    if depth == 0 {
+        let n = cx.hoist(before, n);
+        return place::one_borrow(cx, to, n)
+    };
+    let n = place::derefs(cx, before, n, depth - 1);
+    // A `&self` method through a `&mut` takes the reborrow `&*x`.
+    if let Ty::Borrow(Mutability::Mut, _, _) = cx.form(n) {
+        if to == Mutability::Shared {
+            let n = place::derefs(cx, before, n, 1);
+            return place::one_borrow(cx, to, n)
+        }
+    };
+    n
+}

@@ -1,0 +1,661 @@
+// Operands in written order (docs/surface.md §5 "Order"). An operand is what it yields when its turn
+// comes, and stays in place only when nothing evaluated between that turn and the place can change
+// what it yields, or writes by name what it lends. Lowering binds a borrowed temporary before its
+// statement, so what is written before the temporary is evaluated after it; here, on a settled body
+// and before its values' ends are put in, each operand the temporary could change is bound first.
+//
+// One walk visits a statement in written order, each temporary's value where the temporary stands,
+// and logs what each operand reads and writes (elab::touches). A temporary looks up in the log only
+// the spots it touches, so a statement costs what it holds.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use ast::{Mutability};
+use builtin::{Generational, Op};
+use elab::core::{BlockId, Callee, Node, NodeId, Stmt, Written as How};
+use elab::cx::{Cx};
+use elab::name::{Fresh, LEN, Name};
+use elab::settle::{annotated};
+use elab::touches::{Does, Eval, Touches};
+use elab::types::{CapParam, Ty};
+use elab::walk::{Part, under};
+use table::{List, Span, put, rows};
+
+// Puts the operands of `body`, whose capability parameters are `caps`, in written order.
+pub fn order(cx: &mut Cx, caps: List<CapParam>, body: BlockId) with Alloc, Panic {
+    if !moved_ahead(cx, Part::Block(body)) { return };
+    let o = Order { next: 0, touches: Touches::new(cx, caps, body) };
+    o.node(cx, Part::Block(body))
+}
+
+struct Order {
+    // The last `__oN` bound.
+    next: u32,
+    touches: Touches,
+}
+
+// A temporary bound before the statement that uses it, `let __b1 = …;`.
+struct Temp: forget copy {
+    name: Name,
+    how: How,
+    init: NodeId,
+}
+
+// What a walk found must be done.
+enum Step: forget copy {
+    // The operand is bound.
+    Bind(NodeId),
+    // The temporary is.
+    Temp(usize),
+}
+
+// An operand visited, or one being visited.
+struct Operand: forget copy {
+    id: NodeId,
+    // The visited operand it is part of; itself for the largest.
+    whole: usize,
+    // It is evaluated already, bound or with a temporary it is part of.
+    done: Bool,
+    // Something may take it as a value from a local.
+    binds: Bool,
+}
+
+// What an operand did.
+struct Entry {
+    node: usize,
+    // With what each spot reaches.
+    reads: Buf<u32>,
+    writes: Buf<u32>,
+    stops: Bool,
+    runs: Bool,
+    leaves: Bool,
+}
+
+// Entries by the spots they touch.
+struct Touched {
+    at: HashMap<u32, Buf<usize>>,
+    // By each spot that holds one they touch, itself included.
+    under: HashMap<u32, Buf<usize>>,
+}
+
+// The entries of a log that may still be evaluated ahead, by what they do.
+struct Index {
+    readers: Touched,
+    writers: Touched,
+    // Those that may stop, those that write, those that call and those that may leave.
+    stoppers: Buf<usize>,
+    changers: Buf<usize>,
+    runners: Buf<usize>,
+    leavers: Buf<usize>,
+}
+
+// A walk over one statement in written order.
+struct Walk {
+    // Each temporary's place in the statement, and its value.
+    temps: HashMap<Name, (usize, NodeId)>,
+    met: Buf<Bool>,
+    // How many temporaries are not met.
+    left: usize,
+    operands: Buf<Operand>,
+    log: Buf<Entry>,
+    by: Index,
+    steps: Buf<Step>,
+}
+
+// Whether evaluating `n` only yields a value: what stands ahead of it then yields the same.
+fn quiet(cx: &Cx, n: NodeId) -> Bool with Panic {
+    match cx.core.get(n) {
+        Node::Var(_) | Node::Const(_) => true,
+        Node::Field(b, _) | Node::ReflectField(b, _) => quiet(cx, b),
+        Node::Deref(b, caps) => caps.len == 0 && quiet(cx, b),
+        Node::Binary(_, a, b) => quiet(cx, a) && quiet(cx, b),
+        _ => is_literal(cx, n),
+    }
+}
+
+// Whether form `n` puts ahead of an operand something written before it, which may change it.
+fn swaps(cx: &Cx, n: NodeId) -> Bool with Panic {
+    let first = if let Some((_, e)) = compound(cx, n) {
+        e
+    } else if let Some((_, low, _)) = open_range(cx, n) {
+        low
+    } else if let Some((_, x)) = generational_store(cx, n) {
+        x
+    } else {
+        return false
+    };
+    !quiet(cx, first)
+}
+
+// Whether a form of the statement `n` swaps, those of a block in it aside.
+fn any_swaps(cx: &Cx, n: NodeId) -> Bool with Panic {
+    if swaps(cx, n) { return true };
+    let at = under(Part::Node(n));
+    while let Some(r) = at.next(&cx.core) {
+        if let Part::Node(x) = r { if any_swaps(cx, x) { return true } }
+    };
+    false
+}
+
+// Whether something in `q` may be evaluated ahead of what is written before it: without, the body
+// is in written order.
+fn moved_ahead(cx: &Cx, q: Part) -> Bool with Panic {
+    match q {
+        Part::Block(b) => for &s in rows(&cx.core.stmts, cx.core.block_of(b).stmts) {
+            if temp(cx, s).is_some() { return true }
+        },
+        Part::Node(n) => if swaps(cx, n) { return true },
+    };
+    let at = under(q);
+    while let Some(r) = at.next(&cx.core) { if moved_ahead(cx, r) { return true } };
+    false
+}
+
+// The temporary `s` binds.
+fn temp(cx: &Cx, s: Stmt) -> Option<Temp> {
+    let Stmt::Let(name, how, init) = s else { return None };
+    if cx.names.made_as(name) is Some((Fresh::Borrow, _)) {
+        Some(Temp { name, how, init })
+    } else {
+        None
+    }
+}
+
+fn init_of(s: Stmt) -> NodeId {
+    match s {
+        Stmt::Let(_, _, n) | Stmt::Expr(n) => n,
+    }
+}
+
+// The operands of the assignment `n` where it is `place op= e`: the place read again and `e`, which
+// is written before it.
+fn compound(cx: &Cx, n: NodeId) -> Option<(NodeId, NodeId)> with Panic {
+    let Node::Assign(p, v) = cx.core.get(n) else { return None };
+    if !cx.core.reads_again(n) || !cx.core.is_place(p) { return None };
+    let (again, e) = match cx.core.get(v) {
+        Node::Binary(_, a, b) => (a, b),
+        // Of `Bool`s an `if` on the first, the second in the branch that is no literal.
+        Node::If(a, t, f) => {
+            let (t, f) = (cx.core.block_of(t).tail?, cx.core.block_of(f).tail?);
+            (a, if is_literal(cx, f) { t } else { f })
+        },
+        Node::Call(k) if k.args.count() == 2 => (cx.core.nth(k.args, 0), cx.core.nth(k.args, 1)),
+        _ => return None,
+    };
+    if cx.core.is_place(again) { Some((again, e)) } else { None }
+}
+
+fn is_literal(cx: &Cx, n: NodeId) -> Bool with Panic {
+    match cx.core.get(n) {
+        Node::Unit | Node::Bool(_) | Node::Int(_, _) | Node::Float(_, _) | Node::Char(_) => true,
+        Node::Str(_) | Node::ByteStr(_) => true,
+        _ => false,
+    }
+}
+
+// The view, the low bound and the length of a range without an end.
+fn open_range(cx: &Cx, n: NodeId) -> Option<(NodeId, NodeId, NodeId)> with Panic {
+    let Node::Call(k) = cx.core.get(n) else { return None };
+    if !cx.core.reads_again(n) || k.args.count() != 3 { return None };
+    Some((cx.core.nth(k.args, 0), cx.core.nth(k.args, 1), cx.core.nth(k.args, 2)))
+}
+
+// The `Gen` and the value of `*g = x`.
+fn generational_store(cx: &Cx, n: NodeId) -> Option<(NodeId, NodeId)> with Panic {
+    let Node::Call(k) = cx.core.get(n) else { return None };
+    let Callee::Op(Op::Gen(Generational::Set)) = k.callee else { return None };
+    if k.args.count() != 2 { return None };
+    Some((cx.core.nth(k.args, 0), cx.core.nth(k.args, 1)))
+}
+
+// Adds the names of the temporaries `q` uses.
+fn temps_used(cx: &Cx, q: Part, out: &mut HashSet<Name>) with Alloc, Panic {
+    if let Part::Node(n) = q {
+        if let Node::Var(x) = cx.core.get(n) {
+            if cx.names.made_as(x) is Some((Fresh::Borrow, _)) {
+                out.insert(x);
+            }
+        }
+    };
+    let at = under(q);
+    while let Some(r) = at.next(&cx.core) { temps_used(cx, r, out) }
+}
+
+fn push(to: &mut HashMap<u32, Buf<usize>>, spot: u32, entry: usize) with Alloc {
+    if let Some(es) = to.get_mut(&spot) {
+        es.push(entry);
+        return
+    };
+    to.insert(spot, Buf::from_slice(&[entry]));
+}
+
+impl Touched {
+    fn new() -> Touched with Alloc {
+        Touched { at: HashMap::new(), under: HashMap::new() }
+    }
+
+    fn add(&mut self, t: &Touches, spot: u32, entry: usize) with Alloc, Panic {
+        push(&mut self.at, spot, entry);
+        let up = Some(spot);
+        while let Some(s) = up {
+            push(&mut self.under, s, entry);
+            up = t.holder(s)
+        }
+    }
+
+    // Takes the entries that touch what overlaps `spot`.
+    fn take(&mut self, t: &Touches, spot: u32, out: &mut Buf<usize>) with Alloc, Free, Panic {
+        if let Some(es) = self.under.remove(&spot) { out.extend_from_slice(&es) };
+        let up = t.holder(spot);
+        while let Some(s) = up {
+            if let Some(es) = self.at.remove(&s) { out.extend_from_slice(&es) };
+            up = t.holder(s)
+        }
+    }
+}
+
+fn take_all(from: &mut Buf<usize>, out: &mut Buf<usize>) with Alloc {
+    out.extend_from_slice(from);
+    from.clear()
+}
+
+impl Index {
+    fn add(&mut self, t: &Touches, e: &Entry, at: usize) with Alloc, Panic {
+        for &s in &e.reads { self.readers.add(t, s, at) };
+        for &s in &e.writes { self.writers.add(t, s, at) };
+        if e.stops { self.stoppers.push(at) };
+        if !e.writes.is_empty() { self.changers.push(at) };
+        if e.runs { self.runners.push(at) };
+        if e.leaves { self.leavers.push(at) }
+    }
+
+    // Takes the entries that entry `at` of `log` can change or that can change it. Each is evaluated
+    // ahead from here on, so a list that leads to one is taken whole.
+    fn take(&mut self, t: &Touches, log: &Buf<Entry>, at: usize, out: &mut Buf<usize>) with
+        Alloc,
+        Panic,
+    {
+        let e = &log[at];
+        for &s in &e.reads { self.writers.take(t, s, out) };
+        for &s in &e.writes {
+            self.writers.take(t, s, out);
+            self.readers.take(t, s, out)
+        };
+        if e.stops { take_all(&mut self.changers, out) };
+        if e.stops || !e.writes.is_empty() { take_all(&mut self.stoppers, out) };
+        if e.runs { take_all(&mut self.leavers, out) };
+        if e.leaves { take_all(&mut self.runners, out) }
+    }
+}
+
+impl Walk {
+    fn new(run: &Buf<Temp>) -> Walk with Alloc {
+        let w = Walk {
+            temps: HashMap::new(),
+            met: Buf::new(),
+            left: run.len(),
+            operands: Buf::new(),
+            log: Buf::new(),
+            by: Index {
+                readers: Touched::new(),
+                writers: Touched::new(),
+                stoppers: Buf::new(),
+                changers: Buf::new(),
+                runners: Buf::new(),
+                leavers: Buf::new(),
+            },
+            steps: Buf::new(),
+        };
+        for t in run, k in 0.. {
+            w.temps.insert(t.name, (k, t.init));
+            w.met.push(false)
+        };
+        w
+    }
+
+    // The largest visited operand `n` is part of, that no step evaluated ahead.
+    fn whole(&mut self, n: usize) -> usize with Panic {
+        let top = n;
+        while self.operands[top].whole != top { top = self.operands[top].whole };
+        let at = n;
+        while at != top {
+            let next = self.operands[at].whole;
+            self.operands[at].whole = top;
+            at = next
+        };
+        top
+    }
+}
+
+impl Order {
+    // Visits `n` in written order; `binds`, whether it is an operand, not a statement. `None` once
+    // every temporary is met: nothing left is evaluated ahead of anything.
+    fn walk(&mut self, cx: &mut Cx, n: NodeId, binds: Bool, w: &mut Walk) -> Option<usize> with
+        Alloc,
+        Panic,
+    {
+        if w.left == 0 { return None };
+        let binds = binds && !(cx.types.get(cx.ty(n)) is Ty::Fn(_) | Ty::Never);
+        let me = w.operands.len();
+        w.operands.push(Operand { id: n, whole: me, done: false, binds });
+        let (own, parts) = (Does::new(), Buf::new());
+        self.touches.own(cx, n, &mut own, &mut parts);
+        let form = cx.core.get(n);
+        if form is Node::Closure(_) { self.meet_in(cx, Part::Node(n), w) };
+        let inner: Buf<usize> = Buf::new();
+        // `place op= e` evaluates `e` before it reads the place.
+        if let (Node::Assign(_, v), Some((again, e))) = (form, compound(cx, n)) {
+            self.touches.own(cx, v, &mut own, &mut Buf::new());
+            parts[0] = Eval::Of(Part::Node(again));
+            if let Some(i) = self.walk(cx, e, true, w) { inner.push(i) }
+        };
+        let view = if let Some((view, _, _)) = open_range(cx, n) { Some(view) } else { None };
+        for &p in &parts {
+            match p {
+                Eval::Root(x) => self.meet(cx, x, w),
+                Eval::Of(Part::Node(x)) => {
+                    let Some(i) = self.walk(cx, x, true, w) else { continue };
+                    inner.push(i);
+                    if view == Some(x) {
+                        let length = Does::new();
+                        self.touches.measure(cx, x, &mut length);
+                        self.enter(i, &length, w)
+                    }
+                },
+                Eval::Of(b) => {
+                    let at = under(b);
+                    while let Some(s) = at.next(&cx.core) {
+                        let Part::Node(x) = s else { continue };
+                        if let Some(i) = self.walk(cx, x, false, w) { inner.push(i) }
+                    }
+                },
+            }
+        };
+        for &i in &inner { if !w.operands[i].done { w.operands[i].whole = me } };
+        self.enter(me, &own, w);
+        Some(me)
+    }
+
+    // Logs what operand `node` does itself.
+    fn enter(&mut self, node: usize, d: &Does, w: &mut Walk) with Alloc, Panic {
+        if d.reads.is_empty() && d.writes.is_empty() && !d.stops && !d.runs { return };
+        let reads = self.touches.reached(&d.reads, false);
+        let writes = self.touches.reached(&d.writes, true);
+        let e = Entry { node, reads, writes, stops: d.stops, runs: d.runs, leaves: d.leaves };
+        w.by.add(&self.touches, &e, w.log.len());
+        w.log.push(e)
+    }
+
+    // Meets the temporaries a closure names.
+    fn meet_in(&mut self, cx: &mut Cx, q: Part, w: &mut Walk) with Alloc, Panic {
+        if let Part::Node(n) = q { if let Node::Var(x) = cx.core.get(n) { self.meet(cx, x, w) } };
+        let at = under(q);
+        while let Some(r) = at.next(&cx.core) { self.meet_in(cx, r, w) }
+    }
+
+    // The first use of `name`, if it is a temporary: its value is evaluated here, before the
+    // statement, so what was written before it and is `apart` from it is bound first.
+    fn meet(&mut self, cx: &mut Cx, name: Name, w: &mut Walk) with Alloc, Panic {
+        let Some(t) = w.temps.get(&name) else { return };
+        let (k, init) = *t;
+        if w.met[k] { return };
+        w.met[k] = true;
+        let from = w.log.len();
+        let value = self.walk(cx, init, false, w);
+        w.left -= 1;
+        // What the value does, but for its own temporaries and what was bound for them.
+        let hit: Buf<usize> = Buf::new();
+        for at in from..w.log.len() {
+            let node = w.log[at].node;
+            let top = w.whole(node);
+            if !w.operands[top].done { w.by.take(&self.touches, &w.log, at, &mut hit) }
+        };
+        hit.retain(|&at| at < from);
+        hit.sort();
+        for &at in &hit {
+            let node = w.log[at].node;
+            let top = w.whole(node);
+            let o = w.operands[top];
+            if o.done { continue };
+            w.operands[top].done = true;
+            if o.binds { w.steps.push(Step::Bind(o.id)) }
+        };
+        if let Some(i) = value { w.operands[i].done = true };
+        w.steps.push(Step::Temp(k))
+    }
+
+    // Orders every statement under `q`.
+    fn node(&mut self, cx: &mut Cx, q: Part) with Alloc, Panic {
+        let at = under(q);
+        while let Some(r) = at.next(&cx.core) { self.node(cx, r) };
+        if let Part::Block(b) = q { self.block(cx, b) }
+    }
+
+    fn block(&mut self, cx: &mut Cx, b: BlockId) with Alloc, Panic {
+        let was = cx.core.block_of(b);
+        let out: Buf<Stmt> = Buf::new();
+        let run: Buf<Temp> = Buf::new();
+        for i in 0..was.stmts.count() {
+            let s = cx.core.stmt(was.stmts, i);
+            if let Some(t) = temp(cx, s) {
+                run.push(t);
+                continue
+            };
+            self.statement(cx, &run, init_of(s), &mut out);
+            run.clear();
+            out.push(s)
+        };
+        if let Some(t) = was.tail {
+            self.statement(cx, &run, t, &mut out)
+        } else {
+            for t in &run { out.push(Stmt::Let(t.name, t.how, t.init)) }
+        };
+        let stmts = put(&mut cx.core.stmts, &out);
+        cx.core.set_block(b, stmts, was.tail)
+    }
+
+    // Pushes `run`, the temporaries of the statement `e`, to `out`, and orders `e`.
+    fn statement(&mut self, cx: &mut Cx, run: &Buf<Temp>, e: NodeId, out: &mut Buf<Stmt>) with
+        Alloc,
+        Panic,
+    {
+        if run.is_empty() && !any_swaps(cx, e) { return };
+        let from = out.len();
+        self.written(cx, run, e, out);
+        for i in from..out.len() { self.values_first(cx, init_of(out[i])) };
+        self.values_first(cx, e)
+    }
+
+    // Pushes `run` to `out` in written order, each after the operands of `e` bound for it.
+    fn written(&mut self, cx: &mut Cx, run: &Buf<Temp>, e: NodeId, out: &mut Buf<Stmt>) with
+        Alloc,
+        Panic,
+    {
+        let w = Walk::new(run);
+        let late: HashSet<NodeId> = HashSet::new();
+        self.late_lows(cx, e, &w.temps, &mut late);
+        for t in run { self.late_lows(cx, t.init, &w.temps, &mut late) };
+        if !run.is_empty() {
+            self.walk(cx, e, false, &mut w);
+        };
+        let used: HashSet<Name> = HashSet::new();
+        if !late.is_empty() {
+            for t in run { temps_used(cx, Part::Node(t.init), &mut used) };
+            temps_used(cx, Part::Node(e), &mut used)
+        };
+        // The operands to bind, then each with its `let`.
+        let binds: HashMap<NodeId, Option<Stmt>> = HashMap::new();
+        for &s in &w.steps {
+            if let Step::Bind(n) = s {
+                binds.insert(n, None);
+            }
+        };
+        if !binds.is_empty() || !late.is_empty() {
+            for t in run { self.replace(cx, Part::Node(t.init), &mut binds, &late) };
+            self.replace(cx, Part::Node(e), &mut binds, &late)
+        };
+        let from = out.len();
+        // A temporary nothing evaluated names keeps its place among the others.
+        let unmet = 0;
+        for &s in &w.steps {
+            match s {
+                Step::Bind(n) => if let Some(&Some(s)) = binds.get(&n) { out.push(s) },
+                Step::Temp(k) => {
+                    unmet_before(run, &w.met, &mut unmet, k, out);
+                    out.push(Stmt::Let(run[k].name, run[k].how, run[k].init))
+                },
+            }
+        };
+        unmet_before(run, &w.met, &mut unmet, run.len(), out);
+        if used.is_empty() { return };
+        // The temporary of a base read again goes with the reading.
+        let left: HashSet<Name> = HashSet::new();
+        for i in from..out.len() { temps_used(cx, Part::Node(init_of(out[i])), &mut left) };
+        temps_used(cx, Part::Node(e), &mut left);
+        let kept: Buf<Stmt> = Buf::new();
+        for &s in &out[from..] {
+            if let Some(t) = temp(cx, s) {
+                if used.contains(&t.name) && !left.contains(&t.name) { continue }
+            };
+            kept.push(s)
+        };
+        out.truncate(from);
+        out.extend_from_slice(&kept)
+    }
+
+    // Puts a name in place of each operand of `binds` under `q`, itself included, with its `let`,
+    // and orders each range of `late`.
+    fn replace(
+        &mut self,
+        cx: &mut Cx,
+        q: Part,
+        binds: &mut HashMap<NodeId, Option<Stmt>>,
+        late: &HashSet<NodeId>,
+    ) with Alloc, Panic {
+        let at = under(q);
+        while let Some(r) = at.next(&cx.core) { self.replace(cx, r, binds, late) };
+        let Part::Node(n) = q else { return };
+        if late.contains(&n) { self.view_first(cx, n) };
+        if let Some(bound) = binds.get_mut(&n) { *bound = Some(self.bind(cx, n)) }
+    }
+
+    // `let __oN = n;`, with `__oN` at `n`.
+    fn bind(&mut self, cx: &mut Cx, n: NodeId) -> Stmt with Alloc, Panic {
+        self.next += 1;
+        let name = cx.names.fresh(Fresh::Ordered, self.next);
+        let ty = cx.ty(n);
+        let init = cx.core.wrap(n);
+        cx.core.set(n, Node::Var(name));
+        let how = if annotated(cx, ty, init) { How::Yes(ty) } else { How::No };
+        Stmt::Let(name, how, init)
+    }
+
+    // `n` as `{ stmts n }`.
+    fn after(&mut self, cx: &mut Cx, stmts: &[Stmt], n: NodeId) with Alloc, Panic {
+        let inner = cx.core.wrap(n);
+        let ss = put(&mut cx.core.stmts, stmts);
+        let b = cx.core.block(ss, Some(inner));
+        cx.core.set(n, Node::Block(b))
+    }
+
+    // Whether `x`, written first, must be evaluated before `ahead`, which stands before it.
+    fn must_precede(&mut self, cx: &mut Cx, x: NodeId, ahead: NodeId) -> Bool with Alloc, Panic {
+        // Nothing done, nothing changed: the common `i += 1`.
+        if quiet(cx, x) { return false };
+        let (a, b) = (Does::new(), Does::new());
+        self.touches.does(cx, Part::Node(x), None, &mut a);
+        if a.writes.is_empty() && !a.stops && !a.leaves { return false };
+        self.touches.does(cx, Part::Node(ahead), None, &mut b);
+        self.touches.apart(&a, &b)
+    }
+
+    // `value_first` for each expression of a statement, those of a block in it aside, which were its
+    // statements'.
+    fn values_first(&mut self, cx: &mut Cx, n: NodeId) with Alloc, Panic {
+        let at = under(Part::Node(n));
+        while let Some(r) = at.next(&cx.core) {
+            if let Part::Node(x) = r { self.values_first(cx, x) }
+        };
+        self.value_first(cx, n)
+    }
+
+    // `place op= x` reads the place after `x`, and `*g = x` on a `Gen` checks `g` after it.
+    fn value_first(&mut self, cx: &mut Cx, n: NodeId) with Alloc, Panic {
+        if let (Node::Assign(_, v), Some((again, x))) = (cx.core.get(n), compound(cx, n)) {
+            if !self.must_precede(cx, x, again) { return };
+            let s = self.bind(cx, x);
+            return self.after(cx, &[s], v)
+        };
+        let Some((g, x)) = generational_store(cx, n) else { return };
+        if !self.must_precede(cx, x, g) { return };
+        let s = self.bind(cx, x);
+        self.after(cx, &[s], n)
+    }
+
+    // Notes in `late` each range without an end under `n`, blocks aside, whose low bound can change
+    // the length read again after it.
+    fn late_lows(
+        &mut self,
+        cx: &mut Cx,
+        n: NodeId,
+        temps: &HashMap<Name, (usize, NodeId)>,
+        late: &mut HashSet<NodeId>,
+    ) with Alloc, Panic {
+        if let Some((_, low, len)) = open_range(cx, n) {
+            let (a, b) = (Does::new(), Does::new());
+            self.touches.does(cx, Part::Node(low), Some(temps), &mut a);
+            self.touches.does(cx, Part::Node(len), None, &mut b);
+            b.stops = false;
+            if self.touches.apart(&a, &b) {
+                late.insert(n);
+            }
+        };
+        let at = under(Part::Node(n));
+        while let Some(r) = at.next(&cx.core) {
+            if let Part::Node(x) = r { self.late_lows(cx, x, temps, late) }
+        }
+    }
+
+    // Range `n` without an end as `{ let __oN = VIEW; let __oM = __oN.len; slice(__oN, low, __oM) }`.
+    fn view_first(&mut self, cx: &mut Cx, n: NodeId) with Alloc, Panic {
+        let Some((view, _, len)) = open_range(cx, n) else { return };
+        let Node::Call(k) = cx.core.get(n) else { return };
+        let first = self.bind(cx, view);
+        let base = reborrow(cx, view, Mutability::Shared);
+        if let Node::Call(l) = cx.core.get(len) {
+            cx.core.lists[usize::from(l.args.at)] = base
+        } else {
+            // The field of the view itself, not of a borrow made of it.
+            let of = if let Node::Borrow(_, v) = cx.core.get(base) { v } else { base };
+            cx.core.set(len, Node::Field(of, LEN))
+        };
+        let second = self.bind(cx, len);
+        cx.core.lists[usize::from(k.args.at)] = reborrow(cx, view, Mutability::Mut);
+        self.after(cx, &[first, second], n)
+    }
+}
+
+// Pushes the temporaries of `run` from `*from` to `to` that were not met.
+fn unmet_before(
+    run: &Buf<Temp>,
+    met: &Buf<Bool>,
+    from: &mut usize,
+    to: usize,
+    out: &mut Buf<Stmt>,
+) with Alloc, Panic {
+    while *from < to {
+        let t = run[*from];
+        if !met[*from] { out.push(Stmt::Let(t.name, t.how, t.init)) };
+        *from += 1
+    }
+}
+
+// `&*view` (`&mut *view`), `view` a local holding a borrow; a shared one is `view` itself.
+fn reborrow(cx: &mut Cx, view: NodeId, m: Mutability) -> NodeId with Alloc, Panic {
+    let ty = cx.ty(view);
+    let again = cx.core.wrap(view);
+    let Ty::Borrow(Mutability::Mut, of, _) = cx.types.get(ty) else { return again };
+    let on = cx.core.mk(Node::Deref(again, Span::none()), of);
+    let ty = cx.types.borrow(m, of);
+    cx.core.mk(Node::Borrow(m, on), ty)
+}

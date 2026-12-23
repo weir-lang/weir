@@ -8,7 +8,7 @@ use native::expr::{Out, To, DEAD, deliver};
 use native::drop::{allocate_aligned, release};
 use native::value::{room_for, unit};
 use native::mir::{Code, Val, Rep, Rt, Test, Inst as Do, load, past, first, second, test};
-use native::refuse::{Refuse};
+use refuse::{Refuse};
 
 // The length of the `Str` `s`, held in the eight bytes before its own.
 pub fn str_len(s: Val) -> Val with Code {
@@ -49,27 +49,33 @@ pub fn root_perform(
             DEAD
         },
         Root::Stdout => {
-            if name == b"try_write" { return try_write(cx, idx, 0, args, ret, to) };
-            let (p, n) = if name == b"write" {
-                (args[0], str_len(args[0]))
-            } else {
-                (first(args[0]), second(args[0]))
+            let (p, n) = match name {
+                b"write" => (args[0], str_len(args[0])),
+                b"write_bytes" => (first(args[0]), second(args[0])),
+                b"try_write" => return try_write(cx, idx, 0, args, ret, to),
+                _ => Panic.panic("an op of `Stdout`"),
             };
             runtime(Rt::Stdout, &[p, n], None);
             unit(cx, idx, to)
         },
         Root::Stderr => {
-            if name == b"try_write" { return try_write(cx, idx, 1, args, ret, to) };
-            if name == b"write" {
-                runtime(Rt::Stderr, &[args[0]], None)
-            } else {
-                runtime(Rt::StderrBytes, &[first(args[0]), second(args[0])], None)
+            match name {
+                b"write" => runtime(Rt::Stderr, &[args[0]], None),
+                b"write_bytes" => {
+                    runtime(Rt::StderrBytes, &[first(args[0]), second(args[0])], None)
+                },
+                b"try_write" => return try_write(cx, idx, 1, args, ret, to),
+                _ => Panic.panic("an op of `Stderr`"),
             };
             unit(cx, idx, to)
         },
         Root::Stdin => {
             let at = room_for(cx, idx, ret, to);
-            let line: u64 = if name == b"read_line" { 1 } else { 0 };
+            let line: u64 = match name {
+                b"read" => 0,
+                b"read_line" => 1,
+                _ => Panic.panic("an op of `Stdin`"),
+            };
             runtime(Rt::StdinRead, &[first(args[0]), second(args[0]), Val::Bits(line), at], None);
             Out { ty: ret, val: at }
         },
@@ -77,7 +83,8 @@ pub fn root_perform(
             let fd: u64 = match name {
                 b"stdin" => 0,
                 b"stdout" => 1,
-                _ => 2,
+                b"stderr" => 2,
+                _ => Panic.panic("an op of `Terminal`"),
             };
             let r = reg();
             runtime(Rt::IsTerminal, &[Val::Bits(fd)], Some(r));
@@ -127,15 +134,12 @@ fn environment(cx: &mut Cx, idx: &Index, op: Name, args: &[Val], ret: TyId, to: 
     let at = room_for(cx, idx, ret, to);
     let b = args[args.len() - 1];
     let (b, cap) = (first(b), second(b));
-    let name = idx.text(op);
-    if name == b"arg" {
-        runtime(Rt::EnvArg, &[args[0], b, cap, at], None)
-    } else if name == b"var_at" {
-        runtime(Rt::EnvVarAt, &[args[0], b, cap, at], None)
-    } else if name == b"var" {
-        runtime(Rt::EnvVar, &[first(args[0]), second(args[0]), b, cap, at], None)
-    } else {
-        runtime(Rt::EnvProgram, &[b, cap, at], None)
+    match idx.text(op) {
+        b"arg" => runtime(Rt::EnvArg, &[args[0], b, cap, at], None),
+        b"var_at" => runtime(Rt::EnvVarAt, &[args[0], b, cap, at], None),
+        b"var" => runtime(Rt::EnvVar, &[first(args[0]), second(args[0]), b, cap, at], None),
+        b"program" => runtime(Rt::EnvProgram, &[b, cap, at], None),
+        _ => Panic.panic("an op of `Env`"),
     };
     Out { ty: ret, val: at }
 }
@@ -151,18 +155,21 @@ fn storage(
     ret: TyId,
     to: To,
 ) -> Out with Alloc, Panic, Code, Refuse {
-    let name = idx.text(op);
-    if name == b"alloc" {
-        let size = load(Rep::I64, args[0], 8);
-        let p = allocate_aligned(cx, idx, c, size, load(Rep::I64, past(args[0], 8), 8));
-        let at = room_for(cx, idx, ret, to);
-        put(Do::Store(Rep::Ptr, p, at, 8));
-        put(Do::Store(Rep::I64, size, past(at, 8), 8));
-        return Out { ty: ret, val: at }
-    };
-    // Neither the heap nor an arena resizes the block it is lent.
-    if name == b"free" {
-        release(cx, idx, c, load(Rep::Ptr, args[0], 8), load(Rep::I64, past(args[0], 8), 8))
-    };
-    unit(cx, idx, to)
+    match idx.text(op) {
+        b"alloc" => {
+            let size = load(Rep::I64, args[0], 8);
+            let p = allocate_aligned(cx, idx, c, size, load(Rep::I64, past(args[0], 8), 8));
+            let at = room_for(cx, idx, ret, to);
+            put(Do::Store(Rep::Ptr, p, at, 8));
+            put(Do::Store(Rep::I64, size, past(at, 8), 8));
+            Out { ty: ret, val: at }
+        },
+        b"free" => {
+            release(cx, idx, c, load(Rep::Ptr, args[0], 8), load(Rep::I64, past(args[0], 8), 8));
+            unit(cx, idx, to)
+        },
+        // Neither the heap nor an arena resizes the block it is lent.
+        b"resize" => unit(cx, idx, to),
+        _ => Panic.panic("an op of `Alloc`"),
+    }
 }

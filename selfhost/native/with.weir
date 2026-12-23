@@ -8,10 +8,10 @@
 // has none (`Insts::held`).
 use std::buf::{Buf};
 use ast::{Kind};
-use native::intern::{List};
+use table::{List, rows};
 use native::types::{TyId, Ty, Binds, Env, EnvId, Region, NEVER, UNIT};
 use native::index::{Index, With, Handler, EffectAt, EffectId, HandlerId, CapVar, VarId, OpDecl};
-use native::index::{CapParam, Installed, Root, Clause, rows, bound};
+use native::index::{CapParam, Installed, Root, Clause, bound};
 use native::tracked::{lend};
 use native::lower::{Cx, Here, Local, Bound, Part, signature, result_rep, in_memory, is_callback, bind_params};
 use native::lower::{body};
@@ -20,7 +20,7 @@ use native::insts::{Inst, What, Cap, HandlerAt, HandlerInst, ClosureAt, NO_CAPS,
 use native::expr::{Out, To, Join, DEAD, expr, block, join, arm, joined};
 use native::call::{capability, invoke};
 use native::mir::{Mir, Build, Code, Val, Rep, Test, Case, Inst as Do, Label, load, past, test};
-use native::refuse::{Refuse};
+use refuse::{Refuse};
 
 // The offsets of a handler instance's frame; each run starts where `Cx::offsets` says.
 pub struct Frame: forget copy {
@@ -60,15 +60,12 @@ pub fn frame(cx: &mut Cx, idx: &Index, h: HandlerAt) -> Frame with Alloc, Panic,
     };
     // The arguments of any `raise` op start at the most aligned of them all.
     let (most, size) = (1u64, 0u64);
-    let n = 0u32;
-    for c in rows(&idx.clauses, decl.clauses) {
+    for c in rows(&idx.clauses, decl.clauses), n in 0u32.. {
         if is_raise(c.kind) {
-            let (ps, end, a) = raised(cx, idx, h, n);
-            let _ = ps;
+            let (_, end, a) = raised(cx, idx, h, n);
             most = if most < a { a } else { most };
             size = if size < end { end } else { size }
-        };
-        n += 1
+        }
     };
     align = if align < most { most } else { align };
     let start = up(at, most);
@@ -165,11 +162,9 @@ pub fn answer(cx: &mut Cx, idx: &Index, c: Cap, word: Val) -> Bound with Alloc, 
 
 // The effect the root handles as `r`.
 pub fn of_root(idx: &Index, r: Root) -> EffectAt with Panic {
-    let n = 0u32;
-    for e in &idx.effects {
-        if e.root == Some(r) { return EffectAt { effect: EffectId(n), args: e.defaults } };
-        n += 1
-    }
+    for e in &idx.effects, n in 0u32.. {
+        if e.root == Some(r) { return EffectAt { effect: EffectId(n), args: e.defaults } }
+    };
     Panic.panic("a root effect the prelude does not declare")
 }
 
@@ -230,11 +225,7 @@ pub fn canonical(cx: &mut Cx, idx: &Index, at: EffectAt, given: &[Bound]) -> Bou
 
 fn at_parameter(cx: &Cx, e: EffectAt) -> Bool with Panic {
     let ts = cx.types.tys(e.args);
-    if ts.len() == 0 { return false };
-    match cx.types.get(ts[0]) {
-        Ty::Param(_) => true,
-        _ => false,
-    }
+    !ts.is_empty() && cx.types.get(ts[0]) is Ty::Param(_)
 }
 
 // Whether a capability of `e` serves a region.
@@ -344,7 +335,7 @@ fn install(
     let unit = cx.here.unit;
     let at = cx.insts.handler(idx, HandlerInst { handler: h, env, caps }, idx.text(unit));
     let word = lay(cx, idx, at, &words[..]);
-    if args.len() != 0 {
+    if !args.is_empty() {
         let fr = frame(cx, idx, at);
         for i in 0..args.len() {
             let l = cx.layout(idx, args[i].ty);
@@ -375,7 +366,7 @@ fn handled(cx: &mut Cx, idx: &Index, w: With, b: Bound, want: Option<TyId>, to: 
     if carries(idx, b.effect.effect) { cx.name_region(w.cap, b.region) };
     cx.push(Part::With(h, b.word));
     let o = block(cx, idx, w.body, want, To::At(j.at));
-    j = arm(j, o);
+    j = arm(cx, idx, j, o);
     // An implicit `destroy` after the `with` finds no handler of it.
     cx.here.caps[usize::from(w.cap.0)] = None;
     cx.here.env = env;
@@ -392,7 +383,7 @@ fn handled(cx: &mut Cx, idx: &Index, w: With, b: Bound, want: Option<TyId>, to: 
             let is_mine = test(Test::Eq, Rep::Ptr, u, b.word);
             put(Do::Branch(is_mine, mine, other));
             put(Do::Label(mine));
-            if let Some(t) = want { j = arm(j, Out { ty: t, val: Val::Undef }) };
+            if let Some(t) = want { j = arm(cx, idx, j, Out { ty: t, val: Val::Undef }) };
             if j.ty == NEVER {
                 j = typing(cx, idx, h, decl, b.word, j, ended)
             } else {
@@ -406,11 +397,11 @@ fn handled(cx: &mut Cx, idx: &Index, w: With, b: Bound, want: Option<TyId>, to: 
     };
     put(Do::Label(ended));
     if j.ty == NEVER {
-        put(Do::Unreachable);
-        return DEAD
+        put(Do::Unreachable)
+    } else {
+        if ends { cx.ended.push((h, j.ty)) };
+        run_finally(cx, idx, h, b.word)
     };
-    if ends { cx.ended.push((h, j.ty)) };
-    run_finally(cx, idx, h, b.word);
     joined(cx, idx, j)
 }
 
@@ -427,7 +418,7 @@ fn caught(
     ended: Label,
 ) with Alloc, Panic, Code, Refuse {
     let cases = raises(idx, decl);
-    if cases.len() == 0 {
+    if cases.is_empty() {
         put(Do::Jump(ended));
         return
     };
@@ -463,10 +454,8 @@ fn caught(
 // The `raise` clauses of `decl`, each by the number its perform leaves in the frame.
 fn raises(idx: &Index, decl: Handler) -> Buf<Case> with Alloc, Panic, Code {
     let cases: Buf<Case> = Buf::new();
-    let n = 0u32;
-    for c in rows(&idx.clauses, decl.clauses) {
-        if is_raise(c.kind) { cases.push(Case { value: u64::from(n) + 1, to: label() }) };
-        n += 1
+    for c in rows(&idx.clauses, decl.clauses), value in 1u64.. {
+        if is_raise(c.kind) { cases.push(Case { value, to: label() }) }
     };
     cases
 }
@@ -506,20 +495,18 @@ fn typing(
         cx.here.word = passing;
         cx.here.leave.pad = next;
         enter(cx, idx, h, word);
-        let i = 0u32;
-        for p in &parts {
+        for p in &parts, i in 0u32.. {
             if is_callback(cx, p.ty) || cx.layout(idx, p.ty).owns {
                 cx.refuse(idx, "a callback or an arena raised to", decl.name)
             };
             let at = past(word, f.raised + p.at);
-            cx.bind(VarId(i), Local { ty: p.ty, at, closure: None });
-            i += 1
+            cx.bind(VarId(i), Local { ty: p.ty, at, closure: None })
         };
         let expected = if j.ty == NEVER { None } else { Some(j.ty) };
         let o = block(cx, idx, clause_of(idx, h, cx, n).body.block, expected, To::At(j.at));
-        j = arm(j, o);
+        j = arm(cx, idx, j, o);
         put(Do::Jump(ended));
-        replace(&mut cx.here, around);
+        cx.here = around;
     };
     j
 }
@@ -612,9 +599,7 @@ fn enter(cx: &mut Cx, idx: &Index, h: HandlerAt, word: Val) with Alloc, Panic, C
     let decl = idx.handler(i.handler);
     cx.here.frame = Some((h, word));
     let f = frame(cx, idx, h);
-    let n = 0u32;
-    for p in rows(&idx.cap_params, decl.caps) {
-        let k = usize::from(n);
+    for p in rows(&idx.cap_params, decl.caps), k in 0usize.., n in 0u32.. {
         let cap = cx.insts.caps_of(i.caps)[k];
         let w = if cx.insts.held(cap) {
             load(Rep::Ptr, past(word, cx.offsets[f.caps + k]), 8)
@@ -624,8 +609,7 @@ fn enter(cx: &mut Cx, idx: &Index, h: HandlerAt, word: Val) with Alloc, Panic, C
         let args = cx.types.subst_list(p.effect.args, i.env);
         let effect = EffectAt { effect: p.effect.effect, args };
         let region = cx.types.region(p.region, i.env);
-        cx.bind_cap(CapVar(n), Bound { cap, word: w, effect, region });
-        n += 1
+        cx.bind_cap(CapVar(n), Bound { cap, word: w, effect, region })
     }
 }
 

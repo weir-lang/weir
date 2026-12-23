@@ -6,17 +6,18 @@
 // instance as at any other type.
 use std::buf::{Buf};
 use ast::{Count};
+use table::{Span, rows};
 use native::types::{TyId, Ty, DataId, EnvId, STR, USIZE, NEVER};
-use native::index::{Index, ExprId, FieldLoop, View, Build, Binder, Domain, CapUse, Span, rows};
+use native::index::{Index, ExprId, FieldLoop, View, Build, Binder, Domain, CapUse};
 use native::layout::{Part as Placed};
 use native::lower::{Cx, Local, Loop, Bound, Part};
 use native::drop::{destroy_at, dropped};
 use native::call::{capability};
-use native::expr::{Out, To, DEAD, block, expr, place, through, deliver, dispatch, untyped};
-use native::expr::{join, arm, joined};
+use native::expr::{Out, To, DEAD, block, expr, place, through, deliver, dispatch};
+use native::expr::{join, arm, joined_at};
 use native::value::{room_for, mark, is_variant, unit};
 use native::mir::{Code, Val, Rep, Label, Inst as Do, past};
-use native::refuse::{Refuse};
+use refuse::{Refuse};
 
 // What a binder stands for: variant `.variant` of `.of`, or a field of it.
 pub struct Reflected: forget copy {
@@ -152,7 +153,7 @@ pub fn view(cx: &mut Cx, idx: &Index, v: View, want: Option<TyId>, to: To) -> Ou
                 To::At(j.at),
             );
             end(cx, outside);
-            j = arm(j, o);
+            j = arm(cx, idx, j, o);
             put(Do::Jump(done))
         }
     } else {
@@ -160,20 +161,16 @@ pub fn view(cx: &mut Cx, idx: &Index, v: View, want: Option<TyId>, to: To) -> Ou
         let (here, other) = (label(), label());
         let is = is_variant(cx, on.ty, binder(cx, v.variant).variant, on.val);
         put(Do::Branch(is, here, other));
-        // An arm that is an untyped literal takes the other's type, so it is lowered second.
-        let swap = untyped(idx, v.then) && !untyped(idx, otherwise);
-        for first in [!swap, swap] {
+        for first in [true, false] {
             put(Do::Label(if first { here } else { other }));
             if first { bind_view(cx, v, on) };
             let e = if first { v.then } else { otherwise };
             let o = expr(cx, idx, e, if j.ty == NEVER { want } else { Some(j.ty) }, To::At(j.at));
-            j = arm(j, o);
+            j = arm(cx, idx, j, o);
             put(Do::Jump(done))
         }
     };
-    if j.ty == NEVER { return DEAD };
-    put(Do::Label(done));
-    joined(cx, idx, j)
+    joined_at(cx, idx, j, done)
 }
 
 // `T { [f]: e }` or `[v] { [f]: e }`, written in place; the fields done are destroyed, the last
@@ -229,6 +226,12 @@ pub fn binder_variant(cx: &mut Cx, idx: &Index, b: u32, to: To) -> Out with
     cx.layout(idx, r.of);
     mark(cx, r.of, r.variant, p);
     Out { ty: r.of, val: p }
+}
+
+// The type of field `f`'s place in a value of type `t`.
+pub fn field_type(cx: &mut Cx, idx: &Index, t: TyId, f: u32) -> TyId with Alloc, Panic, Refuse {
+    let r = binder(cx, f);
+    part(cx, idx, t, r.variant, r.field.expect("a field's binder")).ty
 }
 
 // The place `x.[f]`.
@@ -307,7 +310,7 @@ fn write_type(cx: &Cx, idx: &Index, t: TyId, out: &mut Buf<u8>) with Alloc, Pani
                 out.extend_from_str(if i == 0 { "<" } else { ", " });
                 write_type(cx, idx, *a, out)
             };
-            if ts.len() != 0 { out.push(b'>') };
+            if !ts.is_empty() { out.push(b'>') };
             if idx.homed(d) { out.extend_from_str("[_]") }
         },
         Ty::Boxed(_, u) => write_after(cx, idx, "Box[_] ", u, out),

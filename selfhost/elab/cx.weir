@@ -1,0 +1,867 @@
+// What lowering a body works on, and the few steps every form is made of.
+//
+// `Cx` owns every table, and holds no borrow, so each function of the elaborator takes one `&mut
+// Cx` and values: a row is copied out, worked with, and what it becomes is appended. `Here` is
+// what the item being lowered knows; it is made anew for each.
+//
+// Temporaries (docs/surface.md §5, `&e`). A value borrowed where only a place can be is bound by a
+// `let` before the statement holding it, if nothing of the statement that may run was lowered
+// before it. `Here::evals` counts what may run, `Frame::start` is that count when the statement
+// began or its last temporary was bound, so the test is one comparison.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::string::{String};
+use ast::{RegionCap};
+use builtin::{Arith, Array, Op};
+use elab::cap::{filled};
+use elab::core::{BlockId, Cap, Callee, Core, HandlerId, Mark as CoreMark, Node, NodeId, Stmt};
+use elab::core::{Waiting, Written};
+use elab::hir::{Atom, ExprId, FileId, Hir, Path, TParam as TextParam, TypeId};
+use elab::infer::{Infer};
+use elab::lent::{Carries};
+use elab::name::{BUF_AS_MUT_SLICE, BUF_AS_SLICE, CALLER, CT, Fresh, HEAP, HOME, Name, Names, NONE};
+use elab::name::{Innermost, WILD};
+use elab::prog::{Canon, CanonId, Item, Kin, Order, PRELUDE, Prog, TParam};
+use elab::rowtab::{RowTab};
+use elab::scope::{Resolved, Scopes};
+use elab::types::{CapParam, BOOL, DataId, EffectId, NEVER, Region, Ty, TyId, Types, UNIT};
+use elab::view::{View};
+use refuse::{Refuse, refuse, refuse_name};
+use table::{List, Span, put, put_from, rows};
+
+pub struct Local: forget copy {
+    pub name: Name,
+    // Its Core W name: `name`, but a fresh one where it shadows a local or a built-in.
+    pub core: Name,
+    pub ty: TyId,
+    // The local of its name that it hides.
+    hides: Option<u32>,
+}
+
+// A capability in scope (docs/surface.md §7).
+pub struct Bound: forget copy {
+    // How a call is given it.
+    pub cap: Cap,
+    // How a perform names it; an owner's or an activation's has no name.
+    pub name: Option<Name>,
+    // Whether the program wrote that name for it, and not only its effect's.
+    pub written: Bool,
+    pub effect: EffectId,
+    // Defaults filled; may hold variables.
+    pub args: List<TyId>,
+    // What an `Alloc` or `Free` serves.
+    pub region: Option<Region>,
+    // The local it is served by, which a move ends.
+    pub owner: Option<Name>,
+    // How many scopes are open around it.
+    pub depth: u32,
+}
+
+// A callee's `F: Fn(A) -> R` at a call, `F` open still: a closure written where `F` is expected is
+// one for that bound.
+pub struct Callback: forget copy {
+    pub ty: TyId,
+    // `Fn1<F, A, R>`'s arguments.
+    pub of: EffectId,
+    pub args: List<TyId>,
+}
+
+// How a closure's struct holds a local it captures.
+pub enum Mode: forget copy {
+    Copy,
+    Shared,
+    Mut,
+}
+
+// A captured local: its placeholder in the body, its Core W name, which its field takes, and its
+// type.
+pub struct Capture: forget copy {
+    pub placeholder: Name,
+    pub field: Name,
+    pub ty: TyId,
+    pub mode: Mode,
+}
+
+// A closure at an `Fn` bound, declared where it is written, whose types and body wait for the
+// enclosing item's inference (elab::capture).
+pub struct Closing: forget copy {
+    pub data: DataId,
+    pub handler: HandlerId,
+    pub canon: CanonId,
+    // The rows of its body.
+    pub from: u32,
+    pub to: u32,
+    pub home: Option<Region>,
+    // In `Here::captures`.
+    pub captures: Span<Capture>,
+}
+
+pub struct Loop: forget copy {
+    pub label: Option<Name>,
+    // What a `break` answers.
+    pub ty: TyId,
+    // Whether one leaves it.
+    pub broken: Bool,
+}
+
+// A `comptime` binder in scope.
+pub struct Reflected: forget copy {
+    pub name: Name,
+    // A field's binder also names its field's type; else a variant's.
+    pub field: Bool,
+    // The traits a field's type has a canonical impl of; `None`: any.
+    pub traits: Option<List<EffectId>>,
+    pub of: TyId,
+}
+
+// An allocation whose `Alloc` is the one serving the region its box settles in: its form, but for
+// that capability, and the rows of `Here::serving` it chooses among.
+pub struct Pending: forget copy {
+    pub form: Node,
+    pub region: Region,
+    pub from: usize,
+    pub to: usize,
+}
+
+// A statement being lowered.
+pub struct Frame: forget copy {
+    start: u32,
+    pre: usize,
+}
+
+// A statement begun and not ended.
+#[on_abort = unended]
+pub struct Statement: linear {}
+
+fn unended(s: Statement) {
+    discard s
+}
+
+// A scope begun and not ended: what was in scope before it. It is `linear`, so a scope some path
+// leaves open does not compile; a refusal ends the item, and its scopes with it.
+#[on_abort = left_open]
+pub struct Depth: linear {
+    locals: usize,
+    caps: usize,
+    regions: usize,
+}
+
+fn left_open(d: Depth) {
+    discard d
+}
+
+// How deep a body may nest: the levels the parser lets a program write, and those that the tests of
+// its `match`es add, each counted once for about every 4 KiB of an 8 MiB stack that it takes.
+const LEVELS: usize = 2200;
+
+pub struct Here {
+    // The item, for a refusal.
+    pub unit: Name,
+    pub file: FileId,
+    // How many levels of its body are being lowered, by `Cx::deeper`.
+    nested: usize,
+    // Where it is printed, and the closures it holds after it.
+    pub order: Order,
+    pub self_ty: Option<TyId>,
+    // Whether `self` is a method's receiver.
+    pub method: Bool,
+    pub ret: TyId,
+    pub tparams: Span<TParam>,
+    // They as written, and an `impl`'s, for a type its body writes.
+    pub text: Span<TextParam>,
+    pub outer: Span<TextParam>,
+    // What `Self::X` is, in a trait's `impl`.
+    pub types: Span<(Name, TypeId)>,
+    // The handler whose clause this is, and what its clauses answer.
+    pub handler: Option<HandlerId>,
+    pub answer: Option<TyId>,
+    // Innermost last.
+    pub locals: Buf<Local>,
+    // Where in it what a name written is.
+    named: Innermost,
+    pub caps: Buf<Bound>,
+    pub loops: Buf<Loop>,
+    pub reflected: Buf<Reflected>,
+    pub callbacks: Buf<Callback>,
+    pub closings: Buf<Closing>,
+    pub captures: Buf<Capture>,
+    // How many scopes are open.
+    depth: u32,
+    // The owners activated, and the owners moved on this path.
+    pub regions: Buf<Name>,
+    pub moved: Buf<Name>,
+    // `Cx::carries` of the types that name a type parameter: by its bounds here.
+    pub carries: HashMap<TyId, Carries>,
+    frames: Buf<Frame>,
+    // The temporaries of the open statements, innermost last.
+    pre: Buf<Stmt>,
+    // The statements of the open blocks, innermost last.
+    pub stmts: Buf<Stmt>,
+    evals: u32,
+    // How many names of each kind it has made.
+    borrows: u32,
+    places: u32,
+    handlers: u32,
+    // Inside `wrapping { … }`.
+    pub wrapping: Bool,
+    // The borrow an exclusive place `v[i].f` bound, which a compound assignment reads again.
+    pub elem: Option<(ExprId, NodeId)>,
+    // What each expression indexed or sliced is, once its type is known whole.
+    pub seen: HashMap<ExprId, View>,
+    pub pending: Buf<Pending>,
+    // Each `Alloc` in scope where an allocation waits, innermost first, and its region.
+    pub serving: Buf<(Region, Cap)>,
+}
+
+impl Here {
+    pub fn new() -> Here with Alloc {
+        Here {
+            unit: NONE,
+            file: FileId(0),
+            nested: 0,
+            order: PRELUDE,
+            self_ty: None,
+            method: false,
+            ret: UNIT,
+            tparams: Span::none(),
+            text: Span::none(),
+            outer: Span::none(),
+            types: Span::none(),
+            handler: None,
+            answer: None,
+            locals: Buf::new(),
+            named: Innermost::new(),
+            caps: Buf::new(),
+            loops: Buf::new(),
+            reflected: Buf::new(),
+            callbacks: Buf::new(),
+            closings: Buf::new(),
+            captures: Buf::new(),
+            depth: 0,
+            regions: Buf::new(),
+            moved: Buf::new(),
+            carries: HashMap::new(),
+            frames: Buf::new(),
+            pre: Buf::new(),
+            stmts: Buf::new(),
+            evals: 0,
+            borrows: 0,
+            places: 0,
+            handlers: 0,
+            wrapping: false,
+            elem: None,
+            seen: HashMap::new(),
+            pending: Buf::new(),
+            serving: Buf::new(),
+        }
+    }
+}
+
+pub struct Cx {
+    pub names: Names,
+    pub types: Types,
+    pub infer: Infer,
+    pub hir: Hir,
+    pub scopes: Scopes,
+    pub prog: Prog,
+    pub core: Core,
+    pub rowful: RowTab,
+    // Of each type asked about that names no type parameter (`elab::lent`).
+    pub carries: HashMap<TyId, Carries>,
+    pub here: Here,
+}
+
+// Everything a trial writes, as it was.
+struct Trial: forget copy {
+    core: CoreMark,
+    evals: u32,
+    borrows: u32,
+    places: u32,
+    handlers: u32,
+    moved: usize,
+    callbacks: usize,
+    closings: usize,
+    frames: usize,
+    pre: usize,
+    stmts: usize,
+}
+
+impl Cx {
+    pub fn new() -> Cx with Alloc, Panic {
+        Cx {
+            names: Names::new(),
+            types: Types::new(),
+            infer: Infer::new(),
+            hir: Hir::new(),
+            scopes: Scopes::new(),
+            prog: Prog::new(),
+            core: Core::new(),
+            rowful: RowTab::new(),
+            carries: HashMap::new(),
+            here: Here::new(),
+        }
+    }
+
+    // Starts the item `unit` of file `f`, forgetting the last one.
+    pub fn enter(&mut self, unit: Name, f: FileId) with Alloc {
+        self.infer.clear();
+        self.rowful.here.clear();
+        self.rowful.atoms.clear();
+        self.here = Here::new();
+        self.here.unit = unit;
+        self.here.file = f
+    }
+
+    // Starts code nested `by` levels in what is being lowered, which `shallower` ends. Every pass
+    // over a body calls itself once a level, so what the stack may not hold is refused here.
+    pub fn deeper(&mut self, by: usize) with Panic, Refuse {
+        self.here.nested += by;
+        if LEVELS < self.here.nested { self.later("code nested this deep") }
+    }
+
+    pub fn shallower(&mut self, by: usize) with Panic {
+        self.here.nested -= by
+    }
+
+    // Refuses a form with no elaboration yet.
+    pub fn later(&self, what: Str) -> ! with Panic, Refuse {
+        refuse(what, self.names.text(self.here.unit))
+    }
+
+    // `later`, naming what it is of.
+    pub fn later_of(&self, what: Str, name: Name) -> ! with Alloc, Panic, Refuse {
+        refuse_name(what, self.names.text(name), self.names.text(self.here.unit))
+    }
+
+    // What `p` names in the file being read; an item refused is refused wherever it is named.
+    pub fn resolve(&mut self, p: Path) -> Option<Resolved> with Alloc, Panic, Refuse {
+        let r = self.scopes.resolve(&mut self.names, &self.hir, &self.prog, self.here.file, p)?;
+        let i = match r {
+            Resolved::Item(i) | Resolved::Member(i, _) => i,
+            Resolved::Builtin(_, _) => return Some(r),
+        };
+        self.whole(i);
+        Some(r)
+    }
+
+    // Refuses item `i` where it was refused itself.
+    pub fn whole(&self, i: Item) with Panic, Refuse {
+        let of = if let Item::Variant(d, _) = i { Item::Data(d) } else { i };
+        if self.prog.is_lost(of) { self.later("what names an item refused") }
+    }
+
+    // Adds a node; what may run is counted.
+    pub fn mk(&mut self, n: Node, ty: TyId) -> NodeId with Alloc, Panic {
+        if self.runs(n) { self.here.evals += 1 };
+        self.core.mk(n, ty)
+    }
+
+    pub fn ty(&self, n: NodeId) -> TyId with Panic {
+        self.core.ty(n)
+    }
+
+    // The form of `n`'s type, as far as it is known.
+    pub fn form(&self, n: NodeId) -> Ty with Panic {
+        self.infer.form(&self.types, self.core.ty(n))
+    }
+
+    pub fn form_of(&self, t: TyId) -> Ty with Panic {
+        self.infer.form(&self.types, t)
+    }
+
+    // The kin of trait `e`'s impls for `t`.
+    pub fn kin(&self, e: EffectId, t: TyId) -> Kin with Panic {
+        let for_data = if let Ty::Named(d, _, _) = self.types.get(t) { Some(d) } else { None };
+        Kin { of: e, for_data }
+    }
+
+    pub fn add_canon(&mut self, c: Canon) -> CanonId with Alloc, Panic {
+        let k = self.kin(c.effect, self.types.tys(c.args)[0]);
+        self.prog.add_canon(c, k.for_data)
+    }
+
+    pub fn unify(&mut self, a: TyId, b: TyId) -> Bool with Alloc, Panic {
+        self.infer.unify(&self.types, a, b)
+    }
+
+    // Unifies the type the context expects, if any, with `n`'s.
+    pub fn expect(&mut self, want: Option<TyId>, n: NodeId) -> NodeId with Alloc, Panic {
+        if let Some(w) = want {
+            self.unify(w, self.ty(n));
+        };
+        n
+    }
+
+    pub fn fresh_ty(&mut self) -> TyId with Alloc, Panic {
+        self.infer.fresh(&mut self.types)
+    }
+
+    // The type expected, or a variable when none is, or it is `!`.
+    pub fn wanted(&mut self, want: Option<TyId>) -> TyId with Alloc, Panic {
+        if let Some(w) = want {
+            let w = self.infer.shallow(&self.types, w);
+            if w != NEVER { return w }
+        };
+        self.fresh_ty()
+    }
+
+    // `n` as a list of the core's.
+    pub fn list(&mut self, ns: &[NodeId]) -> Span<NodeId> with Alloc, Panic {
+        put(&mut self.core.lists, ns)
+    }
+
+    pub fn cap_list(&mut self, cs: &[Cap]) -> Span<Cap> with Alloc, Panic {
+        put(&mut self.core.caps, cs)
+    }
+
+    // A call of built-in `o`, which takes no type argument or capability.
+    pub fn op(&mut self, o: Op, args: &[NodeId], ty: TyId) -> NodeId with Alloc, Panic {
+        let callee = Callee::Op(o);
+        let args = self.list(args);
+        self.mk(
+            Node::Call(elab::core::Call { callee, targs: List(0), caps: Span::none(), args }),
+            ty,
+        )
+    }
+
+    pub fn open(&mut self) -> Depth with Panic {
+        self.here.depth += 1;
+        Depth {
+            locals: self.here.locals.len(),
+            caps: self.here.caps.len(),
+            regions: self.here.regions.len(),
+        }
+    }
+
+    pub fn close(&mut self, d: Depth) with Free, Panic {
+        let Depth { locals, caps, regions } = d;
+        self.here.depth -= 1;
+        while locals < self.here.locals.len() {
+            let l = self.here.locals.pop().expect("a local in scope");
+            self.here.named.unbind(l.name, l.hides)
+        };
+        self.here.caps.truncate(caps);
+        self.here.regions.truncate(regions)
+    }
+
+    // The innermost local written `name`.
+    pub fn local(&self, name: Name) -> Option<Local> {
+        let i = self.here.named.get(name)?;
+        self.here.locals[..].get(i).copied()
+    }
+
+    // `name` is the local `core` from here on.
+    pub fn hold(&mut self, name: Name, core: Name, ty: TyId) with Alloc, Panic {
+        let hides = self.here.named.bind(name, self.here.locals.len());
+        self.here.locals.push(Local { name, core, ty, hides })
+    }
+
+    // Binds a `let`'s, a pattern's or a `for`'s `name`; its Core W name. One that shadows a local
+    // still in scope takes a fresh one, so the drops at the scopes' ends name each apart. A region
+    // owner keeps its name, which its region has.
+    pub fn bind(&mut self, name: Name, ty: TyId) -> Name with Alloc, Panic {
+        let owner = self.names_region(ty);
+        let core = if !owner && self.local(name).is_some() {
+            self.place_of(name)
+        } else {
+            self.local_name(name, owner)
+        };
+        self.bind_as(name, core, ty);
+        core
+    }
+
+    // Binds a parameter, by its own name even over a local's.
+    pub fn bind_param(&mut self, name: Name, ty: TyId) -> Name with Alloc, Panic {
+        let core = self.local_name(name, self.names_region(ty));
+        self.bind_as(name, core, ty);
+        core
+    }
+
+    // `bind_param` in a list where `several` are `_`: each of those is a parameter of its own.
+    pub fn bind_listed(&mut self, several: Bool, name: Name, ty: TyId) -> Name with Alloc, Panic {
+        if !several || name != WILD { return self.bind_param(name, ty) };
+        let core = self.borrow_name();
+        self.bind_as(name, core, ty);
+        core
+    }
+
+    pub fn bind_as(&mut self, name: Name, core: Name, ty: TyId) with Alloc, Panic {
+        self.hold(name, core, ty);
+        if let Ty::Owner(_, _) = self.form_of(ty) {
+            self.bind_region(core, elab::name::FREE, RegionCap::Free)
+        }
+    }
+
+    // Brings `core.free` or `core.alloc` in scope, `effect`'s capability for owner `core`.
+    pub fn bind_region(&mut self, core: Name, effect: Name, of: RegionCap) with Alloc, Panic {
+        let effect = self.prelude_effect(effect);
+        self.here.caps.push(Bound {
+            cap: Cap::Region(core, of),
+            name: None,
+            written: false,
+            effect,
+            args: List(0),
+            region: Some(Region::Named(core)),
+            owner: Some(core),
+            depth: self.here.depth,
+        })
+    }
+
+    // Brings handler `core`'s capability in scope, written `name`.
+    pub fn bind_handler(
+        &mut self,
+        core: Name,
+        name: Name,
+        effect: EffectId,
+        args: List<TyId>,
+        region: Option<Region>,
+    ) with Alloc {
+        self.here.caps.push(Bound {
+            cap: Cap::Name(core),
+            name: Some(name),
+            written: false,
+            effect,
+            args,
+            region,
+            owner: None,
+            depth: self.here.depth,
+        })
+    }
+
+    // The innermost live capability written `n`; Core W may name it otherwise (`cap_name`).
+    pub fn cap_written(&self, n: Name) -> Option<Bound> {
+        for &c in self.here.caps.iter().rev() {
+            if c.name != Some(n) { continue };
+            if let Some(o) = c.owner { if self.here.moved.contains(&o) { continue } };
+            return Some(c)
+        };
+        None
+    }
+
+    // Whether the capability Core W names `n` serves the region it names.
+    pub fn names_own_region(&self, n: Name) -> Bool with Panic {
+        for c in &self.here.caps {
+            if c.cap == Cap::Name(n) && c.region == Some(Region::Named(n)) { return true }
+        };
+        false
+    }
+
+    // The innermost capability of name `n` was given it by the program.
+    pub fn names_cap(&mut self, n: Name) with Panic {
+        for i in (0..self.here.caps.len()).iter().rev() {
+            if self.here.caps[i].name == Some(n) {
+                self.here.caps[i].written = true;
+                return
+            }
+        }
+    }
+
+    // `names_cap`, for each atom of a row whose capabilities are in scope.
+    pub fn names_row(&mut self, row: Span<Atom>) with Panic {
+        for i in 0..row.count() {
+            if let Some(n) = rows(&self.hir.atoms, row)[i].name { self.names_cap(n) }
+        }
+    }
+
+    // The capability a `[…]` names.
+    pub fn cap_given(&self, c: elab::hir::Cap) -> Cap {
+        match c {
+            elab::hir::Cap::Name(n) => {
+                if let Some(b) = self.cap_written(n) { b.cap } else { Cap::Name(n) }
+            },
+            elab::hir::Cap::Region(r, true) => Cap::Region(r, RegionCap::Free),
+            elab::hir::Cap::Region(r, false) => Cap::Region(r, RegionCap::Alloc),
+        }
+    }
+
+    // Core W local `x` has a value again.
+    pub fn reinit(&mut self, x: Name) with Alloc {
+        let kept: Buf<Name> = Buf::new();
+        for &m in &self.here.moved { if m != x { kept.push(m) } };
+        self.here.moved = kept;
+    }
+
+    // Brings a row's capability in scope; an `Alloc` or a `Free` that names no region serves `_`.
+    pub fn bind_cap(&mut self, c: CapParam) with Alloc, Panic {
+        self.bind_cap_as(c, c.name)
+    }
+
+    // `bind_cap`, written `name` in the body.
+    pub fn bind_cap_as(&mut self, c: CapParam, name: Name) with Alloc, Panic {
+        let regional = c.effect == self.prelude_effect(elab::name::ALLOC)
+            || c.effect == self.prelude_effect(elab::name::FREE);
+        let region = if regional { Some(c.region ?? Region::Ambient) } else { None };
+        let args = filled(self, c.effect, c.args);
+        self.bind_handler(c.name, name, c.effect, args, region)
+    }
+
+    fn names_region(&self, ty: TyId) -> Bool with Panic {
+        let t = self.types.stripped(self.infer.shallow(&self.types, ty));
+        self.form_of(t) is Ty::Owner(_, _)
+    }
+
+    // The Core W name of a value written `name`: another where that is a built-in's, or a region's
+    // that no value may take.
+    pub fn local_name(&mut self, name: Name, owner: Bool) -> Name with Alloc, Panic {
+        let reserved = name == HOME || name == HEAP || name == CALLER || name == CT;
+        if !owner && (reserved || self.names.op(name).is_some()) {
+            return self.names.suffixed(name, "__")
+        };
+        name
+    }
+
+    // The prelude effect `name`.
+    pub fn prelude_effect(&self, name: Name) -> EffectId with Panic {
+        let Some(Item::Effect(e)) = self.scopes.given(name) else {
+            Panic.panic("the prelude declares the effect")
+        };
+        e
+    }
+
+    // The region of what nothing else places.
+    pub fn ambient(&self) -> Region with Panic {
+        let n = self.here.regions.len();
+        if n == 0 { Region::Ambient } else { Region::Named(self.here.regions[n - 1]) }
+    }
+
+    // Starts a statement, whose temporaries go before it.
+    pub fn begin(&mut self) -> Statement with Alloc {
+        self.here.frames.push(Frame { start: self.here.evals, pre: self.here.pre.len() });
+        Statement {}
+    }
+
+    // Ends it: its temporaries are added to the block being lowered.
+    pub fn end(&mut self, s: Statement) with Alloc, Panic {
+        discard s;
+        let f = self.here.frames.pop().expect("a statement is open");
+        for i in f.pre..self.here.pre.len() { self.here.stmts.push(self.here.pre[i]) };
+        self.here.pre.truncate(f.pre)
+    }
+
+    // Whether nothing that may run was lowered since the statement began or its last temporary
+    // was bound: what is lowered next may be bound before it.
+    pub fn unstarted(&self) -> Bool with Panic {
+        let i = self.here.frames.len();
+        i != 0 && self.here.frames[i - 1].start == self.here.evals
+    }
+
+    // The next number of a borrowed temporary.
+    pub fn numbered(&mut self) -> u32 with Panic {
+        self.here.borrows += 1;
+        self.here.borrows
+    }
+
+    // Where the operand about to be lowered begins, for `hoist`.
+    pub fn before(&self) -> u32 {
+        self.here.evals
+    }
+
+    // `n`, lowered last and begun at `before`, as a place: bound to a temporary before the
+    // statement when it is none and may be.
+    pub fn hoist(&mut self, before: u32, n: NodeId) -> NodeId with Alloc, Panic {
+        if self.core.is_place(n) { return n };
+        // Of a field of a temporary the whole temporary is bound: binding the projection would
+        // drop the rest of it there. A `const` has nothing to drop.
+        if let Node::Field(b, f) = self.core.get(n) {
+            if !self.const_path(n) {
+                let b = self.hoist(before, b);
+                return self.mk(Node::Field(b, f), self.ty(n))
+            }
+        };
+        let i = self.here.frames.len();
+        if i == 0 { return n };
+        let first = self.here.frames[i - 1].start >= before;
+        if !first && !self.runs_nothing(n) { return n };
+        self.temporary(n, first)
+    }
+
+    // `n` bound to a temporary before the statement; `first`: in evaluation order, so the next
+    // one may follow it.
+    pub fn temporary(&mut self, n: NodeId, first: Bool) -> NodeId with Alloc, Panic {
+        let i = self.here.frames.len() - 1;
+        let name = self.borrow_name();
+        let v = self.mk(Node::Var(name), self.ty(n));
+        if first { self.here.frames[i].start = self.here.evals };
+        self.here.pre.push(Stmt::Let(name, Written::No, n));
+        v
+    }
+
+    // The next `__bN`.
+    pub fn borrow_name(&mut self) -> Name with Alloc, Panic {
+        let k = self.numbered();
+        self.names.fresh(Fresh::Borrow, k)
+    }
+
+    fn const_path(&self, n: NodeId) -> Bool with Panic {
+        match self.core.get(n) {
+            Node::Const(_) => true,
+            Node::Field(b, _) => self.const_path(b),
+            _ => false,
+        }
+    }
+
+    // Whether `n` is a value written out, which a temporary may hold from before the statement
+    // wherever it stands.
+    fn runs_nothing(&self, n: NodeId) -> Bool with Panic {
+        match self.core.get(n) {
+            Node::Unit
+            | Node::Bool(_)
+            | Node::Int(_, _)
+            | Node::Float(_, _)
+            | Node::Char(_) => true,
+            Node::Str(_) | Node::ByteStr(_) | Node::Variant(_, _) | Node::Const(_) => true,
+            Node::Field(_, _) => self.const_path(n),
+            Node::Array(es) => self.all_run_nothing(es),
+            Node::Struct(_, _, fs) => {
+                for f in rows(&self.core.inits, fs) {
+                    if !self.runs_nothing(f.value) { return false }
+                };
+                true
+            },
+            Node::Call(c) => {
+                let constant = match c.callee {
+                    Callee::Variant(_, _) => c.caps.len == 0,
+                    Callee::Op(o) => o is Op::Array(Array::Repeat) | Op::Arith(Arith::SubProved),
+                    _ => false,
+                };
+                constant && self.all_run_nothing(c.args)
+            },
+            _ => false,
+        }
+    }
+
+    fn all_run_nothing(&self, es: Span<NodeId>) -> Bool with Panic {
+        for &e in rows(&self.core.lists, es) { if !self.runs_nothing(e) { return false } };
+        true
+    }
+
+    // The next `__pN`, `__hN`.
+    pub fn place_name(&mut self) -> Name with Alloc, Panic {
+        self.here.places += 1;
+        self.names.fresh(Fresh::Place, self.here.places)
+    }
+
+    // `__bcN`, a boxed closure called where it is held.
+    pub fn callee_name(&mut self) -> Name with Alloc, Panic {
+        self.here.borrows += 1;
+        self.names.fresh(Fresh::Callee, self.here.borrows)
+    }
+
+    // The Core W name of a capability written `name`: another where that is what a capability in
+    // scope is given as, which it would hide.
+    pub fn cap_name(&mut self, name: Name) -> Name with Alloc, Panic {
+        for c in &self.here.caps {
+            if let Cap::Name(n) = c.cap { if n == name { return self.handler_name() } }
+        };
+        name
+    }
+
+    // The next `__wN`, which is numbered with the places.
+    pub fn wild_name(&mut self) -> Name with Alloc, Panic {
+        self.here.places += 1;
+        self.names.fresh(Fresh::Wild, self.here.places)
+    }
+
+    // The next `name__pN`: a place that holds what is written `name`.
+    pub fn place_of(&mut self, name: Name) -> Name with Alloc, Panic {
+        self.here.places += 1;
+        let t = String::from_fmt(f"{self.names.text(name)}__p{self.here.places}");
+        self.names.of(t.as_bytes())
+    }
+
+    // The next name of kind `f`, numbered with the temporaries.
+    pub fn temp_name(&mut self, f: Fresh) -> Name with Alloc, Panic {
+        let n = self.numbered();
+        self.names.fresh(f, n)
+    }
+
+    pub fn handler_name(&mut self) -> Name with Alloc, Panic {
+        self.here.handlers += 1;
+        self.names.fresh(Fresh::Handler, self.here.handlers)
+    }
+
+    // What `f` answers of forms lowered to look at, a statement of their own: all else it did is
+    // forgotten, but rows of the hir, which nothing names after.
+    pub fn tried<R: owned>(
+        &mut self,
+        f: fn(&mut Cx) -> R with Alloc, Panic {panic: terminal}, Refuse any,
+    ) -> R with Alloc, Panic, Refuse {
+        let (solved, t) = (self.infer.trial(), self.trial());
+        let s = self.begin();
+        let r = f(self);
+        discard s;
+        self.infer.undo(solved);
+        self.undo(t);
+        r
+    }
+
+    fn trial(&self) -> Trial with Panic {
+        Trial {
+            core: self.core.mark(),
+            evals: self.here.evals,
+            borrows: self.here.borrows,
+            places: self.here.places,
+            handlers: self.here.handlers,
+            moved: self.here.moved.len(),
+            callbacks: self.here.callbacks.len(),
+            closings: self.here.closings.len(),
+            frames: self.here.frames.len(),
+            pre: self.here.pre.len(),
+            stmts: self.here.stmts.len(),
+        }
+    }
+
+    fn undo(&mut self, t: Trial) with Free, Panic {
+        self.core.cut(t.core);
+        self.here.evals = t.evals;
+        self.here.borrows = t.borrows;
+        self.here.places = t.places;
+        self.here.handlers = t.handlers;
+        self.here.moved.truncate(t.moved);
+        self.here.callbacks.truncate(t.callbacks);
+        while t.closings < self.here.closings.len() {
+            if let Some(c) = self.here.closings.pop() { self.rowful.retract(c.handler, c.data) };
+            self.prog.retract()
+        };
+        self.here.frames.truncate(t.frames);
+        self.here.pre.truncate(t.pre);
+        self.here.stmts.truncate(t.stmts)
+    }
+
+    // The statements since `from` and `tail` as a block.
+    pub fn block_from(&mut self, from: usize, tail: Option<NodeId>) -> BlockId with Alloc, Panic {
+        let stmts = put_from(&mut self.core.stmts, &mut self.here.stmts, from);
+        self.core.block(stmts, tail)
+    }
+
+    // `{ b }` with nothing before it.
+    pub fn bool_block(&mut self, b: Bool) -> BlockId with Alloc, Panic {
+        let v = self.mk(Node::Bool(b), BOOL);
+        self.block_from(self.here.stmts.len(), Some(v))
+    }
+
+    // Whether a node may run code, which a temporary bound before the statement would then follow.
+    // Making a view of an array or a buffer runs none of its own.
+    fn runs(&self, n: Node) -> Bool with Panic {
+        match n {
+            Node::Call(c) => match c.callee {
+                Callee::Op(o) => !(o is Op::Array(Array::View | Array::ViewMut)),
+                Callee::Fn(f) => {
+                    let core = self.prog.fn_of(f).core;
+                    core != BUF_AS_SLICE && core != BUF_AS_MUT_SLICE
+                },
+                // Building a value runs only its parts.
+                Callee::Variant(_, _) => false,
+                Callee::Local(_) => true,
+            },
+            Node::Perform(_, _, _) | Node::New(_) | Node::Dyn(_, _, _, _) | Node::Event(_) => true,
+            Node::Assign(_, _) | Node::With(_) | Node::WithCanon(_) | Node::Activate(_, _) => true,
+            Node::Destroy(_, _) | Node::Discard(_) | Node::Forget(_) | Node::Resume(_, _) => true,
+            Node::Cancel(_) | Node::Abort(_) | Node::Par(_) | Node::Return(_, _) => true,
+            Node::Break(_, _) | Node::Continue(_) | Node::FieldLoop(_, _, _) | Node::For(_) => true,
+            Node::ReflectLit(_, _, _) | Node::VariantLit(_) => true,
+            Node::Waits(Waiting::Alloc(_)) => true,
+            _ => false,
+        }
+    }
+}

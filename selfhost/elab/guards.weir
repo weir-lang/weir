@@ -1,0 +1,252 @@
+// Unwind guards (docs/surface.md §9.6): from the trace of a body, the slots each statement or
+// call must destroy when it aborts, `e on_abort { destroy … }`, placed outermost first.
+use std::buf::{Buf};
+use elab::core::{BlockId, Guard, Node, NodeId, Stmt};
+use elab::cx::{Cx};
+use elab::drops::{consume, destroys};
+use elab::ends::{Consumed, Ends, Flow, Point, Site, Target, Trace, encloses};
+use elab::walk::{Part, under};
+use refuse::{Refuse};
+use table::{put, rows};
+
+// A site begun and not ended; none where nothing it is opened for aborts. It is `linear`, so a site
+// some path leaves open does not compile.
+#[on_abort = left_open]
+pub struct Opened: linear {
+    site: Option<usize>,
+    // It is a statement's, whose guard may end the slots its block declared before it.
+    whole: Bool,
+}
+
+fn left_open(o: Opened) {
+    discard o
+}
+
+// Starts the site of what may abort to `targets`, inside the innermost open one.
+pub fn open_call(p: &mut Ends, t: &mut Trace, targets: &[Target]) -> Opened with Alloc, Panic {
+    if targets.is_empty() { Opened { site: None, whole: false } } else { open_site(p, t, false) }
+}
+
+// Starts a site inside the innermost open one, a statement's if `whole`.
+pub fn open_site(p: &mut Ends, t: &mut Trace, whole: Bool) -> Opened with Alloc, Panic {
+    p.tick += 1;
+    let i = t.sites.len();
+    t.sites.push(Site {
+        at: NodeId(0),
+        cands: Buf::new(),
+        point: None,
+        children: Buf::new(),
+        from: t.points.len(),
+        to: t.points.len(),
+        mark: p.next_with,
+        slots: p.slots.len(),
+        tick: p.tick,
+        end: None,
+        in_unsafe: p.in_unsafe,
+        caps: if p.boxes { p.sigs() } else { Buf::new() },
+    });
+    t.open.push(i);
+    Opened { site: Some(i), whole }
+}
+
+// Ends it: its guard would wrap `at`, and `f` is the path after it.
+pub fn close_site(p: &Ends, t: &mut Trace, o: Opened, at: NodeId, f: &Flow) with Alloc, Panic {
+    let Opened { site, whole } = o;
+    let Some(i) = site else { return };
+    t.open.pop();
+    let s = &mut t.sites[i];
+    s.at = at;
+    s.to = t.points.len();
+    // One nothing in it aborts has no guard, so what it could end is not looked for.
+    if s.from != s.to {
+        if whole { ending(p, s.slots, &mut s.cands) };
+        if !f.dead {
+            s.end = Some(Buf::from_slice(&f.owned));
+        }
+    };
+    let n = t.open.len();
+    if n == 0 { t.roots.push(i) } else { t.sites[t.open[n - 1]].children.push(i) }
+}
+
+// Adds the slots of the innermost scope declared before slot `from` that a guard may end.
+fn ending(p: &Ends, from: usize, out: &mut Buf<usize>) with Alloc, Panic {
+    let (lo, hi) = p.scope(p.scopes.len() - 1);
+    for &i in &p.live[lo..hi] {
+        let s = p.slots[i];
+        if i < from && (s.implicit || s.consumer.is_some()) { out.push(i) }
+    }
+}
+
+// Site `o` may abort here to `targets`, with what the path owns here.
+pub fn point(t: &mut Trace, f: &Flow, targets: &[Target], o: &Opened) with Alloc, Panic {
+    let Some(i) = o.site else { return };
+    if f.dead { return };
+    t.sites[i].point = Some(t.points.len());
+    t.points.push(Point { targets: Buf::from_slice(targets), owned: Buf::from_slice(&f.owned) })
+}
+
+// Chooses the guards of a whole trace.
+pub fn place_all(p: &mut Ends, t: &Trace) with Alloc, Panic {
+    for &r in &t.roots { place(p, t, r, &Buf::new()) }
+}
+
+// What a slot needs of a site.
+struct Need: forget copy {
+    slot: usize,
+    // No guard here can hold it: some abort that crosses the site must not end it, or the site
+    // does not leave it owned.
+    mixed: Bool,
+}
+
+// Whether slot `y`, in scope where `owned` was taken, holds a value there.
+fn has(p: &Ends, owned: &Buf<Bool>, y: usize) -> Bool with Panic {
+    let i = p.slots[y].at;
+    i < owned.len() && owned[i]
+}
+
+// A slot that every abort crossing site `x` must end, and that `x` leaves owned, is guarded
+// here. One that some must goes to the sites inside, with every slot declared after it, so that
+// each abort still ends them in reverse order of declaration.
+fn place(p: &mut Ends, t: &Trace, x: usize, inherited: &Buf<usize>) with Alloc, Panic {
+    let s = &t.sites[x];
+    if s.from == s.to { return };
+    let cands: Buf<usize> = Buf::from_slice(inherited);
+    cands.extend_from_slice(&s.cands);
+    std::slice::sort(&mut cands[..]);
+    cands.dedup();
+    let needs: Buf<Need> = Buf::new();
+    for &y in &cands {
+        let mark = p.slots[y].mark;
+        let (some, every) = (false, true);
+        for k in s.from..s.to {
+            let q = &t.points[k];
+            for &g in &q.targets {
+                if !encloses(g, s.mark) { continue };
+                if has(p, &q.owned, y) && encloses(g, mark) { some = true } else { every = false }
+            }
+        };
+        let left = if let Some(e) = &s.end { has(p, e, y) } else { true };
+        if some { needs.push(Need { slot: y, mixed: !every || !left }) }
+    };
+    let first: Option<usize> = None;
+    for &n in &needs { if n.mixed && first.is_none() { first = Some(n.slot) } };
+    let here: Buf<usize> = Buf::new();
+    let down: Buf<usize> = Buf::new();
+    for &n in &needs {
+        let before = if let Some(m) = first { n.slot < m } else { true };
+        let hold = !n.mixed && (before || own_needs(p, t, s, n.slot));
+        if hold && !shadowed(p, n.slot, s) { here.push(n.slot) } else if !hold { down.push(n.slot) }
+    };
+    if !here.is_empty() && !s.in_unsafe {
+        for &y in &here {
+            if p.slots[y].boxed {
+                p.consumed.push(Consumed { at: s.at, slot: y, caps: Buf::from_slice(&s.caps) })
+            }
+        };
+        match p.guards.get_mut(&s.at) {
+            Some(g) => for &y in &here { if !g.contains(&y) { g.push(y) } },
+            None => {
+                p.guards.insert(s.at, here);
+            },
+        }
+    };
+    for &c in &s.children { place(p, t, c, &down) }
+}
+
+// Whether what the site itself aborts by must end slot `y`.
+fn own_needs(p: &Ends, t: &Trace, s: &Site, y: usize) -> Bool with Panic {
+    let Some(k) = s.point else { return false };
+    let q = &t.points[k];
+    if !has(p, &q.owned, y) { return false };
+    for &g in &q.targets { if encloses(g, s.mark) && encloses(g, p.slots[y].mark) { return true } };
+    false
+}
+
+// Whether a slot declared after `y` and still in scope at `s` has its name.
+fn shadowed(p: &Ends, y: usize, s: &Site) -> Bool with Panic {
+    if !p.hidden.contains(&p.slots[y].name) { return false };
+    for z in y + 1..s.slots {
+        let o = p.slots[z];
+        let open = if let Some(c) = o.closed { s.tick < c } else { true };
+        if o.name == p.slots[y].name && open { return true }
+    };
+    false
+}
+
+// Writes the guards chosen for body `b`: each run of `destroy`s one block, a consumer a guard of its
+// own around those of the slots declared after it, but a box's, which is called in the block. A
+// guard the program wrote keeps its block, the first run after it.
+pub fn write(cx: &mut Cx, p: &mut Ends, b: BlockId) with Alloc, Panic, Refuse {
+    let order: Buf<NodeId> = Buf::new();
+    if p.boxes {
+        // Their temporaries are numbered as the guards stand.
+        guarded(cx, p, Part::Block(b), &mut order)
+    } else {
+        for (&n, _) in &p.guards { order.push(n) }
+    };
+    for &n in &order {
+        let ys: Buf<usize> = Buf::new();
+        if let Some(g) = p.guards.get(&n) { ys.extend_from_slice(g) };
+        std::slice::sort(&mut ys[..]);
+        guard(cx, p, n, &ys)
+    }
+}
+
+// The nodes under `q` that have a guard, each after those inside it.
+fn guarded(cx: &Cx, p: &Ends, q: Part, out: &mut Buf<NodeId>) with Alloc, Panic {
+    let at = under(q);
+    while let Some(x) = at.next(&cx.core) { guarded(cx, p, x, out) };
+    if let Part::Node(n) = q { if p.guards.get(&n).is_some() { out.push(n) } }
+}
+
+// Whether a guard ends slot `y` by the shorthand that names its consumer, which takes no box.
+fn named(p: &Ends, y: usize) -> Bool with Panic {
+    p.slots[y].consumer.is_some() && !p.slots[y].boxed
+}
+
+fn guard(cx: &mut Cx, p: &mut Ends, n: NodeId, ys: &Buf<usize>) with Alloc, Panic, Refuse {
+    let k = ys.len();
+    let written = true;
+    while 0 < k {
+        let y = ys[k - 1];
+        let g = if named(p, y) {
+            k -= 1;
+            Guard::Canonical(p.slots[y].name)
+        } else {
+            let out: Buf<Stmt> = Buf::new();
+            let old = None;
+            if let (true, Node::OnAbort(_, Guard::Block(b))) = (written, cx.core.get(n)) {
+                old = Some(b);
+                let was = cx.core.block_of(b);
+                out.extend_from_slice(rows(&cx.core.stmts, was.stmts));
+                if let Some(x) = was.tail { out.push(Stmt::Expr(x)) }
+            };
+            while 0 < k && !named(p, ys[k - 1]) {
+                k -= 1;
+                if p.slots[ys[k]].boxed {
+                    let caps = Buf::new();
+                    for c in &p.consumed {
+                        if c.at == n && c.slot == ys[k] && caps.is_empty() {
+                            caps.extend_from_slice(&c.caps)
+                        }
+                    };
+                    consume(cx, p, ys[k], &caps, &mut out);
+                    continue
+                };
+                let one: Buf<usize> = Buf::new();
+                one.push(ys[k]);
+                destroys(cx, p, &one, &mut out)
+            };
+            let ss = put(&mut cx.core.stmts, &out);
+            if let Some(b) = old {
+                cx.core.set_block(b, ss, None);
+                written = false;
+                continue
+            };
+            Guard::Block(cx.core.block(ss, None))
+        };
+        written = false;
+        let inner = cx.core.wrap(n);
+        cx.core.set(n, Node::OnAbort(inner, g))
+    }
+}

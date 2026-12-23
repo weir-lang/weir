@@ -1,0 +1,625 @@
+// What the pass over ends (elab::drops) knows of a body as it walks it: the slots, which of them
+// hold a value on the path walked, where each abort may land, and where a guard may go.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use ast::{Kind};
+use elab::core;
+use elab::core::{Callee, Cap, HandlerId, Node, NodeId};
+use elab::cx::{Cx};
+use elab::leave::{Deferred};
+use elab::name::{EXIT_OP, Innermost, Name, THROW_OP};
+use elab::owned::{Owned};
+use elab::place::{leaves_owner};
+use elab::types::{BoundExpr, BoundId, BoundTerm, EffectId, Ty, TyId};
+use elab::walk::{Part, under};
+use table::{Span, rows};
+
+// Where an abort lands: out of the body, or at the body of its `n`th `with`.
+pub enum Target: forget copy {
+    Out,
+    With(u32),
+}
+
+impl Eq for Target = DeriveEq;
+
+// Whether `t` is outside code that began when `mark` `with`s had been numbered.
+pub fn encloses(t: Target, mark: u32) -> Bool {
+    match t {
+        Target::Out => true,
+        Target::With(i) => i < mark,
+    }
+}
+
+// How a capability's ops are done, which says what aborts.
+pub enum Served: forget copy {
+    // By the root, whose `throw` and `exit` alone abort.
+    Root,
+    // As its effect says, or the bound of the row it is from.
+    Bound(BoundId),
+    Handler(HandlerId),
+    Effect,
+}
+
+pub struct Sig: forget copy {
+    pub name: Name,
+    pub target: Target,
+    pub effect: EffectId,
+    pub by: Served,
+}
+
+// A binder that holds a value; its number orders it by its declaration.
+pub struct Slot: forget copy {
+    pub name: Name,
+    // The field of `self` it is, of a state that the body ends.
+    pub field: Option<Name>,
+    pub ty: TyId,
+    // Destroyed where its scope ends.
+    pub implicit: Bool,
+    // The consumer its type names for an abort (`#[on_abort = g]`), when it is linear, and whether
+    // it is a box of what that takes.
+    pub consumer: Option<core::FnId>,
+    pub boxed: Bool,
+    // How many `with`s had been numbered where it was declared.
+    pub mark: u32,
+    // When its scope ended.
+    pub closed: Option<u32>,
+    // The slot of its name that it hides.
+    pub hides: Option<u32>,
+    // Its place among the slots in scope with it.
+    pub at: usize,
+    // The closure it holds, by its row in `Ends.closures`.
+    closure: Option<usize>,
+}
+
+impl Slot {
+    pub fn new(name: Name, field: Option<Name>, ty: TyId, implicit: Bool) -> Slot {
+        Slot {
+            name,
+            field,
+            ty,
+            implicit,
+            consumer: None,
+            boxed: false,
+            mark: 0,
+            closed: None,
+            hides: None,
+            at: 0,
+            closure: None,
+        }
+    }
+}
+
+// A path: which slots in scope hold a value on it, by their places, and whether nothing reaches
+// here.
+pub struct Flow {
+    pub owned: Buf<Bool>,
+    pub dead: Bool,
+    // Slots whose storage has no value yet, each with the fields that have.
+    pub unset: Buf<Unset>,
+}
+
+pub struct Unset {
+    pub slot: usize,
+    pub fields: Buf<Name>,
+}
+
+impl Flow {
+    pub fn new() -> Flow with Alloc {
+        Flow { owned: Buf::new(), dead: false, unset: Buf::new() }
+    }
+
+    pub fn copy(&self) -> Flow with Alloc {
+        let unset: Buf<Unset> = Buf::new();
+        for u in &self.unset {
+            unset.push(Unset { slot: u.slot, fields: Buf::from_slice(&u.fields) })
+        };
+        Flow { owned: Buf::from_slice(&self.owned), dead: self.dead, unset }
+    }
+
+    pub fn has(&self, s: Slot) -> Bool with Panic {
+        s.at < self.owned.len() && self.owned[s.at]
+    }
+
+    pub fn set(&mut self, s: Slot, v: Bool) with Alloc, Panic {
+        while self.owned.len() <= s.at { self.owned.push(false) };
+        self.owned[s.at] = v
+    }
+}
+
+// Something that may abort on a live path: where to, and what is owned there.
+pub struct Point {
+    pub targets: Buf<Target>,
+    pub owned: Buf<Bool>,
+}
+
+// What a guard may wrap: a statement, or what may abort itself.
+pub struct Site {
+    pub at: NodeId,
+    // The slots its block declared before a statement.
+    pub cands: Buf<usize>,
+    pub point: Option<usize>,
+    pub children: Buf<usize>,
+    // The points inside it.
+    pub from: usize,
+    pub to: usize,
+    pub mark: u32,
+    pub slots: usize,
+    pub tick: u32,
+    // What is owned where it ends, if it does.
+    pub end: Option<Buf<Bool>>,
+    pub in_unsafe: Bool,
+    // The capabilities in scope, where some slot is a box with a consumer.
+    pub caps: Buf<Sig>,
+}
+
+pub struct Trace {
+    pub points: Buf<Point>,
+    // The slots moved, in order.
+    pub moves: Buf<usize>,
+    // Those and the ones given a value after their declaration: two paths differ in no other
+    // declared before they part.
+    pub changed: Buf<usize>,
+    pub sites: Buf<Site>,
+    pub open: Buf<usize>,
+    pub roots: Buf<usize>,
+}
+
+impl Trace {
+    pub fn new() -> Trace with Alloc {
+        Trace {
+            points: Buf::new(),
+            moves: Buf::new(),
+            changed: Buf::new(),
+            sites: Buf::new(),
+            open: Buf::new(),
+            roots: Buf::new(),
+        }
+    }
+
+    // Where it is, for `back_to`.
+    pub fn mark(&self) -> Mark with Panic {
+        let inside = if let Some(&o) = self.open.last() { self.sites[o].children.len() } else { 0 };
+        Mark {
+            points: self.points.len(),
+            moves: self.moves.len(),
+            changed: self.changed.len(),
+            sites: self.sites.len(),
+            open: self.open.len(),
+            roots: self.roots.len(),
+            inside,
+        }
+    }
+
+    // Forgets what was traced since `m`, in code that has ended.
+    pub fn back_to(&mut self, m: Mark) with Free, Panic {
+        self.points.truncate(m.points);
+        self.moves.truncate(m.moves);
+        self.changed.truncate(m.changed);
+        self.sites.truncate(m.sites);
+        self.open.truncate(m.open);
+        self.roots.truncate(m.roots);
+        if let Some(&o) = self.open.last() { self.sites[o].children.truncate(m.inside) }
+    }
+}
+
+pub struct Mark: forget copy {
+    points: usize,
+    moves: usize,
+    changed: usize,
+    sites: usize,
+    open: usize,
+    roots: usize,
+    // How many sites are in the innermost open one.
+    inside: usize,
+}
+
+pub struct Loop {
+    pub label: Option<Name>,
+    // How many scopes are around it.
+    pub depth: usize,
+    pub breaks: Buf<Flow>,
+    pub continues: Buf<Flow>,
+}
+
+// A field of `self` that a struct's `drop` stores to whole, and how many of those stores, and of the
+// outermost loops that hold some, are not passed yet.
+pub struct Refill: forget copy {
+    pub slot: usize,
+    pub field: Name,
+    pub left: u32,
+}
+
+// The consumer a guard calls for the box in a slot, and the capabilities in scope there.
+pub struct Consumed {
+    pub at: NodeId,
+    pub slot: usize,
+    pub caps: Buf<Sig>,
+}
+
+// A scope begun and not ended: `linear`, so one that some path leaves open does not compile.
+#[on_abort = left_open]
+pub struct Level: linear {}
+
+fn left_open(l: Level) {
+    discard l
+}
+
+pub struct Ends {
+    pub types: Owned,
+    pub slots: Buf<Slot>,
+    // The slots in scope, innermost last, and where each scope's begin.
+    pub live: Buf<usize>,
+    pub scopes: Buf<usize>,
+    // The slot each name is, but a field's, and the names two slots in scope have had at once.
+    named: Innermost,
+    pub hidden: HashSet<Name>,
+    pub caps: Buf<Sig>,
+    // Where the capabilities a closure's body sees begin.
+    pub visible: usize,
+    pub withs: Buf<u32>,
+    pub next_with: u32,
+    // How many `with`s were active at the outermost `shield`.
+    pub shield: Option<usize>,
+    pub loops: Buf<Loop>,
+    // The scope a `return` leaves up to.
+    pub body: usize,
+    // The slots below it are a closure's captures.
+    pub captured: usize,
+    pub temps: u32,
+    // The tails that name a temporary of a scope's end.
+    pub tails: HashSet<NodeId>,
+    // Of each closure a slot holds, where its body aborts to, as its call does.
+    closures: Buf<Buf<Target>>,
+    // The slots each guarded node's guard ends.
+    pub guards: HashMap<NodeId, Buf<usize>>,
+    // Whether some slot is a box with a consumer, and what the guards do for each.
+    pub boxes: Bool,
+    pub consumed: Buf<Consumed>,
+    pub refills: Buf<Refill>,
+    // The `with`s around the code walked whose exits are written after them, innermost last, and
+    // the slots each slot may hold a borrow of (elab::leave).
+    pub deferred: Buf<Deferred>,
+    pub holds: HashMap<usize, Buf<usize>>,
+    pub tick: u32,
+    pub in_unsafe: Bool,
+}
+
+impl Ends {
+    pub fn new() -> Ends with Alloc {
+        Ends {
+            types: Owned::new(),
+            slots: Buf::new(),
+            live: Buf::new(),
+            scopes: Buf::new(),
+            named: Innermost::new(),
+            hidden: HashSet::new(),
+            caps: Buf::new(),
+            visible: 0,
+            withs: Buf::new(),
+            next_with: 0,
+            shield: None,
+            loops: Buf::new(),
+            body: 0,
+            captured: 0,
+            temps: 0,
+            tails: HashSet::new(),
+            closures: Buf::new(),
+            guards: HashMap::new(),
+            boxes: false,
+            consumed: Buf::new(),
+            refills: Buf::new(),
+            deferred: Buf::new(),
+            holds: HashMap::new(),
+            tick: 0,
+            in_unsafe: false,
+        }
+    }
+
+    pub fn open(&mut self) -> Level with Alloc {
+        self.scopes.push(self.live.len());
+        Level {}
+    }
+
+    // Leaves the innermost scope, `l`, on path `f`: its slots are no longer found by name.
+    pub fn leave(&mut self, l: Level, f: &mut Flow) with Free, Panic {
+        let Level {} = l;
+        let from = self.scopes.pop().expect("scopes nest");
+        while from < self.live.len() {
+            let s = self.slots[self.live.pop().expect("a slot in scope")];
+            if s.field.is_none() { self.named.unbind(s.name, s.hides) }
+        };
+        f.owned.truncate(from)
+    }
+
+    // Ends it: no guard names its slots from here.
+    pub fn close(&mut self, l: Level, f: &mut Flow) with Free, Panic {
+        self.tick += 1;
+        let from = self.scopes[self.scopes.len() - 1];
+        for k in from..self.live.len() { self.slots[self.live[k]].closed = Some(self.tick) };
+        self.leave(l, f)
+    }
+
+    pub fn declare(&mut self, cx: &mut Cx, name: Name, ty: TyId) -> usize with Alloc, Panic {
+        let implicit = self.types.implicit(cx, ty);
+        let consumer = self.consumer(cx, ty);
+        let boxed = cx.types.get(ty) is Ty::Boxed(_, _) && consumer.is_some();
+        if boxed { self.boxes = true };
+        let s = Slot::new(name, None, ty, implicit);
+        s.consumer = consumer;
+        s.boxed = boxed;
+        s.mark = self.next_with;
+        self.add(s)
+    }
+
+    pub fn add(&mut self, s: Slot) -> usize with Alloc, Panic {
+        let i = self.slots.len();
+        s.at = self.live.len();
+        if s.field.is_none() {
+            s.hides = self.named.bind(s.name, i);
+            if s.hides.is_some() {
+                self.hidden.insert(s.name);
+            }
+        };
+        self.slots.push(s);
+        self.live.push(i);
+        i
+    }
+
+    // The function a linear struct, or a box of one, names to end it at an abort.
+    pub fn consumer(&mut self, cx: &mut Cx, ty: TyId) -> Option<core::FnId> with Alloc, Panic {
+        let t = match cx.types.get(ty) {
+            Ty::Boxed(_, u) => u,
+            _ => ty,
+        };
+        let Ty::Named(d, _, _) = cx.types.get(t) else { return None };
+        let g = cx.prog.data(d).on_abort?;
+        if self.types.linear(cx, ty) { Some(g) } else { None }
+    }
+
+    // The capabilities the code being walked names, innermost last.
+    pub fn sigs(&self) -> Buf<Sig> with Alloc, Panic {
+        Buf::from_slice(&self.caps[self.visible..])
+    }
+
+    // The innermost slot named `name`.
+    pub fn slot(&self, name: Name) -> Option<usize> {
+        self.named.get(name)
+    }
+
+    // The slot of `self`'s field `f`, where the body ends the state.
+    pub fn field(&self, f: Name) -> Option<usize> with Panic {
+        for &i in &self.live { if self.slots[i].field == Some(f) { return Some(i) } };
+        None
+    }
+
+    // The innermost loop, or the one `label` names, by its place in `loops`.
+    pub fn loop_of(&self, label: Option<Name>) -> Option<usize> {
+        self.loops.iter().enumerate().rfind(|l| label.is_none() || l.1.label == label).map(|l| l.0)
+    }
+
+    // The slots of the `k`th scope, by their places in `live`.
+    pub fn scope(&self, k: usize) -> (usize, usize) with Panic {
+        let to = if k + 1 < self.scopes.len() { self.scopes[k + 1] } else { self.live.len() };
+        (self.scopes[k], to)
+    }
+
+    // `x` moved from here on, unless its type is `copy`.
+    pub fn move_named(&self, cx: &Cx, x: Name, f: &mut Flow, t: &mut Trace) with Alloc, Panic {
+        if let Some(i) = self.slot(x) {
+            if !leaves_owner(cx, self.slots[i].ty) { self.moved(i, f, t) }
+        }
+    }
+
+    pub fn moved(&self, i: usize, f: &mut Flow, t: &mut Trace) with Alloc, Panic {
+        if !f.dead && f.has(self.slots[i]) {
+            f.set(self.slots[i], false);
+            t.moves.push(i);
+            t.changed.push(i)
+        }
+    }
+
+    fn sig(&self, n: Name) -> Option<Sig> {
+        self.caps.iter().rev().find(|s| s.name == n).copied()
+    }
+
+    fn shielded(&self, t: Target) -> Bool with Panic {
+        let Some(depth) = self.shield else { return false };
+        match t {
+            Target::Out => true,
+            Target::With(i) => self.withs[..depth].contains(&i),
+        }
+    }
+
+    // Where a call given `c` may abort to by it. A region's `alloc` and `free` never do.
+    pub fn cap_target(&self, cx: &Cx, c: Cap) -> Option<Target> with Panic {
+        let Cap::Name(n) = c else { return None };
+        let s = self.sig(n)?;
+        if any_aborts(cx, s, s.effect, self.shielded(s.target)) { Some(s.target) } else { None }
+    }
+
+    pub fn perform_target(&self, cx: &Cx, c: Name, op: Name) -> Option<Target> with Panic {
+        let s = self.sig(c)?;
+        let k = kind(cx, s, s.effect, op)?;
+        if aborts(k, self.shielded(s.target)) { Some(s.target) } else { None }
+    }
+
+    pub fn caps_targets(&self, cx: &Cx, cs: Span<Cap>, out: &mut Buf<Target>) with Alloc, Panic {
+        for &c in rows(&cx.core.caps, cs) {
+            if let Some(t) = self.cap_target(cx, c) { out.push(t) }
+        }
+    }
+
+    // Where a call of `c` given `cs` may abort to, but by the callbacks it is passed.
+    pub fn call_targets(&self, cx: &Cx, c: Callee, cs: Span<Cap>, out: &mut Buf<Target>) with
+        Alloc,
+        Panic,
+    {
+        self.caps_targets(cx, cs, out);
+        let Callee::Local(n) = c else { return };
+        let Some(i) = self.slot(n) else { return };
+        if let Some(k) = self.slots[i].closure {
+            return out.extend_from_slice(&self.closures[k][..])
+        };
+        if let Ty::Fn(f) = cx.types.get(self.slots[i].ty) {
+            if may_abort(cx, cx.types.fn_of(f).limit) { out.push(Target::Out) }
+        }
+    }
+
+    // And by those callbacks.
+    pub fn callback_targets(&self, cx: &Cx, args: Span<NodeId>, out: &mut Buf<Target>) with
+        Alloc,
+        Panic,
+    {
+        for &a in rows(&cx.core.lists, args) {
+            match cx.core.get(a) {
+                Node::Closure(_) => {
+                    let inner: Buf<Name> = Buf::new();
+                    self.outer(cx, Part::Node(a), &mut inner, out)
+                },
+                Node::Var(x) => {
+                    let Some(i) = self.slot(x) else { continue };
+                    if let Some(k) = self.slots[i].closure {
+                        out.extend_from_slice(&self.closures[k][..])
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+
+    // Slot `i` holds the closure at `n`.
+    pub fn binds_closure(&mut self, cx: &Cx, i: usize, n: NodeId) with Alloc, Panic {
+        let targets: Buf<Target> = Buf::new();
+        let inner: Buf<Name> = Buf::new();
+        self.outer(cx, Part::Node(n), &mut inner, &mut targets);
+        self.slots[i].closure = Some(self.closures.len());
+        self.closures.push(targets)
+    }
+
+    // Where what is under `p` may abort to, by the capabilities bound outside it: `inner` are
+    // those bound inside.
+    pub fn outer(&self, cx: &Cx, p: Part, inner: &mut Buf<Name>, out: &mut Buf<Target>) with
+        Alloc,
+        Panic,
+    {
+        let from = inner.len();
+        // A `with`'s capability is bound in its body alone.
+        let body: Option<Name> = None;
+        if let Part::Node(n) = p {
+            match cx.core.get(n) {
+                Node::Perform(c, op, _) => {
+                    if !inner.contains(&c) {
+                        if let Some(t) = self.perform_target(cx, c, op) { out.push(t) }
+                    }
+                },
+                Node::Call(c) => {
+                    self.outer_caps(cx, c.caps, inner, out);
+                    if let Callee::Local(f) = c.callee {
+                        if !inner.contains(&f) {
+                            self.call_targets(cx, c.callee, Span::none(), out)
+                        }
+                    }
+                },
+                Node::Dyn(c, _, _, _) => self.outer_cap(cx, c, inner, out),
+                Node::New(w) => self.outer_cap(cx, w.cap, inner, out),
+                Node::Destroy(Some(cs), _) => self.outer_caps(cx, cs, inner, out),
+                Node::With(w) => {
+                    self.outer_caps(cx, w.caps, inner, out);
+                    body = Some(w.cap)
+                },
+                Node::WithCanon(w) => {
+                    self.outer_caps(cx, w.caps, inner, out);
+                    body = Some(w.cap)
+                },
+                Node::Closure(k) => {
+                    for c in cx.types.caps.get(k.caps) { inner.push(c.name) };
+                    self.outer(cx, Part::Block(k.body), inner, out);
+                    inner.truncate(from);
+                    return
+                },
+                _ => (),
+            }
+        };
+        let at = under(p);
+        while let Some(q) = at.next(&cx.core) {
+            if let (Part::Block(_), Some(c)) = (q, body) { inner.push(c) };
+            self.outer(cx, q, inner, out);
+            inner.truncate(from)
+        }
+    }
+
+    fn outer_caps(&self, cx: &Cx, cs: Span<Cap>, inner: &Buf<Name>, out: &mut Buf<Target>) with
+        Alloc,
+        Panic,
+    {
+        for &c in rows(&cx.core.caps, cs) { self.outer_cap(cx, c, inner, out) }
+    }
+
+    fn outer_cap(&self, cx: &Cx, c: Cap, inner: &Buf<Name>, out: &mut Buf<Target>) with
+        Alloc,
+        Panic,
+    {
+        if let Cap::Name(n) = c { if inner.contains(&n) { return } };
+        if let Some(t) = self.cap_target(cx, c) { out.push(t) }
+    }
+}
+
+// Whether an op of kind `k` aborts: a `once` op does not in a shield of where it would land.
+fn aborts(k: Kind, shielded: Bool) -> Bool {
+    match k {
+        Kind::Fallible | Kind::Raise => true,
+        Kind::Once => !shielded,
+        Kind::Tail | Kind::Terminal | Kind::Linear => false,
+    }
+}
+
+// The kind op `op` of `e`, `s`'s effect or one it includes, is done at.
+fn kind(cx: &Cx, s: Sig, e: EffectId, op: Name) -> Option<Kind> with Panic {
+    for o in rows(&cx.prog.ops, cx.prog.effect(e).ops) {
+        if o.name == op { return Some(supplied(cx, s, op, o.kind)) }
+    };
+    for &p in rows(&cx.prog.parents, cx.prog.effect(e).parents) {
+        if let Some(k) = kind(cx, s, p, op) { return Some(k) }
+    };
+    None
+}
+
+fn any_aborts(cx: &Cx, s: Sig, e: EffectId, shielded: Bool) -> Bool with Panic {
+    for o in rows(&cx.prog.ops, cx.prog.effect(e).ops) {
+        if aborts(supplied(cx, s, o.name, o.kind), shielded) { return true }
+    };
+    for &p in rows(&cx.prog.parents, cx.prog.effect(e).parents) {
+        if any_aborts(cx, s, p, shielded) { return true }
+    };
+    false
+}
+
+// The kind an op declared at `k` is supplied at.
+fn supplied(cx: &Cx, s: Sig, op: Name, k: Kind) -> Kind with Panic {
+    match s.by {
+        Served::Root => { if op == THROW_OP || op == EXIT_OP { Kind::Raise } else { Kind::Tail } },
+        Served::Bound(b) => {
+            let b = cx.types.bound_of(b);
+            for o in cx.types.kinds.get(b.kinds) { if o.op == op { return o.kind } };
+            k
+        },
+        Served::Handler(h) => {
+            for c in rows(&cx.prog.clauses, cx.prog.handler(h).clauses) {
+                if c.op == op { return c.kind }
+            };
+            k
+        },
+        Served::Effect => k,
+    }
+}
+
+// Whether a function of limit `l` may abort: no written `edges` leaves `A` out.
+fn may_abort(cx: &Cx, l: Option<BoundExpr>) -> Bool with Panic {
+    let Some(l) = l else { return true };
+    for t in cx.types.terms.get(l.0) {
+        if let BoundTerm::Parts(_, _, Some(e)) = t { if !e.a { return false } }
+    };
+    true
+}

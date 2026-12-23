@@ -4,18 +4,23 @@
 //
 // Each part is interned, so an instance is six numbers and a recursion that hands on what it was
 // given reaches the instance it is in. One that builds a new handler or closure around its own at
-// each call never would: its nesting is counted as it is made and refused at `DEPTH`.
+// each call never would: its nesting is counted as it is made and refused at `DEPTH`. One that hands
+// on two closures around its own doubles them at each level, so a literal's instances are counted
+// too and refused at `WIDTH`.
 use std::buf::{Buf};
 use ast::{Kind};
 use std::cmp::{Eq, Hash, DeriveEq, DeriveHash};
-use native::intern::{Interned, List, Lists};
+use std::map::{HashMap};
+use table::{Interned, List, Lists, rows};
 use native::types::{TyId, EnvId};
-use native::index::{Index, FnId, HandlerId, ConstId, Root, rows};
+use native::index::{Index, FnId, HandlerId, ConstId, Root};
 use native::mir::{FunId};
-use native::refuse::{Refuse, refuse};
+use refuse::{Refuse, refuse};
 
 // The deepest nesting of handlers and closures an instance names: src/native/lower.rs's bound.
 pub const DEPTH: u32 = 128;
+// The most instances of one closure literal.
+const WIDTH: u32 = 4096;
 
 // A handler instance and a closure instance, by their rows.
 pub struct HandlerAt(pub u32): forget copy;
@@ -109,6 +114,8 @@ pub struct Insts {
     made: Buf<Made>,
     closures: Interned<ClosureInst>,
     closure_depth: Buf<u32>,
+    // How many instances each literal has.
+    literals: HashMap<u32, u32>,
     insts: Interned<Inst>,
     caps: Lists<Cap>,
     fns: Lists<ClosureAt>,
@@ -123,6 +130,7 @@ impl Insts {
             made: Buf::new(),
             closures: Interned::new(),
             closure_depth: Buf::new(),
+            literals: HashMap::new(),
             insts: Interned::new(),
             caps: Lists::new(),
             fns: Lists::new(),
@@ -207,7 +215,11 @@ impl Insts {
             depth = if depth < n { n } else { depth }
         }
         depth += 1;
-        if DEPTH < depth { refuse("a recursion that hands on a closure around its own", unit) };
+        let n = self.literals.get(&c.closure).copied().unwrap_or(0) + 1;
+        self.literals.insert(c.closure, n);
+        if DEPTH < depth || WIDTH < n {
+            refuse("a recursion that hands on a closure around its own", unit)
+        };
         self.closure_depth.push(depth);
         ClosureAt(at)
     }

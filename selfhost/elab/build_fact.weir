@@ -1,0 +1,187 @@
+// The facts of `requires`, `ensures` and `invariant` clauses (docs/surface.md §2). A term is an
+// expression split at its `+` and `-`: one place that a name of the clause roots, the integers
+// summed, and each other operand a `const`, the one it names or the one it becomes.
+use std::buf::{Buf};
+use ast::{FactOp};
+use elab::build_expr::{expr};
+use elab::build_ty::{At, add, numbered};
+use elab::build_pattern::{pattern};
+use elab::builtin::{is_type};
+use elab::cx::{Cx};
+use elab::hir::{Addend, BinOp, Expr, ExprId, Fact, Pat, PatId, Term, UnOp};
+use elab::name::{LEN, Name, RESULT_PLACE};
+use refuse::{Refuse};
+use surface::token::{Sym, Tok};
+use surface::tree::{Id, Kind};
+use table::{Span, put, rows};
+
+// The facts of clause `k` of `i`, a `requires` or an `invariant`, whose terms read the values
+// `values` names.
+pub fn facts(cx: &mut Cx, a: &At, i: Id, k: Kind, values: &[Name]) -> Span<Fact> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let Some(l) = a.tree.child(i, k) else { return Span::none() };
+    let out: Buf<Fact> = Buf::new();
+    atoms(cx, a, l, values, None, &mut out);
+    put(&mut cx.hir.facts, &out)
+}
+
+// Those of its `ensures`, which read the result too, and a payload under a guard.
+pub fn ensures(cx: &mut Cx, a: &At, i: Id, values: &[Name]) -> Span<Fact> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let Some(l) = a.tree.child(i, Kind::Ensures) else { return Span::none() };
+    let out: Buf<Fact> = Buf::new();
+    for c in a.tree.nodes(l) {
+        let read: Buf<Name> = Buf::from_slice(values);
+        read.push(RESULT_PLACE);
+        let guard = if let Some(g) = a.tree.child(c, Kind::FactGuard) {
+            let p = pattern(cx, a, a.part(g, Kind::Pattern));
+            binders(cx, p, &mut read);
+            Some(p)
+        } else {
+            None
+        };
+        atoms(cx, a, c, &read, guard, &mut out)
+    };
+    put(&mut cx.hir.facts, &out)
+}
+
+// Adds the names that pattern `p` binds to `out`.
+fn binders(cx: &Cx, p: PatId, out: &mut Buf<Name>) with Alloc, Panic {
+    match cx.hir.pat_of(p) {
+        Pat::Bind(n) | Pat::Rest(Some(n), _) | Pat::Reflect(n, None) => out.push(n),
+        Pat::At(n, q) => {
+            out.push(n);
+            binders(cx, q, out)
+        },
+        Pat::Ref(q) => binders(cx, q, out),
+        Pat::Variant(_, Some(ps)) | Pat::Or(ps) | Pat::Tuple(ps) | Pat::Array(ps) => {
+            for &q in rows(&cx.hir.pat_lists, ps) { binders(cx, q, out) }
+        },
+        Pat::Struct(_, fs, _) => for f in rows(&cx.hir.fields, fs) { binders(cx, f.1, out) },
+        _ => (),
+    }
+}
+
+// The facts of the comparisons among the children of `i`.
+fn atoms(
+    cx: &mut Cx,
+    a: &At,
+    i: Id,
+    values: &[Name],
+    guard: Option<PatId>,
+    out: &mut Buf<Fact>,
+) with Alloc, Panic, Refuse {
+    for c in a.tree.nodes(i) {
+        if !a.tree.is(c, Kind::FactAtom) { continue };
+        let terms: Buf<Term> = Buf::new();
+        for t in a.tree.nodes(c) { terms.push(term(cx, a, t, values)) };
+        let ops: Buf<FactOp> = Buf::new();
+        let within = false;
+        for t in a.tree.tokens(c) {
+            match a.tree.tok(t) {
+                Some(Tok::Sym(s)) => ops.push(comparison(s)),
+                _ => within = true,
+            }
+        };
+        if within {
+            // `x in lo..hi` is `x >= lo` and `x < hi`.
+            out.push(Fact { lhs: terms[0], op: FactOp::Ge, rhs: terms[1], guard });
+            out.push(Fact { lhs: terms[0], op: ops[0], rhs: terms[2], guard });
+            continue
+        };
+        for &op in &ops, k in 0.. { out.push(Fact { lhs: terms[k], op, rhs: terms[k + 1], guard }) }
+    }
+}
+
+fn comparison(s: Sym) -> FactOp with Panic {
+    match s {
+        Sym::Lt | Sym::DotDot => FactOp::Lt,
+        Sym::Le | Sym::DotDotEq => FactOp::Le,
+        Sym::Gt => FactOp::Gt,
+        Sym::Ge => FactOp::Ge,
+        Sym::EqEq => FactOp::Eq,
+        Sym::Ne => FactOp::Ne,
+        _ => Panic.panic("a fact's symbol compares"),
+    }
+}
+
+fn term(cx: &mut Cx, a: &At, i: Id, values: &[Name]) -> Term with Alloc, Panic, Refuse {
+    let to = Term::zero();
+    let consts: Buf<Addend> = Buf::new();
+    for c in a.tree.nodes(i) {
+        let e = expr(cx, a, c);
+        split(cx, e, false, values, &mut to, &mut consts)
+    };
+    to.consts = put(&mut cx.hir.addends, &consts);
+    to
+}
+
+// Adds `e`, subtracted when `negative`, to the term `to`, whose `const`s are `consts`.
+fn split(
+    cx: &mut Cx,
+    e: ExprId,
+    negative: Bool,
+    values: &[Name],
+    to: &mut Term,
+    consts: &mut Buf<Addend>,
+) with Alloc, Panic {
+    match cx.hir.get(e) {
+        Expr::Binary(BinOp::Add, l, r) => {
+            split(cx, l, negative, values, to, consts);
+            split(cx, r, negative, values, to, consts)
+        },
+        Expr::Binary(BinOp::Sub, l, r) => {
+            split(cx, l, negative, values, to, consts);
+            split(cx, r, !negative, values, to, consts)
+        },
+        Expr::Unary(UnOp::Neg, x) => split(cx, x, !negative, values, to, consts),
+        Expr::Int(n, _) => add(to, negative, n),
+        _ => {
+            if !negative && to.place.len == 0 {
+                let segs: Buf<Name> = Buf::new();
+                if place(cx, e, values, &mut segs) {
+                    to.place = put(&mut cx.hir.names, &segs);
+                    return
+                }
+            };
+            let value = constant(cx, e);
+            consts.push(Addend { negative, value })
+        },
+    }
+}
+
+// Whether `e` is a place that one of `values` roots; its root and fields are added to `out`,
+// `x.len()` as the field `len` of `x`.
+fn place(cx: &Cx, e: ExprId, values: &[Name], out: &mut Buf<Name>) -> Bool with Alloc, Panic {
+    let (of, field) = match cx.hir.get(e) {
+        Expr::Name(n) => {
+            out.push(n);
+            return values.contains(&n)
+        },
+        Expr::Field(x, f) => (x, f),
+        Expr::Method(m) if m.name == LEN && m.args.len == 0 && m.targs.is_none() => (m.recv, LEN),
+        _ => return false,
+    };
+    let found = place(cx, of, values, out);
+    out.push(field);
+    found
+}
+
+// The `const` that operand `e` names, or that it becomes; a built-in type's member is a value.
+fn constant(cx: &mut Cx, e: ExprId) -> elab::hir::Path with Alloc, Panic {
+    let n = match cx.hir.get(e) {
+        Expr::Name(n) => n,
+        Expr::Path(p) if !is_type(cx.names.text(rows(&cx.hir.names, p.segs)[0])) => return p,
+        _ => {
+            let name = numbered(cx, "fact");
+            cx.hir.lift(name, None, e)
+        },
+    };
+    cx.hir.path(&[n])
+}

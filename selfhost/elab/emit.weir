@@ -1,0 +1,445 @@
+// The elaborated rows as Core W's tree (selfhost/ast.weir), which selfhost/print.weir prints as
+// `weir elaborate` does: the program's own files in the order they were loaded, then std's by
+// name, each file's items in its order (docs/surface.md §11).
+use std::buf::{Buf};
+use std::set::{HashSet};
+use std::slice::{sort_by};
+use std::string::{String};
+use ast;
+use ast::{CapArg, Expr};
+use elab::core;
+use elab::core::{BlockId, Callee, NewInit, Node, NodeId, Stmt, Written};
+use elab::cx::{Cx};
+use elab::emit_item::{fn_caps, item, limit, maybe, text, ty, tys};
+use elab::hir::{FileId};
+use elab::lose::{Lose, OneItem};
+use elab::name::{Name};
+use elab::prog::{Item, Order};
+use elab::reach::{Reached, is_implied};
+use elab::types::{EffectId};
+use refuse::{Refuse};
+use table::{Span, rows};
+
+// An item and where it is printed.
+struct Placed: forget copy {
+    rank: u32,
+    order: Order,
+    item: Item,
+}
+
+// The items of `r` not refused.
+pub fn emit(cx: &mut Cx, r: &Reached) -> ast::Program with Alloc, Panic, Refuse, Lose {
+    let ranks = ranks(cx);
+    let placed: Buf<Placed> = Buf::new();
+    let implied = r.names_implied(cx);
+    for &i in &r.items {
+        if cx.prog.is_lost(i) || !implied && is_implied(cx, i) { continue };
+        let Some(order) = order_of(cx, i) else { continue };
+        placed.push(Placed { rank: ranks[usize::from(order.file)], order, item: i })
+    };
+    sort_by(&mut placed[..], |a, b| {
+        let (p, q) = (a.order, b.order);
+        let x = (a.rank, p.item, p.part, p.closure, kind(a.item), made(a.item));
+        let y = (b.rank, q.item, q.part, q.closure, kind(b.item), made(b.item));
+        x < y
+    });
+    let items: Buf<ast::Item> = Buf::new();
+    for &i in &declared(cx, &placed) {
+        let unit = name_of(cx, i);
+        cx.here.unit = unit;
+        let ok = with OneItem {
+            items.push(item(cx, i));
+            true
+        };
+        if !ok { lose(cx.names.text(unit)) }
+    };
+    ast::Program { uses: Buf::new(), items }
+}
+
+// The items at `ps` in their order, but each effect after its parents, which the program may write
+// after it and Core W reads first.
+fn declared(cx: &Cx, ps: &Buf<Placed>) -> Buf<Item> with Alloc, Panic {
+    let out: Buf<Item> = Buf::with_capacity(ps.len());
+    // The effects of `ps` not in `out` yet.
+    let left: HashSet<EffectId> = HashSet::new();
+    for p in ps {
+        if let Item::Effect(e) = p.item {
+            left.insert(e);
+        }
+    };
+    for p in ps {
+        if let Item::Effect(e) = p.item {
+            after_parents(cx, e, &mut left, &mut out)
+        } else {
+            out.push(p.item)
+        }
+    };
+    out
+}
+
+fn after_parents(cx: &Cx, e: EffectId, left: &mut HashSet<EffectId>, out: &mut Buf<Item>) with
+    Alloc,
+    Panic,
+{
+    if !left.remove(&e) { return };
+    for &p in rows(&cx.prog.parents, cx.prog.effect(e).parents) { after_parents(cx, p, left, out) };
+    out.push(Item::Effect(e))
+}
+
+// Items of one place are printed by kind: a stand-in before its item, a `canon` after its handler.
+fn kind(i: Item) -> u32 {
+    match i {
+        Item::Effect(_) => 0,
+        Item::Limit(_) => 1,
+        Item::Data(_) | Item::Variant(_, _) => 2,
+        Item::Fn(_) => 3,
+        Item::Handler(_) => 4,
+        Item::Const(_) => 5,
+        Item::Canon(_) | Item::Builtin(_) => 6,
+    }
+}
+
+// Where among the items of one kind and one place in the text `i` was made: those lowering makes
+// for it, and those of a closure in an arm that several tests reach.
+fn made(i: Item) -> u32 {
+    match i {
+        Item::Effect(e) => e.0,
+        Item::Handler(h) => h.0,
+        _ => 0,
+    }
+}
+
+// Each file's place: the program's as loaded, then std's by the bytes of their names.
+fn ranks(cx: &Cx) -> Buf<u32> with Alloc, Panic {
+    let files: Buf<u32> = Buf::new();
+    for i in 0..u32::try_from(cx.scopes.len()).expect("few files") { files.push(i) };
+    sort_by(&mut files[..], |a, b| {
+        let (x, y) = (cx.scopes.module(FileId(*a)), cx.scopes.module(FileId(*b)));
+        if x.std != y.std { return y.std };
+        if !x.std { return *a < *b };
+        cx.names.text(x.path) < cx.names.text(y.path)
+    });
+    let out: Buf<u32> = Buf::new();
+    for _ in &files { out.push(0) };
+    for &f in &files, k in 0u32.. { out[usize::from(f)] = k };
+    out
+}
+
+// Where item `i` is; none for one of the prelude, which is not printed.
+pub fn order_of(cx: &Cx, i: Item) -> Option<Order> with Panic {
+    let o = match i {
+        Item::Fn(f) => cx.prog.fn_of(f).order,
+        Item::Data(d) => cx.prog.data(d).order,
+        Item::Effect(e) => cx.prog.effect(e).order,
+        Item::Handler(h) => cx.prog.handler(h).order,
+        Item::Const(c) => cx.prog.const_of(c).order,
+        Item::Limit(l) => cx.prog.limits[usize::from(l.0)].order,
+        Item::Variant(d, _) => cx.prog.data(d).order,
+        Item::Canon(c) => cx.prog.canon(c).order,
+        Item::Builtin(_) => return None,
+    };
+    if o.file == elab::prog::PRELUDE.file { None } else { Some(o) }
+}
+
+pub fn name_of(cx: &Cx, i: Item) -> Name with Panic {
+    match i {
+        Item::Fn(f) => cx.prog.fn_of(f).core,
+        Item::Data(d) => cx.prog.data(d).core,
+        Item::Effect(e) => cx.prog.effect(e).core,
+        Item::Handler(h) => cx.prog.handler(h).core,
+        Item::Const(c) => cx.prog.const_of(c).core,
+        Item::Limit(l) => cx.prog.limits[usize::from(l.0)].core,
+        Item::Variant(d, k) => cx.prog.variant(d, k).core,
+        // It has none: its trait's.
+        Item::Canon(c) => cx.prog.effect(cx.prog.canon(c).effect).core,
+        Item::Builtin(n) => n,
+    }
+}
+
+pub fn block(cx: &Cx, b: BlockId) -> ast::Block with Alloc, Panic, Refuse {
+    let b = cx.core.block_of(b);
+    let stmts: Buf<ast::Stmt> = Buf::new();
+    for &s in rows(&cx.core.stmts, b.stmts) {
+        stmts.push(match s {
+            Stmt::Let(name, how, n) => {
+                let of = if let Written::Yes(t) = how { Some(Box::new(ty(cx, t))) } else { None };
+                let name = text(cx, name);
+                ast::Stmt::Let(Box::new(ast::LetStmt { name, ty: of, init: expr(cx, n) }))
+            },
+            Stmt::Expr(n) => ast::Stmt::Expr(expr(cx, n)),
+        })
+    };
+    let tail = if let Some(n) = b.tail { Some(Box::new(expr(cx, n))) } else { None };
+    ast::Block { stmts, tail }
+}
+
+fn cap(cx: &Cx, c: core::Cap) -> CapArg with Alloc, Panic {
+    match c {
+        core::Cap::Name(n) => CapArg::Name(text(cx, n)),
+        core::Cap::Region(n, k) => CapArg::Region(text(cx, n), k),
+    }
+}
+
+fn cap_args(cx: &Cx, cs: Span<core::Cap>) -> Buf<CapArg> with Alloc, Panic {
+    let out: Buf<CapArg> = Buf::new();
+    for &c in rows(&cx.core.caps, cs) { out.push(cap(cx, c)) };
+    out
+}
+
+fn exprs(cx: &Cx, ns: Span<NodeId>) -> Buf<Expr> with Alloc, Panic, Refuse {
+    let out: Buf<Expr> = Buf::new();
+    for &n in rows(&cx.core.lists, ns) { out.push(expr(cx, n)) };
+    out
+}
+
+fn arm(cx: &Cx, a: core::Arm) -> ast::MatchArm with Alloc, Panic, Refuse {
+    let pats: Buf<ast::VariantPat> = Buf::new();
+    for p in rows(&cx.core.pats, a.pats) {
+        let binders: Buf<String> = Buf::new();
+        for &b in rows(&cx.core.names, p.binders) { binders.push(text(cx, b)) };
+        // A struct taken apart is its own one variant.
+        let (variant, has_parens) = match cx.prog.data(p.data).shape {
+            Shape::Struct(_) => (text(cx, cx.prog.data(p.data).core), true),
+            Shape::Enum(_) => (text(
+                cx,
+                cx.prog.variant(p.data, p.variant).core,
+            ), !binders.is_empty()),
+        };
+        pats.push(ast::VariantPat { variant, binders, has_parens })
+    };
+    ast::MatchArm { pats, body: expr(cx, a.body) }
+}
+
+fn boxed(cx: &Cx, n: NodeId) -> Box<Expr> with Alloc, Panic, Refuse {
+    Box::new(expr(cx, n))
+}
+
+fn expr(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Refuse {
+    match cx.core.get(n) {
+        Node::Unit => Expr::Unit,
+        Node::Bool(b) => Expr::Bool(b),
+        Node::Int(v, None) => match Int::try_from(v) {
+            Some(i) => Expr::Int(i),
+            None => Expr::IntLit(v, None),
+        },
+        Node::Int(v, s) => Expr::IntLit(v, s),
+        Node::Float(d, s) => Expr::FloatLit(Buf::from_slice(cx.names.text(d)), s),
+        Node::Char(c) => Expr::Char(c),
+        Node::Str(s) => Expr::Str(Buf::from_slice(cx.names.text(s))),
+        Node::ByteStr(s) => Expr::ByteStr(Buf::from_slice(cx.names.text(s))),
+        Node::Var(n) => Expr::Var(text(cx, n)),
+        Node::Variant(d, i) => Expr::Var(text(cx, cx.prog.variant(d, i).core)),
+        Node::Const(c) => Expr::Const(text(cx, cx.prog.const_of(c).core)),
+        Node::Struct(d, ts, fs) => {
+            let (name, fields) = (text(cx, cx.prog.data(d).core), inits(cx, fs));
+            Expr::StructLit(Box::new(ast::StructLitExpr { name, targs: tys(cx, ts), fields }))
+        },
+        Node::Array(es) => Expr::ArrayLit(exprs(cx, es)),
+        Node::Field(b, f) => Expr::Field(boxed(cx, b), text(cx, f)),
+        Node::Borrow(m, x) => Expr::Borrow(m, boxed(cx, x)),
+        Node::Deref(x, cs) => Expr::Deref(boxed(cx, x), cap_args(cx, cs)),
+        Node::Assign(p, v) => Expr::Assign(boxed(cx, p), boxed(cx, v)),
+        Node::Call(c) => {
+            let callee = match c.callee {
+                Callee::Fn(f) => text(cx, cx.prog.fn_of(f).core),
+                Callee::Variant(d, i) => text(cx, cx.prog.variant(d, i).core),
+                Callee::Local(n) => text(cx, n),
+                Callee::Op(o) => String::from_str(o.name()),
+            };
+            Expr::Call(
+                Box::new(ast::Call {
+                    callee,
+                    targs: tys(cx, c.targs),
+                    caps: cap_args(cx, c.caps),
+                    args: exprs(cx, c.args),
+                }),
+            )
+        },
+        Node::Perform(c, o, args) => {
+            let (cap, op) = (text(cx, c), text(cx, o));
+            Expr::Perform(Box::new(ast::PerformExpr { cap, op, args: exprs(cx, args) }))
+        },
+        Node::If(c, t, f) => {
+            let cond = expr(cx, c);
+            Expr::If(Box::new(ast::IfExpr { cond, then: block(cx, t), otherwise: block(cx, f) }))
+        },
+        Node::Discard(x) => Expr::Discard(text(cx, x)),
+        Node::Forget(x) => Expr::Forget(text(cx, x)),
+        Node::Destroy(cs, x) => {
+            let caps = if let Some(cs) = cs { Some(cap_args(cx, cs)) } else { None };
+            Expr::Destroy(Box::new(ast::DestroyExpr { caps, var: text(cx, x) }))
+        },
+        Node::Event(x) => Expr::Event(boxed(cx, x)),
+        Node::Loop(l, b) => {
+            Expr::Loop(Box::new(ast::LoopExpr { label: maybe(cx, l), body: block(cx, b) }))
+        },
+        Node::For(l) => {
+            Expr::For(
+                Box::new(ast::ForExpr {
+                    label: maybe(cx, l.label),
+                    var: text(cx, l.var),
+                    lo: boxed(cx, l.lo),
+                    hi: boxed(cx, l.hi),
+                    inclusive: l.inclusive,
+                    body: block(cx, l.body),
+                }),
+            )
+        },
+        Node::Block(b) => Expr::Block(block(cx, b)),
+        Node::Shield(b) => Expr::Shield(block(cx, b)),
+        Node::Unsafe(b) => Expr::Unsafe(block(cx, b)),
+        Node::Binary(o, a, b) => Expr::Binary(o, boxed(cx, a), boxed(cx, b)),
+        Node::Resume(k, x) => Expr::Resume(text(cx, k), boxed(cx, x)),
+        Node::Cancel(k) => Expr::Cancel(text(cx, k)),
+        Node::Abort(x) => Expr::Abort(boxed(cx, x)),
+        Node::Match(m, x, arms) => {
+            let out: Buf<ast::MatchArm> = Buf::new();
+            for &a in rows(&cx.core.arms, arms) { out.push(arm(cx, a)) };
+            Expr::Match(m, boxed(cx, x), out)
+        },
+        Node::Return(x, _) => {
+            Expr::Return(if let Some(x) = x { Some(boxed(cx, x)) } else { None })
+        },
+        Node::Break(l, x) => {
+            let x = if let Some(x) = x { Some(boxed(cx, x)) } else { None };
+            Expr::Break(maybe(cx, l), x)
+        },
+        Node::Continue(l) => Expr::Continue(maybe(cx, l)),
+        Node::Uninit => Expr::Uninit,
+        Node::New(w) => {
+            let (name, init) = match w.init {
+                NewInit::Struct(d, fs) => {
+                    (text(cx, cx.prog.data(d).core), ast::NewInit::Struct(inits(cx, fs)))
+                },
+                NewInit::Variant(d, i, es) => {
+                    let es = if let Some(es) = es { Some(exprs(cx, es)) } else { None };
+                    (text(cx, cx.prog.variant(d, i).core), ast::NewInit::Variant(es))
+                },
+                NewInit::Value(x) => (String::new(), ast::NewInit::Value(boxed(cx, x))),
+            };
+            let cap = cap(cx, w.cap);
+            Expr::New(Box::new(ast::NewExpr { cap, name, targs: tys(cx, w.targs), init }))
+        },
+        Node::With(w) => {
+            Expr::With(
+                Box::new(ast::WithExpr {
+                    cap: text(cx, w.cap),
+                    handler: text(cx, cx.prog.handler(w.handler).core),
+                    targs: tys(cx, w.targs),
+                    caps: cap_args(cx, w.caps),
+                    args: exprs(cx, w.args),
+                    body: block(cx, w.body),
+                }),
+            )
+        },
+        Node::WithCanon(w) => {
+            Expr::WithCanon(
+                Box::new(ast::WithCanon {
+                    cap: text(cx, w.cap),
+                    effect: text(cx, cx.prog.effect(w.effect).core),
+                    targs: tys(cx, w.targs),
+                    caps: cap_args(cx, w.caps),
+                    body: block(cx, w.body),
+                }),
+            )
+        },
+        Node::Activate(r, b) => {
+            Expr::Activate(Box::new(ast::ActivateExpr { region: text(cx, r), body: block(cx, b) }))
+        },
+        Node::Within(l, b) => {
+            let bound = limit(cx, l);
+            Expr::Within(Box::new(ast::WithinExpr { bound, body: block(cx, b) }))
+        },
+        Node::OnAbort(x, g) => {
+            Expr::OnAbort(Box::new(ast::OnAbortExpr { body: expr(cx, x), guard: guard(cx, g) }))
+        },
+        Node::Closure(k) => {
+            let rparams: Buf<String> = Buf::new();
+            for &r in cx.types.names.get(k.regions) { rparams.push(text(cx, r)) };
+            let params: Buf<ast::Param> = Buf::new();
+            for q in rows(&cx.core.params, k.params) {
+                let held = ast::Held::No;
+                let of = ty(cx, q.ty);
+                let name = text(cx, q.name);
+                params.push(ast::Param {
+                    name,
+                    ty: of,
+                    held,
+                    keep: false,
+                    mutable: false,
+                    out: false,
+                })
+            };
+            let moves: Buf<ast::Moved> = Buf::new();
+            for m in rows(&cx.core.moves, k.moves) {
+                let guard = if let Some(g) = m.guard { Some(guard(cx, g)) } else { None };
+                moves.push(ast::Moved { name: text(cx, m.name), guard })
+            };
+            let (row, ret, body) = (fn_caps(cx, k.caps), ty(cx, k.ret), block(cx, k.body));
+            Expr::Closure(Box::new(ast::Closure { rparams, caps: row, params, ret, body, moves }))
+        },
+        Node::Dyn(c, m, h, k) => {
+            let (cap, closure) = (cap(cx, c), expr(cx, k));
+            Expr::Dyn(Box::new(ast::DynExpr { cap, mutability: m, holds: h, closure }))
+        },
+        Node::Par(w) => {
+            let (cap, var) = (text(cx, w.cap), text(cx, w.var));
+            let n = expr(cx, w.n);
+            Expr::Par(Box::new(ast::ParExpr { cap, var, n, body: block(cx, w.body) }))
+        },
+        Node::FieldLoop(x, d, b) => {
+            let (var, domain) = (text(cx, x), domain(cx, d));
+            Expr::FieldLoop(Box::new(ast::FieldLoopExpr { var, domain, body: block(cx, b) }))
+        },
+        Node::ReflectField(x, f) => Expr::ReflectField(boxed(cx, x), text(cx, f)),
+        Node::Reflect(q) => {
+            Expr::Reflect(match q {
+                core::Query::Name(x) => ast::ReflectQuery::Name(text(cx, x)),
+                core::Query::Index(x) => ast::ReflectQuery::Index(text(cx, x)),
+                core::Query::TypeName(t) => ast::ReflectQuery::TypeName(Box::new(ty(cx, t))),
+            })
+        },
+        Node::ReflectLit(d, f, b) => {
+            let (domain, field) = (domain(cx, d), text(cx, f));
+            Expr::ReflectLit(Box::new(ast::ReflectLitExpr { domain, field, value: block(cx, b) }))
+        },
+        Node::VariantLit(x) => Expr::VariantLit(text(cx, x)),
+        Node::VariantMatch(m) => {
+            let otherwise = if let Some(x) = m.otherwise { Some(boxed(cx, x)) } else { None };
+            let only = otherwise.is_none();
+            let w = ast::VariantMatch {
+                mutability: m.mutability,
+                scrutinee: boxed(cx, m.on),
+                variant: text(cx, m.variant),
+                binder: maybe(cx, m.binder),
+                then: boxed(cx, m.then),
+                otherwise,
+            };
+            if only { Expr::ReflectMatch(Box::new(w)) } else { Expr::VariantMatch(Box::new(w)) }
+        },
+        Node::Waits(_) => Panic.panic("a settled body"),
+    }
+}
+
+fn inits(cx: &Cx, fs: Span<core::Init>) -> Buf<ast::FieldInit> with Alloc, Panic, Refuse {
+    let out: Buf<ast::FieldInit> = Buf::new();
+    for f in rows(&cx.core.inits, fs) {
+        out.push(ast::FieldInit { name: text(cx, f.name), value: expr(cx, f.value) })
+    };
+    out
+}
+
+fn guard(cx: &Cx, g: core::Guard) -> ast::Guard with Alloc, Panic, Refuse {
+    match g {
+        core::Guard::Block(b) => ast::Guard::Block(block(cx, b)),
+        core::Guard::Canonical(x) => ast::Guard::Canonical(text(cx, x)),
+    }
+}
+
+fn domain(cx: &Cx, d: core::Domain) -> ast::LoopDomain with Alloc, Panic, Refuse {
+    match d {
+        core::Domain::Variants(t) => ast::LoopDomain::Variants(Box::new(ty(cx, t))),
+        core::Domain::Fields(t) => ast::LoopDomain::Fields(Box::new(ty(cx, t))),
+        core::Domain::Of(x) => ast::LoopDomain::VariantFields(text(cx, x)),
+    }
+}

@@ -1,0 +1,447 @@
+// The Core W a body elaborates to, before it is text: a node a row, with its type beside it.
+//
+// Three passes write it in turn. Lowering appends (`Core::mk`), in the order things are
+// evaluated, so "was anything lowered before this" is a comparison of numbers, and undoing a
+// trial cuts the tables back. `settle` then replaces the types and the forms that waited for
+// one. `drops` last puts in every implicit `destroy` and unwind guard, a node at a time: a node
+// keeps its number when it is wrapped, the wrapped form taking a new one (`Core::wrap`).
+// `emit` turns an item's rows into the tree selfhost/print.weir prints.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use ast::{BinOp, MatchMode, Mutability, RegionCap};
+use builtin::{Op};
+use elab::name::{Name};
+use elab::types::{BoundExpr, CapParam, ConstId, DataId, EffectId, TyId, UNIT};
+use table::{List, Span, rows};
+use token::{FloatTy, IntTy};
+
+pub struct NodeId(pub u32): forget copy;
+
+pub struct BlockId(pub u32): forget copy;
+
+// Rows of the program's tables (elab::prog).
+// A function, a method or an `extern`.
+pub struct FnId(pub u32): forget copy;
+
+pub struct HandlerId(pub u32): forget copy;
+
+impl Eq for NodeId = DeriveEq;
+impl Hash for NodeId = DeriveHash;
+impl Eq for BlockId = DeriveEq;
+impl Eq for FnId = DeriveEq;
+impl Hash for FnId = DeriveHash;
+impl Eq for HandlerId = DeriveEq;
+impl Hash for HandlerId = DeriveHash;
+impl Eq for Cap = DeriveEq;
+
+pub enum Cap: forget copy {
+    Name(Name),
+    // `r.alloc`, `r.free`.
+    Region(Name, RegionCap),
+}
+
+pub enum Callee: forget copy {
+    Fn(FnId),
+    Variant(DataId, u32),
+    // A closure, a callback or a boxed one.
+    Local(Name),
+    // A built-in.
+    Op(Op),
+}
+
+pub struct Call: forget copy {
+    pub callee: Callee,
+    pub targs: List<TyId>,
+    pub caps: Span<Cap>,
+    pub args: Span<NodeId>,
+}
+
+pub struct Init: forget copy {
+    pub name: Name,
+    pub value: NodeId,
+}
+
+pub enum NewInit: forget copy {
+    Struct(DataId, Span<Init>),
+    // Its payload; `None`: no parentheses.
+    Variant(DataId, u32, Option<Span<NodeId>>),
+    Value(NodeId),
+}
+
+pub struct New: forget copy {
+    pub cap: Cap,
+    pub targs: List<TyId>,
+    pub init: NewInit,
+}
+
+pub struct With: forget copy {
+    pub cap: Name,
+    pub handler: HandlerId,
+    pub targs: List<TyId>,
+    pub caps: Span<Cap>,
+    pub args: Span<NodeId>,
+    pub body: BlockId,
+}
+
+pub struct WithCanon: forget copy {
+    pub cap: Name,
+    pub effect: EffectId,
+    pub targs: List<TyId>,
+    pub caps: Span<Cap>,
+    pub body: BlockId,
+}
+
+pub struct Loop: forget copy {
+    pub label: Option<Name>,
+    pub var: Name,
+    pub lo: NodeId,
+    pub hi: NodeId,
+    pub inclusive: Bool,
+    pub body: BlockId,
+}
+
+pub struct Param: forget copy {
+    pub name: Name,
+    pub ty: TyId,
+}
+
+pub enum Guard: forget copy {
+    Block(BlockId),
+    Canonical(Name),
+}
+
+pub struct Moved: forget copy {
+    pub name: Name,
+    pub guard: Option<Guard>,
+}
+
+pub struct Closure: forget copy {
+    pub regions: List<Name>,
+    pub caps: List<CapParam>,
+    pub params: Span<Param>,
+    pub ret: TyId,
+    pub body: BlockId,
+    pub moves: Span<Moved>,
+}
+
+// One pattern of an arm: a variant and a binder for each field, `_` among them.
+pub struct Pat: forget copy {
+    pub data: DataId,
+    pub variant: u32,
+    pub binders: Span<Name>,
+}
+
+pub struct Arm: forget copy {
+    pub pats: Span<Pat>,
+    pub body: NodeId,
+}
+
+pub enum Domain: forget copy {
+    Variants(TyId),
+    Fields(TyId),
+    Of(Name),
+}
+
+pub enum Query: forget copy {
+    Name(Name),
+    Index(Name),
+    TypeName(TyId),
+}
+
+// `match &x { [v](b) => then, _ => otherwise }`; a `comptime match` has no `otherwise`.
+pub struct VariantMatch: forget copy {
+    pub mutability: Mutability,
+    pub on: NodeId,
+    pub variant: Name,
+    pub binder: Option<Name>,
+    pub then: NodeId,
+    pub otherwise: Option<NodeId>,
+}
+
+pub struct Par: forget copy {
+    pub cap: Name,
+    pub var: Name,
+    pub n: NodeId,
+    pub body: BlockId,
+}
+
+// Core W's expressions (ast::Expr), the names of items as their rows.
+pub enum Node: forget copy {
+    Unit,
+    Bool(Bool),
+    // Its magnitude, and the suffix `settle` gave it.
+    Int(u64, Option<IntTy>),
+    Float(Name, Option<FloatTy>),
+    Char(char),
+    Str(Name),
+    ByteStr(Name),
+    Var(Name),
+    // A variant without fields.
+    Variant(DataId, u32),
+    Const(ConstId),
+    Struct(DataId, List<TyId>, Span<Init>),
+    New(New),
+    Array(Span<NodeId>),
+    Field(NodeId, Name),
+    Borrow(Mutability, NodeId),
+    // With the `Panic` of a checked generation, when `on` is one.
+    Deref(NodeId, Span<Cap>),
+    Assign(NodeId, NodeId),
+    Call(Call),
+    Perform(Name, Name, Span<NodeId>),
+    If(NodeId, BlockId, BlockId),
+    With(With),
+    WithCanon(WithCanon),
+    Activate(Name, BlockId),
+    Discard(Name),
+    Forget(Name),
+    Destroy(Option<Span<Cap>>, Name),
+    Event(NodeId),
+    Loop(Option<Name>, BlockId),
+    For(Loop),
+    Block(BlockId),
+    Shield(BlockId),
+    Within(BoundExpr, BlockId),
+    Unsafe(BlockId),
+    OnAbort(NodeId, Guard),
+    Closure(Closure),
+    // `mut`, `&`.
+    Dyn(Cap, Mutability, Bool, NodeId),
+    Binary(BinOp, NodeId, NodeId),
+    Resume(Name, NodeId),
+    Cancel(Name),
+    Abort(NodeId),
+    Par(Par),
+    Match(MatchMode, NodeId, Span<Arm>),
+    // `true`: an error exit, a `?`'s (docs/surface.md §9.3).
+    Return(Option<NodeId>, Bool),
+    Break(Option<Name>, Option<NodeId>),
+    Continue(Option<Name>),
+    Uninit,
+    FieldLoop(Name, Domain, BlockId),
+    ReflectField(NodeId, Name),
+    Reflect(Query),
+    ReflectLit(Domain, Name, BlockId),
+    VariantLit(Name),
+    VariantMatch(VariantMatch),
+    // What waits for a type; `settle` leaves none (elab::settle).
+    Waits(Waiting),
+}
+
+// A form chosen once inference is done.
+pub enum Waiting: forget copy {
+    // `a op b` on a type not known yet, with the `Panic` in scope there, if one is, and whether
+    // it is inside `wrapping { … }`; `-k` of a literal `k` is `Neg` and has no `b`.
+    Arith(Arith),
+    // `new` or a boxed closure whose region the value's flow fixes: its row in `Here::pending`.
+    Alloc(u32),
+}
+
+pub struct Arith: forget copy {
+    pub op: ArithOp,
+    pub a: NodeId,
+    pub b: Option<NodeId>,
+    pub panic: Option<Cap>,
+    pub wrapping: Bool,
+}
+
+pub enum ArithOp: forget copy {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Shl,
+    Shr,
+    Neg,
+}
+
+pub enum Written: forget copy {
+    // The surface wrote the type.
+    Yes(TyId),
+    No,
+    // None written, and the initialiser was an unsuffixed literal.
+    Literal,
+    // None written, and Core W must read the region from it (docs/surface.md §5, `e?`).
+    Held,
+}
+
+pub enum Stmt: forget copy {
+    Let(Name, Written, NodeId),
+    Expr(NodeId),
+}
+
+pub struct Block: forget copy {
+    pub stmts: Span<Stmt>,
+    pub tail: Option<NodeId>,
+}
+
+pub struct Core {
+    nodes: Buf<Node>,
+    // Each node's type.
+    tys: Buf<TyId>,
+    blocks: Buf<Block>,
+    pub stmts: Buf<Stmt>,
+    pub lists: Buf<NodeId>,
+    pub caps: Buf<Cap>,
+    pub inits: Buf<Init>,
+    pub params: Buf<Param>,
+    pub moves: Buf<Moved>,
+    pub arms: Buf<Arm>,
+    pub pats: Buf<Pat>,
+    pub names: Buf<Name>,
+    // The nodes that read a place the program wrote once a second time, in order: an assignment
+    // `p op= e`, and the call of a range without an end, which reads its base's length.
+    again: Buf<NodeId>,
+}
+
+// How long the tables were, to cut them back.
+pub struct Mark: forget copy {
+    pub nodes: u32,
+    pub blocks: u32,
+    pub stmts: usize,
+    lists: usize,
+}
+
+impl Core {
+    pub fn new() -> Core with Alloc {
+        Core {
+            nodes: Buf::new(),
+            tys: Buf::new(),
+            blocks: Buf::new(),
+            stmts: Buf::new(),
+            lists: Buf::new(),
+            caps: Buf::new(),
+            inits: Buf::new(),
+            params: Buf::new(),
+            moves: Buf::new(),
+            arms: Buf::new(),
+            pats: Buf::new(),
+            names: Buf::new(),
+            again: Buf::new(),
+        }
+    }
+
+    pub fn mark_again(&mut self, n: NodeId) with Alloc {
+        self.again.push(n)
+    }
+
+    pub fn reads_again(&self, n: NodeId) -> Bool with Panic {
+        let (lo, hi) = (0usize, self.again.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.again[mid].0 < n.0 { lo = mid + 1 } else { hi = mid }
+        };
+        lo < self.again.len() && self.again[lo] == n
+    }
+
+    // How many nodes there are: the next one's number.
+    pub fn count(&self) -> u32 with Panic {
+        u32::try_from(self.nodes.len()).expect("a program has fewer than 2^32 nodes")
+    }
+
+    pub fn mk(&mut self, n: Node, ty: TyId) -> NodeId with Alloc, Panic {
+        let i = NodeId(self.count());
+        self.nodes.push(n);
+        self.tys.push(ty);
+        i
+    }
+
+    pub fn get(&self, n: NodeId) -> Node with Panic {
+        self.nodes[usize::from(n.0)]
+    }
+
+    pub fn ty(&self, n: NodeId) -> TyId with Panic {
+        self.tys[usize::from(n.0)]
+    }
+
+    pub fn set(&mut self, n: NodeId, to: Node) with Panic {
+        self.nodes[usize::from(n.0)] = to
+    }
+
+    pub fn set_ty(&mut self, n: NodeId, ty: TyId) with Panic {
+        self.tys[usize::from(n.0)] = ty
+    }
+
+    // Whether a node made from `a` to `b` is the local `x`.
+    pub fn names_local(&self, a: Mark, b: Mark, x: Name) -> Bool with Panic {
+        for i in a.nodes..b.nodes {
+            if let Node::Var(y) = self.nodes[usize::from(i)] { if x == y { return true } }
+        };
+        false
+    }
+
+    // Empties the nodes made from `a` to `b`, which nothing holds.
+    pub fn blank(&mut self, a: Mark, b: Mark) with Panic {
+        for i in a.nodes..b.nodes {
+            self.nodes[usize::from(i)] = Node::Unit;
+            self.tys[usize::from(i)] = UNIT
+        }
+    }
+
+    // Moves the form at `n` to a node of its own, for a form around it to take its number.
+    pub fn wrap(&mut self, n: NodeId) -> NodeId with Alloc, Panic {
+        let (form, ty) = (self.get(n), self.ty(n));
+        let to = self.mk(form, ty);
+        if self.reads_again(n) { self.mark_again(to) };
+        to
+    }
+
+    // A block of statements already in `stmts`.
+    pub fn block(&mut self, stmts: Span<Stmt>, tail: Option<NodeId>) -> BlockId with Alloc, Panic {
+        let i = self.block_count();
+        self.blocks.push(Block { stmts, tail });
+        BlockId(i)
+    }
+
+    pub fn block_of(&self, b: BlockId) -> Block with Panic {
+        self.blocks[usize::from(b.0)]
+    }
+
+    pub fn set_block(&mut self, b: BlockId, stmts: Span<Stmt>, tail: Option<NodeId>) with Panic {
+        self.blocks[usize::from(b.0)] = Block { stmts, tail }
+    }
+
+    pub fn stmt(&self, s: Span<Stmt>, i: usize) -> Stmt with Panic {
+        rows(&self.stmts, s)[i]
+    }
+
+    pub fn nth(&self, l: Span<NodeId>, i: usize) -> NodeId with Panic {
+        rows(&self.lists, l)[i]
+    }
+
+    fn block_count(&self) -> u32 with Panic {
+        u32::try_from(self.blocks.len()).expect("a program has fewer than 2^32 blocks")
+    }
+
+    pub fn mark(&self) -> Mark with Panic {
+        Mark {
+            nodes: self.count(),
+            blocks: self.block_count(),
+            stmts: self.stmts.len(),
+            lists: self.lists.len(),
+        }
+    }
+
+    // Forgets every node and block since `m`; the smaller lists they held stay, unread.
+    pub fn cut(&mut self, m: Mark) with Free {
+        while let Some(n) = self.again.last() {
+            if n.0 < m.nodes { break };
+            self.again.pop();
+        };
+        self.nodes.truncate(usize::from(m.nodes));
+        self.tys.truncate(usize::from(m.nodes));
+        self.blocks.truncate(usize::from(m.blocks));
+        self.stmts.truncate(m.stmts);
+        self.lists.truncate(m.lists)
+    }
+
+    // Whether `n` is a place: what a borrow or an assignment takes as it is.
+    pub fn is_place(&self, n: NodeId) -> Bool with Panic {
+        match self.get(n) {
+            Node::Var(_) => true,
+            Node::Field(b, _) | Node::ReflectField(b, _) | Node::Deref(b, _) => self.is_place(b),
+            _ => false,
+        }
+    }
+}

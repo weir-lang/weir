@@ -1,0 +1,486 @@
+// Performs and trait methods (docs/surface.md §7, §10): `x.op(…)` on a capability, `x.m(…)` and
+// `T::m(…)` through a trait, whose capability is the scope's or a canonical impl's, installed
+// around the call (`with canon`). A trait's provided method is a function over `Self_`.
+use std::buf::{Buf};
+use ast::{Kind};
+use elab::call;
+use elab::call::{argument, lowered, targs};
+use elab::cap;
+use elab::cap::{Installed, arity, at_self, filled, wrapped};
+use elab::core::{FnId, Node, NodeId};
+use elab::cx::{Bound, Cx};
+use elab::hir;
+use elab::hir::{ExprId, Path, Type};
+use elab::lower::{expr, written};
+use elab::name::{LOCK, Name, SELF_PARAM, SELF_TY, WITH_LOCK};
+use elab::place::{bind_types};
+use elab::prog::{Declaring, Item, Op};
+use elab::scope::{Resolved};
+use elab::sig::{head};
+use elab::types::{Binds, EffectId, FnTy, NEVER, NO_TYS, Region, Ty, TyId};
+use refuse::{Refuse};
+use table::{List, Span, rows};
+
+// A trait's method found for a type.
+pub struct Through: forget copy {
+    of: EffectId,
+    // The function a provided one is; else the trait's op of the method's name.
+    provided: Option<FnId>,
+    // The trait's `Self`, and how many borrows the receiver is above it.
+    this: TyId,
+    above: usize,
+}
+
+// `x.op(…)`, `x` a capability's name or an effect's; `None` where `x` names neither.
+pub fn perform(cx: &mut Cx, x: Name, m: hir::Method, want: Option<TyId>) -> Option<NodeId> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let c = match (cx.cap_written(x), of_effect(cx, x, m.name)) {
+        // A row's `E` is named after its effect: a handler installed inside the item serves
+        // `E.op()` before it, but not before one the program names `E`.
+        (Some(c), Some(e)) => if !c.written && c.depth < e.depth { e } else { c },
+        (Some(c), None) | (None, Some(c)) => c,
+        (None, None) => return None,
+    };
+    let o = cx.prog.op(c.effect, m.name).expect("the effect has the op");
+    Some(op(cx, c, o, m.args, want))
+}
+
+fn live(cx: &Cx, c: Bound) -> Bool {
+    if let Some(o) = c.owner { !cx.here.moved.contains(&o) } else { true }
+}
+
+// The capability `x.op()` performs on, `x` an effect with that op.
+fn of_effect(cx: &mut Cx, x: Name, op: Name) -> Option<Bound> with Alloc, Panic {
+    let Some(Item::Effect(e)) = cx.scopes.item(&cx.names, cx.here.file, x) else { return None };
+    let row = cx.prog.effect(e);
+    if row.of_trait.is_some() || cx.prog.op(e, op).is_none() { return None };
+    let args: Buf<TyId> = Buf::new();
+    for _ in 0..arity(cx, row.tparams) { args.push(cx.fresh_ty()) };
+    let args = cx.types.list(&args);
+    let c = cap::find(cx, e, args, cx.ambient())?;
+    if c.name.is_some() { Some(c) } else { None }
+}
+
+// `op(…)`, an op of a capability in scope; `None` where none has it.
+pub fn bare_op(cx: &mut Cx, n: Name, args: Span<ExprId>, want: Option<TyId>) -> Option<NodeId> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    for i in (0..cx.here.caps.len()).iter().rev() {
+        let c = cx.here.caps[i];
+        if !live(cx, c) { continue };
+        let Some(o) = cx.prog.op(c.effect, n) else { continue };
+        return Some(op(cx, c, o, args, want))
+    };
+    None
+}
+
+// Op `o` performed on capability `c`.
+fn op(cx: &mut Cx, c: Bound, o: Op, args: Span<ExprId>, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let name = cap::text(cx, c.cap);
+    if c.effect == cx.prelude_effect(LOCK) { return with_lock(cx, name, o, args, want) };
+    let ps = cx.prog.effect(c.effect).tparams;
+    let b = Binds::new();
+    let all = filled(cx, c.effect, c.args);
+    bind_types(cx, &mut b, ps, all);
+    let ret = match o.kind {
+        Kind::Raise | Kind::Terminal => NEVER,
+        _ => cx.types.subst(o.ret, &b),
+    };
+    if let Some(w) = want {
+        cx.unify(w, ret);
+    };
+    let given: Buf<NodeId> = Buf::new();
+    for i in 0..args.count() {
+        let p = rows(&cx.prog.params, o.params)[i];
+        given.push(argument(cx, cx.hir.nth(args, i), p.ty, ps, &b))
+    };
+    let args = cx.list(&given);
+    cx.mk(Node::Perform(name, o.name, args), ret)
+}
+
+// `l.with_lock(&m, |x| …)`: over any `T` of the `Mutex<T>` and any answer.
+fn with_lock(cx: &mut Cx, cap: Name, o: Op, args: Span<ExprId>, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let elem = cx.fresh_ty();
+    let ret = want ?? cx.fresh_ty();
+    let m = cx.types.of(Ty::Mutex(elem));
+    let m = cx.types.borrow(ast::Mutability::Shared, m);
+    let a = expr(cx, cx.hir.nth(args, 0), Some(m));
+    cx.unify(m, cx.ty(a));
+    if let Ty::Named(d, Some(_), _) = cx.form_of(elem) {
+        if owns_home(cx, d) { cx.later("a lock's payload with a home of its own") }
+    };
+    let x = cx.types.borrow(ast::Mutability::Mut, elem);
+    let params = cx.types.list(&[x]);
+    let f = cx.types.fn_ty(FnTy {
+        regions: List(0),
+        caps: List(0),
+        params,
+        ret,
+        limit: None,
+        portable: false,
+    });
+    let g = expr(cx, cx.hir.nth(args, 1), Some(f));
+    cx.unify(f, cx.ty(g));
+    let args = cx.list(&[a, g]);
+    cx.mk(Node::Perform(cap, o.name, args), ret)
+}
+
+// Whether a field of struct `d` is its home's owner.
+fn owns_home(cx: &Cx, d: elab::types::DataId) -> Bool with Panic {
+    for f in rows(&cx.prog.fields, cx.prog.fields_of(d)) {
+        if let Ty::Owner(_, _) = cx.types.get(f.param.ty) { return true }
+    };
+    false
+}
+
+// `m.with_lock(f)`, `args` the mutex and the callback, on the `Lock` in scope.
+pub fn lock(cx: &mut Cx, args: Span<ExprId>, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let c = cap::need(cx, cx.prelude_effect(LOCK), NO_TYS, Region::Ambient);
+    let o = cx.prog.own_op(c.effect, WITH_LOCK).expect("`Lock` has it");
+    op(cx, c, o, args, want)
+}
+
+// The function trait `e`'s provided method `name` is.
+fn provided(cx: &Cx, e: EffectId, name: Name) -> Option<FnId> with Panic {
+    let tr = cx.prog.effect(e).of_trait?;
+    for &f in rows(&cx.prog.provided, tr.provided) {
+        let Some(row) = cx.prog.fn_of(f).from else { continue };
+        if cx.hir.fn_row(row).name == name { return Some(f) }
+    };
+    None
+}
+
+// How the method whose first parameter is the first of `ps` takes its receiver, if it has one.
+fn receives(cx: &Cx, ps: Span<elab::prog::Param>) -> Option<hir::Recv> with Panic {
+    if ps.len == 0 { return None };
+    let p = rows(&cx.prog.params, ps)[0];
+    if p.name != SELF_PARAM { return None };
+    Some(match cx.types.get(p.ty) {
+        Ty::Borrow(m, _, _) => hir::Recv::Borrow(m),
+        _ => hir::Recv::Value,
+    })
+}
+
+// Whether trait `e` declares `name` with a receiver.
+pub fn is_method(cx: &Cx, e: EffectId, name: Name) -> Bool with Panic {
+    receives_in(cx, e, provided(cx, e, name), name).is_some()
+}
+
+fn receives_in(cx: &Cx, e: EffectId, f: Option<FnId>, name: Name) -> Option<hir::Recv> with Panic {
+    if let Some(f) = f { return receives(cx, cx.prog.fn_of(f).params) };
+    receives(cx, cx.prog.own_op(e, name)?.params)
+}
+
+pub fn recv(cx: &Cx, t: Through, name: Name) -> Option<hir::Recv> with Panic {
+    receives_in(cx, t.of, t.provided, name)
+}
+
+// Of the traits declaring `name` that `this` implements, the one a call names: a required method's
+// before a provided one's, one the file names before others, and one the program wrote before the
+// `Clone` of a `copy` type that writes none. `method`: only one with a receiver.
+fn pick(cx: &mut Cx, name: Name, this: TyId, method: Bool) -> Option<(EffectId, Option<FnId>)> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let all: Buf<Declaring> = Buf::new();
+    let next = cx.prog.traits_with(name);
+    while let Some(d) = next {
+        all.push(d);
+        next = cx.prog.next_with(d)
+    };
+    let unwritten = None;
+    for required in [true, false] {
+        let found: Buf<(EffectId, Option<FnId>)> = Buf::new();
+        for d in &all {
+            let f = provided(cx, d.of, name);
+            if f.is_none() != required { continue };
+            if required && cx.prog.own_op(d.of, name).is_none() { continue };
+            if receives_in(cx, d.of, f, name).is_some() != method { continue };
+            if !cap::implements(cx, d.of, this) { continue };
+            if cap::unwritten(cx, d.of, this) {
+                unwritten = Some((d.of, f))
+            } else {
+                found.push((d.of, f))
+            }
+        };
+        if 1 < found.len() {
+            let kept: Buf<(EffectId, Option<FnId>)> = Buf::new();
+            for &(e, f) in &found {
+                if cx.scopes.names_item(cx.here.file, Item::Effect(e)) { kept.push((e, f)) }
+            };
+            if kept.len() != 1 { cx.later_of("several traits' method", name) };
+            found = kept
+        };
+        for &(e, f) in &found {
+            cx.whole(Item::Effect(e));
+            return Some((e, f))
+        }
+    };
+    let (e, f) = unwritten?;
+    cx.whole(Item::Effect(e));
+    Some((e, f))
+}
+
+// The trait's method `m` names on a receiver of type `t`. A view is no trait's `Self`: its impls are
+// for the shared borrow of it.
+pub fn find(cx: &mut Cx, m: hir::Method, t: TyId) -> Option<Through> with Alloc, Panic, Refuse {
+    let (this, above) = call::peeled(cx, t);
+    if let Ty::Slice(_) = cx.form_of(this) {
+        let at = cx.infer.shallow(&cx.types, t);
+        for _ in 1..above {
+            at = cx.infer.shallow(&cx.types, cx.types.pointee(at).expect("a borrow"))
+        };
+        if let Ty::Borrow(ast::Mutability::Shared, _, _) = cx.types.get(at) {
+            this = at;
+            above -= 1
+        }
+    };
+    let (of, provided) = pick(cx, m.name, this, true)?;
+    Some(Through { of, provided, this, above })
+}
+
+// Method `m`, found as `t`, on receiver `n`, begun at `before`.
+pub fn through(
+    cx: &mut Cx,
+    t: Through,
+    m: hir::Method,
+    before: u32,
+    n: NodeId,
+    want: Option<TyId>,
+) -> NodeId with Alloc, Panic, Refuse {
+    let r = recv(cx, t, m.name).expect("a method has a receiver");
+    let n = call::receiver(cx, before, n, t.above, r);
+    if let Some(f) = t.provided {
+        return given(cx, t.of, f, t.this, Some(n), m.targs, m.args, want)
+    };
+    let o = cx.prog.own_op(t.of, m.name).expect("the trait requires it");
+    let args = arguments(cx, t.of, t.this, m.targs);
+    required(cx, t.of, o, args, None, Some(n), m.args, want)
+}
+
+// Method `name`, which trait `e` requires, on receiver `n`, begun at `before`.
+pub fn requires(
+    cx: &mut Cx,
+    e: EffectId,
+    name: Name,
+    before: u32,
+    n: NodeId,
+    args: Span<ExprId>,
+    want: Option<TyId>,
+) -> NodeId with Alloc, Panic, Refuse {
+    let (this, above) = call::peeled(cx, cx.ty(n));
+    let r = receives_in(cx, e, None, name).expect("a method has a receiver");
+    let n = call::receiver(cx, before, n, above, r);
+    let o = cx.prog.own_op(e, name).expect("the trait requires it");
+    let all = at_self(cx, e, this);
+    required(cx, e, o, all, None, Some(n), args, want)
+}
+
+// A trait's arguments: `this`, those written, a variable for each other.
+fn arguments(cx: &mut Cx, e: EffectId, this: TyId, ts: Option<Span<hir::TypeId>>) -> List<TyId> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let Some(ts) = ts else { return at_self(cx, e, this) };
+    let out: Buf<TyId> = Buf::new();
+    out.push(this);
+    for i in 0..ts.count() { out.push(written(cx, rows(&cx.hir.type_lists, ts)[i])) };
+    while out.len() < arity(cx, cx.prog.effect(e).tparams) { out.push(cx.fresh_ty()) };
+    cx.types.list(&out)
+}
+
+// A call of op `o` of trait `e` at `all`, its arguments, `Self` first: a perform on the trait's
+// capability. `bound`: what a closure's bound writes after `Self`, which its arguments weaken to.
+pub fn required(
+    cx: &mut Cx,
+    e: EffectId,
+    o: Op,
+    all: List<TyId>,
+    bound: Option<List<TyId>>,
+    recv: Option<NodeId>,
+    args: Span<ExprId>,
+    want: Option<TyId>,
+) -> NodeId with Alloc, Panic, Refuse {
+    let ps = cx.prog.effect(e).tparams;
+    let b = Binds::new();
+    bind_types(cx, &mut b, ps, all);
+    let ret = cx.types.subst(o.ret, &b);
+    if let Some(w) = want {
+        cx.unify(w, ret);
+    };
+    let given: Buf<NodeId> = Buf::new();
+    if let Some(n) = recv { given.push(n) };
+    for i in 0..args.count() {
+        let p = rows(&cx.prog.params, o.params)[given.len()];
+        let (of, ps) = if let Some(w) = bound {
+            (cx.types.tys(w)[i], cx.here.tparams)
+        } else {
+            (p.ty, ps)
+        };
+        given.push(argument(cx, cx.hir.nth(args, i), of, ps, &b))
+    };
+    let installed: Buf<Installed> = Buf::new();
+    let all = filled(cx, e, all);
+    let c = cap::of_trait(cx, e, all, &mut installed);
+    let name = cap::text(cx, c);
+    let args = cx.list(&given);
+    let n = cx.mk(Node::Perform(name, o.name, args), ret);
+    wrapped(cx, n, &installed)
+}
+
+// Method `name` of trait `e` at `Self = this` on lowered operands, its receiver first.
+pub fn on(
+    cx: &mut Cx,
+    e: EffectId,
+    name: Name,
+    this: TyId,
+    args: &[NodeId],
+    want: Option<TyId>,
+) -> NodeId with Alloc, Panic, Refuse {
+    cx.whole(Item::Effect(e));
+    let rest = lowered(cx, &args[1..], Span::none());
+    if let Some(f) = provided(cx, e, name) {
+        return given(cx, e, f, this, Some(args[0]), None, rest, want)
+    };
+    let o = cx.prog.own_op(e, name).expect("the trait requires it");
+    let all = at_self(cx, e, this);
+    required(cx, e, o, all, None, Some(args[0]), rest, want)
+}
+
+// A call of `f`, trait `e`'s provided method, at `Self = this`. The trait's associated types are
+// `this`'s impl's, found first, so that a closure among the arguments has its parameters' types.
+fn given(
+    cx: &mut Cx,
+    e: EffectId,
+    f: FnId,
+    this: TyId,
+    recv: Option<NodeId>,
+    ts: Option<Span<hir::TypeId>>,
+    args: Span<ExprId>,
+    want: Option<TyId>,
+) -> NodeId with Alloc, Panic, Refuse {
+    cx.whole(Item::Fn(f));
+    let this = cx.infer.default_literal(&cx.types, this);
+    let row = cx.prog.effect(e);
+    let n = arity(cx, row.tparams);
+    let targs = targs(cx, cx.prog.fn_of(f).tparams, n, ts);
+    cx.unify(cx.types.tys(targs)[0], this);
+    if row.of_trait.expect("a trait").assoc.count() + 1 == n {
+        let all: Buf<TyId> = Buf::from_slice(&cx.types.tys(targs)[..n]);
+        let all = cx.types.list(&all);
+        cap::canonical(cx, e, all, None);
+    };
+    call::apply(cx, f, targs, recv, args, None, want)
+}
+
+// Whether trait `e` has an impl for `t`: a capability in scope, or a canonical one whose bounds
+// hold.
+pub fn implements(cx: &mut Cx, e: EffectId, t: TyId) -> Bool with Alloc, Panic {
+    cap::implements(cx, e, t)
+}
+
+// Whether `p` starts at a type parameter, or a `comptime` binder standing for its field's type.
+pub fn is_param(cx: &Cx, p: Path) -> Bool with Panic {
+    let segs = rows(&cx.hir.names, p.segs);
+    1 < segs.len() && names_param(cx, segs[0])
+}
+
+fn names_param(cx: &Cx, n: Name) -> Bool with Panic {
+    for q in rows(&cx.hir.tparams, cx.here.text) { if q.name == n { return true } };
+    for q in rows(&cx.hir.tparams, cx.here.outer) { if q.name == n { return true } };
+    for r in &cx.here.reflected { if r.field && r.name == n { return true } };
+    false
+}
+
+// The type all but the last segment of `p` name: a type parameter, `Self`, one of their associated
+// types, a built-in, or a struct or an enum at variables.
+fn owner(cx: &mut Cx, p: Path) -> TyId with Alloc, Panic, Refuse {
+    let up = Path { segs: Span { at: p.segs.at, len: p.segs.len - 1 } };
+    let (last, alone) = cx.hir.last(up);
+    if alone && last == SELF_TY {
+        return cx.here.self_ty.expect("`Self` is written in an `impl` or a trait")
+    };
+    if alone && names_param(cx, last) { return cx.types.of(Ty::Param(last)) };
+    let first = rows(&cx.hir.names, up.segs)[0];
+    if first != SELF_TY && !names_param(cx, first) {
+        if let Some(Resolved::Item(Item::Data(d))) = cx.resolve(up) {
+            let row = cx.prog.data(d);
+            let ts: Buf<TyId> = Buf::new();
+            for _ in 0..arity(cx, row.tparams) { ts.push(cx.fresh_ty()) };
+            let ts = cx.types.list(&ts);
+            let here = cx.ambient();
+            let home = if row.homed { Some(cx.infer.fresh_region(here)) } else { None };
+            return cx.types.of(Ty::Named(d, home, ts))
+        }
+    };
+    let t = cx.hir.ty(Type::Path(up, Span::none(), None));
+    written(cx, t)
+}
+
+// `T::m(…)`, a method named through a type.
+pub fn associated(cx: &mut Cx, p: Path, c: hir::Call, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let (name, _) = cx.hir.last(p);
+    let this = owner(cx, p);
+    if let Some(h) = head(cx, this) {
+        if let Some(f) = cx.prog.method(h, name) {
+            cx.whole(Item::Fn(f));
+            return call::named_fn(cx, f, c, want)
+        }
+    };
+    let Some((e, f)) = pick(cx, name, this, false) else {
+        cx.later_of("a call through a type of", name)
+    };
+    member(cx, e, f, name, this, c.targs, c.args, want)
+}
+
+// `T::N`, a trait's associated `const` through a type; `None` where no trait of `T` has it.
+pub fn constant(cx: &mut Cx, p: Path, want: Option<TyId>) -> Option<NodeId> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let (name, _) = cx.hir.last(p);
+    let this = owner(cx, p);
+    let (e, f) = pick(cx, name, this, false)?;
+    Some(member(cx, e, f, name, this, None, Span::none(), want))
+}
+
+// What `name` of trait `e` without a receiver answers at `Self = this`.
+fn member(
+    cx: &mut Cx,
+    e: EffectId,
+    f: Option<FnId>,
+    name: Name,
+    this: TyId,
+    ts: Option<Span<hir::TypeId>>,
+    args: Span<ExprId>,
+    want: Option<TyId>,
+) -> NodeId with Alloc, Panic, Refuse {
+    if let Some(f) = f { return given(cx, e, f, this, None, ts, args, want) };
+    let o = cx.prog.own_op(e, name).expect("the trait requires it");
+    let all = arguments(cx, e, this, ts);
+    required(cx, e, o, all, None, None, args, want)
+}

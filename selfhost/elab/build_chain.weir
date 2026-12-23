@@ -1,0 +1,204 @@
+// Comparison chains `a < b <= c` and tests `x in lo..hi` (docs/surface.md §5) as the `&&` of
+// their comparisons. Each operand is evaluated once, in the order written, and a comparison that
+// fails ends the chain before the next operand runs. One that runs no code is read in place, so the
+// comparisons keep their facts of it; one compared twice that runs code is a local, `__cmpN`, and so
+// is one that the code of a later operand would otherwise run before.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use elab::build_expr::{expr, operator};
+use elab::build_ty::{At};
+use elab::cx::{Cx};
+use elab::hir::{BinOp, Block, Expr, ExprId, Stmt, UnOp};
+use elab::name::{Fresh};
+use refuse::{Refuse};
+use surface::token::{Sym};
+use surface::tree::{Id, Kind};
+use table::{Span, put, rows};
+
+// What reading an operand does.
+enum Read: forget copy {
+    // Nothing that changes: a literal, a path.
+    Value,
+    // Reads a local or its field, which the code of another operand could write.
+    Place,
+    Runs,
+}
+
+impl Eq for Read = DeriveEq;
+
+struct Operand: forget copy {
+    e: ExprId,
+    read: Read,
+    // How many comparisons read it.
+    uses: u32,
+    bound: Bool,
+}
+
+// A comparison of two operands, and how many of them have had their turn before it, in the order
+// written.
+struct Test: forget copy {
+    turns: usize,
+    left: usize,
+    op: BinOp,
+    right: usize,
+}
+
+// Whether `i` goes on with a chain: a comparison whose left operand is one, without parentheses.
+pub fn is_chain(a: &At, i: Id) -> Bool with Panic {
+    if comparison(a, i).is_none() { return false };
+    for c in a.tree.nodes(i) { return comparison(a, c).is_some() };
+    false
+}
+
+fn comparison(a: &At, i: Id) -> Option<BinOp> with Panic {
+    if !a.tree.is(i, Kind::ExprBinary) { return None };
+    let op = operator(a, i);
+    match op {
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne => Some(op),
+        _ => None,
+    }
+}
+
+// The chain whose last comparison is `i`.
+pub fn chain(cx: &mut Cx, a: &At, i: Id) -> ExprId with Alloc, Panic, Refuse {
+    // The tree nests to the left, so its operands and operators are met last first.
+    let nodes: Buf<Id> = Buf::new();
+    let ops: Buf<BinOp> = Buf::new();
+    let at = i;
+    while let Some(op) = comparison(a, at) {
+        ops.push(op);
+        let sides = a.tree.nodes(at);
+        at = sides.next().expect("a comparison has two operands");
+        nodes.push(sides.next().expect("a comparison has two operands"))
+    };
+    nodes.push(at);
+    nodes.reverse();
+    ops.reverse();
+    let tests: Buf<Test> = Buf::new();
+    for &op in &ops, k in 0.. { tests.push(Test { turns: k + 2, left: k, op, right: k + 1 }) };
+    comparisons(cx, a, i, &nodes, &tests)
+}
+
+// `x in lo..hi`: `x >= lo && x < hi`.
+pub fn membership(cx: &mut Cx, a: &At, i: Id) -> ExprId with Alloc, Panic, Refuse {
+    let nodes: Buf<Id> = Buf::new();
+    for c in a.tree.nodes(i) { nodes.push(c) };
+    let upper = if a.symbol(i, Sym::DotDotEq) { BinOp::Le } else { BinOp::Lt };
+    let tests = [
+        Test { turns: 2, left: 0, op: BinOp::Ge, right: 1 },
+        Test { turns: 3, left: 0, op: upper, right: 2 },
+    ];
+    comparisons(cx, a, i, &nodes, &tests)
+}
+
+// The `&&` of `tests` over operands `nodes`: before each, a block binds those whose turn has come.
+fn comparisons(cx: &mut Cx, a: &At, i: Id, nodes: &[Id], tests: &[Test]) -> ExprId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let at = a.tree.lo(i);
+    let of: Buf<Operand> = Buf::new();
+    for &n in nodes {
+        let e = expr(cx, a, n);
+        of.push(Operand { e, read: read_of(cx, e), uses: 0, bound: false })
+    };
+    for t in tests {
+        of[t.left].uses += 1;
+        of[t.right].uses += 1
+    };
+    bind(&mut of, tests);
+    // Each operand's `let`, where it has one.
+    let locals: Buf<Option<Stmt>> = Buf::new();
+    for k in 0..of.len() {
+        let o = of[k];
+        let local = None;
+        if o.bound {
+            let name = cx.names.fresh(Fresh::Compared, cx.hir.chained);
+            of[k].e = cx.hir.expr(Expr::Name(name), at);
+            local = Some(Stmt::Let(name, None, o.e))
+        };
+        locals.push(local);
+        cx.hir.chained += 1
+    };
+    let rest: Option<ExprId> = None;
+    for n in (0..tests.len()).iter().rev() {
+        let t = tests[n];
+        let e = cx.hir.expr(Expr::Binary(t.op, of[t.left].e, of[t.right].e), at);
+        if let Some(r) = rest { e = cx.hir.expr(Expr::Binary(BinOp::And, e, r), at) };
+        let lets: Buf<Stmt> = Buf::new();
+        for k in (if n == 0 { 0 } else { tests[n - 1].turns })..t.turns {
+            if let Some(s) = locals[k] { lets.push(s) }
+        };
+        if !lets.is_empty() {
+            let stmts = put(&mut cx.hir.stmts, &lets);
+            e = cx.hir.expr(Expr::Block(Block { stmts, tail: Some(e) }), at)
+        };
+        rest = Some(e)
+    };
+    rest.expect("a chain compares")
+}
+
+fn read_of(cx: &Cx, e: ExprId) -> Read with Panic {
+    match cx.hir.get(e) {
+        Expr::Unit | Expr::Bool(_) | Expr::Int(_, _) | Expr::Byte(_) | Expr::Char(_) => Read::Value,
+        Expr::Float(_, _) | Expr::Str(_) | Expr::ByteStr(_) | Expr::Path(_) => Read::Value,
+        Expr::Unary(UnOp::Neg, x) => match cx.hir.get(x) {
+            Expr::Int(_, _) | Expr::Float(_, _) => Read::Value,
+            _ => Read::Runs,
+        },
+        Expr::Name(_) => Read::Place,
+        Expr::Field(x, _) | Expr::Unary(UnOp::Deref, x) => match read_of(cx, x) {
+            Read::Place => Read::Place,
+            _ => Read::Runs,
+        },
+        _ => Read::Runs,
+    }
+}
+
+// Marks the operands that are locals: one that runs code and is compared twice, then, while there
+// is any, one that would run or be read after the code of an operand written after it.
+fn bind(of: &mut [Operand], tests: &[Test]) with Panic {
+    for o in of { o.bound = o.read == Read::Runs && 1 < o.uses };
+    while let Some(k) = late(of, tests) { of[k].bound = true }
+}
+
+// The first operand met after the code of one written after it.
+fn late(of: &[Operand], tests: &[Test]) -> Option<usize> with Panic {
+    // Past the last operand, as written, whose code has run.
+    let ran = 0usize;
+    let turn = 0usize;
+    for t in tests {
+        while turn < t.turns {
+            if of[turn].bound { ran = turn + 1 };
+            turn += 1
+        };
+        for k in [t.left, t.right] {
+            let o = of[k];
+            if o.bound || o.read == Read::Value { continue };
+            if k + 1 < ran { return Some(k) };
+            if o.read == Read::Runs { ran = k + 1 }
+        }
+    };
+    None
+}
+
+// Condition `e` without the locals of the chain it evaluates first, and those: an `if` binds them
+// around itself, so its branches keep the comparisons' facts.
+pub fn hoisted(cx: &mut Cx, e: ExprId) -> (Span<Stmt>, ExprId) with Alloc, Panic {
+    match cx.hir.get(e) {
+        Expr::Binary(op, l, r) if op == BinOp::And || op == BinOp::Or => {
+            let (lets, l) = hoisted(cx, l);
+            if lets.len == 0 { return (lets, e) };
+            (lets, cx.hir.expr(Expr::Binary(op, l, r), cx.hir.at(e)))
+        },
+        Expr::Block(b) if b.stmts.len != 0 => {
+            for s in rows(&cx.hir.stmts, b.stmts) {
+                let Stmt::Let(n, _, _) = *s else { return (Span::none(), e) };
+                if !(cx.names.made_as(n) is Some((Fresh::Compared, _))) { return (Span::none(), e) }
+            };
+            (b.stmts, b.tail.expect("a chain's block ends in its comparisons"))
+        },
+        _ => (Span::none(), e),
+    }
+}

@@ -1,0 +1,556 @@
+// `for x in e` and the lockstep `for` (docs/surface.md §5): each written as rows of the forms it
+// stands for, a counted loop where the source has a length and indices, else a `loop` of `next`.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{Mutability};
+use builtin::{Array, Op};
+use elab::cap::{panic_cap};
+use elab::control;
+use elab::core::{Cap, Node, NodeId};
+use elab::cx::{Cx};
+use elab::hir;
+use elab::hir::{Arm, BinOp, Block, Expr, ExprId, Index, Path, Stmt, UnOp};
+use elab::lower::{expr};
+use elab::matching::{peek};
+use elab::name::{CHUNKS_EXACT, Fresh, LEN, NONE_VARIANT, Name, PANIC_OP, SELF, SOME};
+use elab::name::{WILD};
+use elab::place;
+use elab::place::{Use};
+use elab::prog::{Head};
+use elab::sig::{head};
+use elab::types::{NEVER, STR, Ty, TyId, USIZE};
+use elab::view;
+use elab::view::{Shape, lent, std_call, view_of};
+use refuse::{Refuse};
+use table::{Span, put, rows};
+use token::{IntTy};
+
+// A loop whose item is one name.
+struct Each: forget copy {
+    label: Option<Name>,
+    var: Name,
+    source: ExprId,
+    body: Block,
+}
+
+fn row(cx: &mut Cx, e: Expr) -> ExprId with Alloc, Panic {
+    cx.hir.expr(e, 0)
+}
+
+fn name(cx: &mut Cx, n: Name) -> ExprId with Alloc, Panic {
+    row(cx, Expr::Name(n))
+}
+
+fn number(cx: &mut Cx, n: u64) -> ExprId with Alloc, Panic {
+    row(cx, Expr::Int(n, Some(IntTy::Usize)))
+}
+
+fn method(cx: &mut Cx, recv: ExprId, m: Str, args: &[ExprId]) -> ExprId with Alloc, Panic {
+    let name = cx.names.of(m.as_bytes());
+    let args = put(&mut cx.hir.expr_lists, args);
+    row(cx, Expr::Method(hir::Method { recv, name, targs: None, args }))
+}
+
+fn block(cx: &mut Cx, stmts: &[Stmt], tail: Option<ExprId>) -> Block with Alloc, Panic {
+    Block { stmts: put(&mut cx.hir.stmts, stmts), tail }
+}
+
+// `{ s; … }`, `b` in the scope of `s`.
+fn after(cx: &mut Cx, s: Stmt, b: Block) -> Block with Alloc, Panic {
+    let ss: Buf<Stmt> = Buf::new();
+    ss.push(s);
+    ss.extend_from_slice(rows(&cx.hir.stmts, b.stmts));
+    Block { stmts: put(&mut cx.hir.stmts, &ss), tail: b.tail }
+}
+
+// `{ stmts; tail }`, lowered.
+fn lowered(cx: &mut Cx, stmts: &[Stmt], tail: Expr) -> NodeId with Alloc, Panic, Refuse {
+    let t = row(cx, tail);
+    let b = block(cx, stmts, Some(t));
+    let b = row(cx, Expr::Block(b));
+    expr(cx, b, None)
+}
+
+// What a loop over `e` reads: the place of a borrow and its mutability, else `e`; a range borrowed
+// is the view it makes.
+fn source(cx: &Cx, e: ExprId) -> (ExprId, Option<Mutability>) with Panic {
+    match cx.hir.get(e) {
+        Expr::Borrow(m, x) if !makes_range(cx, x) => (x, Some(m)),
+        _ => (e, None),
+    }
+}
+
+fn makes_range(cx: &Cx, x: ExprId) -> Bool with Panic {
+    cx.hir.get(x) is Expr::Index(_, Index::Range(_, _))
+}
+
+fn either(a: Option<Mutability>, b: Option<Mutability>) -> Option<Mutability> {
+    if a.is_some() { a } else { b }
+}
+
+// Whether `e` is a local or a field path from one, which reads the same each time.
+fn is_path(cx: &Cx, e: ExprId) -> Bool with Panic {
+    match cx.hir.get(e) {
+        Expr::Name(_) => true,
+        Expr::Field(b, _) => is_path(cx, b),
+        _ => false,
+    }
+}
+
+// Whether `e` is a path from the `self` of a handler's clause or a `drop`, whose state no fact
+// names: a loop that must prove its reads binds the borrow first, and its facts name the local.
+fn is_state(cx: &Cx, e: ExprId) -> Bool with Panic {
+    match cx.hir.get(e) {
+        Expr::Name(n) => n == SELF && !cx.here.method,
+        Expr::Field(b, _) => is_state(cx, b),
+        _ => false,
+    }
+}
+
+// Whether `a` and `b` are one path of a name and fields.
+fn same_path(cx: &Cx, a: ExprId, b: ExprId) -> Bool with Panic {
+    match (cx.hir.get(a), cx.hir.get(b)) {
+        (Expr::Name(a), Expr::Name(b)) => a == b,
+        (Expr::Field(a, f), Expr::Field(b, g)) => f == g && same_path(cx, a, b),
+        _ => false,
+    }
+}
+
+// `&*place` or `&mut *place`, `place` a borrow: a borrow of it would be no view.
+fn reborrow(cx: &mut Cx, m: Mutability, place: ExprId) -> ExprId with Alloc, Panic {
+    let whole = row(cx, Expr::Unary(UnOp::Deref, place));
+    row(cx, Expr::Borrow(m, whole))
+}
+
+// A range of a state's field, which no fact names: what binds the field's borrow, and the range of
+// that local.
+struct Held: forget copy {
+    bind: Stmt,
+    range: ExprId,
+}
+
+// The source `&place[lo..hi]`, `place` a path of a state's, where no `Panic` checks the range.
+fn state_range(cx: &mut Cx, e: ExprId) -> Option<Held> with Alloc, Panic, Refuse {
+    let Expr::Borrow(m, range) = cx.hir.get(e) else { return None };
+    let Expr::Index(place, at) = cx.hir.get(range) else { return None };
+    if at is Index::At(_) || !is_state(cx, place) || panic_cap(cx).is_some() { return None };
+    let v = view_of(cx, place);
+    if !v.is_view() { return None };
+    let c = cx.temp_name(Fresh::Over);
+    let held = if v.borrow.is_some() {
+        reborrow(cx, m, place)
+    } else {
+        row(cx, Expr::Borrow(m, place))
+    };
+    let on = name(cx, c);
+    let range = row(cx, Expr::Index(on, at));
+    Some(Held { bind: Stmt::Let(c, None, held), range: row(cx, Expr::Borrow(m, range)) })
+}
+
+// Whether the path `e` starts at a local, not at a `const`.
+fn is_local(cx: &Cx, e: ExprId) -> Bool with Panic {
+    match cx.hir.get(e) {
+        Expr::Name(n) => n == SELF || cx.local(n).is_some(),
+        Expr::Field(b, _) => is_local(cx, b),
+        _ => true,
+    }
+}
+
+pub fn each(cx: &mut Cx, f: hir::For) -> NodeId with Alloc, Panic, Refuse {
+    let (var, body) = match cx.hir.pat_of(f.pattern) {
+        hir::Pat::Bind(n) => (n, f.body),
+        hir::Pat::Wild => (WILD, f.body),
+        _ => {
+            let var = cx.names.of(b"__for");
+            let init = name(cx, var);
+            (var, after(cx, Stmt::LetPat(f.pattern, None, init, None), f.body))
+        },
+    };
+    let e = Each { label: f.label, var, source: f.source, body };
+    if let Expr::Method(m) = cx.hir.get(e.source) {
+        if m.name == CHUNKS_EXACT && m.targs.is_none() {
+            return chunked(cx, e, m.recv, cx.hir.nth(m.args, 0))
+        }
+    };
+    if let Some(h) = state_range(cx, e.source) {
+        e.source = h.range;
+        return again(cx, h.bind, e)
+    };
+    let (place, borrowed) = source(cx, e.source);
+    let v = view_of(cx, place);
+    if !v.is_view() && !v.is_array() { return pulled(cx, e, place, borrowed) };
+    // An index can change in the body, so the source is read once. A `Panic` checks each read of a
+    // state's field, so the body may write it, as it may a local it loops over.
+    let unnamed = !v.is_array() && is_state(cx, place) && panic_cap(cx).is_none();
+    if (borrowed.is_some() || v.borrow.is_some()) && (!is_path(cx, place) || unnamed) {
+        let c = cx.temp_name(Fresh::Over);
+        let held = match (borrowed, v.borrow) {
+            (Some(m), Some(_)) => reborrow(cx, m, place),
+            (None, Some(m)) if unnamed => reborrow(cx, m, place),
+            _ => e.source,
+        };
+        let s = Stmt::Let(c, None, held);
+        e.source = name(cx, c);
+        return again(cx, s, e)
+    };
+    let Some(m) = either(borrowed, v.borrow) else {
+        // An array of `copy` elements by value is copied once, so the body may write it.
+        let n = cx.numbered();
+        let (c, x) = (cx.names.fresh(Fresh::Over, n), cx.names.fresh(Fresh::Each, n));
+        let s = Stmt::Let(c, None, e.source);
+        let on = name(cx, c);
+        e.source = row(cx, Expr::Borrow(Mutability::Shared, on));
+        if e.var == WILD { return again(cx, s, e) };
+        let read = name(cx, x);
+        let read = row(cx, Expr::Unary(UnOp::Deref, read));
+        let body = row(cx, Expr::Block(e.body));
+        e.body = block(cx, &[Stmt::Let(e.var, None, read)], Some(body));
+        e.var = x;
+        return again(cx, s, e)
+    };
+    // `for __i in 0..v.len { let x = &v[__i]; … }`, a `const` array bound once before it.
+    if v.is_array() && v.borrow.is_none() && !is_local(cx, place) {
+        let before = cx.before();
+        let n = place::place(cx, place, Use::Read, None);
+        let n = cx.hoist(before, n);
+        place = row(cx, Expr::Lowered(n.0))
+    };
+    let i = cx.names.of(b"__i");
+    let at = name(cx, i);
+    let at = row(cx, Expr::Index(place, Index::At(at)));
+    let item = row(cx, Expr::Borrow(m, at));
+    let body = after(cx, Stmt::Let(e.var, None, item), e.body);
+    let hi = view::length(cx, v) ?? row(cx, Expr::Field(place, LEN));
+    let lo = number(cx, 0);
+    control::count(cx, hir::Count { label: e.label, var: i, lo, hi, inclusive: false, body })
+}
+
+// `{ s; the loop e }`.
+fn again(cx: &mut Cx, s: Stmt, e: Each) -> NodeId with Alloc, Panic, Refuse {
+    let pattern = cx.hir.pat(if e.var == WILD { hir::Pat::Wild } else { hir::Pat::Bind(e.var) });
+    let f = hir::For { label: e.label, pattern, source: e.source, body: e.body };
+    lowered(cx, &[s], Expr::For(f))
+}
+
+// One round over items: `match item { Some(x) => body, None => break }`.
+fn step(cx: &mut Cx, item: ExprId, var: Name, body: Block) -> ExprId with Alloc, Panic {
+    let x = cx.hir.pat(if var == WILD { hir::Pat::Wild } else { hir::Pat::Bind(var) });
+    let some = Path { segs: put(&mut cx.hir.names, &[SOME]) };
+    let none = Path { segs: put(&mut cx.hir.names, &[NONE_VARIANT]) };
+    let xs = put(&mut cx.hir.pat_lists, &[x]);
+    let some = cx.hir.pat(hir::Pat::Variant(some, Some(xs)));
+    let none = cx.hir.pat(hir::Pat::Variant(none, None));
+    let body = row(cx, Expr::Block(body));
+    let out = row(cx, Expr::Break(None, None));
+    let arms = put(
+        &mut cx.hir.arms,
+        &[Arm { pattern: some, guard: None, body }, Arm { pattern: none, guard: None, body: out }],
+    );
+    row(cx, Expr::Match(hir::Match { borrow: None, on: item, arms, form: hir::Form::Match }))
+}
+
+// A loop over what is no view: by index where the type has `len` and `get`, else by `next`, of its
+// own `iter()` where a borrow of one that has it is looped over.
+fn pulled(cx: &mut Cx, e: Each, on: ExprId, borrowed: Option<Mutability>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let source = e.source;
+    if let Some(m) = borrowed {
+        let h = head_of(cx, on);
+        let get = if m == Mutability::Mut { "get_mut" } else { "get" };
+        if has(cx, h, "len", None) && has(cx, h, get, Some(USIZE)) {
+            let n = cx.numbered();
+            let (c, i) = (cx.names.fresh(Fresh::Over, n), cx.names.fresh(Fresh::Step, n));
+            let at = name(cx, i);
+            let recv = name(cx, c);
+            let item = method(cx, recv, get, &[at]);
+            let round = step(cx, item, e.var, e.body);
+            let whole = row(cx, Expr::Unary(UnOp::Deref, recv));
+            let hi = method(cx, whole, "len", &[at; 0]);
+            let lo = number(cx, 0);
+            let body = Block { stmts: Span::none(), tail: Some(round) };
+            let l = hir::Count { label: e.label, var: i, lo, hi, inclusive: false, body };
+            let held = row(cx, Expr::Borrow(m, on));
+            return lowered(cx, &[Stmt::Let(c, None, held)], Expr::Count(l))
+        };
+        let iter = if m == Mutability::Mut { "iter_mut" } else { "iter" };
+        if lends(cx, h, iter, m) { source = method(cx, on, iter, &[on; 0]) }
+    };
+    pull(cx, e, source)
+}
+
+// `{ let __itN = source; loop { match __itN.next() { … } } }`.
+fn pull(cx: &mut Cx, e: Each, source: ExprId) -> NodeId with Alloc, Panic, Refuse {
+    let it = cx.temp_name(Fresh::Iter);
+    let recv = name(cx, it);
+    let item = method(cx, recv, "next", &[recv; 0]);
+    let round = step(cx, item, e.var, e.body);
+    let body = Block { stmts: Span::none(), tail: Some(round) };
+    lowered(cx, &[Stmt::Let(it, None, source)], Expr::Loop(e.label, body))
+}
+
+// What the type of `x` finds its methods by, past every borrow.
+fn head_of(cx: &mut Cx, x: ExprId) -> Option<Head> with Alloc, Panic, Refuse {
+    cx.tried(|cx: &mut Cx| {
+        let n = place::place(cx, x, Use::Read, None);
+        let ty = cx.infer.resolve(&mut cx.types, cx.ty(n));
+        head(cx, cx.types.stripped(ty))
+    })
+}
+
+// Whether the type has a method of its own `m`, taking a value of type `by` when one is given.
+fn has(cx: &mut Cx, h: Option<Head>, m: Str, by: Option<TyId>) -> Bool with Alloc, Panic {
+    let m = cx.names.of(m.as_bytes());
+    let Some(h) = h else { return false };
+    let Some(f) = cx.prog.method(h, m) else { return false };
+    let Some(t) = by else { return true };
+    let ps = rows(&cx.prog.params, cx.prog.fn_of(f).params);
+    ps.len() == 2 && ps[1].ty == t
+}
+
+// Whether it has a method `m` that takes a borrow of it alone.
+fn lends(cx: &mut Cx, h: Option<Head>, m: Str, by: Mutability) -> Bool with Alloc, Panic {
+    let m = cx.names.of(m.as_bytes());
+    let Some(h) = h else { return false };
+    let Some(f) = cx.prog.method(h, m) else { return false };
+    let ps = rows(&cx.prog.params, cx.prog.fn_of(f).params);
+    if ps.len() != 1 { return false };
+    if let Ty::Borrow(n, _, _) = cx.types.get(ps[0].ty) { n == by } else { false }
+}
+
+// `for x in s.chunks_exact(n)`: a view's `n` elements at a time. For a literal `n` the loop is
+// written out, so that `n <= x.len()` is a fact of its body; any other is std's iterator.
+fn chunked(cx: &mut Cx, e: Each, recv: ExprId, n: ExprId) -> NodeId with Alloc, Panic, Refuse {
+    let v = view_of(cx, recv);
+    let on = if v.is_array() {
+        let a = lent(cx, recv, v, Mutability::Shared);
+        view::op_call(cx, Op::Array(Array::View), &[a])
+    } else if v.borrow.is_some() {
+        recv
+    } else {
+        row(cx, Expr::Borrow(Mutability::Shared, recv))
+    };
+    let width = match cx.hir.get(n) {
+        Expr::Int(k, None | Some(IntTy::Usize)) if 0 < k => k,
+        _ => {
+            let f = if panic_cap(cx).is_some() {
+                "chunks_exact_checked__std__slice"
+            } else {
+                "chunks_exact__std__slice"
+            };
+            let it = std_call(cx, f, &[on, n]);
+            return pull(cx, e, it)
+        },
+    };
+    let (cs, ci, lo) = (cx.names.of(b"__cs"), cx.names.of(b"__ci"), cx.names.of(b"__lo"));
+    let width = number(cx, width);
+    let (whole, next, from) = (name(cx, cs), name(cx, ci), name(cx, lo));
+    let chunk = row(cx, Expr::Index(whole, Index::Range(Some(from), Some(next))));
+    let chunk = row(cx, Expr::Borrow(Mutability::Shared, chunk));
+    let to = row(cx, Expr::Binary(BinOp::Add, next, width));
+    let bump = row(cx, Expr::Assign(None, next, to));
+    let x = name(cx, e.var);
+    let len = method(cx, x, "len", &[x; 0]);
+    let fits = row(cx, Expr::Binary(BinOp::Le, width, len));
+    let run = row(cx, Expr::If(fits, e.body, None));
+    let take = block(
+        cx,
+        &[Stmt::Let(lo, None, next), Stmt::Expr(bump), Stmt::Let(e.var, None, chunk)],
+        Some(run),
+    );
+    let len = method(cx, whole, "len", &[whole; 0]);
+    let last = row(cx, Expr::Binary(BinOp::Sub, len, width));
+    let more = row(cx, Expr::Binary(BinOp::Le, next, last));
+    let out = row(cx, Expr::Break(None, None));
+    let round = row(cx, Expr::If(more, take, Some(out)));
+    let body = Block { stmts: Span::none(), tail: Some(round) };
+    let all = row(cx, Expr::Loop(e.label, body));
+    let all = Block { stmts: Span::none(), tail: Some(all) };
+    let any = row(cx, Expr::Binary(BinOp::Le, width, len));
+    let zero = number(cx, 0);
+    let lets = [Stmt::Let(cs, None, on), Stmt::Let(ci, None, zero)];
+    lowered(cx, &lets, Expr::If(any, all, None))
+}
+
+// A source of a lockstep loop that has a length.
+struct Sized: forget copy {
+    // What is indexed: the source's own place, or the local that holds it.
+    base: ExprId,
+    shape: Shape,
+}
+
+// `for x in a, y in b, i in 0.. { … }`: one counted loop over the first source's length, once the
+// others are known to have it. Every item is bound before any pattern, which may shadow a source.
+pub fn lockstep(cx: &mut Cx, f: hir::Lockstep) -> NodeId with Alloc, Panic, Refuse {
+    let n = cx.numbered();
+    let i = cx.names.fresh(Fresh::Zip, n);
+    let panic = panic_cap(cx);
+    let (lets, binds, opened): (
+        Buf<Stmt>,
+        Buf<Stmt>,
+        Buf<Stmt>,
+    ) = (Buf::new(), Buf::new(), Buf::new());
+    let ranges: Buf<Option<Held>> = Buf::new();
+    for k in 0..f.inputs.count() {
+        let s = rows(&cx.hir.inputs, f.inputs)[k];
+        ranges.push(if s.counts { None } else { state_range(cx, s.source) })
+    };
+    let sized: Buf<Sized> = Buf::new();
+    // Each shared source that is a path of a state's, and the local its borrow is held in: written
+    // again it is that local, so their lengths are one.
+    let states: Buf<(ExprId, ExprId)> = Buf::new();
+    for k in 0..f.inputs.len {
+        let s = rows(&cx.hir.inputs, f.inputs)[usize::from(k)];
+        let local = cx.names.fresh_part(Fresh::Zip, n, k);
+        let at = name(cx, i);
+        let item = if s.counts {
+            counter(cx, s.source, local, at, panic, &mut lets)
+        } else {
+            if let Some(h) = ranges[usize::from(k)] {
+                lets.push(h.bind);
+                s.source = h.range
+            };
+            let (place, borrowed) = source(cx, s.source);
+            let v = view_of(cx, place);
+            let Some(m) = either(borrowed, v.borrow) else { cx.later("a source of this type") };
+            // Facts of a buffer's length name its place, not another borrow of it.
+            let named = v.shape is Shape::Buf && is_path(cx, place) && !is_state(cx, place);
+            let shared = m == Mutability::Shared;
+            let met = None;
+            if panic.is_none() && shared {
+                for &(p, held) in &states { if same_path(cx, p, place) { met = Some(held) } }
+            };
+            let base = if panic.is_none() && named {
+                place
+            } else if let Some(held) = met {
+                held
+            } else {
+                let whole = v.borrow.is_none() || shared && borrowed.is_none();
+                let ranged = if let Expr::Borrow(_, x) = cx.hir.get(s.source) {
+                    makes_range(cx, x)
+                } else {
+                    false
+                };
+                let held = if whole || ranged { s.source } else { reborrow(cx, m, place) };
+                lets.push(Stmt::Let(local, None, held));
+                let held = name(cx, local);
+                if shared && is_state(cx, place) { states.push((place, held)) };
+                held
+            };
+            sized.push(Sized { base, shape: v.shape });
+            let x = row(cx, Expr::Index(base, Index::At(at)));
+            row(cx, Expr::Borrow(m, x))
+        };
+        let temp = cx.names.fresh_part(Fresh::Item, n, k);
+        binds.push(Stmt::Let(temp, None, item));
+        let x = name(cx, temp);
+        opened.push(match cx.hir.pat_of(s.pattern) {
+            hir::Pat::Bind(b) => Stmt::Let(b, None, x),
+            _ => Stmt::LetPat(s.pattern, None, x, None),
+        })
+    };
+    let first = sized[0];
+    let at = first.base;
+    for k in 1..sized.len() {
+        let other = sized[k];
+        if let (Shape::Array(a), Shape::Array(b)) = (first.shape, other.shape) {
+            if a == b { continue }
+        };
+        let len = method(cx, other.base, "len", &[at; 0]);
+        if let Some(c) = panic {
+            let all = method(cx, first.base, "len", &[at; 0]);
+            let differ = row(cx, Expr::Binary(BinOp::Ne, len, all));
+            let halt = halt(cx, c, b"lockstep `for` sources differ in length");
+            let halt = Block { stmts: Span::none(), tail: Some(halt) };
+            lets.push(Stmt::Expr(row(cx, Expr::If(differ, halt, None))))
+        } else {
+            // An index of the other proves the first no longer; this, the other no longer.
+            let x = row(cx, Expr::Index(first.base, Index::Range(None, Some(len))));
+            lets.push(Stmt::Let(WILD, None, row(cx, Expr::Borrow(Mutability::Shared, x))))
+        }
+    };
+    binds.append(&mut opened);
+    let body = row(cx, Expr::Block(f.body));
+    let body = block(cx, &binds, Some(body));
+    let lo = number(cx, 0);
+    let hi = method(cx, first.base, "len", &[lo; 0]);
+    let l = hir::Count { label: f.label, var: i, lo, hi, inclusive: false, body };
+    lowered(cx, &lets, Expr::Count(l))
+}
+
+// The item of a counter from `lo`, `at` the loop's: `lo + at` in the type of `lo`, `at` alone from
+// `0`. One narrower than an index halts where the sum leaves its range: a signed one, whose start
+// may be negative, is added in `Int`.
+fn counter(
+    cx: &mut Cx,
+    lo: ExprId,
+    local: Name,
+    at: ExprId,
+    panic: Option<Cap>,
+    lets: &mut Buf<Stmt>,
+) -> ExprId with Alloc, Panic, Refuse {
+    let (zero, to) = match cx.hir.get(lo) {
+        Expr::Int(n, to) => (n == 0, to.map(|t| Ty::Fixed(t))),
+        _ => (false, Some(peek(cx, lo))),
+    };
+    let from = if zero {
+        None
+    } else {
+        lets.push(Stmt::Let(local, None, lo));
+        Some(name(cx, local))
+    };
+    let (to, signed) = match to {
+        Some(Ty::Fixed(IntTy::U64)) => {
+            let at = convert(cx, "u64", "from", at);
+            return add(cx, from, at)
+        },
+        Some(Ty::Fixed(IntTy::Usize)) => return add(cx, from, at),
+        Some(Ty::Fixed(t)) => (t.name(), t is IntTy::I8 | IntTy::I16 | IntTy::I32),
+        Some(Ty::Int) => ("Int", false),
+        _ => return add(cx, from, at),
+    };
+    let c = panic.expect("a counter that may halt has a `Panic`");
+    let Some(start) = from else { return narrowed(cx, to, to, at, c) };
+    if !signed {
+        let at = narrowed(cx, to, to, at, c);
+        return add(cx, from, at)
+    };
+    let at = narrowed(cx, "Int", to, at, c);
+    let start = convert(cx, "Int", "from", start);
+    let sum = add(cx, Some(start), at);
+    narrowed(cx, to, to, sum, c)
+}
+
+fn add(cx: &mut Cx, from: Option<ExprId>, at: ExprId) -> ExprId with Alloc, Panic {
+    let Some(from) = from else { return at };
+    row(cx, Expr::Binary(BinOp::Add, from, at))
+}
+
+// `to::op(x)`.
+fn convert(cx: &mut Cx, to: Str, op: Str, x: ExprId) -> ExprId with Alloc, Panic {
+    let segs = [cx.names.of(to.as_bytes()), cx.names.of(op.as_bytes())];
+    let callee = Path { segs: put(&mut cx.hir.names, &segs) };
+    let callee = row(cx, Expr::Path(callee));
+    let args = put(&mut cx.hir.expr_lists, &[x]);
+    row(cx, Expr::Call(hir::Call { callee, targs: None, caps: None, args }))
+}
+
+// `x` as a `by`, or a halt naming the counter's type.
+fn narrowed(cx: &mut Cx, by: Str, counter: Str, x: ExprId, c: Cap) -> ExprId with Alloc, Panic {
+    let text = String::from_fmt(f"lockstep `for` counter past the range of `{counter}`");
+    let past = halt(cx, c, text.as_bytes());
+    let x = convert(cx, by, "try_from", x);
+    row(cx, Expr::Coalesce(x, past))
+}
+
+// A panic with `text` by the capability `c`: no name of the program's can take it.
+fn halt(cx: &mut Cx, c: Cap, text: &[u8]) -> ExprId with Alloc, Panic {
+    let Cap::Name(c) = c else { Panic.panic("a `Panic` serves no region") };
+    let text = cx.names.of(text);
+    let text = cx.mk(Node::Str(text), STR);
+    let args = cx.list(&[text]);
+    let n = cx.mk(Node::Perform(c, PANIC_OP, args), NEVER);
+    row(cx, Expr::Lowered(n.0))
+}

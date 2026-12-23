@@ -1,0 +1,834 @@
+// Core W's built-in functions, by what they do. The elaborator resolves a name to its `Op` once
+// and the printer writes the name back; the backend lowers the `Op`. Each matches it whole, so a
+// built-in added here does not build until both say what it is.
+use std::cmp::{DeriveOrdinal, Ordinal};
+use ast::{Count};
+
+// Arithmetic: one that panics where its result does not fit, one the checker proved does not, one
+// that answers `None` and one that saturates.
+pub enum Arith: forget copy {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Shl,
+    Shr,
+    AddProved,
+    SubProved,
+    DivProved,
+    RemProved,
+    ShlProved,
+    ShrProved,
+    CheckedAdd,
+    CheckedSub,
+    CheckedMul,
+    CheckedDiv,
+    CheckedRem,
+    SaturatingAdd,
+    SaturatingSub,
+    SaturatingMul,
+}
+
+pub enum Bits: forget copy {
+    And,
+    Or,
+    Xor,
+    Not,
+    CountOnes,
+    LeadingZeros,
+    TrailingZeros,
+    SwapBytes,
+    RotateLeft,
+    RotateRight,
+    MulHigh,
+    CarrylessMul,
+}
+
+pub enum Convert: forget copy {
+    From,
+    TryFrom,
+    Wrap,
+    Sat,
+    Nearest,
+}
+
+pub enum Float: forget copy {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Neg,
+    Abs,
+    Sqrt,
+    Floor,
+    Ceil,
+    Trunc,
+    Round,
+    MulAdd,
+    Min,
+    Max,
+    IsNan,
+    ToBits,
+    FromBits,
+}
+
+// Of a byte view or a `Str`.
+pub enum View: forget copy {
+    Len,
+    At,
+    Set,
+    Get,
+    Put,
+    Slice,
+    SliceMut,
+    StrLen,
+    StrByte,
+    StrBytes,
+    PutStr,
+    PutBytes,
+    Copy,
+    AlignOffset,
+}
+
+pub enum Array: forget copy {
+    Repeat,
+    Get,
+    Replace,
+    Ref,
+    Mut,
+    View,
+    ViewMut,
+}
+
+// A load or store of an integer's or a vector's bytes at a position of a view.
+pub enum Word: forget copy {
+    LoadLe,
+    LoadBe,
+    StoreLe,
+    StoreBe,
+    StrLoadLe,
+    StrLoadBe,
+}
+
+pub enum Raw: forget copy {
+    AllocRaw,
+    ReallocRaw,
+    ResizeRaw,
+    FreeRaw,
+    DestroyRaw,
+    PtrOffset,
+    PtrRead,
+    PtrWrite,
+    PtrRef,
+    PtrMut,
+    PtrCopy,
+    PtrMove,
+    PtrSlice,
+    PtrSliceMut,
+    SlicePtr,
+    PtrNull,
+    PtrIsNull,
+    PtrAlignOffset,
+    BytesStorage,
+    MemPtr,
+    MemIntoPtr,
+    MemFromPtr,
+    LayoutOf,
+    LayoutArray,
+    LayoutNew,
+    SizeOf,
+    AlignOf,
+    CharFromU32,
+    PtrTag,
+    PtrTagOf,
+    PtrFromAddr,
+    AllocRef,
+    // `alloc_ref` of a value its owner never destroys.
+    LeakRef,
+}
+
+// Of a vector or a mask, with no counterpart on a number.
+pub enum Lanes: forget copy {
+    Splat,
+    Eq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Select,
+    Any,
+    All,
+    Bits,
+    Count,
+    First,
+    Lookup16,
+    FromArray,
+    ToArray,
+    Lane,
+    WithLane,
+    Load,
+    Store,
+    Bitcast,
+    Reverse,
+    Madd,
+    SaturatingMadd,
+}
+
+// How a vector's lanes become one.
+pub enum Fold: forget copy {
+    Add,
+    And,
+    Or,
+    Xor,
+    Min,
+    Max,
+}
+
+// The device ops `sys_run` takes.
+pub enum Device: forget copy {
+    Recv,
+    Send,
+    ReadAt,
+    WriteAt,
+    Openat,
+    Close,
+    Cwd,
+    Mkdirat,
+    Removeat,
+    Renameat,
+    Size,
+    List,
+    Sync,
+    Statat,
+    Fstat,
+    Readlinkat,
+    Symlinkat,
+    Now,
+    Accept,
+    Listen,
+    Poll,
+    Timeout,
+    Connect,
+    Preopen,
+    Getrandom,
+    Realtime,
+    Shutdown,
+    Sockname,
+}
+
+// Of an atomic cell.
+pub enum Cell: forget copy {
+    New,
+    IntoInner,
+    Load,
+    Store,
+    Swap,
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Max,
+    Min,
+    CompareExchange,
+    CompareExchangeWeak,
+}
+
+// Of a generational arena.
+pub enum Generational: forget copy {
+    New,
+    Get,
+    Set,
+    Free,
+    Live,
+}
+
+// Of a slot table of continuations.
+pub enum Slot: forget copy {
+    New,
+    Park,
+    Take,
+    TakeParked,
+    TakeJoinedParked,
+    PushReady,
+    Next,
+    Wake,
+    Parked,
+    JoinedParked,
+    Drop,
+    Done,
+    Label,
+    LabelAt,
+    Submit,
+    Reap,
+    ReapAt,
+    FailAt,
+    ShortAt,
+    BytesAt,
+    Enabled,
+    Inflight,
+    Cancel,
+    CancelAll,
+    Kill,
+    Killed,
+    Group,
+    GroupJoin,
+    GroupClose,
+    GroupCancel,
+    GroupCancelled,
+}
+
+// What runs a device op, and what the device does without one.
+pub enum Sys: forget copy {
+    // `sys_run[s](op_*(…))`, `sys_try[s](op_*(…))`, and `sys_run_in[s](t, op_*(…))`, which waits
+    // in a slot table.
+    Run,
+    Try,
+    RunIn,
+    ParkTimeout,
+    MapBytes,
+}
+
+// Of queues and tables of continuations, and of tasks.
+pub enum Tasks: forget copy {
+    Queue,
+    Push,
+    Pop,
+    Slots,
+    Task,
+    TaskIn,
+    DropEmpty,
+    Migrate,
+}
+
+// Of the simulated disk.
+pub enum Disk: forget copy {
+    Unsynced,
+    Settle,
+    Lose,
+}
+
+pub enum Op: forget copy {
+    Arith(Arith),
+    Bits(Bits),
+    Convert(Convert),
+    Float(Float),
+    View(View),
+    Array(Array),
+    Word(Word),
+    Raw(Raw),
+    Lanes(Lanes),
+    Reduce(Fold),
+    Device(Device),
+    Cell(Cell),
+    Gen(Generational),
+    Slot(Slot),
+    Tasks(Tasks),
+    Sys(Sys),
+    Disk(Disk),
+    // `arena[c]()`, `tracked_arena[c]()` and `pool[c]()`.
+    Arena,
+    Tracked,
+    Pool,
+    Replace,
+    Swap,
+    Unbox,
+    // `rc[c](v)`, `arc[c](v)`, and either's clone.
+    Counted(Count),
+    Clone(Count),
+    Unwrap,
+    Expect,
+    PanicBounds,
+    PanicDetail,
+    SelectUnpredictable,
+    // A bit, and a number below another, the runtime's script or its stream picks.
+    Coin,
+    Choice,
+    // A hint: nothing.
+    SpinLoop,
+    Mutex,
+    // Whether for the compiler alone.
+    Fence(Bool),
+    // Whether to write.
+    Prefetch(Bool),
+}
+
+impl Ordinal for Op = DeriveOrdinal;
+
+impl Op {
+    // What Core W writes it as.
+    pub fn name(self) -> Str {
+        match self {
+            Arith(a) => a.name(),
+            Bits(b) => b.name(),
+            Convert(c) => c.name(),
+            Float(f) => f.name(),
+            View(v) => v.name(),
+            Array(a) => a.name(),
+            Word(w) => w.name(),
+            Raw(r) => r.name(),
+            Lanes(l) => l.name(),
+            Reduce(f) => f.name(),
+            Device(d) => d.name(),
+            Cell(c) => c.name(),
+            Gen(g) => g.name(),
+            Slot(s) => s.name(),
+            Tasks(t) => t.name(),
+            Sys(s) => s.name(),
+            Disk(d) => d.name(),
+            Arena => "arena",
+            Tracked => "tracked_arena",
+            Pool => "pool",
+            Replace => "replace",
+            Swap => "swap",
+            Unbox => "unbox",
+            Counted(Count::Plain) => "rc",
+            Counted(Count::Atomic) => "arc",
+            Clone(Count::Plain) => "rc_clone",
+            Clone(Count::Atomic) => "arc_clone",
+            Unwrap => "unwrap",
+            Expect => "expect",
+            PanicBounds => "panic_bounds",
+            PanicDetail => "panic_detail",
+            SelectUnpredictable => "select_unpredictable",
+            Coin => "coin",
+            Choice => "choice",
+            SpinLoop => "spin_loop",
+            Mutex => "mutex",
+            Fence(false) => "fence",
+            Fence(true) => "compiler_fence",
+            Prefetch(false) => "prefetch",
+            Prefetch(true) => "prefetch_write",
+        }
+    }
+
+    // Whether every module calls it by name with no `use`: it is `std::prelude`'s.
+    pub fn in_prelude(self) -> Bool {
+        match self {
+            Raw(r) => r is Raw::SizeOf | Raw::AlignOf | Raw::AllocRef | Raw::LeakRef,
+            Cell(c) => c is Cell::New,
+            Tasks(t) => t is Tasks::Slots,
+            Word(_) | Gen(_) | Counted(_) | Clone(_) | Fence(_) | Prefetch(_) => true,
+            Arena | Tracked | Pool | Mutex | Replace | Swap | Unwrap | Expect => true,
+            PanicBounds | PanicDetail | SelectUnpredictable | Coin | Choice | SpinLoop => true,
+            _ => false,
+        }
+    }
+}
+
+impl Arith {
+    fn name(self) -> Str {
+        match self {
+            Add => "add",
+            Sub => "sub",
+            Mul => "mul",
+            Div => "div",
+            Rem => "rem",
+            Shl => "shl",
+            Shr => "shr",
+            AddProved => "add_proved",
+            SubProved => "sub_proved",
+            DivProved => "div_proved",
+            RemProved => "rem_proved",
+            ShlProved => "shl_proved",
+            ShrProved => "shr_proved",
+            CheckedAdd => "checked_add",
+            CheckedSub => "checked_sub",
+            CheckedMul => "checked_mul",
+            CheckedDiv => "checked_div",
+            CheckedRem => "checked_rem",
+            SaturatingAdd => "saturating_add",
+            SaturatingSub => "saturating_sub",
+            SaturatingMul => "saturating_mul",
+        }
+    }
+}
+
+impl Bits {
+    fn name(self) -> Str {
+        match self {
+            And => "bit_and",
+            Or => "bit_or",
+            Xor => "bit_xor",
+            Not => "bit_not",
+            CountOnes => "count_ones",
+            LeadingZeros => "leading_zeros",
+            TrailingZeros => "trailing_zeros",
+            SwapBytes => "swap_bytes",
+            RotateLeft => "rotate_left",
+            RotateRight => "rotate_right",
+            MulHigh => "mul_high",
+            CarrylessMul => "carryless_mul",
+        }
+    }
+}
+
+impl Convert {
+    fn name(self) -> Str {
+        match self {
+            From => "from",
+            TryFrom => "try_from",
+            Wrap => "wrap",
+            Sat => "sat",
+            Nearest => "nearest",
+        }
+    }
+}
+
+impl Float {
+    fn name(self) -> Str {
+        match self {
+            Add => "fadd",
+            Sub => "fsub",
+            Mul => "fmul",
+            Div => "fdiv",
+            Rem => "frem",
+            Neg => "fneg",
+            Abs => "fabs",
+            Sqrt => "fsqrt",
+            Floor => "ffloor",
+            Ceil => "fceil",
+            Trunc => "ftrunc",
+            Round => "fround",
+            MulAdd => "fmul_add",
+            Min => "fmin",
+            Max => "fmax",
+            IsNan => "fis_nan",
+            ToBits => "fto_bits",
+            FromBits => "ffrom_bits",
+        }
+    }
+}
+
+impl View {
+    fn name(self) -> Str {
+        match self {
+            Len => "bytes_len",
+            At => "byte_at",
+            Set => "byte_set",
+            Get => "byte_get",
+            Put => "byte_put",
+            Slice => "slice",
+            SliceMut => "slice_mut",
+            StrLen => "str_len",
+            StrByte => "str_byte",
+            StrBytes => "str_bytes",
+            PutStr => "put_str",
+            PutBytes => "put_bytes",
+            Copy => "copy_bytes",
+            AlignOffset => "bytes_align_offset",
+        }
+    }
+}
+
+impl Array {
+    fn name(self) -> Str {
+        match self {
+            Repeat => "array_repeat",
+            Get => "array_get",
+            Replace => "array_replace",
+            Ref => "array_ref",
+            Mut => "array_mut",
+            View => "array_view",
+            ViewMut => "array_view_mut",
+        }
+    }
+}
+
+impl Word {
+    fn name(self) -> Str {
+        match self {
+            LoadLe => "load_le",
+            LoadBe => "load_be",
+            StoreLe => "store_le",
+            StoreBe => "store_be",
+            StrLoadLe => "str_load_le",
+            StrLoadBe => "str_load_be",
+        }
+    }
+}
+
+impl Raw {
+    fn name(self) -> Str {
+        match self {
+            AllocRaw => "alloc_raw",
+            ReallocRaw => "realloc_raw",
+            ResizeRaw => "resize_raw",
+            FreeRaw => "free_raw",
+            DestroyRaw => "destroy_raw",
+            PtrOffset => "ptr_offset",
+            PtrRead => "ptr_read",
+            PtrWrite => "ptr_write",
+            PtrRef => "ptr_ref",
+            PtrMut => "ptr_mut",
+            PtrCopy => "ptr_copy",
+            PtrMove => "ptr_move",
+            PtrSlice => "ptr_slice",
+            PtrSliceMut => "ptr_slice_mut",
+            SlicePtr => "slice_ptr",
+            PtrNull => "ptr_null",
+            PtrIsNull => "ptr_is_null",
+            PtrAlignOffset => "ptr_align_offset",
+            BytesStorage => "bytes_storage",
+            MemPtr => "mem_ptr",
+            MemIntoPtr => "mem_into_ptr",
+            MemFromPtr => "mem_from_ptr",
+            LayoutOf => "layout_of",
+            LayoutArray => "layout_array",
+            LayoutNew => "layout_new",
+            SizeOf => "size_of",
+            AlignOf => "align_of",
+            CharFromU32 => "char_from_u32_unchecked",
+            PtrTag => "ptr_tag",
+            PtrTagOf => "ptr_tag_of",
+            PtrFromAddr => "ptr_from_addr",
+            AllocRef => "alloc_ref",
+            LeakRef => "leak_ref",
+        }
+    }
+}
+
+impl Lanes {
+    fn name(self) -> Str {
+        match self {
+            Splat => "simd_splat",
+            Eq => "simd_eq",
+            Lt => "simd_lt",
+            Le => "simd_le",
+            Gt => "simd_gt",
+            Ge => "simd_ge",
+            Select => "simd_select",
+            Any => "mask_any",
+            All => "mask_all",
+            Bits => "mask_bits",
+            Count => "mask_count",
+            First => "mask_first",
+            Lookup16 => "simd_lookup16",
+            FromArray => "simd_from_array",
+            ToArray => "simd_to_array",
+            Lane => "simd_lane",
+            WithLane => "simd_with_lane",
+            Load => "simd_load",
+            Store => "simd_store",
+            Bitcast => "simd_bitcast",
+            Reverse => "simd_reverse",
+            Madd => "simd_madd",
+            SaturatingMadd => "simd_saturating_madd",
+        }
+    }
+}
+
+impl Fold {
+    fn name(self) -> Str {
+        match self {
+            Add => "simd_reduce_add",
+            And => "simd_reduce_and",
+            Or => "simd_reduce_or",
+            Xor => "simd_reduce_xor",
+            Min => "simd_reduce_min",
+            Max => "simd_reduce_max",
+        }
+    }
+}
+
+impl Device {
+    fn name(self) -> Str {
+        match self {
+            Recv => "op_recv",
+            Send => "op_send",
+            ReadAt => "op_read_at",
+            WriteAt => "op_write_at",
+            Openat => "op_openat",
+            Close => "op_close",
+            Cwd => "op_cwd",
+            Mkdirat => "op_mkdirat",
+            Removeat => "op_removeat",
+            Renameat => "op_renameat",
+            Size => "op_size",
+            List => "op_list",
+            Sync => "op_sync",
+            Statat => "op_statat",
+            Fstat => "op_fstat",
+            Readlinkat => "op_readlinkat",
+            Symlinkat => "op_symlinkat",
+            Now => "op_now",
+            Accept => "op_accept",
+            Listen => "op_listen",
+            Poll => "op_poll",
+            Timeout => "op_timeout",
+            Connect => "op_connect",
+            Preopen => "op_preopen",
+            Getrandom => "op_getrandom",
+            Realtime => "op_realtime",
+            Shutdown => "op_shutdown",
+            Sockname => "op_sockname",
+        }
+    }
+}
+
+impl Cell {
+    fn name(self) -> Str {
+        match self {
+            New => "atomic",
+            IntoInner => "atomic_into_inner",
+            Load => "atomic_load",
+            Store => "atomic_store",
+            Swap => "atomic_swap",
+            Add => "fetch_add",
+            Sub => "fetch_sub",
+            And => "fetch_and",
+            Or => "fetch_or",
+            Xor => "fetch_xor",
+            Max => "fetch_max",
+            Min => "fetch_min",
+            CompareExchange => "compare_exchange",
+            CompareExchangeWeak => "compare_exchange_weak",
+        }
+    }
+}
+
+impl Generational {
+    fn name(self) -> Str {
+        match self {
+            New => "gen_new",
+            Get => "gen_get",
+            Set => "gen_set",
+            Free => "gen_free",
+            Live => "gen_live",
+        }
+    }
+}
+
+impl Slot {
+    fn name(self) -> Str {
+        match self {
+            New => "slot_new",
+            Park => "slot_park",
+            Take => "slot_take",
+            TakeParked => "slot_take_parked",
+            TakeJoinedParked => "slot_take_joined_parked",
+            PushReady => "slot_push_ready",
+            Next => "slot_next",
+            Wake => "slot_wake",
+            Parked => "slot_parked",
+            JoinedParked => "slot_joined_parked",
+            Drop => "slot_drop",
+            Done => "slot_done",
+            Label => "slot_label",
+            LabelAt => "slot_label_at",
+            Submit => "slot_submit",
+            Reap => "slot_reap",
+            ReapAt => "slot_reap_at",
+            FailAt => "slot_fail_at",
+            ShortAt => "slot_short_at",
+            BytesAt => "slot_bytes_at",
+            Enabled => "slot_enabled",
+            Inflight => "slot_inflight",
+            Cancel => "slot_cancel",
+            CancelAll => "slot_cancel_all",
+            Kill => "slot_kill",
+            Killed => "slot_killed",
+            Group => "slot_group",
+            GroupJoin => "slot_group_join",
+            GroupClose => "slot_group_close",
+            GroupCancel => "slot_group_cancel",
+            GroupCancelled => "slot_group_cancelled",
+        }
+    }
+}
+
+impl Sys {
+    fn name(self) -> Str {
+        match self {
+            Run => "sys_run",
+            Try => "sys_try",
+            RunIn => "sys_run_in",
+            ParkTimeout => "op_park_timeout",
+            MapBytes => "map_bytes",
+        }
+    }
+}
+
+impl Tasks {
+    fn name(self) -> Str {
+        match self {
+            Queue => "queue",
+            Push => "push",
+            Pop => "pop",
+            Slots => "slots",
+            Task => "task",
+            TaskIn => "task_in",
+            DropEmpty => "drop_empty",
+            Migrate => "migrate",
+        }
+    }
+}
+
+impl Disk {
+    fn name(self) -> Str {
+        match self {
+            Unsynced => "disk_unsynced",
+            Settle => "disk_settle",
+            Lose => "disk_lose",
+        }
+    }
+}
+
+// Hands every built-in to `f`.
+pub fn each(f: fn(Op)) {
+    comptime for v in variants::<Arith>() { f(Op::Arith([v] {})) };
+    comptime for v in variants::<Bits>() { f(Op::Bits([v] {})) };
+    comptime for v in variants::<Convert>() { f(Op::Convert([v] {})) };
+    comptime for v in variants::<Float>() { f(Op::Float([v] {})) };
+    comptime for v in variants::<View>() { f(Op::View([v] {})) };
+    comptime for v in variants::<Array>() { f(Op::Array([v] {})) };
+    comptime for v in variants::<Word>() { f(Op::Word([v] {})) };
+    comptime for v in variants::<Raw>() { f(Op::Raw([v] {})) };
+    comptime for v in variants::<Lanes>() { f(Op::Lanes([v] {})) };
+    comptime for v in variants::<Fold>() { f(Op::Reduce([v] {})) };
+    comptime for v in variants::<Device>() { f(Op::Device([v] {})) };
+    comptime for v in variants::<Cell>() { f(Op::Cell([v] {})) };
+    comptime for v in variants::<Generational>() { f(Op::Gen([v] {})) };
+    comptime for v in variants::<Slot>() { f(Op::Slot([v] {})) };
+    comptime for v in variants::<Tasks>() { f(Op::Tasks([v] {})) };
+    comptime for v in variants::<Sys>() { f(Op::Sys([v] {})) };
+    comptime for v in variants::<Disk>() { f(Op::Disk([v] {})) };
+    comptime for v in variants::<Count>() { f(Op::Counted([v] {})) };
+    comptime for v in variants::<Count>() { f(Op::Clone([v] {})) };
+    for b in &[false, true] {
+        f(Op::Fence(*b));
+        f(Op::Prefetch(*b))
+    };
+    for o in &ALONE { f(*o) }
+}
+
+const ALONE: [Op; 15] = [
+    Op::Arena,
+    Op::Tracked,
+    Op::Pool,
+    Op::Replace,
+    Op::Swap,
+    Op::Unbox,
+    Op::Unwrap,
+    Op::Expect,
+    Op::PanicBounds,
+    Op::PanicDetail,
+    Op::SelectUnpredictable,
+    Op::Coin,
+    Op::Choice,
+    Op::SpinLoop,
+    Op::Mutex,
+];
+
+// `each` leaves no family out.
+const _: Unit = whole();
+
+fn whole() with Panic {
+    let met = [false; 64];
+    each(|o| {
+        met[o.ordinal()] = true;
+    });
+    comptime for v in variants::<Op>() { if !met[v.index] { Panic.panic(v.name) } }
+}

@@ -1,12 +1,12 @@
 // The built-ins, by family; those of a family of one are here.
 use native::types::{TyId, Ty, INT, STR, BOOL, USIZE, NEVER};
 use native::index::{Index, ExprId, Call};
-use native::op::{Op};
+use builtin::{Op, Sys};
 use native::lower::{Cx};
 use native::arith::{arith, bits, convert, float};
 use native::bytes::{view, array, word};
 use native::raw::{raw};
-use native::lanes::{lanes};
+use native::lanes::{lanes, reduce};
 use native::device::{sys_run, sys_try};
 use native::counted::{counted, cloned};
 use native::atomic::{cell, mutex, ordering};
@@ -16,7 +16,7 @@ use native::expr::{Out, To, DEAD, expr, deliver, read_at};
 use native::value::{arg, type_arg, view_arg, given, store, unit, prelude_ty};
 use native::value::{is_variant, panic_with, panic_bounds, panic_detail, SOME};
 use native::mir::{Code, Val, Rep, Rt, Test, Inst as Do, past, first, second, select, test};
-use native::refuse::{Refuse};
+use refuse::{Refuse};
 
 // `op<τ̄>[c̄](ā)`.
 pub fn builtin(cx: &mut Cx, idx: &Index, o: Op, c: Call, want: Option<TyId>, to: To) -> Out with
@@ -26,7 +26,7 @@ pub fn builtin(cx: &mut Cx, idx: &Index, o: Op, c: Call, want: Option<TyId>, to:
     Refuse,
 {
     let r = match o {
-        Op::Arith(a, how) => return arith(cx, idx, a, how, c, want, to),
+        Op::Arith(a) => return arith(cx, idx, a, c, want, to),
         Op::Bits(b) => return bits(cx, idx, b, c, want, to),
         Op::Convert(k) => return convert(cx, idx, k, c, to),
         Op::Float(f) => return float(cx, idx, f, c, want, to),
@@ -35,8 +35,9 @@ pub fn builtin(cx: &mut Cx, idx: &Index, o: Op, c: Call, want: Option<TyId>, to:
         Op::Word(w) => return word(cx, idx, w, c, to),
         Op::Raw(r) => return raw(cx, idx, r, c, want, to),
         Op::Lanes(l) => return lanes(cx, idx, l, c, to),
-        Op::SysRun => return sys_run(cx, idx, c, to),
-        Op::SysTry => return sys_try(cx, idx, c, to),
+        Op::Reduce(f) => reduce(cx, idx, f, c, to),
+        Op::Sys(Sys::Run) => return sys_run(cx, idx, c, to),
+        Op::Sys(Sys::Try) => return sys_try(cx, idx, c, to),
         Op::SpinLoop => return unit(cx, idx, to),
         Op::Coin => {
             let r = reg();
@@ -63,10 +64,12 @@ pub fn builtin(cx: &mut Cx, idx: &Index, o: Op, c: Call, want: Option<TyId>, to:
         Op::Swap => swapped(cx, idx, c, to),
         Op::Unbox => unboxed(cx, idx, c, to),
         Op::Counted(k) => counted(cx, idx, k, c, want, to),
-        Op::Clone => cloned(cx, idx, c, to),
+        Op::Clone(_) => cloned(cx, idx, c, to),
         Op::Unwrap | Op::Expect => unwrapped(cx, idx, o, c, to),
         Op::PanicBounds | Op::PanicDetail => panics(cx, idx, o, c),
         Op::SelectUnpredictable => selected(cx, idx, c, want, to),
+        Op::Sys(Sys::RunIn | Sys::ParkTimeout | Sys::MapBytes) => cx.unlowered(idx, o),
+        Op::Gen(_) | Op::Slot(_) | Op::Tasks(_) | Op::Disk(_) | Op::Pool => cx.unlowered(idx, o),
     };
     r ?? DEAD
 }

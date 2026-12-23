@@ -1342,6 +1342,21 @@ fn room(b: &Buf<Int>) -> usize { r#copy(b) }
     );
 }
 
+/// `type_name<` starts the built-in's call, so a literal of a generic struct so named is raw,
+/// where the literal of a plain one is not.
+#[test]
+fn a_generic_literal_named_as_a_built_in_is_raw() {
+    let src = "struct r#type_name<T>: forget { x: T }
+fn main() -> Int {
+    let a = r#type_name<Int> { x: 1 };
+    a.x
+}
+";
+    let printed = roundtrip(&Analysis::new("raw.w", src)).unwrap_or_else(|e| panic!("{e}"));
+    let line = "let a = r#type_name<Int> { x: 1 };";
+    assert!(printed.contains(line), "`{line}` not in:\n{printed}");
+}
+
 /// Each `dyn[c]` box is one nesting level (syntax.md "Lexical"): the parser once read the boxed
 /// operand outside the bound, so a long enough chain of boxes overflowed the stack where any
 /// other chain is `nesting too deep`. Half the bound in boxes stays under it and meets the

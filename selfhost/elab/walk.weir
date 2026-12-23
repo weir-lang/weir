@@ -1,0 +1,275 @@
+// The parts of a node of the core, for a pass that looks for something under one.
+use std::buf::{Buf};
+use elab::core::{Arm, BlockId, Core, Guard, Init, Moved, NewInit, Node, NodeId, Pat, Stmt};
+use elab::name::{Name};
+use table::{Span, put, rows};
+
+pub enum Part: forget copy {
+    Node(NodeId),
+    Block(BlockId),
+}
+
+// Where a pass is among the parts of one: it holds no borrow of the core, so the pass may change
+// what it has been given while it goes on to the next.
+pub struct Parts: copy {
+    of: Part,
+    next: usize,
+}
+
+// The parts of `p` from the first, as written, a closure's body before its guards.
+pub fn under(p: Part) -> Parts {
+    Parts { of: p, next: 0 }
+}
+
+impl Parts {
+    pub fn next(&mut self, c: &Core) -> Option<Part> with Panic {
+        let i = self.next;
+        self.next += 1;
+        match self.of {
+            Part::Node(n) => of_node(c, c.get(n), i),
+            Part::Block(b) => {
+                let b = c.block_of(b);
+                match rows(&c.stmts, b.stmts).get(i) {
+                    Some(Stmt::Let(_, _, n) | Stmt::Expr(n)) => Some(Part::Node(*n)),
+                    None => then(i, b.stmts.count(), Part::Node(b.tail?)),
+                }
+            },
+        }
+    }
+}
+
+// Part `i` of `n`.
+fn of_node(c: &Core, n: Node, i: usize) -> Option<Part> with Panic {
+    match n {
+        Node::Unit | Node::Bool(_) | Node::Int(_, _) | Node::Float(_, _) | Node::Char(_) => None,
+        Node::Str(_)
+        | Node::ByteStr(_)
+        | Node::Var(_)
+        | Node::Variant(_, _)
+        | Node::Const(_) => None,
+        Node::Discard(_) | Node::Forget(_) | Node::Destroy(_, _) | Node::Cancel(_) => None,
+        Node::Continue(_) | Node::Uninit | Node::Reflect(_) | Node::VariantLit(_) => None,
+        Node::Waits(_) => None,
+        Node::Struct(_, _, fs) => field(c, fs, i),
+        Node::New(w) => match w.init {
+            NewInit::Struct(_, fs) => field(c, fs, i),
+            NewInit::Variant(_, _, es) => item(c, es?, i),
+            NewInit::Value(x) => then(i, 0, Part::Node(x)),
+        },
+        Node::Array(es) | Node::Perform(_, _, es) => item(c, es, i),
+        Node::Call(k) => item(c, k.args, i),
+        Node::Field(x, _) | Node::Borrow(_, x) | Node::Deref(x, _) | Node::Event(x) => {
+            then(i, 0, Part::Node(x))
+        },
+        Node::ReflectField(x, _) | Node::Resume(_, x) | Node::Abort(x) | Node::Dyn(_, _, _, x) => {
+            then(i, 0, Part::Node(x))
+        },
+        Node::Assign(a, b) | Node::Binary(_, a, b) => [Part::Node(a), Part::Node(b)].get(
+            i,
+        ).copied(),
+        Node::If(x, a, b) => [Part::Node(x), Part::Block(a), Part::Block(b)].get(i).copied(),
+        Node::With(w) if i < w.args.count() => item(c, w.args, i),
+        Node::With(w) => then(i, w.args.count(), Part::Block(w.body)),
+        Node::WithCanon(w) => then(i, 0, Part::Block(w.body)),
+        Node::Activate(_, b) | Node::Loop(_, b) | Node::Block(b) | Node::Shield(b) => {
+            then(i, 0, Part::Block(b))
+        },
+        Node::Within(_, b)
+        | Node::Unsafe(b)
+        | Node::FieldLoop(_, _, b)
+        | Node::ReflectLit(_, _, b) => { then(i, 0, Part::Block(b)) },
+        Node::For(l) => [Part::Node(l.lo), Part::Node(l.hi), Part::Block(l.body)].get(i).copied(),
+        Node::OnAbort(x, g) => match (i, g) {
+            (0, _) => Some(Part::Node(x)),
+            (1, Guard::Block(b)) => Some(Part::Block(b)),
+            _ => None,
+        },
+        Node::Closure(k) => {
+            if i == 0 { return Some(Part::Block(k.body)) };
+            let left = i;
+            for m in rows(&c.moves, k.moves) {
+                let Some(Guard::Block(b)) = m.guard else { continue };
+                left -= 1;
+                if left == 0 { return Some(Part::Block(b)) }
+            };
+            None
+        },
+        Node::Par(p) => [Part::Node(p.n), Part::Block(p.body)].get(i).copied(),
+        Node::Match(_, x, arms) => {
+            if i == 0 { return Some(Part::Node(x)) };
+            Some(Part::Node(rows(&c.arms, arms).get(i - 1)?.body))
+        },
+        Node::Return(x, _) | Node::Break(_, x) => then(i, 0, Part::Node(x?)),
+        Node::VariantMatch(m) => match i {
+            0 => Some(Part::Node(m.on)),
+            1 => Some(Part::Node(m.then)),
+            _ => then(i, 2, Part::Node(m.otherwise?)),
+        },
+    }
+}
+
+// `p`, which is part `at`, when that is the one asked for.
+fn then(i: usize, at: usize, p: Part) -> Option<Part> {
+    if i == at { Some(p) } else { None }
+}
+
+fn item(c: &Core, es: Span<NodeId>, i: usize) -> Option<Part> with Panic {
+    Some(Part::Node(*rows(&c.lists, es).get(i)?))
+}
+
+fn field(c: &Core, fs: Span<Init>, i: usize) -> Option<Part> with Panic {
+    Some(Part::Node(rows(&c.inits, fs).get(i)?.value))
+}
+
+// A copy of block `b` and all under it, for an item that is made from another's body.
+pub fn copy_block(c: &mut Core, b: BlockId) -> BlockId with Alloc, Panic {
+    let was = c.block_of(b);
+    let out: Buf<Stmt> = Buf::new();
+    for i in 0..was.stmts.count() {
+        out.push(match c.stmt(was.stmts, i) {
+            Stmt::Let(x, how, n) => Stmt::Let(x, how, copy(c, n)),
+            Stmt::Expr(n) => Stmt::Expr(copy(c, n)),
+        })
+    };
+    let tail = if let Some(n) = was.tail { Some(copy(c, n)) } else { None };
+    let ss = put(&mut c.stmts, &out);
+    c.block(ss, tail)
+}
+
+fn copies(c: &mut Core, ns: Span<NodeId>) -> Span<NodeId> with Alloc, Panic {
+    let out: Buf<NodeId> = Buf::new();
+    for i in 0..ns.count() { out.push(copy(c, c.nth(ns, i))) };
+    put(&mut c.lists, &out)
+}
+
+fn inits(c: &mut Core, fs: Span<Init>) -> Span<Init> with Alloc, Panic {
+    let out: Buf<Init> = Buf::new();
+    for i in 0..fs.count() {
+        let f = rows(&c.inits, fs)[i];
+        out.push(Init { name: f.name, value: copy(c, f.value) })
+    };
+    put(&mut c.inits, &out)
+}
+
+fn guard(c: &mut Core, g: Guard) -> Guard with Alloc, Panic {
+    if let Guard::Block(b) = g { Guard::Block(copy_block(c, b)) } else { g }
+}
+
+fn copy(c: &mut Core, n: NodeId) -> NodeId with Alloc, Panic {
+    let form = match c.get(n) {
+        Node::Struct(d, ts, fs) => Node::Struct(d, ts, inits(c, fs)),
+        Node::New(w) => {
+            w.init = match w.init {
+                NewInit::Struct(d, fs) => NewInit::Struct(d, inits(c, fs)),
+                NewInit::Variant(d, i, Some(es)) => NewInit::Variant(d, i, Some(copies(c, es))),
+                NewInit::Variant(d, i, None) => NewInit::Variant(d, i, None),
+                NewInit::Value(x) => NewInit::Value(copy(c, x)),
+            };
+            Node::New(w)
+        },
+        Node::Array(es) => Node::Array(copies(c, es)),
+        Node::Perform(k, o, es) => Node::Perform(k, o, copies(c, es)),
+        Node::Call(k) => {
+            k.args = copies(c, k.args);
+            Node::Call(k)
+        },
+        Node::Field(x, f) => Node::Field(copy(c, x), f),
+        Node::Borrow(m, x) => Node::Borrow(m, copy(c, x)),
+        Node::Deref(x, cs) => Node::Deref(copy(c, x), cs),
+        Node::Event(x) => Node::Event(copy(c, x)),
+        Node::ReflectField(x, f) => Node::ReflectField(copy(c, x), f),
+        Node::Resume(k, x) => Node::Resume(k, copy(c, x)),
+        Node::Abort(x) => Node::Abort(copy(c, x)),
+        Node::Dyn(k, m, h, x) => Node::Dyn(k, m, h, copy(c, x)),
+        Node::Assign(a, b) => {
+            let a = copy(c, a);
+            Node::Assign(a, copy(c, b))
+        },
+        Node::Binary(o, a, b) => {
+            let a = copy(c, a);
+            Node::Binary(o, a, copy(c, b))
+        },
+        Node::If(x, a, b) => {
+            let x = copy(c, x);
+            let a = copy_block(c, a);
+            Node::If(x, a, copy_block(c, b))
+        },
+        Node::With(w) => {
+            w.args = copies(c, w.args);
+            w.body = copy_block(c, w.body);
+            Node::With(w)
+        },
+        Node::WithCanon(w) => {
+            w.body = copy_block(c, w.body);
+            Node::WithCanon(w)
+        },
+        Node::Activate(r, b) => Node::Activate(r, copy_block(c, b)),
+        Node::Loop(l, b) => Node::Loop(l, copy_block(c, b)),
+        Node::Block(b) => Node::Block(copy_block(c, b)),
+        Node::Shield(b) => Node::Shield(copy_block(c, b)),
+        Node::Within(l, b) => Node::Within(l, copy_block(c, b)),
+        Node::Unsafe(b) => Node::Unsafe(copy_block(c, b)),
+        Node::FieldLoop(x, d, b) => Node::FieldLoop(x, d, copy_block(c, b)),
+        Node::ReflectLit(d, f, b) => Node::ReflectLit(d, f, copy_block(c, b)),
+        Node::For(l) => {
+            l.lo = copy(c, l.lo);
+            l.hi = copy(c, l.hi);
+            l.body = copy_block(c, l.body);
+            Node::For(l)
+        },
+        Node::OnAbort(x, g) => {
+            let x = copy(c, x);
+            Node::OnAbort(x, guard(c, g))
+        },
+        Node::Closure(k) => {
+            k.body = copy_block(c, k.body);
+            let ms: Buf<Moved> = Buf::new();
+            for i in 0..k.moves.count() {
+                let m = rows(&c.moves, k.moves)[i];
+                if let Some(g) = m.guard { m.guard = Some(guard(c, g)) };
+                ms.push(m)
+            };
+            k.moves = put(&mut c.moves, &ms);
+            Node::Closure(k)
+        },
+        Node::Par(p) => {
+            p.n = copy(c, p.n);
+            p.body = copy_block(c, p.body);
+            Node::Par(p)
+        },
+        Node::Match(m, x, arms) => {
+            let x = copy(c, x);
+            let out: Buf<Arm> = Buf::new();
+            for i in 0..arms.count() {
+                let a = rows(&c.arms, arms)[i];
+                a.body = copy(c, a.body);
+                // The pass over ends renames binders, so each copy has its own.
+                let ps: Buf<Pat> = Buf::new();
+                for j in 0..a.pats.count() {
+                    let p = rows(&c.pats, a.pats)[j];
+                    let names: Buf<Name> = Buf::from_slice(rows(&c.names, p.binders));
+                    p.binders = put(&mut c.names, &names);
+                    ps.push(p)
+                };
+                a.pats = put(&mut c.pats, &ps);
+                out.push(a)
+            };
+            Node::Match(m, x, put(&mut c.arms, &out))
+        },
+        Node::Return(x, e) => Node::Return(
+            if let Some(x) = x { Some(copy(c, x)) } else { None },
+            e,
+        ),
+        Node::Break(l, x) => Node::Break(l, if let Some(x) = x { Some(copy(c, x)) } else { None }),
+        Node::VariantMatch(m) => {
+            m.on = copy(c, m.on);
+            m.then = copy(c, m.then);
+            if let Some(x) = m.otherwise { m.otherwise = Some(copy(c, x)) };
+            Node::VariantMatch(m)
+        },
+        form => form,
+    };
+    let to = c.mk(form, c.ty(n));
+    if c.reads_again(n) { c.mark_again(to) };
+    to
+}

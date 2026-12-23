@@ -1,0 +1,170 @@
+// Conditionals, loops and exits (docs/surface.md §5).
+use std::buf::{Buf};
+use elab::call::{weaken};
+use elab::core::{Node, NodeId};
+use elab::cx::{Cx, Loop};
+use elab::hir;
+use elab::hir::{ExprId};
+use elab::lower::{as_block, block, block_here, expr, scoped};
+use elab::name::{Name};
+use elab::op::{operands};
+use elab::types::{BOOL, NEVER, Ty, TyId, UNIT};
+use refuse::{Refuse};
+use table::{Span};
+
+// The type two branches join to: a `!` one joins to anything.
+pub fn join(cx: &mut Cx, a: Option<TyId>, b: TyId) -> TyId with Alloc, Panic {
+    let Some(a) = a else { return b };
+    if cx.form_of(a) is Ty::Never { return b };
+    if cx.form_of(b) is Ty::Never { return a };
+    cx.unify(a, b);
+    a
+}
+
+// Owners moved in one branch stay moved after both, and are not in the other.
+pub fn branch(cx: &mut Cx, from: usize, gone: &mut Buf<Name>) with Alloc, Free, Panic {
+    gone.extend_from_slice(&cx.here.moved[from..]);
+    cx.here.moved.truncate(from)
+}
+
+pub fn if_(
+    cx: &mut Cx,
+    c: ExprId,
+    t: hir::Block,
+    f: Option<ExprId>,
+    want: Option<TyId>,
+) -> NodeId with Alloc, Panic, Refuse {
+    let c = expr(cx, c, Some(BOOL));
+    chosen(cx, c, t, f, want)
+}
+
+// The `if` on `c`, its condition lowered.
+fn chosen(
+    cx: &mut Cx,
+    c: NodeId,
+    t: hir::Block,
+    f: Option<ExprId>,
+    want: Option<TyId>,
+) -> NodeId with Alloc, Panic, Refuse {
+    cx.unify(BOOL, cx.ty(c));
+    let from = cx.here.moved.len();
+    let gone: Buf<Name> = Buf::new();
+    let Some(f) = f else {
+        let (t, _) = block(cx, t, Some(UNIT));
+        branch(cx, from, &mut gone);
+        let u = cx.mk(Node::Unit, UNIT);
+        let f = cx.block_from(cx.here.stmts.len(), Some(u));
+        cx.here.moved.extend_from_slice(&gone);
+        let n = cx.mk(Node::If(c, t, f), UNIT);
+        return cx.expect(want, n)
+    };
+    let w = want ?? cx.fresh_ty();
+    let (t, a) = block(cx, t, Some(w));
+    branch(cx, from, &mut gone);
+    let (f, b) = if let hir::Expr::If(c, t, f) = cx.hir.get(f) {
+        // It runs only where the conditions before it failed, so its temporaries are its own.
+        let c = scoped(cx, c, Some(BOOL));
+        let n = chosen(cx, c, t, f, Some(w));
+        let ty = cx.ty(n);
+        (cx.block_from(cx.here.stmts.len(), Some(n)), ty)
+    } else {
+        as_block(cx, f, Some(w))
+    };
+    cx.here.moved.extend_from_slice(&gone);
+    let ty = join(cx, Some(a), b);
+    let n = cx.mk(Node::If(c, t, f), ty);
+    cx.expect(want, n)
+}
+
+pub fn loop_(cx: &mut Cx, label: Option<Name>, b: hir::Block, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let ty = cx.wanted(want);
+    cx.here.loops.push(Loop { label, ty, broken: false });
+    let (b, _) = block(cx, b, None);
+    let l = cx.here.loops.pop().expect("the loop is open");
+    // One nothing leaves never ends; what a `break` answers may not be known yet.
+    let ty = if cx.form_of(ty) is Ty::Var(_) && !l.broken { NEVER } else { ty };
+    cx.mk(Node::Loop(label, b), ty)
+}
+
+// `while c { b }`: `loop { if c { b } else { break } }`.
+pub fn while_(cx: &mut Cx, label: Option<Name>, c: ExprId, b: hir::Block) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    cx.here.loops.push(Loop { label, ty: UNIT, broken: false });
+    let c = scoped(cx, c, Some(BOOL));
+    cx.unify(BOOL, cx.ty(c));
+    let (b, _) = block(cx, b, Some(UNIT));
+    cx.here.loops.pop();
+    let out = cx.mk(Node::Break(None, None), NEVER);
+    let at = cx.here.stmts.len();
+    let out = cx.block_from(at, Some(out));
+    let step = cx.mk(Node::If(c, b, out), UNIT);
+    let b = cx.block_from(at, Some(step));
+    cx.mk(Node::Loop(label, b), UNIT)
+}
+
+// `while let`: a `loop` of the `match` `m`, whose temporaries are each round's.
+pub fn while_let(cx: &mut Cx, label: Option<Name>, m: ExprId) -> NodeId with Alloc, Panic, Refuse {
+    cx.here.loops.push(Loop { label, ty: UNIT, broken: false });
+    let from = cx.here.stmts.len();
+    let s = cx.begin();
+    let step = expr(cx, m, Some(UNIT));
+    cx.end(s);
+    cx.here.loops.pop();
+    let b = cx.block_from(from, Some(step));
+    cx.mk(Node::Loop(label, b), UNIT)
+}
+
+// `for i in lo..hi`: Core W's counted loop.
+pub fn count(cx: &mut Cx, c: hir::Count) -> NodeId with Alloc, Panic, Refuse {
+    let (lo, hi, ty) = operands(cx, c.lo, c.hi, None);
+    cx.here.loops.push(Loop { label: c.label, ty: UNIT, broken: false });
+    let depth = cx.open();
+    let var = cx.bind(c.var, ty);
+    let (body, _) = block_here(cx, c.body, Some(UNIT), false);
+    cx.close(depth);
+    cx.here.loops.pop();
+    let l = elab::core::Loop { label: c.label, var, lo, hi, inclusive: c.inclusive, body };
+    cx.mk(Node::For(l), UNIT)
+}
+
+// What a `return` or a `break` answers, as its target's type takes it.
+pub fn exit(cx: &mut Cx, v: Option<ExprId>, to: TyId) -> Option<NodeId> with Alloc, Panic, Refuse {
+    let Some(v) = v else {
+        cx.unify(to, UNIT);
+        return None
+    };
+    let before = cx.before();
+    let n = expr(cx, v, Some(to));
+    let n = weaken(cx, to, Span::none(), before, n);
+    cx.unify(to, cx.ty(n));
+    Some(n)
+}
+
+pub fn return_(cx: &mut Cx, v: Option<ExprId>) -> NodeId with Alloc, Panic, Refuse {
+    let n = exit(cx, v, cx.here.ret);
+    cx.mk(Node::Return(n, false), NEVER)
+}
+
+pub fn break_(cx: &mut Cx, label: Option<Name>, v: Option<ExprId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let i = cx.here.loops.len();
+    let to = loop {
+        i -= 1;
+        let l = cx.here.loops[i];
+        if label.is_none() || l.label == label { break l.ty }
+    };
+    let n = exit(cx, v, to);
+    let ends = if let Some(n) = n { cx.form(n) is Ty::Never } else { false };
+    if !ends { cx.here.loops[i].broken = true };
+    cx.mk(Node::Break(label, n), NEVER)
+}

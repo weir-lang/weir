@@ -5,7 +5,7 @@
 use token::{FloatTy};
 use native::types::{TyId, Ty, BOOL, U32, U64};
 use native::index::{Index, Call};
-use native::op::{Arith, Overflow, Bits, Convert, Float};
+use builtin::{Bits, Convert, Float, Op};
 use native::lower::{Cx, Bound};
 use native::layout::{int_bits};
 use native::expr::{Out, To, DEAD, deliver, operands};
@@ -13,7 +13,54 @@ use native::value::{arg, arg_id, type_arg, panic_of, trap_if, if_some, some};
 use native::mir::{Code, Val, Rep, Bin, Un, Test, Cast, Trap, Inst as Do, bin, un, test, cast};
 use native::mir::{select, mul_add};
 use native::types::{NEVER};
-use native::refuse::{Refuse};
+use refuse::{Refuse};
+
+enum Arith: forget copy {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Shl,
+    Shr,
+}
+
+// What arithmetic does where its result does not fit.
+enum Overflow: forget copy {
+    // Performs `panic` on its `Panic`.
+    Panics,
+    // The checker proved it does not happen.
+    Proved,
+    Saturates,
+    // `None`.
+    Checked,
+}
+
+fn parts(o: builtin::Arith) -> (Arith, Overflow) {
+    match o {
+        Add => (Arith::Add, Overflow::Panics),
+        Sub => (Arith::Sub, Overflow::Panics),
+        Mul => (Arith::Mul, Overflow::Panics),
+        Div => (Arith::Div, Overflow::Panics),
+        Rem => (Arith::Rem, Overflow::Panics),
+        Shl => (Arith::Shl, Overflow::Panics),
+        Shr => (Arith::Shr, Overflow::Panics),
+        AddProved => (Arith::Add, Overflow::Proved),
+        SubProved => (Arith::Sub, Overflow::Proved),
+        DivProved => (Arith::Div, Overflow::Proved),
+        RemProved => (Arith::Rem, Overflow::Proved),
+        ShlProved => (Arith::Shl, Overflow::Proved),
+        ShrProved => (Arith::Shr, Overflow::Proved),
+        CheckedAdd => (Arith::Add, Overflow::Checked),
+        CheckedSub => (Arith::Sub, Overflow::Checked),
+        CheckedMul => (Arith::Mul, Overflow::Checked),
+        CheckedDiv => (Arith::Div, Overflow::Checked),
+        CheckedRem => (Arith::Rem, Overflow::Checked),
+        SaturatingAdd => (Arith::Add, Overflow::Saturates),
+        SaturatingSub => (Arith::Sub, Overflow::Saturates),
+        SaturatingMul => (Arith::Mul, Overflow::Saturates),
+    }
+}
 
 // An integer type's width and sign.
 struct Whole: forget copy {
@@ -79,10 +126,7 @@ fn lanes(cx: &Cx, idx: &Index, t: TyId) -> Whole with Alloc, Panic, Refuse {
 }
 
 fn is_vector(cx: &Cx, t: TyId) -> Bool with Panic {
-    match cx.types.get(t) {
-        Ty::Simd(_, _) => true,
-        _ => false,
-    }
+    cx.types.get(t) is Ty::Simd(_, _)
 }
 
 // The type a built-in answering `Option<T>` is wanted at.
@@ -128,12 +172,12 @@ fn shifted(cx: &mut Cx, idx: &Index, c: Call, want: Option<TyId>) -> Option<(TyI
 pub fn arith(
     cx: &mut Cx,
     idx: &Index,
-    o: Arith,
-    how: Overflow,
+    o: builtin::Arith,
     c: Call,
     want: Option<TyId>,
     to: To,
 ) -> Out with Alloc, Panic, Code, Refuse {
+    let (o, how) = parts(o);
     match o {
         Arith::Shl | Arith::Shr => return shift(cx, idx, o, how, c, want, to),
         Arith::Add | Arith::Sub | Arith::Mul | Arith::Div | Arith::Rem => (),
@@ -292,6 +336,7 @@ pub fn bits(cx: &mut Cx, idx: &Index, o: Bits, c: Call, want: Option<TyId>, to: 
         | Bits::RotateLeft
         | Bits::RotateRight
         | Bits::MulHigh => None,
+        Bits::CarrylessMul => cx.unlowered(idx, Op::Bits(o)),
     };
     if let Some(u) = one {
         let x = arg(cx, idx, c, 0, want) ?? return DEAD;
@@ -303,11 +348,7 @@ pub fn bits(cx: &mut Cx, idx: &Index, o: Bits, c: Call, want: Option<TyId>, to: 
         };
         return deliver(cx, idx, x.ty, v, to)
     };
-    let turns = match o {
-        Bits::RotateLeft | Bits::RotateRight => true,
-        _ => false,
-    };
-    let (t, a, b) = if turns {
+    let (t, a, b) = if o is Bits::RotateLeft | Bits::RotateRight {
         shifted(cx, idx, c, want) ?? return DEAD
     } else {
         pair_of(cx, idx, c, want) ?? return DEAD
@@ -404,19 +445,12 @@ pub fn convert(cx: &mut Cx, idx: &Index, o: Convert, c: Call, to: To) -> Out wit
     let (from, into) = (type_arg(cx, idx, c, 0), type_arg(cx, idx, c, 1));
     let (s, d) = (num(cx, idx, from), num(cx, idx, into));
     let v = (arg(cx, idx, c, 0, Some(from)) ?? return DEAD).val;
-    let checked = match o {
-        Convert::TryFrom => true,
-        Convert::From | Convert::Wrap | Convert::Sat | Convert::Nearest => false,
-    };
-    if checked {
+    if o is Convert::TryFrom {
         let (ok, v) = exactly(v, s, d);
         let r = if_some(cx, idx, into, ok, to);
         return some(cx, idx, r, v)
     };
-    let clamps = match o {
-        Convert::Sat => true,
-        _ => false,
-    };
+    let clamps = o is Convert::Sat;
     let v = match (s, d) {
         (Num::Whole(s), Num::Whole(d)) => if clamps { saturate(v, s, d) } else { resize(v, s, d) },
         (Num::Whole(s), Num::Real(f)) => to_real(v, s, f),

@@ -1,0 +1,213 @@
+// `comptime` forms (docs/surface.md §10): a loop over a type's variants or fields, the literals
+// built and the variants matched by its binders, and what a binder answers. A field's binder also
+// names its field's type while it is in scope.
+use ast::{Mutability};
+use elab::core::{BlockId, Domain as CoreDomain, Node, NodeId, Query, VariantMatch};
+use elab::cx::{Cx, Loop, Reflected};
+use elab::hir;
+use elab::hir::{Arm, Domain, Expr, ExprId, Init, Match, Pat};
+use elab::lower::{block_here, expr, scoped, written};
+use elab::name::{NAME, Name};
+use elab::place;
+use elab::place::{Use, one_deref};
+use elab::types::{EffectId, STR, Ty, TyId, UNIT, USIZE};
+use refuse::{Refuse};
+use table::{List, Span, rows};
+
+// What a loop or a literal ranges over.
+struct Ranged: forget copy {
+    domain: CoreDomain,
+    traits: Option<List<EffectId>>,
+    of: TyId,
+}
+
+fn ranged(cx: &mut Cx, d: Domain) -> Ranged with Alloc, Panic, Refuse {
+    match d {
+        Domain::Variants(t) => {
+            let of = written(cx, t);
+            Ranged { domain: CoreDomain::Variants(of), traits: traits(cx, of), of }
+        },
+        Domain::Fields(t) => {
+            let of = written(cx, t);
+            Ranged { domain: CoreDomain::Fields(of), traits: traits(cx, of), of }
+        },
+        Domain::Of(v) => {
+            let b = binder(cx, v).expect("a variant's binder is in scope");
+            Ranged { domain: CoreDomain::Of(v), traits: b.traits, of: b.of }
+        },
+    }
+}
+
+// The innermost binder `n`, unless a local hides it.
+pub fn binder(cx: &Cx, n: Name) -> Option<Reflected> {
+    if cx.local(n).is_some() { return None };
+    cx.here.reflected.iter().rev().find(|b| b.name == n).copied()
+}
+
+// The traits the types of `t`'s fields have canonical impls of: those its `reflect` bound names
+// for a type parameter, any for a concrete type.
+fn traits(cx: &Cx, t: TyId) -> Option<List<EffectId>> with Panic {
+    let Ty::Param(n) = cx.form_of(t) else { return None };
+    for p in rows(&cx.prog.tparams, cx.here.tparams) {
+        if p.name == n { if let Some(r) = p.reflect { return Some(r.traits) } }
+    };
+    Some(List(0))
+}
+
+// `comptime for v in d { … }`.
+pub fn field_loop(cx: &mut Cx, f: hir::FieldLoop) -> NodeId with Alloc, Panic, Refuse {
+    let r = ranged(cx, f.domain);
+    let field = !(f.domain is Domain::Variants(_));
+    let d = cx.open();
+    cx.here.reflected.push(Reflected { name: f.var, field, traits: r.traits, of: r.of });
+    cx.here.loops.push(Loop { label: None, ty: UNIT, broken: false });
+    let (b, ty) = block_here(cx, f.body, Some(UNIT), false);
+    cx.unify(UNIT, ty);
+    cx.here.loops.pop();
+    cx.here.reflected.pop();
+    cx.close(d);
+    cx.mk(Node::FieldLoop(f.var, r.domain, b), UNIT)
+}
+
+// `b.name` and `b.index`, `b` a binder.
+pub fn query(cx: &mut Cx, b: ExprId, f: Name, want: Option<TyId>) -> Option<NodeId> with
+    Alloc,
+    Panic,
+{
+    let Expr::Name(n) = cx.hir.get(b) else { return None };
+    binder(cx, n)?;
+    let node = if f == NAME {
+        cx.mk(Node::Reflect(Query::Name(n)), STR)
+    } else {
+        cx.mk(Node::Reflect(Query::Index(n)), USIZE)
+    };
+    Some(cx.expect(want, node))
+}
+
+// `x.[f]`.
+pub fn field(cx: &mut Cx, x: ExprId, f: Name, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let n = place::place(cx, x, Use::Read, None);
+    let ty = cx.types.of(Ty::Param(f));
+    let n = cx.mk(Node::ReflectField(n, f), ty);
+    cx.expect(want, n)
+}
+
+// `T { [f]: e }`, `[v] { [f]: e }`, and `[v] {}` of a variant without fields.
+pub fn literal(cx: &mut Cx, d: Domain, i: Option<Init>, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let r = ranged(cx, d);
+    let Some(i) = i else {
+        let CoreDomain::Of(v) = r.domain else {
+            cx.later("a struct's reflected literal without fields")
+        };
+        let n = cx.mk(Node::VariantLit(v), r.of);
+        return cx.expect(want, n)
+    };
+    let d = cx.open();
+    cx.here.reflected.push(Reflected { name: i.name, field: true, traits: r.traits, of: r.of });
+    let t = cx.types.of(Ty::Param(i.name));
+    let b = value(cx, i.value, t);
+    cx.here.reflected.pop();
+    cx.close(d);
+    let n = cx.mk(Node::ReflectLit(r.domain, i.name, b), r.of);
+    cx.expect(want, n)
+}
+
+// `e` and its temporaries as a block.
+fn value(cx: &mut Cx, e: ExprId, want: TyId) -> BlockId with Alloc, Panic, Refuse {
+    let from = cx.here.stmts.len();
+    let s = cx.begin();
+    let n = expr(cx, e, Some(want));
+    cx.end(s);
+    cx.block_from(from, Some(n))
+}
+
+// The place a by-borrow match reads and how it borrows it: `&x` as written, or a borrow `r`
+// matched as `&*r`.
+fn lent(cx: &mut Cx, m: Option<Mutability>, x: ExprId) -> (NodeId, Mutability) with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let n = place::place(cx, x, Use::Read, None);
+    if let Some(m) = m { return (n, m) };
+    let Ty::Borrow(m, _, _) = cx.form(n) else { cx.later("a reflected match by value") };
+    (one_deref(cx, n), m)
+}
+
+// The arm `[v](p) => e`: `p`'s name in Core W and `e`.
+fn arm(cx: &mut Cx, on: NodeId, m: Mutability, p: Option<Name>, e: ExprId, want: Option<TyId>) -> (
+    Option<Name>,
+    NodeId,
+) with Alloc, Panic, Refuse {
+    let d = cx.open();
+    let p = if let Some(p) = p {
+        let t = cx.types.borrow(m, cx.ty(on));
+        Some(cx.bind(p, t))
+    } else {
+        None
+    };
+    let n = scoped(cx, e, want);
+    cx.close(d);
+    (p, n)
+}
+
+// `comptime match x { [v](p) => e }`: `e` once, for the variant `x` holds.
+pub fn match_(
+    cx: &mut Cx,
+    m: Option<Mutability>,
+    x: ExprId,
+    a: Arm,
+    want: Option<TyId>,
+) -> NodeId with Alloc, Panic, Refuse {
+    let Pat::Reflect(v, p) = cx.hir.pat_of(a.pattern) else { cx.later("a `comptime match`") };
+    let (on, m) = lent(cx, m, x);
+    let of = cx.infer.resolve(&mut cx.types, cx.ty(on));
+    cx.here.reflected.push(Reflected { name: v, field: false, traits: traits(cx, of), of });
+    let (binder, then) = arm(cx, on, m, p, a.body, want);
+    cx.here.reflected.pop();
+    let ty = cx.ty(then);
+    let row = VariantMatch { mutability: m, on, variant: v, binder, then, otherwise: None };
+    let n = cx.mk(Node::VariantMatch(row), ty);
+    cx.expect(want, n)
+}
+
+// Whether the first of `arms` is for the variant a binder stands for; `[v]` where `v` is none is an
+// array's pattern.
+pub fn tests(cx: &Cx, arms: Span<Arm>) -> Bool with Panic {
+    if arms.len == 0 { return false };
+    let Pat::Reflect(v, p) = cx.hir.pat_of(rows(&cx.hir.arms, arms)[0].pattern) else {
+        return false
+    };
+    if p.is_some() { return true };
+    for r in &cx.here.reflected { if r.name == v { return true } };
+    false
+}
+
+// `match &x { [v](p) => e, _ => f }`: `e` where `x` holds the variant `v` stands for.
+pub fn variant_match(cx: &mut Cx, of: Match, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let arms = rows(&cx.hir.arms, of.arms);
+    let (first, second) = (arms[0], arms[1]);
+    let Pat::Reflect(v, p) = cx.hir.pat_of(first.pattern) else { cx.later("a reflected `match`") };
+    let (on, m) = lent(cx, of.borrow, of.on);
+    let answer = if let Some(w) = want { w } else { cx.fresh_ty() };
+    let (binder, then) = arm(cx, on, m, p, first.body, Some(answer));
+    let otherwise = scoped(cx, second.body, Some(answer));
+    let ty = if let Ty::Never = cx.form(then) { cx.ty(otherwise) } else { cx.ty(then) };
+    cx.unify(ty, cx.ty(otherwise));
+    let otherwise = Some(otherwise);
+    let row = VariantMatch { mutability: m, on, variant: v, binder, then, otherwise };
+    let n = cx.mk(Node::VariantMatch(row), ty);
+    cx.expect(want, n)
+}

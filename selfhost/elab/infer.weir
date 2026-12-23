@@ -1,0 +1,471 @@
+// What inference has solved in one body (docs/surface.md §8). A variable is a number; its solution
+// is a type that may hold others. A write made while a trial is open is logged, so undoing the
+// trial undoes it, and dropping the variables the trial made is cutting the tables back.
+use std::buf::{Buf};
+use ast::{Lane};
+use elab::types::{CapParam, Leaves, Region, Ty, TyId, Types, Len, INT, U8, F64, VARS, FnTyId};
+use table::{List};
+
+// Which unsuffixed literal a variable is the type of. It takes only a type of its kind, and is
+// `Int`, `u8` or `f64` when nothing says which.
+pub enum Lit: forget copy {
+    Int,
+    Byte,
+    Float,
+}
+
+struct Solving: forget copy {
+    solution: Option<TyId>,
+    lit: Option<Lit>,
+}
+
+struct Placing: forget copy {
+    solution: Option<Region>,
+    // The region it is when nothing solves it.
+    default: Region,
+}
+
+enum Undo: forget copy {
+    Type(u32, Solving),
+    Region(u32, Placing),
+}
+
+pub struct Infer {
+    vars: Buf<Solving>,
+    regions: Buf<Placing>,
+    log: Buf<Undo>,
+    // How many trials are open.
+    trials: u32,
+}
+
+// A trial begun and neither undone nor kept: where it started. It is `linear`, so one that some path
+// leaves open does not compile; a refusal ends the item, and its inference with it.
+#[on_abort = left_open]
+pub struct Snapshot: linear {
+    vars: usize,
+    regions: usize,
+    log: usize,
+}
+
+fn left_open(s: Snapshot) {
+    discard s
+}
+
+// Whether a region mismatch matters: capability arguments are matched without them.
+pub enum Regions: forget copy {
+    Unified,
+    Ignored,
+}
+
+// Puts each solved variable's solution in its place, an open one kept.
+handler Solved(n: &Infer) for Leaves with Panic {
+    fn var(v) {
+        let n = self.n;
+        n.vars[usize::from(v)].solution
+    }
+    fn param(_n) {
+        None
+    }
+    fn region(r) {
+        self.n.region(r)
+    }
+}
+
+// `Solved`, and what is still open at its default.
+handler Settled(n: &Infer) for Leaves with Panic {
+    fn var(v) {
+        let n = self.n;
+        let s = n.vars[usize::from(v)];
+        if s.solution.is_some() { return s.solution };
+        if let Some(l) = s.lit { return Some(default_of(l)) };
+        None
+    }
+    fn param(_n) {
+        None
+    }
+    fn region(r) {
+        self.n.settled_region(r)
+    }
+}
+
+// How many variables of each sort there are.
+pub struct Mark: forget copy {
+    vars: usize,
+    regions: usize,
+}
+
+// Whether a type's leaves hold a variable made since `than`.
+handler Newer(than: Mark, mut found: &mut Bool) for Leaves {
+    fn var(v) {
+        if self.than.vars <= usize::from(v) { *self.found = true };
+        None
+    }
+    fn param(_n) {
+        None
+    }
+    fn region(r) {
+        if let Region::Var(v) = r { if self.than.regions <= usize::from(v) { *self.found = true } };
+        r
+    }
+}
+
+fn default_of(l: Lit) -> TyId {
+    match l {
+        Lit::Int => INT,
+        Lit::Byte => U8,
+        Lit::Float => F64,
+    }
+}
+
+impl Infer {
+    pub fn new() -> Infer with Alloc {
+        Infer { vars: Buf::new(), regions: Buf::new(), log: Buf::new(), trials: 0 }
+    }
+
+    // Forgets a body, for the next one.
+    pub fn clear(&mut self) with Free {
+        self.vars.clear();
+        self.regions.clear();
+        self.log.clear();
+        self.trials = 0
+    }
+
+    pub fn fresh(&mut self, ts: &mut Types) -> TyId with Alloc, Panic {
+        self.var(ts, None)
+    }
+
+    // The type of an unsuffixed literal.
+    pub fn literal(&mut self, ts: &mut Types, l: Lit) -> TyId with Alloc, Panic {
+        self.var(ts, Some(l))
+    }
+
+    fn var(&mut self, ts: &mut Types, lit: Option<Lit>) -> TyId with Alloc, Panic {
+        let v = u32::try_from(self.vars.len()).expect("a body has fewer than 2^32 variables");
+        self.vars.push(Solving { solution: None, lit });
+        ts.of(Ty::Var(v))
+    }
+
+    // A region the arguments or the expected type may fix, else `default`.
+    pub fn fresh_region(&mut self, default: Region) -> Region with Alloc, Panic {
+        let v = u32::try_from(self.regions.len()).expect("a body has fewer than 2^32 regions");
+        self.regions.push(Placing { solution: None, default });
+        Region::Var(v)
+    }
+
+    pub fn mark(&self) -> Mark {
+        Mark { vars: self.vars.len(), regions: self.regions.len() }
+    }
+
+    // `t` with every solved variable replaced, unless it holds one made since `m`.
+    pub fn resolved_at(&self, ts: &mut Types, t: TyId, m: Mark) -> Option<TyId> with Alloc, Panic {
+        let t = self.resolve(ts, t);
+        let found = false;
+        {
+            with Newer(m, &mut found);
+            ts.rebuild(t, VARS);
+        };
+        if found { None } else { Some(t) }
+    }
+
+    // Whether what is found is to be undone.
+    pub fn on_trial(&self) -> Bool {
+        self.trials != 0
+    }
+
+    pub fn trial(&mut self) -> Snapshot with Panic {
+        self.trials += 1;
+        Snapshot { vars: self.vars.len(), regions: self.regions.len(), log: self.log.len() }
+    }
+
+    // Undoes everything since `s`.
+    pub fn undo(&mut self, s: Snapshot) with Free, Panic {
+        let Snapshot { vars, regions, log } = s;
+        while log < self.log.len() {
+            match self.log.pop().expect("the log is longer than the snapshot's") {
+                Undo::Type(v, old) => self.vars[usize::from(v)] = old,
+                Undo::Region(v, old) => self.regions[usize::from(v)] = old,
+            }
+        };
+        self.vars.truncate(vars);
+        self.regions.truncate(regions);
+        self.close()
+    }
+
+    // Ends a trial and keeps what it solved.
+    pub fn keep(&mut self, s: Snapshot) with Free, Panic {
+        discard s;
+        self.close()
+    }
+
+    fn close(&mut self) with Free, Panic {
+        self.trials -= 1;
+        if self.trials == 0 { self.log.clear() }
+    }
+
+    fn set(&mut self, v: u32, s: Solving) with Alloc, Panic {
+        let i = usize::from(v);
+        if self.trials != 0 { self.log.push(Undo::Type(v, self.vars[i])) };
+        self.vars[i] = s
+    }
+
+    // `t`, or what it is solved as while it is a variable.
+    pub fn shallow(&self, ts: &Types, t: TyId) -> TyId with Panic {
+        let t = t;
+        while let Ty::Var(v) = ts.get(t) {
+            let Some(u) = self.vars[usize::from(v)].solution else { return t };
+            t = u
+        };
+        t
+    }
+
+    // The form of `t`, solutions followed.
+    pub fn form(&self, ts: &Types, t: TyId) -> Ty with Panic {
+        ts.get(self.shallow(ts, t))
+    }
+
+    // `t` with every solved variable replaced.
+    pub fn resolve(&self, ts: &mut Types, t: TyId) -> TyId with Alloc, Panic {
+        with Solved(self);
+        ts.rebuild(t, VARS)
+    }
+
+    // `t` as Core W names it once the body is lowered: literals and regions at their defaults.
+    pub fn settle(&self, ts: &mut Types, t: TyId) -> TyId with Alloc, Panic {
+        with Settled(self);
+        ts.rebuild(t, VARS)
+    }
+
+    pub fn settle_all(&self, ts: &mut Types, l: List<TyId>) -> List<TyId> with Alloc, Panic {
+        with Settled(self);
+        ts.rebuild_all(l, VARS)
+    }
+
+    pub fn settle_caps(&self, ts: &mut Types, l: List<CapParam>) -> List<CapParam> with
+        Alloc,
+        Panic,
+    {
+        with Settled(self);
+        ts.rebuild_caps(l, VARS)
+    }
+
+    pub fn region(&self, r: Region) -> Region with Panic {
+        let r = r;
+        while let Region::Var(v) = r {
+            let Some(s) = self.regions[usize::from(v)].solution else { return r };
+            r = s
+        };
+        r
+    }
+
+    pub fn settled_region(&self, r: Region) -> Region with Panic {
+        match self.region(r) {
+            Region::Var(v) => self.regions[usize::from(v)].default,
+            r => r,
+        }
+    }
+
+    // The kind of the unsuffixed literal whose open type `t` is.
+    pub fn lit(&self, ts: &Types, t: TyId) -> Option<Lit> with Panic {
+        let Ty::Var(v) = self.form(ts, t) else { return None };
+        self.vars[usize::from(v)].lit
+    }
+
+    // `t` at its default when it is an unsuffixed literal's open type: what must name a concrete
+    // type (a trait's `Self`) settles it first.
+    pub fn default_literal(&mut self, ts: &Types, t: TyId) -> TyId with Alloc, Panic {
+        let t = self.shallow(ts, t);
+        let Ty::Var(v) = ts.get(t) else { return t };
+        let Some(l) = self.vars[usize::from(v)].lit else { return t };
+        let d = default_of(l);
+        self.set(v, Solving { solution: Some(d), lit: Some(l) });
+        d
+    }
+
+    // Whether `t` holds an unsolved variable; `lits`: an unsuffixed literal's counts too.
+    pub fn open(&self, ts: &mut Types, t: TyId, lits: Bool) -> Bool with Alloc, Panic {
+        let r = if lits { self.resolve(ts, t) } else { self.settle(ts, t) };
+        self.holds(ts, None, r)
+    }
+
+    // Whether `t` holds variable `v`, or any when none is given, solutions followed.
+    fn holds(&self, ts: &Types, v: Option<u32>, t: TyId) -> Bool with Panic {
+        let t = self.shallow(ts, t);
+        if !ts.has(t, VARS) { return false };
+        match ts.get(t) {
+            Ty::Var(w) => if let Some(v) = v { v == w } else { true },
+            Ty::Named(_, _, us) | Ty::Owner(_, us) => self.any_holds(ts, v, us),
+            Ty::Fn(f) | Ty::Dyn(_, _, _, f) => {
+                let f = ts.fn_of(f);
+                self.any_holds(ts, v, f.params) || self.holds(ts, v, f.ret)
+            },
+            Ty::Boxed(_, u) | Ty::Borrow(_, u, _) | Ty::RRef(_, u) | Ty::Ptr(_, u) => {
+                self.holds(ts, v, u)
+            },
+            Ty::Slice(u) | Ty::Gen(_, u) | Ty::Rc(_, _, u) | Ty::Array(_, u) => self.holds(
+                ts,
+                v,
+                u,
+            ),
+            Ty::Cont(u, _) | Ty::Queue(u, _) | Ty::Slots(u, _) => self.holds(ts, v, u),
+            Ty::Atomic(u) | Ty::Mutex(u) => self.holds(ts, v, u),
+            _ => false,
+        }
+    }
+
+    fn any_holds(&self, ts: &Types, v: Option<u32>, us: List<TyId>) -> Bool with Panic {
+        for &u in ts.tys(us) { if self.holds(ts, v, u) { return true } };
+        false
+    }
+
+    pub fn unify_region(&mut self, a: Region, b: Region) -> Bool with Alloc, Panic {
+        let (a, b) = (self.region(a), self.region(b));
+        if a == b { return true };
+        let (v, r) = match (a, b) {
+            (Region::Var(v), r) | (r, Region::Var(v)) => (v, r),
+            _ => return false,
+        };
+        let i = usize::from(v);
+        let old = self.regions[i];
+        if self.trials != 0 { self.log.push(Undo::Region(v, old)) };
+        self.regions[i] = Placing { solution: Some(r), default: old.default };
+        true
+    }
+
+    // Whether `a` and `b` are one type once their variables are solved, which this does. `!` is
+    // any type. Mutability, origins, continuation kinds and regions never fail it: the program is
+    // accepted, so where they differ a coercion or a region the call fixes lies between.
+    pub fn unify(&mut self, ts: &Types, a: TyId, b: TyId) -> Bool with Alloc, Panic {
+        self.agree(ts, a, b, Regions::Unified)
+    }
+
+    // `unify`, all or nothing, regions unread: a capability's arguments.
+    pub fn matches(&mut self, ts: &Types, want: List<TyId>, got: List<TyId>) -> Bool with
+        Alloc,
+        Panic,
+    {
+        let s = self.trial();
+        let ok = self.agree_all(ts, want, got, Regions::Ignored);
+        if ok { self.keep(s) } else { self.undo(s) };
+        ok
+    }
+
+    fn agree_all(&mut self, ts: &Types, a: List<TyId>, b: List<TyId>, rs: Regions) -> Bool with
+        Alloc,
+        Panic,
+    {
+        let (a, b) = (ts.tys(a), ts.tys(b));
+        if a.len() != b.len() { return false };
+        for &x in a, &y in b { if !self.agree(ts, x, y, rs) { return false } };
+        true
+    }
+
+    fn agree(&mut self, ts: &Types, a: TyId, b: TyId, rs: Regions) -> Bool with Alloc, Panic {
+        let (a, b) = (self.shallow(ts, a), self.shallow(ts, b));
+        if a == b { return true };
+        match (ts.get(a), ts.get(b)) {
+            (Ty::Never, _) | (_, Ty::Never) => true,
+            // The newer is solved as the older, so what is unified again and again stays one step
+            // from its solution.
+            (Ty::Var(v), Ty::Var(w)) => if v < w {
+                self.solve(ts, w, a)
+            } else {
+                self.solve(ts, v, b)
+            },
+            (Ty::Var(v), _) => self.solve(ts, v, b),
+            (_, Ty::Var(v)) => self.solve(ts, v, a),
+            (Ty::Named(d, r, xs), Ty::Named(e, s, ys)) => {
+                if d != e { return false };
+                if let (Some(r), Some(s)) = (r, s) { self.place(r, s, rs) };
+                self.agree_all(ts, xs, ys, rs)
+            },
+            (Ty::Boxed(r, t), Ty::Boxed(s, u)) => self.placed(ts, (r, t), (s, u), rs),
+            (Ty::RRef(r, t), Ty::RRef(s, u)) => self.placed(ts, (r, t), (s, u), rs),
+            (Ty::Ptr(r, t), Ty::Ptr(s, u)) => self.placed(ts, (r, t), (s, u), rs),
+            (Ty::Gen(r, t), Ty::Gen(s, u)) => self.placed(ts, (r, t), (s, u), rs),
+            (Ty::Rc(_, r, t), Ty::Rc(_, s, u)) => self.placed(ts, (r, t), (s, u), rs),
+            (Ty::Mem(r), Ty::Mem(s)) => {
+                self.place(r, s, rs);
+                true
+            },
+            (Ty::Borrow(_, t, _), Ty::Borrow(_, u, _)) => self.agree(ts, t, u, rs),
+            (Ty::Slice(t), Ty::Slice(u)) => self.agree(ts, t, u, rs),
+            (Ty::Atomic(t), Ty::Atomic(u)) => self.agree(ts, t, u, rs),
+            (Ty::Mutex(t), Ty::Mutex(u)) => self.agree(ts, t, u, rs),
+            (Ty::Cont(t, _), Ty::Cont(u, _)) => self.agree(ts, t, u, rs),
+            (Ty::Queue(t, _), Ty::Queue(u, _)) => self.agree(ts, t, u, rs),
+            (Ty::Slots(t, _), Ty::Slots(u, _)) => self.agree(ts, t, u, rs),
+            (Ty::Array(n, t), Ty::Array(m, u)) => same_len(n, m) && self.agree(ts, t, u, rs),
+            (Ty::Simd(n, l), Ty::Simd(m, k)) => same_len(n, m) && l == k,
+            (Ty::Mask(n, l), Ty::Mask(m, k)) => same_len(n, m) && l == k,
+            (Ty::Owner(_, _), Ty::Owner(_, _)) => true,
+            (Ty::Fn(f), Ty::Fn(g)) => self.agree_fn(ts, f, g, rs),
+            (Ty::Dyn(r, _, _, f), Ty::Dyn(s, _, _, g)) => {
+                self.place(r, s, rs);
+                self.agree_fn(ts, f, g, rs)
+            },
+            _ => false,
+        }
+    }
+
+    fn place(&mut self, r: Region, s: Region, rs: Regions) with Alloc, Panic {
+        if let Regions::Unified = rs {
+            self.unify_region(r, s);
+        }
+    }
+
+    fn placed(&mut self, ts: &Types, a: (Region, TyId), b: (Region, TyId), rs: Regions) -> Bool with
+        Alloc,
+        Panic,
+    {
+        self.place(a.0, b.0, rs);
+        self.agree(ts, a.1, b.1, rs)
+    }
+
+    fn agree_fn(&mut self, ts: &Types, f: FnTyId, g: FnTyId, rs: Regions) -> Bool with
+        Alloc,
+        Panic,
+    {
+        let (f, g) = (ts.fn_of(f), ts.fn_of(g));
+        let (cs, ds) = (ts.caps.get(f.caps), ts.caps.get(g.caps));
+        for &c in cs, i in 0.. {
+            if ds.len() <= i { break };
+            let d = ds[i];
+            if c.effect == d.effect {
+                self.agree_all(ts, c.args, d.args, rs);
+            }
+        };
+        self.agree_all(ts, f.params, g.params, rs) && self.agree(ts, f.ret, g.ret, rs)
+    }
+
+    fn solve(&mut self, ts: &Types, v: u32, t: TyId) -> Bool with Alloc, Panic {
+        if self.holds(ts, Some(v), t) { return false };
+        let old = self.vars[usize::from(v)];
+        if let Some(l) = old.lit {
+            match (ts.get(t), l) {
+                (Ty::Var(w), _) => {
+                    let to = self.vars[usize::from(w)];
+                    match (to.lit, l) {
+                        (None, _) | (Some(Lit::Int), Lit::Byte) => {
+                            self.set(w, Solving { solution: to.solution, lit: Some(l) })
+                        },
+                        (Some(Lit::Float), Lit::Int | Lit::Byte) => return false,
+                        (Some(Lit::Int | Lit::Byte), Lit::Float) => return false,
+                        _ => (),
+                    }
+                },
+                (Ty::Int | Ty::Fixed(_), Lit::Int | Lit::Byte) | (Ty::Float(_), Lit::Float) => (),
+                _ => return false,
+            }
+        };
+        self.set(v, Solving { solution: Some(t), lit: old.lit });
+        true
+    }
+}
+
+// A `const` length's value is the checker's to compare.
+fn same_len(a: Len, b: Len) -> Bool {
+    match (a, b) {
+        (Len::Lit(n), Len::Lit(m)) => n == m,
+        _ => true,
+    }
+}

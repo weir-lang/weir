@@ -1,0 +1,912 @@
+// Written types, rows and type parameters as Core W's (docs/surface.md §4, §7, §10).
+//
+// Which structs and enums have a home is settled before any other type is lowered (`homes`), so a
+// type is complete the first time: an unwritten home is `home` in a field and `_` elsewhere.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{Count as Counting, Kind, Lane, RegionClass};
+use elab::bounds::{bound, limit, origins};
+use elab::cap::{serves_region};
+use elab::core::{Cap};
+use elab::cx::{Cx};
+use elab::hir;
+use elab::hir::{Atom, Expr, ExprId, Path, TBound, Type, TypeId};
+use elab::lose::{Lose, OneItem};
+use elab::name::{ARC, ARENA, ATOMIC, BOX, CONT, FNS, GEN, GROUP, HEAP, HOME, MEM, MUTEX, Name, POOL};
+use elab::name::{PTR, QUEUE, RC, REF, SELF, SELF_PARAM, SELF_TY, TRACKED, WILD, tuple_core};
+use elab::prog::{CanonBound, Item, Reflect, Sort, TParam};
+use elab::scope::{Resolved};
+use elab::sig::{lost};
+use elab::types::{Bound, BoundId, CapParam, DataId, EffectId, FnTy, Leaves, Len, NO_BOUND, NO_ORIGINS};
+use elab::types::{REGIONS, Region, RowAtom, Ty, TyId, UNIT};
+use refuse::{Refuse};
+use table::{List, Span, put, rows};
+use token::{FloatTy, IntTy};
+
+// What a written type is read under.
+pub struct Reading: forget copy {
+    // The type parameters in scope, as written.
+    pub tparams: Span<hir::TParam>,
+    // An `impl`'s or a trait's, for its methods.
+    pub outer: Span<hir::TParam>,
+    pub self_ty: Option<TyId>,
+    // What `Self::X` is in a trait's `impl`.
+    pub types: Span<(Name, TypeId)>,
+    // The parameters an origin or a fact starts from, `self` among them when `recv`.
+    pub params: Span<hir::Param>,
+    pub recv: Bool,
+    // The region of a homed type that writes none: `r` inside `Box<…> in r`.
+    pub region: Region,
+    // The region of a pointer that writes none, which no box around it changes.
+    pub unwritten: Region,
+}
+
+pub fn in_signature(tparams: Span<hir::TParam>) -> Reading {
+    Reading {
+        tparams,
+        outer: Span::none(),
+        self_ty: None,
+        types: Span::none(),
+        params: Span::none(),
+        recv: false,
+        region: Region::Ambient,
+        unwritten: Region::Ambient,
+    }
+}
+
+// A field's or a payload's type, whose every unwritten region is the holder's home.
+pub fn in_field(tparams: Span<hir::TParam>) -> Reading {
+    let r = in_signature(tparams);
+    r.region = Region::Home;
+    r.unwritten = Region::Home;
+    r
+}
+
+// A type written in the body being lowered: a homed one that writes no region is in the innermost
+// owner's, and a pointer that writes none is in `_` as everywhere.
+pub fn in_body(cx: &mut Cx, t: TypeId) -> TyId with Alloc, Panic, Refuse {
+    let r = body(cx);
+    r.region = cx.ambient();
+    ty(cx, t, r)
+}
+
+// `in_body`, all that is written without a region in the binder `n` of a boxed closure's type.
+pub fn in_body_at(cx: &mut Cx, t: TypeId, n: Name) -> TyId with Alloc, Panic, Refuse {
+    ty(cx, t, elided(body(cx), n))
+}
+
+fn body(cx: &Cx) -> Reading {
+    let r = in_signature(cx.here.text);
+    r.outer = cx.here.outer;
+    r.self_ty = cx.here.self_ty;
+    r.types = cx.here.types;
+    r
+}
+
+// What the item whose row or type parameters are read is.
+pub enum Site: forget copy {
+    // A function, a function type or a closure.
+    Code,
+    // A handler, a trait's method or a `drop`: what installs or destroys it fixes its bounds.
+    Clauses,
+    // A type, an effect or a trait, whose parameters carry no capability.
+    Type,
+}
+
+impl Site {
+    pub fn fills_defaults(self) -> Bool {
+        match self {
+            Code => true,
+            Clauses | Type => false,
+        }
+    }
+}
+
+// The capabilities an item binds, and every name a generated one must avoid.
+pub struct Binders {
+    pub site: Site,
+    pub caps: Buf<CapParam>,
+    pub taken: Buf<Name>,
+    // The row's atoms and their capabilities, by which a `drops` names one.
+    atoms: Buf<(Path, Name)>,
+}
+
+impl Binders {
+    pub fn new(site: Site) -> Binders with Alloc {
+        Binders { site, caps: Buf::new(), taken: Buf::new(), atoms: Buf::new() }
+    }
+
+    // `base`, with `_` after it until nothing of the item has it.
+    pub fn choose(&mut self, cx: &mut Cx, base: Name) -> Name with Alloc, Panic {
+        let n = base;
+        while self.taken.contains(&n) { n = cx.names.suffixed(n, "_") };
+        self.taken.push(n);
+        n
+    }
+
+    // The capability the row's atom `p` names.
+    pub fn cap_of(&self, cx: &Cx, p: Path) -> Option<Name> with Panic {
+        for &(q, n) in &self.atoms { if cx.hir.same_path(q, p) { return Some(n) } };
+        None
+    }
+}
+
+// The built-in types without arguments.
+fn plain(text: &[u8]) -> Option<Ty> {
+    Some(match text {
+        b"Int" => Ty::Int,
+        b"Bool" => Ty::Bool,
+        b"char" => Ty::Char,
+        b"Str" => Ty::Str,
+        b"Unit" => Ty::Unit,
+        b"i8" => Ty::Fixed(IntTy::I8),
+        b"i16" => Ty::Fixed(IntTy::I16),
+        b"i32" => Ty::Fixed(IntTy::I32),
+        b"i64" => Ty::Fixed(IntTy::I64),
+        b"isize" => Ty::Fixed(IntTy::Isize),
+        b"u8" => Ty::Fixed(IntTy::U8),
+        b"u16" => Ty::Fixed(IntTy::U16),
+        b"u32" => Ty::Fixed(IntTy::U32),
+        b"u64" => Ty::Fixed(IntTy::U64),
+        b"usize" => Ty::Fixed(IntTy::Usize),
+        b"f32" => Ty::Float(FloatTy::F32),
+        b"f64" => Ty::Float(FloatTy::F64),
+        b"Waker" => Ty::Waker,
+        b"Fd" => Ty::Fd,
+        b"Arena" => Ty::Owner(RegionClass::Arena, List(0)),
+        _ => return None,
+    })
+}
+
+// A region as written: one that a handler's binder names is that capability's, however Core W
+// names it.
+fn region(cx: &Cx, n: Name) -> Region {
+    if n == WILD { return Region::Ambient };
+    if n == HEAP { return Region::Heap };
+    if n == HOME { return Region::Home };
+    if cx.local(n).is_none() {
+        if let Some(c) = cx.cap_written(n) {
+            if let Cap::Name(core) = c.cap {
+                if c.region == Some(Region::Named(core)) { return Region::Named(core) }
+            }
+        }
+    };
+    Region::Named(n)
+}
+
+pub fn ty(cx: &mut Cx, t: TypeId, r: Reading) -> TyId with Alloc, Panic, Refuse {
+    let of = match cx.hir.ty_of(t) {
+        Type::Unit => Ty::Unit,
+        Type::Never => Ty::Never,
+        Type::SelfTy => return r.self_ty.expect("`Self` is written in an `impl` or a trait"),
+        Type::Tuple(ts) => return tuple(cx, ts, r),
+        Type::Borrow(m, u, o) => {
+            let o = if let Some(os) = o { origins(cx, os, r) } else { NO_ORIGINS };
+            let u = ty(cx, u, r);
+            Ty::Borrow(m, u, o)
+        },
+        Type::Slice(u) => Ty::Slice(ty(cx, u, r)),
+        Type::Array(u, n) => {
+            let u = ty(cx, u, r);
+            Ty::Array(len(cx, n), u)
+        },
+        Type::Lanes(l) => {
+            let u = ty(cx, l.lane, r);
+            let lane = match cx.types.get(u) {
+                Ty::Fixed(i) => Lane::Int(i),
+                Ty::Float(f) => Lane::Float(f),
+                _ => cx.later("a vector of these lanes"),
+            };
+            let n = len(cx, l.count);
+            if l.mask { Ty::Mask(n, lane) } else { Ty::Simd(n, lane) }
+        },
+        Type::Suspended(n, u, k) => {
+            let u = ty(cx, u, r);
+            suspended(n, u, k)
+        },
+        Type::Fn(f) => {
+            let row = Binders::new(Site::Code);
+            for &n in rows(&cx.hir.names, f.regions) { row.taken.push(n) };
+            let regions: Buf<Name> = Buf::from_slice(&row.taken);
+            let r = in_fn(r);
+            let caps = fn_caps(cx, f.row, r, &mut row);
+            let params = tys(cx, f.params, r);
+            let ret = if let Some(t) = f.ret { ty(cx, t, r) } else { UNIT };
+            let limit = if let Some(l) = f.limit { Some(limit(cx, l)) } else { None };
+            let regions = cx.types.names.list(&regions);
+            return cx.types.fn_ty(FnTy { regions, caps, params, ret, limit, portable: f.portable })
+        },
+        Type::Dyn(d) => return boxed_closure(cx, d, r),
+        Type::Path(p, args, at) => return named(cx, p, args, at, r),
+    };
+    cx.types.of(of)
+}
+
+pub fn tys(cx: &mut Cx, ts: Span<TypeId>, r: Reading) -> List<TyId> with Alloc, Panic, Refuse {
+    let out: Buf<TyId> = Buf::new();
+    for i in 0..ts.count() {
+        let t = rows(&cx.hir.type_lists, ts)[i];
+        out.push(ty(cx, t, r))
+    };
+    cx.types.list(&out)
+}
+
+fn suspended(n: Name, u: TyId, k: Kind) -> Ty {
+    if n == CONT { Ty::Cont(u, k) } else if n == QUEUE { Ty::Queue(u, k) } else { Ty::Slots(u, k) }
+}
+
+// The struct of `std::tuple` that a tuple of `n` parts is.
+pub fn tuple_of(cx: &Cx, n: u32) -> DataId with Panic, Refuse {
+    let Some(Item::Data(d)) = cx.prog.item(tuple_core(n)) else {
+        cx.later("a tuple without `std::tuple`")
+    };
+    cx.whole(Item::Data(d));
+    d
+}
+
+fn tuple(cx: &mut Cx, ts: Span<TypeId>, r: Reading) -> TyId with Alloc, Panic, Refuse {
+    let d = tuple_of(cx, ts.len);
+    let ts = tys(cx, ts, r);
+    cx.types.of(Ty::Named(d, None, ts))
+}
+
+// An array's length or a vector's count: a literal, or a `const` by its name.
+pub fn len(cx: &mut Cx, n: ExprId) -> Len with Alloc, Panic, Refuse {
+    let found = match cx.hir.get(n) {
+        Expr::Int(n, _) => return Len::Lit(n),
+        Expr::Name(n) => {
+            let i = cx.scopes.item(&cx.names, cx.here.file, n);
+            if let Some(i) = i { cx.whole(i) };
+            i
+        },
+        Expr::Path(p) => match cx.resolve(p) {
+            Some(Resolved::Item(i)) => Some(i),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(Item::Const(c)) = found else { cx.later("this length") };
+    Len::Const(c)
+}
+
+// A function type's own scope: what it writes nothing for is its caller's, but a pointer's region.
+fn in_fn(r: Reading) -> Reading {
+    let r = r;
+    r.region = Region::Ambient;
+    r
+}
+
+// A function type's row. In a field, what serves an unwritten region serves the holder's home.
+fn fn_caps(cx: &mut Cx, atoms: Span<Atom>, r: Reading, b: &mut Binders) -> List<CapParam> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    row(cx, atoms, r, b);
+    if r.unwritten == Region::Home {
+        for i in 0..b.caps.len() {
+            let c = b.caps[i];
+            if c.region.is_none() && serves_region(cx, c.effect) {
+                b.caps[i].region = Some(Region::Home)
+            }
+        }
+    };
+    cx.types.caps.list(&b.caps)
+}
+
+// `Box<dyn Fn(…)>`: a borrowed parameter's unwritten regions are one binder of its own, `__rN`,
+// which a borrowed result takes when there is one.
+fn boxed_closure(cx: &mut Cx, d: hir::DynFn, r: Reading) -> TyId with Alloc, Panic, Refuse {
+    let at = if let Some(n) = d.region { region(cx, n) } else { r.unwritten };
+    let f = d.sig;
+    let r = in_fn(r);
+    let b = Binders::new(Site::Code);
+    let caps = fn_caps(cx, f.row, r, &mut b);
+    let regions: Buf<Name> = Buf::new();
+    let params: Buf<TyId> = Buf::new();
+    for i in 0..f.params.count() {
+        let t = rows(&cx.hir.type_lists, f.params)[i];
+        if !is_borrow(cx, t) {
+            params.push(ty(cx, t, r));
+            continue
+        };
+        let n = i + 1;
+        let binder = String::from_fmt(f"__r{n}");
+        let binder = cx.names.of(binder.as_bytes());
+        let u = ty(cx, t, elided(r, binder));
+        if names_region(cx, u, Region::Named(binder)) { regions.push(binder) };
+        params.push(u)
+    };
+    let ret = if let Some(t) = f.ret {
+        let r = if regions.len() == 1 && is_borrow(cx, t) { elided(r, regions[0]) } else { r };
+        ty(cx, t, r)
+    } else {
+        UNIT
+    };
+    let f = FnTy {
+        regions: cx.types.names.list(&regions),
+        caps,
+        params: cx.types.list(&params),
+        ret,
+        limit: None,
+        portable: false,
+    };
+    let f = cx.types.fn_id(f);
+    cx.types.of(Ty::Dyn(at, d.mutability, d.holds, f))
+}
+
+fn is_borrow(cx: &Cx, t: TypeId) -> Bool with Panic {
+    cx.hir.ty_of(t) is Type::Borrow(_, _, _)
+}
+
+fn elided(r: Reading, binder: Name) -> Reading {
+    let r = r;
+    r.region = Region::Named(binder);
+    r.unwritten = r.region;
+    r
+}
+
+// Notes whether a type names region `of`.
+handler Seek(of: Region, mut found: &mut Bool) for Leaves {
+    fn var(_v) {
+        None
+    }
+    fn param(_n) {
+        None
+    }
+    fn region(r) {
+        if r == self.of { *self.found = true };
+        r
+    }
+}
+
+pub fn names_region(cx: &mut Cx, t: TyId, of: Region) -> Bool with Alloc, Panic {
+    let found = false;
+    {
+        with Seek(of, &mut found);
+        cx.types.rebuild(t, REGIONS)
+    };
+    found
+}
+
+// A type parameter in scope, or a `comptime` binder, which its field's type is written by.
+fn is_param(cx: &Cx, n: Name, r: Reading) -> Bool with Panic {
+    for &p in rows(&cx.hir.tparams, r.tparams) { if p.name == n { return true } };
+    for &p in rows(&cx.hir.tparams, r.outer) { if p.name == n { return true } };
+    for b in &cx.here.reflected { if b.field && b.name == n { return true } };
+    false
+}
+
+fn named(cx: &mut Cx, p: Path, args: Span<TypeId>, at: Option<Name>, r: Reading) -> TyId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let (last, alone) = cx.hir.last(p);
+    if alone {
+        if args.len == 0 && at.is_none() && is_param(cx, last, r) {
+            return cx.types.of(Ty::Param(last))
+        };
+        if let Some(t) = plain(cx.names.text(last)) { return cx.types.of(t) };
+        let slot = if let Some(n) = at { region(cx, n) } else { r.unwritten };
+        if last == MEM { return cx.types.of(Ty::Mem(slot)) };
+        let owner = if last == TRACKED {
+            Some(RegionClass::Tracked)
+        } else if last == POOL {
+            Some(RegionClass::Pool)
+        } else {
+            None
+        };
+        if let Some(c) = owner {
+            // What an owner lists is in its own region.
+            let inside = r;
+            inside.region = Region::Owned;
+            let ts = tys(cx, args, inside);
+            return cx.types.of(Ty::Owner(c, ts))
+        };
+        if last == GROUP {
+            // No reserved name: an item in scope has it first.
+            match cx.scopes.item(&cx.names, cx.here.file, last) {
+                Some(Item::Data(_)) => (),
+                _ => return cx.types.of(Ty::Group),
+            }
+        };
+        if args.len == 1 { if let Some(t) = pointer(cx, last, args, slot, r) { return t } }
+    } else if args.len == 0 && at.is_none() && p.segs.len == 2 {
+        let owner = rows(&cx.hir.names, p.segs)[0];
+        if owner == SELF_TY || is_param(cx, owner, r) { return projection(cx, owner, last, r) }
+    };
+    let found = cx.resolve(p);
+    let Some(Resolved::Item(Item::Data(d))) = found else { cx.later_of("the type", last) };
+    let ts = tys(cx, args, r);
+    let home = if let Some(n) = at {
+        Some(region(cx, n))
+    } else if cx.prog.data(d).homed {
+        Some(r.region)
+    } else {
+        None
+    };
+    cx.types.of(Ty::Named(d, home, ts))
+}
+
+// The parameter an item takes for associated type `x` of its parameter `owner`: no written name
+// holds `__`.
+fn hidden(cx: &mut Cx, owner: Name, x: Name) -> Name with Alloc, Panic {
+    cx.names.joined(owner, x)
+}
+
+// `Self::X`, `I::X`: the type an `impl` or a bound gives it, else the parameter that stands for it.
+fn projection(cx: &mut Cx, owner: Name, x: Name, r: Reading) -> TyId with Alloc, Panic, Refuse {
+    if owner == SELF_TY {
+        for i in 0..r.types.count() {
+            let (n, t) = rows(&cx.hir.assocs, r.types)[i];
+            if n == x { return ty(cx, t, r) }
+        };
+        return cx.types.of(Ty::Param(x))
+    };
+    for ps in [r.tparams, r.outer] {
+        for i in 0..ps.count() {
+            let p = rows(&cx.hir.tparams, ps)[i];
+            if p.name != owner { continue };
+            for k in 0..p.bounds.count() {
+                let TBound::Trait(_, _, fixed) = rows(&cx.hir.bounds, p.bounds)[k] else {
+                    continue
+                };
+                for j in 0..fixed.count() {
+                    let (n, t) = rows(&cx.hir.assocs, fixed)[j];
+                    if n == x { return ty(cx, t, r) }
+                }
+            }
+        }
+    };
+    let n = hidden(cx, owner, x);
+    cx.types.of(Ty::Param(n))
+}
+
+// A built-in type of one argument; what it holds is read in its region.
+fn pointer(cx: &mut Cx, n: Name, args: Span<TypeId>, slot: Region, r: Reading) -> Option<TyId> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let k = if n == BOX {
+        Pointer::Box
+    } else if n == REF {
+        Pointer::Ref
+    } else if n == GEN {
+        Pointer::Gen
+    } else if n == PTR {
+        Pointer::Raw
+    } else if n == RC {
+        Pointer::Count(Counting::Plain)
+    } else if n == ARC {
+        Pointer::Count(Counting::Atomic)
+    } else if n == ATOMIC {
+        Pointer::Atomic
+    } else if n == MUTEX {
+        Pointer::Mutex
+    } else {
+        return None
+    };
+    let inside = r;
+    if holds_region(k) { inside.region = slot };
+    let first = rows(&cx.hir.type_lists, args)[0];
+    let u = ty(cx, first, inside);
+    Some(
+        cx.types.of(match k {
+            Pointer::Box => Ty::Boxed(slot, u),
+            Pointer::Ref => Ty::RRef(slot, u),
+            Pointer::Gen => Ty::Gen(slot, u),
+            Pointer::Raw => Ty::Ptr(slot, u),
+            Pointer::Count(c) => Ty::Rc(c, slot, u),
+            Pointer::Atomic => Ty::Atomic(u),
+            Pointer::Mutex => Ty::Mutex(u),
+        }),
+    )
+}
+
+enum Pointer: forget copy {
+    Box,
+    Ref,
+    Gen,
+    Raw,
+    Count(Counting),
+    Atomic,
+    Mutex,
+}
+
+fn holds_region(k: Pointer) -> Bool {
+    !(k is Pointer::Atomic | Pointer::Mutex)
+}
+
+// A struct or enum, and its fields' or payloads' types.
+pub struct Fields: forget copy {
+    pub of: DataId,
+    pub file: hir::FileId,
+    pub tparams: Span<hir::TParam>,
+    pub types: Span<TypeId>,
+}
+
+// Settles which of `ds` have a home: the least set, a field's being its struct's. One whose type
+// is refused is lost here.
+pub fn homes(cx: &mut Cx, ds: &Buf<Fields>) with Alloc, Panic, Refuse, Lose {
+    let again = true;
+    while again {
+        again = false;
+        for &d in ds {
+            if cx.prog.data(d.of).homed || cx.prog.is_lost(Item::Data(d.of)) { continue };
+            cx.here.file = d.file;
+            cx.here.unit = cx.prog.data(d.of).core;
+            let ok = with OneItem {
+                if any_home(cx, d) {
+                    cx.prog.datas[usize::from(d.of.0)].homed = true;
+                    again = true
+                };
+                true
+            };
+            if !ok { lost(cx, Item::Data(d.of)) }
+        }
+    }
+}
+
+fn any_home(cx: &mut Cx, d: Fields) -> Bool with Alloc, Panic, Refuse {
+    for i in 0..d.types.count() {
+        let t = rows(&cx.hir.type_lists, d.types)[i];
+        let t = ty(cx, t, in_field(d.tparams));
+        if names_region(cx, t, Region::Home) { return true }
+    };
+    false
+}
+
+// The effect or trait `p` names in the file being read.
+pub fn effect(cx: &mut Cx, p: Path) -> EffectId with Alloc, Panic, Refuse {
+    let found = cx.resolve(p);
+    if let Some(Resolved::Item(Item::Effect(e))) = found { return e };
+    let (last, _) = cx.hir.last(p);
+    cx.later_of("the effect", last)
+}
+
+// The trait `p` names in a bound: `Fn1` and its siblings are `std::fun`'s wherever it is loaded.
+fn trait_of(cx: &mut Cx, p: Path) -> EffectId with Alloc, Panic, Refuse {
+    let (last, alone) = cx.hir.last(p);
+    if alone && FNS.contains(&last) { closure_trait(cx, last) } else { effect(cx, p) }
+}
+
+// The trait bound `b` names, if it is one.
+pub fn bounding(cx: &mut Cx, b: TBound) -> Option<EffectId> with Alloc, Panic, Refuse {
+    match b {
+        TBound::Trait(p, _, _) => Some(trait_of(cx, p)),
+        TBound::Fn(ps, _) => {
+            let n = closure_name(cx, ps.len);
+            Some(closure_trait(cx, n))
+        },
+        _ => None,
+    }
+}
+
+// `Fn1`, the trait of a closure of one argument.
+fn closure_name(cx: &mut Cx, n: u32) -> Name with Alloc, Panic {
+    cx.names.of(String::from_fmt(f"Fn{n}").as_bytes())
+}
+
+// The file's own trait of the name, else `std::fun`'s.
+fn closure_trait(cx: &mut Cx, name: Name) -> EffectId with Alloc, Panic, Refuse {
+    if let Some(Item::Effect(e)) = cx.scopes.item(&cx.names, cx.here.file, name) { return e };
+    let core = cx.names.suffixed(name, "__std__fun");
+    let Some(Item::Effect(e)) = cx.prog.item(core) else {
+        cx.later("a closure without `std::fun`")
+    };
+    cx.whole(Item::Effect(e));
+    e
+}
+
+// Adds a row's capabilities to `b`, each named as written, else after its effect.
+pub fn row(cx: &mut Cx, atoms: Span<Atom>, r: Reading, b: &mut Binders) with Alloc, Panic, Refuse {
+    let r = in_fn(r);
+    for i in 0..atoms.count() {
+        let a = rows(&cx.hir.atoms, atoms)[i];
+        if let Some(e) = stand_in(cx, a.effect) {
+            associated(cx, a, e, b);
+            continue
+        };
+        let e = effect(cx, a.effect);
+        let (last, _) = cx.hir.last(a.effect);
+        let name = if let Some(n) = a.name {
+            b.taken.push(n);
+            n
+        } else {
+            b.choose(cx, last)
+        };
+        let args = tys(cx, a.args, r);
+        let at = if let Some(n) = a.region { Some(region(cx, n)) } else { None };
+        let bound = bound(cx, e, a.bound, b.site);
+        b.caps.push(CapParam { name, effect: e, args, region: at, bound, reserve: a.reserve });
+        b.atoms.push((a.effect, name))
+    }
+}
+
+// The stand-in of row `T::E` or `Self::E` in the item being read (elab::rowtab).
+fn stand_in(cx: &Cx, p: Path) -> Option<EffectId> with Panic {
+    if p.segs.len != 2 { return None };
+    cx.rowful.atom(rows(&cx.hir.names, p.segs)[0])
+}
+
+// Atom `a`, the associated row `e` stands for: one capability however many atoms name it, whose
+// name no written one is.
+fn associated(cx: &mut Cx, a: Atom, e: EffectId, b: &mut Binders) with Alloc, Panic, Refuse {
+    for c in &b.caps {
+        if c.effect == e {
+            b.atoms.push((a.effect, c.name));
+            return
+        }
+    };
+    let name = if let Some(n) = a.name {
+        b.taken.push(n);
+        n
+    } else {
+        let head = rows(&cx.hir.names, a.effect.segs)[0];
+        let t = String::from_fmt(f"__row_{cx.names.text(head)}");
+        let n = cx.names.of(t.as_bytes());
+        b.choose(cx, n)
+    };
+    let bound = bound(cx, e, a.bound, Site::Clauses);
+    b.caps.push(CapParam { name, effect: e, args: List(0), region: None, bound, reserve: false });
+    b.atoms.push((a.effect, name))
+}
+
+// What the row of a canonical impl of `e` may hold, which a capability of a trait bound says; none
+// where its methods have a row.
+pub fn clause_row(cx: &mut Cx, e: EffectId) -> BoundId with Alloc, Panic {
+    let of = cx.prog.effect(e);
+    let Some(t) = of.of_trait else { return NO_BOUND };
+    if is_rowful(t) { return NO_BOUND };
+    let atoms: Buf<RowAtom> = Buf::new();
+    for o in rows(&cx.prog.ops, of.ops) {
+        if !o.terminates {
+            atoms.push(RowAtom::Ground(cx.names.of(b"diverge")));
+            break
+        }
+    };
+    let row = Some(cx.types.atoms.list(&atoms));
+    cx.types.bound(Bound { kinds: List(0), attrs: List(0), opt_in: List(0), row, inside: List(0) })
+}
+
+// Whether a trait's methods perform: a bound on it is then `canon`, and no capability.
+pub fn is_rowful(t: elab::prog::Trait) -> Bool {
+    t.row.is_some() || t.effects.0 != 0
+}
+
+// One type parameter as its bounds make it.
+struct Bounded {
+    to: TParam,
+    canon: Buf<CanonBound>,
+}
+
+fn param_named(name: Name, sort: Sort) -> Bounded with Alloc {
+    let to = TParam {
+        name,
+        sort,
+        destr: None,
+        copy: false,
+        portable: false,
+        fix: false,
+        owned: false,
+        drops: None,
+        reflect: None,
+        canon: Span::none(),
+        default: None,
+    };
+    Bounded { to, canon: Buf::new() }
+}
+
+// An item's type parameters with their kinds, then the one each associated type its bounds leave
+// open is (`I__X`); a trait's bound is a capability of `b`, or `canon` (docs/surface.md §10).
+pub fn tparams(
+    cx: &mut Cx,
+    ps: Span<hir::TParam>,
+    ws: Span<hir::Where>,
+    r: Reading,
+    b: &mut Binders,
+) -> Span<TParam> with Alloc, Panic, Refuse {
+    let out: Buf<Bounded> = Buf::new();
+    for i in 0..ps.count() {
+        let p = rows(&cx.hir.tparams, ps)[i];
+        let to = param_named(p.name, match p.sort {
+            hir::Sort::Region => Sort::Region,
+            hir::Sort::Type => Sort::Type,
+            hir::Sort::Effect => cx.later("an effect parameter"),
+        });
+        bounds(cx, p.name, p.bounds, r, b, &mut to);
+        for k in 0..ws.count() {
+            let w = rows(&cx.hir.wheres, ws)[k];
+            if w.name.is_none() && w.owner == p.name { bounds(cx, p.name, w.bounds, r, b, &mut to) }
+        };
+        if let Some(t) = p.default { to.to.default = Some(ty(cx, t, r)) };
+        out.push(to)
+    };
+    if let Site::Type = b.site { return finish(cx, &out) };
+    for i in 0..ps.count() {
+        let p = rows(&cx.hir.tparams, ps)[i];
+        for k in 0..p.bounds.count() {
+            let TBound::Trait(q, _, fixed) = rows(&cx.hir.bounds, p.bounds)[k] else { continue };
+            open_types(cx, p.name, q, fixed, &mut out)
+        }
+    };
+    for k in 0..ws.count() {
+        let w = rows(&cx.hir.wheres, ws)[k];
+        let Some(x) = w.name else { continue };
+        let of = projection(cx, w.owner, x, r);
+        let Ty::Param(n) = cx.types.get(of) else { cx.later("a bound on a type given") };
+        let to = param_named(n, Sort::Type);
+        bounds(cx, n, w.bounds, r, b, &mut to);
+        let at = position(&out, n);
+        if let Some(i) = at { out[i] = to } else { out.push(to) }
+    };
+    finish(cx, &out)
+}
+
+fn position(ps: &Buf<Bounded>, n: Name) -> Option<usize> {
+    for p in ps, i in 0.. { if p.to.name == n { return Some(i) } };
+    None
+}
+
+fn finish(cx: &mut Cx, ps: &Buf<Bounded>) -> Span<TParam> with Alloc, Panic {
+    let out: Buf<TParam> = Buf::new();
+    for p in ps {
+        let to = p.to;
+        to.canon = put(&mut cx.prog.canon_bounds, &p.canon);
+        out.push(to)
+    };
+    put(&mut cx.prog.tparams, &out)
+}
+
+// Adds the parameter of each associated type bound `owner: q<X = …>` leaves open.
+fn open_types(
+    cx: &mut Cx,
+    owner: Name,
+    q: Path,
+    fixed: Span<(Name, TypeId)>,
+    out: &mut Buf<Bounded>,
+) with Alloc, Panic, Refuse {
+    let e = trait_of(cx, q);
+    let t = cx.prog.effect(e).of_trait.expect("a bound names a trait");
+    for i in 0..t.assoc.count() {
+        let x = rows(&cx.prog.names, t.assoc)[i];
+        if fixes(cx, fixed, x).is_some() { continue };
+        let n = hidden(cx, owner, x);
+        if position(out, n).is_none() { out.push(param_named(n, Sort::Type)) }
+    }
+}
+
+fn fixes(cx: &Cx, fixed: Span<(Name, TypeId)>, x: Name) -> Option<TypeId> with Panic {
+    for &(n, t) in rows(&cx.hir.assocs, fixed) { if n == x { return Some(t) } };
+    None
+}
+
+// Bounds `bs` of type parameter `owner`, added to `to`.
+fn bounds(
+    cx: &mut Cx,
+    owner: Name,
+    bs: Span<TBound>,
+    r: Reading,
+    b: &mut Binders,
+    to: &mut Bounded,
+) with Alloc, Panic, Refuse {
+    for k in 0..bs.count() {
+        match rows(&cx.hir.bounds, bs)[k] {
+            TBound::Destr(d) => to.to.destr = Some(d),
+            TBound::Copy => to.to.copy = true,
+            TBound::Portable => to.to.portable = true,
+            TBound::Fix => to.to.fix = true,
+            TBound::Owned => to.to.owned = true,
+            TBound::Drops(ps) => {
+                let ds: Buf<Name> = Buf::new();
+                for i in 0..ps.count() {
+                    let p = rows(&cx.hir.paths, ps)[i];
+                    ds.push(dropping(cx, p, b))
+                };
+                to.to.drops = Some(put(&mut cx.prog.names, &ds))
+            },
+            TBound::Trait(p, args, fixed) => {
+                if let Site::Type = b.site { continue };
+                let e = trait_of(cx, p);
+                let (last, _) = cx.hir.last(p);
+                let ts: Buf<TyId> = Buf::from_slice(&[cx.types.of(Ty::Param(owner))]);
+                for i in 0..args.count() {
+                    let t = rows(&cx.hir.type_lists, args)[i];
+                    ts.push(ty(cx, t, r))
+                };
+                let t = cx.prog.effect(e).of_trait.expect("a bound names a trait");
+                for i in 0..t.assoc.count() {
+                    let x = rows(&cx.prog.names, t.assoc)[i];
+                    ts.push(
+                        if let Some(t) = fixes(cx, fixed, x) {
+                            ty(cx, t, r)
+                        } else {
+                            let n = hidden(cx, owner, x);
+                            cx.types.of(Ty::Param(n))
+                        },
+                    )
+                };
+                implemented(cx, e, last, &ts, b, to)
+            },
+            TBound::Fn(params, ret) => {
+                if let Site::Type = b.site { continue };
+                let name = closure_name(cx, params.len);
+                let e = closure_trait(cx, name);
+                let ts: Buf<TyId> = Buf::from_slice(&[cx.types.of(Ty::Param(owner))]);
+                for i in 0..params.count() {
+                    let t = rows(&cx.hir.type_lists, params)[i];
+                    ts.push(ty(cx, t, r))
+                };
+                ts.push(if let Some(t) = ret { ty(cx, t, r) } else { UNIT });
+                implemented(cx, e, name, &ts, b, to)
+            },
+            TBound::Reflect(structs_only, ps) => {
+                let traits = elab::bounds::effects(cx, ps);
+                to.to.reflect = Some(Reflect { structs_only, traits })
+            },
+        }
+    }
+}
+
+// What `drops { p }` names: a capability of the item, or, of a type, an effect.
+fn dropping(cx: &mut Cx, p: Path, b: &Binders) -> Name with Alloc, Panic, Refuse {
+    if let Some(n) = b.cap_of(cx, p) { return n };
+    let (last, alone) = cx.hir.last(p);
+    match b.site {
+        Site::Type => (),
+        Site::Code | Site::Clauses => if alone { return last },
+    };
+    let e = effect(cx, p);
+    cx.prog.effect(e).core
+}
+
+// The bound on trait `e`, written `name`, at `ts`, its parameter first: a capability after the
+// row's.
+fn implemented(
+    cx: &mut Cx,
+    e: EffectId,
+    name: Name,
+    ts: &Buf<TyId>,
+    b: &mut Binders,
+    to: &mut Bounded,
+) with Alloc, Panic {
+    let name = b.choose(cx, name);
+    if is_rowful(cx.prog.effect(e).of_trait.expect("a bound names a trait")) {
+        to.canon.push(CanonBound { effect: e, args: cx.types.list(&ts[1..]) });
+        return
+    };
+    let bound = clause_row(cx, e);
+    let args = cx.types.list(ts);
+    b.caps.push(CapParam { name, effect: e, args, region: None, bound, reserve: false })
+}
+
+// The Core W name of parameter `p`: a region owner, or a borrow of one, keeps its own.
+pub fn param_name(cx: &mut Cx, p: hir::Param) -> Name with Alloc, Panic {
+    let owner = if let Some(t) = p.ty {
+        match cx.hir.ty_of(t) {
+            Type::Borrow(_, u, _) => is_owner(cx, u),
+            _ => is_owner(cx, t),
+        }
+    } else {
+        false
+    };
+    cx.local_name(p.name, owner)
+}
+
+fn is_owner(cx: &Cx, t: TypeId) -> Bool with Panic {
+    let Type::Path(p, _, _) = cx.hir.ty_of(t) else { return false };
+    let (last, alone) = cx.hir.last(p);
+    alone && (last == ARENA || last == TRACKED || last == POOL)
+}
+
+// The Core W name of value `n` in the signature being read.
+pub fn value(cx: &mut Cx, n: Name, r: Reading) -> Name with Alloc, Panic {
+    if r.recv && n == SELF { return SELF_PARAM };
+    for i in 0..r.params.count() {
+        let p = rows(&cx.hir.params, r.params)[i];
+        if p.name == n { return param_name(cx, p) }
+    };
+    n
+}

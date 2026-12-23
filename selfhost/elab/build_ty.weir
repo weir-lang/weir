@@ -1,0 +1,579 @@
+// Types, type parameters, rows, bounds and limits from the lossless tree (elab::hir), and what the
+// other builders read a node by.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{BoundAttr, BoundOptIn, Destr, Edges, GroundSpec, Kind as Control, Mutability};
+use elab::build_expr::{expr};
+use elab::cx::{Cx};
+use elab::hir::{Atom, Bound, DynFn, Expr, ExprId, FnType, Lanes, Limiting, Listed, Origin, Path};
+use elab::hir::{RowAtom, Sort, TBound, TParam, Term, Type, TypeId, Where};
+use elab::name::{CAPTURES, Name, USIZE};
+use refuse::{Refuse};
+use surface::lex::{int_of};
+use surface::token::{Sym, Tok};
+use surface::tree::{Id, Kind, Tree};
+use surface::word::{Word};
+use table::{Span, put, rows};
+
+// A tree and the text it was read from.
+pub struct At: copy {
+    pub tree: &Tree,
+    pub src: &[u8],
+}
+
+impl At {
+    // The identifier at token `t`; `r#name` is `name`.
+    pub fn name(&self, cx: &mut Cx, t: Id) -> Name with Alloc, Panic {
+        let text = self.tree.text(self.src, t);
+        cx.names.of(if text.starts_with(b"r#") { &text[2..] } else { text })
+    }
+
+    // The identifiers among the tokens of `i`, in order.
+    pub fn idents(&self, cx: &mut Cx, i: Id) -> Buf<Name> with Alloc, Panic {
+        let out: Buf<Name> = Buf::new();
+        for t in self.tree.tokens(i) {
+            if let Some(Tok::Ident(_)) = self.tree.tok(t) { out.push(self.name(cx, t)) }
+        };
+        out
+    }
+
+    // The first of them.
+    pub fn first(&self, cx: &mut Cx, i: Id) -> Name with Alloc, Panic {
+        for t in self.tree.tokens(i) {
+            if let Some(Tok::Ident(_)) = self.tree.tok(t) { return self.name(cx, t) }
+        };
+        Panic.panic("the node has an identifier")
+    }
+
+    // The first token of `i` itself.
+    pub fn opening(&self, i: Id) -> Id with Panic {
+        for t in self.tree.tokens(i) { return t };
+        Panic.panic("the node has a token")
+    }
+
+    // Whether keyword `w` is among the tokens of `i`.
+    pub fn has(&self, i: Id, w: Word) -> Bool with Panic {
+        for t in self.tree.tokens(i) {
+            if let Some(Tok::Kw(x)) = self.tree.tok(t) { if x == w { return true } }
+        };
+        false
+    }
+
+    pub fn symbol(&self, i: Id, s: Sym) -> Bool with Panic {
+        for t in self.tree.tokens(i) {
+            if let Some(Tok::Sym(x)) = self.tree.tok(t) { if x == s { return true } }
+        };
+        false
+    }
+
+    // The value of the integer among the tokens of `i`.
+    pub fn int(&self, i: Id) -> Option<u64> with Panic {
+        for t in self.tree.tokens(i) {
+            if let Some(Tok::Int(_)) = self.tree.tok(t) {
+                return Some(int_of(self.tree.text(self.src, t)))
+            }
+        };
+        None
+    }
+
+    // The control kind among the keywords of `i`.
+    pub fn control(&self, i: Id) -> Option<Control> with Panic {
+        for t in self.tree.tokens(i) {
+            if let Some(Tok::Kw(w)) = self.tree.tok(t) {
+                match w {
+                    Word::Tail => return Some(Control::Tail),
+                    Word::Fallible => return Some(Control::Fallible),
+                    Word::Raise => return Some(Control::Raise),
+                    Word::Terminal => return Some(Control::Terminal),
+                    Word::Linear => return Some(Control::Linear),
+                    Word::Once => return Some(Control::Once),
+                    _ => (),
+                }
+            }
+        };
+        None
+    }
+
+    // The label of a loop, a `break` or a `continue`, without its `'`.
+    pub fn label(&self, cx: &mut Cx, i: Id) -> Option<Name> with Alloc, Panic {
+        for t in self.tree.tokens(i) {
+            if let Some(Tok::Label) = self.tree.tok(t) {
+                let text = self.tree.text(self.src, t);
+                return Some(cx.names.of(&text[1..]))
+            }
+        };
+        None
+    }
+
+    // The child of `i` of kind `k`, which its form requires.
+    pub fn part(&self, i: Id, k: Kind) -> Id with Panic {
+        self.tree.child(i, k).expect("the grammar requires the child")
+    }
+}
+
+// The path at node `i`, a `QualName` or a path expression.
+pub fn path(cx: &mut Cx, a: &At, i: Id) -> Path with Alloc, Panic {
+    let segs = a.idents(cx, i);
+    cx.hir.path(&segs)
+}
+
+// The paths among the children of `i`.
+pub fn paths_in(cx: &mut Cx, a: &At, i: Id) -> Span<Path> with Alloc, Panic {
+    let out: Buf<Path> = Buf::new();
+    for c in a.tree.nodes(i) { if a.tree.is(c, Kind::QualName) { out.push(path(cx, a, c)) } };
+    put(&mut cx.hir.paths, &out)
+}
+
+// The types among the children of `i`.
+pub fn tys(cx: &mut Cx, a: &At, i: Id) -> Span<TypeId> with Alloc, Panic, Refuse {
+    let out: Buf<TypeId> = Buf::new();
+    for c in a.tree.nodes(i) { if a.tree.is(c, Kind::Ty) { out.push(ty(cx, a, c)) } };
+    put(&mut cx.hir.type_lists, &out)
+}
+
+// The type among the children of `i`, when one is written.
+pub fn opt_ty(cx: &mut Cx, a: &At, i: Id) -> Option<TypeId> with Alloc, Panic, Refuse {
+    Some(ty(cx, a, a.tree.child(i, Kind::Ty)?))
+}
+
+// The `<…>` of `i`, when written.
+pub fn targs(cx: &mut Cx, a: &At, i: Id) -> Option<Span<TypeId>> with Alloc, Panic, Refuse {
+    Some(tys(cx, a, a.tree.child(i, Kind::TArgs)?))
+}
+
+fn region(cx: &mut Cx, a: &At, i: Id) -> Option<Name> with Alloc, Panic {
+    Some(a.first(cx, a.tree.child(i, Kind::Region)?))
+}
+
+pub fn ty(cx: &mut Cx, a: &At, i: Id) -> TypeId with Alloc, Panic, Refuse {
+    let t = a.tree;
+    let first = a.opening(i);
+    let of = match t.tok(first) {
+        Some(Tok::Sym(Sym::Amp)) => {
+            let origins = origins(cx, a, i);
+            let to = ty(cx, a, a.part(i, Kind::Ty));
+            Type::Borrow(mutability(a, i), to, origins)
+        },
+        Some(Tok::Sym(Sym::LParen)) => {
+            let parts = tys(cx, a, i);
+            if parts.len == 0 {
+                Type::Unit
+            } else if a.symbol(i, Sym::Comma) {
+                Type::Tuple(parts)
+            } else {
+                return rows(&cx.hir.type_lists, parts)[0]
+            }
+        },
+        Some(Tok::Sym(Sym::LBracket)) => {
+            if a.symbol(i, Sym::Semi) {
+                let n = length(cx, a, i);
+                Type::Array(ty(cx, a, a.part(i, Kind::Ty)), n)
+            } else {
+                Type::Slice(ty(cx, a, a.part(i, Kind::Ty)))
+            }
+        },
+        Some(Tok::Sym(Sym::Bang)) => Type::Never,
+        Some(Tok::Kw(Word::Dyn)) => cx.later("a `dyn` type outside a `Box`"),
+        Some(Tok::Kw(_)) => Type::Fn(fn_type(cx, a, i)),
+        Some(Tok::Ident(w)) => named(cx, a, i, w),
+        _ => Panic.panic("a type starts with a name, a keyword or a symbol"),
+    };
+    cx.hir.ty(of)
+}
+
+pub fn mutability(a: &At, i: Id) -> Mutability with Panic {
+    if a.has(i, Word::Mut) { Mutability::Mut } else { Mutability::Shared }
+}
+
+// The type a name starts, `w` its word.
+fn named(cx: &mut Cx, a: &At, i: Id, w: Word) -> Type with Alloc, Panic, Refuse {
+    let segs = a.idents(cx, i);
+    match w {
+        Word::SelfType if segs.len() == 1 => return Type::SelfTy,
+        Word::Simd | Word::Mask => return Type::Lanes(lanes(cx, a, i, w)),
+        Word::ContType | Word::Queue | Word::Slots => {
+            let l = a.part(i, Kind::TArgs);
+            let k = a.control(l).expect("a suspension's type names its kind");
+            return Type::Suspended(segs[0], ty(cx, a, a.part(l, Kind::Ty)), k)
+        },
+        // `Box<dyn Fn(…)> in r` is one type.
+        Word::Box => if let Some(d) = boxed_closure(cx, a, i) { return Type::Dyn(d) },
+        _ => (),
+    };
+    let args = targs(cx, a, i) ?? Span::none();
+    let at = region(cx, a, i);
+    Type::Path(cx.hir.path(&segs), args, at)
+}
+
+// `Simd<T, N>` or `Mask<T, N>`, whose `<…>` is a child of `i`.
+pub fn lanes(cx: &mut Cx, a: &At, i: Id, w: Word) -> Lanes with Alloc, Panic, Refuse {
+    let l = a.part(i, Kind::TArgs);
+    let lane = ty(cx, a, a.part(l, Kind::Ty));
+    Lanes { mask: w == Word::Mask, lane, count: length(cx, a, l) }
+}
+
+// The closure's type that the `Box<…>` at `i` holds, if it holds one.
+fn boxed_closure(cx: &mut Cx, a: &At, i: Id) -> Option<DynFn> with Alloc, Panic, Refuse {
+    let inner = a.part(a.part(i, Kind::TArgs), Kind::Ty);
+    if !a.has(inner, Word::Dyn) { return None };
+    let mutability = if a.has(inner, Word::FnMutTrait) {
+        Mutability::Mut
+    } else {
+        Mutability::Shared
+    };
+    let sig = fn_type(cx, a, inner);
+    let holds = a.symbol(inner, Sym::Plus);
+    Some(DynFn { mutability, sig, holds, region: region(cx, a, i) })
+}
+
+// The length after the `;` of an array's type `i`, or the lane count of a vector's `<…>`: a
+// literal, a `const`'s name, or the `usize` `const` another expression becomes.
+fn length(cx: &mut Cx, a: &At, i: Id) -> ExprId with Alloc, Panic, Refuse {
+    let at = a.tree.lo(i);
+    if let Some(n) = a.int(i) { return cx.hir.expr(Expr::Int(n, None), at) };
+    let segs = a.idents(cx, i);
+    if segs.len() == 1 { return cx.hir.expr(Expr::Name(segs[0]), at) };
+    if 1 < segs.len() {
+        let p = cx.hir.path(&segs);
+        return cx.hir.expr(Expr::Path(p), at)
+    };
+    for c in a.tree.nodes(i) {
+        if a.tree.is(c, Kind::Ty) { continue };
+        let e = expr(cx, a, c);
+        return lift_len(cx, e)
+    };
+    Panic.panic("the type has a length")
+}
+
+// The `const` that length `e` becomes, named.
+pub fn lift_len(cx: &mut Cx, e: ExprId) -> ExprId with Alloc, Panic {
+    let segs = cx.hir.path(&[USIZE]);
+    let of = cx.hir.ty(Type::Path(segs, Span::none(), None));
+    let name = numbered(cx, "len");
+    let n = cx.hir.lift(name, Some(of), e);
+    cx.hir.expr(Expr::Name(n), cx.hir.at(e))
+}
+
+// `prefix__k`, `k` how many `const`s expressions of the file have become so far.
+pub fn numbered(cx: &mut Cx, prefix: Str) -> Name with Alloc, Panic {
+    let t = String::from_fmt(f"{prefix}__{cx.hir.lifted.len()}");
+    cx.names.of(t.as_bytes())
+}
+
+// The types among the children of `i`: parameters', then the result's after an `->`.
+fn arrow(cx: &mut Cx, a: &At, i: Id) -> (Span<TypeId>, Option<TypeId>) with Alloc, Panic, Refuse {
+    let params = tys(cx, a, i);
+    if !a.symbol(i, Sym::Arrow) { return (params, None) };
+    let n = params.len - 1;
+    let ret = rows(&cx.hir.type_lists, params)[usize::from(n)];
+    (Span { at: params.at, len: n }, Some(ret))
+}
+
+fn fn_type(cx: &mut Cx, a: &At, i: Id) -> FnType with Alloc, Panic, Refuse {
+    let regions = regions(cx, a, i);
+    let (params, ret) = arrow(cx, a, i);
+    let row = row(cx, a, i);
+    let limit = limiting(cx, a, i);
+    FnType { regions, params, ret, row, limit, portable: a.has(i, Word::Portable) }
+}
+
+// The `for<r, …>` of a `fn` type or a closure.
+pub fn regions(cx: &mut Cx, a: &At, i: Id) -> Span<Name> with Alloc, Panic {
+    let Some(l) = a.tree.child(i, Kind::FnRParams) else { return Span::none() };
+    let ns = a.idents(cx, l);
+    put(&mut cx.hir.names, &ns)
+}
+
+fn origins(cx: &mut Cx, a: &At, i: Id) -> Option<Span<Origin>> with Alloc, Panic {
+    let l = a.tree.child(i, Kind::OriginList)?;
+    let out: Buf<Origin> = Buf::new();
+    for o in a.tree.nodes(l) {
+        let segs = a.idents(cx, o);
+        let path = put(&mut cx.hir.names, &segs);
+        let ends: Buf<Term> = Buf::new();
+        for c in a.tree.nodes(o) { ends.push(bound_term(cx, a, c)) };
+        let range = match ends.len() {
+            0 => None,
+            // `v[i]` is `v[i..i + 1]`.
+            1 => {
+                let hi = ends[0];
+                add(&mut hi, false, 1);
+                Some((ends[0], hi))
+            },
+            _ => Some((ends[0], ends[1])),
+        };
+        out.push(Origin { path, range })
+    };
+    Some(put(&mut cx.hir.origins, &out))
+}
+
+// An end of an origin's range: a place, an integer, or a place and an integer.
+fn bound_term(cx: &mut Cx, a: &At, i: Id) -> Term with Alloc, Panic {
+    let segs = a.idents(cx, i);
+    let to = Term::zero();
+    to.place = put(&mut cx.hir.names, &segs);
+    let negative = a.tree.child(i, Kind::FactSign).is_some() || a.symbol(i, Sym::Minus);
+    add(&mut to, negative, a.int(i) ?? 0);
+    to
+}
+
+// Adds an integer, its sign and magnitude, to the one of `to`.
+pub fn add(to: &mut Term, negative: Bool, n: u64) with Panic {
+    if to.negative == negative {
+        to.offset += n
+    } else if n < to.offset {
+        to.offset -= n
+    } else {
+        to.offset = n - to.offset;
+        to.negative = negative
+    };
+    if to.offset == 0 { to.negative = false }
+}
+
+pub fn tparams(cx: &mut Cx, a: &At, i: Id) -> Span<TParam> with Alloc, Panic, Refuse {
+    let Some(l) = a.tree.child(i, Kind::TParams) else { return Span::none() };
+    let out: Buf<TParam> = Buf::new();
+    for c in a.tree.nodes(l) {
+        let name = a.first(cx, c);
+        // Letter case is the kind.
+        let sort = if !is_upper(cx, name) {
+            Sort::Region
+        } else if is_effect(a, c) {
+            Sort::Effect
+        } else {
+            Sort::Type
+        };
+        let bounds = tbounds(cx, a, c);
+        out.push(TParam { name, sort, bounds, default: opt_ty(cx, a, c) })
+    };
+    put(&mut cx.hir.tparams, &out)
+}
+
+// Whether `n` starts with a capital, as a type's name and a variant's do.
+pub fn is_upper(cx: &Cx, n: Name) -> Bool with Panic {
+    cx.names.text(n)[0] in b'A'..=b'Z'
+}
+
+// Whether type parameter `i` is written `E: effect`.
+fn is_effect(a: &At, i: Id) -> Bool with Panic {
+    for c in a.tree.nodes(i) {
+        if a.tree.is(c, Kind::TBound) && a.has(c, Word::Effect) { return true }
+    };
+    false
+}
+
+// The bounds of a type parameter or of a `where`'s predicate.
+fn tbounds(cx: &mut Cx, a: &At, i: Id) -> Span<TBound> with Alloc, Panic, Refuse {
+    let out: Buf<TBound> = Buf::new();
+    for c in a.tree.nodes(i) {
+        out.push(match a.tree.kind(c) {
+            Some(Kind::TBound) => match plain_bound(a, c) {
+                Some(b) => b,
+                None => continue,
+            },
+            Some(Kind::DropsBound) => TBound::Drops(paths_in(cx, a, c)),
+            Some(Kind::TraitBound) => {
+                let p = path(cx, a, a.part(c, Kind::QualName));
+                let args = targs(cx, a, c) ?? Span::none();
+                TBound::Trait(p, args, fixed(cx, a, c))
+            },
+            Some(Kind::FnBound) => {
+                let (params, ret) = arrow(cx, a, c);
+                TBound::Fn(params, ret)
+            },
+            Some(Kind::ReflectBound) => {
+                TBound::Reflect(a.has(c, Word::Struct), paths_in(cx, a, c))
+            },
+            // A parameter's default.
+            _ => continue,
+        })
+    };
+    put(&mut cx.hir.bounds, &out)
+}
+
+// A bound that is one word, `None` for `effect`, which is the parameter's sort.
+fn plain_bound(a: &At, i: Id) -> Option<TBound> with Panic {
+    Some(match a.tree.tok(a.opening(i))?.word() {
+        Word::Copy => TBound::Copy,
+        Word::Portable => TBound::Portable,
+        Word::Fix => TBound::Fix,
+        Word::Owned => TBound::Owned,
+        w => TBound::Destr(destruction(w)?),
+    })
+}
+
+pub fn destruction(w: Word) -> Option<Destr> {
+    match w {
+        Word::Forget => Some(Destr::Forget),
+        Word::Destruct => Some(Destr::Destruct),
+        Word::Linear => Some(Destr::Linear),
+        _ => None,
+    }
+}
+
+// The `X = U`s among a trait bound's arguments.
+fn fixed(cx: &mut Cx, a: &At, i: Id) -> Span<(Name, TypeId)> with Alloc, Panic, Refuse {
+    let Some(l) = a.tree.child(i, Kind::TArgs) else { return Span::none() };
+    let out: Buf<(Name, TypeId)> = Buf::new();
+    for c in a.tree.nodes(l) { if a.tree.is(c, Kind::AssocArg) { out.push(assoc(cx, a, c)) } };
+    put(&mut cx.hir.assocs, &out)
+}
+
+// `X = U`.
+pub fn assoc(cx: &mut Cx, a: &At, i: Id) -> (Name, TypeId) with Alloc, Panic, Refuse {
+    let name = a.first(cx, i);
+    (name, ty(cx, a, a.part(i, Kind::Ty)))
+}
+
+pub fn wheres(cx: &mut Cx, a: &At, i: Id) -> Span<Where> with Alloc, Panic, Refuse {
+    let Some(l) = a.tree.child(i, Kind::Where) else { return Span::none() };
+    let out: Buf<Where> = Buf::new();
+    for c in a.tree.nodes(l) {
+        let ns = a.idents(cx, c);
+        let name = if ns.len() == 1 { None } else { Some(ns[1]) };
+        out.push(Where { owner: ns[0], name, bounds: tbounds(cx, a, c) })
+    };
+    put(&mut cx.hir.wheres, &out)
+}
+
+// The row after `with` among the children of `i`.
+pub fn row(cx: &mut Cx, a: &At, i: Id) -> Span<Atom> with Alloc, Panic, Refuse {
+    let Some(r) = a.tree.child(i, Kind::Row) else { return Span::none() };
+    let out: Buf<Atom> = Buf::new();
+    for c in a.tree.nodes(r) {
+        let binder = a.idents(cx, c);
+        let name = if binder.is_empty() { None } else { Some(binder[0]) };
+        let effect = path(cx, a, a.part(c, Kind::QualName));
+        let args = targs(cx, a, c) ?? Span::none();
+        let at = region(cx, a, c);
+        let bound = if let Some(b) = a.tree.child(c, Kind::BoundDecl) {
+            bound(cx, a, b)
+        } else {
+            Bound::none()
+        };
+        out.push(Atom { name, effect, args, region: at, bound, reserve: a.has(c, Word::Reserve) })
+    };
+    put(&mut cx.hir.atoms, &out)
+}
+
+// The bound at node `i`: a row atom's, or an effect's default one.
+pub fn bound(cx: &mut Cx, a: &At, i: Id) -> Bound with Alloc, Panic {
+    let kinds: Buf<(Name, Control)> = Buf::new();
+    let attrs: Buf<BoundAttr> = Buf::new();
+    let opt_in: Buf<BoundOptIn> = Buf::new();
+    let to = Bound::none();
+    for c in a.tree.parts(i) {
+        match a.tree.kind(c) {
+            Some(Kind::BoundOpKind) => {
+                let k = a.control(c).expect("an op's bound is a control kind");
+                kinds.push((a.first(cx, c), k))
+            },
+            Some(Kind::BoundRow) => to.row = Some(bound_row(cx, a, c)),
+            Some(Kind::BoundInside) => {
+                let out: Buf<Option<Name>> = Buf::new();
+                for &n in &a.idents(cx, c) { out.push(if n == CAPTURES { None } else { Some(n) }) };
+                to.inside = put(&mut cx.hir.insides, &out)
+            },
+            _ => match a.tree.tok(c) ?? continue {
+                Tok::Ident(Word::Migrates) => opt_in.push(BoundOptIn::Migrates),
+                Tok::Ident(Word::Cross) => opt_in.push(BoundOptIn::Cross),
+                Tok::Ident(w) => attrs.push(bound_attr(w)),
+                _ => (),
+            },
+        }
+    };
+    to.kinds = put(&mut cx.hir.kinds, &kinds);
+    to.attrs = put(&mut cx.hir.attrs, &attrs);
+    to.opt_in = put(&mut cx.hir.opt_ins, &opt_in);
+    to
+}
+
+fn bound_attr(w: Word) -> BoundAttr with Panic {
+    match w {
+        Word::Any => BoundAttr::Any,
+        Word::Unpinned => BoundAttr::Unpinned,
+        Word::Shared => BoundAttr::Shared,
+        Word::Portable => BoundAttr::Portable,
+        Word::Local => BoundAttr::Local,
+        Word::Quiet => BoundAttr::Quiet,
+        Word::Terminates => BoundAttr::Terminates,
+        Word::Movable => BoundAttr::Movable,
+        Word::Forget => BoundAttr::Forget,
+        _ => Panic.panic("a bound's word is an attribute"),
+    }
+}
+
+// A bound's `row { … }`.
+fn bound_row(cx: &mut Cx, a: &At, i: Id) -> Span<RowAtom> with Alloc, Panic {
+    let out: Buf<RowAtom> = Buf::new();
+    for c in a.tree.parts(i) {
+        if let Some(Tok::Ident(_)) = a.tree.tok(c) {
+            let n = a.name(cx, c);
+            out.push(RowAtom::Name(cx.hir.path(&[n])));
+            continue
+        };
+        if !a.tree.is(c, Kind::BoundParts) { continue };
+        let names = a.part(c, Kind::BoundNames);
+        let except = if a.has(names, Word::Except) {
+            let ps: Buf<Path> = Buf::new();
+            for n in &a.idents(cx, names) { ps.push(cx.hir.path(&[*n])) };
+            Some(put(&mut cx.hir.paths, &ps))
+        } else {
+            None
+        };
+        out.push(RowAtom::Rest(except, ground(a, c)))
+    };
+    put(&mut cx.hir.row_atoms, &out)
+}
+
+// `ground [except] { … }` among the children of `i`.
+fn ground(a: &At, i: Id) -> Option<GroundSpec> with Panic {
+    let g = a.tree.child(i, Kind::BoundGround)?;
+    let atoms: u8 = 0;
+    for t in a.tree.tokens(g) {
+        let Some(Tok::Kw(w)) = a.tree.tok(t) else { continue };
+        atoms |= match w {
+            Word::Heap => 1,
+            Word::Block => 2,
+            Word::Io => 4,
+            Word::Halt => 8,
+            Word::Thread => 16,
+            Word::Diverge => 32,
+            Word::Foreign => 64,
+            _ => 0,
+        }
+    };
+    Some(GroundSpec { except: a.has(g, Word::Except), atoms })
+}
+
+// The limit among the children of `i`, when one is written.
+pub fn limiting(cx: &mut Cx, a: &At, i: Id) -> Option<Span<Limiting>> with Alloc, Panic {
+    let l = a.tree.child(i, Kind::BoundExpr)?;
+    let out: Buf<Limiting> = Buf::new();
+    for c in a.tree.nodes(l) {
+        if a.tree.is(c, Kind::QualName) {
+            out.push(Limiting::Named(path(cx, a, c)));
+            continue
+        };
+        let names = if let Some(n) = a.tree.child(c, Kind::BoundNames) {
+            Some(
+                if a.has(n, Word::Only) {
+                    Listed::Only(paths_in(cx, a, n))
+                } else if a.has(n, Word::Except) {
+                    Listed::Except(paths_in(cx, a, n))
+                } else {
+                    Listed::Any
+                },
+            )
+        } else {
+            None
+        };
+        let edges = if let Some(e) = a.tree.child(c, Kind::Edges) {
+            Some(Edges { a: a.has(e, Word::EdgeA), s: a.has(e, Word::EdgeS) })
+        } else {
+            None
+        };
+        out.push(Limiting::Parts(names, ground(a, c), edges))
+    };
+    Some(put(&mut cx.hir.limitings, &out))
+}

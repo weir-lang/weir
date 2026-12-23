@@ -1,0 +1,763 @@
+// A closure at an `Fn` bound (docs/surface.md §5): the struct `Clo__N` of the locals it names, a
+// canonical handler of the closure's trait for it, whose one clause is the body, and the struct's
+// literal where the closure is written.
+//
+// The body is lowered where it stands, so that it shares the inference around it, with no
+// capability of the enclosing item in scope and each enclosing local under a placeholder's name.
+// What the body does with a placeholder says how the struct holds the local: a `copy` one only
+// read is copied, another only read is borrowed, a written one is borrowed `&mut`. Once the
+// enclosing item is settled, `settle` puts each placeholder's place under `__self` in its place.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::string::{String};
+use ast::{Destr, MatchMode, Mutability};
+use elab::cap;
+use elab::closure::{binder, blanks};
+use elab::core;
+use elab::core::{BlockId, Cap, HandlerId, Mark, Node, NodeId, Waiting};
+use elab::cx::{Bound, Callback, Capture, Closing, Cx, Loop, Mode};
+use elab::hir;
+use elab::hir::{Expr};
+use elab::lower::{block_here, scoped, written};
+use elab::name::{ALLOC, CALL, FREE, Fresh, Name, SELF_PARAM, SELF_PARAM_TY, SELF_TY};
+use elab::number::{number};
+use elab::place::{is_copy};
+use elab::prog::{CanonId};
+use elab::prog::{Answer, Canon, Clause, Data, Field, Handler, HandlerText, Held, Param, Shape};
+use elab::prog::{Sort, TParam};
+use elab::rowtab;
+use elab::rowtab::{Has, RowImpl, Slot, closure_stand_in, has_row};
+use elab::types::{CapParam, DataId, EffectId, NO_BOUND, NO_TYS, Region, Ty, TyId};
+use elab::walk::{Part, under};
+use refuse::{Refuse};
+use table::{List, Span, put, rows};
+
+// How a place is used.
+enum At: forget copy {
+    Value,
+    Read,
+    Write,
+}
+
+impl Eq for At = DeriveEq;
+
+// A capability the body has, under its own name, for one the enclosing item has.
+struct Stand: forget copy {
+    name: Name,
+    effect: EffectId,
+}
+
+// The closure `c` where the type of `at` is expected.
+pub fn closure(cx: &mut Cx, c: hir::Closure, at: Callback, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let of: Buf<TyId> = Buf::from_slice(cx.types.tys(at.args));
+    let n = of.len() - 1;
+    let ret = of[n];
+    for i in 0..c.params.count() {
+        if let Some(t) = rows(&cx.hir.binders, c.params)[i].1 {
+            let t = written(cx, t);
+            cx.unify(of[i + 1], t);
+        }
+    };
+    if let Some(t) = c.ret {
+        let t = written(cx, t);
+        cx.unify(ret, t);
+    };
+    let from = cx.core.mark();
+    let held: Buf<Capture> = Buf::new();
+    let params: Buf<Param> = Buf::new();
+    let (body, stands) = enclosed(cx, c, &of, &mut held, &mut params);
+    let used: Buf<Name> = Buf::new();
+    named_caps(cx, from, &mut used);
+    frees(cx, from, &of[1..n], &mut stands, &mut used);
+    let row: Buf<CapParam> = Buf::new();
+    for s in &stands {
+        if !used.contains(&s.name) { continue };
+        row.push(CapParam {
+            name: s.name,
+            effect: s.effect,
+            args: NO_TYS,
+            region: None,
+            bound: NO_BOUND,
+            reserve: false,
+        })
+    };
+    let captures: Buf<Capture> = Buf::new();
+    uses(cx, Part::Block(body), At::Value, &held, &mut captures);
+    let home = home(cx, &captures);
+    let ps = tparams(cx, from, &captures, &of[1..]);
+    let row = cx.types.caps.list(&row);
+    let place = 1 + cx.hir.at(c.body);
+    declare(cx, at.of, body, place, from, &captures, home, ps, &of, &params, row, want)
+}
+
+// Lowers the body with the enclosing locals under their placeholders; what `held` each stands for,
+// and the capabilities it may use.
+fn enclosed(
+    cx: &mut Cx,
+    c: hir::Closure,
+    of: &Buf<TyId>,
+    held: &mut Buf<Capture>,
+    params: &mut Buf<Param>,
+) -> (BlockId, Buf<Stand>) with Alloc, Panic, Refuse {
+    let outer: Buf<Bound> = replace(&mut cx.here.caps, Buf::new());
+    let regions: Buf<Name> = replace(&mut cx.here.regions, Buf::new());
+    let moved: Buf<Name> = replace(&mut cx.here.moved, Buf::new());
+    let loops: Buf<Loop> = replace(&mut cx.here.loops, Buf::new());
+    let ret = of[of.len() - 1];
+    let was = cx.here.ret;
+    cx.here.ret = ret;
+    let stands = stand_ins(cx, &outer, &moved);
+    let d = cx.open();
+    for i in 0..cx.here.locals.len() {
+        let l = cx.here.locals[i];
+        let core = cx.names.captured(l.core);
+        held.push(Capture { placeholder: core, field: l.core, ty: l.ty, mode: Mode::Shared });
+        cx.hold(l.name, core, l.ty)
+    };
+    let several = blanks(cx, c);
+    for i in 0..c.params.count() {
+        let name = binder(cx, rows(&cx.hir.binders, c.params)[i].0);
+        let ty = of[i + 1];
+        let core = cx.bind_listed(several, name, ty);
+        params.push(plain(core, ty))
+    };
+    let (body, ty) = if let Expr::Block(b) = cx.hir.get(c.body) {
+        block_here(cx, b, Some(ret), false)
+    } else {
+        let n = scoped(cx, c.body, Some(ret));
+        (cx.block_from(cx.here.stmts.len(), Some(n)), cx.ty(n))
+    };
+    cx.unify(ret, ty);
+    cx.close(d);
+    cx.here.ret = was;
+    cx.here.loops = loops;
+    cx.here.moved = moved;
+    cx.here.regions = regions;
+    cx.here.caps = outer;
+    (body, stands)
+}
+
+fn plain(name: Name, ty: TyId) -> Param {
+    Param { name, ty, held: Held::No, keep: false, mutable: false, out: false }
+}
+
+// Brings in scope a capability for each effect `outer` has that a closure's row may hold, innermost
+// first: none at arguments of its own, and none whose ops lend.
+fn stand_ins(cx: &mut Cx, outer: &Buf<Bound>, moved: &Buf<Name>) -> Buf<Stand> with Alloc, Panic {
+    let out: Buf<Stand> = Buf::new();
+    for &c in outer.iter().rev() {
+        if let Some(o) = c.owner { if moved.contains(&o) { continue } };
+        if lends(cx, c.effect) { continue };
+        let defaults = cap::filled(cx, c.effect, NO_TYS);
+        if defaults != c.args { continue };
+        if out.iter().any(|s| s.effect == c.effect) { continue };
+        out.push(Stand { name: stand_in(cx, c.effect), effect: c.effect })
+    };
+    for s in &out {
+        let region = if cap::serves_region(cx, s.effect) { Some(Region::Ambient) } else { None };
+        let args = cap::filled(cx, s.effect, NO_TYS);
+        cx.bind_handler(s.name, s.name, s.effect, args, region)
+    };
+    out
+}
+
+// `__cr_E`, `E`'s own `__` written `_`.
+fn stand_in(cx: &mut Cx, e: EffectId) -> Name with Alloc, Panic {
+    let t: Buf<u8> = Buf::new();
+    t.extend_from_str("__cr_");
+    let low = false;
+    for &b in cx.names.text(cx.prog.effect(e).core) {
+        if b == b'_' && low {
+            low = false;
+            continue
+        };
+        low = b == b'_';
+        t.push(b)
+    };
+    cx.names.of(&t)
+}
+
+fn lends(cx: &Cx, e: EffectId) -> Bool with Panic {
+    let r = cx.prog.effect(e);
+    for o in rows(&cx.prog.ops, r.ops) {
+        if let Ty::Borrow(_, _, _) = cx.types.get(o.ret) { return true }
+    };
+    for &p in rows(&cx.prog.parents, r.parents) { if lends(cx, p) { return true } };
+    false
+}
+
+// The capabilities the rows since `from` name.
+fn named_caps(cx: &Cx, from: Mark, out: &mut Buf<Name>) with Alloc, Panic {
+    for i in from.nodes..cx.core.mark().nodes {
+        let caps = match cx.core.get(NodeId(i)) {
+            Node::Perform(n, _, _) => {
+                out.push(n);
+                continue
+            },
+            Node::Par(p) => {
+                out.push(p.cap);
+                continue
+            },
+            Node::Call(c) => c.caps,
+            Node::With(w) => w.caps,
+            Node::WithCanon(w) => w.caps,
+            Node::Deref(_, cs) | Node::Destroy(Some(cs), _) => cs,
+            Node::New(n) => {
+                one(n.cap, out);
+                continue
+            },
+            Node::Dyn(c, _, _, _) => {
+                one(c, out);
+                continue
+            },
+            Node::Waits(Waiting::Arith(a)) => {
+                if let Some(c) = a.panic { one(c, out) };
+                continue
+            },
+            _ => continue,
+        };
+        for &c in rows(&cx.core.caps, caps) { one(c, out) }
+    }
+}
+
+fn one(c: Cap, out: &mut Buf<Name>) with Alloc {
+    if let Cap::Name(n) = c { out.push(n) }
+}
+
+// A body that binds a value whose end may free, or one of a type still open, has a `Free` in its
+// row, if the enclosing item has one to give and the body uses no `Alloc`, which is one.
+fn frees(
+    cx: &mut Cx,
+    from: Mark,
+    params: &[TyId],
+    stands: &mut Buf<Stand>,
+    used: &mut Buf<Name>,
+) with Alloc, Panic {
+    let (alloc, free) = (cx.prelude_effect(ALLOC), cx.prelude_effect(FREE));
+    let (a, f) = (standing(stands, alloc), standing(stands, free));
+    if a.is_none() && f.is_none() { return };
+    if let Some(a) = a { if used.contains(&a) { return } };
+    let may = false;
+    for &t in params { if may_free(cx, t, true) { may = true } };
+    for i in from.nodes..cx.core.mark().nodes {
+        if may { break };
+        if let Node::Var(x) = cx.core.get(NodeId(i)) {
+            if cx.names.made_as(x) is Some((Fresh::Captured, _)) { continue };
+            may = may_free(cx, cx.ty(NodeId(i)), true)
+        }
+    };
+    if !may { return };
+    let name = if let Some(f) = f {
+        f
+    } else {
+        let name = stand_in(cx, free);
+        stands.push(Stand { name, effect: free });
+        name
+    };
+    used.push(name)
+}
+
+fn standing(stands: &Buf<Stand>, e: EffectId) -> Option<Name> {
+    for s in stands { if s.effect == e { return Some(s.name) } };
+    None
+}
+
+// Whether ending a value of type `t` may give storage back; `open`: a type inference has not fixed
+// may.
+fn may_free(cx: &mut Cx, t: TyId, open: Bool) -> Bool with Alloc, Panic {
+    let t = cx.infer.resolve(&mut cx.types, t);
+    if open && cx.infer.open(&mut cx.types, t, false) { return true };
+    let seen: Buf<DataId> = Buf::new();
+    holds_storage(cx, t, &mut seen)
+}
+
+fn holds_storage(cx: &Cx, t: TyId, seen: &mut Buf<DataId>) -> Bool with Alloc, Panic {
+    match cx.form_of(t) {
+        Ty::Boxed(_, _) | Ty::Rc(_, _, _) | Ty::Dyn(_, _, _, _) | Ty::Owner(_, _) => true,
+        Ty::Array(_, u) | Ty::Atomic(u) | Ty::Mutex(u) => holds_storage(cx, u, seen),
+        Ty::Param(p) => {
+            for q in rows(&cx.prog.tparams, cx.here.tparams) {
+                if q.name == p { if let Some(d) = q.drops { return d.len != 0 } }
+            };
+            false
+        },
+        Ty::Named(d, _, args) => {
+            if seen.contains(&d) { return false };
+            seen.push(d);
+            for &a in cx.types.tys(args) { if holds_storage(cx, a, seen) { return true } };
+            let r = cx.prog.data(d);
+            if let Some(g) = r.drop {
+                for c in cx.types.caps.get(g.caps) {
+                    if cap::serves_region(cx, c.effect) { return true }
+                }
+            };
+            for f in rows(&cx.prog.fields, cx.prog.fields_of(d)) {
+                if holds_storage(cx, f.param.ty, seen) { return true }
+            };
+            for v in rows(&cx.prog.variants, cx.prog.variants_of(d)) {
+                for &u in cx.types.tys(v.fields) { if holds_storage(cx, u, seen) { return true } }
+            };
+            false
+        },
+        _ => false,
+    }
+}
+
+// Adds to `out` the locals of `held` that `p`, used as `at`, names, in the order they are met.
+fn uses(cx: &Cx, p: Part, at: At, held: &Buf<Capture>, out: &mut Buf<Capture>) with Alloc, Panic {
+    let Part::Node(n) = p else { return children(cx, p, held, out) };
+    let below = if at == At::Value { At::Read } else { at };
+    match cx.core.get(n) {
+        Node::Var(x) => met(cx, x, at, held, out),
+        Node::Field(b, _) | Node::ReflectField(b, _) | Node::Deref(b, _) => {
+            uses(cx, Part::Node(b), below, held, out)
+        },
+        Node::Borrow(m, b) => uses(cx, Part::Node(b), through(m), held, out),
+        Node::Assign(l, r) => {
+            uses(cx, Part::Node(l), At::Write, held, out);
+            uses(cx, Part::Node(r), At::Value, held, out)
+        },
+        Node::Match(MatchMode::Borrow(m), on, arms) => {
+            uses(cx, Part::Node(on), through(m), held, out);
+            for a in rows(&cx.core.arms, arms) {
+                uses(cx, Part::Node(a.body), At::Value, held, out)
+            }
+        },
+        Node::VariantMatch(m) => {
+            uses(cx, Part::Node(m.on), through(m.mutability), held, out);
+            uses(cx, Part::Node(m.then), At::Value, held, out);
+            if let Some(x) = m.otherwise { uses(cx, Part::Node(x), At::Value, held, out) }
+        },
+        Node::Waits(Waiting::Arith(a)) => {
+            uses(cx, Part::Node(a.a), At::Value, held, out);
+            if let Some(b) = a.b { uses(cx, Part::Node(b), At::Value, held, out) }
+        },
+        _ => children(cx, p, held, out),
+    }
+}
+
+fn children(cx: &Cx, p: Part, held: &Buf<Capture>, out: &mut Buf<Capture>) with Alloc, Panic {
+    let at = under(p);
+    while let Some(q) = at.next(&cx.core) { uses(cx, q, At::Value, held, out) }
+}
+
+fn through(m: Mutability) -> At {
+    match m {
+        Mutability::Mut => At::Write,
+        Mutability::Shared => At::Read,
+    }
+}
+
+// Core W local `x` used as `at`, if it is a placeholder.
+fn met(cx: &Cx, x: Name, at: At, held: &Buf<Capture>, out: &mut Buf<Capture>) with Alloc, Panic {
+    let i = 0usize;
+    while i < out.len() && out[i].placeholder != x { i += 1 };
+    if i == out.len() {
+        let found: Option<Capture> = None;
+        for &h in held { if h.placeholder == x { found = Some(h) } };
+        let Some(c) = found else { return };
+        c.mode = if is_copy(cx, c.ty) { Mode::Copy } else { Mode::Shared };
+        out.push(c)
+    };
+    if at == At::Write { out[i].mode = Mode::Mut }
+}
+
+// The region the captures live in, which the struct is homed in; none where they name none but
+// `heap`.
+fn home(cx: &mut Cx, cs: &Buf<Capture>) -> Option<Region> with Alloc, Panic {
+    let found: Buf<Region> = Buf::new();
+    for c in cs { regions(cx, c.ty, &mut found) };
+    let out: Option<Region> = None;
+    for &r in &found {
+        let r = cx.infer.region(r);
+        if let Region::Heap = r { continue };
+        match out {
+            Some(h) => {
+                cx.infer.unify_region(h, r);
+            },
+            None => out = Some(r),
+        }
+    };
+    out
+}
+
+fn regions(cx: &Cx, t: TyId, out: &mut Buf<Region>) with Alloc, Panic {
+    match cx.form_of(t) {
+        Ty::Named(_, r, us) => {
+            if let Some(r) = r { out.push(r) };
+            for &u in cx.types.tys(us) { regions(cx, u, out) }
+        },
+        Ty::Boxed(r, u) | Ty::RRef(r, u) | Ty::Ptr(r, u) | Ty::Gen(r, u) | Ty::Rc(_, r, u) => {
+            out.push(r);
+            regions(cx, u, out)
+        },
+        Ty::Mem(r) | Ty::Dyn(r, _, _, _) => out.push(r),
+        Ty::Borrow(_, u, _) | Ty::Slice(u) | Ty::Atomic(u) | Ty::Mutex(u) => regions(cx, u, out),
+        Ty::Array(_, u) | Ty::Cont(u, _) | Ty::Queue(u, _) | Ty::Slots(u, _) => regions(cx, u, out),
+        _ => (),
+    }
+}
+
+// The enclosing item's type parameters that the captures, the trait's arguments or the body name,
+// each with the bounds that say what its values are; all of them where a type is still open.
+fn tparams(cx: &mut Cx, from: Mark, cs: &Buf<Capture>, of: &[TyId]) -> Span<TParam> with
+    Alloc,
+    Panic,
+{
+    let named: Buf<Name> = Buf::new();
+    let open = false;
+    for c in cs { if params_in(cx, c.ty, &mut named) { open = true } };
+    for &t in of { if params_in(cx, t, &mut named) { open = true } };
+    for i in from.nodes..cx.core.mark().nodes {
+        if params_in(cx, cx.ty(NodeId(i)), &mut named) { open = true };
+        let targs = match cx.core.get(NodeId(i)) {
+            Node::Call(c) => c.targs,
+            Node::Struct(_, ts, _) => ts,
+            Node::New(n) => n.targs,
+            Node::With(w) => w.targs,
+            Node::WithCanon(w) => w.targs,
+            _ => continue,
+        };
+        for k in 0..cx.types.tys(targs).len() {
+            let t = cx.types.tys(targs)[k];
+            if params_in(cx, t, &mut named) { open = true }
+        }
+    };
+    let out: Buf<TParam> = Buf::new();
+    for &p in rows(&cx.prog.tparams, cx.here.tparams) {
+        let Sort::Type = p.sort else { continue };
+        if !open && !named.contains(&p.name) { continue };
+        out.push(TParam {
+            name: p.name,
+            sort: p.sort,
+            destr: p.destr,
+            copy: p.copy,
+            portable: p.portable,
+            fix: p.fix,
+            owned: false,
+            drops: None,
+            reflect: None,
+            canon: Span::none(),
+            default: None,
+        })
+    };
+    put(&mut cx.prog.tparams, &out)
+}
+
+// Adds the parameters `t` names to `out`; whether a type in it is open.
+fn params_in(cx: &mut Cx, t: TyId, out: &mut Buf<Name>) -> Bool with Alloc, Panic {
+    let t = cx.infer.resolve(&mut cx.types, t);
+    if cx.types.has(t, elab::types::PARAMS) { names_in(cx, t, out) };
+    cx.infer.open(&mut cx.types, t, false)
+}
+
+fn names_in(cx: &Cx, t: TyId, out: &mut Buf<Name>) with Alloc, Panic {
+    match cx.types.get(t) {
+        Ty::Param(n) => if !out.contains(&n) { out.push(n) },
+        Ty::Named(_, _, us) | Ty::Owner(_, us) => for &u in cx.types.tys(us) {
+            names_in(cx, u, out)
+        },
+        Ty::Boxed(_, u) | Ty::RRef(_, u) | Ty::Ptr(_, u) | Ty::Gen(_, u) => names_in(cx, u, out),
+        Ty::Rc(_, _, u) | Ty::Borrow(_, u, _) | Ty::Slice(u) | Ty::Array(_, u) => {
+            names_in(cx, u, out)
+        },
+        Ty::Atomic(u) | Ty::Mutex(u) | Ty::Cont(u, _) | Ty::Queue(u, _) => names_in(cx, u, out),
+        Ty::Slots(u, _) => names_in(cx, u, out),
+        Ty::Fn(f) | Ty::Dyn(_, _, _, f) => {
+            let f = cx.types.fn_of(f);
+            for c in cx.types.caps.get(f.caps) {
+                for &u in cx.types.tys(c.args) { names_in(cx, u, out) }
+            };
+            for &u in cx.types.tys(f.params) { names_in(cx, u, out) };
+            names_in(cx, f.ret, out)
+        },
+        _ => (),
+    }
+}
+
+// The struct, its handler and its `canon`, printed after the item the closure is in, and the
+// struct's literal.
+fn declare(
+    cx: &mut Cx,
+    e: EffectId,
+    body: BlockId,
+    place: u32,
+    from: Mark,
+    cs: &Buf<Capture>,
+    home: Option<Region>,
+    ps: Span<TParam>,
+    of: &Buf<TyId>,
+    params: &Buf<Param>,
+    row: List<CapParam>,
+    want: Option<TyId>,
+) -> NodeId with Alloc, Panic, Refuse {
+    let end = cx.core.mark();
+    let (order, file) = (cx.here.order, cx.here.file);
+    let n = cx.here.closings.len() + 1;
+    let t = String::from_fmt(f"Clo__{number(cx, order)}_{n}");
+    order.closure = place;
+    let name = cx.names.of(t.as_bytes());
+    let copy = true;
+    for c in cs { if let Mode::Mut = c.mode { copy = false } };
+    let data = cx.prog.add_data(Data {
+        core: name,
+        name,
+        file,
+        order,
+        public: false,
+        tparams: ps,
+        destr: Destr::Forget,
+        fix: false,
+        affine: false,
+        copy,
+        align: None,
+        homed: home.is_some(),
+        shape: Shape::Struct(Span::none()),
+        invariant: Span::none(),
+        on_abort: None,
+        unsafe_portable: None,
+        drop: None,
+        converts: Span::none(),
+        cloned: None,
+    });
+    fields(cx, data, cs, home);
+    let targs: Buf<TyId> = Buf::new();
+    for i in 0..ps.count() {
+        targs.push(cx.types.of(Ty::Param(rows(&cx.prog.tparams, ps)[i].name)))
+    };
+    let targs = cx.types.list(&targs);
+    let here = if home.is_some() { Some(Region::Ambient) } else { None };
+    let own = cx.types.of(Ty::Named(data, here, targs));
+    let args: Buf<TyId> = Buf::from_slice(&of[..]);
+    args[0] = own;
+    let args = cx.types.list(&args);
+    let all: Buf<Param> = Buf::new();
+    all.push(plain(SELF_PARAM, cx.types.borrow(Mutability::Mut, own)));
+    all.extend_from_slice(params);
+    let all = put(&mut cx.prog.params, &all);
+    let o = cx.prog.own_op(e, CALL).expect("a closure's trait has it");
+    let clause = Clause {
+        kind: o.kind,
+        inline: None,
+        op: o.name,
+        params: all,
+        cont: None,
+        body: Some(body),
+    };
+    let clauses = put(&mut cx.prog.clauses, &[clause]);
+    let core = cx.names.joined(cx.prog.effect(e).core, name);
+    let handler = cx.prog.add_handler(Handler {
+        core,
+        file,
+        order,
+        tparams: ps,
+        effect: e,
+        args,
+        caps: row,
+        fields: Span::none(),
+        recv: ast::Recv::Excl,
+        policy: ast::Policy::Any,
+        cross: false,
+        fix: false,
+        destr: Destr::Forget,
+        serves: None,
+        foreign: None,
+        answer: Answer::Open,
+        self_ty: Some(own),
+        from: HandlerText::None,
+        clauses,
+        finally: None,
+    });
+    let canon = cx.add_canon(Canon {
+        order,
+        tparams: ps,
+        effect: e,
+        args,
+        handler,
+        targs,
+        next: None,
+        kin: None,
+    });
+    if has_row(cx, e) { row_impl(cx, e, handler, canon, own, ps, row) };
+    let at = u32::try_from(cx.here.captures.len()).expect("few captures");
+    cx.here.captures.extend_from_slice(cs);
+    let len = u32::try_from(cs.len()).expect("few captures");
+    cx.here.closings.push(Closing {
+        data,
+        handler,
+        canon,
+        from: from.nodes,
+        to: end.nodes,
+        home,
+        captures: Span { at, len },
+    });
+    let inits: Buf<core::Init> = Buf::new();
+    for &c in cs {
+        let v = cx.mk(Node::Var(c.field), c.ty);
+        let value = match c.mode {
+            Mode::Copy => v,
+            Mode::Shared => elab::place::one_borrow(cx, Mutability::Shared, v),
+            Mode::Mut => elab::place::one_borrow(cx, Mutability::Mut, v),
+        };
+        inits.push(core::Init { name: c.field, value })
+    };
+    let inits = put(&mut cx.core.inits, &inits);
+    let ty = cx.types.of(Ty::Named(data, home, targs));
+    if let Some(w) = want {
+        cx.unify(w, ty);
+    };
+    cx.mk(Node::Struct(data, targs, inits), ty)
+}
+
+// Files the closure's row: the effects `row` gives, one a type parameter's stand-in is of being
+// that parameter's. The handler gets its own stand-in, by which a copy takes any wider row.
+fn row_impl(
+    cx: &mut Cx,
+    e: EffectId,
+    handler: HandlerId,
+    canon: CanonId,
+    target: TyId,
+    ps: Span<TParam>,
+    row: List<CapParam>,
+) with Alloc, Panic {
+    let own = closure_stand_in(cx, handler);
+    let fixed: Buf<EffectId> = Buf::new();
+    let slots: Buf<Slot> = Buf::new();
+    let has: Buf<Has> = Buf::new();
+    for c in cx.types.caps.get(row) {
+        let its = false;
+        for &h in &cx.rowful.here {
+            if !cx.types.effects.get(h.row.0).contains(&c.effect) { continue };
+            let named = false;
+            for p in rows(&cx.prog.tparams, ps) { if p.name == h.param { named = true } };
+            if !named { continue };
+            its = true;
+            let seen = false;
+            for s in &slots { if s.param == h.param { seen = true } };
+            if seen { continue };
+            for &a in &cx.rowful.atoms {
+                let of = if a.param == SELF_TY { SELF_PARAM_TY } else { a.param };
+                if of != h.param { continue };
+                slots.push(Slot { param: of, of: a.of, stand_in: own });
+                has.push(h)
+            }
+        };
+        if !its { fixed.push(c.effect) }
+    };
+    let caps: Buf<CapParam> = Buf::from_slice(cx.types.caps.get(row));
+    caps.push(CapParam {
+        name: cx.names.of(b"__row"),
+        effect: own,
+        args: NO_TYS,
+        region: None,
+        bound: NO_BOUND,
+        reserve: false,
+    });
+    cx.prog.handlers[usize::from(handler.0)].caps = cx.types.caps.list(&caps);
+    let fixed = rowtab::row(cx, &fixed);
+    let params = put(&mut cx.rowful.slots, &slots);
+    let has = put(&mut cx.rowful.has, &has);
+    let m = RowImpl {
+        of: e,
+        handler,
+        canon,
+        target,
+        tparams: ps,
+        fixed,
+        params,
+        has,
+        own,
+        closure: true,
+        kin: None,
+    };
+    cx.rowful.add(cx.kin(e, target), m)
+}
+
+// Gives struct `d` a field for each capture, `home` written as its own.
+fn fields(cx: &mut Cx, d: DataId, cs: &Buf<Capture>, home: Option<Region>) with Alloc, Panic {
+    let out: Buf<Field> = Buf::new();
+    for &c in cs {
+        let ty = held_as(cx, c, home, Region::Home);
+        out.push(Field { param: plain(c.field, ty), public: false, default: None })
+    };
+    let fs = put(&mut cx.prog.fields, &out);
+    cx.prog.set_shape(d, Shape::Struct(fs))
+}
+
+// The type of capture `c`'s field, region `home` in it read as `to`.
+fn held_as(cx: &mut Cx, c: Capture, home: Option<Region>, to: Region) -> TyId with Alloc, Panic {
+    let t = cx.infer.settle(&mut cx.types, c.ty);
+    let t = if let Some(h) = home {
+        cx.types.rehomed(t, cx.infer.settled_region(h), to)
+    } else {
+        t
+    };
+    match c.mode {
+        Mode::Copy => t,
+        Mode::Shared => cx.types.borrow(Mutability::Shared, t),
+        Mode::Mut => cx.types.borrow(Mutability::Mut, t),
+    }
+}
+
+// Ends the closures of the body whose rows are those since `from`, once it is settled: the types
+// they are declared at, and in each body the places of the captures under `__self`.
+pub fn settle(cx: &mut Cx, from: Mark) with Alloc, Panic {
+    for i in 0..cx.here.closings.len() {
+        let c = cx.here.closings[i];
+        if c.from < from.nodes { continue };
+        let at = usize::from(c.captures.at);
+        let cs: Buf<Capture> = Buf::from_slice(&cx.here.captures[at..at + c.captures.count()]);
+        fields(cx, c.data, &cs, c.home);
+        let args = cx.infer.settle_all(&mut cx.types, cx.prog.canon(c.canon).args);
+        cx.prog.canons[usize::from(c.canon.0)].args = args;
+        let h = cx.prog.handler(c.handler);
+        cx.prog.handlers[usize::from(c.handler.0)].args = args;
+        let params = rows(&cx.prog.clauses, h.clauses)[0].params;
+        for k in 0..params.count() {
+            let at = usize::from(params.at) + k;
+            let t = cx.infer.settle(&mut cx.types, cx.prog.params[at].ty);
+            cx.prog.params[at].ty = t
+        };
+        // A closure inside it has its own: the outermost of those, the first last.
+        let inner: Buf<(u32, u32)> = Buf::new();
+        let j = i;
+        while 0 < j && c.from <= cx.here.closings[j - 1].from {
+            j -= 1;
+            let d = cx.here.closings[j];
+            if inner.is_empty() || d.to <= inner[inner.len() - 1].0 { inner.push((d.from, d.to)) }
+        };
+        let own = h.self_ty.expect("a closure's struct");
+        let k = c.from;
+        while let Some((from, to)) = inner.pop() {
+            for n in k..from { replace_at(cx, c, &cs, NodeId(n), own) };
+            k = to
+        };
+        for n in k..c.to { replace_at(cx, c, &cs, NodeId(n), own) }
+    }
+}
+
+fn replace_at(cx: &mut Cx, c: Closing, cs: &Buf<Capture>, n: NodeId, own: TyId) with Alloc, Panic {
+    if let Some(h) = c.home {
+        let t = cx.types.rehomed(cx.ty(n), cx.infer.settled_region(h), Region::Ambient);
+        cx.core.set_ty(n, t)
+    };
+    let Node::Var(x) = cx.core.get(n) else { return };
+    for &q in cs {
+        if q.placeholder != x { continue };
+        let this = cx.types.borrow(Mutability::Mut, own);
+        let this = cx.core.mk(Node::Var(SELF_PARAM), this);
+        let field = Node::Field(this, q.field);
+        let form = match q.mode {
+            Mode::Copy => field,
+            Mode::Shared | Mode::Mut => {
+                let ty = held_as(cx, q, c.home, Region::Ambient);
+                Node::Deref(cx.core.mk(field, ty), Span::none())
+            },
+        };
+        return cx.core.set(n, form)
+    }
+}

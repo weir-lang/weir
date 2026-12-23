@@ -1,0 +1,684 @@
+// The copies of items generic in a row (docs/surface.md §10): a trait's effect has one row in Core
+// W, so each row the program uses a trait at is an effect of its own, `Tr__row_…`, and an item
+// lowered at stand-ins (elab::rowtab) is copied at each row it is reached at, each effect named by
+// its row's and each stand-in's capability become one for each effect of the row. An `impl` has a
+// copy for each row, a function one for each tuple of its parameters' rows.
+//
+// It runs before the ends of values are written: which ops abort is a row's to say.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::map::{HashMap};
+use std::slice::{sort_by};
+use std::string::{String};
+use ast::{Evaluable};
+use elab::core::{BlockId, Call, Callee, Cap, FnId, HandlerId, Node, NodeId};
+use elab::cx::{Cx};
+use elab::hir::{FileId};
+use elab::name::{Name};
+use elab::prog::{Canon, Effect, Fn, Handler, Item, Order, Sort, TParam, Trait};
+use elab::reach;
+use elab::reach::{Reached};
+use elab::rowtab::{Has, NO_NAMES, Row, RowImpl, has_row, ops_at, row, row_of, serving, supplies};
+use elab::types::{Bound, CapParam, EffectId, NO_BOUND, NO_TYS, TyId};
+use elab::walk::{Part, copy_block, under};
+use table::{List, Span, put, rows};
+
+// Copies are printed after the items of the file that asks for one, in the order made; the effects
+// of the rows after them, by name.
+pub const COPY: u32 = 1073741824;
+const INSTANCE: u32 = 2147483648;
+
+// How an item's text is rewritten: the rows its type parameters have as lowered and in the copy,
+// what each stand-in is, and what each stand-in's capability is, by effect.
+struct Rewrite {
+    was: Buf<Has>,
+    now: Buf<Has>,
+    is: Buf<(EffectId, Row)>,
+    caps: Buf<(Name, EffectId, Name)>,
+}
+
+enum Of: forget copy {
+    Fn(FnId),
+    // An `impl` by its row in the table.
+    Impl(usize),
+}
+
+impl Eq for Of = DeriveEq;
+impl Hash for Of = DeriveHash;
+
+// A copy asked for, by an item of `file`.
+struct Want {
+    of: Of,
+    at: Buf<Row>,
+    file: FileId,
+    // A function's copy.
+    to: FnId,
+    // The one asked for before it of the same item.
+    before: Option<usize>,
+}
+
+// The items as they were lowered, which copies are made of: an `impl`'s by its row in the table,
+// none where nothing reaches it.
+struct Bases {
+    fns: HashMap<FnId, Fn>,
+    impls: Buf<Option<(Handler, Canon)>>,
+}
+
+struct Copier {
+    wants: Buf<Want>,
+    // The last want of each item.
+    asked: HashMap<Of, usize>,
+    instances: Buf<EffectId>,
+    made: u32,
+}
+
+fn plain() -> Rewrite with Alloc {
+    Rewrite { was: Buf::new(), now: Buf::new(), is: Buf::new(), caps: Buf::new() }
+}
+
+// Makes the copies that the items reached name, adding them to `r`.
+pub fn instantiate(cx: &mut Cx, r: &mut Reached) with Alloc, Panic {
+    let any = false;
+    for e in &cx.prog.effects { if let Some(t) = e.of_trait { if t.row.is_some() { any = true } } };
+    if !any { return };
+    let c = Copier { wants: Buf::new(), asked: HashMap::new(), instances: Buf::new(), made: 0 };
+    let bases = Bases { fns: HashMap::new(), impls: Buf::new() };
+    let live: Buf<Item> = Buf::new();
+    for &i in &r.items { if !cx.prog.is_lost(i) { live.push(i) } };
+    for &i in &live {
+        if let Item::Fn(f) = i {
+            if cx.rowful.of_fn(f).is_some() {
+                bases.fns.insert(f, cx.prog.fn_of(f));
+            }
+        }
+    };
+    let order: Buf<usize> = Buf::new();
+    for k in 0..cx.rowful.impls.len() {
+        let m = cx.rowful.impls[k];
+        let h = Item::Handler(m.handler);
+        if r.has(h) && !cx.prog.is_lost(h) {
+            bases.impls.push(Some((cx.prog.handler(m.handler), cx.prog.canon(m.canon))));
+            order.push(k)
+        } else {
+            bases.impls.push(None)
+        }
+    };
+    // Every item as it was lowered, at its own rows.
+    for &i in &live { if let Item::Fn(f) = i { own_fn(cx, &mut c, f) } };
+    for &i in &live {
+        if let Item::Handler(h) = i {
+            if cx.rowful.impl_of(h).is_none() {
+                handler_bodies(cx, &mut c, &cx.prog.handler(h), &plain())
+            }
+        }
+    };
+    for &i in &live {
+        if let Item::Data(d) = i {
+            let s = cx.prog.data(d);
+            if let Some(g) = s.drop {
+                if let Some(b) = g.body { block(cx, &mut c, b, &plain(), s.file) }
+            }
+        }
+    };
+    for &i in &live {
+        if let Item::Const(k) = i {
+            let k = cx.prog.const_of(k);
+            if let Some(b) = k.body { block(cx, &mut c, b, &plain(), k.file) }
+        }
+    };
+    // Each `impl` at its own row, by its trait's name.
+    sort_by(&mut order[..], |a, b| trait_name(cx, *a) < trait_name(cx, *b));
+    for &k in &order {
+        let m = cx.rowful.impls[k];
+        if m.closure { continue };
+        let at = own_row(cx, m);
+        want_impl(&mut c, k, at, cx.prog.handler(m.handler).file)
+    };
+    let done = 0usize;
+    while done < c.wants.len() {
+        let w = &c.wants[done];
+        let (of, file, to) = (w.of, w.file, w.to);
+        let at: Buf<Row> = Buf::from_slice(&w.at);
+        done += 1;
+        match of {
+            Of::Fn(f) => copy_fn(cx, &mut c, &bases, f, &at, file, to, r),
+            Of::Impl(k) => copy_impl(cx, &mut c, &bases, k, at[0], file, r),
+        }
+    };
+    // A closure's is its copies alone, that at its own row among them, in the order asked for.
+    let kept: Buf<Item> = Buf::new();
+    for &i in &r.items {
+        let of = match i {
+            Item::Handler(h) => Some(h),
+            Item::Canon(n) => Some(cx.prog.canon(n).handler),
+            _ => None,
+        };
+        let gone = if let Some(h) = of { of_closure(cx, &bases, h) } else { false };
+        if !gone { kept.push(i) }
+    };
+    r.items = kept;
+    // The effects of the rows, numbered by name.
+    sort_by(&mut c.instances[..], |a, b| {
+        cx.names.text(cx.prog.effect(*a).core) < cx.names.text(cx.prog.effect(*b).core)
+    });
+    for &e in &c.instances, k in INSTANCE.. {
+        let at = &mut cx.prog.effects[usize::from(e.0)];
+        at.order.item = k;
+        reach::instance(cx, r, e)
+    }
+}
+
+fn trait_name(cx: &Cx, k: usize) -> &[u8] with Panic {
+    cx.names.text(cx.prog.effect(cx.rowful.impls[k].of).core)
+}
+
+// Whether `h` is the handler of a closure that is copied.
+fn of_closure(cx: &Cx, b: &Bases, h: HandlerId) -> Bool with Panic {
+    let Some(k) = cx.rowful.impl_of(h) else { return false };
+    cx.rowful.impls[k].closure && b.impls[k].is_some()
+}
+
+// The row an `impl` is lowered at: its written effects, and its stand-in when it has parameters'.
+fn own_row(cx: &mut Cx, m: RowImpl) -> Row with Alloc, Panic {
+    let out: Buf<EffectId> = Buf::from_slice(cx.types.effects.get(m.fixed.0));
+    if m.params.len != 0 { out.push(m.own) };
+    row(cx, &out)
+}
+
+// `rows`' effects one after the other, each after `sep`, as a name has them.
+fn spelled(cx: &Cx, r: Row, sep: Str, out: &mut Buf<u8>) with Alloc, Panic {
+    for &e in cx.types.effects.get(r.0) {
+        out.extend_from_str(sep);
+        out.extend_from_slice(cx.names.text(cx.prog.effect(e).core))
+    }
+}
+
+// Trait `e` at row `r`: itself at the empty one.
+fn instance(cx: &mut Cx, c: &mut Copier, e: EffectId, r: Row) -> EffectId with Alloc, Panic {
+    if cx.types.effects.get(r.0).is_empty() { return e };
+    let was = cx.prog.effect(e);
+    let t: Buf<u8> = Buf::from_slice(cx.names.text(was.core));
+    t.extend_from_str("__row");
+    spelled(cx, r, "_", &mut t);
+    let core = cx.names.of(&t);
+    if let Some(Item::Effect(x)) = cx.prog.item(core) { return x };
+    let ops = ops_at(cx, e, r);
+    let effects = supplies(cx, e, r);
+    let effects = cx.types.effects.list(&effects);
+    let of_trait = if let Some(t) = was.of_trait {
+        Some(Trait {
+            text: t.text,
+            row: None,
+            in_row: NO_NAMES,
+            effects,
+            assoc: t.assoc,
+            provided: t.provided,
+        })
+    } else {
+        None
+    };
+    let ops = put(&mut cx.prog.ops, &ops);
+    let i = cx.prog.add_effect(Effect {
+        core,
+        name: was.name,
+        file: was.file,
+        order: Order { file: was.order.file, item: INSTANCE, part: 0, closure: 0 },
+        tparams: was.tparams,
+        parents: was.parents,
+        ops,
+        default: was.default,
+        of_trait,
+    });
+    c.instances.push(i);
+    i
+}
+
+fn has_of(h: &Buf<Has>, n: Name) -> Option<Row> {
+    for &x in h { if x.param == n { return Some(x.row) } };
+    None
+}
+
+// `ps` with each bound's trait at the row its parameter has.
+fn bounds(cx: &mut Cx, c: &mut Copier, ps: Span<TParam>, h: &Buf<Has>) -> Span<TParam> with
+    Alloc,
+    Panic,
+{
+    if h.is_empty() { return ps };
+    let out: Buf<TParam> = Buf::from_slice(rows(&cx.prog.tparams, ps));
+    for p in &mut out {
+        let Some(r) = has_of(h, p.name) else { continue };
+        let bs: Buf<elab::prog::CanonBound> = Buf::from_slice(rows(&cx.prog.canon_bounds, p.canon));
+        for b in &mut bs { if has_row(cx, b.effect) { b.effect = instance(cx, c, b.effect, r) } };
+        p.canon = put(&mut cx.prog.canon_bounds, &bs)
+    };
+    put(&mut cx.prog.tparams, &out)
+}
+
+// Function `f` as it was lowered: renamed at its own rows, its copies made of a body of its own.
+fn own_fn(cx: &mut Cx, c: &mut Copier, f: FnId) with Alloc, Panic {
+    let r = cx.prog.fn_of(f);
+    let w = plain();
+    if let Some(ss) = cx.rowful.of_fn(f) {
+        for i in 0..ss.count() {
+            let s = rows(&cx.rowful.slots, ss)[i];
+            let one = [s.stand_in];
+            let at = row(cx, &one);
+            w.was.push(Has { param: s.param, row: at });
+            w.now.push(Has { param: s.param, row: at })
+        };
+        if let Some(b) = r.body {
+            let b = copy_block(&mut cx.core, b);
+            cx.prog.fns[usize::from(f.0)].body = Some(b)
+        }
+    };
+    let ps = bounds(cx, c, r.tparams, &w.was);
+    cx.prog.fns[usize::from(f.0)].tparams = ps;
+    if let Some(b) = cx.prog.fn_of(f).body { block(cx, c, b, &w, r.file) }
+}
+
+// Rewrites the clauses of `h`, whose bodies are its own.
+fn handler_bodies(cx: &mut Cx, c: &mut Copier, h: &Handler, w: &Rewrite) with Alloc, Panic {
+    for i in 0..h.clauses.count() {
+        if let Some(b) = rows(&cx.prog.clauses, h.clauses)[i].body { block(cx, c, b, w, h.file) }
+    };
+    if let Some((_, b)) = h.finally { block(cx, c, b, w, h.file) }
+}
+
+fn block(cx: &mut Cx, c: &mut Copier, b: BlockId, w: &Rewrite, file: FileId) with Alloc, Panic {
+    part(cx, c, Part::Block(b), w, file)
+}
+
+// Rewrites what is under `p`, itself first.
+fn part(cx: &mut Cx, c: &mut Copier, p: Part, w: &Rewrite, file: FileId) with Alloc, Panic {
+    if let Part::Node(n) = p {
+        match cx.core.get(n) {
+            Node::WithCanon(k) => if has_row(cx, k.effect) { installed(cx, c, n, w, file) },
+            Node::Call(k) => {
+                if let Callee::Fn(f) = k.callee {
+                    if cx.rowful.of_fn(f).is_some() { called(cx, c, n, k, f, w, file) }
+                }
+            },
+            _ => (),
+        }
+    };
+    let at = under(p);
+    while let Some(q) = at.next(&cx.core) { part(cx, c, q, w, file) }
+}
+
+// A canonical installation of a trait with a row.
+fn installed(cx: &mut Cx, c: &mut Copier, n: NodeId, w: &Rewrite, file: FileId) with Alloc, Panic {
+    let Node::WithCanon(k) = cx.core.get(n) else { return };
+    let ts = cx.types.tys(k.targs);
+    if ts.is_empty() { return };
+    let t = ts[0];
+    let Some(was) = row_of(cx, k.effect, t, &w.was) else { return };
+    let Some(now) = row_of(cx, k.effect, t, &w.now) else { return };
+    let (old, next) = (supplies(cx, k.effect, was), supplies(cx, k.effect, now));
+    let given: Buf<Cap> = Buf::from_slice(rows(&cx.core.caps, k.caps));
+    let caps = remap(cx, w, &old, &given, &next);
+    let e = k.effect;
+    k.caps = cx.cap_list(&caps);
+    k.effect = instance(cx, c, e, now);
+    cx.core.set(n, Node::WithCanon(k));
+    impl_at(cx, c, e, t, now, file)
+}
+
+// The capabilities for `new`, from `caps`, which supplied `old` in its order.
+fn remap(cx: &Cx, w: &Rewrite, old: &[EffectId], caps: &[Cap], next: &[EffectId]) -> Buf<Cap> with
+    Alloc,
+    Panic,
+{
+    let out: Buf<Cap> = Buf::new();
+    for &e in next {
+        let found: Option<Cap> = None;
+        for &o in old, &k in caps {
+            if found.is_none() && o == e && stands_for(w, o).is_none() { found = Some(k) }
+        };
+        for &o in old, &k in caps {
+            if found.is_some() { continue };
+            let Some(r) = stands_for(w, o) else { continue };
+            if !cx.types.effects.get(r.0).contains(&e) { continue };
+            let Cap::Name(x) = k else { continue };
+            for &(from, f, to) in &w.caps {
+                if from == x && f == e && found.is_none() { found = Some(Cap::Name(to)) }
+            }
+        };
+        if let Some(k) = found { out.push(k) }
+    };
+    out
+}
+
+fn stands_for(w: &Rewrite, e: EffectId) -> Option<Row> {
+    for &(s, r) in &w.is { if s == e { return Some(r) } };
+    None
+}
+
+// A call of `f`, generic in rows: of its copy at its arguments' rows.
+fn called(cx: &mut Cx, c: &mut Copier, n: NodeId, k: Call, f: FnId, w: &Rewrite, file: FileId) with
+    Alloc,
+    Panic,
+{
+    let sig = cx.prog.fn_of(f);
+    let ss = cx.rowful.of_fn(f).expect("a function generic in a row");
+    let (was, now): (Buf<Row>, Buf<Row>) = (Buf::new(), Buf::new());
+    let args: Buf<TyId> = Buf::new();
+    for i in 0..ss.count() {
+        let s = rows(&cx.rowful.slots, ss)[i];
+        let at: Option<usize> = None;
+        let j = 0usize;
+        for p in rows(&cx.prog.tparams, sig.tparams) {
+            let Sort::Type = p.sort else { continue };
+            if p.name == s.param { at = Some(j) };
+            j += 1
+        };
+        let Some(j) = at else { return };
+        if cx.types.tys(k.targs).len() <= j { return };
+        let t = cx.types.tys(k.targs)[j];
+        let Some(a) = row_of(cx, s.of, t, &w.was) else { return };
+        let Some(b) = row_of(cx, s.of, t, &w.now) else { return };
+        was.push(a);
+        now.push(b);
+        args.push(t)
+    };
+    let given: Buf<Cap> = Buf::from_slice(rows(&cx.core.caps, k.caps));
+    let out: Buf<Cap> = Buf::new();
+    let at = 0usize;
+    for i in 0..cx.types.caps.get(sig.caps).len() {
+        let e = cx.types.caps.get(sig.caps)[i].effect;
+        let slot: Option<usize> = None;
+        for s in rows(&cx.rowful.slots, ss), j in 0.. { if s.stand_in == e { slot = Some(j) } };
+        let Some(j) = slot else {
+            if at < given.len() { out.push(given[at]) };
+            at += 1;
+            continue
+        };
+        let old: Buf<EffectId> = Buf::from_slice(cx.types.effects.get(was[j].0));
+        let next: Buf<EffectId> = Buf::from_slice(cx.types.effects.get(now[j].0));
+        let to = at + old.len();
+        if to <= given.len() { out.append(&mut remap(cx, w, &old, &given[at..to], &next)) };
+        at = to
+    };
+    k.caps = cx.cap_list(&out);
+    k.callee = Callee::Fn(want_fn(cx, c, f, &now, file));
+    cx.core.set(n, Node::Call(k));
+    for i in 0..ss.count() {
+        let s = rows(&cx.rowful.slots, ss)[i];
+        impl_at(cx, c, s.of, args[i], now[i], file)
+    }
+}
+
+// The copy of `f` at `at`: itself at its own stand-ins.
+fn want_fn(cx: &mut Cx, c: &mut Copier, f: FnId, at: &Buf<Row>, file: FileId) -> FnId with
+    Alloc,
+    Panic,
+{
+    let ss = cx.rowful.of_fn(f).expect("a function generic in a row");
+    let own = true;
+    for i in 0..ss.count() {
+        let one = [rows(&cx.rowful.slots, ss)[i].stand_in];
+        if row(cx, &one) != at[i] { own = false }
+    };
+    if own { return f };
+    if let Some(i) = c.wanted(Of::Fn(f), at) { return c.wants[i].to };
+    let r = cx.prog.fn_of(f);
+    // Spelled from the rows alone, so it is the same whatever else is copied.
+    let t: Buf<u8> = Buf::from_slice(cx.names.text(r.core));
+    t.extend_from_str("__row");
+    for &a in at {
+        let es = cx.types.effects.get(a.0);
+        t.extend_from_slice(String::from_fmt(f"_{es.len()}").as_bytes());
+        for &e in es {
+            let x = cx.names.text(cx.prog.effect(e).core);
+            t.extend_from_slice(String::from_fmt(f"_{x.len()}").as_bytes());
+            t.extend_from_slice(x)
+        }
+    };
+    r.core = cx.names.of(&t);
+    let to = cx.prog.add_fn(r);
+    c.want(Of::Fn(f), Buf::from_slice(at), file, to);
+    to
+}
+
+fn same(a: &Buf<Row>, b: &Buf<Row>) -> Bool with Panic {
+    for &x in a, &y in b { if x != y { return false } };
+    a.len() == b.len()
+}
+
+fn want_impl(c: &mut Copier, k: usize, at: Row, file: FileId) with Alloc, Panic {
+    let one: Buf<Row> = Buf::new();
+    one.push(at);
+    if c.wanted(Of::Impl(k), &one).is_none() { c.want(Of::Impl(k), one, file, FnId(0)) }
+}
+
+impl Copier {
+    // The want of `of` at rows `at`, by its place among them.
+    fn wanted(&self, of: Of, at: &Buf<Row>) -> Option<usize> with Panic {
+        let next = self.asked.get(&of).copied();
+        while let Some(i) = next {
+            if same(&self.wants[i].at, at) { return Some(i) };
+            next = self.wants[i].before
+        };
+        None
+    }
+
+    fn want(&mut self, of: Of, at: Buf<Row>, file: FileId, to: FnId) with Alloc {
+        let before = self.asked.insert(of, self.wants.len());
+        self.wants.push(Want { of, at, file, to, before })
+    }
+}
+
+// The `impl` of `e` that serves `t`, at row `r`, and those of its parameters' types, at `r` too: a
+// copy gives every parameter its own row.
+fn impl_at(cx: &Cx, c: &mut Copier, e: EffectId, t: TyId, r: Row, file: FileId) with Alloc, Panic {
+    if let elab::types::Ty::Param(_) = cx.types.get(t) { return };
+    let Some((m, sub)) = serving(cx, e, t) else { return };
+    if let Some(k) = cx.rowful.impl_of(m.handler) { want_impl(c, k, r, file) };
+    for s in rows(&cx.rowful.slots, m.params) {
+        for &(n, u) in &sub { if n == s.param { impl_at(cx, c, s.of, u, r, file) } }
+    }
+}
+
+// Where the next copy asked for by an item of `file` is printed.
+fn after(c: &mut Copier, file: FileId) -> Order with Panic {
+    c.made += 1;
+    Order { file: file.0, item: COPY + c.made, part: 0, closure: 0 }
+}
+
+// The capability of effect `e` in a stand-in's place; in a function's row it has the effect's
+// default bound and what the stand-in's says.
+fn row_cap(cx: &mut Cx, name: Name, e: EffectId, stand_in: Option<CapParam>) -> CapParam with
+    Alloc,
+    Panic,
+{
+    let bound = NO_BOUND;
+    if let Some(s) = stand_in {
+        let (d, b) = (cx.types.bound_of(cx.prog.effect(e).default), cx.types.bound_of(s.bound));
+        let attrs: Buf<ast::BoundAttr> = Buf::from_slice(cx.types.attrs.get(d.attrs));
+        for &a in cx.types.attrs.get(b.attrs) { if !attrs.contains(&a) { attrs.push(a) } };
+        let opts: Buf<ast::BoundOptIn> = Buf::from_slice(cx.types.opt_ins.get(d.opt_in));
+        for &o in cx.types.opt_ins.get(b.opt_in) { if !opts.contains(&o) { opts.push(o) } };
+        if !attrs.is_empty() || !opts.is_empty() {
+            let none = cx.types.bound_of(NO_BOUND);
+            let (attrs, opt_in) = (cx.types.attrs.list(&attrs), cx.types.opt_ins.list(&opts));
+            bound = cx.types.bound(Bound {
+                kinds: none.kinds,
+                attrs,
+                opt_in,
+                row: None,
+                inside: none.inside,
+            })
+        }
+    };
+    CapParam { name, effect: e, args: NO_TYS, region: None, bound, reserve: false }
+}
+
+// `caps` with each stand-in's become one for each effect of its row: a function's named after the
+// stand-in's, a handler's shared with one written, or among them.
+fn expanded(
+    cx: &mut Cx,
+    w: &mut Rewrite,
+    caps: List<CapParam>,
+    by_slot: Bool,
+) -> List<CapParam> with Alloc, Panic {
+    let was: Buf<CapParam> = Buf::from_slice(cx.types.caps.get(caps));
+    let (out, added): (Buf<CapParam>, Buf<CapParam>) = (Buf::new(), Buf::new());
+    for &p in &was {
+        let Some(r) = stands_for(w, p.effect) else {
+            out.push(p);
+            continue
+        };
+        let es: Buf<EffectId> = Buf::from_slice(cx.types.effects.get(r.0));
+        for &e in &es {
+            let short = short(cx, e);
+            let name: Option<Name> = None;
+            if by_slot {
+                let n = String::from_fmt(f"{cx.names.text(p.name)}__{&short}");
+                let n = cx.names.of(n.as_bytes());
+                out.push(row_cap(cx, n, e, Some(p)));
+                name = Some(n)
+            } else {
+                for f in &was {
+                    let mine = f.effect == e && stands_for(w, e).is_none() && f.args == NO_TYS;
+                    if mine && name.is_none() { name = Some(f.name) }
+                };
+                for a in &added { if a.effect == e && name.is_none() { name = Some(a.name) } };
+                if name.is_none() {
+                    let n = String::from_fmt(f"__row_{&short}");
+                    let n = cx.names.of(n.as_bytes());
+                    added.push(row_cap(cx, n, e, None));
+                    name = Some(n)
+                }
+            };
+            w.caps.push((p.name, e, name.expect("each effect has a capability")))
+        }
+    };
+    out.append(&mut added);
+    cx.types.caps.list(&out)
+}
+
+// An effect's name with `__` as `_`.
+fn short(cx: &Cx, e: EffectId) -> Buf<u8> with Alloc, Panic {
+    let t = cx.names.text(cx.prog.effect(e).core);
+    let out: Buf<u8> = Buf::new();
+    let i = 0usize;
+    while i < t.len() {
+        out.push(t[i]);
+        i += if t[i] == b'_' && i + 1 < t.len() && t[i + 1] == b'_' { 2 } else { 1 }
+    };
+    out
+}
+
+// `was` with each stand-in's row in its place.
+fn moved(cx: &mut Cx, w: &Rewrite) -> Buf<Has> with Alloc, Panic {
+    let out: Buf<Has> = Buf::new();
+    for &h in &w.was {
+        let es: Buf<EffectId> = Buf::new();
+        for &e in cx.types.effects.get(h.row.0) {
+            if let Some(r) = stands_for(w, e) {
+                es.extend_from_slice(cx.types.effects.get(r.0))
+            } else {
+                es.push(e)
+            }
+        };
+        let r = row(cx, &es);
+        out.push(Has { param: h.param, row: r })
+    };
+    out
+}
+
+fn copy_fn(
+    cx: &mut Cx,
+    c: &mut Copier,
+    bases: &Bases,
+    f: FnId,
+    at: &Buf<Row>,
+    file: FileId,
+    to: FnId,
+    r: &mut Reached,
+) with Alloc, Panic {
+    let Some(&b) = bases.fns.get(&f) else { return };
+    let ss = cx.rowful.of_fn(f).expect("a function generic in a row");
+    let w = plain();
+    for i in 0..ss.count() {
+        let s = rows(&cx.rowful.slots, ss)[i];
+        let one = [s.stand_in];
+        let own = row(cx, &one);
+        w.was.push(Has { param: s.param, row: own });
+        w.is.push((s.stand_in, at[i]))
+    };
+    let caps = expanded(cx, &mut w, b.caps, true);
+    w.now = moved(cx, &w);
+    let tparams = bounds(cx, c, b.tparams, &w.now);
+    let body = if let Some(b) = b.body { Some(copy_block(&mut cx.core, b)) } else { None };
+    let order = after(c, file);
+    let core = cx.prog.fn_of(to).core;
+    let n = b;
+    n.core = core;
+    n.order = order;
+    n.public = false;
+    n.test = false;
+    n.evaluable = Evaluable::Implied;
+    n.caps = caps;
+    n.tparams = tparams;
+    n.body = body;
+    cx.prog.fns[usize::from(to.0)] = n;
+    r.items.push(Item::Fn(to));
+    if let Some(b) = body { block(cx, c, b, &w, file) }
+}
+
+fn copy_impl(
+    cx: &mut Cx,
+    c: &mut Copier,
+    bases: &Bases,
+    k: usize,
+    at: Row,
+    file: FileId,
+    r: &mut Reached,
+) with Alloc, Panic {
+    let Some((h, n)) = bases.impls[k] else { return };
+    let m = cx.rowful.impls[k];
+    let own = at == own_row(cx, m);
+    let w = plain();
+    for i in 0..cx.types.caps.get(h.caps).len() {
+        let e = cx.types.caps.get(h.caps)[i].effect;
+        if cx.rowful.is_stand_in(e) { w.is.push((e, at)) }
+    };
+    w.was.extend_from_slice(rows(&cx.rowful.has, m.has));
+    for s in rows(&cx.rowful.slots, m.params) { w.now.push(Has { param: s.param, row: at }) };
+    h.caps = expanded(cx, &mut w, h.caps, false);
+    h.effect = instance(cx, c, m.of, at);
+    let ops = ops_at(cx, m.of, at);
+    let cs: Buf<elab::prog::Clause> = Buf::from_slice(rows(&cx.prog.clauses, h.clauses));
+    for l in &mut cs {
+        for o in &ops { if o.name == l.op { l.kind = o.kind } };
+        if let Some(b) = l.body { l.body = Some(copy_block(&mut cx.core, b)) }
+    };
+    h.clauses = put(&mut cx.prog.clauses, &cs);
+    if let Some((x, b)) = h.finally { h.finally = Some((x, copy_block(&mut cx.core, b))) };
+    h.tparams = bounds(cx, c, h.tparams, &w.now);
+    n.tparams = bounds(cx, c, n.tparams, &w.now);
+    n.effect = h.effect;
+    if own && !m.closure {
+        cx.prog.handlers[usize::from(m.handler.0)] = h;
+        cx.prog.canons[usize::from(m.canon.0)] = n
+    } else {
+        if !own {
+            let t: Buf<u8> = Buf::from_slice(cx.names.text(h.core));
+            t.extend_from_str("__row");
+            if cx.types.effects.get(at.0).is_empty() { t.push(b'_') };
+            spelled(cx, at, "_", &mut t);
+            h.core = cx.names.of(&t)
+        };
+        if !m.closure {
+            let o = after(c, file);
+            h.order = o;
+            n.order = o
+        };
+        h.file = file;
+        let to = cx.prog.add_handler(h);
+        n.handler = to;
+        r.items.push(Item::Handler(to));
+        r.items.push(Item::Canon(cx.add_canon(n)))
+    };
+    handler_bodies(cx, c, &h, &w)
+}

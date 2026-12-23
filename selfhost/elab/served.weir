@@ -1,0 +1,57 @@
+// The effects whose capability is one region's (docs/core.md R-Home clause 5): `Alloc`, `Free`, and
+// each whose ops name `_` in their types. A capability of one in a function type or a closure
+// literal says its region, the `_` of the code that wrote it.
+use std::buf::{Buf};
+use elab::cap::{serves_region};
+use elab::cx::{Cx};
+use elab::types::{EffectId, FnTyId, Region, Ty, TyId};
+use table::{rows};
+
+pub fn served(cx: &Cx, e: EffectId) -> Bool with Alloc, Panic {
+    let seen: Buf<EffectId> = Buf::new();
+    serves(cx, e, &mut seen)
+}
+
+fn serves(cx: &Cx, e: EffectId, seen: &mut Buf<EffectId>) -> Bool with Alloc, Panic {
+    if serves_region(cx, e) { return true };
+    if seen.contains(&e) { return false };
+    seen.push(e);
+    for o in rows(&cx.prog.ops, cx.prog.effect(e).ops) {
+        if names_ambient(cx, o.ret, seen) { return true };
+        for p in rows(&cx.prog.params, o.params) {
+            if names_ambient(cx, p.ty, seen) { return true }
+        }
+    };
+    false
+}
+
+fn names_ambient(cx: &Cx, t: TyId, seen: &mut Buf<EffectId>) -> Bool with Alloc, Panic {
+    match cx.types.get(t) {
+        Ty::Named(_, home, ts) => {
+            if home == Some(Region::Ambient) { return true };
+            for &u in cx.types.tys(ts) { if names_ambient(cx, u, seen) { return true } };
+            false
+        },
+        Ty::Boxed(r, u) | Ty::RRef(r, u) | Ty::Ptr(r, u) | Ty::Gen(r, u) | Ty::Rc(_, r, u) => {
+            r == Region::Ambient || names_ambient(cx, u, seen)
+        },
+        Ty::Mem(r) => r == Region::Ambient,
+        Ty::Dyn(r, _, _, f) => r == Region::Ambient || in_fn(cx, f, seen),
+        Ty::Fn(f) => in_fn(cx, f, seen),
+        Ty::Borrow(_, u, _) | Ty::Slice(u) | Ty::Array(_, u) => names_ambient(cx, u, seen),
+        Ty::Atomic(u) | Ty::Mutex(u) | Ty::Cont(u, _) => names_ambient(cx, u, seen),
+        Ty::Queue(u, _) | Ty::Slots(u, _) => names_ambient(cx, u, seen),
+        _ => false,
+    }
+}
+
+fn in_fn(cx: &Cx, f: FnTyId, seen: &mut Buf<EffectId>) -> Bool with Alloc, Panic {
+    let f = cx.types.fn_of(f);
+    for c in cx.types.caps.get(f.caps) {
+        if (c.region ?? Region::Ambient) == Region::Ambient && serves(cx, c.effect, seen) {
+            return true
+        }
+    };
+    for &p in cx.types.tys(f.params) { if names_ambient(cx, p, seen) { return true } };
+    names_ambient(cx, f.ret, seen)
+}

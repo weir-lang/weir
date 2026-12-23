@@ -1,0 +1,391 @@
+// Closures (docs/surface.md §4, §5): a literal passed to a callback, a boxed one, and one at an
+// `Fn` bound, which is a struct of what it captures and a handler for the closure's trait.
+use std::buf::{Buf};
+use ast::{Mutability};
+use elab::call::{peeled, receiver};
+use elab::cap;
+use elab::capture;
+use elab::core;
+use elab::core::{Guard, Node, NodeId};
+use elab::cx::{Callback, Cx, Loop};
+use elab::hir;
+use elab::hir::{Expr, ExprId, Pat};
+use elab::lower::{block, block_here, expr, scoped, wanted_form, written};
+use elab::name::{ALLOC, CALL, FN_CORES, FNS, Name, WILD};
+use elab::prog::{CanonBound, Item};
+use elab::sig_ty::{Binders, Site, in_body_at, in_signature, names_region, row};
+use elab::trait_call::{required, requires};
+use elab::types::{CapParam, EffectId, FnTy, NO_TYS, Region, Ty, TyId, UNIT};
+use refuse::{Refuse};
+use table::{List, Span, put, rows};
+
+pub fn literal(cx: &mut Cx, c: hir::Closure, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    if let Some(b) = bound(cx, want) { return capture::closure(cx, c, b, want) };
+    let expected = match wanted_form(cx, want) {
+        Some(Ty::Fn(f)) => Some(cx.types.fn_of(f)),
+        Some(Ty::Dyn(_, _, _, _)) => return pack(cx, None, c, want),
+        _ => None,
+    };
+    let regions = regions(cx, c, expected);
+    let given = given(cx, c, expected);
+    let params: Buf<TyId> = Buf::new();
+    for i in 0..c.params.count() {
+        let (_, t) = rows(&cx.hir.binders, c.params)[i];
+        let hint = if let Some(f) = expected {
+            cx.types.tys(f.params).get(i).copied()
+        } else {
+            None
+        };
+        let of = match (t, hint) {
+            (Some(t), Some(h)) => {
+                let bound = if let hir::Type::Borrow(_, _, _) = cx.hir.ty_of(t) {
+                    if c.regions.len == 0 { elided(cx, regions, h) } else { None }
+                } else {
+                    None
+                };
+                let t = if let Some(n) = bound { in_body_at(cx, t, n) } else { written(cx, t) };
+                cx.unify(h, t);
+                t
+            },
+            (Some(t), None) => written(cx, t),
+            (None, Some(h)) => h,
+            (None, None) => cx.fresh_ty(),
+        };
+        params.push(of)
+    };
+    let hint = if let Some(f) = expected { Some(f.ret) } else { None };
+    let ret = match (c.ret, hint) {
+        (Some(t), _) => written(cx, t),
+        (None, Some(h)) => h,
+        (None, None) => cx.fresh_ty(),
+    };
+    if let Some(h) = hint {
+        cx.unify(h, ret);
+    };
+    let moves = moves(cx, c.moves);
+    let was = cx.here.ret;
+    cx.here.ret = ret;
+    let loops: Buf<Loop> = replace(&mut cx.here.loops, Buf::new());
+    let d = cx.open();
+    let caps = bind_row(cx, &given);
+    if let Some(atoms) = c.row { cx.names_row(atoms) };
+    let binders: Buf<core::Param> = Buf::new();
+    let several = blanks(cx, c);
+    for i in 0..c.params.count() {
+        let name = binder(cx, rows(&cx.hir.binders, c.params)[i].0);
+        binders.push(core::Param { name: cx.bind_listed(several, name, params[i]), ty: params[i] })
+    };
+    let from = cx.here.stmts.len();
+    let (body, ty) = if let Expr::Block(b) = cx.hir.get(c.body) {
+        block_here(cx, b, Some(ret), false)
+    } else {
+        let n = scoped(cx, c.body, Some(ret));
+        (cx.block_from(from, Some(n)), cx.ty(n))
+    };
+    cx.unify(ret, ty);
+    cx.close(d);
+    for i in 0..moves.count() {
+        let m = rows(&cx.core.moves, moves)[i];
+        if owns(cx, m.name) { cx.here.moved.push(m.name) }
+    };
+    cx.here.loops = loops;
+    cx.here.ret = was;
+    let types = cx.types.list(&params);
+    let caps = cx.types.caps.list(&caps);
+    let f = FnTy { regions, caps, params: types, ret, limit: None, portable: true };
+    let f = cx.types.fn_ty(f);
+    if let Some(w) = want {
+        cx.unify(w, f);
+    };
+    let params = put(&mut cx.core.params, &binders);
+    cx.mk(Node::Closure(core::Closure { regions, caps, params, ret, body, moves }), f)
+}
+
+// The `Fn` bound the type expected has at the call being lowered.
+fn bound(cx: &Cx, want: Option<TyId>) -> Option<Callback> with Panic {
+    let w = cx.infer.shallow(&cx.types, want?);
+    let Ty::Var(_) = cx.types.get(w) else { return None };
+    for &c in cx.here.callbacks.iter().rev() {
+        if cx.infer.shallow(&cx.types, c.ty) == w { return Some(c) }
+    };
+    None
+}
+
+// Whether several parameters of closure `c` are `_`.
+pub fn blanks(cx: &Cx, c: hir::Closure) -> Bool with Panic {
+    let n = 0;
+    for &(p, _) in rows(&cx.hir.binders, c.params) { if cx.hir.pat_of(p) is Pat::Wild { n += 1 } };
+    1 < n
+}
+
+pub fn binder(cx: &Cx, p: hir::PatId) -> Name with Panic, Refuse {
+    match cx.hir.pat_of(p) {
+        Pat::Bind(n) => n,
+        Pat::Wild => WILD,
+        _ => cx.later("a closure's pattern"),
+    }
+}
+
+// The region among `regions`, which a boxed closure's type binds, that its parameter of type `t`
+// names, if one alone: what a borrow written there leaves out.
+fn elided(cx: &mut Cx, regions: List<Name>, t: TyId) -> Option<Name> with Alloc, Panic {
+    let found: Option<Name> = None;
+    for i in 0..cx.types.names.get(regions).len() {
+        let n = cx.types.names.get(regions)[i];
+        if !names_region(cx, t, Region::Named(n)) { continue };
+        if found.is_some() { return None };
+        found = Some(n)
+    };
+    found
+}
+
+// The region parameters written, else the expected type's.
+fn regions(cx: &mut Cx, c: hir::Closure, f: Option<FnTy>) -> List<Name> with Alloc, Panic {
+    if c.regions.len == 0 { if let Some(f) = f { return f.regions } };
+    let ns: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, c.regions));
+    cx.types.names.list(&ns)
+}
+
+// The capabilities a closure's body has: its row's, else its expected type's.
+fn given(cx: &mut Cx, c: hir::Closure, f: Option<FnTy>) -> Buf<CapParam> with Alloc, Panic, Refuse {
+    if let Some(atoms) = c.row {
+        if atoms.len != 0 {
+            let b = Binders::new(Site::Code);
+            b.taken.extend_from_slice(rows(&cx.hir.names, c.regions));
+            for &(p, _) in rows(&cx.hir.binders, c.params) { b.taken.push(binder(cx, p)) };
+            let read = in_signature(cx.here.text);
+            read.outer = cx.here.outer;
+            read.self_ty = cx.here.self_ty;
+            read.types = cx.here.types;
+            row(cx, atoms, read, &mut b);
+            return Buf::from_slice(&b.caps[..])
+        }
+    };
+    let Some(f) = f else { return Buf::new() };
+    Buf::from_slice(cx.types.caps.get(f.caps))
+}
+
+// Brings `row` in scope, each under its own name in the body and another in Core W where an
+// enclosing capability has that.
+fn bind_row(cx: &mut Cx, row: &Buf<CapParam>) -> Buf<CapParam> with Alloc, Panic {
+    let out: Buf<CapParam> = Buf::new();
+    for &c in row {
+        c.name = cx.cap_name(c.name);
+        out.push(c)
+    };
+    for &c in &out, &w in row { cx.bind_cap_as(c, w.name) };
+    out
+}
+
+// The `move(…)` list, its guards lowered where the literal is.
+fn moves(cx: &mut Cx, ms: Span<hir::Moved>) -> Span<core::Moved> with Alloc, Panic, Refuse {
+    let out: Buf<core::Moved> = Buf::new();
+    for i in 0..ms.count() {
+        let m = rows(&cx.hir.moves, ms)[i];
+        let guard = if let Some(g) = m.guard { Some(guard(cx, g)) } else { None };
+        out.push(core::Moved { name: core_of(cx, m.name), guard })
+    };
+    put(&mut cx.core.moves, &out)
+}
+
+// A guard's block, whose moves are on no path but its own.
+pub fn guard(cx: &mut Cx, g: hir::Guard) -> Guard with Alloc, Panic, Refuse {
+    match g {
+        hir::Guard::Block(b) => {
+            let moved: Buf<Name> = Buf::from_slice(&cx.here.moved[..]);
+            let (b, _) = block(cx, b, Some(UNIT));
+            cx.here.moved = moved;
+            Guard::Block(b)
+        },
+        hir::Guard::Canonical(n) => Guard::Canonical(core_of(cx, n)),
+    }
+}
+
+// The Core W name of local `n` where a form names it; `self` a method's receiver.
+pub fn core_of(cx: &Cx, n: Name) -> Name {
+    let n = if n == elab::name::SELF && cx.here.method { elab::name::SELF_PARAM } else { n };
+    if let Some(l) = cx.local(n) { l.core } else { n }
+}
+
+// Whether Core W local `x` is a region owner.
+pub fn owns(cx: &Cx, x: Name) -> Bool with Panic {
+    for l in &cx.here.locals {
+        if l.core == x { if let Ty::Owner(_, _) = cx.form_of(l.ty) { return true } }
+    };
+    false
+}
+
+// `Box::new(|…| …)` where a boxed closure is expected.
+pub fn boxed(cx: &mut Cx, m: Mutability, c: ExprId, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let Expr::Closure(c) = cx.hir.get(c) else { Panic.panic("`dyn` boxes a closure") };
+    pack(cx, Some(m), c, want)
+}
+
+fn pack(cx: &mut Cx, m: Option<Mutability>, c: hir::Closure, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let (region, mutability, holds, f) = match wanted_form(cx, want) {
+        Some(Ty::Dyn(r, m, h, f)) => (Some(cx.infer.region(r)), Some(m), h, Some(f)),
+        _ => (None, None, false, None),
+    };
+    let to = m ?? mutability ?? Mutability::Shared;
+    let at = match region {
+        Some(Region::Var(_)) | None => cx.ambient(),
+        Some(r) => r,
+    };
+    let cap = cap::need(cx, cx.prelude_effect(ALLOC), NO_TYS, at);
+    let inner = if let Some(f) = f { Some(cx.types.of(Ty::Fn(f))) } else { None };
+    let n = literal(cx, c, inner);
+    let Ty::Fn(f) = cx.form(n) else { Panic.panic("a closure's type") };
+    let ty = cx.types.of(Ty::Dyn(cap.region ?? at, to, holds, f));
+    if let Some(w) = want {
+        cx.unify(w, ty);
+    };
+    cx.mk(Node::Dyn(cap.cap, to, holds, n), ty)
+}
+
+// Whether `e` is one of `std::fun`'s traits, `Fn0` to `Fn3`.
+pub fn is_closure_trait(cx: &Cx, e: EffectId) -> Bool with Panic {
+    FN_CORES.contains(&cx.prog.effect(e).core)
+}
+
+// The `Fn` bounds of parameter `n`, as written.
+fn bounds_of(cx: &Cx, n: Name) -> Buf<CanonBound> with Alloc, Panic {
+    let out: Buf<CanonBound> = Buf::new();
+    for p in rows(&cx.prog.tparams, cx.here.tparams) {
+        if p.name != n { continue };
+        for &b in rows(&cx.prog.canon_bounds, p.canon) {
+            if is_closure_trait(cx, b.effect) { out.push(b) }
+        }
+    };
+    out
+}
+
+// Whether a value of type `t` is called through an `Fn` bound or impl.
+pub fn is_callable(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    match cx.form_of(t) {
+        Ty::Param(n) => !bounds_of(cx, n).is_empty(),
+        Ty::Named(_, _, _) => {
+            for n in 0..4 { if of_arity(cx, n, t).is_some() { return true } };
+            false
+        },
+        _ => false,
+    }
+}
+
+// The closure trait of `n` arguments, if type `t` has it.
+fn of_arity(cx: &mut Cx, n: usize, t: TyId) -> Option<EffectId> with Alloc, Panic {
+    let Some(Item::Effect(e)) = cx.prog.item(FN_CORES.get(n).copied()?) else { return None };
+    if cap::implements(cx, e, t) { Some(e) } else { None }
+}
+
+// A trait not `std::fun`'s whose method `call` type `t` has; with `named`, only one its file names
+// `Fn0` to `Fn3`, as its bounds written `Fn(…)` do.
+fn other(cx: &mut Cx, t: TyId, named: Bool) -> Option<EffectId> with Alloc, Panic {
+    let next = cx.prog.traits_with(CALL);
+    while let Some(d) = next {
+        next = cx.prog.next_with(d);
+        if is_closure_trait(cx, d.of) { continue };
+        if named && !FNS.contains(&cx.prog.effect(d.of).name) { continue };
+        if cap::implements(cx, d.of, t) { return Some(d.of) }
+    };
+    None
+}
+
+// Whether `f.call(…)` on a value of type `t` is a closure's call: no other trait gives it one.
+pub fn has_call(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    is_callable(cx, t) && other(cx, t, false).is_none()
+}
+
+// Of `bounds` of one arity, the one the arguments' types fit, each as it is or weakened.
+fn fitting(cx: &mut Cx, bounds: &Buf<CanonBound>, args: Span<ExprId>) -> CanonBound with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let found = cx.tried(|cx: &mut Cx| {
+        let ats: Buf<TyId> = Buf::new();
+        for i in 0..args.count() {
+            let n = expr(cx, cx.hir.nth(args, i), None);
+            ats.push(cx.ty(n))
+        };
+        let found: Option<CanonBound> = None;
+        for &b in bounds {
+            let s = cx.infer.trial();
+            let fit = true;
+            for i in 0..ats.len() { fit = fit && fits(cx, ats[i], cx.types.tys(b.args)[i]) };
+            cx.infer.undo(s);
+            if fit { found = Some(b) }
+        };
+        found
+    });
+    found ?? cx.later("a call no `Fn` bound fits")
+}
+
+// Whether an argument of type `at` fits a parameter of type `p`: a `&mut` weakens to `&`, a `&` of
+// boxes to one of what they hold.
+fn fits(cx: &mut Cx, at: TyId, p: TyId) -> Bool with Alloc, Panic {
+    if agree(cx, at, p) { return true };
+    let (Ty::Borrow(from, a, _), Ty::Borrow(to, w, _)) = (cx.form_of(at), cx.form_of(p)) else {
+        return false
+    };
+    if to == Mutability::Mut && from != Mutability::Mut { return false };
+    loop {
+        if agree(cx, a, w) { return true };
+        let Ty::Boxed(_, u) = cx.form_of(a) else { return false };
+        a = u
+    }
+}
+
+fn agree(cx: &mut Cx, a: TyId, b: TyId) -> Bool with Alloc, Panic {
+    let a = cx.types.list(&[a]);
+    let b = cx.types.list(&[b]);
+    cx.infer.matches(&cx.types, a, b)
+}
+
+// `f(…)` or `f.call(…)`, `f` the lowered `n`, begun at `before`, through its type's `Fn` bound or
+// impl: `call` takes it `&mut`.
+pub fn call(
+    cx: &mut Cx,
+    before: u32,
+    n: NodeId,
+    args: Span<ExprId>,
+    want: Option<TyId>,
+) -> NodeId with Alloc, Panic, Refuse {
+    let (t, depth) = peeled(cx, cx.ty(n));
+    if let Some(e) = other(cx, t, true) { return requires(cx, e, CALL, before, n, args, want) };
+    let bound: Option<List<TyId>> = None;
+    let e = match cx.form_of(t) {
+        Ty::Param(p) => {
+            let of: Buf<CanonBound> = Buf::new();
+            for b in &bounds_of(cx, p) {
+                if cx.types.tys(b.args).len() == args.count() + 1 { of.push(*b) }
+            };
+            let b = if 1 < of.len() { Some(fitting(cx, &of, args)) } else { of.pop() };
+            if let Some(b) = b { bound = Some(b.args) };
+            b.map(|b| b.effect)
+        },
+        Ty::Named(_, _, _) => of_arity(cx, args.count(), t),
+        _ => None,
+    };
+    let Some(e) = e else { cx.later("a call of a value of this type") };
+    let all = cap::at_self(cx, e, t);
+    if let Some(b) = bound {
+        cap::fixes(cx, all, b);
+    } else {
+        cap::canonical(cx, e, all, None);
+    };
+    let n = receiver(cx, before, n, depth, hir::Recv::Borrow(Mutability::Mut));
+    let o = cx.prog.own_op(e, CALL).expect("a closure's trait has it");
+    required(cx, e, o, all, bound, Some(n), args, want)
+}

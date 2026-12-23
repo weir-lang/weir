@@ -2,12 +2,12 @@
 // a mask one truth for each; the operations a scalar has too are in native/arith.weir.
 use native::types::{TyId, Ty, BOOL, U64, USIZE};
 use native::index::{Index, Call};
-use native::op::{Lanes, Fold};
+use builtin::{Lanes, Fold, Op};
 use native::lower::{Cx};
 use native::expr::{Out, To, DEAD, deliver, signed};
 use native::value::{arg, type_arg, view_arg, panic_of, trap_if, if_some, some, room_for, unit};
 use native::mir::{Code, Val, Rep, Bin, Un, Test, Inst as Do, load, within, bin, un, test, select};
-use native::refuse::{Refuse};
+use refuse::{Refuse};
 
 const OOB: Str = "vector out of bounds";
 
@@ -21,6 +21,27 @@ fn lane(cx: &Cx, idx: &Index, t: TyId) -> (u32, TyId) with Alloc, Panic, Refuse 
         cx.refuse(idx, "a vector of floats, in", cx.here.unit)
     };
     (n, e)
+}
+
+pub fn reduce(cx: &mut Cx, idx: &Index, f: Fold, c: Call, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let v = arg(cx, idx, c, 0, None)?;
+    let (_, e) = lane(cx, idx, v.ty);
+    let s = signed(cx, e);
+    let k = match f {
+        Fold::Add => Un::ReduceAdd,
+        Fold::And => Un::ReduceAnd,
+        Fold::Or => Un::ReduceOr,
+        Fold::Xor => Un::ReduceXor,
+        Fold::Min => if s { Un::ReduceMinS } else { Un::ReduceMinU },
+        Fold::Max => if s { Un::ReduceMaxS } else { Un::ReduceMaxU },
+    };
+    let r = un(k, cx.layout(idx, v.ty).rep, v.val);
+    Some(deliver(cx, idx, e, r, to))
 }
 
 pub fn lanes(cx: &mut Cx, idx: &Index, o: Lanes, c: Call, to: To) -> Out with
@@ -126,20 +147,8 @@ fn lanes_op(cx: &mut Cx, idx: &Index, o: Lanes, c: Call, to: To) -> Option<Out> 
             put(Do::Store(cx.layout(idx, v.ty).rep, v.val, at, cx.layout(idx, t).align));
             Out { ty: t, val: at }
         },
-        Lanes::Reduce(f) => {
-            let v = arg(cx, idx, c, 0, None)?;
-            let (_, e) = lane(cx, idx, v.ty);
-            let s = signed(cx, e);
-            let k = match f {
-                Fold::Add => Un::ReduceAdd,
-                Fold::And => Un::ReduceAnd,
-                Fold::Or => Un::ReduceOr,
-                Fold::Xor => Un::ReduceXor,
-                Fold::Min => if s { Un::ReduceMinS } else { Un::ReduceMinU },
-                Fold::Max => if s { Un::ReduceMaxS } else { Un::ReduceMaxU },
-            };
-            let r = un(k, cx.layout(idx, v.ty).rep, v.val);
-            deliver(cx, idx, e, r, to)
+        Lanes::Bitcast | Lanes::Reverse | Lanes::Madd | Lanes::SaturatingMadd => {
+            cx.unlowered(idx, Op::Lanes(o))
         },
         // One lane through memory, which LLVM keeps in the register.
         Lanes::Lane | Lanes::WithLane => {

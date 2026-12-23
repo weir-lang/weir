@@ -17,15 +17,16 @@ use std::buf::{Buf};
 use std::map::{HashMap};
 use std::string::{String};
 use ast::{InlineHint};
-use native::intern::{List};
+use builtin::{Op};
+use table::{List, Span, rows};
 use native::types::{Types, Ty, TyId, EnvId, Region, ROOT, UNIT, NEVER};
 use native::index::{Index, FnId, VarId, CapVar, LoopId, ConstId, EffectAt, CapParam, Body, Name};
-use native::index::{Block, Span, rows, CapUse};
+use native::index::{Block, CapUse};
 use native::insts::{Insts, Inst, What, Cap, ClosureAt, HandlerAt, NO_FNS};
 use native::layout::{Layouts, Layout};
 use native::mir::{Mir, Build, Code, Rep, Val, Slot, Label, Global, Inst as Do, Rt, FunId};
 use native::mir::{load};
-use native::refuse::{Refuse, refuse_name};
+use refuse::{Refuse, refuse_name};
 use native::expr::{block, To};
 use native::drop::{Drops, glue, release_held, discarded};
 use native::tracked::{Owners, backing};
@@ -104,10 +105,11 @@ pub struct Here {
     // The pad that returns it.
     pub leave: Scope,
     // In drop glue: the capabilities it was given, which its `drop` block's come before; where
-    // the block's `return` goes; and the fields the block moved out of `self`.
+    // the block's `return` goes; and per field that has glue, where it is kept whether the block
+    // left it to destroy: it may move one on some path only, and give one back.
     pub outer: Buf<Bound>,
     pub after: Option<Label>,
-    pub moved: Buf<u32>,
+    pub whole: Buf<Option<Val>>,
     // The region the literal lowered next is placed in, where a `new` or an `alloc_ref` says.
     pub placed: Option<Region>,
     // What each `comptime` binder around stands for.
@@ -163,7 +165,7 @@ impl Here {
             leave: Scope { part: Part::Owner(UNIT, Val::Undef), pad: Label(0), entered: false },
             outer: Buf::new(),
             after: None,
-            moved: Buf::new(),
+            whole: Buf::new(),
             placed: None,
             binders: Buf::new(),
         }
@@ -257,6 +259,11 @@ impl Cx {
         refuse_name(what, idx.text(name), idx.text(self.here.unit))
     }
 
+    // Refuses built-in `o`, which has no lowering.
+    pub fn unlowered(&self, idx: &Index, o: Op) -> ! with Alloc, Panic, Refuse {
+        refuse_name("the built-in", o.name().as_bytes(), idx.text(self.here.unit))
+    }
+
     // Refuses a form of the slice that has no lowering yet.
     pub fn later(&self, idx: &Index, what: Str) -> ! with Alloc, Panic, Code, Refuse {
         put(Do::Unreachable);
@@ -282,7 +289,7 @@ impl Cx {
         self.here.frame = None;
         self.here.outer.clear();
         self.here.after = None;
-        self.here.moved.clear();
+        self.here.whole.clear();
         self.here.binders.clear();
         self.here.word = slot(8, 8);
         self.here.leave = Scope {
@@ -436,10 +443,7 @@ pub fn result_rep(cx: &mut Cx, idx: &Index, t: TyId) -> Option<Rep> with Alloc, 
 }
 
 pub fn in_memory(cx: &mut Cx, idx: &Index, t: TyId) -> Bool with Alloc, Panic, Refuse {
-    match cx.layout(idx, t).rep {
-        Rep::Memory => true,
-        _ => false,
-    }
+    cx.layout(idx, t).rep is Rep::Memory
 }
 
 // Pushes how a function of result `ret`, capabilities `caps` and parameters `params` takes them,
@@ -476,9 +480,7 @@ pub fn bind_caps(
     at: u32,
 ) -> u32 with Alloc, Panic {
     let next = at;
-    let n = first.0;
-    for i in 0..usize::from(ps.len) {
-        let p = rows(&idx.cap_params, ps)[i];
+    for p in rows(&idx.cap_params, ps), i in 0usize.., n in first.0.. {
         let cap = cx.insts.caps_of(caps)[i];
         let word = if cx.insts.held(cap) {
             next += 1;
@@ -490,9 +492,8 @@ pub fn bind_caps(
         let region = cx.types.region(p.region, cx.here.env);
         let effect = EffectAt { effect: p.effect.effect, args };
         cx.bind_cap(CapVar(n), Bound { cap, word, effect, region });
-        if first.0 != 0 && carries(idx, p.effect.effect) { cx.name_region(CapVar(n), region) };
-        n += 1
-    }
+        if first.0 != 0 && carries(idx, p.effect.effect) { cx.name_region(CapVar(n), region) }
+    };
     next
 }
 
@@ -508,8 +509,7 @@ pub fn bind_params(
     at: u32,
 ) with Alloc, Panic, Code, Refuse {
     let callbacks = 0usize;
-    let i = 0u32;
-    for t in tys {
+    for t in tys, i in 0u32.. {
         let l = cx.layout(idx, *t);
         let v = Val::Param(at + i);
         let home = match l.rep {
@@ -528,16 +528,12 @@ pub fn bind_params(
         };
         cx.bind(VarId(first.0 + i), Local { ty: *t, at: home, closure });
         // Handed over, so it ends here unless the code moves it on.
-        cx.hold_local(idx, *t, home);
-        i += 1
+        cx.hold_local(idx, *t, home)
     }
 }
 
 pub fn is_callback(cx: &Cx, t: TyId) -> Bool with Panic {
-    match cx.types.get(t) {
-        Ty::Fn(_, _) => true,
-        _ => false,
-    }
+    cx.types.get(t) is Ty::Fn(_, _)
 }
 
 // Lowers the program from its `main` into `m`, `main`'s function first.

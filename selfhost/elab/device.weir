@@ -1,0 +1,359 @@
+// The built-ins of tasks and the device (docs/systems.md §11): queues and slot tables of
+// continuations, the ops a device runs, atomics and fences.
+use ast::{Kind, Mutability};
+use builtin::{Cell, Device, Disk, Slot, Sys, Tasks};
+use elab::builtins::{Made, Root, given, option, result, root};
+use elab::call::{weaken};
+use elab::cx::{Cx};
+use elab::hir::{ExprId};
+use elab::lower::{expr, wanted_form};
+use elab::name::{ORDERING};
+use elab::types::{BOOL, BYTES, INT, NO_TYS, Ty, TyId, U8, UNIT, USIZE};
+use refuse::{Refuse};
+use table::{Span};
+use token::{IntTy};
+
+// The built-in the method `m` of an `Atomic` is.
+pub fn atomic(m: &[u8]) -> Option<Cell> {
+    Some(match m {
+        b"load" => Cell::Load,
+        b"store" => Cell::Store,
+        b"swap" => Cell::Swap,
+        b"fetch_add" => Cell::Add,
+        b"fetch_sub" => Cell::Sub,
+        b"fetch_and" => Cell::And,
+        b"fetch_or" => Cell::Or,
+        b"fetch_xor" => Cell::Xor,
+        b"fetch_max" => Cell::Max,
+        b"fetch_min" => Cell::Min,
+        b"compare_exchange" => Cell::CompareExchange,
+        b"compare_exchange_weak" => Cell::CompareExchangeWeak,
+        b"into_inner" => Cell::IntoInner,
+        _ => return None,
+    })
+}
+
+// The prelude's memory orders.
+pub fn ordering(cx: &mut Cx) -> TyId with Alloc, Panic {
+    given(cx, ORDERING, NO_TYS)
+}
+
+// Each of these answers the result's type, the operands lowered into `m`.
+pub fn tasks(cx: &mut Cx, m: &mut Made, o: Tasks, es: &[ExprId], want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    match o {
+        Queue => {
+            for &e in es {
+                m.arg(cx, e, None);
+            };
+            if let Some(Ty::Queue(t, k)) = wanted_form(cx, want) {
+                cx.types.of(Ty::Queue(t, k))
+            } else {
+                cx.types.of(Ty::NewQueue)
+            }
+        },
+        Slots => {
+            m.backed(cx);
+            for &e in es {
+                m.arg(cx, e, None);
+            };
+            if let Some(Ty::Slots(t, k)) = wanted_form(cx, want) {
+                cx.types.of(Ty::Slots(t, k))
+            } else {
+                cx.types.of(Ty::NewSlots)
+            }
+        },
+        Push => {
+            let t = queued(cx, m, es[0]);
+            m.arg(cx, es[1], Some(t));
+            UNIT
+        },
+        Pop => queued(cx, m, es[0]),
+        Task | TaskIn => {
+            for &e in es {
+                m.arg(cx, e, None);
+            };
+            cx.types.of(Ty::Cont(UNIT, Kind::Once))
+        },
+        DropEmpty | Migrate => {
+            for &e in es {
+                m.arg(cx, e, None);
+            };
+            UNIT
+        },
+    }
+}
+
+pub fn disk(cx: &mut Cx, m: &mut Made, o: Disk, es: &[ExprId]) -> TyId with Alloc, Panic, Refuse {
+    rooted(cx, m, Root::Loopback);
+    for &e in es, i in 0.. {
+        let t = if o is Disk::Lose && i == 0 { descriptor(cx) } else { INT };
+        m.arg(cx, e, Some(t));
+    };
+    INT
+}
+
+pub fn sys(cx: &mut Cx, m: &mut Made, o: Sys, es: &[ExprId], want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    match o {
+        Run => {
+            rooted(cx, m, Root::Sys);
+            m.arg(cx, es[0], want)
+        },
+        Try => {
+            rooted(cx, m, Root::Sys);
+            let t = m.arg(cx, es[0], None);
+            option(cx, t)
+        },
+        RunIn => {
+            rooted(cx, m, Root::Sys);
+            table(cx, m, es[0]);
+            let t = m.arg(cx, es[1], None);
+            for &e in &es[2..] {
+                m.arg(cx, e, None);
+            };
+            option(cx, t)
+        },
+        ParkTimeout => {
+            m.arg(cx, es[0], Some(INT));
+            BOOL
+        },
+        MapBytes => {
+            let t = descriptor(cx);
+            m.arg(cx, es[0], Some(t));
+            BYTES
+        },
+    }
+}
+
+// The operand of `atomic` or `mutex`, a cell of the type written, else `held`, what the type
+// expected holds; its type.
+fn kept(cx: &mut Cx, m: &mut Made, e: ExprId, held: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let t = if let Some(t) = m.first() {
+        t
+    } else if let Some(t) = held {
+        t
+    } else {
+        cx.fresh_ty()
+    };
+    m.arg(cx, e, Some(t));
+    m.infers(t);
+    t
+}
+
+pub fn mutex(cx: &mut Cx, m: &mut Made, es: &[ExprId], want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let held = if let Some(Ty::Mutex(t)) = wanted_form(cx, want) { Some(t) } else { None };
+    let t = kept(cx, m, es[0], held);
+    cx.types.of(Ty::Mutex(t))
+}
+
+pub fn atomic_op(cx: &mut Cx, m: &mut Made, o: Cell, es: &[ExprId], want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    match o {
+        New => {
+            let held = if let Some(Ty::Atomic(t)) = wanted_form(cx, want) { Some(t) } else { None };
+            let t = kept(cx, m, es[0], held);
+            cx.types.of(Ty::Atomic(t))
+        },
+        IntoInner => {
+            let t = if let Some(t) = m.first() { t } else { cx.fresh_ty() };
+            let of = cx.types.of(Ty::Atomic(t));
+            m.arg(cx, es[0], Some(of));
+            t
+        },
+        Load => {
+            let t = cell(cx, m, es[0]);
+            let o = ordering(cx);
+            m.arg(cx, es[1], Some(o));
+            t
+        },
+        CompareExchange | CompareExchangeWeak => {
+            let t = cell(cx, m, es[0]);
+            let o = ordering(cx);
+            m.arg(cx, es[1], Some(t));
+            m.arg(cx, es[2], Some(t));
+            m.arg(cx, es[3], Some(o));
+            m.arg(cx, es[4], Some(o));
+            result(cx, t, t)
+        },
+        Store | Swap | Add | Sub | And | Or | Xor | Max | Min => {
+            let t = cell(cx, m, es[0]);
+            let order = ordering(cx);
+            m.arg(cx, es[1], Some(t));
+            m.arg(cx, es[2], Some(order));
+            if o is Store { UNIT } else { t }
+        },
+    }
+}
+
+// An atomic operation's `&Atomic<T>`; `T`.
+fn cell(cx: &mut Cx, m: &mut Made, e: ExprId) -> TyId with Alloc, Panic, Refuse {
+    let t = if let Some(t) = m.first() { t } else { cx.fresh_ty() };
+    let of = cx.types.of(Ty::Atomic(t));
+    let of = cx.types.borrow(Mutability::Shared, of);
+    m.arg(cx, e, Some(of));
+    t
+}
+
+// `&Fd`.
+fn descriptor(cx: &mut Cx) -> TyId with Alloc, Panic {
+    let t = cx.types.of(Ty::Fd);
+    cx.types.borrow(Mutability::Shared, t)
+}
+
+// The root's capability the call takes, unless one is written.
+fn rooted(cx: &mut Cx, m: &mut Made, r: Root) with Alloc, Panic {
+    if m.capped { return };
+    if let Some(c) = root(cx, r) { m.caps.push(c) }
+}
+
+// A queue operand; the continuations it holds.
+fn queued(cx: &mut Cx, m: &mut Made, e: ExprId) -> TyId with Alloc, Panic, Refuse {
+    let q = m.at(cx, e);
+    let f = match cx.form(q) {
+        Ty::Borrow(_, u, _) => cx.form_of(u),
+        f => f,
+    };
+    let Ty::Queue(t, k) = f else { cx.later("a queue of this type") };
+    cx.types.of(Ty::Cont(t, k))
+}
+
+// A slot table operand; the continuations it holds, once its type says.
+fn table(cx: &mut Cx, m: &mut Made, e: ExprId) -> Option<TyId> with Alloc, Panic, Refuse {
+    let s = m.at(cx, e);
+    let Ty::Slots(t, k) = cx.form(s) else { return None };
+    Some(cx.types.of(Ty::Cont(t, k)))
+}
+
+pub fn slot(cx: &mut Cx, m: &mut Made, o: Slot, es: &[ExprId]) -> TyId with Alloc, Panic, Refuse {
+    match o {
+        Enabled | ReapAt | FailAt | ShortAt | BytesAt | LabelAt => rooted(cx, m, Root::Loopback),
+        // A cancel request reaches the table's blocking calls too, through the handler's `Sys`.
+        CancelAll => {
+            let device = root(cx, Root::Device).is_some();
+            rooted(cx, m, if device { Root::Device } else { Root::Sys })
+        },
+        Submit | Reap | Cancel | Kill => rooted(cx, m, Root::Device),
+        _ => (),
+    };
+    let held = table(cx, m, es[0]);
+    let waker = cx.types.of(Ty::Waker);
+    let rest = &es[1..];
+    match o {
+        Park => {
+            m.arg(cx, rest[0], Some(waker));
+            m.arg(cx, rest[1], held);
+        },
+        PushReady => {
+            m.arg(cx, rest[0], held);
+        },
+        Wake | Cancel => {
+            m.arg(cx, rest[0], Some(waker));
+        },
+        Submit => {
+            m.arg(cx, rest[0], Some(waker));
+            for &e in &rest[1..] {
+                m.arg(cx, e, None);
+            }
+        },
+        LabelAt => {
+            m.arg(cx, rest[0], Some(INT));
+            m.arg(cx, rest[1], Some(BOOL));
+        },
+        GroupJoin | GroupClose | GroupCancel => {
+            for &e in rest {
+                m.arg(cx, e, None);
+            }
+        },
+        _ => for &e in rest {
+            m.arg(cx, e, Some(INT));
+        },
+    };
+    match o {
+        New => waker,
+        Group => cx.types.of(Ty::Group),
+        Take | TakeParked | TakeJoinedParked => {
+            held ?? cx.later("a slot table of a type not known")
+        },
+        Wake | Next | Parked | Killed | GroupCancelled | JoinedParked => BOOL,
+        Label | LabelAt | Reap | ReapAt | FailAt | ShortAt | BytesAt | Inflight | Enabled => INT,
+        Park | PushReady | Drop | Done | Submit | Cancel | CancelAll | Kill => UNIT,
+        GroupJoin | GroupClose | GroupCancel => UNIT,
+    }
+}
+
+// What a device op takes at a position.
+enum Takes: forget copy {
+    Descriptor,
+    Owned,
+    Bytes,
+    Room,
+    Offset,
+    Address,
+    Port,
+    Int,
+}
+
+pub fn op(cx: &mut Cx, m: &mut Made, o: Device, es: &[ExprId]) -> TyId with Alloc, Panic, Refuse {
+    for i in 0..es.len() {
+        let takes = match (o, i) {
+            (Listen | Connect, 0) => Takes::Address,
+            (Listen | Connect, 1) => Takes::Port,
+            (Timeout, 0) => Takes::Int,
+            (Preopen, 0) => Takes::Bytes,
+            (Getrandom, 0) => Takes::Room,
+            (Close, 0) => Takes::Owned,
+            (_, 0) => Takes::Descriptor,
+            (Recv | ReadAt | List | Fstat, 1) => Takes::Room,
+            (Poll | Shutdown | Sockname, 1) => Takes::Int,
+            (_, 1) => Takes::Bytes,
+            (ReadAt | WriteAt | List, 2) => Takes::Offset,
+            (Renameat | Symlinkat, 2) => Takes::Bytes,
+            (Readlinkat | Sockname, 2) => Takes::Room,
+            (_, 2) => Takes::Int,
+            _ => Takes::Room,
+        };
+        let want = match takes {
+            Takes::Descriptor => descriptor(cx),
+            Takes::Owned => cx.types.of(Ty::Fd),
+            Takes::Bytes => BYTES,
+            Takes::Room => cx.types.view(Mutability::Mut, U8),
+            Takes::Offset => USIZE,
+            Takes::Address => elab::types::U32,
+            Takes::Port => cx.types.of(Ty::Fixed(IntTy::U16)),
+            Takes::Int => INT,
+        };
+        let before = cx.before();
+        let n = expr(cx, es[i], Some(want));
+        let n = weaken(cx, want, Span::none(), before, n);
+        cx.expect(Some(want), n);
+        m.args.push(n)
+    };
+    let ok = match o {
+        Now | Realtime => return INT,
+        Timeout | Getrandom => return UNIT,
+        Poll => INT,
+        Accept | Listen | Connect | Openat | Cwd | Preopen => cx.types.of(Ty::Fd),
+        Close | Mkdirat | Removeat | Renameat | Sync | Symlinkat | Shutdown => UNIT,
+        Recv | Send | ReadAt | WriteAt | Size | List | Statat | Fstat | Readlinkat => USIZE,
+        Sockname => USIZE,
+    };
+    result(cx, ok, INT)
+}

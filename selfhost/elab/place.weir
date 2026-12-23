@@ -1,0 +1,470 @@
+// Names, places and what is done to them (docs/surface.md §5, §10): a field, a dereference, a
+// borrow, an assignment.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::string::{String};
+use ast::{Mutability};
+use builtin::{Generational, Op};
+use elab::cap::{panic_cap};
+use elab::core::{Call, Callee, Cap, Node, NodeId};
+use elab::cx::{Cx};
+use elab::hir;
+use elab::hir::{Expr, ExprId, Path};
+use elab::lower::{expr};
+use elab::make;
+use elab::name::{Name, SELF, SELF_PARAM, SELF_TY};
+use elab::op;
+use elab::prog::{Head, Item};
+use elab::reflect;
+use elab::scope::{Resolved};
+use elab::sig::{head};
+use elab::types::{Binds, ConstId, DataId, NO_TYS, Region, Ty, TyId, UNIT, USIZE};
+use elab::trait_call;
+use elab::view;
+use refuse::{Refuse};
+use table::{List, Span, put, rows};
+
+// How a place is used, which an index step on its path takes its container for.
+pub enum Use: forget copy {
+    Read,
+    Borrow(Mutability),
+    Assign,
+}
+
+impl Eq for Use = DeriveEq;
+
+// Whether the use writes the place.
+pub fn exclusive(u: Use) -> Bool {
+    u is Use::Borrow(Mutability::Mut) | Use::Assign
+}
+
+// A name as a value, written at byte `at`.
+pub fn name(cx: &mut Cx, n: Name, at: u32, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+    let n = if n == SELF { SELF_PARAM } else { n };
+    if let Some(l) = cx.local(n) {
+        if let Ty::Owner(_, _) = cx.form_of(l.ty) { cx.here.moved.push(l.core) };
+        let v = cx.mk(Node::Var(l.core), l.ty);
+        return cx.expect(want, v)
+    };
+    // A handler's state is no value: only its fields are read (`state`).
+    if n == SELF_PARAM { return cx.mk(Node::Var(SELF), UNIT) };
+    let found = cx.scopes.item(&cx.names, cx.here.file, n);
+    if let Some(i) = found { cx.whole(i) };
+    match found {
+        Some(Item::Variant(d, i)) => return make::variant(cx, d, i, None, None, want),
+        Some(Item::Const(c)) => return constant(cx, c, want),
+        _ => (),
+    };
+    if let Some(v) = expected(cx, None, n, want) { return v };
+    let count = match found {
+        Some(Item::Fn(f)) => {
+            let sig = cx.prog.fn_of(f);
+            sig.params.count()
+        },
+        Some(Item::Data(d)) => cx.prog.fields_of(d).count(),
+        None if n == SELF_TY => cx.prog.fields_of(own(cx)).count(),
+        _ => cx.later_of("the name", n),
+    };
+    let f = function(cx, n, at, count);
+    expr(cx, f, want)
+}
+
+// The variant `n` of the enum expected, written `of::n` or alone, which no name in scope is.
+fn expected(cx: &mut Cx, of: Option<Name>, n: Name, want: Option<TyId>) -> Option<NodeId> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let form = cx.form_of(want?);
+    while let Ty::Borrow(_, t, _) = form { form = cx.form_of(t) };
+    let Ty::Named(d, _, _) = form else { return None };
+    if let Some(e) = of { if cx.prog.data(d).name != e { return None } };
+    let i = cx.prog.variant_named(d, n)?;
+    Some(make::variant(cx, d, i, None, None, want))
+}
+
+// `|a, …| n(a, …)`, what a function's or a tuple struct's name is as a value: a closure written
+// where the name is, at byte `at`.
+fn function(cx: &mut Cx, n: Name, at: u32, count: usize) -> ExprId with Alloc, Panic {
+    let params: Buf<(hir::PatId, Option<hir::TypeId>)> = Buf::new();
+    let args: Buf<ExprId> = Buf::new();
+    for i in 0..count {
+        let t = String::from_fmt(f"__f{i}");
+        let a = cx.names.of(t.as_bytes());
+        params.push((cx.hir.pat(hir::Pat::Bind(a)), None));
+        args.push(cx.hir.expr(Expr::Name(a), 0))
+    };
+    let callee = cx.hir.expr(Expr::Name(n), 0);
+    let args = put(&mut cx.hir.expr_lists, &args);
+    let call = Expr::Call(hir::Call { callee, targs: None, caps: None, args });
+    let body = cx.hir.expr(call, at);
+    let params = put(&mut cx.hir.binders, &params);
+    let regions = Span::none();
+    let moves = Span::none();
+    let c = hir::Closure { regions, params, ret: None, row: None, moves, body };
+    cx.hir.expr(Expr::Closure(c), 0)
+}
+
+// The struct or enum `Self` names.
+pub fn own(cx: &Cx) -> DataId with Panic, Refuse {
+    if let Some(t) = cx.here.self_ty { if let Ty::Named(d, _, _) = cx.types.get(t) { return d } };
+    cx.later("`Self` of this type")
+}
+
+// The variant `Self::V` names.
+pub fn own_variant(cx: &Cx, p: Path) -> Option<(DataId, u32)> with Panic {
+    let segs = rows(&cx.hir.names, p.segs);
+    if segs.len() != 2 || segs[0] != SELF_TY { return None };
+    let Ty::Named(d, _, _) = cx.types.get(cx.here.self_ty?) else { return None };
+    Some((d, cx.prog.variant_named(d, segs[1])?))
+}
+
+// A path as a value.
+pub fn path(cx: &mut Cx, p: Path, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+    let segs = rows(&cx.hir.names, p.segs);
+    let n = segs[segs.len() - 1];
+    let of_self = segs.len() == 2 && segs[0] == SELF_TY;
+    if let Some((d, i)) = own_variant(cx, p) { return make::variant(cx, d, i, None, None, want) };
+    let of = if of_self {
+        let t = cx.here.self_ty.expect("`Self` is written in an `impl` or a trait");
+        head(cx, t)
+    } else {
+        match cx.resolve(p) {
+            Some(Resolved::Item(Item::Variant(d, i))) => {
+                return make::variant(cx, d, i, None, None, want)
+            },
+            Some(Resolved::Item(Item::Const(c))) => return constant(cx, c, want),
+            Some(Resolved::Member(Item::Data(d), _)) => Some(Head::Data(d)),
+            Some(Resolved::Builtin(of, _)) => Some(Head::Builtin(of)),
+            _ => None,
+        }
+    };
+    if let Some(Head::Builtin(of)) = of {
+        if let Some(b) = op::bound(cx, of, n, want) { return b }
+    };
+    if let Some(h) = of {
+        if let Some(c) = cx.prog.assoc_const(h, n) {
+            cx.whole(Item::Const(c));
+            return constant(cx, c, want)
+        }
+    };
+    if rows(&cx.hir.names, p.segs).len() == 2 {
+        let e = rows(&cx.hir.names, p.segs)[0];
+        if let Some(v) = expected(cx, Some(e), n, want) { return v }
+    };
+    trait_call::constant(cx, p, want) ?? cx.later_of("the path to", n)
+}
+
+pub fn constant(cx: &mut Cx, c: ConstId, want: Option<TyId>) -> NodeId with Alloc, Panic {
+    let n = cx.mk(Node::Const(c), cx.prog.const_of(c).ty);
+    cx.expect(want, n)
+}
+
+// `e` as a place under `u`; an expression that is none is lowered as a value.
+pub fn place(cx: &mut Cx, e: ExprId, u: Use, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let moved = cx.here.moved.len();
+    let n = match cx.hir.get(e) {
+        Expr::Field(b, f) => field(cx, e, b, f, u, want),
+        Expr::Unary(hir::UnOp::Deref, x) => deref(cx, x, u, want),
+        Expr::Index(b, _) if u != Use::Read => match view::elem(cx, e, b, u) {
+            Some(n) => n,
+            None => expr(cx, e, want),
+        },
+        _ => expr(cx, e, want),
+    };
+    // Naming a place reads nothing out of it.
+    if cx.core.is_place(n) { cx.here.moved.truncate(moved) };
+    n
+}
+
+// What `*x` is, `x` of type `t`; `None` where `x` is no pointer.
+pub fn target(cx: &Cx, t: TyId) -> Option<TyId> with Panic {
+    cx.types.pointee(cx.infer.shallow(&cx.types, t))
+}
+
+fn deref(cx: &mut Cx, x: ExprId, u: Use, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+    let before = cx.before();
+    let through = view::through(cx, x, u);
+    let n = place(cx, x, through, None);
+    let n = if let Ty::Gen(_, t) = cx.form(n) {
+        trapping(cx, Op::Gen(Generational::Get), &[n], t)
+    } else {
+        let n = cx.hoist(before, n);
+        one_deref(cx, n)
+    };
+    cx.expect(want, n)
+}
+
+// `*n`, `n` a place or refused by Core W; where the type of `n` is still open, as a closure's
+// parameter may be, so is what it points at.
+pub fn one_deref(cx: &mut Cx, n: NodeId) -> NodeId with Alloc, Panic {
+    let ty = if let Some(t) = target(cx, cx.ty(n)) {
+        t
+    } else if let Ty::Var(_) = cx.form(n) {
+        cx.fresh_ty()
+    } else {
+        cx.ty(n)
+    };
+    cx.mk(Node::Deref(n, Span::none()), ty)
+}
+
+// The call of built-in `o`, which traps under the `Panic` in scope.
+fn trapping(cx: &mut Cx, o: Op, args: &[NodeId], ty: TyId) -> NodeId with Alloc, Panic {
+    let caps: Buf<Cap> = Buf::new();
+    if let Some(c) = panic_cap(cx) { caps.push(c) };
+    let caps = cx.cap_list(&caps);
+    let args = cx.list(args);
+    cx.mk(Node::Call(Call { callee: Callee::Op(o), targs: NO_TYS, caps, args }), ty)
+}
+
+// `e` is `b.f`.
+fn field(cx: &mut Cx, e: ExprId, b: ExprId, f: Name, u: Use, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    if let Some(n) = reflect::query(cx, b, f, want) { return n };
+    if let Some(n) = state(cx, b, f) { return cx.expect(want, n) };
+    if let Some(n) = view::field(cx, e, want) { return n };
+    let base = base(cx, b, u);
+    let n = project(cx, base, f);
+    cx.expect(want, n)
+}
+
+// `self.f` in a handler's clause: a field of its state.
+fn state(cx: &mut Cx, b: ExprId, f: Name) -> Option<NodeId> with Alloc, Panic {
+    let h = cx.here.handler?;
+    let Expr::Name(n) = cx.hir.get(b) else { return None };
+    if n != SELF || cx.local(SELF_PARAM).is_some() { return None };
+    let row = cx.prog.handler(h);
+    for i in 0..row.fields.count() {
+        let p = rows(&cx.prog.params, row.fields)[i];
+        if p.name == f {
+            let n = cx.mk(Node::Var(SELF), UNIT);
+            return Some(cx.mk(Node::Field(n, f), p.ty))
+        }
+    };
+    None
+}
+
+// The base of a field access: an element in place, a checked generation's node, else a place; a
+// reference that is no place is bound first.
+fn base(cx: &mut Cx, b: ExprId, u: Use) -> NodeId with Alloc, Panic, Refuse {
+    let before = cx.before();
+    if let Expr::Index(x, _) = cx.hir.get(b) {
+        if let Some(n) = view::elem(cx, b, x, u) { return n }
+    };
+    let starred = if let Expr::Unary(hir::UnOp::Deref, g) = cx.hir.get(b) { Some(g) } else { None };
+    let n = if let Some(g) = starred {
+        let through = view::through(cx, g, u);
+        place(cx, g, through, None)
+    } else {
+        place(cx, b, u, None)
+    };
+    if let Ty::Gen(_, t) = cx.form(n) {
+        let caps: Buf<Cap> = Buf::new();
+        if let Some(c) = panic_cap(cx) { caps.push(c) };
+        let caps = cx.cap_list(&caps);
+        return cx.mk(Node::Deref(n, caps), t)
+    };
+    if starred.is_some() {
+        let n = cx.hoist(before, n);
+        return one_deref(cx, n)
+    };
+    match cx.form(n) {
+        Ty::Borrow(_, _, _) => cx.hoist(before, n),
+        _ => n,
+    }
+}
+
+// `n.f`, through every borrow, as Core W projects.
+pub fn project(cx: &mut Cx, n: NodeId, f: Name) -> NodeId with Alloc, Panic, Refuse {
+    let t = cx.infer.shallow(&cx.types, cx.ty(n));
+    while let Some(u) = target(cx, t) { t = cx.infer.shallow(&cx.types, u) };
+    // A view's one field.
+    if let Ty::Slice(_) = cx.types.get(t) { return cx.mk(Node::Field(n, f), USIZE) };
+    let Ty::Named(d, home, args) = cx.types.get(t) else { cx.later("a field of this type") };
+    let Some(row) = cx.prog.field_named(d, f) else { cx.later("a field of an enum") };
+    let ty = member(cx, d, home, args, row.param.ty);
+    cx.mk(Node::Field(n, f), ty)
+}
+
+// Type `t` written in the declaration of `d`, at the instance `args` and home `home`.
+pub fn member(
+    cx: &mut Cx,
+    d: elab::types::DataId,
+    home: Option<Region>,
+    args: List<TyId>,
+    t: TyId,
+) -> TyId with Alloc, Panic {
+    let b = Binds::new();
+    b.home = home ?? Region::Home;
+    bind_types(cx, &mut b, cx.prog.data(d).tparams, args);
+    cx.types.subst(t, &b)
+}
+
+// The type parameters among `ps` at `args`.
+pub fn bind_types(cx: &Cx, b: &mut Binds, ps: Span<elab::prog::TParam>, args: List<TyId>) with
+    Alloc,
+    Panic,
+{
+    let k = 0;
+    for p in rows(&cx.prog.tparams, ps) {
+        if let elab::prog::Sort::Type = p.sort {
+            b.types.push((p.name, cx.types.tys(args)[k]));
+            k += 1
+        }
+    }
+}
+
+// `&x`, `&mut x`.
+pub fn borrow(cx: &mut Cx, m: Mutability, x: ExprId, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    if let Some(n) = view::borrow(cx, m, x, want) { return n };
+    let inner = match elab::lower::wanted_form(cx, want) {
+        Some(Ty::Borrow(_, u, _)) => Some(u),
+        _ => None,
+    };
+    let before = cx.before();
+    let n = place(cx, x, Use::Borrow(m), inner);
+    cx.here.elem = None;
+    let n = cx.hoist(before, n);
+    let n = one_borrow(cx, m, n);
+    cx.expect(want, n)
+}
+
+pub fn one_borrow(cx: &mut Cx, m: Mutability, n: NodeId) -> NodeId with Alloc, Panic {
+    let ty = cx.types.borrow(m, cx.ty(n));
+    cx.mk(Node::Borrow(m, n), ty)
+}
+
+// `n` read through `k` borrows, each a place first.
+pub fn derefs(cx: &mut Cx, before: u32, n: NodeId, k: usize) -> NodeId with Alloc, Panic {
+    let n = n;
+    for _ in 0..k {
+        n = cx.hoist(before, n);
+        n = one_deref(cx, n)
+    };
+    n
+}
+
+// `p = v`, `p op= v`: the latter is `p = p op v`.
+pub fn assign(cx: &mut Cx, o: Option<hir::BinOp>, p: ExprId, v: ExprId) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    if let Expr::Index(x, i) = cx.hir.get(p) { return view::assign(cx, o, x, i, v) };
+    if let Some(n) = view::assign_field(cx, o, p, v) { return n };
+    if let Some(o) = o {
+        if view::elem_of(cx, p).is_none() && !view::read_again(cx, p) {
+            return assign_once(cx, o, p, v)
+        };
+        let to = place(cx, p, Use::Assign, None);
+        let value = op::binary(cx, o, p, v, Some(cx.ty(to)));
+        let n = store(cx, to, value);
+        cx.core.mark_again(n);
+        return n
+    };
+    // The value of a field of an element is bound before the element is borrowed, which would
+    // otherwise be lent while the value is read; where something ran before it, nothing is bound.
+    let before = cx.before();
+    if view::elem_of(cx, p).is_some() && cx.unstarted() {
+        let value = expr(cx, v, None);
+        let value = cx.temporary(value, true);
+        let to = place(cx, p, Use::Assign, None);
+        return store(cx, to, value)
+    };
+    let to = if let Expr::Unary(hir::UnOp::Deref, g) = cx.hir.get(p) {
+        let moved = cx.here.moved.len();
+        let through = view::through(cx, g, Use::Assign);
+        let n = place(cx, g, through, None);
+        if let Ty::Gen(_, t) = cx.form(n) {
+            let value = expr(cx, v, Some(t));
+            cx.unify(t, cx.ty(value));
+            return trapping(cx, Op::Gen(Generational::Set), &[n, value], t)
+        };
+        let n = cx.hoist(before, n);
+        let n = one_deref(cx, n);
+        if cx.core.is_place(n) { cx.here.moved.truncate(moved) };
+        n
+    } else {
+        place(cx, p, Use::Assign, None)
+    };
+    let value = expr(cx, v, Some(cx.ty(to)));
+    store(cx, to, value)
+}
+
+// `p op= v` whose place holds a call, `*at(&mut v, i) += x`: the value is bound, then the place
+// lowered, what its calls yield in temporaries, and the path that leaves is what is read.
+fn assign_once(cx: &mut Cx, o: hir::BinOp, p: ExprId, v: ExprId) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    // Inside another expression it is a statement of its own.
+    if !cx.unstarted() {
+        let tail = Some(cx.hir.expr(Expr::Assign(Some(o), p, v), cx.hir.at(p)));
+        let b = cx.hir.expr(Expr::Block(hir::Block { stmts: Span::none(), tail }), cx.hir.at(p));
+        return expr(cx, b, None)
+    };
+    let value = expr(cx, v, None);
+    let value = cx.temporary(value, true);
+    let to = place(cx, p, Use::Assign, None);
+    let d = cx.open();
+    let value = view::as_written(cx, value).expect("a temporary is a path");
+    let again = view::as_written(cx, to) ?? cx.later("a compound assignment to no place");
+    let n = op::binary(cx, o, again, value, Some(cx.ty(to)));
+    cx.close(d);
+    let n = store(cx, to, n);
+    cx.core.mark_again(n);
+    n
+}
+
+fn store(cx: &mut Cx, to: NodeId, value: NodeId) -> NodeId with Alloc, Panic {
+    cx.here.elem = None;
+    cx.unify(cx.ty(to), cx.ty(value));
+    // An owner assigned again serves its region again.
+    if let Node::Var(x) = cx.core.get(to) { cx.reinit(x) };
+    cx.mk(Node::Assign(to, value), UNIT)
+}
+
+// Whether `t` is `copy`; a type not known yet is not, which picks a form right either way.
+pub fn is_copy(cx: &Cx, t: TyId) -> Bool with Panic {
+    copies(cx, t, false)
+}
+
+// Whether reading a `t` out of what owns it leaves the owner whole, as Core W has it: an `&mut`
+// taken out is one more use of the loan.
+pub fn leaves_owner(cx: &Cx, t: TyId) -> Bool with Panic {
+    copies(cx, t, true)
+}
+
+// Whether `t` is `copy`, an `&mut` being as `muts` says.
+fn copies(cx: &Cx, t: TyId, muts: Bool) -> Bool with Panic {
+    match cx.form_of(t) {
+        Ty::Unit | Ty::Int | Ty::Bool | Ty::Char | Ty::Str | Ty::Never | Ty::Fixed(_) => true,
+        Ty::Float(_) | Ty::Simd(_, _) | Ty::Mask(_, _) | Ty::Ptr(_, _) | Ty::RRef(_, _) => true,
+        Ty::Gen(_, _) | Ty::Fn(_) => true,
+        Ty::Borrow(m, _, _) => muts || m == Mutability::Shared,
+        Ty::Array(_, u) => copies(cx, u, muts),
+        Ty::Var(_) => cx.infer.lit(&cx.types, t).is_some(),
+        Ty::Param(n) => {
+            for p in rows(&cx.prog.tparams, cx.here.tparams) { if p.name == n { return p.copy } };
+            false
+        },
+        Ty::Named(d, _, args) => {
+            if !cx.prog.data(d).copy { return false };
+            for &a in cx.types.tys(args) { if !copies(cx, a, muts) { return false } };
+            true
+        },
+        _ => false,
+    }
+}

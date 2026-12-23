@@ -5,11 +5,11 @@
 // owns, through the capability in scope that serves its region.
 use std::buf::{Buf};
 use std::map::{HashMap};
-use native::intern::{List};
+use table;
+use table::{List, Span, rows};
 use native::types::{TyId, Ty, Region, Env, ROOT, UNIT, NEVER, NO_TYS};
 use native::tracked::{stored, release_tracked};
-use native::index::{Index, ExprId, VarId, CapVar, CapUse, Span, CapParam, EffectAt, Body, Block};
-use native::index::{Expr, rows};
+use native::index::{Index, ExprId, VarId, CapVar, CapUse, CapParam, EffectAt, Body, Block, Expr};
 use native::lower::{Cx, Bound, Local, Part, signature};
 use native::insts::{Cap, Inst, What, NO_FNS};
 use native::layout::{guarded, Tag};
@@ -21,7 +21,7 @@ use native::with::{carries};
 use native::value::{store, effect_id, perform, count_to, next_turn};
 use native::mir::{Mir, Build, Code, Val, Rep, Rt, Bin, Test, Case, Label, Inst as Do};
 use native::mir::{load, past, within, bin, test, cast, select, Cast};
-use native::refuse::{Refuse};
+use refuse::{Refuse};
 
 const UNFIT: Str = "an allocator returned a block that does not fit its request";
 
@@ -280,10 +280,7 @@ pub fn dropped(cx: &mut Cx, idx: &Index, t: TyId) -> Dropped with Alloc, Panic, 
     if let Some(&d) = cx.drops.known.get(&t) { return d };
     let g = Gathered { seen: Buf::new(), needs: Buf::new(), runs: false };
     gather(cx, idx, t, &mut g);
-    let at = u32::try_from(cx.drops.needs.len()).expect("a table's rows fit 32 bits");
-    let len = u32::try_from(g.needs.len()).expect("a table's rows fit 32 bits");
-    cx.drops.needs.extend_from_slice(&g.needs[..]);
-    let d = Dropped { runs: g.runs, needs: Span { at, len } };
+    let d = Dropped { runs: g.runs, needs: table::put(&mut cx.drops.needs, &g.needs) };
     cx.drops.known.insert(t, d);
     d
 }
@@ -342,10 +339,7 @@ fn one_of(cx: &mut Cx, idx: &Index, n: CapParam, given: &[Bound]) -> Option<Boun
 
 // Whether `r` is a user allocator's own, which every installation of one instance shares.
 fn own(r: Region) -> Bool {
-    match r {
-        Region::Own(_) => true,
-        _ => false,
-    }
+    r is Region::Own(_)
 }
 
 // The capability that answers `n` where a value of type `t` is destroyed: the first of `given`,
@@ -456,7 +450,7 @@ pub fn glue(cx: &mut Cx, idx: &Index, t: TyId, caps: List<Cap>, m: &mut Mir) wit
             ambient: home,
             home,
         });
-        let nothing = Block { stmts: Span { at: 0, len: 0 }, tail: None };
+        let nothing = Block { stmts: Span::none(), tail: None };
         let body = match decl.drop {
             Some(g) => g.body,
             None => Body { block: nothing, vars: 0, caps: 0, loops: 0 },
@@ -467,12 +461,22 @@ pub fn glue(cx: &mut Cx, idx: &Index, t: TyId, caps: List<Cap>, m: &mut Mir) wit
         let p = Val::Param(0);
         if let Some(g) = decl.drop {
             cx.bind(VarId(0), Local { ty: t, at: p, closure: None });
-            let i = 0u32;
-            for q in rows(&idx.cap_params, g.caps) {
+            for q in rows(&idx.cap_params, g.caps), i in 0u32.. {
                 let n = homed(cx, *q, env);
-                let b = own_cap(cx, idx, n, t, &given[..]);
-                cx.bind_cap(CapVar(i), b);
-                i += 1
+                let b = own_cap(cx, idx, n, t, &given);
+                cx.bind_cap(CapVar(i), b)
+            };
+            for i in 0..idx.variant(d, 0).fields.len {
+                cx.layout(idx, t);
+                let f = cx.layouts.part(idx, &mut cx.types, t, 0, i);
+                let kept = if dropped(cx, idx, f.ty).runs {
+                    let s = Val::Slot(slot(1, 1));
+                    put(Do::Store(Rep::I8, Val::Bits(1), s, 1));
+                    Some(s)
+                } else {
+                    None
+                };
+                cx.here.whole.push(kept)
             };
             // A `return` in the block still leaves the fields to destroy.
             let after = label();
@@ -577,9 +581,19 @@ fn fields(cx: &mut Cx, idx: &Index, t: TyId, v: u32, p: Val, given: &[Bound]) wi
 {
     let Ty::Named(d, _, _) = cx.types.get(t) else { return };
     for i in 0..idx.variant(d, v).fields.len {
-        if cx.here.moved.contains(&i) { continue };
         let f = cx.layouts.part(idx, &mut cx.types, t, v, i);
-        if dropped(cx, idx, f.ty).runs { destroy_at(cx, idx, f.ty, past(p, f.at), given) }
+        if !dropped(cx, idx, f.ty).runs { continue };
+        let kept = if cx.here.whole.is_empty() { None } else { cx.here.whole[usize::from(i)] };
+        let Some(s) = kept else {
+            destroy_at(cx, idx, f.ty, past(p, f.at), given);
+            continue
+        };
+        let (left, moved) = (label(), label());
+        put(Do::Branch(test(Test::Ne, Rep::I8, load(Rep::I8, s, 1), Val::Bits(0)), left, moved));
+        put(Do::Label(left));
+        destroy_at(cx, idx, f.ty, past(p, f.at), given);
+        put(Do::Jump(moved));
+        put(Do::Label(moved))
     }
 }
 
@@ -600,8 +614,7 @@ pub fn release_held(cx: &mut Cx, idx: &Index, t: TyId, p: Val) with Alloc, Panic
             dispatch(cx, t, p, &labels[..]);
             for v in 0..n {
                 put(Do::Label(labels[usize::from(v)]));
-                for i in 0..idx.fields_of(d, v).len() {
-                    let i = u32::try_from(i).expect("a field's place");
+                for i in 0..idx.variant(d, v).fields.len {
                     let part = cx.layouts.part(idx, &mut cx.types, t, v, i);
                     release_held(cx, idx, part.ty, past(p, part.at))
                 };

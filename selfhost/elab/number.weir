@@ -1,0 +1,69 @@
+// The number `weir elaborate` counts an item by, which a closure's struct is named with
+// (elab::capture): the prelude's items come first, then each std module's by path, then the
+// program's files as loaded, and an `impl` or a trait counts once for each item it makes.
+use std::buf::{Buf};
+use std::slice::{sort_by};
+use elab::cx::{Cx};
+use elab::hir::{FileId, Item};
+use elab::prog::{Order};
+use refuse::{Refuse};
+use table::{Span, rows};
+
+pub fn number(cx: &mut Cx, o: Order) -> u32 with Alloc, Panic, Refuse {
+    if cx.prog.firsts.is_empty() { place(cx) };
+    let file = cx.hir.files[usize::from(o.file)];
+    cx.prog.firsts[usize::from(o.file)] + before(cx, file.items, usize::from(o.item)) + o.part
+}
+
+// The number of each file's first item.
+fn place(cx: &mut Cx) with Alloc, Panic, Refuse {
+    let files: Buf<u32> = Buf::new();
+    for i in 0..u32::try_from(cx.scopes.len()).expect("few files") {
+        files.push(i);
+        cx.prog.firsts.push(0)
+    };
+    sort_by(&mut files[..], |a, b| {
+        let (x, y) = (cx.scopes.module(FileId(*a)), cx.scopes.module(FileId(*b)));
+        if x.std != y.std { return x.std };
+        if !x.std { return *a < *b };
+        cx.names.text(x.path) < cx.names.text(y.path)
+    });
+    // Number 0 is no item's.
+    let next = cx.prog.given + 1;
+    for &f in &files {
+        cx.prog.firsts[usize::from(f)] = next;
+        let items = cx.hir.files[usize::from(f)].items;
+        next += before(cx, items, items.count())
+    }
+}
+
+// How many items the first `n` of `items` make.
+fn before(cx: &Cx, items: Span<Item>, n: usize) -> u32 with Panic, Refuse {
+    let sum = 0;
+    for k in 0..n { sum += made(cx, rows(&cx.hir.items, items)[k]) };
+    sum
+}
+
+fn made(cx: &Cx, i: Item) -> u32 with Panic, Refuse {
+    match i {
+        Item::Builtin(_) | Item::LeftOut => 0,
+        Item::Lost => cx.later("the number of an item after one refused"),
+        Item::Trait(t) => {
+            let n = 1;
+            for m in rows(&cx.hir.fns, cx.hir.traits[usize::from(t)].methods) {
+                if m.body.is_some() { n += 1 }
+            };
+            n
+        },
+        Item::Impl(m) => {
+            let h = cx.hir.impls[usize::from(m)];
+            if h.of.is_none() { return h.methods.len + h.consts.len };
+            // One with a name is that handler, and an alias a `canon`.
+            if h.name.is_some() || h.alias.is_some() { return 1 };
+            let n = 2;
+            for m in rows(&cx.hir.fns, h.methods) { if m.tparams.len != 0 { n += 1 } };
+            n
+        },
+        _ => 1,
+    }
+}

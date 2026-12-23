@@ -1,0 +1,50 @@
+// The backend from a program's tree to its IR, as both entries run it.
+use std::buf::{Buf};
+use std::string::{Fmt};
+use ast::{Program};
+use fill::{fill_homes};
+use front::{given};
+use native::check::{Fault, check};
+use native::emit::{module};
+use native::flatten::{flatten};
+use native::index::{Index, Item};
+use native::lower;
+use native::mir::{Mir};
+use native::start::{start};
+use native::types::{Types};
+use parse::{Diag};
+use refuse::{Refuse, refuse};
+
+// The IR text, whole before any of it is written.
+handler Whole(out: &mut Buf<u8>) for Fmt with Alloc {
+    tail fn put(s) {
+        self.out.extend_from_slice(s.bytes())
+    }
+}
+
+// The prelude's and the program's declarations and bodies as lowering reads them.
+pub fn index(prog: &mut Program) -> (Index, Types) with Alloc, Panic, Diag {
+    let given = given();
+    fill_homes(&mut given);
+    fill_homes(prog);
+    flatten(&given, prog)
+}
+
+// The IR of a program. Where `checked`, its mid-level code is checked before any is written.
+pub fn compiled(idx: &Index, types: Types, checked: Bool) -> Buf<u8> with
+    Alloc {alloc: tail},
+    Panic,
+    Refuse,
+    Fault,
+{
+    let Some(Item::Fn(main)) = idx.item(b"main") else { refuse("a program with no `main`", b"") };
+    let cx = lower::Cx::new(types);
+    let mir = Mir::new();
+    lower::program(&mut cx, idx, main, &mut mir);
+    let first = start(&mut cx, idx, main, &mut mir);
+    if checked { check(&mir) };
+    let out: Buf<u8> = Buf::new();
+    with Whole(&mut out);
+    module(&mir, first);
+    out
+}

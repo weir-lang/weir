@@ -1,0 +1,570 @@
+// Exits out of a `with` whose handler still reads what they end (docs/surface.md §9 rule 10). An
+// exit ends the locals it leaves before it crosses the `with`, whose `finally` would then read one
+// its fields borrow. Such a `with` answers what to do next, and the exit is written after it:
+// `with H(&l) { if c { return v }; e }` is
+// `let __tN = with H(&l) { loop '__leaveK { break '__leaveK Ok({ if c { break '__leaveK Err(v) };
+// e }) } }; match __tN { Ok(v) => v, Err(v) => { destroy l; return v } }`.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq, max, min};
+use ast::{Kind, MatchMode};
+use elab::core::{BlockId, Node, NodeId, Stmt, With, Written};
+use elab::cx::{Cx};
+use elab::drops::{bind, block_of_value, exit, give_up, joined, root, temp};
+use elab::ends::{Ends, Flow, Sig, Target, Trace};
+use elab::fail::{arm, in_result, result};
+use elab::name::{ERR, Fresh, Name, OK, RESULT};
+use elab::owned::{Owned};
+use elab::prog::{Handler, Item};
+use elab::settle::{annotated};
+use elab::types::{NEVER, TyId, UNIT};
+use elab::walk::{Part, copy_block, under};
+use refuse::{Refuse};
+use table::{Span, put, rows};
+
+// Where an exit goes: out of the body, or past or to the start of a loop of it, by its place among
+// those around the exit.
+pub enum To: forget copy {
+    Return,
+    Break(usize),
+    Continue(usize),
+}
+
+impl Eq for To = DeriveEq;
+
+// How many scopes an exit to `to` stays in.
+pub fn depth(p: &Ends, to: To) -> usize with Panic {
+    match to {
+        To::Return => p.body,
+        To::Break(k) | To::Continue(k) => p.loops[k].depth,
+    }
+}
+
+// The exits of a `with`'s body to one place, a `?`'s apart: it also consumes what is linear.
+struct Leaving: forget copy {
+    to: To,
+    // The label they name, outside the `with` as inside it.
+    label: Option<Name>,
+    error: Bool,
+    // The type of their value; `None` where it is `!`, so that none is taken.
+    ty: Option<TyId>,
+}
+
+// A `with` whose exits are written after it.
+pub struct Deferred {
+    label: Name,
+    // The scopes around it: an exit that stays in fewer crosses it.
+    scopes: usize,
+    // The slots declared before it, which an exit leaves to what follows it.
+    before: usize,
+    // But those that the body moves on another path, which an exit ends where it is taken, so that
+    // every path out of the body owns the same.
+    ends: Buf<usize>,
+    // What it answers: its value first, unless its type is `!`, then each exit's.
+    alts: Buf<TyId>,
+    goes_on: Bool,
+    exits: Buf<Leaving>,
+    // The paths to each of `exits`.
+    flows: Buf<Buf<Flow>>,
+}
+
+impl Deferred {
+    fn crossed(&self, to: usize) -> Bool {
+        to < self.scopes
+    }
+
+    // The type of what holds one of the alternatives from `i` on: `Result<a, Result<b, c>>`.
+    fn answer(&self, cx: &mut Cx, i: usize) -> TyId with Alloc, Panic {
+        let last = self.alts.len() - 1;
+        let t = self.alts[last];
+        for k in (i..last).iter().rev() { t = result(cx, self.alts[k], t) };
+        t
+    }
+}
+
+// Finds which of the handlers among `items` a `with` may have to answer its exits for
+// (`Prog::late`), before the bodies it reads that from have the ends of their values.
+pub fn find(cx: &mut Cx, items: &Buf<Item>) with Alloc, Panic {
+    for &i in items {
+        let Item::Handler(h) = i else { continue };
+        if cx.prog.is_lost(i) { continue };
+        let r = cx.prog.handler(h);
+        if (reads_late(cx, r) || ends_state(cx, r)) && passes_answer(cx, r) {
+            cx.prog.late.insert(h);
+        }
+    }
+}
+
+// Whether a field of `h` ends with it, which gives it a `finally` where it writes none.
+fn ends_state(cx: &mut Cx, h: Handler) -> Bool with Alloc, Panic {
+    cx.here.tparams = h.tparams;
+    let types = Owned::new();
+    for k in 0..h.fields.count() {
+        let f = rows(&cx.prog.params, h.fields)[k];
+        if types.owns(cx, f.ty) { return true }
+    };
+    false
+}
+
+// Whether something under `q`, or it, is what `f` looks for.
+fn any(cx: &Cx, q: Part, f: fn(Node) -> Bool) -> Bool with Panic {
+    if let Part::Node(n) = q { if f(cx.core.get(n)) { return true } };
+    let at = under(q);
+    while let Some(x) = at.next(&cx.core) { if any(cx, x, f) { return true } };
+    false
+}
+
+// Whether something under `q` runs a continuation or ends one.
+fn drives(cx: &Cx, q: Part) -> Bool with Panic {
+    any(cx, q, |n| n is Node::Resume(_, _) | Node::Cancel(_))
+}
+
+// Whether code of `h` runs where an exit leaves its `with`: its `finally`, or what is around a
+// clause's `resume`.
+fn reads_late(cx: &Cx, h: Handler) -> Bool with Panic {
+    if h.finally.is_some() { return true };
+    for c in rows(&cx.prog.clauses, h.clauses) {
+        if let Some(b) = c.body { if covered(cx, Part::Block(b)) { return true } }
+    };
+    false
+}
+
+// Whether a `resume` or a `cancel` under `q` is inside code that runs where it is left.
+fn covered(cx: &Cx, q: Part) -> Bool with Panic {
+    if let Part::Node(n) = q {
+        let around = match cx.core.get(n) {
+            Node::OnAbort(x, _) => Some(Part::Node(x)),
+            Node::With(w) => Some(Part::Block(w.body)),
+            Node::WithCanon(w) => Some(Part::Block(w.body)),
+            Node::Activate(_, b) => Some(Part::Block(b)),
+            Node::Closure(k) => Some(Part::Block(k.body)),
+            Node::Par(_) | Node::Dyn(_, _, _, _) => Some(q),
+            _ => None,
+        };
+        if let Some(x) = around { if drives(cx, x) { return true } }
+    };
+    let at = under(q);
+    while let Some(x) = at.next(&cx.core) { if covered(cx, x) { return true } };
+    false
+}
+
+// Whether each clause of `h` leaves the value of its `with` to the body, whatever its type.
+fn passes_answer(cx: &Cx, h: Handler) -> Bool with Panic {
+    for c in rows(&cx.prog.clauses, h.clauses) {
+        let Some(b) = c.body else { continue };
+        let q = Part::Block(b);
+        let passes = match c.kind {
+            Kind::Tail | Kind::Terminal => true,
+            Kind::Fallible => !any(cx, q, |n| n is Node::Abort(_)),
+            Kind::Once | Kind::Linear => {
+                let resumes = any(cx, q, |n| n is Node::Resume(_, _));
+                let kept = if let Some(k) = c.cont { names(cx, q, k) } else { false };
+                resumes && !kept && !strays(cx, q, true)
+            },
+            Kind::Raise => false,
+        };
+        if !passes { return false }
+    };
+    true
+}
+
+// Whether something under `q` names the continuation `k` but to resume it.
+fn names(cx: &Cx, q: Part, k: Name) -> Bool with Panic {
+    any(
+        cx,
+        q,
+        |n| match n {
+            Node::Var(x) | Node::Cancel(x) => x == k,
+            _ => false,
+        },
+    )
+}
+
+// Whether a `resume` or a `cancel` under `q`, but in a closure, gives a value that is not the
+// clause's; `last`: that of `q` is.
+fn strays(cx: &Cx, q: Part, last: Bool) -> Bool with Panic {
+    let n = match q {
+        Part::Node(n) => n,
+        Part::Block(b) => {
+            let b = cx.core.block_of(b);
+            for &s in rows(&cx.core.stmts, b.stmts) {
+                let (Stmt::Let(_, _, n) | Stmt::Expr(n)) = s;
+                if strays(cx, Part::Node(n), false) { return true }
+            };
+            return if let Some(n) = b.tail { strays(cx, Part::Node(n), last) } else { false }
+        },
+    };
+    // Whether the value of its first part is the clause's, and that of each other.
+    let (first, others) = match cx.core.get(n) {
+        Node::Closure(_) => return false,
+        Node::Resume(_, _) | Node::Cancel(_) if !last => return true,
+        Node::Block(_) | Node::Shield(_) | Node::Unsafe(_) | Node::Within(_, _) => (last, last),
+        Node::If(_, _, _) | Node::Match(_, _, _) | Node::VariantMatch(_) => (false, last),
+        Node::Return(_, _) => (true, true),
+        _ => (false, false),
+    };
+    let at = under(q);
+    let inner = first;
+    while let Some(x) = at.next(&cx.core) {
+        if strays(cx, x, inner) { return true };
+        inner = others
+    };
+    false
+}
+
+// Adds the slots that `q` borrows, or that what it names may hold a borrow of.
+fn lenders(cx: &Cx, p: &Ends, q: Part, out: &mut Buf<usize>) with Alloc, Panic {
+    if let Part::Node(n) = q {
+        match cx.core.get(n) {
+            Node::Var(x) => if let Some(i) = p.slot(x) {
+                if let Some(held) = p.holds.get(&i) { out.extend_from_slice(held) }
+            },
+            Node::Borrow(_, x) => if let Some(r) = root(cx, x, false) {
+                if let Some(i) = p.slot(r) { out.push(i) }
+            },
+            _ => (),
+        }
+    };
+    let at = under(q);
+    while let Some(x) = at.next(&cx.core) { lenders(cx, p, x, out) }
+}
+
+// Notes what slot `i`, given the value of `n`, may borrow from here on.
+pub fn given(cx: &mut Cx, p: &mut Ends, i: usize, n: NodeId) with Alloc, Panic {
+    if cx.prog.late.is_empty() || !p.types.lends(cx, p.slots[i].ty) { return };
+    let from: Buf<usize> = Buf::new();
+    if let Some(held) = p.holds.get(&i) { from.extend_from_slice(held) };
+    lenders(cx, p, Part::Node(n), &mut from);
+    std::slice::sort(&mut from[..]);
+    from.dedup();
+    if !from.is_empty() {
+        p.holds.insert(i, from);
+    }
+}
+
+// The exits under `q`, inside loops labelled `inner`, that leave the code `q` is in.
+fn leaving(cx: &Cx, p: &Ends, q: Part, inner: &mut Buf<Option<Name>>, out: &mut Buf<Leaving>) with
+    Alloc,
+    Panic,
+{
+    let around = inner.len();
+    if let Part::Node(n) = q {
+        let form = cx.core.get(n);
+        match form {
+            // A closure's exits are its own.
+            Node::Closure(_) => return,
+            Node::Return(v, error) => note(cx, out, To::Return, None, error, v),
+            Node::Break(l, v) if !stays(inner, l) => {
+                if let Some(k) = p.loop_of(l) { note(cx, out, To::Break(k), l, false, v) }
+            },
+            Node::Continue(l) if !stays(inner, l) => {
+                if let Some(k) = p.loop_of(l) { note(cx, out, To::Continue(k), l, false, None) }
+            },
+            Node::Loop(l, _) => inner.push(l),
+            Node::For(l) => inner.push(l.label),
+            Node::FieldLoop(_, _, _) => inner.push(None),
+            _ => (),
+        }
+    };
+    let at = under(q);
+    while let Some(x) = at.next(&cx.core) { leaving(cx, p, x, inner, out) };
+    inner.truncate(around)
+}
+
+// Whether an exit that names `l` goes no further than the loops `inner`.
+fn stays(inner: &Buf<Option<Name>>, l: Option<Name>) -> Bool {
+    if l.is_none() { !inner.is_empty() } else { inner.contains(&l) }
+}
+
+fn note(
+    cx: &Cx,
+    out: &mut Buf<Leaving>,
+    to: To,
+    label: Option<Name>,
+    error: Bool,
+    v: Option<NodeId>,
+) with Alloc, Panic {
+    let ty = if let Some(v) = v { cx.ty(v) } else { UNIT };
+    let ty = if ty == NEVER { None } else { Some(ty) };
+    for l in &mut *out {
+        if l.to == to && l.error == error {
+            if l.ty.is_none() { l.ty = ty };
+            return
+        }
+    };
+    out.push(Leaving { to, label, error, ty })
+}
+
+// `w`, of type `ty`, as one whose exits must follow it: one of them ends a local that its fields
+// borrow, and code of the handler runs as the exit crosses it.
+fn defers(cx: &mut Cx, p: &mut Ends, w: With, ty: TyId, f: &Flow) -> Option<Deferred> with
+    Alloc,
+    Panic,
+{
+    if !cx.prog.late.contains(&w.handler) { return None };
+    let reads: Buf<usize> = Buf::new();
+    for k in 0..w.args.count() {
+        let a = cx.core.nth(w.args, k);
+        if p.types.lends(cx, cx.ty(a)) { lenders(cx, p, Part::Node(a), &mut reads) }
+    };
+    // The innermost of them that a scope's end would end.
+    let last: Option<usize> = None;
+    for &i in &reads {
+        let s = p.slots[i];
+        let open = s.at < p.live.len() && p.live[s.at] == i;
+        if open && f.has(s) && (s.implicit || s.consumer.is_some()) {
+            last = Some(max(last ?? 0, s.at))
+        }
+    };
+    let last = last?;
+    let all: Buf<Leaving> = Buf::new();
+    leaving(cx, p, Part::Block(w.body), &mut Buf::new(), &mut all);
+    let goes_on = ty != NEVER;
+    let (exits, alts, flows) = (Buf::new(), Buf::new(), Buf::new());
+    if goes_on { alts.push(ty) };
+    let ends_one = false;
+    for &l in &all {
+        let Some(t) = l.ty else { continue };
+        exits.push(l);
+        alts.push(t);
+        flows.push(Buf::new());
+        if p.scope(depth(p, l.to)).0 <= last { ends_one = true }
+    };
+    if !ends_one { return None };
+    Some(Deferred {
+        label: cx.names.fresh(Fresh::Leave, p.next_with),
+        scopes: p.scopes.len(),
+        before: p.slots.len(),
+        ends: Buf::new(),
+        alts,
+        goes_on,
+        exits,
+        flows,
+    })
+}
+
+// Walks the body of the `with` at `n`, whose capability is `c`, with its exits written after it
+// where they must be and what follows can say what is owned: what `after` needs, and the path the
+// `with` is installed on, or `None` where they stay in the body. A body that moves a local declared
+// before the `with` on one path is walked again with the exits ending it on theirs.
+pub fn run(cx: &mut Cx, p: &mut Ends, n: NodeId, c: Sig, f: &mut Flow, t: &mut Trace) -> Option<(
+    Deferred,
+    Flow,
+)> with Alloc, Panic, Refuse {
+    let Node::With(w) = cx.core.get(n) else { Panic.panic("a `with`") };
+    let ty = cx.ty(n);
+    let Some(d) = defers(cx, p, w, ty, f) else {
+        walk(cx, p, w.body, ty, c, f, t);
+        return None
+    };
+    let (start, mark) = (f.copy(), t.mark());
+    loop {
+        // As written, for the next time.
+        let body = copy_block(&mut cx.core, w.body);
+        p.deferred.push(d);
+        walk(cx, p, w.body, ty, c, f, t);
+        d = p.deferred.pop().expect("the `with` just walked");
+        let parted = unlike(p, &d, f);
+        if parted.is_empty() { return Some((d, start)) };
+        w.body = body;
+        cx.core.set(n, Node::With(w));
+        *f = start.copy();
+        t.back_to(mark);
+        let more = false;
+        for &i in &parted {
+            if !d.ends.contains(&i) {
+                d.ends.push(i);
+                more = true
+            }
+        };
+        // Ended at the exits already, and still owned at the end or the other way round.
+        if !more { break };
+        for paths in &mut d.flows { paths.clear() }
+    };
+    walk(cx, p, w.body, ty, c, f, t);
+    None
+}
+
+fn walk(cx: &mut Cx, p: &mut Ends, b: BlockId, ty: TyId, c: Sig, f: &mut Flow, t: &mut Trace) with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let (with_, from) = (p.next_with, t.points.len());
+    block_of_value(cx, p, b, f, t, c);
+    if f.dead && ty != NEVER { answered(p, Target::With(with_), t, from, f) }
+}
+
+// A `with` whose body never ends and whose type is no `!` ends where a clause gives it a value:
+// path `f` owns after it what each point of the body since `from` that aborts to it did.
+fn answered(p: &Ends, to: Target, t: &Trace, from: usize, f: &mut Flow) with Alloc, Panic {
+    let owned: Buf<Bool> = Buf::new();
+    for q in &t.points[from..] {
+        if !q.targets.contains(&to) { continue };
+        if f.dead {
+            f.dead = false;
+            for _ in &p.live { owned.push(true) }
+        };
+        for k in 0..owned.len() { if q.owned.len() <= k || !q.owned[k] { owned[k] = false } }
+    };
+    if !f.dead { f.owned = owned }
+}
+
+// The slots declared before `d` that some path out of its body owns and another does not, `f` that
+// of its end: what follows it could not tell which.
+fn unlike(p: &Ends, d: &Deferred, f: &Flow) -> Buf<usize> with Alloc, Panic {
+    let out: Buf<usize> = Buf::new();
+    for &i in &p.live {
+        let s = p.slots[i];
+        let (held, gone) = (!f.dead && f.has(s), !f.dead && !f.has(s));
+        for paths in &d.flows {
+            for g in paths { if g.has(s) { held = true } else { gone = true } }
+        };
+        if held && gone { out.push(i) }
+    };
+    out
+}
+
+// Whether an exit that stays in `to` scopes leaves slot `i` to what follows a `with` it crosses.
+pub fn left_to_with(p: &Ends, i: usize, to: usize) -> Bool with Panic {
+    for d in &p.deferred {
+        if d.crossed(to) && i < d.before && !d.ends.contains(&i) { return true }
+    };
+    false
+}
+
+// Whether that exit crosses the innermost `with` whose exits follow it.
+pub fn crosses(p: &Ends, to: usize) -> Bool {
+    if let Some(d) = p.deferred.last() { d.crossed(to) } else { false }
+}
+
+// The exit at `n`, of value `v`, that crosses that `with`: it ends `ends`, then answers the `with`
+// with its value.
+pub fn answer(
+    cx: &mut Cx,
+    p: &mut Ends,
+    n: NodeId,
+    v: Option<NodeId>,
+    to: To,
+    error: Bool,
+    ends: &Buf<usize>,
+    f: &mut Flow,
+) with Alloc, Panic, Refuse {
+    let out: Buf<Stmt> = Buf::new();
+    let v = v ?? cx.core.mk(Node::Unit, UNIT);
+    if !ends.is_empty() {
+        let (x, _) = bind(cx, p, v, &mut out);
+        v = cx.core.mk(Node::Var(x), cx.ty(v));
+        give_up(cx, p, ends, &mut out)
+    };
+    for &i in ends { f.set(p.slots[i], false) };
+    let d = p.deferred.pop().expect("a `with` it crosses");
+    let i = 0usize;
+    while d.exits[i].to != to || d.exits[i].error != error { i += 1 };
+    d.flows[i].push(f.copy());
+    f.dead = true;
+    let v = alternative(cx, &d, if d.goes_on { i + 1 } else { i }, v);
+    let last = cx.core.mk(Node::Break(Some(d.label), Some(v)), NEVER);
+    p.deferred.push(d);
+    let b = with_tail(cx, &out, last);
+    cx.core.set(n, Node::Block(b));
+    cx.core.set_ty(n, NEVER)
+}
+
+// `v` as alternative `i` of what `d` answers.
+fn alternative(cx: &mut Cx, d: &Deferred, i: usize, v: NodeId) -> NodeId with Alloc, Panic {
+    let last = d.alts.len() - 1;
+    let n = v;
+    for k in (0..=min(i, last)).iter().rev() {
+        if k == last { continue };
+        let ty = d.answer(cx, k);
+        n = in_result(cx, ty, if k == i { OK } else { ERR }, n)
+    };
+    n
+}
+
+fn with_tail(cx: &mut Cx, ss: &[Stmt], tail: NodeId) -> BlockId with Alloc, Panic {
+    let ss = put(&mut cx.core.stmts, ss);
+    cx.core.block(ss, Some(tail))
+}
+
+// The `with` at `n`, its body walked: it answers, and what it answers is done after it. The node
+// it now is, where a guard of what aborts by it sits; `before` is the path it was installed on.
+pub fn after(
+    cx: &mut Cx,
+    p: &mut Ends,
+    n: NodeId,
+    d: &Deferred,
+    before: &Flow,
+    t: &mut Trace,
+) -> NodeId with Alloc, Panic, Refuse {
+    let Node::With(w) = cx.core.get(n) else { Panic.panic("a `with`") };
+    let (ty, answer) = (cx.ty(n), d.answer(cx, 0));
+    let go = cx.core.mk(Node::Block(w.body), ty);
+    if d.goes_on {
+        let v = alternative(cx, d, 0, go);
+        go = cx.core.mk(Node::Break(Some(d.label), Some(v)), NEVER)
+    };
+    let looped = cx.core.block(Span::none(), Some(go));
+    let looped = cx.core.mk(Node::Loop(Some(d.label), looped), answer);
+    w.body = cx.core.block(Span::none(), Some(looped));
+    let at = cx.core.mk(Node::With(w), answer);
+    let x = temp(cx, p);
+    let next = next_step(cx, p, d, 0, x, before, t);
+    let how = if annotated(cx, answer, at) { Written::Yes(answer) } else { Written::No };
+    let b = with_tail(cx, &[Stmt::Let(x, how, at)], next);
+    cx.core.set(n, Node::Block(b));
+    at
+}
+
+// What follows `d`, whose alternatives from `i` on local `x` holds.
+fn next_step(
+    cx: &mut Cx,
+    p: &mut Ends,
+    d: &Deferred,
+    i: usize,
+    x: Name,
+    before: &Flow,
+    t: &mut Trace,
+) -> NodeId with Alloc, Panic, Refuse {
+    if i + 1 == d.alts.len() { return step(cx, p, d, i, x, before, t) };
+    let now = temp(cx, p);
+    let later = temp(cx, p);
+    let first = step(cx, p, d, i, now, before, t);
+    let others = next_step(cx, p, d, i + 1, later, before, t);
+    let arms = [arm(cx, RESULT, OK, Some(now), first), arm(cx, RESULT, ERR, Some(later), others)];
+    let arms = put(&mut cx.core.arms, &arms);
+    let on = cx.core.mk(Node::Var(x), d.answer(cx, i));
+    let ty = if d.goes_on && i == 0 { d.alts[0] } else { NEVER };
+    cx.core.mk(Node::Match(MatchMode::Value, on, arms), ty)
+}
+
+// Alternative `i` of `d`, whose value local `x` is: that of the `with`, or the exit it answered.
+fn step(
+    cx: &mut Cx,
+    p: &mut Ends,
+    d: &Deferred,
+    i: usize,
+    x: Name,
+    before: &Flow,
+    t: &mut Trace,
+) -> NodeId with Alloc, Panic, Refuse {
+    let v = cx.core.mk(Node::Var(x), d.alts[i]);
+    let k = i;
+    if d.goes_on {
+        if i == 0 { return v };
+        k -= 1
+    };
+    let l = d.exits[k];
+    let v = if d.alts[i] == UNIT { None } else { Some(v) };
+    let form = match l.to {
+        To::Return => Node::Return(v, l.error),
+        To::Break(_) => Node::Break(l.label, v),
+        To::Continue(_) => Node::Continue(l.label),
+    };
+    let n = cx.core.mk(form, NEVER);
+    // One no path takes is still code: it ends what the `with` was installed beside.
+    let paths = &d.flows[k];
+    let f = if paths.is_empty() { before.copy() } else { joined(p, paths, &Buf::new()) };
+    exit(cx, p, n, v, l.error, &mut f, t);
+    n
+}

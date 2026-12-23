@@ -1,0 +1,413 @@
+// A program's files: the entry, the modules its `use` lines reach and the std modules it loads
+// (docs/surface.md §11). Each is read whole, once, and its items built (elab::build); then every
+// name an item or a `use` binds is entered in the scopes.
+//
+// Where files come from is the entry's to say (`Source`): this module names paths alone.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::utf8::{valid_up_to};
+use elab::build::{file};
+use elab::build_ty::{At};
+use elab::cx::{Cx};
+use elab::hir::{FileId, Imported, Path};
+use elab::lazy::{Demand, NAMED};
+use elab::lose::{Lose};
+use elab::name::{Name, NONE, STD};
+use elab::scope::{Module, joined};
+use refuse::{Refuse, refuse_name};
+use surface::parse::{parse};
+use surface::token::{Syntax};
+use table::{rows};
+
+pub effect Source {
+    // Appends the text of the file at `path` to `to`; `false` where there is none.
+    fallible fn read(path: &[u8], to: &mut Buf<u8>) -> Bool;
+}
+
+// A text the surface reader refuses is no program `weir check` accepts.
+handler Unread for Syntax with Refuse {
+    fallible fn error(_lo, _hi, msg) {
+        outside(msg, b"");
+        stop()
+    }
+}
+
+// Where a package's files are, the name its modules' paths start with, and the packages its
+// manifest's `dep` lines name.
+struct Package {
+    // Its directory, ending in `/` or empty.
+    dir: Name,
+    name: Name,
+    deps: Buf<(Name, usize)>,
+}
+
+// A module asked for: its path, and its text until it is read.
+struct Wanted {
+    path: Name,
+    // Its path in its package.
+    stem: Name,
+    package: usize,
+    src: Buf<u8>,
+}
+
+struct Loading {
+    packages: Buf<Package>,
+    // In the order asked for, which is the order of the files.
+    wanted: Buf<Wanted>,
+    // The place in `wanted` of each module, by its path and by what a file outside every package
+    // writes for one that is in a package.
+    named: HashMap<Name, u32>,
+    // The modules asked for without a `use`, by their paths.
+    implied: Buf<Name>,
+    demand: Demand,
+}
+
+// The places in `Loading::packages` of std and of the entry's package.
+const STD_AT: usize = 0;
+const OWN: usize = 1;
+
+// The modules every program outside std loads (docs/surface.md §11), by their path in std.
+const ALWAYS: [Str; 3] = ["slice", "cmp", "tuple"];
+
+// Reads the program whose entry is the file at `path`.
+pub fn load(cx: &mut Cx, path: &[u8]) with Alloc, Panic, Refuse, Lose, Source {
+    let l = Loading {
+        packages: Buf::new(),
+        wanted: Buf::new(),
+        named: HashMap::new(),
+        implied: Buf::new(),
+        demand: Demand::new(),
+    };
+    l.packages.push(Package { dir: cx.names.of(b"std/"), name: STD, deps: Buf::new() });
+    if package_of(cx, &mut l, path).is_none() {
+        // A file in none is beside its own modules, whose paths no package's name starts.
+        let end = path.iter().rposition(|c| *c == b'/');
+        let dir = cx.names.of(if let Some(i) = end { &path[..i + 1] } else { b"" });
+        l.packages.push(Package { dir, name: NONE, deps: Buf::new() })
+    };
+    // An entry of std itself sees all of it.
+    let in_std = l.packages[OWN].name == STD;
+    let from = cx.names.text(l.packages[OWN].dir).len();
+    let Some(stem) = path[from..].strip_suffix(b".weir") else {
+        refuse_name("a program that is no `.weir` file,", path, b"")
+    };
+    // Files are opened under the directory this runs in alone.
+    if path.starts_with(b"/") || path.starts_with(b"../") {
+        refuse_name("a program outside the directory this runs in,", path, b"")
+    };
+    let stem: Buf<u8> = Buf::from_slice(stem);
+    if !want(cx, &mut l, OWN, &stem) { refuse_name("a program with no file,", path, b"") };
+    let next = 0usize;
+    // How many modules the program names, once they are read.
+    let named: Option<usize> = None;
+    loop {
+        while next < l.wanted.len() {
+            read_file(cx, &mut l, next, in_std);
+            next += 1
+        };
+        if named.is_none() {
+            named = Some(l.wanted.len());
+            imply(cx, &mut l, in_std);
+            continue
+        };
+        if !follow_lines(cx, &mut l) { break }
+    };
+    for (path, k) in &l.named { cx.scopes.name_module(*path, FileId(*k)) };
+    for w in &l.wanted, k in 0u32.. {
+        if k != 0 && ((named ?? 0) <= usize::from(k) || l.implied.contains(&w.path)) {
+            cx.scopes.imply(FileId(k))
+        }
+    };
+    l.demand.leave_out(cx)
+}
+
+// Reads the `k`th module wanted, asking for those it uses.
+fn read_file(cx: &mut Cx, l: &mut Loading, k: usize, in_std: Bool) with
+    Alloc,
+    Panic,
+    Refuse,
+    Lose,
+    Source,
+{
+    let src = replace(&mut l.wanted[k].src, Buf::new());
+    let (path, stem, package) = (l.wanted[k].path, l.wanted[k].stem, l.wanted[k].package);
+    let of = l.packages[package].name;
+    // An entry outside every package has no path.
+    if k == 0 && of == NONE { path = NONE };
+    if valid_up_to(&src) != src.len() {
+        refuse_name("bytes that are no UTF-8 in module", cx.names.text(stem), b"")
+    };
+    let tree = with Unread { parse(&src) };
+    // Beside an entry of std, its modules are the program's own files: whole, and as loaded.
+    let std = of == STD && !in_std;
+    let f = cx.scopes.add_module(Module { path, package: of, std, implied: false });
+    for d in &l.packages[package].deps { cx.scopes.add_root(f, d.0, l.packages[d.1].name) };
+    cx.here.unit = path;
+    file(cx, &tree, &src);
+    let uses = cx.hir.files[k].uses;
+    for i in usize::from(uses.at)..usize::from(uses.at + uses.len) {
+        cx.hir.uses[i].path = rooted(cx, l, package, cx.hir.uses[i].path)
+    };
+    let a = At { tree: &tree, src: &src };
+    let (first, paths) = (l.demand.waiting.len(), l.demand.paths.len());
+    if of != STD {
+        l.demand.read(cx, &a)
+    } else if !in_std {
+        let module: Buf<u8> = Buf::from_slice(cx.names.text(stem));
+        l.demand.read_std(cx, &a, f, &module)
+    };
+    for i in 0..uses.count() {
+        let u = rows(&cx.hir.uses, uses)[i];
+        let segs: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, u.path.segs));
+        let waits = of == STD
+            && segs.len() == 2
+            && l.demand.waiting[first..].iter().any(|w| w.module == segs[1]);
+        if waits || want_path(cx, l, package, &segs) { continue };
+        // Of `use a::b;`, the module `a`, whose item `b` is.
+        let above = &segs[..segs.len() - 1];
+        if u.what is Imported::Module(_) && want_path(cx, l, package, above) { continue };
+        let whole = joined(&mut cx.names, &segs);
+        refuse_name("a module with no file,", cx.names.text(whole), cx.names.text(path))
+    };
+    // A path from std or a dependency needs no `use`: it loads the module its longest leading
+    // segments name.
+    for i in paths..l.demand.paths.len() {
+        let segs: Buf<Name> = Buf::from_slice(l.demand.segs(l.demand.paths[i]));
+        if segs[0] != STD && !l.packages[package].deps.iter().any(|d| d.0 == segs[0]) { continue };
+        let p = cx.hir.path(&segs);
+        let p = rooted(cx, l, package, p);
+        let segs: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, p.segs));
+        let n = segs.len() - 1;
+        while 1 < n && !want_path(cx, l, package, &segs[..n]) { n -= 1 }
+    }
+}
+
+// `use` path `p` of a file of package `from`, from the root of the package it is in, whose name
+// comes first where it has one.
+fn rooted(cx: &mut Cx, l: &Loading, from: usize, p: Path) -> Path with Alloc, Panic {
+    let segs: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, p.segs));
+    if segs[0] == STD { return p };
+    for d in &l.packages[from].deps {
+        if d.0 == segs[0] {
+            segs[0] = l.packages[d.1].name;
+            return cx.hir.path(&segs)
+        }
+    };
+    let n = l.packages[from].name;
+    if n != NONE { segs.insert(0, n) };
+    cx.hir.path(&segs)
+}
+
+// Asks for the module `segs`, a path from the root of a package that one of `from` reaches; `true`
+// when there is one.
+fn want_path(cx: &mut Cx, l: &mut Loading, from: usize, segs: &[Name]) -> Bool with
+    Alloc,
+    Panic,
+    Source,
+{
+    if segs.is_empty() { return false };
+    let k = from;
+    if segs[0] == STD { k = STD_AT };
+    for d in &l.packages[from].deps { if l.packages[d.1].name == segs[0] { k = d.1 } };
+    let rest = if l.packages[k].name == NONE { segs } else { &segs[1..] };
+    if rest.is_empty() { return false };
+    let stem: Buf<u8> = Buf::new();
+    for &s in rest, i in 0.. {
+        if i != 0 { stem.push(b'/') };
+        stem.extend_from_slice(cx.names.text(s))
+    };
+    want(cx, l, k, &stem)
+}
+
+// Asks for the module at `stem` under package `k`; `true` when there is one, asked for or not.
+fn want(cx: &mut Cx, l: &mut Loading, k: usize, stem: &[u8]) -> Bool with Alloc, Panic, Source {
+    let written = module_path(cx, l, k, stem);
+    if l.named.contains_key(&written) { return true };
+    let at: Buf<u8> = Buf::from_slice(cx.names.text(l.packages[k].dir));
+    at.extend_from_slice(stem);
+    let end = at.len();
+    at.extend_from_str(".weir");
+    let src: Buf<u8> = Buf::new();
+    if !read(&at, &mut src) { return false };
+    // One named from outside every package is in the package it is a file of.
+    let (path, stem) = (written, cx.names.of(stem));
+    if l.packages[k].name == NONE {
+        if let Some(p) = package_of(cx, l, &at) {
+            let under = &at[cx.names.text(l.packages[p].dir).len()..end];
+            k = p;
+            path = module_path(cx, l, p, under);
+            stem = cx.names.of(under)
+        }
+    };
+    let i = l.named.get(&path).copied();
+    if i.is_none() {
+        i = Some(u32::try_from(l.wanted.len()).expect("few files"));
+        l.wanted.push(Wanted { path, stem, package: k, src })
+    };
+    for n in [written, path] {
+        l.named.insert(n, i.expect("its place"));
+    };
+    true
+}
+
+// The path of the module at `stem` under package `k`.
+fn module_path(cx: &mut Cx, l: &Loading, k: usize, stem: &[u8]) -> Name with Alloc, Panic {
+    let path: Buf<u8> = Buf::from_slice(cx.names.text(l.packages[k].name));
+    if !path.is_empty() { path.extend_from_str("__") };
+    for &c in stem { if c == b'/' { path.extend_from_str("__") } else { path.push(c) } };
+    cx.names.of(&path)
+}
+
+// Asks for what the program loads without a `use`: the modules of the prelude's
+// types it names a method of, and what its forms call.
+fn imply(cx: &mut Cx, l: &mut Loading, in_std: Bool) with Alloc, Panic, Source {
+    // `bytes` comes after the rest, which an entry of std prints in this order.
+    let bytes = false;
+    for m in &NAMED {
+        let at: Buf<u8> = Buf::from_slice(b"std/");
+        at.extend_from_str(*m);
+        at.extend_from_str(".iface");
+        let iface: Buf<u8> = Buf::new();
+        read(&at, &mut iface);
+        let named = in_std || l.demand.names_one(cx, *m, &iface);
+        if *m == "bytes" { bytes = named } else { want_implied(cx, l, *m, named) }
+    };
+    for m in &ALWAYS { want_implied(cx, l, *m, true) };
+    want_implied(cx, l, "string", in_std || l.demand.formats);
+    want_implied(cx, l, "bytes", bytes);
+    if l.demand.shows { want_implied(cx, l, "debug", true) }
+}
+
+// Asks for std's `module` when it is `needed`; one a `use` asked for is implied all the same.
+fn want_implied(cx: &mut Cx, l: &mut Loading, module: Str, needed: Bool) with Alloc, Panic, Source {
+    let name = cx.names.of(module.as_bytes());
+    let path = cx.names.joined(STD, name);
+    if !needed && !l.named.contains_key(&path) { return };
+    l.implied.push(path);
+    want(cx, l, STD_AT, module.as_bytes());
+}
+
+// Asks for the modules of the lazy lines the program reaches, or that it loads another way; `true`
+// when there was one.
+fn follow_lines(cx: &mut Cx, l: &mut Loading) -> Bool with Alloc, Panic, Source {
+    let followed = false;
+    let i = 0usize;
+    while i < l.demand.waiting.len() {
+        let m = l.demand.waiting[i].module;
+        let path = cx.names.joined(STD, m);
+        if !l.named.contains_key(&path) && !l.demand.reaches(cx, i) {
+            i += 1;
+            continue
+        };
+        l.demand.waiting.remove(i);
+        let stem: Buf<u8> = Buf::from_slice(cx.names.text(m));
+        want(cx, l, STD_AT, &stem);
+        followed = true
+    };
+    followed
+}
+
+// The package the file at `path` is in, that of the nearest `weir.pkg` above it, added with those
+// it depends on where it is new; `None` where it is in none.
+fn package_of(cx: &mut Cx, l: &mut Loading, path: &[u8]) -> Option<usize> with
+    Alloc,
+    Panic,
+    Source,
+{
+    for end in (0..path.len()).iter().rev() {
+        if path[end] != b'/' && end != 0 { continue };
+        let dir = &path[..(if end == 0 { 0 } else { end + 1 })];
+        if let Some(k) = named_dir(cx, l, dir) { return Some(k) };
+        let k = l.packages.len();
+        if manifest(cx, l, dir) { return Some(k) }
+    };
+    None
+}
+
+// Adds the package whose manifest is in `dir`, if there is one, and those it depends on.
+fn manifest(cx: &mut Cx, l: &mut Loading, dir: &[u8]) -> Bool with Alloc, Panic, Source {
+    let at: Buf<u8> = Buf::from_slice(dir);
+    at.extend_from_str("weir.pkg");
+    let text: Buf<u8> = Buf::new();
+    if !read(&at, &mut text) { return false };
+    let k = l.packages.len();
+    l.packages.push(Package { dir: cx.names.of(dir), name: NONE, deps: Buf::new() });
+    for line in text.lines() {
+        // `package NAME`, then what the package may do.
+        if let Some(rest) = line.strip_prefix(b"package ") {
+            let rest = rest.trim();
+            l.packages[k].name = cx.names.of(&rest[..rest.find(b" ") ?? rest.len()])
+        };
+        // `dep NAME path DIR …`.
+        let Some(rest) = line.strip_prefix(b"dep ") else { continue };
+        let words = rest.split(b' ').filter(|w| *w != b"");
+        let (Some(name), Some(b"path"), Some(to)) = (words.next(), words.next(), words.next()) else {
+            continue
+        };
+        let to = beside(dir, to);
+        let found = named_dir(cx, l, &to);
+        if found.is_none() {
+            found = Some(l.packages.len());
+            if !manifest(cx, l, &to) { continue }
+        };
+        let name = cx.names.of(name);
+        l.packages[k].deps.push((name, found.expect("just found")))
+    };
+    true
+}
+
+// The package in `dir`, of the program's own and those they depend on.
+fn named_dir(cx: &mut Cx, l: &Loading, dir: &[u8]) -> Option<usize> with Alloc, Panic {
+    let dir = cx.names.of(dir);
+    Some(OWN + l.packages[OWN..].iter().position(|p| p.dir == dir && p.name != NONE)?)
+}
+
+// The directory at `path` from `dir`, which ends in `/` or is empty.
+fn beside(dir: &[u8], path: &[u8]) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::from_slice(dir);
+    for s in path.split(b'/') {
+        if s == b"." || s.is_empty() { continue };
+        if s != b".." || out.is_empty() || out.ends_with(b"../") {
+            out.extend_from_slice(s);
+            out.push(b'/');
+            continue
+        };
+        out.pop();
+        while !out.is_empty() && out[out.len() - 1] != b'/' {
+            out.pop();
+        }
+    };
+    out
+}
+
+// Resolves every `use` line, once each file's items are declared (elab::sig).
+pub fn uses(cx: &mut Cx) with Alloc, Panic {
+    for f in 0..cx.hir.files.len() {
+        let id = FileId(u32::try_from(f).expect("a program has fewer than 2^32 files"));
+        let uses = cx.hir.files[f].uses;
+        for i in 0..uses.count() {
+            let u = rows(&cx.hir.uses, uses)[i];
+            let segs: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, u.path.segs));
+            let whole = joined(&mut cx.names, &segs);
+            match u.what {
+                Imported::Module(bound) => {
+                    if let Some(m) = cx.scopes.module_at(whole) {
+                        cx.scopes.import_module(id, bound, m)
+                    } else {
+                        let n = segs.len() - 1;
+                        let init = joined(&mut cx.names, &segs[..n]);
+                        let Some(m) = cx.scopes.module_at(init) else { continue };
+                        cx.scopes.import(&cx.prog, id, m, segs[n], bound)
+                    }
+                },
+                Imported::Items(names) => {
+                    let Some(m) = cx.scopes.module_at(whole) else { continue };
+                    for k in 0..names.count() {
+                        let (name, bound) = rows(&cx.hir.imports, names)[k];
+                        cx.scopes.import(&cx.prog, id, m, name, bound)
+                    }
+                },
+            }
+        }
+    }
+}

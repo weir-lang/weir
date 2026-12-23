@@ -1,0 +1,440 @@
+// What a program loads of std by the names it writes (docs/surface.md §11), read off identifiers
+// alone: a prelude type's methods when a file outside std names one, and a `use` line of a std file
+// that only its text for people or for the wire needs (`LINES`) when the program names what of the
+// file reaches it, a method of a trait whose `impl`s it gates, or its module another way.
+use std::buf::{Buf};
+use std::bytes::{find_byte};
+use elab::build_ty::{At};
+use elab::cx::{Cx};
+use elab::hir::{Const, FileId, Fn, Imported, Item, Path};
+use elab::name::{Name, STD};
+use surface::token::{Sym, Tok};
+use surface::tree::{Id, Kind};
+use table::{Span, put, rows};
+
+// A prelude type and the std module its methods are in.
+const TYPES: [(Str, Str); 18] = [
+    ("Option", "option"),
+    ("Result", "result"),
+    ("char", "char"),
+    ("Str", "str"),
+    ("ExitCode", "process"),
+    ("u8", "num"),
+    ("u16", "num"),
+    ("u32", "num"),
+    ("u64", "num"),
+    ("usize", "num"),
+    ("i8", "num"),
+    ("i16", "num"),
+    ("i32", "num"),
+    ("i64", "num"),
+    ("isize", "num"),
+    ("Int", "num"),
+    ("f32", "math"),
+    ("f64", "math"),
+];
+
+// The modules a program loads when it names one of their items: the types' and `bytes`, whose
+// functions are methods of a view of bytes.
+pub const NAMED: [Str; 8] = ["option", "result", "char", "str", "process", "num", "math", "bytes"];
+
+// The lazy lines: a std file, and the modules that `use` lines of it wait to load.
+const LINES: [(Str, Str); 59] = [
+    ("args", "debug"),
+    ("args", "string"),
+    ("base64", "debug"),
+    ("base64", "string"),
+    ("btree", "debug"),
+    ("btree", "string"),
+    ("calendar", "debug"),
+    ("calendar", "string"),
+    ("char", "unicode"),
+    ("codec", "debug"),
+    ("deque", "debug"),
+    ("deque", "string"),
+    ("effect", "debug"),
+    ("env", "string"),
+    ("error", "debug"),
+    ("error", "string"),
+    ("fs", "bytes"),
+    ("fs", "calendar"),
+    ("fs", "debug"),
+    ("fs", "scan"),
+    ("fs", "string"),
+    ("glob", "debug"),
+    ("glob", "string"),
+    ("heap", "debug"),
+    ("heap", "string"),
+    ("hex", "debug"),
+    ("hex", "string"),
+    ("log", "debug"),
+    ("map", "codec"),
+    ("map", "debug"),
+    ("map", "string"),
+    ("net", "bytes"),
+    ("net", "debug"),
+    ("net", "string"),
+    ("path", "debug"),
+    ("path", "string"),
+    ("percent", "debug"),
+    ("percent", "string"),
+    ("rand", "debug"),
+    ("rand", "string"),
+    ("regex", "debug"),
+    ("result", "debug"),
+    ("result", "string"),
+    ("set", "debug"),
+    ("set", "string"),
+    ("sim", "debug"),
+    ("str", "string"),
+    ("str", "unicode"),
+    ("string", "unicode"),
+    ("sync", "debug"),
+    ("test", "debug"),
+    ("test", "string"),
+    ("time", "bytes"),
+    ("time", "debug"),
+    ("time", "string"),
+    ("toml", "debug"),
+    ("ucd", "debug"),
+    ("wire", "debug"),
+    ("wire", "string"),
+];
+
+// A trait whose `impl`s in a file a line to its module gates, and its method.
+struct Gated: forget copy {
+    module: Str,
+    name: Str,
+    method: Str,
+}
+
+const GATED: [Gated; 4] = [
+    Gated { module: "codec", name: "Decode", method: "decode" },
+    Gated { module: "codec", name: "Encode", method: "encode" },
+    Gated { module: "debug", name: "Debug", method: "debug" },
+    Gated { module: "string", name: "Display", method: "fmt" },
+];
+
+// A function, inherent method or `const` of a std file, and the identifiers it is written with, its
+// `impl`'s head among them.
+struct Part: forget copy {
+    file: FileId,
+    name: Name,
+    words: Span<Name>,
+}
+
+// A line not followed yet: the module it loads, what it binds, and the parts of its file that reach
+// one of those, once they are known.
+pub struct Line: forget copy {
+    pub file: FileId,
+    pub module: Name,
+    binds: Span<Name>,
+    reach: Option<Span<Name>>,
+}
+
+// Sets of names, a byte a name by its number.
+struct Marks {
+    bits: Buf<u8>,
+}
+
+impl Marks {
+    fn new() -> Marks with Alloc {
+        Marks { bits: Buf::new() }
+    }
+
+    fn add(&mut self, n: Name, bit: u8) with Alloc, Panic {
+        let i = usize::from(n.0);
+        if self.bits.len() <= i { self.bits.resize(i + 1, 0) };
+        self.bits[i] |= bit
+    }
+
+    // Whether `n` is in a set of `bits`.
+    fn has(&self, n: Name, bits: u8) -> Bool {
+        let i = usize::from(n.0);
+        i < self.bits.len() && self.bits[i] & bits != 0
+    }
+}
+
+// The sets of `Demand::words`: every identifier, and those after a `.`.
+const WRITTEN: u8 = 1;
+const AFTER_DOT: u8 = 2;
+
+// The sets of `Demand::reaching`: what a line binds, and the parts that reach it.
+const BOUND: u8 = 1;
+const FOUND: u8 = 2;
+
+pub struct Demand {
+    // What the files outside std write: their identifiers, the pairs `a::b`, whether there is an
+    // `f"…"` and one with a `{x:?}`, and the paths of three segments or more.
+    words: Marks,
+    pairs: Buf<(Name, Name)>,
+    pub formats: Bool,
+    pub shows: Bool,
+    pub paths: Buf<Span<Name>>,
+    // What of std's files may reach their lazy lines.
+    parts: Buf<Part>,
+    names: Buf<Name>,
+    pub waiting: Buf<Line>,
+}
+
+impl Demand {
+    pub fn new() -> Demand with Alloc {
+        Demand {
+            words: Marks::new(),
+            pairs: Buf::new(),
+            formats: false,
+            shows: false,
+            paths: Buf::new(),
+            parts: Buf::new(),
+            names: Buf::new(),
+            waiting: Buf::new(),
+        }
+    }
+
+    // Reads what a file outside std writes.
+    pub fn read(&mut self, cx: &mut Cx, a: &At) with Alloc, Panic {
+        let path: Buf<Name> = Buf::new();
+        let last = Tok::Eof;
+        for t in a.tree.leaves(a.tree.root()) {
+            let tok = a.tree.tok(t).expect("a leaf is a token");
+            if tok.is_trivia() { continue };
+            match tok {
+                Tok::Ident(_) => {
+                    let n = a.name(cx, t);
+                    self.words.add(n, WRITTEN);
+                    if last.is_sym(Sym::Dot) { self.words.add(n, AFTER_DOT) };
+                    if last.is_sym(Sym::ColonColon) && !path.is_empty() {
+                        self.pairs.push((path[path.len() - 1], n))
+                    } else {
+                        self.path(&mut path)
+                    };
+                    path.push(n)
+                },
+                Tok::Sym(Sym::ColonColon) if last.is_ident() => (),
+                _ => self.path(&mut path),
+            };
+            match tok {
+                Tok::Interp(_) => self.formats = true,
+                Tok::FmtSpec => {
+                    let text = a.tree.text(a.src, t);
+                    if text[text.len() - 1] == b'?' { self.shows = true }
+                },
+                _ => (),
+            };
+            last = tok
+        };
+    }
+
+    // Ends the path being read.
+    fn path(&mut self, path: &mut Buf<Name>) with Alloc, Panic {
+        if 2 < path.len() { self.paths.push(put(&mut self.names, path)) };
+        path.clear()
+    }
+
+    // The segments of a path read.
+    pub fn segs(&self, p: Span<Name>) -> &[Name] with Panic {
+        rows(&self.names, p)
+    }
+
+    // Whether the program names an item of `module`, one of `NAMED`, whose interface is `iface`.
+    pub fn names_one(&self, cx: &mut Cx, module: Str, iface: &[u8]) -> Bool with Alloc, Panic {
+        for line in iface.lines() {
+            let Some(rest) = line.strip_prefix(b"pub ") else { continue };
+            // `const` starts a const's line and a `const fn`'s.
+            let shared = rest.strip_prefix(b"const ");
+            let method = (shared ?? rest).strip_prefix(b"fn ");
+            let konst = if method.is_some() { None } else { shared };
+            let item = method ?? (konst ?? continue);
+            let i = item.find(b"__") ?? continue;
+            let (of, name) = (&item[..i], word(&item[i + 2..]));
+            if module == "bytes" {
+                // Neither is a method: `contains` is a slice's, `&b[lo..hi]` is the range.
+                if of == b"contains" || of == b"range" { continue };
+                if self.words.has(cx.names.of(of), AFTER_DOT) { return true };
+                continue
+            };
+            if !TYPES.iter().any(|t| t.0.as_bytes() == of && t.1 == module) { continue };
+            let name = cx.names.of(name);
+            // A const, or a function with no receiver, is named by its type's path alone.
+            let found = if konst.is_some() || item.find(b"(__self:").is_none() {
+                self.pairs.contains(&(cx.names.of(of), name))
+            } else {
+                self.words.has(name, WRITTEN)
+            };
+            if found { return true }
+        };
+        false
+    }
+
+    // Reads std file `f`, the module `module`: its lazy lines, and what may reach them.
+    pub fn read_std(&mut self, cx: &mut Cx, a: &At, f: FileId, module: &[u8]) with Alloc, Panic {
+        let first = self.waiting.len();
+        for i in 0..cx.hir.files[usize::from(f.0)].uses.count() {
+            let u = rows(&cx.hir.uses, cx.hir.files[usize::from(f.0)].uses)[i];
+            let Some(key) = lazy(cx, module, u.path) else { continue };
+            let binds: Buf<Name> = Buf::new();
+            match u.what {
+                Imported::Module(n) => binds.push(n),
+                Imported::Items(ns) => for n in rows(&cx.hir.imports, ns) { binds.push(n.1) },
+            };
+            let binds = put(&mut self.names, &binds);
+            self.waiting.push(Line { file: f, module: key, binds, reach: None })
+        };
+        if self.waiting.len() == first { return };
+        let none: Buf<Name> = Buf::new();
+        for i in a.tree.nodes(a.tree.root()) {
+            match a.tree.kind(i) {
+                Some(Kind::Fn | Kind::Const) => self.part(cx, a, f, i, &none),
+                Some(Kind::Impl) if is_inherent(a, i) => {
+                    let head: Buf<Name> = Buf::new();
+                    for c in a.tree.nodes(i) {
+                        if !is_member(a, c) { idents(cx, a, c, &mut head) }
+                    };
+                    for c in a.tree.nodes(i) {
+                        if is_member(a, c) { self.part(cx, a, f, c, &head) }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+
+    fn part(&mut self, cx: &mut Cx, a: &At, f: FileId, i: Id, head: &[Name]) with Alloc, Panic {
+        let words: Buf<Name> = Buf::from_slice(head);
+        idents(cx, a, i, &mut words);
+        let words = put(&mut self.names, &words);
+        self.parts.push(Part { file: f, name: a.first(cx, i), words })
+    }
+
+    // Whether the program names what reaches the `i`th line waiting, or calls an `impl` it gates.
+    pub fn reaches(&mut self, cx: &mut Cx, i: usize) -> Bool with Alloc, Panic {
+        let l = self.waiting[i];
+        for g in &GATED {
+            if g.module.as_bytes() != cx.names.text(l.module) { continue };
+            if self.words.has(cx.names.of(g.method.as_bytes()), WRITTEN) { return true }
+        };
+        let reach = l.reach ?? self.reaching(l);
+        self.waiting[i].reach = Some(reach);
+        for &n in rows(&self.names, reach) { if self.words.has(n, WRITTEN) { return true } };
+        false
+    }
+
+    // The parts of `l`'s file whose text names what it binds, or such a part.
+    fn reaching(&mut self, l: Line) -> Span<Name> with Alloc, Panic {
+        let marks = Marks::new();
+        for &n in rows(&self.names, l.binds) { marks.add(n, BOUND) };
+        let out: Buf<Name> = Buf::new();
+        let grew = true;
+        while grew {
+            grew = false;
+            for p in &self.parts {
+                if p.file != l.file || marks.has(p.name, FOUND) { continue };
+                for &w in rows(&self.names, p.words) {
+                    if marks.has(w, BOUND | FOUND) {
+                        marks.add(p.name, FOUND);
+                        out.push(p.name);
+                        grew = true;
+                        break
+                    }
+                }
+            }
+        };
+        put(&mut self.names, &out)
+    }
+
+    // Leaves out of the file of each line still waiting what reaches it and the `impl`s it gates.
+    pub fn leave_out(&self, cx: &mut Cx) with Alloc, Panic {
+        for l in &self.waiting {
+            let reach = rows(&self.names, l.reach.expect("a line left was read"));
+            let items = cx.hir.files[usize::from(l.file.0)].items;
+            for i in usize::from(items.at)..usize::from(items.at + items.len) {
+                if !keeps(cx, *l, reach, cx.hir.items[i]) { cx.hir.items[i] = Item::LeftOut }
+            }
+        }
+    }
+}
+
+// Whether file `l.file` keeps item `i`; an inherent `impl` kept loses its members among `reach`.
+fn keeps(cx: &mut Cx, l: Line, reach: &[Name], i: Item) -> Bool with Alloc, Panic {
+    let m = match i {
+        Item::Fn(f) => return !reach.contains(&cx.hir.fns[usize::from(f.0)].name),
+        Item::Const(c) => return !reach.contains(&cx.hir.consts[usize::from(c)].name),
+        Item::Impl(m) => usize::from(m),
+        _ => return true,
+    };
+    let h = cx.hir.impls[m];
+    if h.name.is_some() { return true };
+    if let Some((p, _)) = h.of { return !is_gated(cx, l, p) };
+    let methods: Buf<Fn> = Buf::new();
+    for f in rows(&cx.hir.fns, h.methods) { if !reach.contains(&f.name) { methods.push(*f) } };
+    let consts: Buf<Const> = Buf::new();
+    for c in rows(&cx.hir.consts, h.consts) { if !reach.contains(&c.name) { consts.push(*c) } };
+    let kept = methods.len() + consts.len();
+    if kept == h.methods.count() + h.consts.count() { return true };
+    let methods = put(&mut cx.hir.fns, &methods);
+    let consts = put(&mut cx.hir.consts, &consts);
+    cx.hir.impls[m].methods = methods;
+    cx.hir.impls[m].consts = consts;
+    kept != 0
+}
+
+// Whether trait path `p` of `l`'s file names a trait whose `impl`s `l` gates: by the name the file
+// imports it under, or through its module.
+fn is_gated(cx: &Cx, l: Line, p: Path) -> Bool with Panic {
+    let segs = rows(&cx.hir.names, p.segs);
+    let name = match segs {
+        [n] => {
+            let declared = None;
+            for u in rows(&cx.hir.uses, cx.hir.files[usize::from(l.file.0)].uses) {
+                let Imported::Items(ns) = u.what else { continue };
+                if rows(&cx.hir.names, u.path.segs)[1] != l.module { continue };
+                for x in rows(&cx.hir.imports, ns) { if x.1 == *n { declared = Some(x.0) } }
+            };
+            declared ?? return false
+        },
+        [m, n] if *m == l.module => *n,
+        _ => return false,
+    };
+    let (of, name) = (cx.names.text(l.module), cx.names.text(name));
+    GATED.iter().any(|g| g.module.as_bytes() == of && g.name.as_bytes() == name)
+}
+
+// The module that `use` path `p`, its package's name first, loads lazily from std file `module`.
+fn lazy(cx: &Cx, module: &[u8], p: Path) -> Option<Name> with Panic {
+    let [std, key] = rows(&cx.hir.names, p.segs) else { return None };
+    let text = cx.names.text(*key);
+    let listed = LINES.iter().any(|l| l.0.as_bytes() == module && l.1.as_bytes() == text);
+    if *std == STD && listed { Some(*key) } else { None }
+}
+
+fn is_inherent(a: &At, i: Id) -> Bool with Panic {
+    for c in a.tree.nodes(i) {
+        match a.tree.kind(c) {
+            Some(Kind::ImplTrait | Kind::ImplName | Kind::ImplAlias) => return false,
+            _ => (),
+        }
+    };
+    true
+}
+
+fn is_member(a: &At, i: Id) -> Bool with Panic {
+    a.tree.is(i, Kind::ImplMethod) || a.tree.is(i, Kind::Const)
+}
+
+// Adds every identifier under `i` to `out`.
+fn idents(cx: &mut Cx, a: &At, i: Id, out: &mut Buf<Name>) with Alloc, Panic {
+    for t in a.tree.leaves(i) {
+        if let Some(Tok::Ident(_)) = a.tree.tok(t) { out.push(a.name(cx, t)) }
+    }
+}
+
+// The identifier `t` starts with.
+fn word(t: &[u8]) -> &{t} [u8] with Panic {
+    let i = 0usize;
+    while i < t.len() && is_word(t[i]) { i += 1 };
+    &t[..i]
+}
+
+fn is_word(c: u8) -> Bool {
+    c in b'a'..=b'z' || c in b'A'..=b'Z' || c in b'0'..=b'9' || c == b'_'
+}

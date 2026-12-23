@@ -1,0 +1,956 @@
+// Calls of what the language gives (docs/surface.md §10): built-in functions, conversions and
+// methods, `event`, `abort` and `type_name`. Each built-in types its operands in order and says
+// its result; the families over raw memory, vectors and the device are modules of their own.
+use std::buf::{Buf};
+use ast::{Count, Mutability, RegionClass};
+use builtin;
+use builtin::{Arith, Bits, Convert, Float, Generational, Op, Raw, Word};
+use elab::call;
+use elab::call::{weaken};
+use elab::cap::{panic_cap};
+use elab::core::{Call, Callee, Cap, Node, NodeId, Query};
+use elab::cx::{Cx};
+use elab::device;
+use elab::hir;
+use elab::hir::{Expr, ExprId, Index, TypeId};
+use elab::infer::{Lit};
+use elab::lanes;
+use elab::lower::{expr, wanted_form, written};
+use elab::make;
+use elab::name::{ABORT, ALLOC, AS_BYTES, BOX, CHAR as CHAR_NAME, EVENT, F32 as F32_NAME};
+use elab::name::{F64 as F64_NAME, INT as INT_NAME, LEN, MASK, Name, OPTION, RESULT, SIMD, TYPE_NAME};
+use elab::op::{amount, is_float, shared};
+use elab::place;
+use elab::place::{Use};
+use elab::prog::{Item};
+use elab::raw;
+use elab::trait_call::{bare_op, lock};
+use elab::types::{BOOL, BYTES, CHAR, EffectId, F64, INT, NEVER, NO_TYS, Region, STR, Ty, TyId};
+use elab::types::{U32, U64, U8, UNIT, USIZE};
+use elab::view;
+use elab::view::{Shape, view_at};
+use refuse::{Refuse};
+use table::{List, Span, put, rows};
+use token::{FloatTy, IntTy};
+
+// A call being made: what was written, and what Core W is given.
+pub struct Made {
+    // The type arguments and the capabilities as written.
+    pub written: Option<Buf<TyId>>,
+    pub capped: Bool,
+    pub targs: Buf<TyId>,
+    pub caps: Buf<Cap>,
+    pub args: Buf<NodeId>,
+}
+
+impl Made {
+    // The first type argument written.
+    pub fn first(&self) -> Option<TyId> {
+        let Some(ts) = &self.written else { return None };
+        ts.first().copied()
+    }
+
+    // The type argument is `t` where none is written.
+    pub fn infers(&mut self, t: TyId) with Alloc {
+        if self.written.is_none() {
+            self.targs.clear();
+            self.targs.push(t)
+        }
+    }
+
+    // Lowers operand `e` where a `want` is taken; its type.
+    pub fn arg(&mut self, cx: &mut Cx, e: ExprId, want: Option<TyId>) -> TyId with
+        Alloc,
+        Panic,
+        Refuse,
+    {
+        let n = expr(cx, e, want);
+        cx.expect(want, n);
+        self.args.push(n);
+        cx.ty(n)
+    }
+
+    // `arg`, of an operand the built-in reads in place.
+    pub fn at(&mut self, cx: &mut Cx, e: ExprId) -> NodeId with Alloc, Panic, Refuse {
+        let n = place::place(cx, e, Use::Read, None);
+        self.args.push(n);
+        n
+    }
+
+    // Operand `e` as the `&[u8]` or `&mut [u8]` a built-in takes: lowered on its own, then viewed.
+    pub fn view(&mut self, cx: &mut Cx, e: ExprId, m: Mutability) with Alloc, Panic, Refuse {
+        let want = if m == Mutability::Mut { cx.types.view(m, U8) } else { BYTES };
+        let before = cx.before();
+        let n = expr(cx, e, None);
+        let n = weaken(cx, want, Span::none(), before, n);
+        if let Ty::Var(_) = cx.form(n) {
+            cx.unify(want, cx.ty(n));
+        };
+        self.args.push(n)
+    }
+
+    // The `Panic` in scope, unless one is written; without one the call is the proved form.
+    pub fn traps(&mut self, cx: &mut Cx) with Alloc, Panic {
+        if self.capped { return };
+        if let Some(c) = panic_cap(cx) { self.caps.push(c) }
+    }
+
+    // The `Alloc` a new owner's storage comes from: the ambient region's, else the innermost.
+    pub fn backed(&mut self, cx: &mut Cx) with Alloc, Panic, Refuse {
+        if self.capped { return };
+        let alloc = cx.prelude_effect(ALLOC);
+        let here = cx.ambient();
+        if let Some(c) = make::serves(cx, alloc, here) { return self.caps.push(c) };
+        let c = make::innermost(cx, |c| c.effect == alloc);
+        self.caps.push(c ?? cx.later("a new owner with no `Alloc`"))
+    }
+}
+
+// A call of `n`, a name that no local and no item in scope has: a form written as a call, a
+// built-in of the prelude, an op of a capability in scope.
+pub fn bare(cx: &mut Cx, n: Name, c: hir::Call, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let plain = c.targs.is_none() && c.caps.is_none() && c.args.len == 1;
+    if n == EVENT && plain { return traced(cx, cx.hir.nth(c.args, 0), want) };
+    if n == ABORT && plain {
+        let n = expr(cx, cx.hir.nth(c.args, 0), cx.here.answer);
+        cx.expect(cx.here.answer, n);
+        return cx.mk(Node::Abort(n), NEVER)
+    };
+    if n == TYPE_NAME {
+        let ts = c.targs.expect("`type_name` is given a type");
+        let t = written(cx, rows(&cx.hir.type_lists, ts)[0]);
+        let n = cx.mk(Node::Reflect(Query::TypeName(t)), STR);
+        return cx.expect(want, n)
+    };
+    if n == elab::name::SELF_TY {
+        return make::positional(cx, place::own(cx), c.targs, c.args, want)
+    };
+    if let Some(o) = cx.names.op(n) {
+        if o.in_prelude() { return call(cx, o, c.targs, c.caps, c.args, want) }
+    };
+    if let Some(n) = bare_op(cx, n, c.args, want) { return n };
+    cx.later_of("a call of", n)
+}
+
+// `event(x)`: a `Str`, or the bytes of a view, an array, a `Buf` or a `String`.
+fn traced(cx: &mut Cx, x: ExprId, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+    let before = cx.before();
+    let m = hir::Method { recv: x, name: AS_BYTES, targs: None, args: Span::none() };
+    let n = if view::has_elem(cx, x) && view::is_text(cx, x) {
+        call::method(cx, m, None)
+    } else {
+        // Its type is its own: what it is called with, not that an `event` takes a `Str`.
+        let n = expr(cx, x, None);
+        if view::is_text_of(cx, cx.ty(n)) { call::on(cx, m, before, n, None) } else { n }
+    };
+    let n = weaken(cx, BYTES, Span::none(), before, n);
+    if !(cx.form(n) is Ty::Borrow(_, _, _)) {
+        cx.unify(STR, cx.ty(n));
+    };
+    let n = cx.mk(Node::Event(n), UNIT);
+    cx.expect(want, n)
+}
+
+// `T::m(…)`, `T` the built-in type written `of`, where `m` is a built-in over it; `None`: a
+// method of `std`'s.
+pub fn of_type(
+    cx: &mut Cx,
+    of: Name,
+    m: Name,
+    c: hir::Call,
+    want: Option<TyId>,
+) -> Option<NodeId> with Alloc, Panic, Refuse {
+    let to = number(cx, of);
+    let name: Buf<u8> = Buf::from_slice(cx.names.text(m));
+    let char = of == CHAR_NAME;
+    let (op, targs): (Op, Buf<TyId>) = match name.as_bytes() {
+        b"from" if to.is_some() => {
+            let ts: Buf<TyId> = Buf::new();
+            // An unsuffixed literal is the `u8` a `char` is made from.
+            if char {
+                if let Expr::Int(_, None) = cx.hir.get(cx.hir.nth(c.args, 0)) { ts.push(U8) }
+            };
+            ts.push(to?);
+            (Op::Convert(Convert::From), ts)
+        },
+        b"try_from" if to.is_some() => (Op::Convert(Convert::TryFrom), Buf::from_slice(&[to?])),
+        b"from_u32" if char => (Op::Convert(Convert::TryFrom), Buf::from_slice(&[U32, CHAR])),
+        b"from_u32_unchecked" if char => (Op::Raw(Raw::CharFromU32), Buf::new()),
+        b"from_bits" if of == F32_NAME || of == F64_NAME => {
+            (Op::Float(Float::FromBits), Buf::from_slice(&[to?]))
+        },
+        b"into_inner" if of == BOX => (Op::Unbox, Buf::new()),
+        b"new" if of == BOX => {
+            let e = cx.hir.nth(c.args, 0);
+            let cap = if let Some(cs) = c.caps { Some(rows(&cx.hir.caps, cs)[0]) } else { None };
+            if let Expr::Closure(_) = cx.hir.get(e) {
+                if let Some(Ty::Dyn(_, _, _, _)) = wanted_form(cx, want) {
+                    if cap.is_none() { return Some(expr(cx, e, want)) }
+                }
+            };
+            return Some(make::box_new(cx, cap, e, want))
+        },
+        _ if of == SIMD || of == MASK => { return Some(lanes::path(cx, name.as_bytes(), c, want)) },
+        _ => return None,
+    };
+    let targs = if targs.is_empty() { None } else { Some(targs) };
+    Some(made(cx, op, targs, c.caps, c.args, want))
+}
+
+// The number's type, or `char`, written `of`.
+fn number(cx: &mut Cx, of: Name) -> Option<TyId> with Alloc, Panic {
+    if of == INT_NAME { return Some(INT) };
+    if of == CHAR_NAME { return Some(CHAR) };
+    let text = cx.names.text(of);
+    if let Some(i) = IntTy::from_name(text) { return Some(cx.types.of(Ty::Fixed(i))) };
+    Some(cx.types.of(Ty::Float(FloatTy::from_name(text)?)))
+}
+
+// A call of built-in `o`.
+pub fn call(
+    cx: &mut Cx,
+    o: Op,
+    targs: Option<Span<TypeId>>,
+    caps: Option<Span<hir::Cap>>,
+    args: Span<ExprId>,
+    want: Option<TyId>,
+) -> NodeId with Alloc, Panic, Refuse {
+    let ts = if let Some(ts) = targs {
+        let out: Buf<TyId> = Buf::new();
+        for i in 0..ts.count() { out.push(written(cx, rows(&cx.hir.type_lists, ts)[i])) };
+        Some(out)
+    } else {
+        None
+    };
+    made(cx, o, ts, caps, args, want)
+}
+
+// `call` at type arguments already read.
+pub fn made(
+    cx: &mut Cx,
+    o: Op,
+    targs: Option<Buf<TyId>>,
+    caps: Option<Span<hir::Cap>>,
+    args: Span<ExprId>,
+    want: Option<TyId>,
+) -> NodeId with Alloc, Panic, Refuse {
+    if o is Op::Replace && targs.is_none() && caps.is_none() {
+        if let Some(e) = view::replaced(cx, cx.hir.nth(args, 0), cx.hir.nth(args, 1)) {
+            return expr(cx, e, want)
+        }
+    };
+    let given: Buf<TyId> = Buf::new();
+    if let Some(ts) = &targs { given.extend_from_slice(&ts[..]) };
+    let m = Made {
+        written: targs,
+        capped: caps.is_some(),
+        targs: given,
+        caps: if let Some(cs) = caps { elab::call::named(cx, cs) } else { Buf::new() },
+        args: Buf::new(),
+    };
+    let es: Buf<ExprId> = Buf::from_slice(rows(&cx.hir.expr_lists, args));
+    let ret = operands(cx, &mut m, o, &es, want);
+    if let Some(w) = want {
+        cx.unify(w, ret);
+    };
+    let targs = cx.types.list(&m.targs);
+    let caps = cx.cap_list(&m.caps);
+    let args = cx.list(&m.args);
+    cx.mk(Node::Call(Call { callee: Callee::Op(o), targs, caps, args }), ret)
+}
+
+// How many operands of one type a built-in on numbers takes, after a `Bool` where `test`, and
+// whether an amount follows them.
+struct Sig: forget copy {
+    test: Bool,
+    count: usize,
+    amount: Option<Each>,
+    ret: Ret,
+}
+
+// Whether a vector may be shifted by an amount a lane.
+enum Each: forget copy {
+    One,
+    Lane,
+}
+
+enum Ret: forget copy {
+    Same,
+    Option,
+    Bool,
+    Bits,
+}
+
+fn alike(count: usize, ret: Ret) -> Sig {
+    Sig { test: false, count, amount: None, ret }
+}
+
+fn shifted(by: Each) -> Sig {
+    Sig { test: false, count: 1, amount: Some(by), ret: Ret::Same }
+}
+
+fn arith_sig(a: Arith) -> Sig {
+    match a {
+        Add | Sub | Mul | Div | Rem => alike(2, Ret::Same),
+        AddProved | SubProved | DivProved | RemProved => alike(2, Ret::Same),
+        SaturatingAdd | SaturatingSub | SaturatingMul => alike(2, Ret::Same),
+        CheckedAdd | CheckedSub | CheckedMul | CheckedDiv | CheckedRem => alike(2, Ret::Option),
+        Shl | Shr => shifted(Each::Lane),
+        ShlProved | ShrProved => shifted(Each::One),
+    }
+}
+
+fn bits_sig(b: Bits) -> Sig {
+    match b {
+        And | Or | Xor | RotateLeft | RotateRight | MulHigh | CarrylessMul => alike(2, Ret::Same),
+        Not | CountOnes | LeadingZeros | TrailingZeros | SwapBytes => alike(1, Ret::Same),
+    }
+}
+
+fn float(cx: &mut Cx, m: &mut Made, f: Float, es: &[ExprId], want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let s = match f {
+        Add | Sub | Mul | Div | Rem | Min | Max => alike(2, Ret::Same),
+        Neg | Abs | Sqrt | Floor | Ceil | Trunc | Round => alike(1, Ret::Same),
+        MulAdd => alike(3, Ret::Same),
+        IsNan => alike(1, Ret::Bool),
+        ToBits => alike(1, Ret::Bits),
+        FromBits => {
+            let t = if let Some(t) = m.first() {
+                t
+            } else if let Some(Ty::Float(f)) = wanted_form(cx, want) {
+                cx.types.of(Ty::Float(f))
+            } else {
+                F64
+            };
+            let bits = if cx.form_of(t) is Ty::Float(FloatTy::F32) { U32 } else { U64 };
+            m.arg(cx, es[0], Some(bits));
+            m.infers(t);
+            return t
+        },
+    };
+    by_sig(cx, m, s, es, want)
+}
+
+fn by_sig(cx: &mut Cx, m: &mut Made, s: Sig, es: &[ExprId], want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let want = match s.ret {
+        Ret::Same => want,
+        Ret::Option => payload(cx, want),
+        Ret::Bool | Ret::Bits => None,
+    };
+    let from = if s.test { 1 } else { 0 };
+    if s.test {
+        m.arg(cx, es[0], Some(BOOL));
+    };
+    let (ns, t) = shared(cx, &es[from..from + s.count], want);
+    m.args.extend_from_slice(&ns[..]);
+    if let Some(each) = s.amount {
+        m.args.push(amount(cx, es[from + s.count], t, each is Each::Lane))
+    };
+    match s.ret {
+        Ret::Same => t,
+        Ret::Option => option(cx, t),
+        // A result that is not the operands' type reads that type now.
+        Ret::Bool => {
+            let t = cx.infer.default_literal(&cx.types, t);
+            if let Ty::Simd(n, l) = cx.types.get(t) { cx.types.of(Ty::Mask(n, l)) } else { BOOL }
+        },
+        Ret::Bits => {
+            let t = cx.infer.default_literal(&cx.types, t);
+            if let Ty::Float(FloatTy::F32) = cx.types.get(t) { U32 } else { U64 }
+        },
+    }
+}
+
+// `T` of an `Option<T>` expected.
+fn payload(cx: &Cx, want: Option<TyId>) -> Option<TyId> with Panic {
+    let Some(Ty::Named(d, _, args)) = wanted_form(cx, want) else { return None };
+    if cx.prog.data(d).core == OPTION { Some(cx.types.tys(args)[0]) } else { None }
+}
+
+pub fn option(cx: &mut Cx, t: TyId) -> TyId with Alloc, Panic {
+    let args = cx.types.list(&[t]);
+    given(cx, OPTION, args)
+}
+
+pub fn result(cx: &mut Cx, t: TyId, e: TyId) -> TyId with Alloc, Panic {
+    let args = cx.types.list(&[t, e]);
+    given(cx, RESULT, args)
+}
+
+// The prelude's type `n`.
+pub fn given(cx: &mut Cx, n: Name, args: List<TyId>) -> TyId with Alloc, Panic {
+    let Some(Item::Data(d)) = cx.scopes.given(n) else {
+        Panic.panic("the prelude declares the type")
+    };
+    cx.types.of(Ty::Named(d, None, args))
+}
+
+// The operands of built-in `o`, lowered into `m`, and its result's type.
+fn operands(cx: &mut Cx, m: &mut Made, o: Op, es: &[ExprId], want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    match o {
+        Op::Arith(a) => {
+            if a is Add | Sub | Mul | Div | Rem | Shl | Shr { m.traps(cx) };
+            by_sig(cx, m, arith_sig(a), es, want)
+        },
+        Op::Bits(b) => by_sig(cx, m, bits_sig(b), es, want),
+        Op::Float(f) => float(cx, m, f, es, want),
+        Op::Convert(c) => convert(cx, m, c, es, want),
+        Op::View(v) => bytes(cx, m, v, es),
+        Op::Word(w) => word(cx, m, w, es, want),
+        Op::Array(a) => view::array_op(cx, m, a, es, want),
+        Op::Raw(r) => raw::operands(cx, m, r, es, want),
+        Op::Lanes(l) => lanes::operands(cx, m, l, es, want),
+        Op::Reduce(_) => lanes::reduced(cx, m, es[0]),
+        Op::Device(d) => device::op(cx, m, d, es),
+        Op::Cell(c) => device::atomic_op(cx, m, c, es, want),
+        Op::Slot(s) => device::slot(cx, m, s, es),
+        Op::Tasks(t) => device::tasks(cx, m, t, es, want),
+        Op::Sys(s) => device::sys(cx, m, s, es, want),
+        Op::Disk(d) => device::disk(cx, m, d, es),
+        Op::Mutex => device::mutex(cx, m, es, want),
+        Op::Gen(g) => generational(cx, m, g, es, want),
+        Op::Arena => owner(cx, m, RegionClass::Arena, es),
+        Op::Tracked => owner(cx, m, RegionClass::Tracked, es),
+        Op::Pool => owner(cx, m, RegionClass::Pool, es),
+        Op::Counted(c) => counted(cx, m, c, es, want),
+        Op::Clone(_) => {
+            let t = m.arg(cx, es[0], None);
+            if let Ty::Borrow(_, u, _) = cx.form_of(t) { u } else { t }
+        },
+        Op::SelectUnpredictable => {
+            let s = Sig { test: true, count: 2, amount: None, ret: Ret::Same };
+            by_sig(cx, m, s, es, want)
+        },
+        Op::Fence(_) => {
+            let t = device::ordering(cx);
+            m.arg(cx, es[0], Some(t));
+            UNIT
+        },
+        Op::Replace => {
+            let p = m.at(cx, es[0]);
+            let Ty::Borrow(_, t, _) = cx.form(p) else { cx.later("a `replace` of this") };
+            m.arg(cx, es[1], Some(t));
+            t
+        },
+        Op::Swap => {
+            let first = swapped(cx, m, es[0]);
+            let second = swapped(cx, m, es[1]);
+            cx.unify(first, second);
+            UNIT
+        },
+        Op::Unbox => {
+            let t = m.arg(cx, es[0], None);
+            let Ty::Boxed(_, u) = cx.form_of(t) else { cx.later("an `unbox` of this") };
+            u
+        },
+        Op::Coin => {
+            for &e in es {
+                m.arg(cx, e, None);
+            };
+            BOOL
+        },
+        Op::Choice => {
+            for &e in es {
+                m.arg(cx, e, Some(INT));
+            };
+            INT
+        },
+        Op::Unwrap | Op::Expect => {
+            m.traps(cx);
+            let t = if let Some(t) = m.first() { t } else { cx.fresh_ty() };
+            if m.written.is_none() {
+                if let Some(w) = want {
+                    cx.unify(t, w);
+                }
+            };
+            let of = option(cx, t);
+            m.arg(cx, es[0], Some(of));
+            if o is Op::Expect {
+                m.arg(cx, es[1], Some(STR));
+            };
+            m.infers(t);
+            t
+        },
+        Op::PanicBounds => {
+            m.traps(cx);
+            for &e in es {
+                m.arg(cx, e, Some(USIZE));
+            };
+            NEVER
+        },
+        Op::PanicDetail => {
+            m.traps(cx);
+            for &e in es {
+                let before = cx.before();
+                let n = expr(cx, e, None);
+                m.args.push(weaken(cx, BYTES, Span::none(), before, n))
+            };
+            NEVER
+        },
+        Op::SpinLoop => UNIT,
+        Op::Prefetch(_) => {
+            for &e in es {
+                m.arg(cx, e, None);
+            };
+            UNIT
+        },
+    }
+}
+
+// What an allocation in the region its first operand owns is of; that region and that type.
+pub fn placed(cx: &mut Cx, m: &mut Made, es: &[ExprId], want: Option<TyId>) -> (Region, TyId) with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let owner = m.at(cx, es[0]);
+    let r = owner_region(cx, owner);
+    let held = match wanted_form(cx, want) {
+        Some(Ty::RRef(_, t) | Ty::Gen(_, t)) => Some(t),
+        _ => None,
+    };
+    let n = if let Expr::Struct(s) = cx.hir.get(es[1]) {
+        make::placed(cx, s, Some(r), held)
+    } else {
+        expr(cx, es[1], held)
+    };
+    cx.expect(held, n);
+    m.args.push(n);
+    (r, cx.ty(n))
+}
+
+fn generational(
+    cx: &mut Cx,
+    m: &mut Made,
+    g: Generational,
+    es: &[ExprId],
+    want: Option<TyId>,
+) -> TyId with Alloc, Panic, Refuse {
+    match g {
+        New => {
+            let (r, t) = placed(cx, m, es, want);
+            cx.types.of(Ty::Gen(r, t))
+        },
+        Get => {
+            m.traps(cx);
+            let t = m.arg(cx, es[0], None);
+            generation(cx, t)
+        },
+        Set => {
+            m.traps(cx);
+            let t = m.arg(cx, es[0], None);
+            let t = generation(cx, t);
+            m.arg(cx, es[1], Some(t));
+            t
+        },
+        Free => {
+            m.traps(cx);
+            m.at(cx, es[0]);
+            let t = m.arg(cx, es[1], None);
+            generation(cx, t)
+        },
+        Live => {
+            m.at(cx, es[0]);
+            m.arg(cx, es[1], None);
+            BOOL
+        },
+    }
+}
+
+fn owner(cx: &mut Cx, m: &mut Made, c: RegionClass, es: &[ExprId]) -> TyId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    m.backed(cx);
+    for &e in es {
+        m.arg(cx, e, None);
+    };
+    cx.types.of(Ty::Owner(c, NO_TYS))
+}
+
+// The region owner operand `n` names: a local's or a parameter's is its name, a field's its
+// holder's home, a handler's state's the ambient one.
+fn owner_region(cx: &Cx, n: NodeId) -> Region with Panic {
+    match cx.core.get(n) {
+        Node::Var(x) => return Region::Named(x),
+        Node::Deref(b, _) => if let Node::Var(x) = cx.core.get(b) { return Region::Named(x) },
+        Node::Field(b, _) => {
+            let t = cx.infer.shallow(&cx.types, cx.ty(b));
+            while let Ty::Borrow(_, u, _) = cx.types.get(t) { t = cx.infer.shallow(&cx.types, u) };
+            if let Ty::Named(_, Some(r), _) = cx.types.get(t) { return r }
+        },
+        _ => (),
+    };
+    cx.ambient()
+}
+
+fn generation(cx: &Cx, t: TyId) -> TyId with Panic, Refuse {
+    let Ty::Gen(_, u) = cx.form_of(t) else { cx.later("a generation of this type") };
+    u
+}
+
+// `rc(v)`, `arc(v)`: the cell is in the region of its `Alloc`, which the region expected picks.
+fn counted(cx: &mut Cx, m: &mut Made, c: Count, es: &[ExprId], want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let (held, at) = match wanted_form(cx, want) {
+        Some(Ty::Rc(_, r, t)) => (Some(t), Some(cx.infer.region(r))),
+        _ => (None, None),
+    };
+    let region = if m.capped {
+        make::served(cx, m.caps[0])
+    } else {
+        let at = match at {
+            None | Some(Region::Var(_)) => cx.ambient(),
+            Some(r) => r,
+        };
+        let alloc = cx.prelude_effect(ALLOC);
+        let Some(cap) = make::serves(cx, alloc, at) else {
+            cx.later("a count in a region no `Alloc` serves")
+        };
+        m.caps.push(cap);
+        at
+    };
+    let t = m.arg(cx, es[0], held);
+    cx.types.of(Ty::Rc(c, region, t))
+}
+
+// An operand of `swap`: an element's borrow is bound first, for Core W to read a local there.
+fn swapped(cx: &mut Cx, m: &mut Made, e: ExprId) -> TyId with Alloc, Panic, Refuse {
+    let before = cx.before();
+    let n = place::place(cx, e, Use::Read, None);
+    if let Expr::Borrow(Mutability::Mut, x) = cx.hir.get(e) {
+        if let Expr::Index(_, Index::At(_)) = cx.hir.get(x) { n = cx.hoist(before, n) }
+    };
+    m.args.push(n);
+    cx.ty(n)
+}
+
+// `from<S, D>(x)` and the other conversions, whose types the call may write as `D` alone.
+fn convert(cx: &mut Cx, m: &mut Made, c: Convert, es: &[ExprId], want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let both = m.targs.len() == 2;
+    let from = if both { m.targs[0] } else { cx.fresh_ty() };
+    let to = m.targs.last().copied() ?? cx.fresh_ty();
+    let ret = if c is Convert::TryFrom { option(cx, to) } else { to };
+    if let Some(w) = want {
+        cx.unify(ret, w);
+    };
+    m.arg(cx, es[0], Some(from));
+    m.targs.clear();
+    m.targs.push(from);
+    m.targs.push(to);
+    ret
+}
+
+// `load_le::<T>(b, at)` and its kind: `T` is written, a store's operand's or the type expected.
+fn word(cx: &mut Cx, m: &mut Made, w: Word, es: &[ExprId], want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let stores = w is Word::StoreLe | Word::StoreBe;
+    let t = if let Some(t) = m.first() { t } else { cx.fresh_ty() };
+    if !stores {
+        if let Some(w) = want {
+            cx.unify(t, w);
+        }
+    };
+    if w is Word::StrLoadLe | Word::StrLoadBe {
+        m.arg(cx, es[0], Some(STR));
+    } else {
+        m.view(cx, es[0], if stores { Mutability::Mut } else { Mutability::Shared })
+    };
+    m.arg(cx, es[1], Some(USIZE));
+    if stores {
+        m.arg(cx, es[2], Some(t));
+    };
+    m.traps(cx);
+    m.infers(t);
+    if stores { UNIT } else { t }
+}
+
+// The type a byte built-in takes at a position.
+enum Byte: forget copy {
+    View,
+    Fill,
+    Index,
+    Byte,
+    Text,
+}
+
+// The built-ins over bytes and text; those that index trap.
+fn bytes(cx: &mut Cx, m: &mut Made, v: builtin::View, es: &[ExprId]) -> TyId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let (first, second, third, traps) = match v {
+        Len | Get | AlignOffset => (Byte::View, Byte::Index, Byte::Index, false),
+        At | Slice => (Byte::View, Byte::Index, Byte::Index, true),
+        Set => (Byte::Fill, Byte::Index, Byte::Byte, true),
+        Put => (Byte::Fill, Byte::Index, Byte::Byte, false),
+        SliceMut => (Byte::Fill, Byte::Index, Byte::Index, true),
+        StrLen | StrBytes => (Byte::Text, Byte::Index, Byte::Index, false),
+        StrByte => (Byte::Text, Byte::Index, Byte::Index, true),
+        PutStr => (Byte::Fill, Byte::Index, Byte::Text, true),
+        PutBytes => (Byte::Fill, Byte::Index, Byte::View, true),
+        Copy => (Byte::Fill, Byte::View, Byte::Index, true),
+    };
+    let takes = [first, second, third];
+    for i in 0..es.len() {
+        match takes[i] {
+            Byte::View => m.view(cx, es[i], Mutability::Shared),
+            Byte::Fill => m.view(cx, es[i], Mutability::Mut),
+            Byte::Index => {
+                m.arg(cx, es[i], Some(USIZE));
+            },
+            Byte::Byte => {
+                m.arg(cx, es[i], Some(U8));
+            },
+            Byte::Text => {
+                m.arg(cx, es[i], Some(STR));
+            },
+        }
+    };
+    if traps { m.traps(cx) };
+    match v {
+        At | StrByte => U8,
+        Get => option(cx, U8),
+        Set | Copy => UNIT,
+        Put => BOOL,
+        Slice | StrBytes => BYTES,
+        SliceMut => cx.types.view(Mutability::Mut, U8),
+        Len | AlignOffset | StrLen | PutStr | PutBytes => USIZE,
+    }
+}
+
+// What a device's built-in performs through: the process's device or the simulated network, that
+// network alone, or a blocking call.
+pub enum Root: forget copy {
+    Device,
+    Loopback,
+    Sys,
+}
+
+// The capability in scope that `r` is, which a call that writes none takes.
+pub fn root(cx: &mut Cx, r: Root) -> Option<Cap> with Alloc, Panic {
+    let effects: Buf<EffectId> = Buf::new();
+    let (first, second) = match r {
+        Root::Device => ("Reactor", "Loopback"),
+        Root::Loopback => ("Loopback", "Loopback"),
+        Root::Sys => ("Sys", "Sys"),
+    };
+    for s in [first, second] {
+        let n = cx.names.of(s.as_bytes());
+        if let Some(Item::Effect(e)) = cx.scopes.given(n) { effects.push(e) }
+    };
+    make::innermost(cx, |c| effects.contains(&c.effect))
+}
+
+// How a built-in method takes its receiver: as it is, or as a method declared so does.
+pub enum Pass: forget copy {
+    AsIs,
+    As(hir::Recv),
+}
+
+// What a built-in method is a call of.
+enum Method: forget copy {
+    Op(Op),
+    // A field, or a method of `std::buf`'s.
+    Buf,
+    Lock,
+}
+
+// The built-in that `m` is on a receiver of type `t`, if any is.
+pub fn receiver(cx: &Cx, t: TyId, m: Name) -> Option<Pass> with Panic {
+    let (_, p) = method_of(cx, t, cx.names.text(m))?;
+    Some(p)
+}
+
+fn method_of(cx: &Cx, t: TyId, m: &[u8]) -> Option<(Method, Pass)> with Panic {
+    let base = cx.infer.shallow(&cx.types, t);
+    while let Ty::Borrow(_, u, _) = cx.types.get(base) { base = cx.infer.shallow(&cx.types, u) };
+    let of = cx.types.get(base);
+    let lit = cx.infer.lit(&cx.types, base);
+    if let Some(op) = on_receiver(cx, of, m) { return Some((Method::Op(op), Pass::AsIs)) };
+    let value = Pass::As(hir::Recv::Value);
+    let whole = lit is Some(Lit::Int | Lit::Byte)
+        || of is Ty::Fixed(_) | Ty::Simd(_, ast::Lane::Int(_));
+    if let Some((op, int)) = on_integer(m) {
+        if whole || int && of is Ty::Int { return Some((Method::Op(op), value)) }
+    };
+    match of {
+        Ty::Simd(_, _) => if let Some(op) = lanes::method(m, false) {
+            return Some((Method::Op(op), value))
+        },
+        Ty::Mask(_, _) => if let Some(op) = lanes::method(m, true) {
+            return Some((Method::Op(op), value))
+        },
+        _ => (),
+    };
+    if is_float(cx, base) {
+        if let Some(f) = on_float(m) { return Some((Method::Op(Op::Float(f)), value)) }
+    };
+    let shared = Pass::As(hir::Recv::Borrow(Mutability::Shared));
+    let exclusive = Pass::As(hir::Recv::Borrow(Mutability::Mut));
+    let v = view_at(cx, t);
+    let on_view = |o, by: Pass| Some((Method::Op(Op::View(o)), by));
+    match (v.shape, m) {
+        (Shape::Slice, b"len") if v.is_bytes() => on_view(builtin::View::Len, shared),
+        (Shape::Buf | Shape::Slice, b"len") => Some((Method::Buf, Pass::AsIs)),
+        (Shape::Buf, b"swap" | b"insert" | b"remove" | b"swap_remove") => {
+            Some((Method::Buf, exclusive))
+        },
+        (Shape::Str, b"len") => on_view(builtin::View::StrLen, value),
+        (Shape::Str, b"byte") => on_view(builtin::View::StrByte, value),
+        (Shape::Str, b"as_bytes") => on_view(builtin::View::StrBytes, value),
+        (_, b"set") if v.is_bytes() => on_view(builtin::View::Put, exclusive),
+        (_, b"put_str") if v.is_bytes() => on_view(builtin::View::PutStr, exclusive),
+        (_, b"put_bytes") if v.is_bytes() => on_view(builtin::View::PutBytes, exclusive),
+        (_, b"align_offset") if v.is_bytes() => on_view(builtin::View::AlignOffset, shared),
+        (Shape::Mutex, b"with_lock") => Some((Method::Lock, shared)),
+        (Shape::Atomic, _) => {
+            let c = device::atomic(m)?;
+            Some((Method::Op(Op::Cell(c)), if m == b"into_inner" { Pass::AsIs } else { shared }))
+        },
+        _ => None,
+    }
+}
+
+// The built-ins that are methods of an `Option`, a number or an owner, or of a value whose type
+// is still open.
+fn on_receiver(cx: &Cx, of: Ty, m: &[u8]) -> Option<Op> with Panic {
+    let open = of is Ty::Var(_) | Ty::Never;
+    let (op, takes) = match m {
+        b"unwrap" | b"expect" => {
+            let option = if let Ty::Named(d, _, _) = of {
+                cx.prog.data(d).core == OPTION
+            } else {
+                false
+            };
+            (if m == b"unwrap" { Op::Unwrap } else { Op::Expect }, option)
+        },
+        b"wrap" => (Op::Convert(Convert::Wrap), is_number(of)),
+        b"sat" => (Op::Convert(Convert::Sat), is_number(of)),
+        b"nearest" => (Op::Convert(Convert::Nearest), is_number(of)),
+        b"alloc_ref" => (Op::Raw(Raw::AllocRef), is_owner(of)),
+        b"leak_ref" => (Op::Raw(Raw::LeakRef), is_owner(of)),
+        b"gen_new" => (Op::Gen(Generational::New), is_owner(of)),
+        b"free_node" => (Op::Gen(Generational::Free), is_owner(of)),
+        _ => return None,
+    };
+    if takes || open { Some(op) } else { None }
+}
+
+fn is_number(of: Ty) -> Bool {
+    of is Ty::Int | Ty::Fixed(_) | Ty::Float(_) | Ty::Char | Ty::Simd(_, _)
+}
+
+fn is_owner(of: Ty) -> Bool {
+    of is Ty::Owner(_, _)
+}
+
+// The integer methods, and whether each is `Int`'s too.
+fn on_integer(m: &[u8]) -> Option<(Op, Bool)> {
+    Some(match m {
+        b"count_ones" => (Op::Bits(Bits::CountOnes), false),
+        b"leading_zeros" => (Op::Bits(Bits::LeadingZeros), false),
+        b"trailing_zeros" => (Op::Bits(Bits::TrailingZeros), false),
+        b"swap_bytes" => (Op::Bits(Bits::SwapBytes), false),
+        b"rotate_left" => (Op::Bits(Bits::RotateLeft), false),
+        b"rotate_right" => (Op::Bits(Bits::RotateRight), false),
+        b"mul_high" => (Op::Bits(Bits::MulHigh), false),
+        b"carryless_mul" => (Op::Bits(Bits::CarrylessMul), false),
+        b"checked_add" => (Op::Arith(Arith::CheckedAdd), true),
+        b"checked_sub" => (Op::Arith(Arith::CheckedSub), true),
+        b"checked_mul" => (Op::Arith(Arith::CheckedMul), true),
+        b"checked_div" => (Op::Arith(Arith::CheckedDiv), true),
+        b"checked_rem" => (Op::Arith(Arith::CheckedRem), true),
+        b"saturating_add" => (Op::Arith(Arith::SaturatingAdd), true),
+        b"saturating_sub" => (Op::Arith(Arith::SaturatingSub), true),
+        b"saturating_mul" => (Op::Arith(Arith::SaturatingMul), true),
+        _ => return None,
+    })
+}
+
+fn on_float(m: &[u8]) -> Option<Float> {
+    Some(match m {
+        b"abs" => Float::Abs,
+        b"sqrt" => Float::Sqrt,
+        b"floor" => Float::Floor,
+        b"ceil" => Float::Ceil,
+        b"trunc" => Float::Trunc,
+        b"round" => Float::Round,
+        b"mul_add" => Float::MulAdd,
+        b"min" => Float::Min,
+        b"max" => Float::Max,
+        b"is_nan" => Float::IsNan,
+        b"to_bits" => Float::ToBits,
+        _ => return None,
+    })
+}
+
+// `x.m(…)`, a built-in on `x`'s type `t`, `recv` being `x` as `receiver` says it is passed.
+pub fn method(
+    cx: &mut Cx,
+    t: TyId,
+    m: hir::Method,
+    before: u32,
+    recv: NodeId,
+    want: Option<TyId>,
+) -> NodeId with Alloc, Panic, Refuse {
+    let (of, _) = method_of(cx, t, cx.names.text(m.name)).expect("the caller asked `receiver`");
+    let args: Buf<ExprId> = Buf::new();
+    let take = |cx: &mut Cx, n: NodeId| cx.hir.expr(Expr::Lowered(n.0), 0);
+    if let Method::Buf = of {
+        if m.name == LEN {
+            let n = cx.hoist(before, recv);
+            let x = take(cx, n);
+            let e = cx.hir.expr(Expr::Field(x, LEN), 0);
+            return expr(cx, e, want)
+        };
+        args.push(take(cx, recv));
+        args.extend_from_slice(rows(&cx.hir.expr_lists, m.args));
+        let checked = panic_cap(cx).is_some();
+        let name = match (cx.names.text(m.name), checked) {
+            (b"swap", false) => "Buf__std__buf__swap",
+            (b"swap", true) => "Buf__std__buf__swap_checked",
+            (b"insert", false) => "Buf__std__buf__insert",
+            (b"insert", true) => "Buf__std__buf__insert_checked",
+            (b"remove", false) => "Buf__std__buf__remove",
+            (b"remove", true) => "Buf__std__buf__remove_checked",
+            (_, false) => "Buf__std__buf__swap_remove",
+            (_, true) => "Buf__std__buf__swap_remove_checked",
+        };
+        let e = view::std_call(cx, name, &args);
+        return expr(cx, e, want)
+    };
+    args.push(take(cx, recv));
+    args.extend_from_slice(rows(&cx.hir.expr_lists, m.args));
+    let args = put(&mut cx.hir.expr_lists, &args);
+    let Method::Op(o) = of else { return lock(cx, args, want) };
+    call(cx, o, m.targs, None, args, want)
+}

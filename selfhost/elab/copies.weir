@@ -1,0 +1,166 @@
+// `Clone` for the types declared `copy` (docs/surface.md §10): `canon Clone<X> = CopyClone<X>;` for
+// each that no `impl` of `Clone` names, a generic one where its type arguments are `copy`. It is
+// of the program where the type and `Clone` are, whoever asks for it (elab::reach).
+use std::buf::{Buf};
+use ast::{Destr, Mutability};
+use elab::clauses::{own};
+use elab::core::{HandlerId};
+use elab::cx::{Cx};
+use elab::name::{CLONE, COPY_CLONE};
+use elab::prog::{Canon, Item, Order, PRELUDE, Shape, Sort, TParam};
+use elab::rows::{COPY};
+use elab::types::{Binds, DataId, EffectId, Ty, TyId};
+use table::{List, put, rows};
+
+// Declares them, the program's `impl`s being known; nothing where it takes no `CopyClone`.
+pub fn clones(cx: &mut Cx) with Alloc, Panic {
+    let Some(Item::Effect(e)) = cx.prog.item(CLONE) else { return };
+    let Some(Item::Handler(h)) = cx.prog.item(COPY_CLONE) else { return };
+    let written = clone_of(cx, e);
+    for &done in &written, i in 0u32.. {
+        let d = DataId(i);
+        let row = cx.prog.data(d);
+        let skip = done || !row.copy || row.order.file == PRELUDE.file;
+        if skip || cx.prog.is_lost(Item::Data(d)) { continue };
+        let seen: Buf<(TyId, Bool)> = Buf::new();
+        let holds = held(cx, d);
+        if any_writes(cx, &holds, false, &mut seen) { continue };
+        // After its file's items, its structs' before its enums', and before the copies of rows.
+        let item = if let Shape::Enum(_) = row.shape { COPY - 1 } else { COPY - 2 };
+        let order = Order { file: row.order.file, item, part: row.order.item, closure: 0 };
+        declare(cx, d, order, e, h)
+    }
+}
+
+fn declare(cx: &mut Cx, d: DataId, order: Order, e: EffectId, h: HandlerId) with Alloc, Panic {
+    let row = cx.prog.data(d);
+    let ps: Buf<TParam> = Buf::from_slice(rows(&cx.prog.tparams, row.tparams));
+    for p in &mut ps {
+        // What the declaration admits beyond `copy` is no bound of a `copy` parameter.
+        p.copy = true;
+        p.fix = false;
+        p.drops = None;
+        if let Some(Destr::Forget) = p.destr { continue };
+        p.destr = None
+    };
+    let this = own(cx, d);
+    let args = cx.types.list(&[this]);
+    let tparams = put(&mut cx.prog.tparams, &ps);
+    let c = cx.add_canon(Canon {
+        order,
+        tparams,
+        effect: e,
+        args,
+        handler: h,
+        targs: args,
+        next: None,
+        kin: None,
+    });
+    cx.prog.datas[usize::from(d.0)].cloned = Some(c)
+}
+
+// Whether each type has a `canon` of trait `e`.
+fn clone_of(cx: &Cx, e: EffectId) -> Buf<Bool> with Alloc, Panic {
+    let out: Buf<Bool> = Buf::new();
+    for _ in &cx.prog.datas { out.push(false) };
+    let next = cx.prog.canons_of(e);
+    while let Some(c) = next {
+        let c = cx.prog.canon(c);
+        next = c.next;
+        if let Ty::Named(d, _, _) = cx.types.get(cx.types.tys(c.args)[0]) {
+            out[usize::from(d.0)] = true
+        }
+    };
+    out
+}
+
+// The types a value of type `d` holds, at its own parameters.
+fn held(cx: &Cx, d: DataId) -> Buf<TyId> with Alloc, Panic {
+    let out: Buf<TyId> = Buf::new();
+    match cx.prog.data(d).shape {
+        Shape::Struct(fs) => for f in rows(&cx.prog.fields, fs) { out.push(f.param.ty) },
+        Shape::Enum(vs) => for v in rows(&cx.prog.variants, vs) {
+            out.extend_from_slice(cx.types.tys(v.fields))
+        },
+    };
+    out
+}
+
+// Those of a value of `d` at the type arguments `args`.
+fn held_at(cx: &mut Cx, d: DataId, args: List<TyId>) -> Buf<TyId> with Alloc, Panic {
+    let at = Binds::new();
+    let k = 0;
+    for p in rows(&cx.prog.tparams, cx.prog.data(d).tparams) {
+        if let Sort::Type = p.sort {
+            at.types.push((p.name, cx.types.tys(args)[k]));
+            k += 1
+        }
+    };
+    let out = held(cx, d);
+    for t in &mut out { *t = cx.types.subst(*t, &at) };
+    out
+}
+
+// How many instances of types are looked into: more only where a type holds itself at ever larger
+// arguments, which W-Type refuses.
+const INSTANCES: usize = 1000;
+
+// Whether copies of a value of type `t` write one storage, which `T: copy` admits no type of
+// (core.md R-TypeBound clause 8). `frozen`: it is behind a shared borrow, where an `&mut` is read
+// as an `&`, and a `Mutex` is written only when it can be handed a borrow to keep.
+fn writes(cx: &mut Cx, t: TyId, frozen: Bool, seen: &mut Buf<(TyId, Bool)>) -> Bool with
+    Alloc,
+    Panic,
+{
+    match cx.types.get(t) {
+        Ty::RRef(_, _) | Ty::Gen(_, _) | Ty::Rc(_, _, _) | Ty::Ptr(_, _) => true,
+        Ty::Mem(_) | Ty::Owner(_, _) => true,
+        Ty::Borrow(Mutability::Mut, u, _) => !frozen || writes(cx, u, true, seen),
+        Ty::Borrow(_, u, _) => writes(cx, u, true, seen),
+        Ty::Mutex(u) => {
+            let met: Buf<TyId> = Buf::new();
+            frozen && holds_borrow(cx, u, &mut met) || writes(cx, u, false, seen)
+        },
+        Ty::Boxed(_, u) | Ty::Array(_, u) | Ty::Slice(u) => writes(cx, u, frozen, seen),
+        Ty::Named(d, _, args) => {
+            if INSTANCES <= seen.len() || seen.contains(&(t, frozen)) { return false };
+            seen.push((t, frozen));
+            let ts = held_at(cx, d, args);
+            any_writes(cx, &ts, frozen, seen)
+        },
+        _ => false,
+    }
+}
+
+fn any_writes(cx: &mut Cx, ts: &Buf<TyId>, frozen: Bool, seen: &mut Buf<(TyId, Bool)>) -> Bool with
+    Alloc,
+    Panic,
+{
+    for &t in ts { if writes(cx, t, frozen, seen) { return true } };
+    false
+}
+
+// Whether a value of type `t`, or of one its type parameters take, may hold a borrow.
+fn holds_borrow(cx: &mut Cx, t: TyId, seen: &mut Buf<TyId>) -> Bool with Alloc, Panic {
+    match cx.types.get(t) {
+        Ty::Borrow(_, _, _) | Ty::Param(_) | Ty::Dyn(_, _, _, _) | Ty::Fn(_) => true,
+        Ty::Named(d, _, args) => {
+            if INSTANCES <= seen.len() || seen.contains(&t) { return false };
+            seen.push(t);
+            for &u in &held_at(cx, d, args) { if holds_borrow(cx, u, seen) { return true } };
+            false
+        },
+        Ty::Owner(_, us) => {
+            for i in 0..cx.types.tys(us).len() {
+                if holds_borrow(cx, cx.types.tys(us)[i], seen) { return true }
+            };
+            false
+        },
+        Ty::Boxed(_, u) | Ty::RRef(_, u) | Ty::Ptr(_, u) | Ty::Gen(_, u) | Ty::Rc(_, _, u) => {
+            holds_borrow(cx, u, seen)
+        },
+        Ty::Slice(u) | Ty::Array(_, u) | Ty::Atomic(u) | Ty::Mutex(u) => holds_borrow(cx, u, seen),
+        Ty::Cont(u, _) | Ty::Queue(u, _) | Ty::Slots(u, _) => holds_borrow(cx, u, seen),
+        _ => false,
+    }
+}

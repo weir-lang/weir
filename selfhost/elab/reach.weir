@@ -1,0 +1,502 @@
+// Which items a program elaborates (docs/surface.md §11 "What a program elaborates of std"): every
+// item of the program's own files, and of std's those that an item elaborated names, whose bodies
+// are lowered as they are reached. What an item names is read off its rows, before its drops.
+use std::buf::{Buf};
+use std::set::{HashSet};
+use ast::{Kind};
+use elab::capture;
+use elab::clauses;
+use elab::core::{Callee, Domain, FnId, Guard, HandlerId, Mark, NewInit, Node, NodeId, Query, Stmt};
+use elab::core::{Written};
+use elab::cx::{Cx};
+use elab::emit::{order_of};
+use elab::hir::{FileId};
+use elab::lose::{Lose, OneItem};
+use elab::lower;
+use elab::name::{ALLOC, FREE, Name, PANIC};
+use elab::prog::{Answer, CanonId, Fact, Handler, HandlerText, Item, Order, PRELUDE, Param, Shape};
+use elab::prog::{TParam};
+use elab::rowtab::{again};
+use elab::settle::{settle};
+use elab::types::{BoundExpr, BoundTerm, CapParam, ConstId, DataId, EffectId, Len, LimitId, Listed};
+use elab::types::{NO_BOUND, RowAtom, Ty, TyId};
+use refuse::{Refuse};
+use table::{List, Span, rows};
+
+pub struct Reached {
+    seen: HashSet<Item>,
+    // In the order reached.
+    pub items: Buf<Item>,
+    // Whether the item being read is of a module the program names, and what those name.
+    outside: Bool,
+    named: HashSet<Item>,
+    // The handlers that a foreign effect's root installs.
+    roots: Buf<HandlerId>,
+}
+
+impl Reached {
+    pub fn has(&self, i: Item) -> Bool {
+        self.seen.contains(&i)
+    }
+
+    // Whether a module loaded without a `use` has an item that one of another module names: such
+    // modules are printed only then (docs/surface.md §11).
+    pub fn names_implied(&self, cx: &Cx) -> Bool with Panic {
+        for &i in &self.items { if self.named.contains(&i) && is_implied(cx, i) { return true } };
+        false
+    }
+}
+
+// Whether item `i` is of a module loaded without a `use`.
+pub fn is_implied(cx: &Cx, i: Item) -> Bool with Panic {
+    match order_of(cx, i) {
+        Some(o) => cx.scopes.module(FileId(o.file)).implied,
+        None => false,
+    }
+}
+
+// Lowers the program's items and all they reach.
+pub fn reach(cx: &mut Cx) -> Reached with Alloc, Panic, Refuse, Lose {
+    let r = Reached {
+        seen: HashSet::new(),
+        items: Buf::new(),
+        outside: false,
+        named: HashSet::new(),
+        roots: Buf::new(),
+    };
+    for h in &cx.prog.handlers, i in 0u32.. {
+        if h.foreign.is_some() { r.roots.push(HandlerId(i)) }
+    };
+    // Handlers first: a `with` reads the answer its handler's clauses give, which one of std's
+    // whose clauses fix it is lowered for whether or not anything names it.
+    for h in &cx.prog.handlers, i in 0u32.. {
+        let first = h.from is HandlerText::Handler(_) && (own(cx, h.order) || infers(cx, *h));
+        if first { add(&mut r, Item::Handler(HandlerId(i))) }
+    };
+    for h in &cx.prog.handlers, i in 0u32.. {
+        if own(cx, h.order) { add(&mut r, Item::Handler(HandlerId(i))) }
+    };
+    for d in &cx.prog.datas, i in 0u32.. {
+        if own(cx, d.order) { add(&mut r, Item::Data(DataId(i))) }
+    };
+    for e in &cx.prog.effects, i in 0u32.. {
+        if own(cx, e.order) { add(&mut r, Item::Effect(EffectId(i))) }
+    };
+    for l in &cx.prog.limits, i in 0u32.. {
+        if own(cx, l.order) { add(&mut r, Item::Limit(LimitId(i))) }
+    };
+    for c in &cx.prog.canons, i in 0u32.. {
+        let id = CanonId(i);
+        if own(cx, c.order) && copied(cx, id).is_none() { add(&mut r, Item::Canon(id)) }
+    };
+    for f in &cx.prog.fns, i in 0u32.. { if own(cx, f.order) { add(&mut r, Item::Fn(FnId(i))) } };
+    for c in &cx.prog.consts, i in 0u32.. {
+        if own(cx, c.order) { add(&mut r, Item::Const(ConstId(i))) }
+    };
+    let next = 0usize;
+    while next < r.items.len() {
+        let i = r.items[next];
+        next += 1;
+        if cx.prog.is_lost(i) { continue };
+        // No code names what a type's being `copy` gives it, nor by that what it names.
+        let given = if let Item::Canon(c) = i { copied(cx, c).is_some() } else { false };
+        r.outside = !given && !is_implied(cx, i);
+        if !item(cx, &mut r, i) { cx.prog.lose(i) }
+    };
+    r
+}
+
+// Whether what is at `o` is the program's own; the prelude's `order` is no file's.
+fn own(cx: &Cx, o: Order) -> Bool with Panic {
+    o.file != PRELUDE.file && !cx.scopes.module(FileId(o.file)).std
+}
+
+// Whether the clauses of `h` fix its answer, which it does not write.
+fn infers(cx: &Cx, h: Handler) -> Bool with Panic {
+    let Answer::Open = h.answer else { return false };
+    for c in rows(&cx.prog.clauses, h.clauses) {
+        match c.kind {
+            Kind::Fallible | Kind::Raise | Kind::Linear | Kind::Once => return true,
+            Kind::Tail | Kind::Terminal => (),
+        }
+    };
+    false
+}
+
+fn add(r: &mut Reached, i: Item) with Alloc {
+    if r.outside {
+        r.named.insert(i);
+    };
+    bring(r, i)
+}
+
+// `add` for what comes with an item that does not name it.
+fn bring(r: &mut Reached, i: Item) with Alloc {
+    if r.seen.insert(i) { r.items.push(i) }
+}
+
+// Adds `e`, a trait at one row, and the effects of the row, which no capability may name.
+pub fn instance(cx: &Cx, r: &mut Reached, e: EffectId) with Alloc, Panic {
+    bring(r, Item::Effect(e));
+    r.outside = !is_implied(cx, Item::Effect(e));
+    for o in rows(&cx.prog.ops, cx.prog.effect(e).ops) {
+        if let Some(es) = o.row { effects(cx, r, es) }
+    }
+}
+
+// The type whose being `copy` gives `canon` `c`.
+fn copied(cx: &Cx, c: CanonId) -> Option<DataId> with Panic {
+    let Ty::Named(d, _, _) = cx.types.get(cx.types.tys(cx.prog.canon(c).args)[0]) else {
+        return None
+    };
+    if cx.prog.data(d).cloned == Some(c) { Some(d) } else { None }
+}
+
+// What naming effect `e` brings with it: every canonical impl of a trait, but one a type's being
+// `copy` gives only where the type is reached too, and the handlers a foreign effect's root
+// installs.
+fn serving(cx: &Cx, r: &mut Reached, e: EffectId) with Alloc, Panic {
+    let next = cx.prog.canons_of(e);
+    while let Some(c) = next {
+        next = cx.prog.canon(c).next;
+        if let Some(d) = copied(cx, c) { if !r.seen.contains(&Item::Data(d)) { continue } };
+        bring(r, Item::Canon(c))
+    };
+    for k in 0..r.roots.len() {
+        let h = r.roots[k];
+        if cx.prog.handler(h).effect == e { bring(r, Item::Handler(h)) }
+    }
+}
+
+// Lowers item `i` and adds what it names; `false` once it is refused.
+fn item(cx: &mut Cx, r: &mut Reached, i: Item) -> Bool with Alloc, Panic, Refuse, Lose {
+    let order = order_of(cx, i);
+    let (unit, file) = match i {
+        Item::Fn(f) => (cx.prog.fn_of(f).core, cx.prog.fn_of(f).file),
+        Item::Data(d) => (cx.prog.data(d).core, cx.prog.data(d).file),
+        Item::Const(c) => (cx.prog.const_of(c).core, cx.prog.const_of(c).file),
+        // The prelude's have no text.
+        Item::Handler(h) if cx.prog.handler(h).order.file != PRELUDE.file => {
+            (cx.prog.handler(h).core, cx.prog.handler(h).file)
+        },
+        Item::Effect(e) => {
+            serving(cx, r, e);
+            effect(cx, r, e);
+            return true
+        },
+        Item::Limit(l) => {
+            limit(cx, r, cx.prog.limits[usize::from(l.0)].expr);
+            return true
+        },
+        Item::Canon(c) => {
+            let c = cx.prog.canon(c);
+            add(r, Item::Effect(c.effect));
+            add(r, Item::Handler(c.handler));
+            tparams(cx, r, c.tparams);
+            all(cx, r, c.args);
+            all(cx, r, c.targs);
+            return true
+        },
+        Item::Variant(_, _) | Item::Builtin(_) | Item::Handler(_) => return true,
+    };
+    cx.enter(unit, file);
+    if let Some(o) = order { cx.here.order = o };
+    let from = cx.core.mark();
+    let ok = with OneItem {
+        match i {
+            Item::Fn(f) => function(cx, r, f, from),
+            Item::Const(c) => constant(cx, r, c, from),
+            Item::Data(d) => {
+                let row = cx.prog.data(d);
+                if let Some(c) = row.cloned {
+                    if r.seen.contains(&Item::Effect(cx.prog.canon(c).effect)) {
+                        bring(r, Item::Canon(c))
+                    }
+                };
+                if row.drop.is_some() { clauses::glue(cx, r, d) };
+                data(cx, r, d)
+            },
+            Item::Handler(h) => {
+                let row = cx.prog.handler(h);
+                add(r, Item::Effect(row.effect));
+                tparams(cx, r, row.tparams);
+                caps(cx, r, row.caps);
+                params(cx, r, row.fields);
+                all(cx, r, row.args);
+                for c in rows(&cx.prog.clauses, row.clauses) { params(cx, r, c.params) };
+                clauses::handler(cx, r, h)
+            },
+            _ => (),
+        };
+        true
+    };
+    if !ok {
+        cx.core.cut(from);
+        lose(cx.names.text(unit))
+    };
+    ok
+}
+
+fn function(cx: &mut Cx, r: &mut Reached, f: FnId, from: Mark) with Alloc, Panic, Refuse {
+    let sig = cx.prog.fn_of(f);
+    let Some(row) = sig.from else { return };
+    let h = cx.hir.fn_row(row);
+    cx.here.self_ty = sig.self_ty;
+    cx.here.method = sig.recv;
+    cx.here.tparams = sig.tparams;
+    cx.here.text = h.tparams;
+    cx.here.outer = sig.outer;
+    cx.here.types = sig.types;
+    // The rows of its type parameters, whether or not its own names them.
+    if let Some(ss) = cx.rowful.of_fn(f) {
+        for s in rows(&cx.rowful.slots, ss) { add(r, Item::Effect(s.stand_in)) }
+    };
+    tparams(cx, r, sig.tparams);
+    caps(cx, r, sig.caps);
+    names(cx, r, sig.ret);
+    if let Some(l) = sig.limit { limit(cx, r, l) };
+    facts(cx, r, sig.requires);
+    facts(cx, r, sig.ensures);
+    if let Some(l) = sig.linkage { if let Some(row) = l.row { atoms(cx, r, row) } };
+    for i in 0..cx.types.caps.get(sig.caps).len() {
+        let c = cx.types.caps.get(sig.caps)[i];
+        cx.bind_cap(c)
+    };
+    cx.names_row(h.row);
+    for i in 0..sig.params.count() {
+        let p = rows(&cx.prog.params, sig.params)[i];
+        names(cx, r, p.ty);
+        // By the name written, which a parameter named like a built-in is not Core W's.
+        let written = if sig.recv && i == 0 {
+            p.name
+        } else {
+            rows(&cx.hir.params, h.params)[i - if sig.recv { 1 } else { 0 }].name
+        };
+        cx.bind_as(written, p.name, p.ty)
+    };
+    let Some(b) = h.body else { return };
+    again(cx, f);
+    let b = lower::body(cx, b, sig.ret);
+    finish(cx, r, from);
+    cx.prog.fns[usize::from(f.0)].body = Some(b)
+}
+
+// Ends the lowering of the body whose rows are those since `from`: its types settled, then what it
+// names reached.
+pub fn finish(cx: &mut Cx, r: &mut Reached, from: Mark) with Alloc, Panic, Refuse {
+    settle(cx, from);
+    capture::settle(cx, from);
+    body(cx, r, from)
+}
+
+fn constant(cx: &mut Cx, r: &mut Reached, c: ConstId, from: Mark) with Alloc, Panic, Refuse {
+    let row = cx.prog.const_of(c);
+    names(cx, r, row.ty);
+    cx.here.ret = row.ty;
+    // It is evaluated where the compiler runs, which allocates, frees and traps for it.
+    for name in [ALLOC, FREE, PANIC] {
+        let effect = cx.prelude_effect(name);
+        let args = List(0);
+        cx.bind_cap(CapParam { name, effect, args, region: None, bound: NO_BOUND, reserve: false })
+    };
+    let of = cx.hir.consts[usize::from(row.from)];
+    let b = elab::hir::Block { stmts: Span::none(), tail: of.init };
+    // One lifted from a fact writes no type: it is its value's.
+    let t = if of.ty.is_some() { row.ty } else { cx.fresh_ty() };
+    let b = lower::body(cx, b, t);
+    finish(cx, r, from);
+    let t = cx.infer.settle(&mut cx.types, t);
+    let of = &mut cx.prog.consts[usize::from(c.0)];
+    of.ty = t;
+    of.body = Some(b)
+}
+
+fn data(cx: &Cx, r: &mut Reached, d: DataId) with Alloc, Panic {
+    let of = cx.prog.data(d);
+    tparams(cx, r, of.tparams);
+    match of.shape {
+        Shape::Struct(fs) => for f in rows(&cx.prog.fields, fs) { names(cx, r, f.param.ty) },
+        Shape::Enum(vs) => for v in rows(&cx.prog.variants, vs) { all(cx, r, v.fields) },
+    };
+    facts(cx, r, of.invariant);
+    if let Some(f) = of.on_abort { add(r, Item::Fn(f)) };
+    if let Some(g) = of.drop { caps(cx, r, g.caps) }
+}
+
+fn effect(cx: &Cx, r: &mut Reached, e: EffectId) with Alloc, Panic {
+    let of = cx.prog.effect(e);
+    for &p in rows(&cx.prog.parents, of.parents) { add(r, Item::Effect(p)) };
+    tparams(cx, r, of.tparams);
+    for o in rows(&cx.prog.ops, of.ops) {
+        params(cx, r, o.params);
+        names(cx, r, o.ret);
+        facts(cx, r, o.ensures);
+        if let Some(es) = o.row { effects(cx, r, es) }
+    }
+}
+
+fn effects(cx: &Cx, r: &mut Reached, es: List<EffectId>) with Alloc, Panic {
+    for &e in cx.types.effects.get(es) { add(r, Item::Effect(e)) }
+}
+
+fn params(cx: &Cx, r: &mut Reached, ps: Span<Param>) with Alloc, Panic {
+    for p in rows(&cx.prog.params, ps) { names(cx, r, p.ty) }
+}
+
+fn tparams(cx: &Cx, r: &mut Reached, ps: Span<TParam>) with Alloc, Panic {
+    for p in rows(&cx.prog.tparams, ps) {
+        // Of a type, what a `drops` names is an effect.
+        if let Some(ds) = p.drops {
+            for &d in rows(&cx.prog.names, ds) {
+                if let Some(Item::Effect(e)) = cx.prog.item(d) { add(r, Item::Effect(e)) }
+            }
+        };
+        if let Some(f) = p.reflect { effects(cx, r, f.traits) };
+        for c in rows(&cx.prog.canon_bounds, p.canon) {
+            add(r, Item::Effect(c.effect));
+            all(cx, r, c.args)
+        };
+        if let Some(t) = p.default { names(cx, r, t) }
+    }
+}
+
+fn caps(cx: &Cx, r: &mut Reached, cs: List<CapParam>) with Alloc, Panic {
+    for c in cx.types.caps.get(cs) {
+        add(r, Item::Effect(c.effect));
+        if let Some(row) = cx.types.bound_of(c.bound).row { atoms(cx, r, row) };
+        all(cx, r, c.args)
+    }
+}
+
+fn atoms(cx: &Cx, r: &mut Reached, l: List<RowAtom>) with Alloc, Panic {
+    for &a in cx.types.atoms.get(l) {
+        match a {
+            RowAtom::Effect(e) => add(r, Item::Effect(e)),
+            RowAtom::Ground(_) | RowAtom::Rest(None, _) => (),
+            RowAtom::Rest(Some(es), _) => effects(cx, r, es),
+        }
+    }
+}
+
+fn limit(cx: &Cx, r: &mut Reached, l: BoundExpr) with Alloc, Panic {
+    for &t in cx.types.terms.get(l.0) {
+        match t {
+            BoundTerm::Named(l) => add(r, Item::Limit(l)),
+            BoundTerm::Parts(Some(Listed::Only(es)), _, _) => effects(cx, r, es),
+            BoundTerm::Parts(Some(Listed::Except(es)), _, _) => effects(cx, r, es),
+            BoundTerm::Parts(_, _, _) => (),
+        }
+    }
+}
+
+fn facts(cx: &Cx, r: &mut Reached, fs: Span<Fact>) with Alloc, Panic {
+    for f in rows(&cx.prog.facts, fs) {
+        for t in [f.lhs, f.rhs] {
+            for a in cx.types.addends.get(t.consts) { add(r, Item::Const(a.value)) }
+        }
+    }
+}
+
+// What the rows since `from` name.
+fn body(cx: &mut Cx, r: &mut Reached, from: Mark) with Alloc, Panic {
+    let end = cx.core.mark();
+    for i in from.nodes..end.nodes {
+        match cx.core.get(NodeId(i)) {
+            Node::Call(c) => {
+                match c.callee {
+                    Callee::Fn(f) => add(r, Item::Fn(f)),
+                    Callee::Variant(d, _) => add(r, Item::Data(d)),
+                    Callee::Local(_) | Callee::Op(_) => (),
+                };
+                all(cx, r, c.targs)
+            },
+            Node::Variant(d, _) => add(r, Item::Data(d)),
+            Node::Const(c) => add(r, Item::Const(c)),
+            Node::Struct(d, ts, _) => {
+                add(r, Item::Data(d));
+                all(cx, r, ts)
+            },
+            Node::New(n) => {
+                match n.init {
+                    NewInit::Struct(d, _) | NewInit::Variant(d, _, _) => add(r, Item::Data(d)),
+                    NewInit::Value(_) => (),
+                };
+                all(cx, r, n.targs)
+            },
+            Node::With(w) => {
+                add(r, Item::Handler(w.handler));
+                all(cx, r, w.targs)
+            },
+            Node::WithCanon(w) => {
+                add(r, Item::Effect(w.effect));
+                all(cx, r, w.targs)
+            },
+            Node::Within(l, _) => limit(cx, r, l),
+            Node::Closure(c) => {
+                caps(cx, r, c.caps);
+                for p in rows(&cx.core.params, c.params) { names(cx, r, p.ty) };
+                names(cx, r, c.ret);
+                for m in rows(&cx.core.moves, c.moves) {
+                    if let Some(Guard::Canonical(n)) = m.guard { consumer(cx, r, n) }
+                }
+            },
+            Node::OnAbort(_, Guard::Canonical(n)) => consumer(cx, r, n),
+            Node::Reflect(Query::TypeName(t)) => names(cx, r, t),
+            Node::FieldLoop(_, d, _) | Node::ReflectLit(d, _, _) => match d {
+                Domain::Variants(t) | Domain::Fields(t) => names(cx, r, t),
+                Domain::Of(_) => (),
+            },
+            Node::Match(_, _, arms) => {
+                for a in rows(&cx.core.arms, arms) {
+                    for p in rows(&cx.core.pats, a.pats) { add(r, Item::Data(p.data)) }
+                }
+            },
+            _ => (),
+        }
+    };
+    for i in from.stmts..end.stmts {
+        if let Stmt::Let(_, Written::Yes(t), _) = cx.core.stmts[i] { names(cx, r, t) }
+    }
+}
+
+// The function a guard names.
+fn consumer(cx: &Cx, r: &mut Reached, n: Name) with Alloc {
+    if let Some(i) = cx.prog.item(n) { add(r, i) }
+}
+
+fn length(r: &mut Reached, n: Len) with Alloc {
+    if let Len::Const(c) = n { add(r, Item::Const(c)) }
+}
+
+fn all(cx: &Cx, r: &mut Reached, ts: List<TyId>) with Alloc, Panic {
+    for &t in cx.types.tys(ts) { names(cx, r, t) }
+}
+
+// What type `t` names.
+fn names(cx: &Cx, r: &mut Reached, t: TyId) with Alloc, Panic {
+    match cx.types.get(t) {
+        Ty::Named(d, _, args) => {
+            add(r, Item::Data(d));
+            all(cx, r, args)
+        },
+        Ty::Boxed(_, u) | Ty::RRef(_, u) | Ty::Ptr(_, u) | Ty::Gen(_, u) | Ty::Rc(_, _, u) => {
+            names(cx, r, u)
+        },
+        Ty::Borrow(_, u, _) | Ty::Slice(u) | Ty::Atomic(u) | Ty::Mutex(u) => names(cx, r, u),
+        Ty::Array(n, u) => {
+            length(r, n);
+            names(cx, r, u)
+        },
+        Ty::Simd(n, _) | Ty::Mask(n, _) => length(r, n),
+        Ty::Cont(u, _) | Ty::Queue(u, _) | Ty::Slots(u, _) => names(cx, r, u),
+        Ty::Fn(f) | Ty::Dyn(_, _, _, f) => {
+            let f = cx.types.fn_of(f);
+            caps(cx, r, f.caps);
+            if let Some(l) = f.limit { limit(cx, r, l) };
+            all(cx, r, f.params);
+            names(cx, r, f.ret)
+        },
+        Ty::Owner(_, ts) => all(cx, r, ts),
+        _ => (),
+    }
+}

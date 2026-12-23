@@ -1,0 +1,130 @@
+// What a value of a type can hold of storage that is not its own: what using it may let other code
+// read or write (elab::touches).
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use ast::{Count, Mutability};
+use elab::cx::{Cx};
+use elab::owned::{held, param};
+use elab::place::{is_copy};
+use elab::types::{DataId, PARAMS, Region, Ty, TyId};
+
+// What a value of a type can carry.
+pub struct Carries: forget copy {
+    // A borrow, or code that may hold one.
+    pub points: Bool,
+    // Code, which writes what it holds whatever borrow it is called through.
+    pub code: Bool,
+    // A handle to storage others share.
+    pub shares: Bool,
+    // An `&mut`, or storage a borrow may be put in (core.md W-Type clause 15).
+    pub muts: Bool,
+}
+
+// `t`'s answer, found once: in the item, where it is that of a type parameter's bounds.
+pub fn carries(cx: &mut Cx, t: TyId) -> Carries with Alloc, Panic {
+    if let Some(&c) = cx.carries.get(&t) { return c };
+    let own = cx.types.has(t, PARAMS);
+    if own { if let Some(&c) = cx.here.carries.get(&t) { return c } };
+    let c = Carries { points: false, code: false, shares: false, muts: false };
+    let seen: Buf<DataId> = Buf::new();
+    carried(cx, t, &mut seen, &mut c);
+    // Without a borrow in it, it has no `&mut`.
+    if c.points {
+        let seen: Buf<(TyId, Asks)> = Buf::new();
+        c.muts = has(cx, t, Asks::Mut, &mut seen)
+    };
+    if own { cx.here.carries.insert(t, c) } else { cx.carries.insert(t, c) };
+    c
+}
+
+fn carried(cx: &mut Cx, t: TyId, seen: &mut Buf<DataId>, c: &mut Carries) with Alloc, Panic {
+    if c.points && c.code && c.shares { return };
+    match cx.types.get(t) {
+        Ty::Unit | Ty::Int | Ty::Bool | Ty::Char | Ty::Str | Ty::Never => (),
+        Ty::Borrow(_, u, _) => {
+            c.points = true;
+            carried(cx, u, seen, c)
+        },
+        Ty::Boxed(_, u) | Ty::Slice(u) | Ty::Array(_, u) => carried(cx, u, seen, c),
+        Ty::Ptr(r, u) => {
+            // Storage its struct owns is written through the struct alone.
+            c.shares = c.shares || !(r is Region::Home | Region::Owned);
+            carried(cx, u, seen, c)
+        },
+        Ty::RRef(_, u) | Ty::Gen(_, u) | Ty::Rc(_, _, u) | Ty::Mutex(u) | Ty::Atomic(u) => {
+            c.shares = true;
+            carried(cx, u, seen, c)
+        },
+        Ty::Named(d, _, args) => {
+            // Inside itself a type adds what its arguments bring, which an expansive one (W-Type)
+            // grows without end.
+            if seen.contains(&d) {
+                for i in 0..cx.types.tys(args).len() {
+                    let u = cx.types.tys(args)[i];
+                    carried(cx, u, seen, c)
+                };
+                return
+            };
+            seen.push(d);
+            for &u in &held(cx, d, t) { carried(cx, u, seen, c) }
+        },
+        Ty::Param(n) => {
+            let owned = if let Some(p) = param(cx, n) { p.owned } else { false };
+            c.points = c.points || !owned;
+            c.code = true;
+            c.shares = true
+        },
+        Ty::Fn(_) | Ty::Dyn(_, _, _, _) | Ty::Cont(_, _) => {
+            c.points = true;
+            c.code = true;
+            c.shares = true
+        },
+        // The other scalars carry nothing, the other owners what others may share.
+        _ => if !is_copy(cx, t) { c.shares = true },
+    }
+}
+
+enum Asks: forget copy {
+    // An `&mut`, anywhere in it.
+    Mut,
+    // One, or storage to keep one in, behind a shared borrow, which freezes the rest.
+    Inside,
+    // Any borrow.
+    Borrow,
+}
+
+impl Eq for Asks = DeriveEq;
+
+fn has(cx: &mut Cx, t: TyId, q: Asks, seen: &mut Buf<(TyId, Asks)>) -> Bool with Alloc, Panic {
+    match (cx.types.get(t), q) {
+        // An `owned` parameter holds no borrow at all.
+        (Ty::Param(n), Asks::Mut) => match param(cx, n) {
+            Some(p) => !p.copy && !p.owned,
+            None => true,
+        },
+        (Ty::Param(n), Asks::Borrow) => match param(cx, n) {
+            Some(p) => !p.owned,
+            None => true,
+        },
+        (Ty::Borrow(Mutability::Mut, _, _), Asks::Mut)
+        | (Ty::Borrow(_, _, _), Asks::Borrow) => true,
+        (Ty::Borrow(_, u, _), _) => has(cx, u, Asks::Inside, seen),
+        (Ty::Mutex(u), Asks::Inside) => {
+            has(cx, u, Asks::Borrow, seen) || has(cx, u, Asks::Mut, seen)
+        },
+        (Ty::RRef(_, u) | Ty::Gen(_, u) | Ty::Rc(Count::Plain, _, u), Asks::Inside) => {
+            has(cx, u, Asks::Mut, seen) || has(cx, u, Asks::Inside, seen)
+        },
+        (Ty::Boxed(_, u) | Ty::RRef(_, u) | Ty::Ptr(_, u) | Ty::Gen(_, u) | Ty::Rc(_, _, u), _) => {
+            has(cx, u, q, seen)
+        },
+        (Ty::Slice(u) | Ty::Mutex(u) | Ty::Array(_, u), _) => has(cx, u, q, seen),
+        (Ty::Named(d, _, _), _) => {
+            if seen.contains(&(t, q)) { return false };
+            seen.push((t, q));
+            for &f in &held(cx, d, t) { if has(cx, f, q, seen) { return true } };
+            false
+        },
+        _ => false,
+    }
+}

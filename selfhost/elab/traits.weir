@@ -1,0 +1,1058 @@
+// Effects, traits, handlers and trait `impl`s as declarations (docs/surface.md §6, §10): a trait
+// is an effect whose handlers its `impl`s are, `canon` naming the one of each type.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::string::{String};
+use ast::{Destr, Kind, Policy, Recv as Receiving};
+use elab::bounds::{bound, facts};
+use elab::core::{FnId, HandlerId};
+use elab::cx::{Cx};
+use elab::hir;
+use elab::hir::{Atom, Expr, ExprId, FileId, FnRow, Recv, TBound};
+use elab::name::{Name, NONE, SELF_PARAM, SELF_PARAM_TY, SELF_TY};
+use elab::prog::{Answer, Canon, CanonBound, Clause, Effect, Handler, HandlerText, Held, Item, Op};
+use elab::prog::{CanonId, Param, Sort, TParam, Trait};
+use elab::rowtab;
+use elab::rowtab::{Has, RowImpl, Slot, enter_impl, has_row, leave};
+use elab::scope::{Resolved};
+use elab::sig::{Signed, add_method, head_of, mangle, order};
+use elab::sig_ty::{Binders, Reading, Site, effect as effect_named, in_signature, is_rowful, row};
+use elab::sig_ty::{bounding, names_region, tparams, ty, tys};
+use elab::types::{Binds, CapParam, EffectId, Leaves, NO_BOUND, REGIONS, Region, Ty, TyId, UNIT};
+use refuse::{Refuse};
+use table::{List, Span, put, rows};
+
+// An effect, a trait, a handler or a named `impl` with its row, and its text.
+pub struct Named: forget copy {
+    pub of: Item,
+    pub text: hir::Item,
+    // Its place in its file.
+    pub item: u32,
+}
+
+// The row and the name of effect, trait or handler `item`, the `i`th of file `f`: its signature is
+// `effect`'s, `handler`'s or `implement`'s to fill.
+pub fn name(cx: &mut Cx, f: FileId, i: u32, item: hir::Item) -> Named with Alloc, Panic {
+    let of = match item {
+        hir::Item::Effect(e) => {
+            let n = cx.hir.effects[usize::from(e)].name;
+            named_effect(cx, f, i, n, None)
+        },
+        hir::Item::Trait(h) => {
+            let t = cx.hir.traits[usize::from(h)];
+            let assoc: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, t.types));
+            let of = Trait {
+                text: h,
+                assoc: put(&mut cx.prog.names, &assoc),
+                row: t.row,
+                in_row: List(0),
+                provided: Span::none(),
+                effects: List(0),
+            };
+            named_effect(cx, f, i, t.name, Some(of))
+        },
+        hir::Item::Handler(h) => {
+            let n = cx.hir.handlers[usize::from(h)].name;
+            named_handler(cx, f, i, n, HandlerText::Handler(h))
+        },
+        hir::Item::Impl(m) => {
+            let n = cx.hir.impls[usize::from(m)].name.expect("a named `impl`");
+            named_handler(cx, f, i, n, HandlerText::Impl(m))
+        },
+        _ => Panic.panic("an effect, a trait or a handler"),
+    };
+    Named { of, text: item, item: i }
+}
+
+fn named_effect(cx: &mut Cx, f: FileId, i: u32, name: Name, of_trait: Option<Trait>) -> Item with
+    Alloc,
+    Panic,
+{
+    let core = mangle(cx, f, name);
+    let e = cx.prog.add_effect(Effect {
+        core,
+        name,
+        file: f,
+        order: order(f, i, 0),
+        tparams: Span::none(),
+        parents: Span::none(),
+        ops: Span::none(),
+        default: NO_BOUND,
+        of_trait,
+    });
+    cx.scopes.declare(f, name, Item::Effect(e));
+    Item::Effect(e)
+}
+
+fn named_handler(cx: &mut Cx, f: FileId, i: u32, name: Name, from: HandlerText) -> Item with
+    Alloc,
+    Panic,
+{
+    let core = mangle(cx, f, name);
+    let h = blank_handler(cx, core, f, i, from);
+    cx.scopes.declare(f, name, Item::Handler(h));
+    Item::Handler(h)
+}
+
+// A handler's row before its signature is read; its effect is not known yet.
+fn blank_handler(cx: &mut Cx, core: Name, f: FileId, i: u32, from: HandlerText) -> HandlerId with
+    Alloc,
+    Panic,
+{
+    cx.prog.add_handler(Handler {
+        core,
+        file: f,
+        order: order(f, i, 0),
+        tparams: Span::none(),
+        effect: EffectId(0),
+        args: List(0),
+        caps: List(0),
+        fields: Span::none(),
+        recv: Receiving::Excl,
+        policy: Policy::Any,
+        cross: false,
+        fix: false,
+        destr: Destr::Forget,
+        serves: None,
+        foreign: None,
+        answer: Answer::Open,
+        self_ty: None,
+        from,
+        clauses: Span::none(),
+        finally: None,
+    })
+}
+
+// The type parameters of effect or trait `n`, and the bound its bare atoms take: what naming it
+// reads. A trait's are `Self_`, its own, then its associated types.
+pub fn header(cx: &mut Cx, e: EffectId, text: hir::Item) with Alloc, Panic, Refuse {
+    let b = Binders::new(Site::Type);
+    match text {
+        hir::Item::Effect(h) => {
+            let h = cx.hir.effects[usize::from(h)];
+            let ps = tparams(cx, h.tparams, Span::none(), in_signature(h.tparams), &mut b);
+            cx.prog.effects[usize::from(e.0)].tparams = ps;
+            if let Some(d) = h.default {
+                let d = bound(cx, e, d, Site::Clauses);
+                cx.prog.effects[usize::from(e.0)].default = d
+            }
+        },
+        hir::Item::Trait(h) => {
+            let h = cx.hir.traits[usize::from(h)];
+            let own = tparams(cx, h.tparams, Span::none(), in_signature(h.tparams), &mut b);
+            let out: Buf<TParam> = Buf::from_slice(&[open(SELF_PARAM_TY, Sort::Type)]);
+            out.extend_from_slice(rows(&cx.prog.tparams, own));
+            for &x in rows(&cx.hir.names, h.types) { out.push(open(x, Sort::Type)) };
+            cx.prog.effects[usize::from(e.0)].tparams = put(&mut cx.prog.tparams, &out)
+        },
+        _ => Panic.panic("an effect or a trait"),
+    }
+}
+
+// A parameter without bounds.
+pub fn open(name: Name, sort: Sort) -> TParam {
+    TParam {
+        name,
+        sort,
+        destr: None,
+        copy: false,
+        portable: false,
+        fix: false,
+        owned: false,
+        drops: None,
+        reflect: None,
+        canon: Span::none(),
+        default: None,
+    }
+}
+
+// The ops of an effect or a trait and its parents; a trait's provided methods, functions of its
+// module, are added to `fns`. Every type is known by then.
+pub fn effect(cx: &mut Cx, e: EffectId, n: Named, fns: &mut Buf<Signed>) with Alloc, Panic, Refuse {
+    // Again: a parameter's default may be a type whose home was not settled.
+    header(cx, e, n.text);
+    match n.text {
+        hir::Item::Effect(h) => effect_ops(cx, e, cx.hir.effects[usize::from(h)]),
+        hir::Item::Trait(t) => {
+            let t = cx.hir.traits[usize::from(t)];
+            trait_ops(cx, e, t);
+            provided(cx, e, n.item, t, fns)
+        },
+        _ => (),
+    }
+}
+
+fn effect_ops(cx: &mut Cx, e: EffectId, h: hir::Effect) with Alloc, Panic, Refuse {
+    let parents: Buf<EffectId> = Buf::new();
+    for i in 0..h.parents.count() {
+        let p = rows(&cx.hir.paths, h.parents)[i];
+        parents.push(effect_named(cx, p))
+    };
+    let r = in_signature(h.tparams);
+    let out: Buf<Op> = Buf::new();
+    for i in 0..h.ops.count() {
+        let o = rows(&cx.hir.ops, h.ops)[i];
+        let params: Buf<Param> = Buf::new();
+        for k in 0..o.params.count() {
+            let p = rows(&cx.hir.params, o.params)[k];
+            let of = plain(p.name, ty(cx, p.ty.expect("an op's parameter has a type"), r));
+            of.held = match p.group {
+                Some(g) => Held::Group(g),
+                None => if p.held { Held::Task } else { Held::No },
+            };
+            of.keep = p.keep;
+            params.push(of)
+        };
+        let ret = if let Some(t) = o.ret { ty(cx, t, r) } else { UNIT };
+        let ensures = facts(cx, o.ensures, r, ret);
+        out.push(Op {
+            name: o.name,
+            kind: o.kind ?? Kind::Tail,
+            params: put(&mut cx.prog.params, &params),
+            ret,
+            row: None,
+            terminates: false,
+            ensures,
+        })
+    };
+    let ops = put(&mut cx.prog.ops, &out);
+    let parents = put(&mut cx.prog.parents, &parents);
+    let row = &mut cx.prog.effects[usize::from(e.0)];
+    row.ops = ops;
+    row.parents = parents
+}
+
+// A parameter of a signature.
+pub fn plain(name: Name, of: TyId) -> Param {
+    Param { name, ty: of, held: Held::No, keep: false, mutable: false, out: false }
+}
+
+// A receiver of type `of`.
+pub fn receiver(cx: &mut Cx, r: Recv, of: TyId) -> Param with Alloc, Panic {
+    let of = match r {
+        Recv::Value => of,
+        Recv::Borrow(m) => cx.types.borrow(m, of),
+    };
+    plain(SELF_PARAM, of)
+}
+
+// A trait's required methods without type parameters are its ops, and its `const`s; a method with
+// some is each `impl`'s function alone.
+fn trait_ops(cx: &mut Cx, e: EffectId, t: hir::Trait) with Alloc, Panic, Refuse {
+    let this = cx.types.of(Ty::Param(SELF_PARAM_TY));
+    let r = in_signature(t.tparams);
+    r.self_ty = Some(this);
+    let out: Buf<Op> = Buf::new();
+    // What an installation supplies: each effect a method's row names, once.
+    let supplied: Buf<EffectId> = Buf::new();
+    let in_row: Buf<Name> = Buf::new();
+    for k in 0..t.methods.count() {
+        let m = rows(&cx.hir.fns, t.methods)[k];
+        if m.body.is_some() || m.tparams.len != 0 { continue };
+        r.recv = m.recv.is_some();
+        let params: Buf<Param> = Buf::new();
+        if let Some(v) = m.recv { params.push(receiver(cx, v, this)) };
+        for i in 0..m.params.count() {
+            let p = rows(&cx.hir.params, m.params)[i];
+            let of = plain(p.name, ty(cx, p.ty.expect("a parameter has a type"), r));
+            of.out = p.out;
+            params.push(of)
+        };
+        let ret = if let Some(x) = m.ret { ty(cx, x, r) } else { UNIT };
+        let b = Binders::new(Site::Clauses);
+        let (atoms, own) = without_own(cx, m.row, t.row);
+        if own { in_row.push(m.name) };
+        row(cx, atoms, r, &mut b);
+        let effects: Buf<EffectId> = Buf::new();
+        for c in &b.caps {
+            if !effects.contains(&c.effect) { effects.push(c.effect) };
+            if !supplied.contains(&c.effect) { supplied.push(c.effect) }
+        };
+        let kind = Kind::Tail;
+        for &x in &effects { if may_abort(cx, x) { kind = Kind::Fallible } };
+        let ensures = facts(cx, m.ensures, r, ret);
+        out.push(Op {
+            name: m.name,
+            kind,
+            params: put(&mut cx.prog.params, &params),
+            ret,
+            row: Some(cx.types.effects.list(&effects)),
+            terminates: m.terminates,
+            ensures,
+        });
+        cx.prog.declare_method(m.name, e)
+    };
+    r.recv = false;
+    for k in 0..t.consts.count() {
+        let c = rows(&cx.hir.consts, t.consts)[k];
+        let ret = ty(cx, c.ty.expect("an associated `const` has a type"), r);
+        out.push(Op {
+            name: c.name,
+            kind: Kind::Tail,
+            params: Span::none(),
+            ret,
+            row: Some(List(0)),
+            terminates: true,
+            ensures: Span::none(),
+        });
+        cx.prog.declare_method(c.name, e)
+    };
+    let ops = put(&mut cx.prog.ops, &out);
+    let effects = cx.types.effects.list(&supplied);
+    let in_row = cx.types.names.list(&in_row);
+    let row = &mut cx.prog.effects[usize::from(e.0)];
+    row.ops = ops;
+    let t = row.of_trait.expect("a trait");
+    t.effects = effects;
+    t.in_row = in_row;
+    row.of_trait = Some(t)
+}
+
+// A method's row without `Self::E`, the row its trait declares, and whether it was there: what
+// that is, each instance of the trait says (elab::rowtab).
+fn without_own(cx: &mut Cx, atoms: Span<Atom>, row: Option<Name>) -> (Span<Atom>, Bool) with
+    Alloc,
+    Panic,
+{
+    let Some(e) = row else { return (atoms, false) };
+    let out: Buf<Atom> = Buf::new();
+    for &a in rows(&cx.hir.atoms, atoms) {
+        let segs = rows(&cx.hir.names, a.effect.segs);
+        if segs.len() != 2 || segs[0] != SELF_TY || segs[1] != e { out.push(a) }
+    };
+    let own = out.len() != atoms.count();
+    (put(&mut cx.hir.atoms, &out), own)
+}
+
+// Whether an op of `e` may leave its perform without an answer.
+pub fn may_abort(cx: &Cx, e: EffectId) -> Bool with Panic {
+    let of = cx.prog.effect(e);
+    for o in rows(&cx.prog.ops, of.ops) {
+        match o.kind {
+            Kind::Fallible | Kind::Raise | Kind::Once => return true,
+            Kind::Tail | Kind::Terminal | Kind::Linear => (),
+        }
+    };
+    for &p in rows(&cx.prog.parents, of.parents) { if may_abort(cx, p) { return true } };
+    false
+}
+
+// The function `Tr__m` of each provided method, over `Self_`.
+fn provided(cx: &mut Cx, e: EffectId, i: u32, t: hir::Trait, fns: &mut Buf<Signed>) with
+    Alloc,
+    Panic,
+{
+    let of = cx.prog.effect(e);
+    let this = cx.types.of(Ty::Param(SELF_PARAM_TY));
+    let outer = unbounded(cx, t.tparams);
+    let out: Buf<FnId> = Buf::new();
+    let part = 1;
+    for k in 0..t.methods.len {
+        let r = FnRow(t.methods.at + k);
+        let m = cx.hir.fn_row(r);
+        if m.body.is_none() { continue };
+        let core = cx.names.joined(of.core, m.name);
+        let id = add_method(cx, of.file, order(of.file, i, part), core, r, this);
+        part += 1;
+        let row = &mut cx.prog.fns[usize::from(id.0)];
+        row.public = t.public;
+        row.outer = outer;
+        cx.prog.declare_method(m.name, e);
+        fns.push(Signed { id, provides: Some(e) });
+        out.push(id)
+    };
+    let provided = put(&mut cx.prog.provided, &out);
+    let t = of.of_trait.expect("a trait");
+    t.provided = provided;
+    cx.prog.effects[usize::from(e.0)].of_trait = Some(t)
+}
+
+// `ps` without their traits, which the trait's own capability brings.
+fn unbounded(cx: &mut Cx, ps: Span<hir::TParam>) -> Span<hir::TParam> with Alloc, Panic {
+    let out: Buf<hir::TParam> = Buf::new();
+    for i in 0..ps.count() {
+        let p = rows(&cx.hir.tparams, ps)[i];
+        let kept: Buf<TBound> = Buf::new();
+        for &b in rows(&cx.hir.bounds, p.bounds) {
+            match b {
+                TBound::Trait(_, _, _) | TBound::Fn(_, _) => (),
+                _ => kept.push(b),
+            }
+        };
+        p.bounds = put(&mut cx.hir.bounds, &kept);
+        out.push(p)
+    };
+    put(&mut cx.hir.tparams, &out)
+}
+
+// `for E<…>`'s arguments with the effect's defaults after them: what its ops' types are read at.
+fn instance(cx: &mut Cx, e: EffectId, args: List<TyId>) -> Binds with Alloc, Panic {
+    let b = Binds::new();
+    let ps = cx.prog.effect(e).tparams;
+    let k = 0usize;
+    for i in 0..ps.count() {
+        let p = rows(&cx.prog.tparams, ps)[i];
+        if let Sort::Region = p.sort { continue };
+        let given = cx.types.tys(args);
+        let of = if k < given.len() { Some(given[k]) } else { p.default };
+        if let Some(t) = of { b.types.push((p.name, t)) };
+        k += 1
+    };
+    b
+}
+
+// A handler's effect, row, fields and clauses' heads, and its answer where that is written.
+pub fn handler(cx: &mut Cx, id: HandlerId, text: hir::Item) with Alloc, Panic, Refuse {
+    let hir::Item::Handler(h) = text else { return };
+    let h = cx.hir.handlers[usize::from(h)];
+    let r = in_signature(h.tparams);
+    let b = Binders::new(Site::Clauses);
+    for p in rows(&cx.hir.tparams, h.tparams) { b.taken.push(p.name) };
+    for p in rows(&cx.hir.params, h.fields) { b.taken.push(p.name) };
+    row(cx, h.row, r, &mut b);
+    let ps = tparams(cx, h.tparams, Span::none(), r, &mut b);
+    let fields: Buf<Param> = Buf::new();
+    for i in 0..h.fields.count() {
+        let p = rows(&cx.hir.params, h.fields)[i];
+        let of = plain(p.name, ty(cx, p.ty.expect("a field has a type"), r));
+        of.mutable = p.mutable;
+        of.out = p.out;
+        fields.push(of)
+    };
+    let e = effect_named(cx, h.effect);
+    let args = tys(cx, h.args, r);
+    let answer = if let Some(t) = h.answer { Answer::Declared(ty(cx, t, r)) } else { Answer::Open };
+    // The capability it serves the region of is written as the row's atom, or by its name.
+    let serves = if let Some(n) = h.serves {
+        let alone = [n];
+        let p = hir::Path { segs: put(&mut cx.hir.names, &alone) };
+        Some(b.cap_of(cx, p) ?? n)
+    } else {
+        None
+    };
+    let clauses = clause_heads(cx, e, args, h.clauses, r);
+    let caps = cx.types.caps.list(&b.caps);
+    let fields = put(&mut cx.prog.params, &fields);
+    let to = &mut cx.prog.handlers[usize::from(id.0)];
+    to.tparams = ps;
+    to.effect = e;
+    to.args = args;
+    to.caps = caps;
+    to.fields = fields;
+    to.recv = h.recv;
+    to.policy = h.policy;
+    to.cross = h.cross;
+    to.fix = h.fix;
+    if h.destruct { to.destr = Destr::Destruct };
+    to.serves = serves;
+    to.foreign = h.foreign;
+    to.answer = answer;
+    to.clauses = clauses
+}
+
+// The heads of clauses `cs`, read as `r`, of a handler of `e<args>`: a parameter written without a
+// type has its op's.
+pub fn clause_heads(
+    cx: &mut Cx,
+    e: EffectId,
+    args: List<TyId>,
+    cs: Span<hir::Clause>,
+    r: Reading,
+) -> Span<Clause> with Alloc, Panic, Refuse {
+    let at = instance(cx, e, args);
+    let clauses: Buf<Clause> = Buf::new();
+    for i in 0..cs.count() {
+        let c = rows(&cx.hir.clauses, cs)[i];
+        let Some(o) = cx.prog.op(e, c.op) else { cx.later_of("a clause for", c.op) };
+        let params: Buf<Param> = Buf::new();
+        for k in 0..c.params.count() {
+            let p = rows(&cx.hir.params, c.params)[k];
+            let of = if let Some(t) = p.ty {
+                ty(cx, t, r)
+            } else {
+                let of = rows(&cx.prog.params, o.params)[k].ty;
+                cx.types.subst(of, &at)
+            };
+            params.push(clause_param(cx, p, of))
+        };
+        clauses.push(Clause {
+            kind: c.kind ?? o.kind,
+            inline: c.inline,
+            op: c.op,
+            params: put(&mut cx.prog.params, &params),
+            cont: if let Some(k) = c.cont { Some(cx.local_name(k, false)) } else { None },
+            body: None,
+        })
+    };
+    put(&mut cx.prog.clauses, &clauses)
+}
+
+// Parameter `p` of a clause, of type `of`.
+fn clause_param(cx: &mut Cx, p: hir::Param, of: TyId) -> Param with Alloc, Panic {
+    let owner = match cx.types.get(of) {
+        Ty::Borrow(_, u, _) => cx.types.get(u) is Ty::Owner(_, _),
+        t => t is Ty::Owner(_, _),
+    };
+    let to = plain(cx.local_name(p.name, owner), of);
+    to.out = p.out;
+    to
+}
+
+// How many handlers of each name the `impl`s so far have: the second `Tr__T` is `Tr__T__2`.
+pub struct Impls {
+    names: HashMap<Name, u32>,
+}
+
+impl Impls {
+    pub fn new() -> Impls with Alloc {
+        Impls { names: HashMap::new() }
+    }
+
+    fn next(&mut self, cx: &mut Cx, base: Name) -> Name with Alloc, Panic {
+        let n = (self.names.get(&base).copied() ?? 0) + 1;
+        self.names.insert(base, n);
+        if n == 1 { return base };
+        let t = String::from_fmt(f"{cx.names.text(base)}__{n}");
+        cx.names.of(t.as_bytes())
+    }
+}
+
+// `impl Tr for T { … }`, `impl H<…> Tr for T { … }` and `impl Tr for T = H;`, the `i`th item of
+// file `f`: the handler the methods are, and its `canon` where the `impl` is not a named one. A
+// method with type parameters of its own is a function, added to `fns`.
+pub fn implement(
+    cx: &mut Cx,
+    f: FileId,
+    i: u32,
+    m: u32,
+    named: &mut Impls,
+    fns: &mut Buf<Signed>,
+) with Alloc, Panic, Refuse {
+    let h = cx.hir.impls[usize::from(m)];
+    let (p, args) = h.of.expect("a trait's `impl`");
+    // The name counts whether or not the rest is refused, as it does for the `impl`s after it.
+    let core = if let Some(n) = h.name {
+        mangle(cx, f, n)
+    } else if h.alias.is_some() {
+        NONE
+    } else {
+        let tr = cx.scopes.resolve(&mut cx.names, &cx.hir, &cx.prog, f, p);
+        let Some(Resolved::Item(Item::Effect(e))) = tr else { cx.later("a trait not found") };
+        let base = cx.prog.effect(e).core;
+        let of = head_of(cx, h.ty, h.tparams) ?? cx.names.of(b"Ty");
+        let base = cx.names.joined(base, of);
+        named.next(cx, base)
+    };
+    if core != NONE { cx.here.unit = core };
+    let e = effect_named(cx, p);
+    let target = ty(cx, h.ty, in_signature(h.tparams));
+    let r = in_signature(h.tparams);
+    r.self_ty = Some(target);
+    r.types = h.types;
+    let of: Buf<TyId> = Buf::from_slice(&[target]);
+    for k in 0..args.count() {
+        let t = rows(&cx.hir.type_lists, args)[k];
+        of.push(ty(cx, t, r))
+    };
+    if let Some(a) = h.alias { return alias(cx, order(f, i, 0), h, a, e, r, &mut of) };
+    let tr = cx.prog.effect(e).of_trait.expect("an `impl` is of a trait");
+    for k in 0..tr.assoc.count() {
+        let x = rows(&cx.prog.names, tr.assoc)[k];
+        let given = None;
+        for &(n, t) in rows(&cx.hir.assocs, h.types) { if n == x { given = Some(t) } };
+        of.push(ty(cx, given.expect("an `impl` gives each associated type"), r))
+    };
+    let own = clause_text(cx, f, e, h);
+    let text = u32::try_from(cx.hir.impls.len()).expect("few `impl`s");
+    cx.hir.impls.push(own);
+    if h.name.is_some() {
+        let Some(Item::Handler(id)) = cx.prog.item(core) else {
+            Panic.panic("a named `impl` has its row")
+        };
+        let b = impl_caps(cx, own, r);
+        let ps = tparams(cx, h.tparams, Span::none(), r, &mut b);
+        return fill(cx, id, text, e, &of, target, ps, &b, r)
+    };
+    let part = 1;
+    for k in 0..h.methods.len {
+        let row = FnRow(h.methods.at + k);
+        let g = cx.hir.fn_row(row);
+        if g.tparams.len == 0 { continue };
+        let Some(head) = elab::sig::head(cx, target) else { cx.later("a method of this type") };
+        let of = head_of(cx, h.ty, h.tparams).expect("a type with a head");
+        let core = cx.names.joined(of, g.name);
+        let id = add_method(cx, f, order(f, i, part), core, row, target);
+        part += 1;
+        cx.prog.add_method(head, g.name, id);
+        let to = &mut cx.prog.fns[usize::from(id.0)];
+        to.public = true;
+        to.outer = h.tparams;
+        to.types = h.types;
+        fns.push(Signed { id, provides: None })
+    };
+    let id = blank_handler(cx, core, f, i, HandlerText::Impl(text));
+    cx.prog.handlers[usize::from(id.0)].effect = e;
+    let ps = row_params(cx, h.tparams);
+    let stand_in = if tr.row.is_some() { Some(enter_impl(cx, id, &ps)) } else { None };
+    let b = impl_caps(cx, own, r);
+    let tps = tparams(cx, h.tparams, Span::none(), r, &mut b);
+    // A handler with no clause destroys nothing.
+    let tps = if own.methods.len == 0 { undropping(cx, tps) } else { tps };
+    let tps = narrowed(cx, tps, h.tparams, &b.caps);
+    let rowful = if let Some(s) = stand_in {
+        Some(row_impl(cx, id, target, tps, &ps, s, &mut b))
+    } else {
+        None
+    };
+    leave(cx);
+    // Its `canon` declaration's bounds are the handler's too, so a body may install an `impl` at a
+    // type built of a parameter.
+    let (this, regions) = self_regions(cx, e, target);
+    let bounded = canonical(cx, tps, &b.caps);
+    let all: Buf<TParam> = Buf::from_slice(rows(&cx.prog.tparams, tps));
+    all.extend_from_slice(&regions);
+    let all = put(&mut cx.prog.tparams, &all);
+    let all = canonical(cx, all, &b.caps);
+    let handled: Buf<TyId> = Buf::from_slice(&of);
+    handled[0] = this;
+    r.self_ty = Some(this);
+    fill(cx, id, text, e, &handled, this, all, &b, r);
+    let targs: Buf<TyId> = Buf::new();
+    for i in 0..tps.count() {
+        let p = rows(&cx.prog.tparams, tps)[i];
+        if let Sort::Type = p.sort { targs.push(cx.types.of(Ty::Param(p.name))) }
+    };
+    let (args, targs) = (cx.types.list(&of), cx.types.list(&targs));
+    let canon = cx.add_canon(Canon {
+        order: order(f, i, part),
+        tparams: bounded,
+        effect: e,
+        args,
+        handler: id,
+        targs,
+        next: None,
+        kin: None,
+    });
+    if let Some(m) = rowful {
+        m.canon = canon;
+        cx.rowful.add(cx.kin(e, m.target), m)
+    }
+}
+
+// The type parameters of `ps` bounded by a trait with a row, each with the first such.
+pub fn row_params(cx: &mut Cx, ps: Span<hir::TParam>) -> Buf<(Name, EffectId)> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let out: Buf<(Name, EffectId)> = Buf::new();
+    for i in 0..ps.count() {
+        let p = rows(&cx.hir.tparams, ps)[i];
+        for k in 0..p.bounds.count() {
+            let b = rows(&cx.hir.bounds, p.bounds)[k];
+            let Some(e) = bounding(cx, b) else { continue };
+            if has_row(cx, e) {
+                out.push((p.name, e));
+                break
+            }
+        }
+    };
+    out
+}
+
+// The `impl` of handler `id` as `rows` copies it: its row is what its methods write, its
+// parameters' rows, and, by its own stand-in, any wider one.
+fn row_impl(
+    cx: &mut Cx,
+    id: HandlerId,
+    target: TyId,
+    tparams: Span<TParam>,
+    ps: &Buf<(Name, EffectId)>,
+    own: EffectId,
+    b: &mut Binders,
+) -> RowImpl with Alloc, Panic {
+    let named = false;
+    for c in &b.caps { if c.effect == own { named = true } };
+    if !named {
+        let name = cx.names.of(b"row");
+        let name = b.choose(cx, name);
+        b.caps.push(CapParam {
+            name,
+            effect: own,
+            args: List(0),
+            region: None,
+            bound: NO_BOUND,
+            reserve: false,
+        })
+    };
+    let fixed: Buf<EffectId> = Buf::new();
+    for c in &b.caps {
+        let of = cx.prog.effect(c.effect);
+        if of.of_trait.is_none() && !cx.rowful.is_stand_in(c.effect) { fixed.push(c.effect) }
+    };
+    let slots: Buf<Slot> = Buf::new();
+    for &(param, of) in ps { slots.push(Slot { param, of, stand_in: own }) };
+    let has: Buf<Has> = Buf::from_slice(&cx.rowful.here);
+    RowImpl {
+        of: cx.prog.handler(id).effect,
+        handler: id,
+        canon: CanonId(0),
+        target,
+        tparams,
+        fixed: rowtab::row(cx, &fixed),
+        params: put(&mut cx.rowful.slots, &slots),
+        has: put(&mut cx.rowful.has, &has),
+        own,
+        closure: false,
+        kin: None,
+    }
+}
+
+// The `impl` whose methods are the clauses of `h`'s handler: those without type parameters, then
+// each `const` it gives or its trait does, answering its value.
+fn clause_text(cx: &mut Cx, f: FileId, e: EffectId, h: hir::Impl) -> hir::Impl with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let out: Buf<hir::Fn> = Buf::new();
+    for &m in rows(&cx.hir.fns, h.methods) { if m.tparams.len == 0 { out.push(m) } };
+    for &c in rows(&cx.hir.consts, h.consts) { out.push(const_method(c, c.init)) };
+    let of = cx.prog.effect(e);
+    let t = cx.hir.traits[usize::from(of.of_trait.expect("a trait").text)];
+    for &c in rows(&cx.hir.consts, t.consts) {
+        let Some(init) = c.init else { continue };
+        if gives(cx, h, c.name) { continue };
+        // A default is read in its trait's file.
+        if of.file.0 != f.0 && !is_literal(cx, init) { cx.later("a trait's default `const`") };
+        out.push(const_method(c, Some(init)))
+    };
+    let own = h;
+    own.methods = put(&mut cx.hir.fns, &out);
+    own.consts = Span::none();
+    own
+}
+
+fn gives(cx: &Cx, h: hir::Impl, n: Name) -> Bool with Panic {
+    for c in rows(&cx.hir.consts, h.consts) { if c.name == n { return true } };
+    false
+}
+
+fn is_literal(cx: &Cx, e: ExprId) -> Bool with Panic {
+    cx.hir.get(e) is Expr::Bool(_)
+        | Expr::Int(_, _)
+        | Expr::Byte(_)
+        | Expr::Char(_)
+        | Expr::Str(_)
+        | Expr::Float(_, _)
+        | Expr::ByteStr(_)
+        | Expr::Unit
+}
+
+// `fn c() -> T { init }`.
+fn const_method(c: hir::Const, init: Option<ExprId>) -> hir::Fn {
+    hir::Fn {
+        name: c.name,
+        public: false,
+        test: false,
+        evaluable: ast::Evaluable::Implied,
+        inline: None,
+        tparams: Span::none(),
+        recv: None,
+        params: Span::none(),
+        ret: c.ty,
+        limit: None,
+        row: Span::none(),
+        terminates: false,
+        requires: Span::none(),
+        ensures: Span::none(),
+        wheres: Span::none(),
+        body: Some(hir::Block { stmts: Span::none(), tail: init }),
+    }
+}
+
+// The rows of an `impl`'s clauses as one: an atom alone that an earlier method wrote is its one
+// capability.
+fn impl_caps(cx: &mut Cx, h: hir::Impl, r: Reading) -> Binders with Alloc, Panic, Refuse {
+    let out: Buf<Atom> = Buf::new();
+    for &m in rows(&cx.hir.fns, h.methods) {
+        let earlier = out.len();
+        for &a in rows(&cx.hir.atoms, m.row) {
+            let again = false;
+            if is_bare(a) {
+                for q in &out[..earlier] {
+                    if is_bare(*q) && cx.hir.same_path(q.effect, a.effect) { again = true }
+                }
+            };
+            if !again { out.push(a) }
+        }
+    };
+    let atoms = put(&mut cx.hir.atoms, &out);
+    let b = Binders::new(Site::Clauses);
+    for p in rows(&cx.hir.tparams, h.tparams) { b.taken.push(p.name) };
+    row(cx, atoms, r, &mut b);
+    b
+}
+
+fn is_bare(a: Atom) -> Bool {
+    let b = a.bound;
+    let bound = b.kinds.len != 0 || b.attrs.len != 0 || b.opt_in.len != 0 || b.inside.len != 0;
+    a.name.is_none() && a.args.len == 0 && a.region.is_none() && !bound && b.row.is_none()
+}
+
+// The signature of the handler of an `impl` of `e` at `args`, whose text is `text`.
+fn fill(
+    cx: &mut Cx,
+    id: HandlerId,
+    text: u32,
+    e: EffectId,
+    args: &Buf<TyId>,
+    this: TyId,
+    ps: Span<TParam>,
+    b: &Binders,
+    r: Reading,
+) with Alloc, Panic, Refuse {
+    let methods = cx.hir.impls[usize::from(text)].methods;
+    let clauses: Buf<Clause> = Buf::new();
+    for k in 0..methods.count() {
+        let m = rows(&cx.hir.fns, methods)[k];
+        let params: Buf<Param> = Buf::new();
+        if let Some(v) = m.recv { params.push(receiver(cx, v, this)) };
+        for i in 0..m.params.count() {
+            let p = rows(&cx.hir.params, m.params)[i];
+            let of = ty(cx, p.ty.expect("a method's parameter has a type"), r);
+            params.push(clause_param(cx, p, of))
+        };
+        let Some(o) = cx.prog.op(e, m.name) else { cx.later_of("a clause for", m.name) };
+        clauses.push(Clause {
+            kind: o.kind,
+            inline: m.inline,
+            op: m.name,
+            params: put(&mut cx.prog.params, &params),
+            cont: None,
+            body: None,
+        })
+    };
+    let clauses = put(&mut cx.prog.clauses, &clauses);
+    let caps = cx.types.caps.list(&b.caps);
+    let args = cx.types.list(args);
+    let to = &mut cx.prog.handlers[usize::from(id.0)];
+    to.from = HandlerText::Impl(text);
+    to.tparams = ps;
+    to.effect = e;
+    to.args = args;
+    to.caps = caps;
+    to.self_ty = Some(this);
+    to.clauses = clauses
+}
+
+fn undropping(cx: &mut Cx, ps: Span<TParam>) -> Span<TParam> with Alloc, Panic {
+    let out: Buf<TParam> = Buf::from_slice(rows(&cx.prog.tparams, ps));
+    for p in &mut out { p.drops = None };
+    put(&mut cx.prog.tparams, &out)
+}
+
+// `ps` with the `drops` an `impl` writes on its own parameters cut to what one of its items, whose
+// capabilities are `caps`, can supply.
+pub fn narrowed(
+    cx: &mut Cx,
+    ps: Span<TParam>,
+    of: Span<hir::TParam>,
+    caps: &Buf<CapParam>,
+) -> Span<TParam> with Alloc, Panic {
+    let out: Buf<TParam> = Buf::new();
+    for i in 0..ps.count() {
+        let p = rows(&cx.prog.tparams, ps)[i];
+        let own = false;
+        for q in rows(&cx.hir.tparams, of) { if q.name == p.name { own = true } };
+        if let Some(ds) = p.drops {
+            if own && ds.len != 0 {
+                let kept: Buf<Name> = Buf::new();
+                for &d in rows(&cx.prog.names, ds) {
+                    for c in caps {
+                        if c.name == d {
+                            kept.push(d);
+                            break
+                        }
+                    }
+                };
+                p.drops = if kept.is_empty() { None } else { Some(put(&mut cx.prog.names, &kept)) }
+            }
+        };
+        out.push(p)
+    };
+    put(&mut cx.prog.tparams, &out)
+}
+
+// A `canon` declaration's type parameters: each trait bound of an `impl`, a capability in `caps`,
+// as `canon(Tr<…>)`.
+fn canonical(cx: &mut Cx, ps: Span<TParam>, caps: &Buf<CapParam>) -> Span<TParam> with
+    Alloc,
+    Panic,
+{
+    let out: Buf<TParam> = Buf::new();
+    for i in 0..ps.count() {
+        let p = rows(&cx.prog.tparams, ps)[i];
+        let canon: Buf<CanonBound> = Buf::from_slice(rows(&cx.prog.canon_bounds, p.canon));
+        for c in caps {
+            let of = cx.prog.effect(c.effect);
+            if of.of_trait.is_none() { continue };
+            let args: Buf<TyId> = Buf::from_slice(cx.types.tys(c.args));
+            if cx.types.get(args[0]) != Ty::Param(p.name) { continue };
+            canon.push(CanonBound { effect: c.effect, args: cx.types.list(&args[1..]) })
+        };
+        p.canon = put(&mut cx.prog.canon_bounds, &canon);
+        out.push(p)
+    };
+    put(&mut cx.prog.tparams, &out)
+}
+
+// `impl Tr for X = H;`: `H` at `X`, which its own `Self` matched against `X` gives.
+fn alias(
+    cx: &mut Cx,
+    at: elab::prog::Order,
+    h: hir::Impl,
+    a: hir::Path,
+    e: EffectId,
+    r: Reading,
+    of: &mut Buf<TyId>,
+) with Alloc, Panic, Refuse {
+    let found = cx.resolve(a);
+    let Some(Resolved::Item(Item::Handler(id))) = found else {
+        let (last, _) = cx.hir.last(a);
+        cx.later_of("the named `impl`", last)
+    };
+    let b = Binders::new(Site::Clauses);
+    for p in rows(&cx.hir.tparams, h.tparams) { b.taken.push(p.name) };
+    let ps = tparams(cx, h.tparams, Span::none(), r, &mut b);
+    let to = cx.prog.handler(id);
+    // Its parameters as what matching solves.
+    cx.infer.clear();
+    let at_x = Binds::new();
+    let open: Buf<TyId> = Buf::new();
+    for i in 0..to.tparams.count() {
+        let p = rows(&cx.prog.tparams, to.tparams)[i];
+        if let Sort::Region = p.sort { continue };
+        let v = cx.fresh_ty();
+        at_x.types.push((p.name, v));
+        open.push(v)
+    };
+    let this = cx.types.subst(to.self_ty.expect("a named `impl` has its type"), &at_x);
+    if !cx.unify(this, of[0]) { cx.later("a named `impl` of another type") };
+    let targs: Buf<TyId> = Buf::new();
+    for &v in &open { targs.push(cx.infer.settle(&mut cx.types, v)) };
+    // Its associated types follow the trait's arguments.
+    let given = of.len();
+    for i in given..cx.types.tys(to.args).len() {
+        let t = cx.types.subst(cx.types.tys(to.args)[i], &at_x);
+        of.push(cx.infer.settle(&mut cx.types, t))
+    };
+    let tparams = canonical(cx, ps, &b.caps);
+    let (args, targs) = (cx.types.list(of), cx.types.list(&targs));
+    cx.add_canon(Canon {
+        order: at,
+        tparams,
+        effect: e,
+        args,
+        handler: id,
+        targs,
+        next: None,
+        kin: None,
+    });
+}
+
+// Puts `rs[i]` where a type names its `i`th region, and that region in `rs[i]`.
+handler Swap(mut rs: &mut Buf<Region>, mut next: usize) for Leaves with Panic {
+    fn var(_v) {
+        None
+    }
+    fn param(_n) {
+        None
+    }
+    fn region(r) {
+        let i = self.next;
+        self.next = i + 1;
+        let to = self.rs[i];
+        self.rs[i] = r;
+        to
+    }
+}
+
+handler Counted(mut n: &mut usize) for Leaves with Panic {
+    fn var(_v) {
+        None
+    }
+    fn param(_n) {
+        None
+    }
+    fn region(r) {
+        *self.n += 1;
+        r
+    }
+}
+
+// An `impl`'s `Self` as its handler has it: its regions parameters of the handler, `__s0`, `__s1`,
+// …, where finding the `impl` must bind them (core.md R-Canon clause 8), for a trait whose methods
+// only read it. One that makes, takes or grows a `Self`, and one with nothing to tell apart, keeps
+// it as written.
+fn self_regions(cx: &mut Cx, e: EffectId, target: TyId) -> (TyId, Buf<TParam>) with Alloc, Panic {
+    let params: Buf<TParam> = Buf::new();
+    let n = 0usize;
+    {
+        with Counted(&mut n);
+        cx.types.rebuild(target, REGIONS)
+    };
+    let rs: Buf<Region> = Buf::new();
+    for i in 0..n {
+        let t = String::from_fmt(f"__s{i}");
+        let name = cx.names.of(t.as_bytes());
+        params.push(open(name, Sort::Region));
+        rs.push(Region::Named(name))
+    };
+    let this = with Swap(&mut rs, 0) { cx.types.rebuild(target, REGIONS) };
+    let twice = false;
+    for r in &rs, i in 0.. { for q in &rs[..i] { if *q == *r { twice = true } } };
+    let of = cx.prog.effect(e);
+    let has_row = is_rowful(of.of_trait.expect("a trait"));
+    let (makes, writes, here) = (false, false, false);
+    for i in 0..of.ops.count() {
+        let o = rows(&cx.prog.ops, of.ops)[i];
+        for k in 0..o.params.count() {
+            let t = rows(&cx.prog.params, o.params)[k].ty;
+            if names_region(cx, t, Region::Ambient) { here = true };
+            if owns_self(cx, t) { makes = true };
+            if let Ty::Borrow(ast::Mutability::Mut, u, _) = cx.types.get(t) {
+                if owns_self(cx, u) { writes = true }
+            }
+        };
+        if names_region(cx, o.ret, Region::Ambient) { here = true };
+        if owns_self(cx, o.ret) { makes = true }
+    };
+    let ambient = rs.contains(&Region::Ambient) && (has_row || here);
+    let grows = has_row && !twice && !here && writes;
+    if makes || grows || !twice && !ambient { return (target, Buf::new()) };
+    (this, params)
+}
+
+// Whether a value of type `t` holds a `Self` that is not behind a borrow.
+fn owns_self(cx: &Cx, t: TyId) -> Bool with Panic {
+    match cx.types.get(t) {
+        Ty::Param(n) => n == SELF_PARAM_TY,
+        Ty::Named(_, _, ts) => any_owns_self(cx, ts),
+        Ty::Fn(f) | Ty::Dyn(_, _, _, f) => {
+            let f = cx.types.fn_of(f);
+            any_owns_self(cx, f.params) || owns_self(cx, f.ret)
+        },
+        Ty::Boxed(_, u) | Ty::RRef(_, u) | Ty::Ptr(_, u) | Ty::Gen(_, u) | Ty::Rc(_, _, u) => {
+            owns_self(cx, u)
+        },
+        Ty::Slice(u) | Ty::Atomic(u) | Ty::Mutex(u) | Ty::Array(_, u) => owns_self(cx, u),
+        Ty::Cont(u, _) | Ty::Queue(u, _) | Ty::Slots(u, _) => owns_self(cx, u),
+        _ => false,
+    }
+}
+
+fn any_owns_self(cx: &Cx, ts: List<TyId>) -> Bool with Panic {
+    for &u in cx.types.tys(ts) { if owns_self(cx, u) { return true } };
+    false
+}

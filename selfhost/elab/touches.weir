@@ -1,0 +1,686 @@
+// What evaluating an expression reads and what it writes, by the storage it touches: elab::order
+// asks it whether one operand can change what another yields (docs/surface.md §5 "Order"). It is
+// of one body, settled, before its values' ends are put in.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::map::{HashMap};
+use ast::{MatchMode, Mutability};
+use elab::core::{BlockId, Callee, Cap, Node, NodeId, Stmt};
+use elab::cx::{Cx};
+use elab::lent::{carries};
+use elab::name::{Name, SELF};
+use elab::types::{CapParam, EffectId, NEVER, Ty};
+use elab::walk::{Part, under};
+use table::{Interned, List, Span, rows};
+
+// What an operand reads or writes. One spot overlaps another it is, is part of, or holds.
+pub enum Spot: forget copy {
+    // The storage of a local, by its number, at a path of its fields.
+    Local(u32, u32),
+    // What a local reaches, through a pointer in it or by running it, a closure or a capability; at
+    // a path from there, where the local is the pointer.
+    Behind(u32, u32),
+    // Storage more than one name may write: behind an `Rc`, a `Ref` or a `Gen`, in an `Atomic` or a
+    // `Mutex`.
+    Shared,
+    // The state of a handler around the body, which its other clauses write.
+    State,
+    // What the program shows outside: its trace.
+    World,
+}
+
+impl Eq for Spot = DeriveEq;
+impl Hash for Spot = DeriveHash;
+
+// What evaluating something does.
+pub struct Does {
+    pub reads: Buf<Spot>,
+    pub writes: Buf<Spot>,
+    // It may end the statement, after which what was written shows.
+    pub stops: Bool,
+    // It calls something.
+    pub runs: Bool,
+    // It may leave the code around it, on a test that what is written after it may rest on.
+    pub leaves: Bool,
+}
+
+impl Does {
+    pub fn new() -> Does with Alloc {
+        Does { reads: Buf::new(), writes: Buf::new(), stops: false, runs: false, leaves: false }
+    }
+
+    // It reads and writes `s`.
+    fn both(&mut self, s: Spot) with Alloc {
+        self.reads.push(s);
+        self.writes.push(s)
+    }
+
+    // Code the body does not show runs.
+    fn outside(&mut self) with Alloc {
+        self.both(Spot::Shared);
+        self.both(Spot::World);
+        self.both(Spot::State)
+    }
+}
+
+// What is evaluated for an expression.
+pub enum Eval: forget copy {
+    // A local a place is rooted at, perhaps a temporary.
+    Root(Name),
+    Of(Part),
+}
+
+// The path of a place that is no field of another; path `p + 1` is row `p` of `Touches::steps`.
+const WHOLE: u32 = 0;
+
+// One field further than the path `up`.
+struct Step: forget copy {
+    up: u32,
+    field: Name,
+}
+
+impl Eq for Step = DeriveEq;
+impl Hash for Step = DeriveHash;
+
+// What a value may point to, and whether it can write it.
+struct Lead: forget copy {
+    to: Spot,
+    written: Bool,
+}
+
+// Where a place is.
+struct Way {
+    // The local it starts from, or an expression that is no place.
+    base: NodeId,
+    // The path of each pointer loaded on the way, and whether it is behind another.
+    loaded: Buf<(Bool, u32)>,
+    // The place itself: behind a pointer, and its path from there.
+    behind: Bool,
+    path: u32,
+    // One of the pointers is a handle.
+    shares: Bool,
+}
+
+// How a place is used.
+enum Use: forget copy {
+    Read,
+    // Its address is taken: only what leads to it is read.
+    Address,
+    Write,
+}
+
+pub struct Touches {
+    // The effect of each capability the body names; none for a name bound to two.
+    effects: HashMap<Name, Option<EffectId>>,
+    // The number of each local, capability and region the body names.
+    locals: HashMap<Name, u32>,
+    // Of each local, what its `Spot::Behind` may be besides itself.
+    leads: Buf<Buf<Lead>>,
+    steps: Interned<Step>,
+    spots: Interned<Spot>,
+    // Of each spot, the one it is a part of.
+    holders: Buf<Option<u32>>,
+    // Of each spot, the last question it was met in.
+    met: Buf<u32>,
+    asked: u32,
+}
+
+// The local place `p` is rooted at.
+fn root(cx: &Cx, p: NodeId) -> Option<Name> with Panic {
+    match cx.core.get(p) {
+        Node::Var(x) => Some(x),
+        Node::Field(b, _) | Node::ReflectField(b, _) | Node::Deref(b, _) => root(cx, b),
+        _ => None,
+    }
+}
+
+impl Touches {
+    // Of `body`, whose capability parameters are `caps`.
+    pub fn new(cx: &mut Cx, caps: List<CapParam>, body: BlockId) -> Touches with Alloc, Panic {
+        let t = Touches {
+            effects: HashMap::new(),
+            locals: HashMap::new(),
+            leads: Buf::new(),
+            steps: Interned::new(),
+            spots: Interned::new(),
+            holders: Buf::new(),
+            met: Buf::new(),
+            asked: 0,
+        };
+        t.declare_caps(cx, caps);
+        t.name(cx, Part::Block(body));
+        t.hold(cx, Part::Block(body));
+        t
+    }
+
+    fn local(&mut self, x: Name) with Alloc, Panic {
+        if self.locals.contains_key(&x) { return };
+        self.locals.insert(x, u32::try_from(self.leads.len()).expect("few locals"));
+        self.leads.push(Buf::new())
+    }
+
+    fn known(&self, x: Name) -> Option<u32> {
+        self.locals.get(&x).copied()
+    }
+
+    fn declare_caps(&mut self, cx: &Cx, caps: List<CapParam>) with Alloc, Panic {
+        for c in cx.types.caps.get(caps) { self.declare_cap(c.name, c.effect) }
+    }
+
+    fn declare_cap(&mut self, name: Name, effect: EffectId) with Alloc {
+        let known = match self.effects.get(&name) {
+            Some(&e) if e != Some(effect) => None,
+            _ => Some(effect),
+        };
+        self.effects.insert(name, known);
+    }
+
+    // Numbers the locals `q` names, and declares its capabilities.
+    fn name(&mut self, cx: &Cx, q: Part) with Alloc, Panic {
+        match q {
+            Part::Block(b) => for s in rows(&cx.core.stmts, cx.core.block_of(b).stmts) {
+                if let &Stmt::Let(x, _, _) = s { self.local(x) }
+            },
+            Part::Node(n) => match cx.core.get(n) {
+                Node::Var(x) => self.local(x),
+                Node::Match(_, _, arms) => for a in rows(&cx.core.arms, arms) {
+                    for p in rows(&cx.core.pats, a.pats) {
+                        for &x in rows(&cx.core.names, p.binders) { self.local(x) }
+                    }
+                },
+                Node::VariantMatch(m) => if let Some(x) = m.binder { self.local(x) },
+                Node::With(w) => {
+                    self.local(w.cap);
+                    self.declare_cap(w.cap, cx.prog.handler(w.handler).effect)
+                },
+                Node::WithCanon(w) => {
+                    self.local(w.cap);
+                    self.declare_cap(w.cap, w.effect)
+                },
+                Node::Closure(k) => self.declare_caps(cx, k.caps),
+                _ => (),
+            },
+        };
+        let at = under(q);
+        while let Some(r) = at.next(&cx.core) { self.name(cx, r) }
+    }
+
+    // Records what each local under `q` may point to, wherever it is given it.
+    fn hold(&mut self, cx: &mut Cx, q: Part) with Alloc, Panic {
+        let to: Buf<Lead> = Buf::new();
+        match q {
+            Part::Block(b) => {
+                let ss = cx.core.block_of(b).stmts;
+                for i in 0..ss.count() {
+                    let Stmt::Let(x, _, init) = cx.core.stmt(ss, i) else { continue };
+                    to.clear();
+                    self.pointers(cx, Part::Node(init), &mut to);
+                    self.gives(x, &to)
+                }
+            },
+            Part::Node(n) => match cx.core.get(n) {
+                Node::Assign(p, v) => if let Some(x) = root(cx, p) {
+                    self.pointers(cx, Part::Node(v), &mut to);
+                    self.gives(x, &to)
+                },
+                Node::Match(mode, on, arms) => {
+                    match mode {
+                        MatchMode::Value => self.pointers(cx, Part::Node(on), &mut to),
+                        MatchMode::Borrow(m) => self.lends(cx, m, on, &mut to),
+                    };
+                    for a in rows(&cx.core.arms, arms) {
+                        for p in rows(&cx.core.pats, a.pats) {
+                            for &x in rows(&cx.core.names, p.binders) { self.gives(x, &to) }
+                        }
+                    }
+                },
+                Node::VariantMatch(m) => if let Some(x) = m.binder {
+                    self.lends(cx, m.mutability, m.on, &mut to);
+                    self.gives(x, &to)
+                },
+                Node::With(w) => {
+                    self.pointers_all(cx, w.args, &mut to);
+                    self.given(cx, w.caps, &mut to);
+                    self.gives(w.cap, &to)
+                },
+                Node::WithCanon(w) => {
+                    self.given(cx, w.caps, &mut to);
+                    self.gives(w.cap, &to)
+                },
+                Node::Perform(cap, _, args) => {
+                    self.pointers_all(cx, args, &mut to);
+                    self.gives(cap, &to);
+                    self.stores(cx, args)
+                },
+                Node::Call(k) => self.stores(cx, k.args),
+                _ => (),
+            },
+        };
+        let at = under(q);
+        while let Some(r) = at.next(&cx.core) { self.hold(cx, r) }
+    }
+
+    fn gives(&mut self, x: Name, to: &Buf<Lead>) with Alloc, Panic {
+        if let Some(i) = self.known(x) { self.leads[usize::from(i)].extend_from_slice(to) }
+    }
+
+    // What the capabilities `caps` hold is written through them.
+    fn given(&self, cx: &Cx, caps: Span<Cap>, out: &mut Buf<Lead>) with Alloc, Panic {
+        for &c in rows(&cx.core.caps, caps) {
+            if let Some(to) = self.behind(c) { out.push(Lead { to, written: true }) }
+        }
+    }
+
+    fn behind(&self, c: Cap) -> Option<Spot> {
+        let (Cap::Name(x) | Cap::Region(x, _)) = c;
+        Some(Spot::Behind(self.known(x)?, WHOLE))
+    }
+
+    // A call may store each of `args` in what another is an `&mut` of.
+    fn stores(&mut self, cx: &mut Cx, args: Span<NodeId>) with Alloc, Panic {
+        for i in 0..args.count() {
+            let a = cx.core.nth(args, i);
+            let Ty::Borrow(Mutability::Mut, of, _) = cx.types.get(cx.ty(a)) else { continue };
+            if !carries(cx, of).points { continue };
+            let (into, from) = (Buf::new(), Buf::new());
+            self.pointers(cx, Part::Node(a), &mut into);
+            for j in 0..args.count() {
+                if i != j {
+                    let b = cx.core.nth(args, j);
+                    self.pointers(cx, Part::Node(b), &mut from)
+                }
+            };
+            for l in &into {
+                if let (Spot::Behind(x, _), true) = (l.to, l.written) {
+                    self.leads[usize::from(x)].extend_from_slice(&from)
+                }
+            }
+        }
+    }
+
+    fn pointers_all(&mut self, cx: &mut Cx, ns: Span<NodeId>, out: &mut Buf<Lead>) with
+        Alloc,
+        Panic,
+    {
+        for i in 0..ns.count() {
+            let n = cx.core.nth(ns, i);
+            self.pointers(cx, Part::Node(n), out)
+        }
+    }
+
+    // Adds to `out` what the value of `q` may point to.
+    fn pointers(&mut self, cx: &mut Cx, q: Part, out: &mut Buf<Lead>) with Alloc, Panic {
+        if let Part::Node(n) = q {
+            let (form, ty) = (cx.core.get(n), cx.ty(n));
+            let of = carries(cx, ty);
+            // A closure literal's type may be that of the callback it is taken for.
+            if !of.points && !(form is Node::Closure(_)) { return };
+            match form {
+                Node::Borrow(m, p) => return self.lends(cx, m, p, out),
+                Node::Closure(_) => {
+                    let d = Does::new();
+                    self.does_under(cx, q, None, &mut d);
+                    for &to in &d.reads { out.push(Lead { to, written: false }) };
+                    for &to in &d.writes { out.push(Lead { to, written: true }) };
+                    return
+                },
+                Node::Call(k) => self.given(cx, k.caps, out),
+                _ => (),
+            };
+            if cx.core.is_place(n) {
+                let Some(x) = root(cx, n) else { return };
+                let Some(x) = self.known(x) else { return };
+                out.push(Lead { to: Spot::Behind(x, WHOLE), written: of.code || of.muts });
+                return
+            }
+        };
+        let at = under(q);
+        while let Some(r) = at.next(&cx.core) { self.pointers(cx, r, out) }
+    }
+
+    // `pointers` of a borrow of place `p`.
+    fn lends(&mut self, cx: &mut Cx, m: Mutability, p: NodeId, out: &mut Buf<Lead>) with
+        Alloc,
+        Panic,
+    {
+        let x = if let Some(x) = root(cx, p) { self.known(x) } else { None };
+        let Some(x) = x else { return self.pointers(cx, Part::Node(p), out) };
+        let ty = cx.ty(p);
+        let written = m == Mutability::Mut || carries(cx, ty).code;
+        let way = self.way(cx, p);
+        let spots: Buf<Spot> = Buf::new();
+        written_at(x, &way, &mut spots);
+        for &to in &spots { out.push(Lead { to, written }) }
+    }
+
+    fn field(&mut self, up: u32, field: Name) -> u32 with Alloc, Panic {
+        self.steps.id(Step { up, field }) + 1
+    }
+
+    // Where place `p` is.
+    fn way(&mut self, cx: &Cx, p: NodeId) -> Way with Alloc, Panic {
+        let steps: Buf<NodeId> = Buf::new();
+        let at = p;
+        while let Node::Field(b, _) | Node::ReflectField(b, _) | Node::Deref(b, _) = cx.core.get(
+            at,
+        ) {
+            steps.push(at);
+            at = b
+        };
+        let way = Way { base: at, loaded: Buf::new(), behind: false, path: WHOLE, shares: false };
+        // Past a pointer that is no local itself, or a field only a loop names, the path is not
+        // followed.
+        let followed = true;
+        for &s in steps.iter().rev() {
+            // `at` is what `s` is a step from.
+            let of = cx.types.get(cx.ty(at));
+            let handle = of is Ty::Rc(_, _, _) | Ty::RRef(_, _) | Ty::Gen(_, _) | Ty::Ptr(_, _);
+            let borrow = of is Ty::Borrow(_, _, _);
+            // A box is owned with what it holds, but is another where it is replaced.
+            if handle || borrow || of is Ty::Boxed(_, _) {
+                way.loaded.push((way.behind, way.path))
+            };
+            if handle || borrow {
+                followed = followed && !way.behind && way.path == WHOLE;
+                way.behind = true;
+                way.path = WHOLE;
+                way.shares = way.shares || handle
+            };
+            match cx.core.get(s) {
+                Node::Field(_, f) if followed => way.path = self.field(way.path, f),
+                Node::ReflectField(_, _) => followed = false,
+                _ => (),
+            };
+            at = s
+        };
+        way
+    }
+
+    // Whether performing on `c` only ever ends the program or the code around it: no op of its
+    // effect returns.
+    fn only_stops(&self, cx: &Cx, c: Cap) -> Bool with Panic {
+        let Cap::Name(n) = c else { return false };
+        let Some(&Some(e)) = self.effects.get(&n) else { return false };
+        let ops = rows(&cx.prog.ops, cx.prog.effect(e).ops);
+        for o in ops { if o.ret != NEVER { return false } };
+        !ops.is_empty()
+    }
+
+    // What code handed `caps` does through them.
+    fn through_caps(&self, cx: &Cx, caps: Span<Cap>, d: &mut Does) with Alloc, Panic {
+        for &c in rows(&cx.core.caps, caps) { self.through(cx, c, d) }
+    }
+
+    fn through(&self, cx: &Cx, c: Cap, d: &mut Does) with Alloc, Panic {
+        if self.only_stops(cx, c) {
+            d.stops = true;
+            return
+        };
+        d.outside();
+        if let Some(s) = self.behind(c) { d.both(s) }
+    }
+
+    // What code handed `args` does through them.
+    fn through_args(&mut self, cx: &mut Cx, args: Span<NodeId>, d: &mut Does) with Alloc, Panic {
+        let to: Buf<Lead> = Buf::new();
+        for i in 0..args.count() {
+            let a = cx.core.nth(args, i);
+            self.pointers(cx, Part::Node(a), &mut to);
+            let ty = cx.ty(a);
+            if carries(cx, ty).shares { d.both(Spot::Shared) }
+        };
+        for l in &to {
+            d.reads.push(l.to);
+            if l.written { d.writes.push(l.to) }
+        }
+    }
+
+    // Adds to `d` what this use of place `p` does itself, and to `parts` what it evaluates.
+    fn place(&mut self, cx: &Cx, p: NodeId, how: Use, d: &mut Does, parts: &mut Buf<Eval>) with
+        Alloc,
+        Panic,
+    {
+        let at = p;
+        loop {
+            match cx.core.get(at) {
+                Node::Deref(b, caps) => {
+                    self.through_caps(cx, caps, d);
+                    at = b
+                },
+                Node::Field(b, _) | Node::ReflectField(b, _) => at = b,
+                _ => break,
+            }
+        };
+        let way = self.way(cx, p);
+        let Node::Var(name) = cx.core.get(way.base) else {
+            parts.push(Eval::Of(Part::Node(way.base)));
+            return
+        };
+        parts.push(Eval::Root(name));
+        let Some(x) = self.known(name) else { return };
+        // The pointers that lead to the place are read; one behind another may be shared.
+        for &(behind, path) in &way.loaded {
+            d.reads.push(at_path(x, behind, path));
+            if behind { d.reads.push(Spot::Shared) }
+        };
+        match how {
+            Use::Read => {
+                if name == SELF { d.reads.push(Spot::State) };
+                d.reads.push(at_path(x, way.behind, way.path));
+                if way.behind { d.reads.push(Spot::Shared) };
+                // An `&mut` used is lent on.
+                if cx.types.get(cx.ty(p)) is Ty::Borrow(Mutability::Mut, _, _) {
+                    d.reads.push(Spot::Behind(x, WHOLE))
+                }
+            },
+            // A borrow lends the place until it is used, so a write of it by a name the body shows
+            // conflicts; one through a handle or by a handler around it is not seen.
+            Use::Address => d.reads.push(at_path(x, way.behind, way.path)),
+            Use::Write => {
+                written_at(x, &way, &mut d.writes);
+                if name == SELF { d.writes.push(Spot::State) }
+            },
+        }
+    }
+
+    // Adds to `d` what `n` does itself, apart from what it evaluates, which `parts` takes in order.
+    pub fn own(&mut self, cx: &mut Cx, n: NodeId, d: &mut Does, parts: &mut Buf<Eval>) with
+        Alloc,
+        Panic,
+    {
+        match cx.core.get(n) {
+            Node::Var(_) | Node::Field(_, _) | Node::ReflectField(_, _) | Node::Deref(_, _) => {
+                return self.place(cx, n, Use::Read, d, parts)
+            },
+            Node::Borrow(_, p) => return self.place(cx, p, Use::Address, d, parts),
+            Node::Match(MatchMode::Borrow(_), on, arms) => {
+                self.place(cx, on, Use::Address, d, parts);
+                for a in rows(&cx.core.arms, arms) { parts.push(Eval::Of(Part::Node(a.body))) };
+                return
+            },
+            Node::Assign(p, v) => {
+                parts.push(Eval::Of(Part::Node(v)));
+                return self.place(cx, p, Use::Write, d, parts)
+            },
+            // A closure yields itself: what it does is done where it is called.
+            Node::Closure(_) => return,
+            Node::Call(k) => self.own_call(cx, k, d),
+            Node::Perform(cap, _, args) => {
+                d.runs = true;
+                d.both(Spot::World);
+                self.through(cx, Cap::Name(cap), d);
+                self.through_args(cx, args, d)
+            },
+            Node::New(w) => self.through(cx, w.cap, d),
+            Node::Dyn(cap, _, _, _) => self.through(cx, cap, d),
+            Node::Event(_) => d.both(Spot::World),
+            Node::With(w) => {
+                d.both(Spot::World);
+                self.through_caps(cx, w.caps, d)
+            },
+            Node::WithCanon(w) => {
+                d.both(Spot::World);
+                self.through_caps(cx, w.caps, d)
+            },
+            Node::Destroy(_, x) | Node::Discard(x) | Node::Forget(x) => {
+                d.outside();
+                if let Some(x) = self.known(x) {
+                    d.both(Spot::Local(x, WHOLE));
+                    d.both(Spot::Behind(x, WHOLE))
+                }
+            },
+            Node::Activate(_, _) | Node::Par(_) | Node::Resume(_, _) | Node::Cancel(_) => {
+                d.outside()
+            },
+            Node::Abort(_) | Node::Return(_, _) | Node::Break(_, _) | Node::Continue(_) => {
+                d.stops = true;
+                d.leaves = true
+            },
+            _ => (),
+        };
+        let at = under(Part::Node(n));
+        while let Some(r) = at.next(&cx.core) { parts.push(Eval::Of(r)) }
+    }
+
+    fn own_call(&mut self, cx: &mut Cx, k: elab::core::Call, d: &mut Does) with Alloc, Panic {
+        match k.callee {
+            Callee::Variant(_, _) => return,
+            Callee::Fn(_) => d.both(Spot::World),
+            // A closure, or a callback handed in.
+            Callee::Local(x) => {
+                d.outside();
+                d.stops = true;
+                if let Some(x) = self.known(x) { d.both(Spot::Behind(x, WHOLE)) }
+            },
+            Callee::Op(_) => (),
+        };
+        d.runs = true;
+        self.through_caps(cx, k.caps, d);
+        self.through_args(cx, k.args, d)
+    }
+
+    // The length of `view` is read when the view is taken.
+    pub fn measure(&mut self, cx: &Cx, view: NodeId, d: &mut Does) with Alloc, Panic {
+        let p = if let Node::Borrow(_, p) = cx.core.get(view) { p } else { view };
+        self.place(cx, p, Use::Read, d, &mut Buf::new())
+    }
+
+    // Adds to `d` all that evaluating `q` does, with what the temporaries it uses did when `temps`
+    // has them: each one's place in its statement, and its value.
+    pub fn does(
+        &mut self,
+        cx: &mut Cx,
+        q: Part,
+        temps: Option<&HashMap<Name, (usize, NodeId)>>,
+        d: &mut Does,
+    ) with Alloc, Panic {
+        let Part::Node(n) = q else { return self.does_under(cx, q, temps, d) };
+        let parts: Buf<Eval> = Buf::new();
+        self.own(cx, n, d, &mut parts);
+        for &p in &parts {
+            match p {
+                Eval::Of(r) => self.does(cx, r, temps, d),
+                Eval::Root(x) => {
+                    let Some(ts) = temps else { continue };
+                    if let Some(t) = ts.get(&x) { self.does(cx, Part::Node(t.1), temps, d) }
+                },
+            }
+        }
+    }
+
+    fn does_under(
+        &mut self,
+        cx: &mut Cx,
+        q: Part,
+        temps: Option<&HashMap<Name, (usize, NodeId)>>,
+        d: &mut Does,
+    ) with Alloc, Panic {
+        let at = under(q);
+        while let Some(r) = at.next(&cx.core) { self.does(cx, r, temps, d) }
+    }
+
+    // The number of spot `s`; what it is a part of has one too.
+    fn number(&mut self, s: Spot) -> u32 with Alloc, Panic {
+        let i = self.spots.id(s);
+        if usize::from(i) < self.holders.len() { return i };
+        self.holders.push(None);
+        self.met.push(0);
+        let holder = match s {
+            Spot::Local(x, p) if p != WHOLE => Some(Spot::Local(x, self.steps.row(p - 1).up)),
+            Spot::Behind(x, p) if p != WHOLE => Some(Spot::Behind(x, self.steps.row(p - 1).up)),
+            _ => None,
+        };
+        if let Some(h) = holder {
+            let h = self.number(h);
+            self.holders[usize::from(i)] = Some(h)
+        };
+        i
+    }
+
+    // The spot that spot `i` is a part of.
+    pub fn holder(&self, i: u32) -> Option<u32> with Panic {
+        self.holders[usize::from(i)]
+    }
+
+    // `spots`, by number, with what each reaches: what it can write, where `written`.
+    pub fn reached(&mut self, spots: &Buf<Spot>, written: Bool) -> Buf<u32> with Alloc, Panic {
+        let all: Buf<u32> = Buf::new();
+        self.asked += 1;
+        let left: Buf<Spot> = Buf::from_slice(spots);
+        while let Some(s) = left.pop() {
+            let i = self.number(s);
+            if self.met[usize::from(i)] == self.asked { continue };
+            self.met[usize::from(i)] = self.asked;
+            all.push(i);
+            let Spot::Behind(x, _) = s else { continue };
+            for l in &self.leads[usize::from(x)] { if l.written || !written { left.push(l.to) } }
+        };
+        all
+    }
+
+    // Whether a spot of `a` is one of `b` or part of one.
+    fn within(&mut self, a: &Buf<u32>, b: &Buf<u32>) -> Bool with Panic {
+        self.asked += 1;
+        for &i in b { self.met[usize::from(i)] = self.asked };
+        for &i in a {
+            let at = Some(i);
+            while let Some(i) = at {
+                if self.met[usize::from(i)] == self.asked { return true };
+                at = self.holder(i)
+            }
+        };
+        false
+    }
+
+    fn overlap(&mut self, a: &Buf<u32>, b: &Buf<u32>) -> Bool with Panic {
+        self.within(a, b) || self.within(b, a)
+    }
+
+    // Whether evaluating `a` can change what evaluating `b` yields or does, or the reverse.
+    pub fn apart(&mut self, a: &Does, b: &Does) -> Bool with Alloc, Panic {
+        let (a_wrote, b_wrote) = (self.reached(&a.writes, true), self.reached(&b.writes, true));
+        if a.stops && (b.stops || !b_wrote.is_empty()) || b.stops && !a_wrote.is_empty() {
+            return true
+        };
+        if a.leaves && b.runs || b.leaves && a.runs { return true };
+        if a_wrote.is_empty() && b_wrote.is_empty() { return false };
+        let (a_read, b_read) = (self.reached(&a.reads, false), self.reached(&b.reads, false));
+        self.overlap(&a_wrote, &b_wrote)
+            || self.overlap(&a_wrote, &b_read)
+            || self.overlap(&a_read, &b_wrote)
+    }
+}
+
+fn at_path(x: u32, behind: Bool, path: u32) -> Spot {
+    if behind { Spot::Behind(x, path) } else { Spot::Local(x, path) }
+}
+
+// Adds the spots a write of local `x`'s place at `way` touches.
+fn written_at(x: u32, way: &Way, out: &mut Buf<Spot>) with Alloc {
+    out.push(at_path(x, way.behind, way.path));
+    if !way.behind {
+        out.push(Spot::Behind(x, WHOLE))
+    } else if way.shares {
+        out.push(Spot::Shared)
+    }
+}

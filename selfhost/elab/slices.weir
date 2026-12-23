@@ -1,0 +1,333 @@
+// A slice pattern (docs/surface.md §5 "Patterns"): the view held in a local and its length in
+// another, the length tested, and in each class of lengths the elements and the ranges its arms
+// read, by the proved forms the test makes good.
+//
+// Of a `&mut` view, whose borrows in two arms may overlap, a part that only names read is borrowed
+// where each binds it, and a tested `copy` element is read by value, so no borrow outlives the arm
+// that takes it.
+use std::buf::{Buf};
+use std::slice::{sort};
+use ast::{BinOp, Mutability};
+use builtin;
+use builtin::{Arith, Op};
+use elab::control::{join};
+use elab::core::{Node, NodeId, Stmt, Written};
+use elab::cx::{Cx};
+use elab::hir::{Expr, ExprId, UnOp};
+use elab::lower::{expr};
+use elab::matching;
+use elab::matching::{Emit, Held, around, in_turn};
+use elab::name::{LEN, Name};
+use elab::pattern::{Length, OccId, ROOT, Seen, SliceTest, Step, TreeId};
+use elab::place;
+use elab::place::{is_copy};
+use elab::types::{BOOL, NEVER, Ty, TyId, U8, USIZE};
+use elab::view::{std_call};
+use refuse::{Refuse};
+use table::{put, rows};
+use token::{IntTy};
+
+struct View: forget copy {
+    // The local that holds it, or the scrutinee's own place.
+    on: ExprId,
+    ty: TyId,
+    // The local of its length.
+    len: Name,
+    elem: TyId,
+    bytes: Bool,
+    exclusive: Bool,
+}
+
+// `on` as an argument: a `&mut` view is reborrowed, but where a byte built-in reads it.
+fn arg(cx: &mut Cx, v: View, m: Mutability, builtin: Bool) -> ExprId with Alloc, Panic {
+    if !v.exclusive || v.bytes && builtin { return v.on };
+    let d = cx.hir.expr(Expr::Unary(UnOp::Deref, v.on), 0);
+    cx.hir.expr(Expr::Borrow(m, d), 0)
+}
+
+fn count(cx: &mut Cx, n: u32) -> ExprId with Alloc, Panic {
+    cx.hir.expr(Expr::Int(u64::from(n), Some(IntTy::Usize)), 0)
+}
+
+fn proved(cx: &mut Cx, o: Op, args: &[ExprId]) -> ExprId with Alloc, Panic {
+    let args = put(&mut cx.hir.expr_lists, args);
+    cx.hir.expr(Expr::Proved(o, args), 0)
+}
+
+// The length less `m`, which it is at least.
+fn from_end(cx: &mut Cx, v: View, m: u32) -> ExprId with Alloc, Panic {
+    let len = cx.hir.expr(Expr::Name(v.len), 0);
+    if m == 0 { return len };
+    let m = count(cx, m);
+    proved(cx, Op::Arith(Arith::SubProved), &[len, m])
+}
+
+pub fn emit(cx: &mut Cx, e: &mut Emit, s: SliceTest) -> NodeId with Alloc, Panic, Refuse {
+    let (n, ty, elem) = view(cx, e, s.at);
+    let Ty::Borrow(m, _, _) = cx.form_of(ty) else { Panic.panic("a view is a borrow") };
+    let exclusive = m == Mutability::Mut;
+    let elem_ty = cx.infer.shallow(&cx.types, elem);
+    let from = cx.here.stmts.len();
+    let depth = cx.open();
+    // The scrutinee's own place, where a guard cannot have written it, so that facts of the length
+    // name it.
+    let own = s.at == ROOT
+        && !e.guarded
+        && is_path(cx, e.on)
+        && !(exclusive && binds_past_guard(e, s));
+    let on = if own {
+        e.on
+    } else {
+        let name = cx.place_name();
+        hold(cx, name, n);
+        cx.hir.expr(Expr::Name(name), 0)
+    };
+    let len = cx.place_name();
+    let v = View { on, ty, len, elem, bytes: elem_ty == U8, exclusive };
+    let length = if v.bytes {
+        let a = arg(cx, v, Mutability::Shared, true);
+        proved(cx, Op::View(builtin::View::Len), &[a])
+    } else {
+        cx.hir.expr(Expr::Field(v.on, LEN), 0)
+    };
+    let n = expr(cx, length, Some(USIZE));
+    hold(cx, len, n);
+    // The class of the longest first, and the last untested when no other length is left.
+    let classes: Buf<(Option<Length>, TreeId)> = Buf::new();
+    if let Some((l, t)) = s.longer { classes.push((Some(l), t)) };
+    for &(n, t) in rows(&e.m.lengths, s.exact).iter().rev() {
+        classes.push((Some(Length::Exactly(n)), t))
+    };
+    if let Some(t) = s.rest { classes.push((None, t)) };
+    let tests: Buf<NodeId> = Buf::new();
+    let thens: Buf<NodeId> = Buf::new();
+    let ty: Option<TyId> = None;
+    for &(l, t) in &classes, i in 0.. {
+        let n = if let Some(l) = l {
+            class(cx, e, s.at, v, l, t)
+        } else {
+            matching::emit(cx, e, t)
+        };
+        ty = Some(join(cx, ty, cx.ty(n)));
+        thens.push(n);
+        if i + 1 == classes.len() { break };
+        let (op, n) = match l ?? Length::Exactly(0) {
+            Length::Exactly(n) => (BinOp::Eq, n),
+            Length::AtLeast(p, q) => (BinOp::Ge, p + q),
+        };
+        let x = cx.mk(Node::Var(len), USIZE);
+        let n = cx.mk(Node::Int(u64::from(n), None), USIZE);
+        tests.push(cx.mk(Node::Binary(op, x, n), BOOL))
+    };
+    let last = thens.pop().expect("a view has a length");
+    let n = in_turn(cx, &tests, &thens, last, ty ?? NEVER);
+    cx.close(depth);
+    around(cx, from, n)
+}
+
+// `let name = n;`.
+fn hold(cx: &mut Cx, name: Name, n: NodeId) with Alloc, Panic {
+    cx.bind_as(name, name, cx.ty(n));
+    cx.here.stmts.push(Stmt::Let(name, Written::No, n))
+}
+
+// The view at `o`, its type and its elements'.
+fn view(cx: &mut Cx, e: &Emit, o: OccId) -> (NodeId, TyId, TyId) with Alloc, Panic, Refuse {
+    let h = e.get(o);
+    let n = matching::value(cx, e, o);
+    if let Some(m) = e.lent(o) {
+        if let Ty::Slice(u) = cx.form_of(h.ty) {
+            let n = place::one_borrow(cx, m, n);
+            return (n, cx.ty(n), u)
+        }
+    };
+    if let Ty::Borrow(_, u, _) = cx.form_of(h.ty) {
+        if let Ty::Slice(u) = cx.form_of(u) { return (n, h.ty, u) }
+    };
+    cx.later("a slice pattern at a value of this type")
+}
+
+// Whether `x` is a local or a field path from one.
+fn is_path(cx: &Cx, x: ExprId) -> Bool with Panic {
+    match cx.hir.get(x) {
+        Expr::Name(_) => true,
+        Expr::Field(b, _) => is_path(cx, b),
+        _ => false,
+    }
+}
+
+// Whether a part is bound where a guard has run.
+fn binds_past_guard(e: &Emit, s: SliceTest) -> Bool with Alloc, Panic {
+    let seen: Buf<(OccId, Seen)> = Buf::new();
+    for c in rows(&e.m.lengths, s.exact) { e.m.seen(c.1, false, &mut seen) };
+    if let Some((_, t)) = s.longer { e.m.seen(t, false, &mut seen) };
+    if let Some(t) = s.rest { e.m.seen(t, false, &mut seen) };
+    for &(o, how) in &seen {
+        if how is Seen::Bind(true) && e.m.below(s.at, o).is_some() { return true }
+    };
+    false
+}
+
+// What an arm of a class makes of a part.
+struct Read: forget copy {
+    step: Step,
+    at: OccId,
+    // Something but a name reads it.
+    tested: Bool,
+    // A `&mut` element borrowed where the class is read, after the others are.
+    eager: Bool,
+    // A byte no name takes, read by value.
+    byte: Bool,
+}
+
+// The parts of `o` that `then` reads, those borrowed for writing last.
+fn reads(cx: &Cx, e: &mut Emit, o: OccId, v: View, then: TreeId) -> Buf<Read> with Alloc, Panic {
+    let seen: Buf<(OccId, Seen)> = Buf::new();
+    e.m.seen(then, false, &mut seen);
+    let steps: Buf<Step> = Buf::new();
+    for &(p, _) in &seen { if let Some(s) = e.m.below(o, p) { steps.push(s) } };
+    sort(&mut steps[..]);
+    steps.dedup();
+    let copy = is_copy(cx, v.elem);
+    let (first, last): (Buf<Read>, Buf<Read>) = (Buf::new(), Buf::new());
+    for &step in &steps {
+        let at = e.m.part(o, step);
+        let elem = step is Step::At(_) | Step::FromEnd(_);
+        let (tested, bound, inside) = (false, false, false);
+        for &(p, how) in &seen {
+            if !e.m.within(at, p) { continue };
+            match how {
+                Seen::Bind(_) => if p == at { bound = true } else { inside = true },
+                Seen::Test | Seen::Parts(_) => tested = true,
+            }
+        };
+        let eager = v.exclusive
+            && elem
+            && (inside && !(copy && through_fields(e, at, &seen)) || tested && !copy);
+        let byte = v.bytes && elem && !bound;
+        let r = Read { step, at, tested, eager: eager && !byte, byte };
+        if r.eager { last.push(r) } else { first.push(r) }
+    };
+    first.append(&mut last);
+    first
+}
+
+// Whether each name under `at` is reached from it by struct fields alone.
+fn through_fields(e: &Emit, at: OccId, seen: &[(OccId, Seen)]) -> Bool with Panic {
+    for &(p, how) in seen {
+        if how is Seen::Bind(_) | Seen::Parts(true) || !e.m.within(at, p) { continue };
+        for &(q, how) in seen {
+            if how is Seen::Bind(_) && e.m.below(p, q).is_some() { return false }
+        }
+    };
+    true
+}
+
+// A class: each part `then` reads held in a local, then `then`.
+fn class(cx: &mut Cx, e: &mut Emit, o: OccId, v: View, l: Length, then: TreeId) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let lend = if v.exclusive { Mutability::Mut } else { Mutability::Shared };
+    let from = cx.here.stmts.len();
+    let depth = cx.open();
+    let parts = reads(cx, e, o, v, then);
+    // `slice_mut` lends the whole view, so beside a segment the ranges are std's.
+    let split = v.exclusive && parts.iter().any(|r| r.step is Step::Segment(_, _));
+    let builtin = v.bytes && !split;
+    for &r in &parts {
+        let h = Held::of(v.elem, None);
+        let init = match r.step {
+            Step::At(_) | Step::FromEnd(_) => {
+                let i = match r.step {
+                    Step::FromEnd(j) => from_end(cx, v, j),
+                    Step::At(i) => count(cx, i),
+                    _ => Panic.panic("an element"),
+                };
+                if r.byte {
+                    let a = arg(cx, v, Mutability::Shared, true);
+                    h.owned = true;
+                    Some(proved(cx, Op::View(builtin::View::At), &[a, i]))
+                } else if !v.exclusive {
+                    h.lent = Some(lend);
+                    Some(std_call(cx, "index_ref__std__slice", &[v.on, i]))
+                } else if r.eager {
+                    h.lent = Some(lend);
+                    let a = arg(cx, v, lend, false);
+                    Some(std_call(cx, "index_mut__std__slice", &[a, i]))
+                } else {
+                    let a = arg(cx, v, Mutability::Shared, false);
+                    let shared = std_call(cx, "index_ref__std__slice", &[a, i]);
+                    let b = arg(cx, v, lend, false);
+                    h.lazy = Some((std_call(cx, "index_mut__std__slice", &[b, i]), shared));
+                    if r.tested {
+                        h.owned = true;
+                        Some(std_call(cx, "index__std__slice", &[a, i]))
+                    } else {
+                        h.lent = Some(lend);
+                        None
+                    }
+                }
+            },
+            Step::Segment(_, _) | Step::Rest(_, _) => {
+                let (lo, hi) = ends(cx, v, l, r.step);
+                h.owned = true;
+                h.ty = v.ty;
+                let shared = range(cx, v, Mutability::Shared, builtin, lo, hi);
+                if v.exclusive {
+                    h.lazy = Some((range(cx, v, lend, builtin, lo, hi), shared));
+                    None
+                } else {
+                    Some(shared)
+                }
+            },
+        };
+        if let Some(x) = init {
+            let n = expr(cx, x, None);
+            let name = cx.place_name();
+            hold(cx, name, n);
+            h.local = Some(name);
+            match r.step {
+                Step::Segment(_, _) | Step::Rest(_, _) => h.ty = cx.ty(n),
+                _ => (),
+            }
+        };
+        e.set(r.at, Some(h))
+    };
+    let n = matching::emit(cx, e, then);
+    for r in &parts { e.set(r.at, None) };
+    cx.close(depth);
+    around(cx, from, n)
+}
+
+// The bounds of a range, each counted from the end by the class's length where that is known.
+fn ends(cx: &mut Cx, v: View, l: Length, s: Step) -> (ExprId, ExprId) with Alloc, Panic {
+    match s {
+        Step::Rest(k, m) => (count(cx, k), back(cx, v, l, m)),
+        Step::Segment(a, b) if a < b => (count(cx, a), count(cx, b)),
+        Step::Segment(a, b) => (back(cx, v, l, a), back(cx, v, l, b)),
+        Step::At(_) | Step::FromEnd(_) => Panic.panic("an element is no range"),
+    }
+}
+
+fn back(cx: &mut Cx, v: View, l: Length, j: u32) -> ExprId with Alloc, Panic {
+    match l {
+        Length::Exactly(n) => count(cx, n - j),
+        Length::AtLeast(_, _) => from_end(cx, v, j),
+    }
+}
+
+fn range(cx: &mut Cx, v: View, m: Mutability, builtin: Bool, lo: ExprId, hi: ExprId) -> ExprId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let a = arg(cx, v, m, builtin);
+    match (builtin, m) {
+        (true, Mutability::Shared) => proved(cx, Op::View(builtin::View::Slice), &[a, lo, hi]),
+        (true, Mutability::Mut) => proved(cx, Op::View(builtin::View::SliceMut), &[a, lo, hi]),
+        (false, Mutability::Shared) => std_call(cx, "range__std__slice", &[a, lo, hi]),
+        (false, Mutability::Mut) => std_call(cx, "range_mut__std__slice", &[a, lo, hi]),
+    }
+}

@@ -1,0 +1,696 @@
+// Blocks and expressions from the lossless tree (elab::hir), the forms that are other forms folded
+// into them: `with H;` holds the rest of its block, `if let` and `let … else` are `match`es, a
+// chain of comparisons is their `&&`, a parenthesised expression is what it holds.
+//
+// What a form holds is built in the order the names it makes are counted in (`__cmpN`, `len__k`),
+// which is not always the order written.
+use std::buf::{Buf};
+use ast::{Mutability};
+use elab::build_chain::{chain, hoisted, is_chain, membership};
+use elab::build_pattern::{binder, literal, named, pattern, piece};
+use elab::build_ty::{At, lanes, lift_len, limiting, mutability, opt_ty, path, regions, row, targs};
+use elab::build_ty::{ty};
+use elab::cx::{Cx};
+use elab::hir::{Arm, BinOp, Block, Call, Cap, Closure, Count, Domain, Expr, ExprId, FieldLoop, For};
+use elab::hir::{Form, Guard, Index, Init, Input, Lockstep, Match, Method, Moved, New, NewExpr, Par};
+use elab::hir::{Pat, PatId, Piece, RangeExpr, Stmt, StructLit, Type, TypeId, UnOp, With};
+use elab::name::{Fresh, Name, NONE};
+use refuse::{Refuse};
+use surface::token::{Sym, Tok};
+use surface::tree::{Id, Kind};
+use surface::word::{Word};
+use table::{Span, put, rows};
+
+// A `with …;` met in a block, and how many of the block's statements come before it.
+struct Opened: forget copy {
+    head: Id,
+    at: usize,
+}
+
+pub fn block(cx: &mut Cx, a: &At, i: Id) -> Block with Alloc, Panic, Refuse {
+    let stmts: Buf<Stmt> = Buf::new();
+    let opened: Buf<Opened> = Buf::new();
+    let tail = None;
+    for c in a.tree.nodes(i) {
+        match a.tree.kind(c) {
+            Some(Kind::StmtLet) => stmts.push(let_stmt(cx, a, c)),
+            Some(Kind::StmtWith) => opened.push(Opened { head: c, at: stmts.len() }),
+            Some(Kind::StmtExpr) => {
+                let e = operand(cx, a, c, 0);
+                stmts.push(Stmt::Expr(e))
+            },
+            _ => tail = Some(expr(cx, a, c)),
+        }
+    };
+    // From the last `with` out: each takes what follows it as its body.
+    while let Some(o) = opened.pop() {
+        let body = Block { stmts: put(&mut cx.hir.stmts, &stmts[o.at..]), tail };
+        stmts.truncate(o.at);
+        let e = with_head(cx, a, o.head, body);
+        tail = Some(cx.hir.expr(e, a.tree.lo(o.head)))
+    };
+    Block { stmts: put(&mut cx.hir.stmts, &stmts), tail }
+}
+
+fn let_stmt(cx: &mut Cx, a: &At, i: Id) -> Stmt with Alloc, Panic, Refuse {
+    let t = a.tree;
+    let of = opt_ty(cx, a, i);
+    let p = if let Some(p) = t.child(i, Kind::Pattern) { Some(pattern(cx, a, p)) } else { None };
+    let otherwise = if let Some(b) = t.child(i, Kind::Block) {
+        Some(block(cx, a, b))
+    } else {
+        None
+    };
+    let init = None;
+    for c in t.nodes(i) {
+        match t.kind(c) {
+            Some(Kind::Ty | Kind::Pattern | Kind::Block) => (),
+            _ => init = Some(expr(cx, a, c)),
+        }
+    };
+    let init = init ?? cx.hir.expr(Expr::Uninit, t.lo(i));
+    if let Some(p) = p { return Stmt::LetPat(p, of, init, otherwise) };
+    let name = a.first(cx, i);
+    if otherwise.is_none() { return Stmt::Let(name, of, init) };
+    let p = named(cx, name);
+    Stmt::LetPat(p, of, init, otherwise)
+}
+
+// The `n`th child of `i` that is a node, an expression.
+fn operand(cx: &mut Cx, a: &At, i: Id, n: usize) -> ExprId with Alloc, Panic, Refuse {
+    let c = a.tree.nodes(i).nth(n).expect("the form has the operand");
+    expr(cx, a, c)
+}
+
+fn optional(cx: &mut Cx, a: &At, i: Id) -> Option<ExprId> with Alloc, Panic, Refuse {
+    for c in a.tree.nodes(i) { return Some(expr(cx, a, c)) };
+    None
+}
+
+fn args(cx: &mut Cx, a: &At, i: Id) -> Span<ExprId> with Alloc, Panic, Refuse {
+    let Some(l) = a.tree.child(i, Kind::Args) else { return Span::none() };
+    list(cx, a, l)
+}
+
+fn list(cx: &mut Cx, a: &At, i: Id) -> Span<ExprId> with Alloc, Panic, Refuse {
+    let out: Buf<ExprId> = Buf::new();
+    for c in a.tree.nodes(i) { out.push(expr(cx, a, c)) };
+    put(&mut cx.hir.expr_lists, &out)
+}
+
+fn inits(cx: &mut Cx, a: &At, i: Id) -> Span<Init> with Alloc, Panic, Refuse {
+    let out: Buf<Init> = Buf::new();
+    for c in a.tree.nodes(i) {
+        if !a.tree.is(c, Kind::FieldInit) { continue };
+        let name = a.first(cx, c);
+        // A name alone is the local's value.
+        let value = optional(cx, a, c) ?? cx.hir.expr(Expr::Name(name), a.tree.lo(c));
+        out.push(Init { name, value })
+    };
+    put(&mut cx.hir.inits, &out)
+}
+
+fn caps(cx: &mut Cx, a: &At, i: Id) -> Option<Span<Cap>> with Alloc, Panic {
+    let l = a.tree.child(i, Kind::CapArgs)?;
+    let out: Buf<Cap> = Buf::new();
+    for c in a.tree.nodes(l) { out.push(cap(cx, a, c)) };
+    Some(put(&mut cx.hir.caps, &out))
+}
+
+fn cap(cx: &mut Cx, a: &At, i: Id) -> Cap with Alloc, Panic {
+    let n = a.first(cx, i);
+    if a.has(i, Word::Alloc) {
+        Cap::Region(n, false)
+    } else if a.has(i, Word::Free) {
+        Cap::Region(n, true)
+    } else {
+        Cap::Name(n)
+    }
+}
+
+// `with …` whose body is the rest of its block, or its own.
+fn with_head(cx: &mut Cx, a: &At, i: Id, body: Block) -> Expr with Alloc, Panic, Refuse {
+    let names = a.idents(cx, i);
+    let bound = a.symbol(i, Sym::Assign);
+    let binder = if bound { Some(names[0]) } else { None };
+    let target = cx.hir.path(&names[(if bound { 1 } else { 0 })..]);
+    let targs = targs(cx, a, i);
+    let caps = caps(cx, a, i);
+    let args = if a.tree.child(i, Kind::Args).is_some() { Some(args(cx, a, i)) } else { None };
+    Expr::With(With { binder, target, targs, caps, args, body })
+}
+
+// The expression at node `i`.
+pub fn expr(cx: &mut Cx, a: &At, i: Id) -> ExprId with Alloc, Panic, Refuse {
+    let t = a.tree;
+    let k = t.kind(i).expect("an expression is a node");
+    let e = match k {
+        Kind::ExprParen => return operand(cx, a, i, 0),
+        Kind::ExprUnit => Expr::Unit,
+        Kind::ExprLit => literal(cx, a, a.opening(i)),
+        Kind::ExprInterp => interpolated(cx, a, i),
+        Kind::ExprName => Expr::Name(a.first(cx, i)),
+        Kind::ExprPath => Expr::Path(path(cx, a, i)),
+        Kind::ExprTuple => Expr::Tuple(list(cx, a, i)),
+        Kind::ExprCall => call(cx, a, i),
+        Kind::ExprMethodCall => {
+            let recv = operand(cx, a, i, 0);
+            let name = a.first(cx, i);
+            let targs = targs(cx, a, i);
+            let args = args(cx, a, i);
+            Expr::Method(Method { recv, name, targs, args })
+        },
+        Kind::ExprField => {
+            let base = operand(cx, a, i, 0);
+            field(cx, a, i, base)
+        },
+        Kind::ExprStructLit => {
+            let p = path(cx, a, i);
+            let targs = targs(cx, a, i);
+            let fields = inits(cx, a, i);
+            Expr::Struct(StructLit { path: p, targs, fields })
+        },
+        Kind::ExprNew => {
+            let c = if let Some(c) = t.child(i, Kind::CapArg) { Some(cap(cx, a, c)) } else { None };
+            let p = path(cx, a, i);
+            let targs = targs(cx, a, i);
+            let init = if t.child(i, Kind::Args).is_some() {
+                New::Args(args(cx, a, i))
+            } else if a.symbol(i, Sym::LBrace) {
+                New::Fields(inits(cx, a, i))
+            } else {
+                New::Bare
+            };
+            Expr::New(NewExpr { cap: c, path: p, targs, init })
+        },
+        Kind::ExprUnary => {
+            let op = if a.symbol(i, Sym::Minus) {
+                UnOp::Neg
+            } else if a.symbol(i, Sym::Bang) {
+                UnOp::Not
+            } else {
+                UnOp::Deref
+            };
+            Expr::Unary(op, operand(cx, a, i, 0))
+        },
+        Kind::ExprBorrow => {
+            // `&out e` hands on an exclusive borrow.
+            let m = if a.has(i, Word::Out) { Mutability::Mut } else { mutability(a, i) };
+            Expr::Borrow(m, operand(cx, a, i, 0))
+        },
+        Kind::ExprBinary => {
+            if is_chain(a, i) { return chain(cx, a, i) };
+            let l = operand(cx, a, i, 0);
+            let r = operand(cx, a, i, 1);
+            Expr::Binary(operator(a, i), l, r)
+        },
+        Kind::ExprIn => return membership(cx, a, i),
+        Kind::ExprAssign => {
+            let p = operand(cx, a, i, 0);
+            let v = operand(cx, a, i, 1);
+            Expr::Assign(assignment(a, i), p, v)
+        },
+        Kind::ExprRange => {
+            let lo = operand(cx, a, i, 0);
+            let hi = operand(cx, a, i, 1);
+            Expr::Range(RangeExpr { lo, hi, inclusive: a.symbol(i, Sym::DotDotEq) })
+        },
+        Kind::ExprTry => Expr::Try(operand(cx, a, i, 0)),
+        Kind::ExprCoalesce => {
+            let l = operand(cx, a, i, 0);
+            let r = operand(cx, a, i, 1);
+            Expr::Coalesce(l, r)
+        },
+        Kind::ExprIndex => {
+            let base = operand(cx, a, i, 0);
+            let at = index(cx, a, a.part(i, Kind::IndexArg));
+            Expr::Index(base, at)
+        },
+        Kind::ExprArray => {
+            let x = operand(cx, a, i, 0);
+            let n = operand(cx, a, i, 1);
+            let n = match cx.hir.get(n) {
+                Expr::Int(_, _) | Expr::Name(_) | Expr::Path(_) => n,
+                _ => lift_len(cx, n),
+            };
+            Expr::Repeat(x, n)
+        },
+        Kind::ExprIs => test(cx, a, i),
+        Kind::ExprArrayList => Expr::Array(list(cx, a, i)),
+        Kind::ExprIf => branch(cx, a, i),
+        Kind::ExprMatch => {
+            let on = operand(cx, a, i, 0);
+            let borrow = lent(a, i);
+            let out: Buf<Arm> = Buf::new();
+            for c in t.nodes(i) { if t.is(c, Kind::Arm) { out.push(arm(cx, a, c)) } };
+            let arms = put(&mut cx.hir.arms, &out);
+            Expr::Match(Match { borrow, on, arms, form: Form::Match })
+        },
+        Kind::ExprLoop => {
+            let label = a.label(cx, i);
+            Expr::Loop(label, body(cx, a, i))
+        },
+        Kind::ExprWhile => {
+            let label = a.label(cx, i);
+            let b = body(cx, a, i);
+            if let Some(l) = t.child(i, Kind::LetCond) {
+                let then = cx.hir.expr(Expr::Block(b), t.lo(i));
+                let out = cx.hir.expr(Expr::Break(None, None), t.lo(i));
+                Expr::WhileLet(label, let_match(cx, a, l, then, out))
+            } else {
+                Expr::While(label, operand(cx, a, i, 0), b)
+            }
+        },
+        Kind::ExprFor => if a.symbol(i, Sym::Comma) { lockstep(cx, a, i) } else { for_(cx, a, i) },
+        Kind::ExprFieldLoop => {
+            let var = a.first(cx, i);
+            let domain = domain(cx, a, a.part(i, Kind::FieldDomain));
+            Expr::FieldLoop(FieldLoop { var, domain, body: body(cx, a, i) })
+        },
+        Kind::ExprReflectField => {
+            let x = operand(cx, a, i, 0);
+            Expr::ReflectField(x, a.first(cx, i))
+        },
+        Kind::ExprReflectLit => reflected(cx, a, i),
+        Kind::ExprReflectMatch => {
+            let on = operand(cx, a, i, 0);
+            let borrow = lent(a, i);
+            Expr::ReflectMatch(borrow, on, arm(cx, a, a.part(i, Kind::Arm)))
+        },
+        Kind::ExprBlock => Expr::Block(body(cx, a, i)),
+        Kind::ExprWrapping => Expr::Wrapping(body(cx, a, i)),
+        Kind::ExprShield => Expr::Shield(body(cx, a, i)),
+        Kind::ExprWithin => {
+            let l = limiting(cx, a, i).expect("a `within` has a limit");
+            Expr::Within(l, body(cx, a, i))
+        },
+        Kind::ExprUnsafe => Expr::Unsafe(body(cx, a, i)),
+        Kind::ExprWith => {
+            let b = body(cx, a, i);
+            with_head(cx, a, i, b)
+        },
+        Kind::ExprClosure => closure(cx, a, i),
+        Kind::ExprDyn => Expr::Dyn(mutability(a, i), operand(cx, a, i, 0)),
+        Kind::ExprOnAbort => {
+            let g = guard(cx, a, a.part(i, Kind::Guard));
+            Expr::OnAbort(operand(cx, a, i, 0), g)
+        },
+        Kind::ExprDestroy => {
+            let caps = caps(cx, a, i);
+            Expr::Destroy(caps, a.first(cx, i))
+        },
+        Kind::ExprForget => Expr::Forget(a.first(cx, i)),
+        Kind::ExprDiscard => Expr::Discard(a.first(cx, i)),
+        Kind::ExprResume => {
+            let k = a.first(cx, i);
+            Expr::Resume(k, operand(cx, a, i, 0))
+        },
+        Kind::ExprCancel => Expr::Cancel(a.first(cx, i)),
+        Kind::ExprPar => {
+            let names = a.idents(cx, i);
+            let b = body(cx, a, i);
+            Expr::Par(Par { cap: names[0], var: names[1], n: operand(cx, a, i, 0), body: b })
+        },
+        Kind::ExprReturn => Expr::Return(optional(cx, a, i)),
+        Kind::ExprBreak => {
+            let l = a.label(cx, i);
+            Expr::Break(l, optional(cx, a, i))
+        },
+        Kind::ExprContinue => Expr::Continue(a.label(cx, i)),
+        _ => cx.later("a hole"),
+    };
+    cx.hir.expr(e, t.lo(i))
+}
+
+fn body(cx: &mut Cx, a: &At, i: Id) -> Block with Alloc, Panic, Refuse {
+    block(cx, a, a.part(i, Kind::Block))
+}
+
+// A call; `Simd::<T, N>::op(…)` has the vector type as its one type argument.
+fn call(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {
+    let callee = operand(cx, a, i, 0);
+    let targs = targs(cx, a, i);
+    for c in a.tree.nodes(i) {
+        if !a.tree.is(c, Kind::ExprPath) || a.tree.child(c, Kind::TArgs).is_none() { break };
+        let w = a.tree.tok(a.opening(c)).expect("a path has a token").word();
+        let l = lanes(cx, a, c, w);
+        let of = cx.hir.ty(Type::Lanes(l));
+        targs = Some(put(&mut cx.hir.type_lists, &[of]));
+        break
+    };
+    let caps = caps(cx, a, i);
+    let args = args(cx, a, i);
+    Expr::Call(Call { callee, targs, caps, args })
+}
+
+// `x.f`, `x.0`, or `x.0.1`, whose two numbers are one token.
+fn field(cx: &mut Cx, a: &At, i: Id, base: ExprId) -> Expr with Alloc, Panic {
+    for x in a.tree.tokens(i) {
+        let two = match a.tree.tok(x) {
+            Some(Tok::Int(_)) => false,
+            Some(Tok::Float(_)) => true,
+            _ => continue,
+        };
+        let text = a.tree.text(a.src, x);
+        let dot = if two { text.find(b".").expect("two numbers have a dot") } else { text.len() };
+        let first = Expr::Field(base, numbered(cx, &text[..dot]));
+        if !two { return first };
+        let inner = cx.hir.expr(first, a.tree.lo(i));
+        return Expr::Field(inner, numbered(cx, &text[dot + 1..]))
+    };
+    Expr::Field(base, a.first(cx, i))
+}
+
+// The field written as the digits `n`.
+fn numbered(cx: &mut Cx, n: &[u8]) -> Name with Alloc, Panic {
+    let t: Buf<u8> = Buf::from_slice(b"_");
+    t.extend_from_slice(n);
+    cx.names.of(&t)
+}
+
+// `f"…"`: its texts but the empty ones, and its holes.
+fn interpolated(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {
+    let out: Buf<Piece> = Buf::new();
+    for c in a.tree.parts(i) {
+        match a.tree.tok(c) {
+            None => {
+                let e = expr(cx, a, c);
+                out.push(Piece::Hole(e, None))
+            },
+            Some(Tok::Interp(p)) => {
+                let text = piece(cx, a, c, p);
+                if text != NONE { out.push(Piece::Text(text)) }
+            },
+            Some(Tok::FmtSpec) => {
+                let text = a.tree.text(a.src, c);
+                let Some(Piece::Hole(e, _)) = out.pop() else {
+                    Panic.panic("a format specification follows its hole")
+                };
+                // `{e:}` is `{e}`.
+                let spec = if text.len() == 1 { None } else { Some(cx.names.of(&text[1..])) };
+                out.push(Piece::Hole(e, spec))
+            },
+            _ => (),
+        }
+    };
+    Expr::Interp(put(&mut cx.hir.pieces, &out))
+}
+
+fn guard(cx: &mut Cx, a: &At, i: Id) -> Guard with Alloc, Panic, Refuse {
+    if let Some(b) = a.tree.child(i, Kind::Block) { return Guard::Block(block(cx, a, b)) };
+    Guard::Canonical(a.first(cx, i))
+}
+
+fn closure(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {
+    let t = a.tree;
+    let regions = regions(cx, a, i);
+    let out: Buf<(PatId, Option<TypeId>)> = Buf::new();
+    // A parameter that is a pattern is a name, `__argN`, whose `let` the body starts with.
+    let opened: Buf<Stmt> = Buf::new();
+    // Its last child.
+    let does = i;
+    for c in t.nodes(i) {
+        does = c;
+        if !t.is(c, Kind::Param) { continue };
+        let of = opt_ty(cx, a, c);
+        let name = if let Some(p) = t.child(c, Kind::Pattern) {
+            let k = u32::try_from(out.len()).expect("few parameters");
+            let name = cx.names.fresh(Fresh::Argument, k);
+            let p = pattern(cx, a, p);
+            let init = cx.hir.expr(Expr::Name(name), t.lo(c));
+            opened.push(Stmt::LetPat(p, None, init, None));
+            name
+        } else {
+            a.first(cx, c)
+        };
+        out.push((binder(cx, name), of))
+    };
+    let params = put(&mut cx.hir.binders, &out);
+    let ret = opt_ty(cx, a, i);
+    let row = if t.child(i, Kind::Row).is_some() { Some(row(cx, a, i)) } else { None };
+    let moves: Buf<Moved> = Buf::new();
+    if let Some(l) = t.child(i, Kind::MoveList) {
+        for m in t.nodes(l) {
+            let name = a.first(cx, m);
+            let guard = if let Some(g) = t.child(m, Kind::Guard) {
+                Some(guard(cx, a, g))
+            } else {
+                None
+            };
+            moves.push(Moved { name, guard })
+        }
+    };
+    let moves = put(&mut cx.hir.moves, &moves);
+    let body = expr(cx, a, does);
+    if !opened.is_empty() {
+        let b = Block { stmts: put(&mut cx.hir.stmts, &opened), tail: Some(body) };
+        body = cx.hir.expr(Expr::Block(b), t.lo(does))
+    };
+    Expr::Closure(Closure { regions, params, ret, row, moves, body })
+}
+
+fn domain(cx: &mut Cx, a: &At, i: Id) -> Domain with Alloc, Panic, Refuse {
+    let Some(l) = a.tree.child(i, Kind::TArgs) else { return Domain::Of(a.first(cx, i)) };
+    let of = ty(cx, a, a.part(l, Kind::Ty));
+    if a.has(i, Word::Variants) { Domain::Variants(of) } else { Domain::Fields(of) }
+}
+
+// `T { [f]: e }`, `[v] { [f]: e }`, or either without fields.
+fn reflected(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {
+    let names = a.idents(cx, i);
+    let init = None;
+    for c in a.tree.nodes(i) {
+        if a.tree.is(c, Kind::TArgs) { continue };
+        let name = names.pop().expect("a reflected field has a binder");
+        init = Some(Init { name, value: expr(cx, a, c) })
+    };
+    let of = if let Some(Tok::Sym(_)) = a.tree.tok(a.opening(i)) {
+        Domain::Of(names[0])
+    } else {
+        let args = targs(cx, a, i) ?? Span::none();
+        let p = cx.hir.path(&names);
+        Domain::Fields(cx.hir.ty(Type::Path(p, args, None)))
+    };
+    Expr::ReflectLit(of, init)
+}
+
+fn index(cx: &mut Cx, a: &At, i: Id) -> Index with Alloc, Panic, Refuse {
+    if !a.symbol(i, Sym::DotDot) { return Index::At(operand(cx, a, i, 0)) };
+    let (lo, hi) = (None, None);
+    let past = false;
+    for c in a.tree.parts(i) {
+        match a.tree.tok(c) {
+            Some(Tok::Sym(Sym::DotDot)) => past = true,
+            Some(_) => (),
+            None => {
+                let e = Some(expr(cx, a, c));
+                if past { hi = e } else { lo = e }
+            },
+        }
+    };
+    Index::Range(lo, hi)
+}
+
+// The operator of binary expression `i`.
+pub fn operator(a: &At, i: Id) -> BinOp with Panic {
+    let first = None;
+    let twice = false;
+    for t in a.tree.tokens(i) {
+        if first.is_none() { first = a.tree.tok(t) } else { twice = true }
+    };
+    let Some(Tok::Sym(s)) = first else { Panic.panic("an operator is a symbol") };
+    match s {
+        Sym::Plus => BinOp::Add,
+        Sym::Minus => BinOp::Sub,
+        Sym::Star => BinOp::Mul,
+        Sym::Slash => BinOp::Div,
+        Sym::Percent => BinOp::Rem,
+        Sym::WrapAdd => BinOp::WrapAdd,
+        Sym::WrapSub => BinOp::WrapSub,
+        Sym::WrapMul => BinOp::WrapMul,
+        Sym::SatAdd => BinOp::SatAdd,
+        Sym::SatSub => BinOp::SatSub,
+        Sym::SatMul => BinOp::SatMul,
+        Sym::Amp => BinOp::BitAnd,
+        Sym::Pipe => BinOp::BitOr,
+        Sym::Caret => BinOp::BitXor,
+        Sym::Lt => if twice { BinOp::Shl } else { BinOp::Lt },
+        Sym::Gt => if twice { BinOp::Shr } else { BinOp::Gt },
+        Sym::Le => BinOp::Le,
+        Sym::Ge => BinOp::Ge,
+        Sym::EqEq => BinOp::Eq,
+        Sym::Ne => BinOp::Ne,
+        Sym::AndAnd => BinOp::And,
+        _ => BinOp::Or,
+    }
+}
+
+fn assignment(a: &At, i: Id) -> Option<BinOp> with Panic {
+    let first = None;
+    for t in a.tree.tokens(i) { if first.is_none() { first = a.tree.tok(t) } };
+    let Some(Tok::Sym(s)) = first else { Panic.panic("an assignment is a symbol") };
+    Some(match s {
+        Sym::Assign => return None,
+        Sym::PlusEq => BinOp::Add,
+        Sym::MinusEq => BinOp::Sub,
+        Sym::StarEq => BinOp::Mul,
+        Sym::SlashEq => BinOp::Div,
+        Sym::PercentEq => BinOp::Rem,
+        Sym::WrapAddEq => BinOp::WrapAdd,
+        Sym::WrapSubEq => BinOp::WrapSub,
+        Sym::WrapMulEq => BinOp::WrapMul,
+        Sym::SatAddEq => BinOp::SatAdd,
+        Sym::SatSubEq => BinOp::SatSub,
+        Sym::SatMulEq => BinOp::SatMul,
+        Sym::AmpEq => BinOp::BitAnd,
+        Sym::PipeEq => BinOp::BitOr,
+        Sym::CaretEq => BinOp::BitXor,
+        Sym::Lt => BinOp::Shl,
+        _ => BinOp::Shr,
+    })
+}
+
+// A `for` over one source: `for i in lo..hi`, or `for p in e`.
+fn for_(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {
+    let label = a.label(cx, i);
+    let inclusive = a.symbol(i, Sym::DotDotEq);
+    let ends: Buf<ExprId> = Buf::new();
+    for c in a.tree.nodes(i) {
+        if !a.tree.is(c, Kind::Pattern) && !a.tree.is(c, Kind::Block) { ends.push(expr(cx, a, c)) }
+    };
+    let b = body(cx, a, i);
+    let p = if let Some(p) = a.tree.child(i, Kind::Pattern) {
+        Some(pattern(cx, a, p))
+    } else {
+        None
+    };
+    if !inclusive && !a.symbol(i, Sym::DotDot) {
+        let p = if let Some(p) = p {
+            p
+        } else {
+            let name = a.first(cx, i);
+            binder(cx, name)
+        };
+        return Expr::For(For { label, pattern: p, source: ends[0], body: b })
+    };
+    let var = if let Some(p) = p {
+        // The counter, which the body's first statement matches.
+        let var = cx.names.of(b"__for");
+        let value = cx.hir.expr(Expr::Name(var), a.tree.lo(i));
+        let stmts: Buf<Stmt> = Buf::new();
+        stmts.push(Stmt::LetPat(p, None, value, None));
+        stmts.extend_from_slice(rows(&cx.hir.stmts, b.stmts));
+        b.stmts = put(&mut cx.hir.stmts, &stmts);
+        var
+    } else {
+        a.first(cx, i)
+    };
+    Expr::Count(Count { label, var, lo: ends[0], hi: ends[1], inclusive, body: b })
+}
+
+// `for p in e, i in lo.. { … }`.
+fn lockstep(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {
+    let label = a.label(cx, i);
+    let inputs: Buf<Input> = Buf::new();
+    let binds: Option<PatId> = None;
+    for c in a.tree.parts(i) {
+        match a.tree.tok(c) {
+            Some(Tok::Ident(_)) => {
+                let n = a.name(cx, c);
+                binds = Some(cx.hir.pat(Pat::Bind(n)))
+            },
+            Some(Tok::Sym(Sym::DotDot | Sym::DotDotEq)) => {
+                let last = inputs.last_mut().expect("a counter has its start");
+                last.counts = true
+            },
+            Some(_) => (),
+            None if a.tree.is(c, Kind::Pattern) => binds = Some(pattern(cx, a, c)),
+            None if a.tree.is(c, Kind::Block) => (),
+            None => {
+                let source = expr(cx, a, c);
+                let p = binds.expect("a lockstep counter has no end");
+                binds = None;
+                inputs.push(Input { pattern: p, source, counts: false })
+            },
+        }
+    };
+    let inputs = put(&mut cx.hir.inputs, &inputs);
+    Expr::Lockstep(Lockstep { label, inputs, body: body(cx, a, i) })
+}
+
+fn branch(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {
+    // The condition, the branch, and the `else`: a block or another `if`.
+    let parts: Buf<Id> = Buf::new();
+    for c in a.tree.nodes(i) { parts.push(c) };
+    let at = a.tree.lo(i);
+    let then = block(cx, a, parts[1]);
+    let other = if 2 < parts.len() { Some(expr(cx, a, parts[2])) } else { None };
+    if a.tree.is(parts[0], Kind::LetCond) {
+        let then = cx.hir.expr(Expr::Block(then), a.tree.lo(parts[1]));
+        let other = other ?? cx.hir.expr(Expr::Unit, at);
+        let m = let_match(cx, a, parts[0], then, other);
+        return cx.hir.get(m)
+    };
+    let c = expr(cx, a, parts[0]);
+    let (stmts, c) = hoisted(cx, c);
+    let e = Expr::If(c, then, other);
+    if stmts.len == 0 { return e };
+    Expr::Block(Block { stmts, tail: Some(cx.hir.expr(e, at)) })
+}
+
+// `let p = s` as a condition: `match s { p => then, _ => otherwise }`.
+fn let_match(cx: &mut Cx, a: &At, i: Id, then: ExprId, otherwise: ExprId) -> ExprId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let on = operand(cx, a, i, 1);
+    let borrow = lent(a, i);
+    let p = pattern(cx, a, a.part(i, Kind::Pattern));
+    let m = either(cx, p, then, otherwise);
+    cx.hir.expr(Expr::Match(Match { borrow, on, arms: m, form: Form::IfLet }), a.tree.lo(i))
+}
+
+// `e is p`: `match e { p => true, _ => false }`, a written borrow being the match's.
+fn test(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {
+    let on = operand(cx, a, i, 0);
+    let p = pattern(cx, a, a.part(i, Kind::Pattern));
+    let borrow = None;
+    if let Expr::Borrow(m, of) = cx.hir.get(on) {
+        borrow = Some(m);
+        on = of
+    };
+    let at = a.tree.lo(i);
+    let (yes, no) = (cx.hir.expr(Expr::Bool(true), at), cx.hir.expr(Expr::Bool(false), at));
+    let arms = either(cx, p, yes, no);
+    Expr::Match(Match { borrow, on, arms, form: Form::Is })
+}
+
+// `p => then, _ => otherwise`.
+fn either(cx: &mut Cx, p: PatId, then: ExprId, otherwise: ExprId) -> Span<Arm> with Alloc, Panic {
+    let wild = cx.hir.pat(Pat::Wild);
+    put(
+        &mut cx.hir.arms,
+        &[
+            Arm { pattern: p, guard: None, body: then },
+            Arm { pattern: wild, guard: None, body: otherwise },
+        ],
+    )
+}
+
+// How form `i` borrows what it matches, when it does.
+fn lent(a: &At, i: Id) -> Option<Mutability> with Panic {
+    if a.symbol(i, Sym::Amp) { Some(mutability(a, i)) } else { None }
+}
+
+// An arm: its pattern, its guard and its body, which is its last child.
+fn arm(cx: &mut Cx, a: &At, i: Id) -> Arm with Alloc, Panic, Refuse {
+    let p = pattern(cx, a, a.part(i, Kind::Pattern));
+    let guard = None;
+    let does = i;
+    for c in a.tree.nodes(i) {
+        does = c;
+        if a.tree.is(c, Kind::ArmGuard) { guard = Some(operand(cx, a, c, 0)) }
+    };
+    Arm { pattern: p, guard, body: expr(cx, a, does) }
+}

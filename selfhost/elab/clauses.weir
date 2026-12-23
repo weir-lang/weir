@@ -1,0 +1,197 @@
+// The bodies items have beside a function's (docs/surface.md §6, §9): a handler's clauses and
+// `finally`, an `impl`'s methods as its handler's clauses, a struct's `drop`. Each settles as a
+// function's body does (elab::reach); a variable of one item is one across its bodies, so that a
+// handler's clauses agree on its answer.
+use std::buf::{Buf};
+use ast::{Kind};
+use elab::cap;
+use elab::core::{HandlerId};
+use elab::cx::{Cx};
+use elab::hir;
+use elab::hir::{FnRow};
+use elab::lower::{body};
+use elab::name::{Name, SELF, SELF_PARAM, WILD};
+use elab::place::{bind_types};
+use elab::prog::{Answer, Handler, HandlerText, Sort};
+use elab::reach::{Reached, finish};
+use elab::rowtab::{again_impl};
+use elab::types::{Binds, DataId, NEVER, Region, Ty, TyId, UNIT};
+use refuse::{Refuse};
+use table::{Span, rows};
+
+// A clause as written.
+struct Text: forget copy {
+    params: Span<hir::Param>,
+    body: hir::Block,
+    cont: Option<Name>,
+    // An `impl`'s method with a receiver, the first of the clause's parameters.
+    recv: Bool,
+}
+
+// Lowers the clauses of `h`. A handler whose answer is not written is typed by them:
+// `Answer::Open` becomes `Inferred`.
+pub fn handler(cx: &mut Cx, r: &mut Reached, h: HandlerId) with Alloc, Panic, Refuse {
+    let row = cx.prog.handler(h);
+    cx.here.handler = Some(h);
+    cx.here.tparams = row.tparams;
+    cx.here.self_ty = row.self_ty;
+    let finally = match row.from {
+        HandlerText::Handler(i) => {
+            let t = cx.hir.handlers[usize::from(i)];
+            cx.here.text = t.tparams;
+            cx.here.answer = Some(match row.answer {
+                Answer::Declared(t) | Answer::Inferred(t) => t,
+                Answer::Open => cx.fresh_ty(),
+            });
+            t.finally
+        },
+        HandlerText::Impl(i) => {
+            let t = cx.hir.impls[usize::from(i)];
+            cx.here.text = t.tparams;
+            cx.here.types = t.types;
+            None
+        },
+        HandlerText::None => return,
+    };
+    again_impl(cx, h);
+    for i in 0..cx.types.caps.get(row.caps).len() { cx.bind_cap(cx.types.caps.get(row.caps)[i]) };
+    match row.from {
+        HandlerText::Handler(i) => cx.names_row(cx.hir.handlers[usize::from(i)].row),
+        HandlerText::Impl(i) => {
+            for m in 0..cx.hir.impls[usize::from(i)].methods.count() {
+                cx.names_row(rows(&cx.hir.fns, cx.hir.impls[usize::from(i)].methods)[m].row)
+            }
+        },
+        HandlerText::None => (),
+    };
+    let b = Binds::new();
+    let args = cap::filled(cx, row.effect, row.args);
+    bind_types(cx, &mut b, cx.prog.effect(row.effect).tparams, args);
+    for k in 0..row.clauses.len { clause(cx, r, row, k, &b) };
+    if let Some((x, f)) = finally {
+        let from = cx.core.mark();
+        let d = cx.open();
+        // Told from a capability of the row, which its body may still take by effect.
+        let core = x;
+        for i in 0..cx.types.caps.get(row.caps).len() {
+            let n = cx.types.caps.get(row.caps)[i].name;
+            if core == Some(n) { core = Some(cx.names.suffixed(n, "_")) }
+        };
+        if let (Some(c), Some(x)) = (core, x) {
+            cx.bind_handler(c, x, row.effect, args, None);
+            cx.names_cap(x)
+        };
+        let out = body(cx, f, UNIT);
+        cx.close(d);
+        finish(cx, r, from);
+        cx.prog.handlers[usize::from(h.0)].finally = Some((core, out))
+    };
+    if let (Answer::Open, Some(t)) = (row.answer, cx.here.answer) {
+        let t = cx.infer.settle(&mut cx.types, t);
+        match cx.types.get(t) {
+            Ty::Never | Ty::Var(_) => (),
+            _ => cx.prog.handlers[usize::from(h.0)].answer = Answer::Inferred(t),
+        }
+    }
+}
+
+fn text(cx: &Cx, h: Handler, k: u32) -> Text with Panic {
+    match h.from {
+        HandlerText::Handler(i) => {
+            let c = cx.hir.clauses[usize::from(cx.hir.handlers[usize::from(i)].clauses.at + k)];
+            Text { params: c.params, body: c.body, cont: c.cont, recv: false }
+        },
+        HandlerText::Impl(i) => {
+            let m = cx.hir.fn_row(FnRow(cx.hir.impls[usize::from(i)].methods.at + k));
+            let body = m.body.expect("an `impl`'s method has a body");
+            Text { params: m.params, body, cont: None, recv: m.recv.is_some() }
+        },
+        HandlerText::None => Panic.panic("a handler with clauses to lower has its text"),
+    }
+}
+
+// Clause `k` of `h`, whose effect's parameters `b` gives.
+fn clause(cx: &mut Cx, r: &mut Reached, h: Handler, k: u32, b: &Binds) with Alloc, Panic, Refuse {
+    let from = cx.core.mark();
+    let at = usize::from(h.clauses.at + k);
+    let c = cx.prog.clauses[at];
+    let t = text(cx, h, k);
+    let o = cx.prog.op(h.effect, c.op).expect("the effect has the clause's op");
+    let of = cx.types.subst(o.ret, b);
+    let ret = if let HandlerText::Impl(_) = h.from {
+        of
+    } else {
+        match c.kind {
+            Kind::Tail | Kind::Fallible => of,
+            Kind::Terminal => NEVER,
+            _ => cx.here.answer.expect("a handler has an answer"),
+        }
+    };
+    cx.here.method = t.recv;
+    let d = cx.open();
+    let blank = 0;
+    for p in rows(&cx.hir.params, t.params) { if p.name == WILD { blank += 1 } };
+    for i in 0..c.params.count() {
+        let p = rows(&cx.prog.params, c.params)[i];
+        let written = if t.recv && i == 0 {
+            p.name
+        } else {
+            rows(&cx.hir.params, t.params)[i - if t.recv { 1 } else { 0 }].name
+        };
+        if 1 < blank && written == WILD {
+            let name = cx.bind_listed(true, written, p.ty);
+            cx.prog.params[usize::from(c.params.at) + i].name = name
+        } else {
+            cx.bind_as(written, p.name, p.ty)
+        }
+    };
+    let cont = if let Some(n) = t.cont {
+        let ty = cx.types.of(Ty::Cont(of, c.kind));
+        Some(cx.bind_param(n, ty))
+    } else {
+        None
+    };
+    let out = body(cx, t.body, ret);
+    cx.close(d);
+    finish(cx, r, from);
+    let row = &mut cx.prog.clauses[at];
+    row.body = Some(out);
+    if let Some(n) = cont { row.cont = Some(n) }
+}
+
+// The `drop` of struct `d`, over its fields.
+pub fn glue(cx: &mut Cx, r: &mut Reached, d: DataId) with Alloc, Panic, Refuse {
+    let row = cx.prog.data(d);
+    let g = row.drop.expect("the struct has a `drop`");
+    let items = cx.hir.files[usize::from(row.file.0)].items;
+    let hir::Item::Struct(i) = rows(&cx.hir.items, items)[usize::from(row.order.item)] else {
+        Panic.panic("a `drop` is a struct's")
+    };
+    let t = cx.hir.structs[usize::from(i)];
+    cx.here.text = t.tparams;
+    cx.here.tparams = row.tparams;
+    let this = own(cx, d);
+    cx.here.self_ty = Some(this);
+    for i in 0..cx.types.caps.get(g.caps).len() { cx.bind_cap(cx.types.caps.get(g.caps)[i]) };
+    let from = cx.core.mark();
+    let scope = cx.open();
+    cx.bind_as(SELF_PARAM, SELF, this);
+    let out = body(cx, t.drop.expect("its text").body, UNIT);
+    cx.close(scope);
+    finish(cx, r, from);
+    let g = g;
+    g.body = Some(out);
+    cx.prog.datas[usize::from(d.0)].drop = Some(g)
+}
+
+// Struct `d` at its own parameters, in its home.
+pub fn own(cx: &mut Cx, d: DataId) -> TyId with Alloc, Panic {
+    let row = cx.prog.data(d);
+    let ts: Buf<TyId> = Buf::new();
+    for i in 0..row.tparams.count() {
+        let p = rows(&cx.prog.tparams, row.tparams)[i];
+        if let Sort::Type = p.sort { ts.push(cx.types.of(Ty::Param(p.name))) }
+    };
+    let ts = cx.types.list(&ts);
+    cx.types.of(Ty::Named(d, if row.homed { Some(Region::Home) } else { None }, ts))
+}

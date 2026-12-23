@@ -9,35 +9,78 @@ use lex::{byte_at, is_digit};
 pub enum Spec {
     // No specification in Rust's grammar.
     Other,
-    Taken,
+    Taken(Format),
     // One Weir does not take: the bytes naming the form, and why.
     Refused(usize, usize, String),
 }
+
+// What a specification asks for; `fill` is a space where none is written.
+pub struct Format: forget copy {
+    pub fill: char,
+    pub align: Option<Align>,
+    pub plus: Bool,
+    pub alt: Bool,
+    pub zero: Bool,
+    pub width: Option<usize>,
+    pub precision: Option<usize>,
+    pub show: Show,
+}
+
+pub enum Align: forget copy {
+    Left,
+    Center,
+    Right,
+}
+
+// What writes the value: its `Display`, its `Debug`, or a number's radix or exponent form.
+pub enum Show: forget copy {
+    Display,
+    Debug,
+    LowerHex,
+    UpperHex,
+    Binary,
+    Octal,
+    LowerExp,
+    UpperExp,
+}
+
+// What `{e}` asks for.
+const PLAIN: Format = Format {
+    fill: ' ',
+    align: None,
+    plus: false,
+    alt: false,
+    zero: false,
+    width: None,
+    precision: None,
+    show: Show::Display,
+};
 
 // The first refusal met is the one reported.
 struct Reader {
     text: &[u8],
     at: usize,
+    format: Format,
     refused: Option<(usize, usize, String)>,
 }
 
 // What the count at a place is.
 enum Count: copy {
     Absent,
-    // A number up to this byte, and whether it is past Rust's largest, a `u16`'s.
-    Number(usize, Bool),
+    // A number and the byte it ends at.
+    Number(usize, usize),
     // `n$` or `name$`, taken from an argument, up to this byte.
     Argument(usize),
 }
 
 // What the specification `text` is: what follows a hole's `:`, up to its closing `}`.
 pub fn spec_of(text: &[u8]) -> Spec with Alloc, Panic {
-    let r = Reader { text, at: 0, refused: None };
+    let r = Reader { text, at: 0, format: PLAIN, refused: None };
     if !r.read() { return Spec::Other };
-    let Reader { refused, .. } = r;
+    let Reader { refused, format, .. } = r;
     match refused {
         Some((lo, hi, msg)) => Spec::Refused(lo, hi, msg),
-        None => Spec::Taken,
+        None => Spec::Taken(format),
     }
 }
 
@@ -46,10 +89,14 @@ impl Reader {
     fn read(&mut self) -> Bool with Alloc, Panic {
         let end = self.text.len();
         let fill = match char_at(self.text, 0) {
-            Some((c, n)) if c != '{' && c != '}' && is_align(self.text, n) => n,
+            Some((c, n)) if c != '{' && c != '}' && align_at(self.text, n).is_some() => {
+                self.format.fill = c;
+                n
+            },
             _ => 0,
         };
-        if is_align(self.text, fill) { self.at = fill + 1 };
+        self.format.align = align_at(self.text, fill);
+        if self.format.align.is_some() { self.at = fill + 1 };
         let plus = self.eat(b'+');
         if !plus && self.eat(b'-') {
             self.refuse(
@@ -64,8 +111,9 @@ impl Reader {
         let zero = !byte_at(self.text, zero_at + 1, b'$') && self.eat(b'0');
         let at = self.at;
         match count(self.text, at) {
-            Number(to, over) => {
-                if over { self.refuse(at, to, "a width is at most 65535") };
+            Number(to, n) => {
+                if LARGEST < n { self.refuse(at, to, "a width is at most 65535") };
+                self.format.width = Some(n);
                 self.at = to
             },
             Argument(to) => {
@@ -88,8 +136,9 @@ impl Reader {
                 )
             } else {
                 match count(self.text, dot + 1) {
-                    Number(to, over) => {
-                        if over { self.refuse(dot, to, "a precision is at most 65535") };
+                    Number(to, n) => {
+                        if LARGEST < n { self.refuse(dot, to, "a precision is at most 65535") };
+                        self.format.precision = Some(n);
                         self.at = to
                     },
                     Argument(to) => {
@@ -113,9 +162,18 @@ impl Reader {
         let debug = byte_at(self.text, to, b'?');
         if debug && !(name == b"" || name == b"x" || name == b"X") { return false };
         if (if debug { to + 1 } else { to }) != end { return false };
+        self.format.plus = plus;
+        self.format.alt = alt;
+        self.format.zero = zero;
         if !debug {
             match name {
-                b"" | b"x" | b"X" | b"b" | b"o" | b"e" | b"E" => (),
+                b"" => (),
+                b"x" => self.format.show = Show::LowerHex,
+                b"X" => self.format.show = Show::UpperHex,
+                b"b" => self.format.show = Show::Binary,
+                b"o" => self.format.show = Show::Octal,
+                b"e" => self.format.show = Show::LowerExp,
+                b"E" => self.format.show = Show::UpperExp,
                 _ => {
                     let m = String::from_fmt(
                         f"unknown format type `{name}`: a hole's type is `?`, `x`, `X`, `b`, `o`, `e` or `E`",
@@ -125,6 +183,7 @@ impl Reader {
             };
             return true
         };
+        self.format.show = Show::Debug;
         if name != b"" {
             self.refuse(
                 ty,
@@ -155,9 +214,7 @@ impl Reader {
     }
 
     fn refuse_with(&mut self, lo: usize, hi: usize, msg: String) with Alloc {
-        if self.refused.is_none() {
-            replace(&mut self.refused, Some((lo, hi, msg)));
-        }
+        if self.refused.is_none() { self.refused = Some((lo, hi, msg)) }
     }
 
     // Refuses `form`, written with `?`.
@@ -169,8 +226,14 @@ impl Reader {
     }
 }
 
-fn is_align(t: &[u8], i: usize) -> Bool {
-    byte_at(t, i, b'<') || byte_at(t, i, b'^') || byte_at(t, i, b'>')
+// The largest width or precision, as Rust's: a `u16`'s.
+const LARGEST: usize = 65535;
+
+fn align_at(t: &[u8], i: usize) -> Option<Align> {
+    if byte_at(t, i, b'<') { return Some(Align::Left) };
+    if byte_at(t, i, b'^') { return Some(Align::Center) };
+    if byte_at(t, i, b'>') { return Some(Align::Right) };
+    None
 }
 
 // The end of the `_` and alphanumeric characters from `i` on.
@@ -189,7 +252,7 @@ fn count(t: &[u8], i: usize) -> Count with Panic {
         n = n.saturating_mul(10).saturating_add(usize::from(t[j] - b'0'));
         j += 1
     };
-    if i < j { return if byte_at(t, j, b'$') { Argument(j + 1) } else { Number(j, 65535 < n) } };
+    if i < j { return if byte_at(t, j, b'$') { Argument(j + 1) } else { Number(j, n) } };
     j = name_end(t, i);
     if i < j && byte_at(t, j, b'$') { Argument(j + 1) } else { Absent }
 }

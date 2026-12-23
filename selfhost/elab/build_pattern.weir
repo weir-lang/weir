@@ -1,0 +1,255 @@
+// Patterns and literals from the lossless tree (elab::hir).
+use std::buf::{Buf};
+use elab::build_ty::{At, is_upper};
+use elab::cx::{Cx};
+use elab::hir::{Expr, Pat, PatId};
+use elab::name::{FALSE, Name, TRUE, WILD};
+use lex::{byte_str_value, char_of, float_digits, str_value};
+use surface::lex::{int_of};
+use surface::token::{Piece, Sym, Tok};
+use surface::tree::{Id, Kind};
+use surface::word::{Word};
+use table::{Span, put};
+use token::{Tok as CoreTok, Token as CoreToken};
+
+// The value of the literal at token `t`.
+pub fn literal(cx: &mut Cx, a: &At, t: Id) -> Expr with Alloc, Panic {
+    let text = a.tree.text(a.src, t);
+    match a.tree.tok(t) {
+        Some(Tok::Int(suffix)) => {
+            let n = int_of(text);
+            if text.starts_with(b"b'") { Expr::Byte(n.wrap::<u8>()) } else { Expr::Int(n, suffix) }
+        },
+        Some(Tok::Float(suffix)) => {
+            let digits = float_digits(text, whole(text, CoreTok::FloatLit(suffix)), suffix);
+            Expr::Float(cx.names.of(&digits), suffix)
+        },
+        Some(Tok::Char) => Expr::Char(char_of(text, whole(text, CoreTok::CharLit))),
+        Some(Tok::Str) => Expr::Str(string(cx, &text[1..text.len() - 1], Text::Plain)),
+        Some(Tok::ByteStr) => Expr::ByteStr(string(cx, &text[2..text.len() - 1], Text::Bytes)),
+        Some(Tok::Kw(w)) => Expr::Bool(w == Word::True),
+        _ => Panic.panic("the token is a literal"),
+    }
+}
+
+// The text of `piece`, at token `t`, of an interpolated literal.
+pub fn piece(cx: &mut Cx, a: &At, t: Id, piece: Piece) -> Name with Alloc, Panic {
+    let text = a.tree.text(a.src, t);
+    let from = match piece {
+        Piece::Whole | Piece::Open => 2,
+        Piece::Mid | Piece::Close => 1,
+    };
+    string(cx, &text[from..text.len() - 1], Text::Interpolated)
+}
+
+// `text` as the one token of Core W's that it is, whose decoders read a literal's value back.
+fn whole(text: &[u8], tok: CoreTok) -> CoreToken with Panic {
+    CoreToken { lo: 0, len: u32::try_from(text.len()).expect("a file fits 32 bits"), tok }
+}
+
+enum Text: forget copy {
+    Plain,
+    Bytes,
+    // `{{` is `{`, `}}` is `}`.
+    Interpolated,
+}
+
+// What the quotes of a literal hold, decoded: written first as Core W writes it, on one line and
+// with its braces single. A line ended by a CR and a newline ends in the newline alone.
+fn string(cx: &mut Cx, body: &[u8], as_: Text) -> Name with Alloc, Panic {
+    let (bytes, holes) = match as_ {
+        Text::Plain => (false, false),
+        Text::Bytes => (true, false),
+        Text::Interpolated => (false, true),
+    };
+    let core: Buf<u8> = Buf::from_slice(if bytes { b"b\"" } else { b"\"" });
+    let i = 0usize;
+    while i < body.len() {
+        let c = body[i];
+        let next: u8 = if i + 1 < body.len() { body[i + 1] } else { 0 };
+        let len = match (c, next) {
+            (b'\r', b'\n') => {
+                i += 1;
+                continue
+            },
+            (b'\n', _) if bytes => {
+                core.extend_from_str("\\n");
+                i += 1;
+                continue
+            },
+            (b'{', b'{') | (b'}', b'}') if holes => {
+                i += 1;
+                1usize
+            },
+            // The braces of `\u{…}` are its own.
+            (b'\\', b'u') => (body[i..].find(b"}") ?? 1) + 1,
+            (b'\\', _) => 2,
+            _ => 1,
+        };
+        core.extend_from_slice(&body[i..i + len]);
+        i += len
+    };
+    core.push(b'"');
+    let value = if bytes {
+        byte_str_value(&core, whole(&core, CoreTok::ByteStr))
+    } else {
+        str_value(&core, whole(&core, CoreTok::StrLit))
+    };
+    cx.names.of(&value)
+}
+
+// The pattern at node `i`: one alternative or several.
+pub fn pattern(cx: &mut Cx, a: &At, i: Id) -> PatId with Alloc, Panic {
+    let out: Buf<PatId> = Buf::new();
+    for c in a.tree.nodes(i) {
+        out.push(
+            if a.tree.is(c, Kind::PatRest) {
+                cx.hir.pat(Pat::Rest(None, a.int(c)))
+            } else {
+                alternative(cx, a, c)
+            },
+        )
+    };
+    if out.len() == 1 { return out[0] };
+    let ps = put(&mut cx.hir.pat_lists, &out);
+    cx.hir.pat(Pat::Or(ps))
+}
+
+// A lone name: a variant when it starts with a capital.
+pub fn named(cx: &mut Cx, n: Name) -> PatId with Alloc, Panic {
+    if is_upper(cx, n) {
+        let p = cx.hir.path(&[n]);
+        return cx.hir.pat(Pat::Variant(p, None))
+    };
+    if n == TRUE || n == FALSE { return cx.hir.pat(Pat::Bool(n == TRUE)) };
+    binder(cx, n)
+}
+
+// What a name binds, `_` nothing.
+pub fn binder(cx: &mut Cx, n: Name) -> PatId with Alloc, Panic {
+    cx.hir.pat(if n == WILD { Pat::Wild } else { Pat::Bind(n) })
+}
+
+fn patterns(cx: &mut Cx, a: &At, i: Id) -> Span<PatId> with Alloc, Panic {
+    let out: Buf<PatId> = Buf::new();
+    for c in a.tree.nodes(i) { if a.tree.is(c, Kind::Pattern) { out.push(pattern(cx, a, c)) } };
+    put(&mut cx.hir.pat_lists, &out)
+}
+
+fn alternative(cx: &mut Cx, a: &At, i: Id) -> PatId with Alloc, Panic {
+    let t = a.tree;
+    let first = a.opening(i);
+    let of = match t.tok(first) {
+        Some(Tok::Sym(Sym::Amp)) => Pat::Ref(inner(cx, a, i)),
+        Some(Tok::Sym(Sym::AndAnd)) => {
+            let p = Pat::Ref(inner(cx, a, i));
+            Pat::Ref(cx.hir.pat(p))
+        },
+        Some(Tok::Sym(Sym::LParen)) => {
+            let ps = patterns(cx, a, i);
+            if ps.len == 0 {
+                Pat::Unit
+            } else if ps.len == 1 && !a.symbol(i, Sym::Comma) {
+                // A pattern in parentheses is itself.
+                return cx.hir.pat_lists[usize::from(ps.at)]
+            } else {
+                Pat::Tuple(ps)
+            }
+        },
+        Some(Tok::Sym(Sym::LBracket)) => bracketed(cx, a, i),
+        Some(Tok::Sym(_) | Tok::Int(_) | Tok::Char) => ranged(cx, a, i),
+        Some(Tok::Str | Tok::ByteStr | Tok::Kw(Word::True | Word::False)) => {
+            constant(cx, a, first, false)
+        },
+        Some(Tok::Kw(_)) => Pat::Wild,
+        _ => return with_name(cx, a, i),
+    };
+    cx.hir.pat(of)
+}
+
+// The pattern that `&` or `x @` stands before.
+fn inner(cx: &mut Cx, a: &At, i: Id) -> PatId with Alloc, Panic {
+    alternative(cx, a, a.part(i, Kind::PatternAlt))
+}
+
+// `[v](p)` or an array's; a lone name in brackets may be either, and is written as the first.
+fn bracketed(cx: &mut Cx, a: &At, i: Id) -> Pat with Alloc, Panic {
+    let ns = a.idents(cx, i);
+    if 1 < ns.len() { return Pat::Reflect(ns[0], Some(ns[1])) };
+    let ps = patterns(cx, a, i);
+    if ps.len == 1 && !a.symbol(i, Sym::Comma) {
+        if let Pat::Bind(n) = cx.hir.pat_of(cx.hir.pat_lists[usize::from(ps.at)]) {
+            return Pat::Reflect(n, None)
+        }
+    };
+    Pat::Array(ps)
+}
+
+// A literal, or a range of them.
+fn ranged(cx: &mut Cx, a: &At, i: Id) -> Pat with Alloc, Panic {
+    let (lo, hi): (Option<Pat>, Option<Pat>) = (None, None);
+    let (negative, dots, inclusive) = (false, false, false);
+    for t in a.tree.tokens(i) {
+        match a.tree.tok(t) {
+            Some(Tok::Sym(Sym::Minus)) => negative = true,
+            Some(Tok::Sym(s)) => {
+                dots = true;
+                inclusive = s == Sym::DotDotEq
+            },
+            _ => {
+                let end = Some(constant(cx, a, t, negative));
+                negative = false;
+                if dots { hi = end } else { lo = end }
+            },
+        }
+    };
+    if !dots { return lo.expect("a pattern that is no range is a literal") };
+    let lo = if let Some(p) = lo { Some(cx.hir.pat(p)) } else { None };
+    let hi = if let Some(p) = hi { Some(cx.hir.pat(p)) } else { None };
+    Pat::Range(lo, hi, inclusive)
+}
+
+// The literal at token `t`, a `-` before it when `negative`.
+fn constant(cx: &mut Cx, a: &At, t: Id, negative: Bool) -> Pat with Alloc, Panic {
+    match literal(cx, a, t) {
+        Expr::Int(n, suffix) => Pat::Int(negative, n, suffix),
+        Expr::Byte(b) => Pat::Byte(b),
+        Expr::Char(c) => Pat::Char(c),
+        Expr::Bool(b) => Pat::Bool(b),
+        Expr::Str(s) => Pat::Str(s),
+        Expr::ByteStr(s) => Pat::ByteStr(s),
+        _ => Panic.panic("no pattern is a float"),
+    }
+}
+
+// A pattern that starts with a name: a binder, `x @ p`, or a variant or a struct with its fields.
+fn with_name(cx: &mut Cx, a: &At, i: Id) -> PatId with Alloc, Panic {
+    let ns = a.idents(cx, i);
+    if a.symbol(i, Sym::At) {
+        let of = if let Some(r) = a.tree.child(i, Kind::PatRest) {
+            Pat::Rest(Some(ns[0]), a.int(r))
+        } else {
+            Pat::At(ns[0], inner(cx, a, i))
+        };
+        return cx.hir.pat(of)
+    };
+    if a.symbol(i, Sym::LBrace) {
+        let fields: Buf<(Name, PatId)> = Buf::new();
+        for c in a.tree.nodes(i) {
+            let n = a.first(cx, c);
+            let p = if let Some(p) = a.tree.child(c, Kind::Pattern) {
+                pattern(cx, a, p)
+            } else {
+                cx.hir.pat(Pat::Bind(n))
+            };
+            fields.push((n, p))
+        };
+        let fields = put(&mut cx.hir.fields, &fields);
+        let p = cx.hir.path(&ns);
+        return cx.hir.pat(Pat::Struct(p, fields, a.symbol(i, Sym::DotDot)))
+    };
+    let args = if a.symbol(i, Sym::LParen) { Some(patterns(cx, a, i)) } else { None };
+    if args.is_none() && ns.len() == 1 { return named(cx, ns[0]) };
+    let p = cx.hir.path(&ns);
+    cx.hir.pat(Pat::Variant(p, args))
+}

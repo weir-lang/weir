@@ -1,0 +1,232 @@
+// Handlers and suspensions in a body (docs/surface.md §6, §9): `with`, an owner's activation, the
+// guards, the forms that end a value, `resume`, `par`.
+use std::buf::{Buf};
+use ast::{RegionCap};
+use elab::bounds::{limit};
+use elab::call;
+use elab::cap;
+use elab::cap::{Installed, instance, supplied, wrapped};
+use elab::closure::{core_of, guard, owns};
+use elab::core;
+use elab::core::{Cap, HandlerId, Node, NodeId};
+use elab::cx::{Cx, Local};
+use elab::hir;
+use elab::hir::{Block, ExprId, Guard, Limiting};
+use elab::lower::{block, block_here, expr};
+use elab::name::{ALLOC, Name};
+use elab::prog::{Answer, Item};
+use elab::scope::{Resolved};
+use elab::template;
+use elab::types::{CapParam, Region, Ty, TyId, UNIT};
+use refuse::{Refuse};
+use table::{List, Span, rows};
+
+pub fn with(cx: &mut Cx, w: hir::With, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+    let local = activated(cx, w);
+    if let Some(l) = local {
+        // An owner hides a handler of its name.
+        if cx.form_of(l.ty) is Ty::Owner(_, _) { return activate(cx, l.core, w.body, want) }
+    };
+    match cx.resolve(w.target) {
+        Some(Resolved::Item(Item::Handler(h))) => return install(cx, h, w, want),
+        // An effect-generic one's name is its function's.
+        Some(Resolved::Item(Item::Fn(f))) => {
+            if let Some(h) = template::installed(cx, f, w.targs) {
+                w.targs = None;
+                return install(cx, h, w, want)
+            }
+        },
+        _ => (),
+    };
+    if let Some(l) = local { return activate(cx, l.core, w.body, want) };
+    let (last, _) = cx.hir.last(w.target);
+    cx.later_of("the handler", last)
+}
+
+// The local that `with s { … }` activates, unless a handler of its name is installed.
+fn activated(cx: &Cx, w: hir::With) -> Option<Local> with Panic {
+    if w.binder.is_some() || w.targs.is_some() || w.caps.is_some() || w.args.is_some() {
+        return None
+    };
+    let (n, alone) = cx.hir.last(w.target);
+    if alone { cx.local(n) } else { None }
+}
+
+fn activate(cx: &mut Cx, s: Name, b: Block, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let d = cx.open();
+    cx.here.regions.push(s);
+    cx.bind_region(s, ALLOC, RegionCap::Alloc);
+    let (b, ty) = block_here(cx, b, want, false);
+    cx.close(d);
+    if let Some(w) = want {
+        cx.unify(w, ty);
+    };
+    cx.mk(Node::Activate(s, b), ty)
+}
+
+fn install(cx: &mut Cx, h: HandlerId, w: hir::With, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let r = cx.prog.handler(h);
+    let regional = cap::serves_region(cx, r.effect);
+    let cap = match w.binder {
+        // One that names its region, under another that names its own, hides that one's too.
+        Some(n) if regional && r.serves.is_none() && cx.names_own_region(n) => n,
+        Some(n) => cx.cap_name(n),
+        None => cx.handler_name(),
+    };
+    let targs = call::targs(cx, r.tparams, 0, w.targs);
+    let b = instance(cx, r.tparams, targs);
+    let answer = match r.answer {
+        Answer::Declared(t) | Answer::Inferred(t) => Some(cx.types.subst(t, &b)),
+        Answer::Open => None,
+    };
+    if let (Some(w), Some(a)) = (want, answer) {
+        cx.unify(w, a);
+    };
+    let given: Buf<NodeId> = Buf::new();
+    let args = w.args ?? Span::none();
+    for i in 0..args.count() {
+        let p = rows(&cx.prog.params, r.fields)[i];
+        given.push(call::argument(cx, cx.hir.nth(args, i), p.ty, r.tparams, &b))
+    };
+    let installed: Buf<Installed> = Buf::new();
+    let caps = if let Some(cs) = w.caps {
+        call::named(cx, cs)
+    } else {
+        supplied(cx, r.caps, &b, &mut installed)
+    };
+    let region = if !regional {
+        None
+    } else if let Some(from) = r.serves {
+        served(cx, r.caps, &caps, from)
+    } else {
+        Some(Region::Named(cap))
+    };
+    let of = cx.types.subst_all(r.args, &b);
+    let of = cap::filled(cx, r.effect, of);
+    let d = cx.open();
+    cx.bind_handler(cap, w.binder ?? cap, r.effect, of, region);
+    if let Some(n) = w.binder { cx.names_cap(n) };
+    let (body, ty) = block_here(cx, w.body, if answer.is_some() { answer } else { want }, false);
+    cx.close(d);
+    let ty = if let Some(a) = answer {
+        cx.unify(a, ty);
+        a
+    } else {
+        ty
+    };
+    if let Some(w) = want {
+        cx.unify(w, ty);
+    };
+    let args = cx.list(&given);
+    let caps = cx.cap_list(&caps);
+    let n = cx.mk(Node::With(core::With { cap, handler: h, targs, caps, args, body }), ty);
+    wrapped(cx, n, &installed)
+}
+
+// The region the capability given for parameter `from` of a handler's row serves.
+fn served(cx: &Cx, row: List<CapParam>, given: &Buf<Cap>, from: Name) -> Option<Region> with Panic {
+    for p in cx.types.caps.get(row), &c in given {
+        if p.name != from { continue };
+        match c {
+            Cap::Region(r, _) => return Some(Region::Named(r)),
+            Cap::Name(_) => {
+                for b in cx.here.caps.iter().rev() { if b.cap == c { return b.region } }
+            },
+        }
+    };
+    None
+}
+
+pub fn within(cx: &mut Cx, l: Span<Limiting>, b: Block, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let l = limit(cx, l);
+    let (b, ty) = block(cx, b, want);
+    cx.mk(Node::Within(l, b), ty)
+}
+
+pub fn on_abort(cx: &mut Cx, x: ExprId, g: Guard, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let n = expr(cx, x, want);
+    let ty = cx.ty(n);
+    let g = guard(cx, g);
+    cx.mk(Node::OnAbort(n, g), ty)
+}
+
+// The local `x` whose value a form ends, with its region.
+fn ended(cx: &mut Cx, x: Name) -> Name with Alloc, Panic {
+    let core = core_of(cx, x);
+    if owns(cx, core) { cx.here.moved.push(core) };
+    core
+}
+
+pub fn destroy(cx: &mut Cx, c: Option<Span<hir::Cap>>, x: Name) -> NodeId with Alloc, Panic {
+    let x = ended(cx, x);
+    let caps = if let Some(cs) = c {
+        let cs = call::named(cx, cs);
+        Some(cx.cap_list(&cs))
+    } else {
+        None
+    };
+    cx.mk(Node::Destroy(caps, x), UNIT)
+}
+
+pub fn forget(cx: &mut Cx, x: Name) -> NodeId with Alloc, Panic {
+    let x = ended(cx, x);
+    cx.mk(Node::Forget(x), UNIT)
+}
+
+pub fn discard(cx: &mut Cx, x: Name) -> NodeId with Alloc, Panic {
+    let x = ended(cx, x);
+    cx.mk(Node::Discard(x), UNIT)
+}
+
+pub fn resume(cx: &mut Cx, k: Name, x: ExprId, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let of = if let Some(l) = cx.local(k) {
+        if let Ty::Cont(u, _) = cx.form_of(l.ty) { Some(u) } else { None }
+    } else {
+        None
+    };
+    let k = core_of(cx, k);
+    let n = expr(cx, x, of);
+    if let Some(u) = of {
+        cx.unify(u, cx.ty(n));
+    };
+    let ty = cx.here.answer ?? UNIT;
+    if let Some(w) = want {
+        cx.unify(w, ty);
+    };
+    cx.mk(Node::Resume(k, n), ty)
+}
+
+pub fn cancel(cx: &mut Cx, k: Name) -> NodeId with Alloc, Panic {
+    cx.mk(Node::Cancel(core_of(cx, k)), UNIT)
+}
+
+pub fn par(cx: &mut Cx, p: hir::Par, _want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+    let n = expr(cx, p.n, None);
+    let cap = cap::text(cx, cx.cap_given(hir::Cap::Name(p.cap)));
+    let d = cx.open();
+    let var = cx.bind(p.var, cx.ty(n));
+    let (body, ty) = block_here(cx, p.body, Some(UNIT), false);
+    cx.unify(UNIT, ty);
+    cx.close(d);
+    cx.mk(Node::Par(core::Par { cap, var, n, body }), UNIT)
+}

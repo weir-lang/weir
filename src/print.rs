@@ -858,6 +858,11 @@ fn type_param(out: &mut Out, tp: &TypeParam) {
     }
 }
 
+/// The name `n` a struct literal starts with, before its type arguments or its `{`.
+fn literal_head<'a, T>(n: &'a str, targs: &[T]) -> Name<'a> {
+    Name::head(n, Some(if targs.is_empty() { '{' } else { '<' }))
+}
+
 fn type_args(out: &mut Out, ts: &[(Ty, Span)]) {
     if !ts.is_empty() {
         list(out, "<", ts, ">", |out, (t, _)| out.put(t));
@@ -1101,7 +1106,7 @@ fn expr_inner(out: &mut Out, e: &Expr, indent: usize) {
             }
         }
         ExprKind::StructLit(n, targs, fs) => {
-            out.put(Name::head(n, Some('{')));
+            out.put(literal_head(n, targs));
             type_args(out, targs);
             out.push(' ');
             field_inits(out, fs, indent);
@@ -1505,7 +1510,7 @@ fn expr_inner(out: &mut Out, e: &Expr, indent: usize) {
         ExprKind::ReflectLit { domain, clause } => {
             match domain {
                 LoopDomain::Fields(Ty::Named(n, _, args), _) => {
-                    out.put(Name::head(n, Some('{')));
+                    out.put(literal_head(n, args));
                     if !args.is_empty() {
                         list(out, "<", args, ">", |out, t| out.put(t));
                     }

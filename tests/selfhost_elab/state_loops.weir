@@ -1,0 +1,108 @@
+// Loops over a path of a state's: a field that is a buffer, a view or an array, alone, in a range
+// and in lockstep, shared and exclusive, with a `Panic` to check each read and without (docs/surface.md
+// §5); and the `Clone` a `copy` type writes none of, beside methods of its name (§9).
+use std::buf::{Buf};
+use std::clone::{Clone};
+
+effect Run {
+    fn run() -> Int;
+}
+
+struct Pair {
+    a: Buf<Int>,
+    b: Buf<Int>,
+}
+
+handler Reads(own: Pair, arr: [Int; 2], v: &[Int]) for Run with Free {
+    fn run() {
+        let s = 0;
+        for &x in &self.own.a[..] { s +%= x }
+        for &x in self.v { s +%= x }
+        for x in self.v, y in self.v { s +%= *x *% *y }
+        for &x in &self.own.a, y in &self.own.a { s +%= x +% *y }
+        for &x in &self.v, y in self.v, &z in &self.v { s +%= x *% *y +% z }
+        for &x in &self.arr { s +%= x }
+        for x in self.arr { s +%= x }
+        s
+    }
+}
+
+handler Writes(mut own: Pair, mut out: &mut [Int]) for Run with Free {
+    fn run() {
+        for x in &mut self.own.a { *x +%= 1 }
+        for x in &mut self.own.b[..] { *x +%= 1 }
+        for x in &mut self.out[..] { *x = 5 }
+        for x in &mut self.out { *x +%= 1 }
+        0
+    }
+}
+
+handler Checked(own: Pair, v: &[Int]) for Run with Free, Panic {
+    fn run() {
+        let s = 0;
+        for &x in &self.own.a[1..] { s += x }
+        for x in self.v, &y in &self.v { s += *x * y }
+        for x in &self.own.a, &y in &self.own.b, i in 0.. { if i < 1 { s += *x + y } }
+        s
+    }
+}
+
+trait Copies {
+    fn clone(&self) -> Int;
+}
+
+trait Sized {
+    fn clone(&self, n: Int) -> Int {
+        n
+    }
+}
+
+struct Both: copy {
+    x: Int,
+}
+
+struct Own: copy {
+    x: Int,
+}
+
+struct Only: copy {
+    x: Int,
+}
+
+impl Copies for Both {
+    fn clone(&self) -> Int {
+        self.x
+    }
+}
+
+impl Sized for Both {}
+
+impl Copies for Own {
+    fn clone(&self) -> Int {
+        self.x
+    }
+}
+
+impl Clone for Own {
+    fn clone(&self) -> Own {
+        Own { x: self.x +% 1 }
+    }
+}
+
+fn bounded<T: Clone>(t: &T) -> T with Alloc {
+    t.clone()
+}
+
+fn main() -> Int with Alloc, Panic {
+    let b = Both { x: 1 };
+    let o = &Only { x: 2 };
+    let k = b.clone() +% (&b).clone() +% o.clone().x +% bounded(&b).x;
+    let out = [0, 0];
+    let own = Pair { a: Buf::from_slice(&[1, 2]), b: Buf::from_slice(&[3, 4]) };
+    let first = with Reads(own, [5, 6], &[7, 8]) { run() };
+    let own = Pair { a: Buf::from_slice(&[1, 2]), b: Buf::from_slice(&[3, 4]) };
+    with Writes(own, &mut out) { run() };
+    let own = Pair { a: Buf::from_slice(&[1, 2]), b: Buf::from_slice(&[3, 4]) };
+    let second = with Checked(own, &[7, 8]) { run() };
+    k +% first +% second +% out[0]
+}

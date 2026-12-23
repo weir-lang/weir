@@ -1,0 +1,685 @@
+// The program's declarations as Core W has them: every item of the prelude and of the loaded
+// files, by kind, a row each, with every name in it resolved. The declaration passes (elab::sig
+// and its siblings) fill the rows in a fixed order, homes first, so a type is never lowered twice;
+// bodies are filled as the program reaches them (elab::reach). `emit` prints a reached row.
+//
+// A Core W name is made once, when its item is declared, and is what the text prints; between
+// here and there an item is its row's number.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use ast::{Abi, Destr, Evaluable, FactOp, Foreign, InlineHint, Kind, Policy, Recv};
+use elab::core::{BlockId, FnId, HandlerId};
+use elab::hir::{FileId, FnRow, TParam as TextParam, TypeId};
+use elab::name::{Name};
+use elab::types::{BoundExpr, BoundId, CapParam, ConstId, DataId, EffectId, LimitId, Term};
+use elab::types::{RowAtom, TyId};
+use table::{List, Span, rows};
+
+pub struct CanonId(pub u32): forget copy;
+
+impl Eq for CanonId = DeriveEq;
+impl Hash for CanonId = DeriveHash;
+
+pub enum Item: forget copy {
+    Fn(FnId),
+    Data(DataId),
+    Variant(DataId, u32),
+    // An effect or a trait.
+    Effect(EffectId),
+    Handler(HandlerId),
+    Const(ConstId),
+    Limit(LimitId),
+    Canon(CanonId),
+    // A `#[builtin]` function: a call of the built-in so named.
+    Builtin(Name),
+}
+
+impl Eq for Item = DeriveEq;
+impl Hash for Item = DeriveHash;
+
+// Where an item is printed: its file, then its place there (elab::emit puts the files in order).
+// The prelude's are not printed.
+pub struct Order: forget copy {
+    pub file: u32,
+    pub item: u32,
+    // Within an item: an `impl`'s methods, a handler before its `canon`.
+    pub part: u32,
+    // What one of its closures makes is after it, by where the closure's body is written: one past
+    // its byte, so 0 is the item itself.
+    pub closure: u32,
+}
+
+pub const PRELUDE: Order = Order { file: 4294967295, item: 0, part: 0, closure: 0 };
+
+pub enum Sort: forget copy {
+    Type,
+    Region,
+}
+
+pub struct TParam: forget copy {
+    pub name: Name,
+    pub sort: Sort,
+    pub destr: Option<Destr>,
+    pub copy: Bool,
+    pub portable: Bool,
+    pub fix: Bool,
+    pub owned: Bool,
+    // The capabilities or effects a `drops { … }` names.
+    pub drops: Option<Span<Name>>,
+    pub reflect: Option<Reflect>,
+    pub canon: Span<CanonBound>,
+    pub default: Option<TyId>,
+}
+
+pub struct Reflect: forget copy {
+    pub structs_only: Bool,
+    pub traits: List<EffectId>,
+}
+
+pub struct CanonBound: forget copy {
+    pub effect: EffectId,
+    pub args: List<TyId>,
+}
+
+pub struct Param: forget copy {
+    pub name: Name,
+    pub ty: TyId,
+    pub held: Held,
+    pub keep: Bool,
+    pub mutable: Bool,
+    pub out: Bool,
+}
+
+pub enum Held: forget copy {
+    No,
+    Task,
+    Group(Name),
+}
+
+pub struct Fact: forget copy {
+    pub lhs: Term,
+    pub op: FactOp,
+    pub rhs: Term,
+    // `V(x) =>`: the variant and the binder.
+    pub guard: Option<(DataId, u32, Name)>,
+}
+
+// What only an `extern` has.
+pub struct Linkage: forget copy {
+    pub abi: Abi,
+    pub row: Option<List<RowAtom>>,
+    // Its symbol's bytes.
+    pub link: Option<Name>,
+}
+
+pub struct Fn: forget copy {
+    pub core: Name,
+    pub file: FileId,
+    pub order: Order,
+    pub public: Bool,
+    pub test: Bool,
+    pub evaluable: Evaluable,
+    pub inline: Option<InlineHint>,
+    pub tparams: Span<TParam>,
+    pub caps: List<CapParam>,
+    // A receiver first, named `__self`.
+    pub params: Span<Param>,
+    pub ret: TyId,
+    pub limit: Option<BoundExpr>,
+    pub requires: Span<Fact>,
+    pub ensures: Span<Fact>,
+    pub linkage: Option<Linkage>,
+    pub recv: Bool,
+    // What `Self` is in it.
+    pub self_ty: Option<TyId>,
+    // Its text; none for a prelude function. `outer`: its `impl`'s or its trait's type parameters;
+    // `types`: what `Self::X` is in a trait's `impl`.
+    pub from: Option<FnRow>,
+    pub outer: Span<TextParam>,
+    pub types: Span<(Name, TypeId)>,
+    pub body: Option<BlockId>,
+}
+
+pub struct Variant: forget copy {
+    pub core: Name,
+    pub name: Name,
+    pub fields: List<TyId>,
+}
+
+pub struct Field: forget copy {
+    pub param: Param,
+    pub public: Bool,
+    // The `const` that is its default.
+    pub default: Option<ConstId>,
+}
+
+pub enum Shape: forget copy {
+    Struct(Span<Field>),
+    Enum(Span<Variant>),
+}
+
+pub struct Glue: forget copy {
+    pub caps: List<CapParam>,
+    pub body: Option<BlockId>,
+}
+
+// A struct or an enum.
+pub struct Data: forget copy {
+    pub core: Name,
+    // As written, which reflection yields.
+    pub name: Name,
+    pub file: FileId,
+    pub order: Order,
+    pub public: Bool,
+    pub tparams: Span<TParam>,
+    pub destr: Destr,
+    pub fix: Bool,
+    pub affine: Bool,
+    pub copy: Bool,
+    pub align: Option<u64>,
+    // Whether its values have a home (R-Home).
+    pub homed: Bool,
+    pub shape: Shape,
+    pub invariant: Span<Fact>,
+    pub on_abort: Option<FnId>,
+    pub unsafe_portable: Option<Span<Name>>,
+    pub drop: Option<Glue>,
+    // An enum's `from` variants, by number.
+    pub converts: Span<u32>,
+    // The `canon` of `Clone` its being `copy` gives it, which no `impl` writes (elab::copies).
+    pub cloned: Option<CanonId>,
+}
+
+pub struct Op: forget copy {
+    pub name: Name,
+    pub kind: Kind,
+    pub params: Span<Param>,
+    pub ret: TyId,
+    pub row: Option<List<EffectId>>,
+    pub terminates: Bool,
+    pub ensures: Span<Fact>,
+}
+
+// What a trait's effect also has (docs/surface.md §10).
+pub struct Trait: forget copy {
+    // Its row in the hir.
+    pub text: u32,
+    // Its associated types, the last parameters of its effect.
+    pub assoc: Span<Name>,
+    // Its associated row's name, and the ops whose rows name it.
+    pub row: Option<Name>,
+    pub in_row: List<Name>,
+    // The functions its provided methods are.
+    pub provided: Span<FnId>,
+    // The effects its methods' rows name, first written first: what an installation supplies.
+    pub effects: List<EffectId>,
+}
+
+pub struct Effect: forget copy {
+    pub core: Name,
+    pub name: Name,
+    pub file: FileId,
+    pub order: Order,
+    pub tparams: Span<TParam>,
+    pub parents: Span<EffectId>,
+    // Its own; a capability's are its parents' first (`Prog::op`).
+    pub ops: Span<Op>,
+    pub default: BoundId,
+    pub of_trait: Option<Trait>,
+}
+
+// The type a clause that leaves the `with` answers.
+pub enum Answer: forget copy {
+    Declared(TyId),
+    // Typed by its clauses, once they are lowered.
+    Open,
+    Inferred(TyId),
+}
+
+pub struct Clause: forget copy {
+    pub kind: Kind,
+    pub inline: Option<InlineHint>,
+    pub op: Name,
+    pub params: Span<Param>,
+    pub cont: Option<Name>,
+    pub body: Option<BlockId>,
+}
+
+// An effect-generic handler (elab::template): the function of its clause `_`, and its row in the
+// hir.
+pub struct Template: forget copy {
+    pub each: FnId,
+    pub text: u32,
+}
+
+// The handler the one whose function is `each` is installed as for `effect<args>`.
+pub struct Installs: forget copy {
+    pub each: FnId,
+    pub effect: EffectId,
+    pub args: List<TyId>,
+    pub handler: HandlerId,
+}
+
+pub enum HandlerText: forget copy {
+    // A `handler`, by its row in the hir.
+    Handler(u32),
+    // A trait's `impl`, by a row whose methods are the handler's clauses, in order: an associated
+    // `const` is one that answers its value.
+    Impl(u32),
+    // A prelude handler, or one lowering makes whole (a closure literal's).
+    None,
+}
+
+pub struct Handler: forget copy {
+    pub core: Name,
+    pub file: FileId,
+    pub order: Order,
+    pub tparams: Span<TParam>,
+    pub effect: EffectId,
+    pub args: List<TyId>,
+    pub caps: List<CapParam>,
+    pub fields: Span<Param>,
+    pub recv: Recv,
+    pub policy: Policy,
+    pub cross: Bool,
+    pub fix: Bool,
+    pub destr: Destr,
+    // The capability whose region an allocator serves.
+    pub serves: Option<Name>,
+    pub foreign: Option<Foreign>,
+    pub answer: Answer,
+    // `Self`, in an impl's.
+    pub self_ty: Option<TyId>,
+    pub from: HandlerText,
+    pub clauses: Span<Clause>,
+    pub finally: Option<(Option<Name>, BlockId)>,
+}
+
+// `canon<σ̄> E<τ̄> = H<ā>;`.
+pub struct Canon: forget copy {
+    pub order: Order,
+    pub tparams: Span<TParam>,
+    pub effect: EffectId,
+    pub args: List<TyId>,
+    pub handler: HandlerId,
+    pub targs: List<TyId>,
+    // The next one of the same trait, and of the same `Kin`.
+    pub next: Option<CanonId>,
+    pub kin: Option<CanonId>,
+}
+
+// The impls of trait `of` for struct or enum `for_data` at any arguments, or for every other type.
+pub struct Kin: forget copy {
+    pub of: EffectId,
+    pub for_data: Option<DataId>,
+}
+
+impl Eq for Kin = DeriveEq;
+impl Hash for Kin = DeriveHash;
+
+pub struct Const: forget copy {
+    pub core: Name,
+    pub file: FileId,
+    pub order: Order,
+    pub public: Bool,
+    pub ty: TyId,
+    // Its row in the hir.
+    pub from: u32,
+    pub body: Option<BlockId>,
+}
+
+pub struct Limit: forget copy {
+    pub core: Name,
+    pub order: Order,
+    // Its row in the hir.
+    pub from: u32,
+    pub expr: BoundExpr,
+}
+
+// `name`, a member of the type whose head is `head` (`Prog::head`).
+struct Member: forget copy {
+    head: Head,
+    name: Name,
+}
+
+// The outermost form of a type, as far as finding its methods and impls goes.
+pub enum Head: forget copy {
+    Data(DataId),
+    // A built-in type, by its name or its constructor's.
+    Builtin(Name),
+}
+
+impl Eq for Head = DeriveEq;
+impl Hash for Head = DeriveHash;
+impl Eq for Member = DeriveEq;
+impl Hash for Member = DeriveHash;
+
+// A trait that requires or provides a method of some name.
+pub struct Declaring: forget copy {
+    pub of: EffectId,
+    pub next: Option<u32>,
+}
+
+pub struct Prog {
+    pub fns: Buf<Fn>,
+    pub datas: Buf<Data>,
+    pub effects: Buf<Effect>,
+    pub handlers: Buf<Handler>,
+    pub consts: Buf<Const>,
+    pub canons: Buf<Canon>,
+    pub limits: Buf<Limit>,
+    pub tparams: Buf<TParam>,
+    pub canon_bounds: Buf<CanonBound>,
+    pub params: Buf<Param>,
+    pub fields: Buf<Field>,
+    pub variants: Buf<Variant>,
+    pub ops: Buf<Op>,
+    pub clauses: Buf<Clause>,
+    pub facts: Buf<Fact>,
+    pub names: Buf<Name>,
+    pub converts: Buf<u32>,
+    pub provided: Buf<FnId>,
+    pub parents: Buf<EffectId>,
+    pub templates: Buf<Template>,
+    pub installs: Buf<Installs>,
+    // How many items the prelude has, and the number of each file's first once one is asked for
+    // (elab::number).
+    pub given: u32,
+    pub firsts: Buf<u32>,
+    // Every item by its Core W name.
+    items: HashMap<Name, Item>,
+    // A type's inherent methods, and its consts.
+    methods: HashMap<Member, FnId>,
+    assoc_consts: HashMap<Member, ConstId>,
+    // A struct's fields and an enum's variants, by their places in it.
+    parts: HashMap<Member, u32>,
+    // The traits declaring each method, last first, and each trait's `canon`s.
+    declaring: Buf<Declaring>,
+    by_method: HashMap<Name, u32>,
+    by_trait: HashMap<EffectId, CanonId>,
+    by_kin: HashMap<Kin, CanonId>,
+    // The handlers that run code where an exit leaves their `with`, whose value is all the same its
+    // body's (elab::leave).
+    pub late: HashSet<HandlerId>,
+    // The items refused: what names one is refused too.
+    lost: HashSet<Item>,
+}
+
+fn row_of(n: usize) -> u32 with Panic {
+    u32::try_from(n).expect("a program has fewer than 2^32 items of a kind")
+}
+
+impl Prog {
+    pub fn new() -> Prog with Alloc {
+        Prog {
+            fns: Buf::new(),
+            datas: Buf::new(),
+            effects: Buf::new(),
+            handlers: Buf::new(),
+            consts: Buf::new(),
+            canons: Buf::new(),
+            limits: Buf::new(),
+            tparams: Buf::new(),
+            canon_bounds: Buf::new(),
+            params: Buf::new(),
+            fields: Buf::new(),
+            variants: Buf::new(),
+            ops: Buf::new(),
+            clauses: Buf::new(),
+            facts: Buf::new(),
+            names: Buf::new(),
+            converts: Buf::new(),
+            provided: Buf::new(),
+            parents: Buf::new(),
+            templates: Buf::new(),
+            installs: Buf::new(),
+            given: 0,
+            firsts: Buf::new(),
+            items: HashMap::new(),
+            methods: HashMap::new(),
+            assoc_consts: HashMap::new(),
+            parts: HashMap::new(),
+            declaring: Buf::new(),
+            by_method: HashMap::new(),
+            by_trait: HashMap::new(),
+            by_kin: HashMap::new(),
+            late: HashSet::new(),
+            lost: HashSet::new(),
+        }
+    }
+
+    // Each `add` files a row and, by its Core W name, the item.
+    pub fn add_fn(&mut self, f: Fn) -> FnId with Alloc, Panic {
+        let i = FnId(row_of(self.fns.len()));
+        self.items.insert(f.core, Item::Fn(i));
+        self.fns.push(f);
+        i
+    }
+
+    pub fn add_data(&mut self, d: Data) -> DataId with Alloc, Panic {
+        let i = DataId(row_of(self.datas.len()));
+        self.items.insert(d.core, Item::Data(i));
+        self.datas.push(d);
+        i
+    }
+
+    pub fn add_effect(&mut self, e: Effect) -> EffectId with Alloc, Panic {
+        let i = EffectId(row_of(self.effects.len()));
+        self.items.insert(e.core, Item::Effect(i));
+        self.effects.push(e);
+        i
+    }
+
+    pub fn add_handler(&mut self, h: Handler) -> HandlerId with Alloc, Panic {
+        let i = HandlerId(row_of(self.handlers.len()));
+        self.items.insert(h.core, Item::Handler(i));
+        self.handlers.push(h);
+        i
+    }
+
+    pub fn add_const(&mut self, c: Const) -> ConstId with Alloc, Panic {
+        let i = ConstId(row_of(self.consts.len()));
+        self.items.insert(c.core, Item::Const(i));
+        self.consts.push(c);
+        i
+    }
+
+    pub fn add_limit(&mut self, l: Limit) -> LimitId with Alloc, Panic {
+        let i = LimitId(row_of(self.limits.len()));
+        self.items.insert(l.core, Item::Limit(i));
+        self.limits.push(l);
+        i
+    }
+
+    // A `canon` declaration for `for_data`, found again by its trait (`canons_of`) and by its kin
+    // (`kin_of`).
+    pub fn add_canon(&mut self, c: Canon, for_data: Option<DataId>) -> CanonId with Alloc, Panic {
+        let i = CanonId(row_of(self.canons.len()));
+        let c = c;
+        c.next = self.by_trait.get(&c.effect).copied();
+        self.by_trait.insert(c.effect, i);
+        c.kin = self.by_kin.insert(Kin { of: c.effect, for_data }, i);
+        self.canons.push(c);
+        i
+    }
+
+    // Forgets the closure declared last: its struct, its handler and its `canon`.
+    pub fn retract(&mut self) with Free, Panic {
+        let kin = Some(DataId(row_of(self.datas.len() - 1)));
+        self.datas.pop();
+        self.handlers.pop();
+        if let Some(c) = self.canons.pop() {
+            self.by_kin.remove(&Kin { of: c.effect, for_data: kin });
+            match (c.next, self.by_trait.get_mut(&c.effect)) {
+                (Some(n), Some(last)) => *last = n,
+                _ => {
+                    self.by_trait.remove(&c.effect);
+                },
+            }
+        }
+    }
+
+    // Gives data `d` its variants or fields, each variant an item of its own.
+    pub fn set_shape(&mut self, d: DataId, s: Shape) with Alloc, Panic {
+        self.datas[usize::from(d.0)].shape = s;
+        let head = Head::Data(d);
+        match s {
+            Shape::Enum(vs) => {
+                for i in 0..vs.len {
+                    let v = self.variants[usize::from(vs.at + i)];
+                    self.items.insert(v.core, Item::Variant(d, i));
+                    self.parts.insert(Member { head, name: v.name }, i);
+                }
+            },
+            Shape::Struct(fs) => {
+                for i in 0..fs.len {
+                    let f = self.fields[usize::from(fs.at + i)];
+                    self.parts.insert(Member { head, name: f.param.name }, i);
+                }
+            },
+        }
+    }
+
+    pub fn lose(&mut self, i: Item) with Alloc {
+        self.lost.insert(i);
+    }
+
+    pub fn is_lost(&self, i: Item) -> Bool {
+        self.lost.contains(&i)
+    }
+
+    pub fn item(&self, core: Name) -> Option<Item> {
+        self.items.get(&core).copied()
+    }
+
+    pub fn fn_of(&self, f: FnId) -> Fn with Panic {
+        self.fns[usize::from(f.0)]
+    }
+
+    pub fn data(&self, d: DataId) -> Data with Panic {
+        self.datas[usize::from(d.0)]
+    }
+
+    pub fn effect(&self, e: EffectId) -> Effect with Panic {
+        self.effects[usize::from(e.0)]
+    }
+
+    pub fn handler(&self, h: HandlerId) -> Handler with Panic {
+        self.handlers[usize::from(h.0)]
+    }
+
+    pub fn const_of(&self, c: ConstId) -> Const with Panic {
+        self.consts[usize::from(c.0)]
+    }
+
+    pub fn canon(&self, c: CanonId) -> Canon with Panic {
+        self.canons[usize::from(c.0)]
+    }
+
+    // The first of `e`'s `canon` declarations; each names the next.
+    pub fn canons_of(&self, e: EffectId) -> Option<CanonId> {
+        self.by_trait.get(&e).copied()
+    }
+
+    // The first of `k`'s `canon`s, and by `Canon.kin` the rest.
+    pub fn kin_of(&self, k: Kin) -> Option<CanonId> {
+        self.by_kin.get(&k).copied()
+    }
+
+    pub fn variant(&self, d: DataId, i: u32) -> Variant with Panic {
+        let Shape::Enum(vs) = self.data(d).shape else { Panic.panic("a variant is an enum's") };
+        rows(&self.variants, vs)[usize::from(i)]
+    }
+
+    // The variants of an enum, none of a struct.
+    pub fn variants_of(&self, d: DataId) -> Span<Variant> with Panic {
+        match self.data(d).shape {
+            Shape::Enum(vs) => vs,
+            Shape::Struct(_) => Span::none(),
+        }
+    }
+
+    pub fn fields_of(&self, d: DataId) -> Span<Field> with Panic {
+        match self.data(d).shape {
+            Shape::Struct(fs) => fs,
+            Shape::Enum(_) => Span::none(),
+        }
+    }
+
+    // The variant of `d` written `name`, by its number.
+    pub fn variant_named(&self, d: DataId, name: Name) -> Option<u32> with Panic {
+        self.part_named(d, name, self.variants_of(d).len)
+    }
+
+    // The place of the part named `name` among the `n` that struct or enum `d` has.
+    fn part_named(&self, d: DataId, name: Name, n: u32) -> Option<u32> {
+        if n == 0 { return None };
+        self.parts.get(&Member { head: Head::Data(d), name }).copied()
+    }
+
+    // The field of struct `d` named `name`.
+    pub fn field_named(&self, d: DataId, name: Name) -> Option<Field> with Panic {
+        let fs = self.fields_of(d);
+        let i = self.part_named(d, name, fs.len)?;
+        Some(self.fields[usize::from(fs.at + i)])
+    }
+
+    // Whether a capability of `sub` provides `sup`: it is `sup`, or includes it.
+    pub fn includes(&self, sub: EffectId, sup: EffectId) -> Bool with Panic {
+        if sub == sup { return true };
+        for &p in rows(&self.parents, self.effect(sub).parents) {
+            if self.includes(p, sup) { return true }
+        };
+        false
+    }
+
+    // The op a capability of `e` has named `name`: its parents' come first.
+    pub fn op(&self, e: EffectId, name: Name) -> Option<Op> with Panic {
+        for &p in rows(&self.parents, self.effect(e).parents) {
+            if let Some(o) = self.op(p, name) { return Some(o) }
+        };
+        self.own_op(e, name)
+    }
+
+    // The op of `e` itself, not of its parents, named `name`.
+    pub fn own_op(&self, e: EffectId, name: Name) -> Option<Op> with Panic {
+        for &o in rows(&self.ops, self.effect(e).ops) { if o.name == name { return Some(o) } };
+        None
+    }
+
+    pub fn add_method(&mut self, head: Head, name: Name, f: FnId) with Alloc {
+        self.methods.insert(Member { head, name }, f);
+    }
+
+    pub fn method(&self, head: Head, name: Name) -> Option<FnId> {
+        self.methods.get(&Member { head, name }).copied()
+    }
+
+    pub fn add_assoc_const(&mut self, head: Head, name: Name, c: ConstId) with Alloc {
+        self.assoc_consts.insert(Member { head, name }, c);
+    }
+
+    pub fn assoc_const(&self, head: Head, name: Name) -> Option<ConstId> {
+        self.assoc_consts.get(&Member { head, name }).copied()
+    }
+
+    // Trait `e` requires or provides a method named `name`.
+    pub fn declare_method(&mut self, name: Name, e: EffectId) with Alloc, Panic {
+        let next = self.by_method.get(&name).copied();
+        self.by_method.insert(name, row_of(self.declaring.len()));
+        self.declaring.push(Declaring { of: e, next })
+    }
+
+    // The first of the traits declaring a method named `name`; each names the next's row.
+    pub fn traits_with(&self, name: Name) -> Option<Declaring> with Panic {
+        let i = *self.by_method.get(&name)?;
+        Some(self.declaring[usize::from(i)])
+    }
+
+    // The next trait declaring a method of the name `d` declares.
+    pub fn next_with(&self, d: Declaring) -> Option<Declaring> with Panic {
+        Some(self.declaring[usize::from(d.next?)])
+    }
+}

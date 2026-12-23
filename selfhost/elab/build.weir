@@ -1,0 +1,573 @@
+// One file's items from its lossless tree (elab::hir). Building resolves nothing and never fails:
+// the file parsed, so a child the grammar requires is there. Types and rows are in build_ty.weir,
+// facts in build_fact.weir, blocks and expressions in build_expr.weir, patterns in
+// build_pattern.weir.
+use std::buf::{Buf};
+use std::bytes::{find_byte};
+use std::string::{String};
+use ast::{Abi, Evaluable, Foreign, InlineHint, Policy, Recv as Receiving};
+use elab::build_expr::{block, expr};
+use elab::build_fact::{ensures, facts};
+use elab::build_pattern::{literal};
+use elab::build_ty::{At, assoc, bound, destruction, limiting, mutability, opt_ty, path, paths_in};
+use elab::build_ty::{row, targs, tparams, ty, tys, wheres};
+use elab::cx::{Cx};
+use elab::hir::{Attrs, Clause, Const, Effect, Enum, Expr, Extern, File, Fn, FnRow, Glue, Handler};
+use elab::hir::{Impl, Imported, Item, Limit, Op, Param, Recv, Struct, TParam, Trait, Type, TypeId};
+use elab::hir::{Use, Variant, Where};
+use elab::lose::{Lose, OneItem};
+use elab::name::{Name, SELF};
+use refuse::{Refuse};
+use surface::token::{Sym, Tok};
+use surface::tree::{Id, Kind, Tree};
+use surface::word::{Word};
+use table::{Span, put, rows};
+
+// Adds the file whose tree is `tree` and text `src`.
+pub fn file(cx: &mut Cx, tree: &Tree, src: &[u8]) with Alloc, Panic, Refuse, Lose {
+    let a = At { tree, src };
+    let uses: Buf<Use> = Buf::new();
+    let items: Buf<Item> = Buf::new();
+    cx.hir.lifted.clear();
+    for i in tree.nodes(tree.root()) {
+        if tree.is(i, Kind::Use) {
+            uses.push(use_line(cx, &a, i));
+            continue
+        };
+        cx.hir.chained = 0;
+        let ok = with OneItem {
+            items.push(item(cx, &a, i));
+            true
+        };
+        if !ok {
+            items.push(Item::Lost);
+            let t = tree.text(src, i);
+            lose(&t[..(find_byte(t, b'\n') ?? t.len())])
+        }
+    };
+    items.extend_from_slice(&cx.hir.lifted);
+    let uses = put(&mut cx.hir.uses, &uses);
+    let items = put(&mut cx.hir.items, &items);
+    cx.hir.files.push(File { uses, items })
+}
+
+fn use_line(cx: &mut Cx, a: &At, i: Id) -> Use with Alloc, Panic {
+    let segs = a.idents(cx, i);
+    let Some(list) = a.tree.child(i, Kind::UseList) else {
+        // `use a::b;`: whether `b` is a module or an item, `load` says.
+        let bound = if let Some(x) = a.tree.child(i, Kind::UseAlias) {
+            a.first(cx, x)
+        } else {
+            segs[segs.len() - 1]
+        };
+        let what = Imported::Module(bound);
+        return Use { path: cx.hir.path(&segs), what }
+    };
+    // `x`, `y as z`: each name but an alias's own starts an entry.
+    let names: Buf<(Name, Name)> = Buf::new();
+    for c in a.tree.parts(list) {
+        if a.tree.is(c, Kind::UseAlias) {
+            let bound = a.first(cx, c);
+            let (name, _) = names.pop().expect("an alias follows a name");
+            names.push((name, bound))
+        } else if let Some(Tok::Ident(_)) = a.tree.tok(c) {
+            let n = a.name(cx, c);
+            names.push((n, n))
+        }
+    };
+    let what = Imported::Items(put(&mut cx.hir.imports, &names));
+    Use { path: cx.hir.path(&segs), what }
+}
+
+// The number of the row pushed last on a table of `n`.
+fn last(n: usize) -> u32 with Panic {
+    u32::try_from(n - 1).expect("a program has fewer than 2^32 items")
+}
+
+fn item(cx: &mut Cx, a: &At, i: Id) -> Item with Alloc, Panic, Refuse {
+    if attribute(a, i, Word::Builtin).is_some() { return Item::Builtin(a.first(cx, i)) };
+    match a.tree.kind(i).expect("an item is a node") {
+        Kind::Fn => {
+            let f = function(cx, a, i);
+            cx.hir.fns.push(f);
+            Item::Fn(FnRow(last(cx.hir.fns.len())))
+        },
+        Kind::Struct => {
+            let s = strukt(cx, a, i);
+            cx.hir.structs.push(s);
+            Item::Struct(last(cx.hir.structs.len()))
+        },
+        Kind::Enum => {
+            let e = enumeration(cx, a, i);
+            cx.hir.enums.push(e);
+            Item::Enum(last(cx.hir.enums.len()))
+        },
+        Kind::Effect => {
+            let e = effect(cx, a, i);
+            cx.hir.effects.push(e);
+            Item::Effect(last(cx.hir.effects.len()))
+        },
+        Kind::Trait => {
+            let t = trait_(cx, a, i);
+            cx.hir.traits.push(t);
+            Item::Trait(last(cx.hir.traits.len()))
+        },
+        Kind::Impl => {
+            let m = implementation(cx, a, i);
+            cx.hir.impls.push(m);
+            Item::Impl(last(cx.hir.impls.len()))
+        },
+        Kind::Handler => {
+            let h = handler_(cx, a, i);
+            cx.hir.handlers.push(h);
+            Item::Handler(last(cx.hir.handlers.len()))
+        },
+        Kind::Const => {
+            let c = constant(cx, a, i);
+            cx.hir.consts.push(c);
+            Item::Const(last(cx.hir.consts.len()))
+        },
+        Kind::LimitItem => {
+            let name = a.first(cx, i);
+            let terms = limiting(cx, a, i).expect("a `limit` item has a limit");
+            cx.hir.limits.push(Limit { name, public: a.has(i, Word::Pub), terms });
+            Item::Limit(last(cx.hir.limits.len()))
+        },
+        Kind::Extern => {
+            let x = foreign(cx, a, i);
+            cx.hir.externs.push(x);
+            Item::Extern(last(cx.hir.externs.len()))
+        },
+        _ => Panic.panic("a file's nodes are its items"),
+    }
+}
+
+// The attribute `w` before item or member `i`.
+fn attribute(a: &At, i: Id, w: Word) -> Option<Id> with Panic {
+    for c in a.tree.nodes(i) {
+        if a.tree.is(c, Kind::ItemAttr) && a.tree.attr(c) == Some(w) { return Some(c) }
+    };
+    None
+}
+
+fn inline(a: &At, i: Id) -> Option<InlineHint> with Panic {
+    for t in a.tree.tokens(attribute(a, i, Word::Inline)?) {
+        let text = a.tree.text(a.src, t);
+        if text == b"always" { return Some(InlineHint::Always) };
+        if text == b"never" { return Some(InlineHint::Never) }
+    };
+    Some(InlineHint::Inline)
+}
+
+// A function, a method or a trait's method.
+fn function(cx: &mut Cx, a: &At, i: Id) -> Fn with Alloc, Panic, Refuse {
+    let t = a.tree;
+    let name = a.first(cx, i);
+    let tparams = tparams(cx, a, i);
+    let recv = if let Some(r) = t.child(i, Kind::Recv) { Some(receiver(a, r)) } else { None };
+    let params = params(cx, a, i, Kind::Param);
+    let ret = opt_ty(cx, a, i);
+    let limit = limiting(cx, a, i);
+    let row = row(cx, a, i);
+    let values = named(cx, params);
+    if recv.is_some() { values.push(SELF) };
+    let requires = facts(cx, a, i, Kind::Requires, &values);
+    let ensures = ensures(cx, a, i, &values);
+    let wheres = wheres(cx, a, i);
+    let (tparams, wheres) = in_place(cx, tparams, wheres);
+    let body = if let Some(b) = t.child(i, Kind::Block) { Some(block(cx, a, b)) } else { None };
+    let test = attribute(a, i, Word::Test).is_some();
+    Fn {
+        name,
+        public: a.has(i, Word::Pub),
+        test,
+        evaluable: if a.has(i, Word::Const) { Evaluable::Declared } else { Evaluable::Implied },
+        inline: inline(a, i),
+        tparams,
+        recv,
+        params,
+        ret,
+        limit,
+        row,
+        terminates: a.has(i, Word::Terminates),
+        requires,
+        ensures,
+        wheres,
+        body,
+    }
+}
+
+fn receiver(a: &At, i: Id) -> Recv with Panic {
+    if a.symbol(i, Sym::Amp) { Recv::Borrow(mutability(a, i)) } else { Recv::Value }
+}
+
+// `where X: B` on one of the item's own type parameters is `B` written on `X`: the parameters `ps`
+// with those of `ws`, and the others.
+fn in_place(cx: &mut Cx, ps: Span<TParam>, ws: Span<Where>) -> (Span<TParam>, Span<Where>) with
+    Alloc,
+    Panic,
+{
+    if ws.len == 0 { return (ps, ws) };
+    let tparams: Buf<TParam> = Buf::from_slice(rows(&cx.hir.tparams, ps));
+    let others: Buf<Where> = Buf::new();
+    for w in &Buf::from_slice(rows(&cx.hir.wheres, ws)) {
+        let own = if w.name.is_none() {
+            tparams.iter().position(|p| p.name == w.owner)
+        } else {
+            None
+        };
+        let Some(k) = own else {
+            others.push(*w);
+            continue
+        };
+        let bounds = Buf::from_slice(rows(&cx.hir.bounds, tparams[k].bounds));
+        bounds.extend_from_slice(rows(&cx.hir.bounds, w.bounds));
+        tparams[k].bounds = put(&mut cx.hir.bounds, &bounds)
+    };
+    (put(&mut cx.hir.tparams, &tparams), put(&mut cx.hir.wheres, &others))
+}
+
+// The names of parameters or fields `ps`.
+fn named(cx: &Cx, ps: Span<Param>) -> Buf<Name> with Alloc, Panic {
+    let out: Buf<Name> = Buf::new();
+    for p in rows(&cx.hir.params, ps) { out.push(p.name) };
+    out
+}
+
+// The parameters or fields among the children of `i`, of kind `k`.
+fn params(cx: &mut Cx, a: &At, i: Id, k: Kind) -> Span<Param> with Alloc, Panic, Refuse {
+    let out: Buf<Param> = Buf::new();
+    for c in a.tree.nodes(i) { if a.tree.is(c, k) { out.push(param(cx, a, c)) } };
+    put(&mut cx.hir.params, &out)
+}
+
+fn param(cx: &mut Cx, a: &At, i: Id) -> Param with Alloc, Panic, Refuse {
+    let of = opt_ty(cx, a, i);
+    let out = a.has(i, Word::Out);
+    // `&out T` is a `&mut T`.
+    if let (Some(t), true) = (of, out) {
+        of = Some(cx.hir.ty(Type::Borrow(ast::Mutability::Mut, t, None)))
+    };
+    // `held(g)`: the parameter's second name.
+    let names = a.idents(cx, i);
+    Param {
+        name: names[0],
+        ty: of,
+        out,
+        mutable: a.has(i, Word::Mut),
+        public: a.has(i, Word::Pub),
+        default: None,
+        held: a.has(i, Word::Held),
+        group: if 1 < names.len() { Some(names[1]) } else { None },
+        keep: a.has(i, Word::Keep),
+    }
+}
+
+fn attrs(a: &At, i: Id) -> Attrs with Panic {
+    let out = Attrs { destr: None, fix: false, affine: false, copy: false, align: None };
+    for c in a.tree.nodes(i) {
+        if a.tree.is(c, Kind::AlignAttr) { out.align = a.int(c) };
+        if !a.tree.is(c, Kind::Attr) { continue };
+        match a.tree.tok(a.opening(c)).expect("an attribute is a word").word() {
+            Word::Fix => out.fix = true,
+            Word::Affine => out.affine = true,
+            Word::Copy => out.copy = true,
+            w => out.destr = destruction(w),
+        }
+    };
+    out
+}
+
+fn strukt(cx: &mut Cx, a: &At, i: Id) -> Struct with Alloc, Panic, Refuse {
+    let t = a.tree;
+    let name = a.first(cx, i);
+    let tparams = tparams(cx, a, i);
+    let fields = if t.child(i, Kind::TupleField).is_some() {
+        positional(cx, a, i)
+    } else {
+        fields(cx, a, i, name)
+    };
+    let drop = if let Some(d) = t.child(i, Kind::DropGlue) {
+        let row = row(cx, a, d);
+        Some(Glue { row, body: block(cx, a, a.part(d, Kind::Block)) })
+    } else {
+        None
+    };
+    let values = named(cx, fields);
+    let invariant = facts(cx, a, i, Kind::Invariant, &values);
+    let on_abort = if let Some(c) = attribute(a, i, Word::OnAbort) {
+        Some(a.first(cx, c))
+    } else {
+        None
+    };
+    let unsafe_portable = if let Some(c) = t.child(i, Kind::UnsafePortable) {
+        let ns = a.idents(cx, c);
+        Some(put(&mut cx.hir.names, &ns))
+    } else {
+        None
+    };
+    Struct {
+        name,
+        public: a.has(i, Word::Pub),
+        tparams,
+        attrs: attrs(a, i),
+        fields,
+        invariant,
+        on_abort,
+        unsafe_portable,
+        drop,
+    }
+}
+
+// The fields of tuple struct `i`.
+fn positional(cx: &mut Cx, a: &At, i: Id) -> Span<Param> with Alloc, Panic, Refuse {
+    let out: Buf<Param> = Buf::new();
+    for c in a.tree.nodes(i) {
+        if !a.tree.is(c, Kind::TupleField) { continue };
+        let of = opt_ty(cx, a, c);
+        let name = cx.names.position(out.len());
+        out.push(Param {
+            name,
+            ty: of,
+            out: false,
+            mutable: false,
+            public: a.has(c, Word::Pub),
+            default: None,
+            held: false,
+            group: None,
+            keep: false,
+        })
+    };
+    put(&mut cx.hir.params, &out)
+}
+
+// The fields of struct `i`, named `name`. A default is a `const` of the field's type, named after
+// both, so that it does not number the file's others.
+fn fields(cx: &mut Cx, a: &At, i: Id, name: Name) -> Span<Param> with Alloc, Panic, Refuse {
+    let out: Buf<Param> = Buf::new();
+    for c in a.tree.nodes(i) {
+        if !a.tree.is(c, Kind::Param) { continue };
+        let f = param(cx, a, c);
+        for d in a.tree.nodes(c) {
+            if a.tree.is(d, Kind::Ty) { continue };
+            let e = expr(cx, a, d);
+            // The digit keeps `A_`'s `b` apart from `A`'s `_b`.
+            let t = String::from_fmt(f"default__{cx.names.text(name)}__0{cx.names.text(f.name)}");
+            let n = cx.names.of(t.as_bytes());
+            let n = cx.hir.lift(n, f.ty, e);
+            f.default = Some(cx.hir.expr(Expr::Name(n), a.tree.lo(d)))
+        };
+        out.push(f)
+    };
+    put(&mut cx.hir.params, &out)
+}
+
+fn enumeration(cx: &mut Cx, a: &At, i: Id) -> Enum with Alloc, Panic, Refuse {
+    let name = a.first(cx, i);
+    let tparams = tparams(cx, a, i);
+    let out: Buf<Variant> = Buf::new();
+    for c in a.tree.nodes(i) {
+        if !a.tree.is(c, Kind::Variant) { continue };
+        let name = a.first(cx, c);
+        out.push(Variant { name, fields: tys(cx, a, c), converts: a.has(c, Word::From) })
+    };
+    let variants = put(&mut cx.hir.variants, &out);
+    Enum { name, public: a.has(i, Word::Pub), tparams, attrs: attrs(a, i), variants }
+}
+
+fn effect(cx: &mut Cx, a: &At, i: Id) -> Effect with Alloc, Panic, Refuse {
+    let name = a.first(cx, i);
+    let tparams = tparams(cx, a, i);
+    let default = if let Some(d) = a.tree.child(i, Kind::EffectDefault) {
+        Some(bound(cx, a, d))
+    } else {
+        None
+    };
+    let out: Buf<Op> = Buf::new();
+    for c in a.tree.nodes(i) {
+        if !a.tree.is(c, Kind::Op) { continue };
+        let name = a.first(cx, c);
+        let params = params(cx, a, c, Kind::OpParam);
+        let ret = opt_ty(cx, a, c);
+        let values = named(cx, params);
+        let ensures = ensures(cx, a, c, &values);
+        out.push(Op { kind: a.control(c), name, params, ret, ensures })
+    };
+    let ops = put(&mut cx.hir.ops, &out);
+    let parents = paths_in(cx, a, i);
+    Effect { name, public: a.has(i, Word::Pub), tparams, parents, default, ops }
+}
+
+// A trait: its required methods are the ones without a body.
+fn trait_(cx: &mut Cx, a: &At, i: Id) -> Trait with Alloc, Panic, Refuse {
+    let t = a.tree;
+    let name = a.first(cx, i);
+    let tparams = tparams(cx, a, i);
+    let types: Buf<Name> = Buf::new();
+    let methods: Buf<Fn> = Buf::new();
+    let consts: Buf<Const> = Buf::new();
+    let row = None;
+    for c in t.nodes(i) {
+        match t.kind(c) {
+            Some(Kind::AssocType) => types.push(a.first(cx, c)),
+            Some(Kind::AssocRow) => row = Some(a.first(cx, c)),
+            Some(Kind::Const) => consts.push(constant(cx, a, c)),
+            Some(Kind::TraitMethod | Kind::ImplMethod) => methods.push(function(cx, a, c)),
+            _ => (),
+        }
+    };
+    let types = put(&mut cx.hir.names, &types);
+    let methods = put(&mut cx.hir.fns, &methods);
+    let consts = put(&mut cx.hir.consts, &consts);
+    Trait { name, public: a.has(i, Word::Pub), tparams, types, row, consts, methods }
+}
+
+// A `const`, an associated one or a trait's, which may have no value.
+fn constant(cx: &mut Cx, a: &At, i: Id) -> Const with Alloc, Panic, Refuse {
+    let name = a.first(cx, i);
+    let of = opt_ty(cx, a, i);
+    let init = None;
+    for c in a.tree.nodes(i) {
+        match a.tree.kind(c) {
+            Some(Kind::Ty | Kind::ItemAttr) => (),
+            _ => init = Some(expr(cx, a, c)),
+        }
+    };
+    Const { name, public: a.has(i, Word::Pub), ty: of, init }
+}
+
+fn implementation(cx: &mut Cx, a: &At, i: Id) -> Impl with Alloc, Panic, Refuse {
+    let t = a.tree;
+    // A named one writes its type parameters after its name.
+    let (name, tparams) = if let Some(n) = t.child(i, Kind::ImplName) {
+        (Some(a.first(cx, n)), tparams(cx, a, n))
+    } else {
+        (None, tparams(cx, a, i))
+    };
+    let of = if let Some(tr) = t.child(i, Kind::ImplTrait) {
+        let p = path(cx, a, a.part(tr, Kind::QualName));
+        Some((p, targs(cx, a, tr) ?? Span::none()))
+    } else {
+        None
+    };
+    let target = ty(cx, a, a.part(i, Kind::Ty));
+    let alias = if let Some(h) = t.child(i, Kind::ImplAlias) {
+        Some(path(cx, a, a.part(h, Kind::QualName)))
+    } else {
+        None
+    };
+    let methods: Buf<Fn> = Buf::new();
+    let types: Buf<(Name, TypeId)> = Buf::new();
+    let consts: Buf<Const> = Buf::new();
+    for c in t.nodes(i) {
+        match t.kind(c) {
+            Some(Kind::ImplMethod) if attribute(a, c, Word::Builtin).is_none() => {
+                methods.push(function(cx, a, c))
+            },
+            Some(Kind::Const) => consts.push(constant(cx, a, c)),
+            Some(Kind::AssocType) => types.push(assoc(cx, a, c)),
+            _ => (),
+        }
+    };
+    let methods = put(&mut cx.hir.fns, &methods);
+    let types = put(&mut cx.hir.assocs, &types);
+    let consts = put(&mut cx.hir.consts, &consts);
+    Impl { name, tparams, of, ty: target, alias, methods, types, consts }
+}
+
+fn handler_(cx: &mut Cx, a: &At, i: Id) -> Handler with Alloc, Panic, Refuse {
+    let t = a.tree;
+    let name = a.first(cx, i);
+    let tparams = tparams(cx, a, i);
+    let fields = params(cx, a, i, Kind::Param);
+    let effect = path(cx, a, a.part(i, Kind::QualName));
+    let args = targs(cx, a, i) ?? Span::none();
+    let serves = if let Some(s) = t.child(i, Kind::HandlerServes) {
+        Some(a.first(cx, s))
+    } else {
+        None
+    };
+    let answer = opt_ty(cx, a, i);
+    let row = row(cx, a, i);
+    let clauses: Buf<Clause> = Buf::new();
+    let finally = None;
+    let to = Handler {
+        name,
+        public: a.has(i, Word::Pub),
+        tparams,
+        fields,
+        recv: Receiving::Excl,
+        policy: Policy::Any,
+        cross: false,
+        fix: false,
+        destruct: false,
+        foreign: None,
+        effect,
+        args,
+        serves,
+        answer,
+        row,
+        clauses: Span::none(),
+        finally: None,
+    };
+    for c in t.nodes(i) {
+        match t.kind(c) {
+            Some(Kind::HandlerAttr) => match t.tok(a.opening(c)).expect("a word").word() {
+                Word::Shared => to.recv = Receiving::Shared,
+                Word::Strict => to.policy = Policy::Strict,
+                Word::Cross => to.cross = true,
+                Word::Fix => to.fix = true,
+                Word::Destruct => to.destruct = true,
+                Word::Link => to.foreign = Some(Foreign::Link),
+                _ => to.foreign = Some(Foreign::Model),
+            },
+            Some(Kind::Clause) => clauses.push(clause(cx, a, c)),
+            Some(Kind::Finally) => {
+                let cap = a.idents(cx, c).pop();
+                finally = Some((cap, block(cx, a, a.part(c, Kind::Block))))
+            },
+            _ => (),
+        }
+    };
+    to.clauses = put(&mut cx.hir.clauses, &clauses);
+    to.finally = finally;
+    to
+}
+
+fn clause(cx: &mut Cx, a: &At, i: Id) -> Clause with Alloc, Panic, Refuse {
+    let names = a.idents(cx, i);
+    let params = params(cx, a, i, Kind::Param);
+    let body = block(cx, a, a.part(i, Kind::Block));
+    let tparams = tparams(cx, a, i);
+    Clause {
+        kind: a.control(i),
+        inline: inline(a, i),
+        op: names[0],
+        tparams,
+        params,
+        ret: opt_ty(cx, a, i),
+        cont: if 1 < names.len() { Some(names[1]) } else { None },
+        body,
+    }
+}
+
+fn foreign(cx: &mut Cx, a: &At, i: Id) -> Extern with Alloc, Panic, Refuse {
+    let t = a.tree;
+    let abi = Abi::C;
+    for c in t.tokens(i) { if t.text(a.src, c) == b"\"C-unwind\"" { abi = Abi::CUnwind } };
+    let sig = function(cx, a, i);
+    let row = if let Some(r) = t.child(i, Kind::ExternRow) {
+        Some(paths_in(cx, a, r))
+    } else {
+        None
+    };
+    let link = None;
+    if let Some(l) = t.child(i, Kind::ExternLink) {
+        for c in t.tokens(l) {
+            if let Some(Tok::Str) = t.tok(c) {
+                if let Expr::Str(s) = literal(cx, a, c) { link = Some(s) }
+            }
+        }
+    };
+    Extern { abi, sig, row, link }
+}

@@ -1,0 +1,199 @@
+// Exits written after the `with` they leave (docs/surface.md §9 rule 10): to a loop, past one and
+// out of two `with`s at once, of several types, from a body that never ends, with owners moved on one
+// path, through a local that holds the borrow, a clause that resumes, and handlers whose fields end
+// with them.
+use std::buf::{Buf};
+
+struct S {
+    n: Str,
+} drop {
+    event(self.n)
+}
+
+#[on_abort = give_back]
+struct Held: linear {
+    n: Str,
+}
+
+fn give_back(l: Held) {
+    let Held { n } = l;
+    event(n)
+}
+
+struct View {
+    of: &S,
+    k: Int,
+}
+
+effect Nop {
+    fn nop() -> Int;
+}
+
+effect Ask {
+    once fn ask() -> Int;
+}
+
+handler Fin(b: &S) for Nop {
+    fn nop() {
+        1
+    }
+    finally {
+        event(self.b.n)
+    }
+}
+
+handler Views(v: View) for Nop {
+    fn nop() {
+        self.v.k
+    }
+    finally {
+        event(self.v.of.n)
+    }
+}
+
+handler Keeps(own: S, b: &S) for Nop {
+    fn nop() {
+        2
+    }
+}
+
+handler Resumes(b: &S) for Ask {
+    once fn ask() cont k {
+        resume k(4)
+    }
+    finally {
+        event(self.b.n)
+    }
+}
+
+handler Plain(k: Int) for Nop {
+    fn nop() {
+        self.k
+    }
+}
+
+fn eat(_s: S) {}
+
+fn step(c: Int) -> Result<Int, Int> {
+    if c > 3 { Err(c) } else { Ok(c) }
+}
+
+fn loops(n: Int) -> Int {
+    let sum = 0;
+    'out: for i in 0..n {
+        let l = S { n: "l" };
+        let r = with Fin(&l) {
+            if i == 1 { continue };
+            if i == 2 { continue 'out };
+            if i == 5 { break };
+            if i == 7 { return sum };
+            for j in 0..3 {
+                if j == 1 { continue };
+                if j == 2 { break }
+            };
+            i +% Nop.nop()
+        };
+        sum +%= r
+    };
+    sum
+}
+
+fn found(n: Int) -> Int {
+    let k = S { n: "k" };
+    let v = loop {
+        let l = S { n: "l" };
+        with Fin(&l) { if n > 1 { break 3 } else { break 4 } }
+    };
+    eat(k);
+    v
+}
+
+fn nested(c: Int) -> Result<Int, Int> {
+    let a = S { n: "a" };
+    let x = with Fin(&a) {
+        let b = S { n: "b" };
+        let y = with Keeps(S { n: "own" }, &b) {
+            let z = step(c)?;
+            if z == 2 { return Ok(9) };
+            z +% Nop.nop()
+        };
+        if y == 5 { return Err(5) };
+        y
+    };
+    Ok(x)
+}
+
+fn moved(c: Bool, d: Bool) -> Int {
+    let l = S { n: "l" };
+    let k = S { n: "k" };
+    let m = S { n: "m" };
+    with Fin(&l) {
+        if c { return 1 };
+        eat(k);
+        if d { return 2 };
+        eat(m);
+        3
+    }
+}
+
+fn through(c: Bool) -> Int {
+    let l = S { n: "l" };
+    let v = View { of: &l, k: 6 };
+    let w = &v;
+    let n = with Views(View { of: w.of, k: w.k }) {
+        if c { return 0 };
+        Nop.nop()
+    };
+    with Views(v) {
+        if n == 6 { return n };
+        1
+    }
+}
+
+fn asks(c: Bool) -> Int with Alloc {
+    let l = S { n: "l" };
+    let b: Buf<Int> = Buf::new();
+    b.push(1);
+    with Resumes(&l) {
+        let n = Ask.ask();
+        if c { return n };
+        n +% 1
+    }
+}
+
+fn locked(c: Int) -> Result<Int, Int> {
+    let s = S { n: "s" };
+    let l = Held { n: "held" };
+    let n = with Fin(&s) { step(c)? };
+    give_back(l);
+    Ok(n)
+}
+
+// Nothing of `Plain` runs as the exit crosses it, so the exit stays where it is.
+fn plain(c: Bool) -> Int {
+    let l = S { n: "l" };
+    let n = with Plain(3) {
+        if c { return 1 };
+        Nop.nop()
+    };
+    eat(l);
+    n
+}
+
+fn unit(c: Bool) {
+    let l = S { n: "l" };
+    with Fin(&l) {
+        if c { return };
+        event("on")
+    }
+    event("after")
+}
+
+fn main() -> Int with Alloc {
+    unit(true);
+    unit(false);
+    let n = nested(1).unwrap_or(0) +% nested(4).unwrap_or(1) +% locked(2).unwrap_or(0);
+    loops(9) +% found(2) +% n +% moved(true, false) +% moved(false, true) +% through(false) +% asks(
+        true,
+    ) +% plain(true)
+}

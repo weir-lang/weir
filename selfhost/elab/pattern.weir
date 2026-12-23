@@ -1,0 +1,316 @@
+// Patterns with their names resolved, and the tree of tests a `match` compiles to
+// (docs/surface.md §5 "Patterns"). `elab::resolve` makes the first from the text, `elab::tree`
+// the second, `elab::matching` Core W from it: Core W's `match` tests one enum at one place.
+//
+// An occurrence is a position in the value matched: the root, or a step from another.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveOrd, Eq, Ord};
+use elab::name::{Name};
+use elab::types::{DataId};
+use elab::wide::{Wide};
+use table::{Span, rows};
+use token::{IntTy};
+
+pub struct OccId(pub u32): forget copy;
+
+impl Eq for OccId = DeriveEq;
+
+pub const ROOT: OccId = OccId(0);
+
+// From a value to a part of it. A slice's parts are read in this order.
+pub enum Step: forget copy {
+    // A variant's or a struct's component, an array's or a slice's element.
+    At(u32),
+    // The elements of a slice from the first number to the second, counted from the start where
+    // it is the lesser, from the end where it is the greater.
+    Segment(u32, u32),
+    // Element `len - j`.
+    FromEnd(u32),
+    // The elements after the first `k` and before the last `m`.
+    Rest(u32, u32),
+}
+
+impl Eq for Step = DeriveEq;
+impl Ord for Step = DeriveOrd;
+
+pub struct Occ: forget copy {
+    pub of: OccId,
+    pub step: Step,
+}
+
+pub struct ResolvedId(pub u32): forget copy;
+
+impl Eq for ResolvedId = DeriveEq;
+
+// `_`, whatever wrote it.
+pub const ANY: ResolvedId = ResolvedId(0);
+
+// A name bound. One under a `&` pattern copies out: `reads` counts the `&`s at its own position.
+pub struct Binder: forget copy {
+    pub name: Name,
+    pub reads: Option<u32>,
+}
+
+// Inclusive bounds of integers, or of `char`s by scalar value; `dom`: the type's own, when known.
+pub struct Ints: forget copy {
+    pub chars: Bool,
+    pub lo: Wide,
+    pub hi: Wide,
+    pub suffix: Option<IntTy>,
+    pub dom: Option<(Wide, Wide)>,
+}
+
+// A slice's elements: all of them, or with a rest those before and after it.
+pub struct SlicePat: forget copy {
+    pub prefix: Span<ResolvedId>,
+    pub rest: Option<Option<Binder>>,
+    pub suffix: Span<ResolvedId>,
+    // The names of its segments, whose elements are `_`.
+    pub parts: Span<(Binder, Step)>,
+}
+
+pub enum Pat: forget copy {
+    Any,
+    Bind(Binder),
+    At(Binder, ResolvedId),
+    Variant(DataId, u32, Span<ResolvedId>),
+    // A tuple's too: a pattern for each field in order.
+    Struct(DataId, Span<ResolvedId>),
+    Array(Span<ResolvedId>),
+    Slice(SlicePat),
+    Ints(Ints),
+    Bool(Bool),
+    // `true`: bytes.
+    Str(Bool, Name),
+    Or(Span<ResolvedId>),
+}
+
+pub struct TreeId(pub u32): forget copy;
+
+// What component `i` of a tested variant is bound to.
+pub enum Slot: forget copy {
+    // Nothing reads it.
+    Wild,
+    // The name of the arm it leads to at once.
+    User(Name),
+    // A fresh name, made of the first one bound there.
+    Fresh(Option<Name>),
+    // Read only to build the variant again.
+    Rebuild,
+}
+
+pub struct Alt: forget copy {
+    pub variant: u32,
+    pub slots: Span<Slot>,
+}
+
+// Variants that share the tree below them; several only when it reads nothing of them.
+pub struct Case: forget copy {
+    pub alts: Span<Alt>,
+    pub then: TreeId,
+}
+
+pub struct Bound: forget copy {
+    pub by: Binder,
+    pub at: OccId,
+}
+
+pub struct IntCase: forget copy {
+    pub lo: Wide,
+    pub hi: Wide,
+    pub suffix: Option<IntTy>,
+    pub then: TreeId,
+}
+
+// Disjoint intervals in the arms' order; with no `rest` they cover the type.
+pub struct IntTest: forget copy {
+    pub at: OccId,
+    pub chars: Bool,
+    pub dom: Option<(Wide, Wide)>,
+    pub cases: Span<IntCase>,
+    pub rest: Option<TreeId>,
+}
+
+// The lengths a slice's elements are read at: one, or every length from the sum on.
+pub enum Length: forget copy {
+    Exactly(u32),
+    AtLeast(u32, u32),
+}
+
+pub struct SliceTest: forget copy {
+    pub at: OccId,
+    // One length each, the least first.
+    pub exact: Span<(u32, TreeId)>,
+    pub longer: Option<(Length, TreeId)>,
+    pub rest: Option<TreeId>,
+}
+
+pub enum Tree: forget copy {
+    Leaf(u32, Span<Bound>),
+    // An arm with a guard, what it still tests in a chain, and what is tried when either fails.
+    Guard(u32, Span<Bound>, Span<(OccId, ResolvedId)>, TreeId),
+    // A step of a chain: patterns that bind nothing, what is tried when all hold and when not.
+    Test(Span<(OccId, ResolvedId)>, TreeId, TreeId),
+    Switch(OccId, DataId, Span<Case>),
+    Ints(IntTest),
+    Bool(OccId, TreeId, TreeId),
+    // `true`: bytes.
+    Str(OccId, Bool, Span<(Name, TreeId)>, TreeId),
+    // What holds its parts, which tests nothing.
+    Struct(OccId, DataId, TreeId),
+    Array(OccId, u32, TreeId),
+    Slice(SliceTest),
+    // No value reaches it.
+    Fail,
+}
+
+// How a tree names an occurrence.
+pub enum Seen: forget copy {
+    // `true`: where a guard has run.
+    Bind(Bool),
+    Test,
+    // Taken apart; `true`: a struct, so that a borrow of it reaches its parts.
+    Parts(Bool),
+}
+
+pub struct Match {
+    pub pats: Buf<Pat>,
+    pub lists: Buf<ResolvedId>,
+    pub parts: Buf<(Binder, Step)>,
+    pub occs: Buf<Occ>,
+    pub trees: Buf<Tree>,
+    pub binds: Buf<Bound>,
+    pub slots: Buf<Slot>,
+    pub alts: Buf<Alt>,
+    pub cases: Buf<Case>,
+    pub ints: Buf<IntCase>,
+    pub strs: Buf<(Name, TreeId)>,
+    pub lengths: Buf<(u32, TreeId)>,
+    pub tests: Buf<(OccId, ResolvedId)>,
+}
+
+impl Match {
+    pub fn new() -> Match with Alloc {
+        let m = Match {
+            pats: Buf::new(),
+            lists: Buf::new(),
+            parts: Buf::new(),
+            occs: Buf::new(),
+            trees: Buf::new(),
+            binds: Buf::new(),
+            slots: Buf::new(),
+            alts: Buf::new(),
+            cases: Buf::new(),
+            ints: Buf::new(),
+            strs: Buf::new(),
+            lengths: Buf::new(),
+            tests: Buf::new(),
+        };
+        m.pats.push(Pat::Any);
+        m.occs.push(Occ { of: ROOT, step: Step::At(0) });
+        m
+    }
+
+    pub fn pat(&self, p: ResolvedId) -> Pat with Panic {
+        self.pats[usize::from(p.0)]
+    }
+
+    pub fn tree(&self, t: TreeId) -> Tree with Panic {
+        self.trees[usize::from(t.0)]
+    }
+
+    pub fn occ(&self, o: OccId) -> Occ with Panic {
+        self.occs[usize::from(o.0)]
+    }
+
+    pub fn add_pat(&mut self, p: Pat) -> ResolvedId with Alloc, Panic {
+        if p is Pat::Any { return ANY };
+        self.pats.push(p);
+        ResolvedId(u32::try_from(self.pats.len() - 1).expect("a `match` has few patterns"))
+    }
+
+    pub fn add_tree(&mut self, t: Tree) -> TreeId with Alloc, Panic {
+        self.trees.push(t);
+        TreeId(u32::try_from(self.trees.len() - 1).expect("a `match` has few tests"))
+    }
+
+    // The part of `of` one `step` away.
+    pub fn part(&mut self, of: OccId, step: Step) -> OccId with Alloc, Panic {
+        // The first is the value matched, no part.
+        for o in &self.occs[1..], i in 1u32.. {
+            if o.of == of && o.step == step { return OccId(i) }
+        };
+        self.occs.push(Occ { of, step });
+        OccId(u32::try_from(self.occs.len() - 1).expect("a `match` has few positions"))
+    }
+
+    // Whether `o` is `of` or a part of it.
+    pub fn within(&self, of: OccId, o: OccId) -> Bool with Panic {
+        o == of || self.below(of, o).is_some()
+    }
+
+    // The step from `of` towards `o`, a part of it.
+    pub fn below(&self, of: OccId, o: OccId) -> Option<Step> with Panic {
+        let o = o;
+        while o != ROOT {
+            let at = self.occ(o);
+            if at.of == of { return Some(at.step) };
+            o = at.of
+        };
+        None
+    }
+
+    // The trees right below `t`, in order.
+    pub fn branches(&self, t: TreeId) -> Buf<TreeId> with Alloc, Panic {
+        let out: Buf<TreeId> = Buf::new();
+        match self.tree(t) {
+            Tree::Leaf(_, _) | Tree::Fail => (),
+            Tree::Guard(_, _, _, t) | Tree::Struct(_, _, t) | Tree::Array(_, _, t) => out.push(t),
+            Tree::Switch(_, _, cs) => { for c in rows(&self.cases, cs) { out.push(c.then) } },
+            Tree::Ints(i) => {
+                for c in rows(&self.ints, i.cases) { out.push(c.then) };
+                if let Some(t) = i.rest { out.push(t) }
+            },
+            Tree::Bool(_, t, f) | Tree::Test(_, t, f) => {
+                out.push(t);
+                out.push(f)
+            },
+            Tree::Str(_, _, cs, rest) => {
+                for c in rows(&self.strs, cs) { out.push(c.1) };
+                out.push(rest)
+            },
+            Tree::Slice(s) => {
+                for c in rows(&self.lengths, s.exact) { out.push(c.1) };
+                if let Some((_, t)) = s.longer { out.push(t) };
+                if let Some(t) = s.rest { out.push(t) }
+            },
+        };
+        out
+    }
+
+    // Each occurrence `t` names and how, added to `out`; `past`: whether a guard has run.
+    pub fn seen(&self, t: TreeId, past: Bool, out: &mut Buf<(OccId, Seen)>) with Alloc, Panic {
+        let past = past;
+        match self.tree(t) {
+            Tree::Leaf(_, bs) => {
+                for b in rows(&self.binds, bs) { out.push((b.at, Seen::Bind(past))) }
+            },
+            Tree::Guard(_, bs, ts, _) => {
+                past = true;
+                for b in rows(&self.binds, bs) { out.push((b.at, Seen::Bind(true))) };
+                for t in rows(&self.tests, ts) { out.push((t.0, Seen::Test)) }
+            },
+            Tree::Test(ts, _, _) => {
+                for t in rows(&self.tests, ts) { out.push((t.0, Seen::Test)) }
+            },
+            Tree::Switch(o, _, _) | Tree::Bool(o, _, _) => out.push((o, Seen::Test)),
+            Tree::Str(o, _, _, _) => out.push((o, Seen::Test)),
+            Tree::Ints(i) => out.push((i.at, Seen::Test)),
+            Tree::Slice(s) => out.push((s.at, Seen::Test)),
+            Tree::Struct(o, _, _) => out.push((o, Seen::Parts(true))),
+            Tree::Array(o, _, _) => out.push((o, Seen::Parts(false))),
+            Tree::Fail => (),
+        };
+        for &b in &self.branches(t) { self.seen(b, past, out) }
+    }
+}

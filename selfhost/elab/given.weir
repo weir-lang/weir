@@ -1,0 +1,315 @@
+// The prelude's declarations, which every program has and none prints (elab::prog): read by the
+// Core W front end from the text the native backend also carries, and entered as any item's.
+//
+// Only the shapes the prelude uses are read; a test holds the text equal to src/prelude.rs, so a
+// new one is met by the panic below the first time this runs.
+use std::buf::{Buf};
+use ast;
+use ast::{Destr};
+use elab::cx::{Cx};
+use elab::hir::{FileId};
+use elab::name::{Name};
+use elab::prog::{Answer, Clause, Data, Effect, Handler, HandlerText, Held, Item, Limit, Op, PRELUDE};
+use elab::prog::{Param, Shape, Sort, TParam, Variant, Field};
+use elab::types::{BoundExpr, CapParam, EffectId, FnTy, NO_BOUND, NO_ORIGINS, Region, Ty, TyId};
+use front;
+use parse::{Diag};
+use table::{List, Span, put};
+
+// A prelude that does not parse is this package's fault.
+handler Broken for Diag with Panic {
+    tail fn error(_lo, _hi, _msg) {}
+    fn stop() {
+        Panic.panic("the prelude parses")
+    }
+}
+
+// Enters the prelude.
+pub fn given(cx: &mut Cx) with Alloc, Panic {
+    let prog = with Broken { front::given() };
+    cx.prog.given = u32::try_from(prog.items.len()).expect("a short prelude");
+    // Names first, so a type may name a later item.
+    for i in &prog.items {
+        match i {
+            ast::Item::Struct(s) => {
+                let core = cx.names.of(s.name.as_bytes());
+                let tparams = tparams(cx, &s.tparams);
+                let d = data(cx, core, tparams, s.destr, s.copy);
+                cx.scopes.declare_prelude(core, Item::Data(d))
+            },
+            ast::Item::Enum(e) => {
+                let core = cx.names.of(e.name.as_bytes());
+                let tparams = tparams(cx, &e.tparams);
+                let d = data(cx, core, tparams, e.destr, e.copy);
+                cx.scopes.declare_prelude(core, Item::Data(d))
+            },
+            ast::Item::Effect(e) => {
+                let core = cx.names.of(e.name.as_bytes());
+                let tparams = tparams(cx, &e.tparams);
+                let id = cx.prog.add_effect(Effect {
+                    core,
+                    name: core,
+                    file: FileId(0),
+                    order: PRELUDE,
+                    tparams,
+                    parents: Span::none(),
+                    ops: Span::none(),
+                    default: NO_BOUND,
+                    of_trait: None,
+                });
+                cx.scopes.declare_prelude(core, Item::Effect(id))
+            },
+            ast::Item::Limit(l) => {
+                let core = cx.names.of(l.name.as_bytes());
+                let expr = BoundExpr(List(0));
+                let id = cx.prog.add_limit(Limit { core, order: PRELUDE, from: 0, expr });
+                cx.scopes.declare_prelude(core, Item::Limit(id))
+            },
+            _ => (),
+        }
+    };
+    for i in &prog.items {
+        match i {
+            ast::Item::Struct(s) => fields(cx, s),
+            ast::Item::Enum(e) => variants(cx, e),
+            ast::Item::Effect(e) => ops(cx, e),
+            ast::Item::Handler(h) => handler_head(cx, h),
+            _ => (),
+        }
+    }
+}
+
+fn data(
+    cx: &mut Cx,
+    core: Name,
+    tparams: Span<TParam>,
+    destr: Destr,
+    copy: Bool,
+) -> elab::types::DataId with Alloc, Panic {
+    cx.prog.add_data(Data {
+        core,
+        name: core,
+        file: FileId(0),
+        order: PRELUDE,
+        public: true,
+        tparams,
+        destr,
+        fix: false,
+        affine: false,
+        copy,
+        align: None,
+        homed: false,
+        shape: Shape::Struct(Span::none()),
+        invariant: Span::none(),
+        on_abort: None,
+        unsafe_portable: None,
+        drop: None,
+        converts: Span::none(),
+        cloned: None,
+    })
+}
+
+fn data_of(cx: &Cx, core: Name) -> elab::types::DataId with Panic {
+    let Some(Item::Data(d)) = cx.prog.item(core) else {
+        Panic.panic("the prelude declares the type")
+    };
+    d
+}
+
+fn fields(cx: &mut Cx, s: &ast::StructDecl) with Alloc, Panic {
+    let core = cx.names.of(s.name.as_bytes());
+    let d = data_of(cx, core);
+    let out: Buf<Field> = Buf::new();
+    for f in &s.fields { out.push(Field { param: param(cx, f), public: true, default: None }) };
+    let fs = put(&mut cx.prog.fields, &out);
+    cx.prog.set_shape(d, Shape::Struct(fs))
+}
+
+fn variants(cx: &mut Cx, e: &ast::EnumDecl) with Alloc, Panic {
+    let core = cx.names.of(e.name.as_bytes());
+    let d = data_of(cx, core);
+    let out: Buf<Variant> = Buf::new();
+    for v in &e.variants {
+        let name = cx.names.of(v.name.as_bytes());
+        let fields = tys(cx, &v.fields);
+        out.push(Variant { core: name, name, fields })
+    };
+    let vs = put(&mut cx.prog.variants, &out);
+    cx.prog.set_shape(d, Shape::Enum(vs));
+    for i in 0..vs.len {
+        let v = cx.prog.variant(d, i);
+        cx.scopes.declare_prelude(v.name, Item::Variant(d, i))
+    }
+}
+
+fn effect_of(cx: &mut Cx, name: &[u8]) -> EffectId with Alloc, Panic {
+    let core = cx.names.of(name);
+    let Some(Item::Effect(e)) = cx.prog.item(core) else {
+        Panic.panic("the prelude declares the effect")
+    };
+    e
+}
+
+fn ops(cx: &mut Cx, e: &ast::EffectDecl) with Alloc, Panic {
+    let id = effect_of(cx, e.name.as_bytes());
+    let parents: Buf<EffectId> = Buf::new();
+    for p in &e.parents { parents.push(effect_of(cx, p.as_bytes())) };
+    let out: Buf<Op> = Buf::new();
+    for o in &e.ops {
+        let name = cx.names.of(o.name.as_bytes());
+        let params = params(cx, &o.params);
+        let ret = ty(cx, &o.ret);
+        out.push(Op {
+            name,
+            kind: o.kind,
+            params,
+            ret,
+            row: None,
+            terminates: o.terminates,
+            ensures: Span::none(),
+        })
+    };
+    let ops = put(&mut cx.prog.ops, &out);
+    let parents = put(&mut cx.prog.parents, &parents);
+    let row = &mut cx.prog.effects[usize::from(id.0)];
+    row.ops = ops;
+    row.parents = parents
+}
+
+// A handler's head: what installs it reads its row and its fields, nothing its clauses.
+fn handler_head(cx: &mut Cx, h: &ast::HandlerDecl) with Alloc, Panic {
+    let core = cx.names.of(h.name.as_bytes());
+    let effect = effect_of(cx, h.effect.as_bytes());
+    let caps: Buf<CapParam> = Buf::new();
+    for c in &h.caps {
+        let name = cx.names.of(c.name.as_bytes());
+        let of = effect_of(cx, c.effect.as_bytes());
+        caps.push(CapParam {
+            name,
+            effect: of,
+            args: List(0),
+            region: None,
+            bound: NO_BOUND,
+            reserve: false,
+        })
+    };
+    let caps = cx.types.caps.list(&caps);
+    let fields = params(cx, &h.fields);
+    let clauses: Buf<Clause> = Buf::new();
+    for c in &h.clauses {
+        let op = cx.names.of(c.op.as_bytes());
+        clauses.push(Clause {
+            kind: c.kind,
+            inline: None,
+            op,
+            params: Span::none(),
+            cont: None,
+            body: None,
+        })
+    };
+    let clauses = put(&mut cx.prog.clauses, &clauses);
+    let id = cx.prog.add_handler(Handler {
+        core,
+        file: FileId(0),
+        order: PRELUDE,
+        tparams: Span::none(),
+        effect,
+        args: List(0),
+        caps,
+        fields,
+        recv: h.attrs.recv,
+        policy: h.attrs.policy,
+        cross: false,
+        fix: h.attrs.fix,
+        destr: h.attrs.destr,
+        serves: None,
+        foreign: None,
+        answer: Answer::Open,
+        self_ty: None,
+        from: HandlerText::None,
+        clauses,
+        finally: None,
+    });
+    cx.scopes.declare_prelude(core, Item::Handler(id))
+}
+
+fn tparams(cx: &mut Cx, ps: &Buf<ast::TypeParam>) -> Span<TParam> with Alloc, Panic {
+    let out: Buf<TParam> = Buf::new();
+    for p in ps {
+        let name = cx.names.of(p.name.as_bytes());
+        let default = if let Some(t) = &p.default { Some(ty(cx, t)) } else { None };
+        out.push(TParam {
+            name,
+            sort: Sort::Type,
+            destr: p.bound.destr,
+            copy: p.bound.copy,
+            portable: false,
+            fix: false,
+            owned: false,
+            drops: None,
+            reflect: None,
+            canon: Span::none(),
+            default,
+        })
+    };
+    put(&mut cx.prog.tparams, &out)
+}
+
+fn params(cx: &mut Cx, ps: &Buf<ast::Param>) -> Span<Param> with Alloc, Panic {
+    let out: Buf<Param> = Buf::new();
+    for p in ps { out.push(param(cx, p)) };
+    put(&mut cx.prog.params, &out)
+}
+
+fn param(cx: &mut Cx, p: &ast::Param) -> Param with Alloc, Panic {
+    let name = cx.names.of(p.name.as_bytes());
+    let of = ty(cx, &p.ty);
+    Param { name, ty: of, held: Held::No, keep: p.keep, mutable: p.mutable, out: p.out }
+}
+
+fn tys(cx: &mut Cx, ts: &Buf<ast::Ty>) -> List<TyId> with Alloc, Panic {
+    let out: Buf<TyId> = Buf::new();
+    for t in ts { out.push(ty(cx, t)) };
+    cx.types.list(&out)
+}
+
+fn ty(cx: &mut Cx, t: &ast::Ty) -> TyId with Alloc, Panic {
+    let out = match t {
+        ast::Ty::Unit => Ty::Unit,
+        ast::Ty::Int => Ty::Int,
+        ast::Ty::Bool => Ty::Bool,
+        ast::Ty::Str => Ty::Str,
+        ast::Ty::Never => Ty::Never,
+        &ast::Ty::Fixed(i) => Ty::Fixed(i),
+        ast::Ty::Param(n) => Ty::Param(cx.names.of(n.as_bytes())),
+        ast::Ty::Named(n, _, args) => {
+            let core = cx.names.of(n.as_bytes());
+            let Some(Item::Data(d)) = cx.prog.item(core) else {
+                return cx.types.of(Ty::Param(core))
+            };
+            Ty::Named(d, None, tys(cx, args))
+        },
+        ast::Ty::Mem(_) => Ty::Mem(Region::Ambient),
+        ast::Ty::Borrow(m, u, _) => {
+            let u = ty(cx, u);
+            Ty::Borrow(*m, u, NO_ORIGINS)
+        },
+        ast::Ty::Slice(u) => Ty::Slice(ty(cx, u)),
+        ast::Ty::Mutex(u) => Ty::Mutex(ty(cx, u)),
+        ast::Ty::Fn(f) => {
+            let params = tys(cx, &f.params);
+            let ret = ty(cx, &f.ret);
+            let none: List<CapParam> = List(0);
+            return cx.types.fn_ty(FnTy {
+                regions: List(0),
+                caps: none,
+                params,
+                ret,
+                limit: None,
+                portable: false,
+            })
+        },
+        _ => Panic.panic("the prelude names a type of another shape"),
+    };
+    cx.types.of(out)
+}

@@ -3,14 +3,15 @@
 use std::buf::{Buf};
 use std::string::{String};
 use ast::{Count};
+use table::{rows};
 use native::types::{TyId, Ty, ROOT};
-use native::index::{Index, FnId, rows, Sort};
+use native::index::{Index, FnId, Sort};
 use native::lower::{Cx, Filled, in_memory, result_rep};
 use native::layout::{Tag};
 use native::expr::{signed};
 use native::mir::{Mir, Build, Code, FunId, Rep, Val, Cast, Test, Rt, Case, Inst as Do};
 use native::mir::{cast, load, past, test, each_use};
-use native::refuse::{Refuse, refuse};
+use refuse::{Refuse, refuse};
 
 // The arguments of a call that has none.
 const NONE: [Val; 0] = [Val::Null; 0];
@@ -119,6 +120,15 @@ fn visit(m: &Mir, w: &mut Walk, f: FunId, fills: Bool) with Alloc, Panic, Refuse
                 "a `const` that allocates while it is evaluated",
                 m.texts[usize::from(fun.label.0)].as_bytes(),
             ),
+            // What only computes, or ends a run the checker's evaluation did not.
+            Do::Runtime(_, Rt::HeapFree, _) | Do::Runtime(_, Rt::Halt, _) => (),
+            Do::Runtime(_, Rt::Fatal, _) | Do::Runtime(_, Rt::FatalBounds, _) => (),
+            Do::Runtime(_, Rt::FatalDetail, _) => (),
+            // The checker's evaluation traced nothing, and took none of the run's coins.
+            Do::Runtime(_, _, _) => refuse(
+                "a `const` whose evaluation would show",
+                m.texts[usize::from(fun.label.0)].as_bytes(),
+            ),
             _ => (),
         };
         each_use(m, fun, i, |v, _| read.push(v));
@@ -224,11 +234,7 @@ fn variant(cx: &mut Cx, idx: &Index, t: TyId, v: Val) with Alloc, Panic, Code, R
     cx.layout(idx, t);
     let done = label();
     let names: Buf<Case> = Buf::new();
-    let i = 0u32;
-    for _ in rows(&idx.variants, idx.data(d).variants) {
-        names.push(Case { value: u64::from(i), to: label() });
-        i += 1
-    }
+    for value in 0..u64::from(idx.data(d).variants.len) { names.push(Case { value, to: label() }) };
     match cx.layouts.tag(t) {
         Stored(r) => Code.switch(r, load(r, v, 1), &names, done),
         Tag::Null(empty) => {

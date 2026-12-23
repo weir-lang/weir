@@ -1,0 +1,405 @@
+// Associated rows (docs/surface.md §10): `row E;` in a trait and `T::E` in rows. An item generic in
+// a row is lowered once at *stand-ins*, effects of one op that nothing handles, one for each row
+// it names; `rows` then copies it at each row the program calls it at. Here: which items are
+// generic in which rows, and what row a type has as an implementer.
+//
+// A row is a list of effects in the order of their names, each once.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::map::{HashMap};
+use std::slice::{sort_by};
+use ast::{Kind};
+use elab::core::{FnId, HandlerId};
+use elab::cx::{Cx};
+use elab::hir::{FileId};
+use elab::name::{Name, SELF_PARAM_TY, SELF_TY};
+use elab::prog::{CanonId, Effect, Kin, Op, Order, Sort, TParam};
+use elab::traits::{may_abort};
+use elab::types::{DataId, EffectId, NO_BOUND, Ty, TyId, UNIT};
+use table::{List, Span, put, rows};
+
+pub struct Row(pub List<EffectId>): forget copy;
+
+impl Eq for Row = DeriveEq;
+
+// A row an item is generic in: the row of its type parameter `param`, as an implementer of `of`.
+pub struct Slot: forget copy {
+    pub param: Name,
+    pub of: EffectId,
+    pub stand_in: EffectId,
+}
+
+// A type parameter with the row it has where an item is read.
+pub struct Has: forget copy {
+    pub param: Name,
+    pub row: Row,
+}
+
+// An `impl` of a trait that has a row, a closure's included.
+pub struct RowImpl: forget copy {
+    pub of: EffectId,
+    pub handler: HandlerId,
+    pub canon: CanonId,
+    pub target: TyId,
+    pub tparams: Span<TParam>,
+    // The effects its methods' rows write.
+    pub fixed: Row,
+    // The type parameters whose rows its own has, each with the trait whose row it is.
+    pub params: Span<Slot>,
+    // The rows of those where it was lowered.
+    pub has: Span<Has>,
+    // Its own stand-in, by which a copy takes any wider row.
+    pub own: EffectId,
+    // A closure's: printed only at the rows reached.
+    pub closure: Bool,
+    // The next one of the same `Kin`.
+    pub kin: Option<usize>,
+}
+
+// The rows of the type parameters of the item being read, and what `F::E` names in it.
+pub struct RowTab {
+    pub slots: Buf<Slot>,
+    pub has: Buf<Has>,
+    pub impls: Buf<RowImpl>,
+    // The last `impl` of each `Kin`, and each handler's.
+    by_kin: HashMap<Kin, usize>,
+    by_handler: HashMap<HandlerId, usize>,
+    generic: HashMap<FnId, Span<Slot>>,
+    // Each stand-in, with the slot it is a function's for.
+    stand_ins: HashMap<EffectId, Option<Slot>>,
+    // The item's being read: `here` its parameters', `atoms` by the name written (`Self`, `F`).
+    pub here: Buf<Has>,
+    pub atoms: Buf<Slot>,
+}
+
+impl RowTab {
+    pub fn new() -> RowTab with Alloc {
+        RowTab {
+            slots: Buf::new(),
+            has: Buf::new(),
+            impls: Buf::new(),
+            by_kin: HashMap::new(),
+            by_handler: HashMap::new(),
+            generic: HashMap::new(),
+            stand_ins: HashMap::new(),
+            here: Buf::new(),
+            atoms: Buf::new(),
+        }
+    }
+
+    // The rows function `f` is generic in, when it is in any.
+    pub fn of_fn(&self, f: FnId) -> Option<Span<Slot>> {
+        self.generic.get(&f).copied()
+    }
+
+    pub fn add(&mut self, k: Kin, m: RowImpl) with Alloc {
+        let i = self.impls.len();
+        let m = m;
+        m.kin = self.by_kin.insert(k, i);
+        self.by_handler.insert(m.handler, i);
+        self.impls.push(m)
+    }
+
+    // The row in `impls` of handler `h`'s.
+    pub fn impl_of(&self, h: HandlerId) -> Option<usize> {
+        self.by_handler.get(&h).copied()
+    }
+
+    // Forgets the `impl` of the closure declared last, whose struct is `d` and handler `h`.
+    pub fn retract(&mut self, h: HandlerId, d: DataId) with Free {
+        if self.by_handler.remove(&h).is_none() { return };
+        if let Some(m) = self.impls.pop() {
+            self.by_kin.remove(&Kin { of: m.of, for_data: Some(d) });
+        }
+    }
+
+    pub fn is_stand_in(&self, e: EffectId) -> Bool {
+        self.stand_ins.get(&e).is_some()
+    }
+
+    // The parameter and the trait of a function's stand-in.
+    pub fn slot(&self, e: EffectId) -> Option<Slot> {
+        *self.stand_ins.get(&e)?
+    }
+
+    // The stand-in that `head::E` names in the item being read.
+    pub fn atom(&self, head: Name) -> Option<EffectId> {
+        for a in &self.atoms { if a.param == head { return Some(a.stand_in) } };
+        None
+    }
+}
+
+// `es` as a row.
+pub fn row(cx: &mut Cx, es: &[EffectId]) -> Row with Alloc, Panic {
+    let out: Buf<EffectId> = Buf::new();
+    for &e in es { if !out.contains(&e) { out.push(e) } };
+    sort_by(&mut out[..], |a, b| text(cx, *a) < text(cx, *b));
+    Row(cx.types.effects.list(&out))
+}
+
+fn text(cx: &Cx, e: EffectId) -> &[u8] with Panic {
+    cx.names.text(cx.prog.effect(e).core)
+}
+
+// Whether trait `e` declares a row.
+pub fn has_row(cx: &Cx, e: EffectId) -> Bool with Panic {
+    let r = cx.prog.effect(e);
+    if let Some(t) = r.of_trait { t.row.is_some() } else { false }
+}
+
+// A stand-in of the item declared at `order`, named `<item>__<suffix>`, printed before it.
+fn stand_in(cx: &mut Cx, item: Name, suffix: &[u8], order: Order, file: FileId) -> EffectId with
+    Alloc,
+    Panic,
+{
+    let t: Buf<u8> = Buf::from_slice(cx.names.text(item));
+    t.extend_from_str("__");
+    t.extend_from_slice(suffix);
+    let core = cx.names.of(&t);
+    let op = cx.names.of(b"__row");
+    let op = Op {
+        name: op,
+        kind: Kind::Fallible,
+        params: Span::none(),
+        ret: UNIT,
+        row: None,
+        terminates: false,
+        ensures: Span::none(),
+    };
+    let one = [op];
+    let ops = put(&mut cx.prog.ops, &one);
+    cx.prog.add_effect(Effect {
+        core,
+        name: core,
+        file,
+        order,
+        tparams: Span::none(),
+        parents: Span::none(),
+        ops,
+        default: NO_BOUND,
+        of_trait: None,
+    })
+}
+
+// Starts function `f`, whose type parameters `ps` are bounded by traits with a row: each gets a
+// stand-in. Its signature is lowered next, its rows' `F::E` read by `RowTab::atom`.
+pub fn enter_fn(cx: &mut Cx, f: FnId, ps: &[(Name, EffectId)]) with Alloc, Panic {
+    leave(cx);
+    if ps.is_empty() { return };
+    let r = cx.prog.fn_of(f);
+    let out: Buf<Slot> = Buf::new();
+    for &(p, of) in ps {
+        let suffix: Buf<u8> = Buf::from_slice(cx.names.text(p));
+        suffix.extend_from_str("__E");
+        let e = stand_in(cx, r.core, &suffix, r.order, r.file);
+        let s = Slot { param: p, of, stand_in: e };
+        cx.rowful.stand_ins.insert(e, Some(s));
+        out.push(s)
+    };
+    let slots = put(&mut cx.rowful.slots, &out);
+    cx.rowful.generic.insert(f, slots);
+    again(cx, f)
+}
+
+// The rows of function `f` as those of the item being read: before its body is lowered.
+pub fn again(cx: &mut Cx, f: FnId) with Alloc, Panic {
+    leave(cx);
+    let Some(ss) = cx.rowful.of_fn(f) else { return };
+    for i in 0..ss.count() {
+        let s = rows(&cx.rowful.slots, ss)[i];
+        let one = [s.stand_in];
+        let r = row(cx, &one);
+        cx.rowful.here.push(Has { param: s.param, row: r });
+        let head = if s.param == SELF_PARAM_TY { SELF_TY } else { s.param };
+        cx.rowful.atoms.push(Slot { param: head, of: s.of, stand_in: s.stand_in })
+    }
+}
+
+// Starts the `impl` whose handler is `h`: one stand-in, its own, for its row and that of each of
+// its parameters `ps`.
+pub fn enter_impl(cx: &mut Cx, h: HandlerId, ps: &[(Name, EffectId)]) -> EffectId with
+    Alloc,
+    Panic,
+{
+    leave(cx);
+    let r = cx.prog.handler(h);
+    let own = stand_in(cx, r.core, b"E", r.order, r.file);
+    cx.rowful.stand_ins.insert(own, None);
+    let one = [own];
+    let at = row(cx, &one);
+    cx.rowful.atoms.push(Slot { param: SELF_TY, of: r.effect, stand_in: own });
+    for &(p, of) in ps {
+        cx.rowful.here.push(Has { param: p, row: at });
+        cx.rowful.atoms.push(Slot { param: p, of, stand_in: own })
+    };
+    own
+}
+
+// The rows of `impl` handler `h` as those of the item being read: before its clauses are lowered.
+pub fn again_impl(cx: &mut Cx, h: HandlerId) with Alloc, Panic {
+    leave(cx);
+    let Some(i) = cx.rowful.impl_of(h) else { return };
+    let m = cx.rowful.impls[i];
+    if m.closure { return };
+    cx.rowful.atoms.push(Slot { param: SELF_TY, of: m.of, stand_in: m.own });
+    for k in 0..m.has.count() {
+        let w = rows(&cx.rowful.has, m.has)[k];
+        let s = rows(&cx.rowful.slots, m.params)[k];
+        cx.rowful.here.push(w);
+        cx.rowful.atoms.push(Slot { param: w.param, of: s.of, stand_in: m.own })
+    }
+}
+
+// A closure's `impl`'s stand-in, its handler `h`; the item it is in stays the one being read.
+pub fn closure_stand_in(cx: &mut Cx, h: HandlerId) -> EffectId with Alloc, Panic {
+    let r = cx.prog.handler(h);
+    let own = stand_in(cx, r.core, b"E", r.order, r.file);
+    cx.rowful.stand_ins.insert(own, None);
+    own
+}
+
+pub fn leave(cx: &mut Cx) with Free {
+    cx.rowful.here.clear();
+    cx.rowful.atoms.clear()
+}
+
+// Binds the type parameters `ps` in `pat` so that it is `t` up to regions; `sub` gains what they
+// are.
+pub fn fits(cx: &Cx, pat: TyId, t: TyId, ps: Span<TParam>, sub: &mut Buf<(Name, TyId)>) -> Bool with
+    Alloc,
+    Panic,
+{
+    if let Ty::Param(n) = cx.types.get(pat) {
+        for p in rows(&cx.prog.tparams, ps) {
+            let Sort::Type = p.sort else { continue };
+            if p.name != n { continue };
+            for &(m, u) in &*sub { if m == n { return alike(cx, u, t) } };
+            sub.push((n, t));
+            return true
+        }
+    };
+    let (a, b): (Buf<TyId>, Buf<TyId>) = (Buf::new(), Buf::new());
+    if !heads(cx, pat, t, &mut a, &mut b) { return false };
+    for &x in &a, &y in &b { if !fits(cx, x, y, ps, sub) { return false } };
+    true
+}
+
+fn alike(cx: &Cx, a: TyId, b: TyId) -> Bool with Alloc, Panic {
+    let none: Buf<(Name, TyId)> = Buf::new();
+    a == b || fits(cx, a, b, Span::none(), &mut none)
+}
+
+// Whether `a` and `b` have one form but for their regions; the types each holds.
+fn heads(cx: &Cx, a: TyId, b: TyId, xs: &mut Buf<TyId>, ys: &mut Buf<TyId>) -> Bool with
+    Alloc,
+    Panic,
+{
+    let one = |x, y| {
+        xs.push(x);
+        ys.push(y);
+        true
+    };
+    match (cx.types.get(a), cx.types.get(b)) {
+        (Ty::Named(d, _, ts), Ty::Named(e, _, us)) => {
+            if d != e { return false };
+            xs.extend_from_slice(cx.types.tys(ts));
+            ys.extend_from_slice(cx.types.tys(us));
+            xs.len() == ys.len()
+        },
+        (Ty::Boxed(_, x), Ty::Boxed(_, y)) | (Ty::RRef(_, x), Ty::RRef(_, y)) => one(x, y),
+        (Ty::Ptr(_, x), Ty::Ptr(_, y)) | (Ty::Gen(_, x), Ty::Gen(_, y)) => one(x, y),
+        (Ty::Slice(x), Ty::Slice(y)) | (Ty::Atomic(x), Ty::Atomic(y)) => one(x, y),
+        (Ty::Mutex(x), Ty::Mutex(y)) => one(x, y),
+        (Ty::Borrow(m, x, _), Ty::Borrow(n, y, _)) => if m == n { one(x, y) } else { false },
+        (Ty::Rc(m, _, x), Ty::Rc(n, _, y)) => if m == n { one(x, y) } else { false },
+        (Ty::Array(m, x), Ty::Array(n, y)) => if m == n { one(x, y) } else { false },
+        (Ty::Mem(_), Ty::Mem(_)) => true,
+        _ => a == b,
+    }
+}
+
+// The `impl` of trait `e` that serves `t`, one whose target fits, and what its type parameters are.
+pub fn serving(cx: &Cx, e: EffectId, t: TyId) -> Option<(RowImpl, Buf<(Name, TyId)>)> with
+    Alloc,
+    Panic,
+{
+    let kin = cx.kin(e, t);
+    loop {
+        let next = cx.rowful.by_kin.get(&kin).copied();
+        while let Some(i) = next {
+            let m = cx.rowful.impls[i];
+            let sub: Buf<(Name, TyId)> = Buf::new();
+            if fits(cx, m.target, t, m.tparams, &mut sub) { return Some((m, sub)) };
+            next = m.kin
+        };
+        if kin.for_data.is_none() { return None };
+        kin.for_data = None
+    }
+}
+
+// The row `t` has as an implementer of `e`, the type parameters' in `has`; `None` where no `impl`
+// serves it.
+pub fn row_of(cx: &mut Cx, e: EffectId, t: TyId, has: &Buf<Has>) -> Option<Row> with Alloc, Panic {
+    let out: Buf<EffectId> = Buf::new();
+    if !gather(cx, e, t, has, &mut out) { return None };
+    Some(row(cx, &out))
+}
+
+fn gather(cx: &Cx, e: EffectId, t: TyId, has: &Buf<Has>, out: &mut Buf<EffectId>) -> Bool with
+    Alloc,
+    Panic,
+{
+    if let Ty::Param(p) = cx.types.get(t) {
+        for h in has {
+            if h.param == p {
+                out.extend_from_slice(cx.types.effects.get(h.row.0));
+                return true
+            }
+        };
+        return false
+    };
+    let Some((m, sub)) = serving(cx, e, t) else { return false };
+    out.extend_from_slice(cx.types.effects.get(m.fixed.0));
+    for s in rows(&cx.rowful.slots, m.params) {
+        for &(n, u) in &sub {
+            if n == s.param { if !gather(cx, s.of, u, has, out) { return false } }
+        }
+    };
+    true
+}
+
+// `row_of` in the item being read.
+pub fn row_here(cx: &mut Cx, e: EffectId, t: TyId) -> Option<Row> with Alloc, Panic {
+    let has: Buf<Has> = Buf::from_slice(&cx.rowful.here);
+    row_of(cx, e, t, &has)
+}
+
+// The ops of trait `e` at row `r`: each whose row names the trait's own holds `r` after its own.
+pub fn ops_at(cx: &mut Cx, e: EffectId, r: Row) -> Buf<Op> with Alloc, Panic {
+    let t = cx.prog.effect(e);
+    let out: Buf<Op> = Buf::from_slice(rows(&cx.prog.ops, t.ops));
+    let named = if let Some(w) = t.of_trait { w.in_row } else { NO_NAMES };
+    for o in &mut out {
+        if !cx.types.names.get(named).contains(&o.name) { continue };
+        let held: Buf<EffectId> = Buf::new();
+        if let Some(l) = o.row { held.extend_from_slice(cx.types.effects.get(l)) };
+        for &x in cx.types.effects.get(r.0) { if !held.contains(&x) { held.push(x) } };
+        for &x in &held { if may_abort(cx, x) { o.kind = Kind::Fallible } };
+        o.row = Some(cx.types.effects.list(&held))
+    };
+    out
+}
+
+pub const NO_NAMES: List<Name> = List(0);
+
+// The effects an installation of trait `e` at row `r` supplies, in Core W's order: its ops' rows',
+// first written first.
+pub fn supplies(cx: &mut Cx, e: EffectId, r: Row) -> Buf<EffectId> with Alloc, Panic {
+    let out: Buf<EffectId> = Buf::new();
+    for o in &ops_at(cx, e, r) {
+        if let Some(l) = o.row {
+            for &x in cx.types.effects.get(l) { if !out.contains(&x) { out.push(x) } }
+        }
+    };
+    out
+}

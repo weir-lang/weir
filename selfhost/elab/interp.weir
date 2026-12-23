@@ -1,0 +1,127 @@
+// `f"…"` (docs/surface.md §5): the value whose `Display` writes its pieces in order,
+// `&formatted_then(&formatted(&"a", &x), &"b")` over `std::string`'s functions. Each hole is
+// evaluated and borrowed where the literal is; one with a format specification is a view of that
+// borrow. Two holes first are preceded by `&""`, so each call takes at most one.
+use std::buf::{Buf};
+use ast::{Mutability};
+use elab::core::{NodeId};
+use elab::cx::{Cx};
+use elab::hir::{Expr, ExprId, Piece, UnOp};
+use elab::lower::{expr};
+use elab::name::{NONE, Name};
+use elab::types::{TyId};
+use elab::view::{Number, printed, std_call};
+use refuse::{Refuse};
+use surface::spec::{Align, Format, Show, Spec, spec_of};
+use table::{Span, rows};
+use token::{IntTy};
+
+// An operand of the calls.
+struct Item: forget copy {
+    e: ExprId,
+    hole: Bool,
+}
+
+pub fn text(cx: &mut Cx, ps: Span<Piece>, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
+    let items: Buf<Item> = Buf::new();
+    for i in 0..ps.count() {
+        match rows(&cx.hir.pieces, ps)[i] {
+            Piece::Text(t) => if t != NONE {
+                items.push(Item { e: borrowed_text(cx, t), hole: false })
+            },
+            Piece::Hole(e, s) => items.push(Item { e: hole(cx, e, s), hole: true }),
+        }
+    };
+    let n = items.len();
+    if n == 0 || 1 < n && items[0].hole && items[1].hole {
+        items.insert(0, Item { e: borrowed_text(cx, NONE), hole: false })
+    };
+    let all = items[0].e;
+    for i in 1..items.len() {
+        let name = if i == 1 { "formatted__std__string" } else { "formatted_then__std__string" };
+        let call = std_call(cx, name, &[all, items[i].e]);
+        all = borrowed(cx, call)
+    };
+    expr(cx, all, want)
+}
+
+fn borrowed(cx: &mut Cx, e: ExprId) -> ExprId with Alloc, Panic {
+    cx.hir.expr(Expr::Borrow(Mutability::Shared, e), 0)
+}
+
+fn borrowed_text(cx: &mut Cx, t: Name) -> ExprId with Alloc, Panic {
+    let e = cx.hir.expr(Expr::Str(t), 0);
+    borrowed(cx, e)
+}
+
+// `&e`, `e` read through its borrows, or what writes it as `spec` asks, borrowed.
+fn hole(cx: &mut Cx, e: ExprId, spec: Option<Name>) -> ExprId with Alloc, Panic, Refuse {
+    let (layers, number) = printed(cx, e);
+    let e = e;
+    for _ in 0..layers { e = cx.hir.expr(Expr::Unary(UnOp::Deref, e), 0) };
+    let x = borrowed(cx, e);
+    let Some(s) = spec else { return x };
+    let text: Buf<u8> = Buf::from_slice(cx.names.text(s));
+    let Spec::Taken(f) = spec_of(&text) else { cx.later("this format specification") };
+    let v = viewed(cx, x, f, number);
+    borrowed(cx, v)
+}
+
+// The view writing `x` as `f` asks: its type's, or a number's where it asks what only numbers
+// have.
+fn viewed(cx: &mut Cx, x: ExprId, f: Format, number: Number) -> ExprId with Alloc, Panic, Refuse {
+    let fill = cx.hir.expr(Expr::Char(f.fill), 0);
+    let flags = count(cx, flags(f), IntTy::U32);
+    let width = count(cx, u64::from(f.width ?? 0), IntTy::Usize);
+    let precision = count(cx, u64::from(f.precision ?? 0), IntTy::Usize);
+    let as_number = match f.show {
+        Show::Debug => {
+            let shown = std_call(cx, "debugged__std__debug", &[x]);
+            if f.width.is_none() { return shown };
+            let shown = borrowed(cx, shown);
+            return std_call(cx, "padded__std__string", &[shown, fill, flags, width, precision])
+        },
+        Show::LowerHex | Show::UpperHex | Show::Binary | Show::Octal => Number::Int,
+        Show::LowerExp | Show::UpperExp => Number::Float,
+        Show::Display => match number {
+            Number::Other if f.plus || f.alt || f.zero => Number::Int,
+            n => n,
+        },
+    };
+    match as_number {
+        Number::Int => std_call(cx, "int_fmt__std__string", &[x, fill, flags, width]),
+        Number::Float => {
+            std_call(cx, "float_fmt__std__string", &[x, fill, flags, width, precision])
+        },
+        Number::Other => std_call(cx, "padded__std__string", &[x, fill, flags, width, precision]),
+    }
+}
+
+fn count(cx: &mut Cx, n: u64, t: IntTy) -> ExprId with Alloc, Panic {
+    cx.hir.expr(Expr::Int(n, Some(t)), 0)
+}
+
+// A specification's flags as `std::string`'s views read them: the alignment in bits 0 and 1, `+`
+// 4, `#` 8, `0` 16, a precision given 32, and the form from bit 8.
+fn flags(f: Format) -> u64 {
+    let bits: u64 = match f.align {
+        None => 0,
+        Some(Align::Left) => 1,
+        Some(Align::Center) => 2,
+        Some(Align::Right) => 3,
+    };
+    bits |= match f.show {
+        Show::Display | Show::Debug => 0,
+        Show::LowerHex => 0x100,
+        Show::UpperHex => 0x200,
+        Show::Binary => 0x300,
+        Show::Octal => 0x400,
+        Show::LowerExp => 0x500,
+        Show::UpperExp => 0x600,
+    };
+    if f.plus { bits |= 4 };
+    if f.alt { bits |= 8 };
+    if f.zero { bits |= 16 };
+    if f.precision.is_some() { bits |= 32 };
+    bits
+}

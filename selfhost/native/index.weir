@@ -11,9 +11,9 @@ use std::map::{HashMap};
 use std::cmp::{Eq, Hash, DeriveEq, DeriveHash};
 use ast::{InlineHint, Kind};
 use token::{IntTy, FloatTy};
-use native::intern::{List};
+use table::{List, Span, rows};
 use native::types::{TyId, Ty, DataId, Region, Access, Types, Binds, Env, EnvId, NEVER, UNIT, NO_TYS};
-use native::op::{Op};
+use builtin::{Op};
 
 // An identifier of the program, or text made from one.
 pub struct Name(pub u32): forget copy;
@@ -53,18 +53,6 @@ impl Eq for VarId = DeriveEq;
 impl Eq for CapVar = DeriveEq;
 impl Eq for LoopId = DeriveEq;
 
-// Rows `at..at + len` of the table of `T`.
-pub struct Span<T>: forget copy {
-    pub at: u32,
-    pub len: u32,
-}
-
-// The rows of `t` that `s` names.
-pub fn rows<T>(t: &Buf<T>, s: Span<T>) -> &{t} [T] with Panic {
-    let at = usize::from(s.at);
-    &t[at..at + usize::from(s.len)]
-}
-
 pub enum Item: forget copy {
     Fn(FnId),
     Data(DataId),
@@ -75,9 +63,8 @@ pub enum Item: forget copy {
     // An `extern` linked to C's: its call is refused. Any other is a function.
     Extern,
     Limit,
-    // A built-in, whose name no item or local takes in a call: the slice's, or one it leaves out.
+    // A built-in, whose name no item or local takes in a call.
     Op(Op),
-    Unlowered,
 }
 
 // How many type and region parameters a declaration has.
@@ -522,8 +509,6 @@ pub enum Expr: forget copy {
     BinderVariant(u32),
     // A form outside the slice, in the words its refusal uses.
     Beyond(Str),
-    // A call of a built-in outside the slice.
-    Unlowered(Name),
 }
 
 pub struct Index {
@@ -708,21 +693,15 @@ impl Index {
 
     // The place of field `n` in variant `v` of `d`.
     pub fn field_at(&self, d: DataId, v: u32, n: Name) -> Option<u32> with Panic {
-        let i = 0u32;
-        for f in self.fields_of(d, v) {
-            if f.name == n { return Some(i) };
-            i +%= 1
-        }
+        for f in self.fields_of(d, v), i in 0u32.. { if f.name == n { return Some(i) } };
         None
     }
 
     // The place of op `n` among effect `e`'s, and its declaration.
     pub fn op_at(&self, e: EffectId, n: Name) -> Option<(u32, OpDecl)> with Panic {
-        let i = 0u32;
-        for o in rows(&self.op_decls, self.effect(e).ops) {
-            if o.name == n { return Some((i, *o)) };
-            i +%= 1
-        }
+        for o in rows(&self.op_decls, self.effect(e).ops), i in 0u32.. {
+            if o.name == n { return Some((i, *o)) }
+        };
         None
     }
 
