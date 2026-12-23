@@ -12,12 +12,12 @@ impl<'s> Parser<'s> {
         r
     }
 
-    /// `{ stmt… [tail] }`. A declaration never starts inside a block: one there means the
-    /// block's `}` was left out, reported once, and the declaration is parsed as such.
+    /// `{ stmt… [tail] }`. No declaration but a `const` starts inside a block: one there means
+    /// the block's `}` was left out, reported once, and the declaration is parsed as such.
     fn block_body(&mut self) -> PResult<()> {
         self.expect_sym(Sym::LBrace)?;
         while !self.eat_sym(Sym::RBrace) {
-            if self.is_eof() || self.at_decl_start() {
+            if self.is_eof() || (self.at_decl_start() && !self.is_kw("const")) {
                 return self.expected("`}`");
             }
             // Recover the block once, not every remaining statement, at the nesting limit.
@@ -40,6 +40,13 @@ impl<'s> Parser<'s> {
             return self.member(Self::recover_block_stmt, |p| {
                 p.let_stmt()?;
                 Ok(SyntaxKind::StmtLet)
+            });
+        }
+        if self.is_kw("const") {
+            return self.member(Self::recover_block_stmt, |p| {
+                p.bump_kw();
+                p.const_decl()?;
+                Ok(SyntaxKind::Const)
             });
         }
         let before = self.pos;
@@ -668,11 +675,15 @@ impl<'s> Parser<'s> {
         })
     }
 
-    /// `{ f: e, g, … }`: a field without `: e` is shorthand for `g: g` (surface.md §5).
+    /// `{ f: e, g, …, ..base }`: a field without `: e` is shorthand for `g: g`, and `..base`,
+    /// last, gives every field not named (surface.md §5).
     fn field_inits(&mut self) -> PResult<()> {
         self.with_struct_lit(true, |p| {
             p.with_range(true, |p| {
                 p.comma_list(Sym::LBrace, Sym::RBrace, |p| {
+                    if p.is_sym(Sym::DotDot) {
+                        return p.struct_base();
+                    }
                     p.sub(SyntaxKind::FieldInit, |p| {
                         p.field_ident("a struct literal")?;
                         if p.eat_sym(Sym::Colon) {
@@ -685,6 +696,37 @@ impl<'s> Parser<'s> {
                 })
             })
         })
+    }
+
+    /// `..e` of a literal's braces, which end after it.
+    fn struct_base(&mut self) -> PResult<()> {
+        self.sub(SyntaxKind::StructBase, |p| {
+            p.bump();
+            if p.is_sym(Sym::RBrace) {
+                return p.expected(
+                    "the value that gives the other fields, `..base` (a bare `..` is a pattern's)",
+                );
+            }
+            p.expr()
+        })?;
+        if self.is_sym(Sym::Comma) {
+            let last = self.is_sym_at(1, Sym::RBrace);
+            let msg = match last {
+                true => "`..base` ends the literal: no comma follows it",
+                false => "`..base` ends the literal: write the fields given before it",
+            };
+            if !last {
+                return self.err_here(msg);
+            }
+            let comma = self.span();
+            self.old_form(
+                comma,
+                msg,
+                ("drop the comma", true),
+                vec![(comma, String::new())],
+            );
+        }
+        Ok(())
     }
 
     fn primary_expr(&mut self) -> PResult<()> {
@@ -929,7 +971,17 @@ impl<'s> Parser<'s> {
                     if p.is_sym(Sym::LBracket) {
                         p.cap_args_node()?;
                     }
-                    p.name()
+                    match p.is_sym_at(1, Sym::Dot) {
+                        true => p.field_path()?,
+                        false => p.name()?,
+                    }
+                    if p.is_sym(Sym::LBracket) {
+                        return p.err_here(
+                            "`destroy` ends a local or a field of one, never an element: assign over it, `v[i] = x`, which drops the old one, or take it out of its `Buf`, `v.remove(i)`"
+                                .to_string(),
+                        );
+                    }
+                    Ok(())
                 }),
                 "forget" => self.sub(SyntaxKind::ExprForget, |p| {
                     p.bump_kw();
@@ -1127,6 +1179,42 @@ impl<'s> Parser<'s> {
             self.targs_required()?;
         }
         Ok(())
+    }
+
+    /// `x.f.0`: a local and a path of its fields.
+    fn field_path(&mut self) -> PResult<()> {
+        let m = self.begin();
+        self.sub(SyntaxKind::ExprName, Self::name)?;
+        let depth = self.depth;
+        while self.is_sym(Sym::Dot) {
+            self.descend()?;
+            self.bump();
+            let field = self.peek().kind;
+            if matches!(field, TokenKind::Int(_, None) | TokenKind::Float(None)) {
+                self.bump();
+            } else {
+                self.name()?;
+            }
+            self.end(m, SyntaxKind::ExprField);
+        }
+        self.depth = depth;
+        Ok(())
+    }
+
+    /// Whether the `with` at the cursor, after a closure's parameters, starts its body and not
+    /// its row: a handler with a binder, `::<…>`, capabilities or arguments, none of which an
+    /// effect of a row takes. `with H { … }` alone is a row.
+    fn with_is_body(&self) -> bool {
+        if self.is_sym_at(2, Sym::Assign) {
+            return true;
+        }
+        let mut at = 2;
+        while self.is_sym_at(at, Sym::ColonColon) && self.peek_at(at + 1).kind == TokenKind::Ident {
+            at += 2;
+        }
+        self.is_sym_at(at, Sym::ColonColon)
+            || self.is_sym_at(at, Sym::LBracket)
+            || self.is_sym_at(at, Sym::LParen)
     }
 
     /// A block where a struct literal is allowed again: a construct's body.
@@ -1592,7 +1680,9 @@ impl<'s> Parser<'s> {
             self.closure_ret_ty()?;
             ends_fn = self.ty_ending_in_fn().is_some();
         }
-        self.opt_row()?;
+        if !(self.is_kw("with") && self.with_is_body()) {
+            self.opt_row()?;
+        }
         if self.is_sym(Sym::LBrace) {
             return self.block_expr();
         }

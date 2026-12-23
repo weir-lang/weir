@@ -19,7 +19,7 @@ use super::{
     CHAR_DOM, Enums, FirstRow, Interval, Occ, Pat, SliceCell, SliceLen, alternatives, byte_pat,
     slice_cell, split_lengths, str_written,
 };
-use crate::surface::lower::env::Env;
+use crate::surface::lower::env::{Env, fields_shown};
 use crate::syntax::{Span, encode_char};
 
 #[cfg(test)]
@@ -964,13 +964,7 @@ fn show(env: &Env, occ: &mut Occ, path: &HashMap<Occ, Step>) -> String {
             .collect()
     };
     match path.get(occ) {
-        Some(Step::Variant(v, n)) => {
-            let name = env.variant_shown(v);
-            if *n == 0 {
-                return name;
-            }
-            format!("{name}({})", parts(occ, *n).join(", "))
-        }
+        Some(Step::Variant(v, n)) => env.variant_with(v, &parts(occ, *n)),
         Some(Step::Bool(b)) => b.to_string(),
         Some(Step::Char(c)) => format!("'{}'", encode_char(*c)),
         Some(Step::Int(v)) => v.clone(),
@@ -981,14 +975,7 @@ fn show(env: &Env, occ: &mut Occ, path: &HashMap<Occ, Step>) -> String {
         }
         // A struct by the fields some arm tests, then `..` for the others.
         Some(Step::Struct(name, fields)) => {
-            let mut shown: Vec<String> = (fields.iter().zip(parts(occ, fields.len())))
-                .filter(|(_, s)| s != "_")
-                .map(|(f, s)| format!("{f}: {s}"))
-                .collect();
-            if shown.len() < fields.len() {
-                shown.push("..".to_string());
-            }
-            format!("{name} {{ {} }}", shown.join(", "))
+            format!("{name} {}", fields_shown(fields, &parts(occ, fields.len())))
         }
         Some(Step::Array(len)) => format!("[{}]", parts(occ, *len).join(", ")),
         // A slice by its elements, a class of every length from its arity on with `..` between

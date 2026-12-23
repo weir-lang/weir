@@ -821,10 +821,9 @@ fn main() -> usize with Alloc, Panic {
 }
 
 /// `x.len()` naming only `ExactSizeIterator::len`, which the receiver's type does not implement,
-/// says so (S-Cap, at the call) and suggests what has a `len` there: `String`'s `byte_len`, the
-/// byte view's built-in one dereference into a `&&[u8]` binder; applied, the program is left
-/// with no `S-` error (the agent benchmark's simple-linked-list-t2 and ocr-numbers-t1, r10817:
-/// `len-cap.weir`, `len-cap-ref.weir`).
+/// says so (S-Cap, at the call) and suggests what has a `len` there, `String`'s `byte_len`;
+/// applied, the program is left with no `S-` error (the agent benchmark's simple-linked-list-t2,
+/// r10817: `len-cap.weir`).
 #[test]
 fn trait_only_method_names_what_the_receiver_has() {
     let string = "use std::string::{String};
@@ -836,22 +835,7 @@ fn main() -> usize with Alloc {
     n
 }
 ";
-    let rows = "use std::buf::{Buf};
-fn main() -> usize with Alloc {
-    let rows: Buf<&[u8]> = Buf::new();
-    rows.push(b\"abc\");
-    let n: usize = 0;
-    for row in &rows {
-        n +%= row.len();
-    }
-    destroy rows;
-    n
-}
-";
-    let cases = [
-        (string, "`String` does not implement", "s.byte_len()"),
-        (rows, "`&[u8]` does not implement", "(*row).len()"),
-    ];
+    let cases = [(string, "`String` does not implement", "s.byte_len()")];
     for (src, says, written) in cases {
         let path = Path::new("len.weir");
         let ds = diagnostics::collect(&analyse(path, src), Scope::Check);
@@ -1004,22 +988,6 @@ fn main() -> usize with Alloc, Panic {
 struct Included: copy { n: Int }
 fn lo(b: B<Int>) -> Int { match b { B::Included(n) => n, _ => 0 } }
 fn main() -> Int { lo(Included(1)) }
-",
-        "fn main() -> usize with Alloc {
-    let s: &[u8] = b\"abc\";
-    let b = Box::new(&s);
-    b.len()
-}
-",
-        "fn main() -> usize with Alloc {
-    let s: &[u8] = b\"abc\";
-    let b = Box::new(Box::new(&s));
-    b.len()
-}
-",
-        "struct S: forget { b: & &[u8] }
-fn f(s: &S) -> usize { s.b.len() }
-fn main() -> usize { 0 }
 ",
     ];
     for src in cases {

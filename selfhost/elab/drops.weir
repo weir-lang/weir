@@ -198,7 +198,7 @@ fn stores(cx: &Cx, q: Part, x: Name) -> u32 with Panic {
     let (n, looped) = (0u32, false);
     if let Part::Node(m) = q {
         match cx.core.get(m) {
-            Node::Loop(_, _) | Node::For(_) => looped = true,
+            Node::Loop(_, _) | Node::For { .. } => looped = true,
             Node::Assign(to, _) => if state_field(cx, to) == Some(x) { n += 1 },
             _ => (),
         }
@@ -723,6 +723,8 @@ fn stays(cx: &Cx, n: NodeId) -> Bool with Panic {
     match cx.core.get(n) {
         Node::Unit | Node::Int(_, _) | Node::Float(_, _) | Node::Bool(_) | Node::Char(_) => true,
         Node::Str(_) | Node::ByteStr(_) | Node::Const(_) | Node::Closure(_) => true,
+        // One bound already is dropped in its turn, from its own slot.
+        Node::Var(x) => cx.names.made_as(x) is Some((Fresh::Ordered | Fresh::Operand, _)),
         _ => lends(cx, n),
     }
 }
@@ -908,12 +910,12 @@ fn visit(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with
             block(cx, p, b, f, t);
             p.in_unsafe = was
         },
-        Node::Par(w) => {
-            value(cx, p, w.n, f, t);
+        Node::Par { var, n, body, .. } => {
+            value(cx, p, n, f, t);
             let l = p.open();
-            let i = p.declare(cx, w.var, INT);
+            let i = p.declare(cx, var, INT);
             f.set(p.slots[i], true);
-            block_here(cx, p, w.body, f, t);
+            block_here(cx, p, body, f, t);
             p.close(l, f)
         },
         Node::OnAbort(x, g) => {
@@ -997,11 +999,11 @@ fn visit(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with
             if w.breaks.is_empty() { f.dead = true } else { *f = joined(p, &w.breaks, &changed) };
             left(p, &refilled)
         },
-        Node::For(l) => {
-            value(cx, p, l.lo, f, t);
-            value(cx, p, l.hi, f, t);
+        Node::For { label, var, lo, hi, body, .. } => {
+            value(cx, p, lo, f, t);
+            value(cx, p, hi, f, t);
             let refilled = looped(cx, p, n);
-            counted(cx, p, l.label, Some(l.var), l.body, f, t);
+            counted(cx, p, label, Some(var), body, f, t);
             left(p, &refilled)
         },
         Node::FieldLoop(_, _, b) => counted(cx, p, None, None, b, f, t),
@@ -1568,11 +1570,11 @@ fn free(cx: &Cx, q: Part, inner: &mut Buf<Name>, out: &mut Buf<Name>) with Alloc
                     };
                     return
                 },
-                Node::For(l) => {
-                    free(cx, Part::Node(l.lo), inner, out);
-                    free(cx, Part::Node(l.hi), inner, out);
-                    inner.push(l.var);
-                    free(cx, Part::Block(l.body), inner, out);
+                Node::For { var, lo, hi, body, .. } => {
+                    free(cx, Part::Node(lo), inner, out);
+                    free(cx, Part::Node(hi), inner, out);
+                    inner.push(var);
+                    free(cx, Part::Block(body), inner, out);
                     inner.truncate(from);
                     return
                 },

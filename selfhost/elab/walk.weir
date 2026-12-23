@@ -78,7 +78,9 @@ fn of_node(c: &Core, n: Node, i: usize) -> Option<Part> with Panic {
         | Node::Unsafe(b)
         | Node::FieldLoop(_, _, b)
         | Node::ReflectLit(_, _, b) => { then(i, 0, Part::Block(b)) },
-        Node::For(l) => [Part::Node(l.lo), Part::Node(l.hi), Part::Block(l.body)].get(i).copied(),
+        Node::For { lo, hi, body, .. } => {
+            [Part::Node(lo), Part::Node(hi), Part::Block(body)].get(i).copied()
+        },
         Node::OnAbort(x, g) => match (i, g) {
             (0, _) => Some(Part::Node(x)),
             (1, Guard::Block(b)) => Some(Part::Block(b)),
@@ -94,7 +96,7 @@ fn of_node(c: &Core, n: Node, i: usize) -> Option<Part> with Panic {
             };
             None
         },
-        Node::Par(p) => [Part::Node(p.n), Part::Block(p.body)].get(i).copied(),
+        Node::Par { n, body, .. } => [Part::Node(n), Part::Block(body)].get(i).copied(),
         Node::Match(_, x, arms) => {
             if i == 0 { return Some(Part::Node(x)) };
             Some(Part::Node(rows(&c.arms, arms).get(i - 1)?.body))
@@ -211,11 +213,9 @@ fn copy(c: &mut Core, n: NodeId) -> NodeId with Alloc, Panic {
         Node::Unsafe(b) => Node::Unsafe(copy_block(c, b)),
         Node::FieldLoop(x, d, b) => Node::FieldLoop(x, d, copy_block(c, b)),
         Node::ReflectLit(d, f, b) => Node::ReflectLit(d, f, copy_block(c, b)),
-        Node::For(l) => {
-            l.lo = copy(c, l.lo);
-            l.hi = copy(c, l.hi);
-            l.body = copy_block(c, l.body);
-            Node::For(l)
+        Node::For { label, var, lo, hi, inclusive, body } => {
+            let (lo, hi) = (copy(c, lo), copy(c, hi));
+            Node::For { label, var, lo, hi, inclusive, body: copy_block(c, body) }
         },
         Node::OnAbort(x, g) => {
             let x = copy(c, x);
@@ -232,10 +232,9 @@ fn copy(c: &mut Core, n: NodeId) -> NodeId with Alloc, Panic {
             k.moves = put(&mut c.moves, &ms);
             Node::Closure(k)
         },
-        Node::Par(p) => {
-            p.n = copy(c, p.n);
-            p.body = copy_block(c, p.body);
-            Node::Par(p)
+        Node::Par { cap, var, n, body } => {
+            let n = copy(c, n);
+            Node::Par { cap, var, n, body: copy_block(c, body) }
         },
         Node::Match(m, x, arms) => {
             let x = copy(c, x);

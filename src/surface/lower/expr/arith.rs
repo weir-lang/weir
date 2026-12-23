@@ -5,7 +5,7 @@
 use crate::surface::lower::ity::ITy;
 use crate::surface::read::ast;
 use crate::surface::{SRule, SurfaceError};
-use crate::syntax::{BinOp, Builtin, CapArg, Expr, ExprKind, FloatOp, Lane, ProvedOp, Span};
+use crate::syntax::{BinOp, Block, Builtin, CapArg, Expr, ExprKind, FloatOp, Lane, ProvedOp, Span};
 use crate::syntax::{BitsOp, ConvertOp, IntTy, Ty};
 
 use super::BodyLowerer;
@@ -191,6 +191,20 @@ pub(super) struct Deferred {
     lit: Option<u64>,
 }
 
+/// Whether evaluating `e`, a value read, does no more than answer: a literal, a place, or a
+/// comparison of two, alone or in an `if`.
+pub(super) fn quiet(e: &Expr) -> bool {
+    let tail = |b: &Block| b.stmts.is_empty() && b.tail.as_deref().is_some_and(quiet);
+    match &e.kind {
+        ExprKind::Var(_) => true,
+        ExprKind::Field(b, _) => quiet(b),
+        ExprKind::Deref(b, caps) => caps.is_empty() && quiet(b),
+        ExprKind::Binary(_, a, b) => quiet(a) && quiet(b),
+        ExprKind::If(c, t, f) => quiet(c) && tail(t) && tail(f),
+        _ => e.is_literal(),
+    }
+}
+
 impl BodyLowerer<'_> {
     /// The `Panic` an arithmetic operator at `span` traps with, unreported, or `None` inside
     /// `wrapping { … }`.
@@ -213,20 +227,17 @@ impl BodyLowerer<'_> {
             .collect()
     }
 
-    /// `l op r` on an operand whose type is still an unsuffixed literal's: a placeholder `Binary`
-    /// that `settle_deferred` completes once inference has settled the type.
+    /// Arithmetic on an operand whose type is still an unsuffixed literal's: `placeholder`, of
+    /// two operands, which `settle_deferred` completes once inference has settled the type.
     fn defer_arith(
         &mut self,
-        op: Arith,
-        neg: bool,
+        (op, neg, lit): (Arith, bool, Option<u64>),
+        placeholder: ExprKind,
         span: Span,
-        [l, r]: [Expr; 2],
         ty: ITy,
     ) -> (Expr, ITy) {
         let cap = self.arith_cap(span);
-        let placeholder = ExprKind::Binary(BinOp::WrapAdd, Box::new(l), Box::new(r));
         let out = self.mk(placeholder, span, ty.clone());
-        let lit = None;
         self.per
             .deferred
             .insert(out.id, Deferred { op, neg, cap, lit });
@@ -330,7 +341,9 @@ impl BodyLowerer<'_> {
             return self.typed(call, span, ty);
         }
         if self.infer.is_literal(&ty) {
-            return self.defer_arith(op, neg, span, operands, ty);
+            let [l, r] = operands;
+            let placeholder = ExprKind::Binary(BinOp::WrapAdd, Box::new(l), Box::new(r));
+            return self.defer_arith((op, neg, None), placeholder, span, ty);
         }
         match self.infer.shallow_resolve(&ty).clone() {
             ty @ (ITy::Int | ITy::Fixed(_) | ITy::Simd(_, Lane::Int(_))) => {
@@ -372,13 +385,15 @@ impl BodyLowerer<'_> {
 
     /// Rewrites a placeholder arithmetic node into the Core form its settled type takes.
     pub(super) fn settle_deferred(&mut self, e: &mut Expr, d: Deferred) {
-        let ExprKind::Binary(_, l, r) = std::mem::replace(&mut e.kind, ExprKind::Unit) else {
-            unreachable!("a deferred arithmetic node is a placeholder `Binary`")
+        let operands = match std::mem::replace(&mut e.kind, ExprKind::Unit) {
+            ExprKind::Binary(_, l, r) => [*l, *r],
+            ExprKind::Call { args, .. } => args.try_into().expect("`0 - k` has two operands"),
+            _ => unreachable!("a deferred arithmetic node is a placeholder of two operands"),
         };
         let ty = self.infer.resolve(self.ity(e.id));
         let form = match (d.lit, &ty) {
             (Some(k), ITy::Int | ITy::Fixed(_)) => self.int_const(-i128::from(k), &ty, e.span),
-            _ => self.arith_form(d.op, d.neg, &ty, d.cap, [*l, *r]),
+            _ => self.arith_form(d.op, d.neg, &ty, d.cap, operands),
         };
         match form {
             Ok(kind) => e.kind = kind,
@@ -560,11 +575,15 @@ impl BodyLowerer<'_> {
         }
         if let ast::ExprKind::Int(k, _) = inner.kind {
             if self.infer.is_literal(&inner_ty) {
+                // A constant (`Expr::is_constant`) before its type is known, as `k` is.
                 let zero = self.mk(ExprKind::Int(0), span, inner_ty.clone());
-                let out = self.defer_arith(Arith::Sub, true, span, [zero, inner_expr], inner_ty);
-                let d = self.per.deferred.get_mut(&out.0.id).expect("just deferred");
-                d.lit = Some(k);
-                return out;
+                let placeholder = ExprKind::Call {
+                    callee: Builtin::Proved(ProvedOp::Sub).name().to_string(),
+                    targs: Vec::new(),
+                    caps: Vec::new(),
+                    args: vec![zero, inner_expr],
+                };
+                return self.defer_arith((Arith::Sub, true, Some(k)), placeholder, span, inner_ty);
             }
             let ty = self.infer.shallow_resolve(&inner_ty).clone();
             if let ITy::Int | ITy::Fixed(_) = ty {
@@ -664,13 +683,42 @@ impl BodyLowerer<'_> {
             }
             OpClass::Bit(builtin) => {
                 let (l_expr, r_expr, op_ty) = self.lower_arith_operands(lhs, rhs, expected);
+                let tys = [&l_expr, &r_expr].map(|e| self.infer.resolve(self.ity(e.id)));
+                if tys.contains(&ITy::Bool) {
+                    // An operand that never returns fits any type.
+                    if tys.iter().all(|t| matches!(t, ITy::Bool | ITy::Never)) {
+                        return self.lower_bool_bits(op, l_expr, r_expr, rhs.span, span);
+                    }
+                    // An operand in error is no mismatch.
+                    if !tys.contains(&ITy::Error) {
+                        let [l, r] = tys.map(|t| {
+                            let t = self.infer.literal_default(&t).unwrap_or(t);
+                            self.infer.zonk_lossy(&t)
+                        });
+                        let msg = format!(
+                            "`|`, `&` and `^` take two `Bool`s or two integers of one type: the left is `{l}`, the right `{r}`"
+                        );
+                        self.err(SRule::Type, span, msg);
+                    }
+                    return self.error_node(span);
+                }
+                let open = matches!(self.infer.shallow_resolve(&op_ty), ITy::Var(_))
+                    && !self.infer.is_literal(&op_ty);
+                let r_expr = match open {
+                    true => self.bits_operand(op, r_expr, &op_ty, rhs.span),
+                    false => r_expr,
+                };
                 let call = ExprKind::Call {
                     callee: builtin.name().to_string(),
                     targs: Vec::new(),
                     caps: Vec::new(),
                     args: vec![l_expr, r_expr],
                 };
-                self.typed(call, span, op_ty)
+                let out = self.typed(call, span, op_ty);
+                if open {
+                    self.per.deferred_bits.insert(out.0.id, op);
+                }
+                out
             }
             OpClass::Shift(op) => {
                 // The amount has the left operand's type, or on a vector its lane type too.
@@ -704,6 +752,52 @@ impl BodyLowerer<'_> {
                 self.mk_arith(op, false, [l_expr, r_expr], op_ty, span)
             }
         }
+    }
+
+    /// `l | r`, `l & r` and `l ^ r` of two `Bool`s, both always evaluated, as Rust's
+    /// (`bool_bits`).
+    fn lower_bool_bits(
+        &mut self,
+        op: ast::BinOp,
+        l: Expr,
+        r: Expr,
+        r_at: Span,
+        span: Span,
+    ) -> (Expr, ITy) {
+        let r = self.bits_operand(op, r, &ITy::Bool, r_at);
+        let kind = self.bool_bits(op, l, r, span);
+        self.typed(kind, span, ITy::Bool)
+    }
+
+    /// The right operand `r` of `op` as one `bool_bits` may leave unevaluated, or read twice, any
+    /// other bound before the statement.
+    fn bits_operand(&mut self, op: ast::BinOp, r: Expr, ty: &ITy, at: Span) -> Expr {
+        match op {
+            ast::BinOp::BitXor if !matches!(r.kind, ExprKind::Var(_) | ExprKind::Bool(_)) => {
+                self.bind_value_temp(r, ty, at)
+            }
+            _ if quiet(&r) => r,
+            // A `Gen`'s node, whose read checks its generation.
+            _ if r.is_place() => self.bind_value_temp(r, ty, at),
+            _ => self.hoist_borrowed_temp(r, ty, at),
+        }
+    }
+
+    /// `op` on `Bool`s: `if l { true } else { r }` for `|`, `if l { r } else { false }` for `&`,
+    /// `if l { !r } else { r }` for `^`, `r` from `bits_operand`.
+    pub(super) fn bool_bits(&mut self, op: ast::BinOp, l: Expr, r: Expr, span: Span) -> ExprKind {
+        let at = r.span;
+        let tail = |bl: &mut Self, e: Expr| bl.mk_block(Vec::new(), Some(Box::new(e)), at, at);
+        let (then_b, else_b) = match op {
+            ast::BinOp::BitOr => (self.bool_block(true, span), tail(self, r)),
+            ast::BinOp::BitAnd => (tail(self, r), self.bool_block(false, span)),
+            _ => {
+                let again = self.mk(r.kind.clone(), at, ITy::Bool);
+                let not = self.negate(again, span);
+                (tail(self, not), tail(self, r))
+            }
+        };
+        ExprKind::If(Box::new(l), then_b, else_b)
     }
 
     /// Infers operand types for binary arithmetic/comparison where an unsuffixed integer literal on

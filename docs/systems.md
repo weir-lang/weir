@@ -2312,7 +2312,7 @@ A value array of any `T`, held inline where its holder is: a voice table in an a
 | small arrays passed in registers (`Pass::Reg`) | a 2²⁰-element array must never become an LLVM first-class aggregate (compile time), and one rule for every length is the byte buffer's rule (decision 3972) |
 | by-value iteration (`IntoIterator` for arrays) | Rust's edition change (§22.2); a by-value iterator also needs per-element moved-state tracking, the gap `from_fn` has (§22.3 item 2) |
 | const generics now | §18.5; the one need in view is lengths computed from types (§22.3 item 1), which a narrower domain may serve |
-| an empty literal `[]` | it names no element type; `array_repeat(x, 0usize)` or an annotation gives `Array[0] T` |
+| an empty literal `[]` in Core W | it names no element type; `array_empty<T>()` gives `Array[0] T` for any `T` (decision 16001), and the surface's `[]` elaborates to it |
 
 ### 22.5 Cost
 

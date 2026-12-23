@@ -1,6 +1,6 @@
-//! Inline-array built-ins (R-Array, systems.md §22): `array_repeat`, the element built-ins
-//! `array_get`, `array_replace`, `array_ref` and `array_mut`, and the `Slice` views
-//! `array_view` and `array_view_mut`.
+//! Inline-array built-ins (R-Array, systems.md §22): `array_empty`, `array_repeat`, the element
+//! built-ins `array_get`, `array_replace`, `array_ref` and `array_mut`, and the `Slice` views
+//! `array_view` and `array_view_mut`; and the borrow of a constant.
 
 use super::calls::ArgTypes;
 use super::*;
@@ -14,12 +14,60 @@ impl<'p> Checker<'p> {
         s: &BuiltinSite,
     ) -> ExprInfo {
         match op {
+            ArrayOp::Empty => {
+                let Some((t, at)) = s.targs.first() else {
+                    return ExprInfo::of(Ty::Error);
+                };
+                let t = self.written_regions(ctx, t, *at);
+                let ty = Ty::Array(Len::Lit(0), Box::new(t));
+                self.check_ty_wf_in(&ty, Some(ctx), *at);
+                ExprInfo::of(ty)
+            }
             ArrayOp::Repeat => self.check_array_repeat(ctx, flow, s),
             ArrayOp::Get | ArrayOp::Replace | ArrayOp::Ref | ArrayOp::Mut => {
                 self.check_array_elem(ctx, flow, op, s)
             }
             ArrayOp::View | ArrayOp::ViewMut => self.check_array_view(ctx, flow, op, s),
         }
+    }
+
+    /// `&e` of a constant `e` (`Index::is_static`): a borrow of the one read-only copy the
+    /// program keeps, which no code writes and no scope ends, so it has no origins (W-Const
+    /// clause 7). Its type is frozen, or it is an empty array: any other may owe a drop, or
+    /// hold what a `&` writes.
+    pub(super) fn check_static_borrow(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        (m, e): (Mutability, &Expr),
+        exp: Option<&Ty>,
+        span: Span,
+    ) -> ExprInfo {
+        let inner = match exp {
+            Some(Ty::Borrow(_, t, _)) => Some(&**t),
+            _ => None,
+        };
+        // A field of a `const` is lent where it lies, whether or not its type is `copy`.
+        let part = match &e.kind {
+            ExprKind::Field(..) => self.pure_place(ctx, e).map(|p| p.ty.into_owned()),
+            _ => None,
+        };
+        let info = match part {
+            Some(ty) => ExprInfo::of(ty),
+            None => self.check_expr_expected(ctx, flow, e, inner),
+        };
+        if m.is_mut() {
+            let msg = "`&mut` of a constant, whose static every borrow reads: bind it to a local first (`let x = …; &mut x`)";
+            self.err(Rule::Type, span, msg);
+        } else if !e.is_empty_array()
+            && let Some(t) = not_frozen(&self.idx, &info.ty, &mut Vec::new())
+        {
+            let msg = format!(
+                "only places can be borrowed, and constants of a frozen type (`{t}` is not): bind it to a local first"
+            );
+            self.err(Rule::Type, span, msg);
+        }
+        ExprInfo::new(Ty::Borrow(m, Box::new(info.ty), None), info.eff)
     }
 
     /// `array_repeat(x, n)`: `n` copies of `x`, so `x`'s type is `copy`; `n` is a literal or a

@@ -628,9 +628,28 @@ impl Builder<'_> {
                 if matches!(kind, Kind::Op | Kind::TraitMethod) {
                     e.sig = Some(self.sig(m, Some(owner), None, &outer));
                 }
+                if kind == Kind::Variant {
+                    self.named_fields(m, &format!("{owner}.{name}"), &mut e);
+                }
                 e
             })
             .collect()
+    }
+
+    /// Of a variant `n` whose fields have names, `e` its entry: the declaration on one line,
+    /// and each field that has a doc comment as a member.
+    fn named_fields(&self, n: &Node, path: &str, e: &mut Entry) {
+        let fields: Vec<String> = (n.child_nodes_of(K::Param))
+            .map(|f| decl_text(f, self.src, None))
+            .collect();
+        let brace = n.tokens().find(|t| t.kind == TokenKind::Sym(Sym::LBrace));
+        let Some(open) = brace.filter(|_| !fields.is_empty()) else {
+            return;
+        };
+        let head = decl_text(n, self.src, Some(open.lo));
+        e.decl = format!("{head} {{ {} }}", fields.join(", "));
+        e.members = self.members(n, K::Param, Kind::Field, path, false);
+        e.members.retain(|f| f.doc.is_some());
     }
 
     /// The type parameters `n` declares, regions included.

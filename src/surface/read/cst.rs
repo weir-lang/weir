@@ -139,6 +139,8 @@ pub enum SyntaxKind {
     ExprMethodCall,
     ExprField,
     ExprStructLit,
+    /// `..e`, last in a struct literal's braces.
+    StructBase,
     ExprNew,
     ExprUnary,
     ExprBorrow,
@@ -375,8 +377,8 @@ impl Node {
 
 impl SyntaxKind {
     /// Whether a node of this kind is a member a `///` comment documents (surface.md §15): an
-    /// item, an op, a trait or `impl` method, a handler's clause, a struct's field (a `Param`
-    /// elsewhere has none) or an enum's variant.
+    /// item, an op, a trait or `impl` method, a handler's clause, a struct's or a variant's field
+    /// (a `Param` elsewhere has none) or an enum's variant.
     pub fn documented(self) -> bool {
         use SyntaxKind as K;
         matches!(

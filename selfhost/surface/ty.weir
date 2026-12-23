@@ -79,20 +79,23 @@ impl Decl {
 }
 
 // The name a declaration introduces, which is no built-in type's; the prelude declares the handlers
-// `Pool` and `Gen`, and a variant lives in its enum.
+// `Pool` and `Gen`, and a variant lives in its enum. `Slice` and `Bytes`, type words of Core W's
+// alone, name no type parameter or associated type, which keeps its name in Core W text.
 pub fn decl_name(p: &mut Parser, what: Decl) with Alloc, Panic, Syntax, Fail {
     let w = p.word();
     let at = p.ident();
     let free = match (what, w) {
         (_, Word::SelfType) => false,
         (Decl::Variant, _) | (Decl::Handler, Word::Pool | Word::Gen) => true,
+        (Decl::TypeParam | Decl::AssocType, Word::Name) => p.text(at) != b"Slice"
+            && p.text(at) != b"Bytes",
         _ => !w.is_type(),
     };
     if free { return };
-    p.fail_at(
-        at,
-        String::from_fmt(f"`{w.text()}` is a built-in type name; it cannot name {what.text()}"),
-    )
+    let m = String::from_fmt(
+        f"`{p.text(at)}` is a built-in type name; it cannot name {what.text()}",
+    );
+    p.fail_at(at, m)
 }
 
 // Where a type parameter list is written: what its parameters may declare besides bounds.
@@ -784,17 +787,18 @@ pub fn ensure_atoms(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     }
 }
 
-// Whether a payload guard starts here: `V(…) =>` or `E::V(…) =>`, where a term calling a function,
-// `cap(…) > i`, has no `=>` after its `)`.
+// Whether a payload guard starts here: `V(…) =>`, `E::V(…) =>` or `V { … } =>`, where a term
+// calling a function, `cap(…) > i`, has no `=>` after its `)`.
 fn at_guard(p: &Parser) -> Bool with Panic {
     let k: usize = 0;
     while p.is_ident_at(k) && p.is_sym_at(k + 1, Sym::ColonColon) { k += 2 };
-    if !p.is_ident_at(k) || !p.is_sym_at(k + 1, Sym::LParen) { return false };
+    let opens = p.is_sym_at(k + 1, Sym::LParen) || p.is_sym_at(k + 1, Sym::LBrace);
+    if !p.is_ident_at(k) || !opens { return false };
     let depth: u32 = 0;
     loop {
         match p.at(k).tok {
-            Tok::Sym(Sym::LParen) => depth += 1,
-            Tok::Sym(Sym::RParen) => {
+            Tok::Sym(Sym::LParen | Sym::LBrace) => depth += 1,
+            Tok::Sym(Sym::RParen | Sym::RBrace) => {
                 depth -= 1;
                 if depth == 0 { return p.is_sym_at(k + 1, Sym::FatArrow) }
             },

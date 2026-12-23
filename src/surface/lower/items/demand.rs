@@ -686,6 +686,7 @@ impl<'n> Demand<'n> {
                 name: _,
                 shown: _,
                 fields,
+                names: _,
                 span: _,
             } = v;
             self.targs(fields);

@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::super::nav::{Nav, Target};
+use super::super::read::parse::core_type_word;
 use super::super::{
     EditFix, ItemPath, ItemPaths, Names, SRule, SurfaceError, UnsafeDenied, read::ast,
 };
@@ -20,8 +21,9 @@ use super::ity::ITy;
 use super::unused::ImportId;
 use crate::prelude::{CT, HEAP};
 use crate::syntax::{
-    BoundDecl, CALLER, Destr, Dispatch, Ensure, FileId, Foreign, HOME, HandlerAttrs, Kind, Param,
-    Policy, Program, Recv, Require, Span, TYPE_KEYWORDS, Ty, TypeBoundDecl, TypeParam,
+    BoundDecl, CALLER, Destr, Dispatch, Ensure, FOREIGN_REGION, FileId, Foreign, HOME,
+    HandlerAttrs, Kind, Param, Policy, Program, Recv, Require, Span, TYPE_KEYWORDS, Ty,
+    TypeBoundDecl, TypeParam,
 };
 
 use records::Records;
@@ -61,9 +63,9 @@ pub fn first_index<'a, T>(
     out
 }
 
-/// Core W's type names, and `Atomic`, which the surface writes as a type (`Atomic<T>`).
+/// The surface's built-in type names: Core W's it writes too, and `Atomic` (`Atomic<T>`).
 pub fn builtin_type(name: &str) -> bool {
-    name == "Atomic" || TYPE_KEYWORDS.contains(&name)
+    name == "Atomic" || TYPE_KEYWORDS.contains(&name) && !core_type_word(name)
 }
 
 /// `event` and `abort`: Core W expression forms the surface writes as calls, so no item or local
@@ -82,6 +84,7 @@ pub fn reserved_decl_name(name: &str, handler: bool) -> Option<&'static str> {
     match name {
         "Atomic" => Some("a built-in type name"),
         _ if is_expr_form(name) => Some("a built-in expression form"),
+        _ if core_type_word(name) => None,
         _ => crate::syntax::reserved_decl_name(name, handler),
     }
 }
@@ -443,6 +446,19 @@ pub struct Env {
     pub uses: super::unused::Uses,
 }
 
+/// The braces of a pattern a message shows, `parts` the patterns of the fields `names`: those
+/// that say something, then `..` for the others.
+pub fn fields_shown(names: &[String], parts: &[String]) -> String {
+    let mut shown: Vec<String> = (names.iter().zip(parts))
+        .filter(|(_, p)| *p != "_")
+        .map(|(n, p)| format!("{n}: {p}"))
+        .collect();
+    if shown.len() < names.len() {
+        shown.push("..".to_string());
+    }
+    format!("{{ {} }}", shown.join(", "))
+}
+
 /// A local or call lowering generated, with the spans of the construct it stands for, so a
 /// message about it names that construct (surface.md §12; `surface::generated_names`).
 #[derive(Clone, Debug)]
@@ -693,6 +709,23 @@ impl Env {
         match (self.variant_is_shared(core), self.decls.variant(core)) {
             (true, Some((en, _))) => format!("{}::{v}", self.scope.declared_name(en)),
             _ => v.to_string(),
+        }
+    }
+
+    /// Variant `v` with `parts` its fields' patterns, as a message writes it: `V(0, _)`, or by
+    /// the fields that say something, `V { w: 0, .. }`.
+    pub fn variant_with(&self, v: &str, parts: &[String]) -> String {
+        let name = self.variant_shown(v);
+        if parts.is_empty() {
+            return name;
+        }
+        let decl = self.decls.variant(v).and_then(|(en, i)| {
+            let ed = self.decls.enum_decl(en)?;
+            ed.variants.get(*i)
+        });
+        match decl {
+            Some(d) if !d.names.is_empty() => format!("{name} {}", fields_shown(&d.names, parts)),
+            _ => format!("{name}({})", parts.join(", ")),
         }
     }
 
@@ -1753,7 +1786,7 @@ impl Env {
     pub fn local_name(&self, name: &str, owner: bool) -> String {
         let reserved = crate::syntax::Builtin::from_name(name).is_some()
             || (self.scope.is_prelude(name) && self.decls.has_fn(name))
-            || [HOME, HEAP, CALLER, CT].contains(&name);
+            || [HOME, HEAP, CALLER, CT, FOREIGN_REGION].contains(&name);
         if reserved && !owner {
             format!("{name}__")
         } else {

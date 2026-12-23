@@ -124,7 +124,7 @@ impl Request {
                 let s = |k: &str| req.get(k).and_then(Json::as_str).unwrap_or("");
                 Command::Query(Query::parse(s("kind"), s("target"))?)
             }
-            "elaborate" => Command::Elaborate,
+            "elaborate" => Command::Elaborate { reached: false },
             "llvm" => Command::Build {
                 args: BuildArgs::O0,
                 emit_llvm: true,

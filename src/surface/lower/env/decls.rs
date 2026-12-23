@@ -5,21 +5,22 @@
 //! handler's instance, a stand-in effect); everything else asks by name.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::layered::Layered;
 
 use super::super::super::read::ast;
 use super::super::super::{ItemPath, ItemPaths};
 use super::super::ity::{ITy, fill_ity_defaults};
+use super::super::pattern::constant::Value as Constant;
 use super::{
     FnSig, HandlerSig, InherentConst, InherentMethod, ProvidedMethod, Template, TraitImplInfo,
     TraitImpls, TraitSig,
 };
 use crate::syntax::TpNames;
 use crate::syntax::{
-    AMBIENT, BoundDecl, CapParam, EffectDecl, EnumDecl, ExternDecl, HOME, Homes, LimitItem, OpDecl,
-    StructDecl, Ty, TypeParam, fill_type_defaults,
+    AMBIENT, BoundDecl, CapParam, EffectDecl, EnumDecl, ExternDecl, HOME, Homes, LimitItem,
+    Mutability, OpDecl, StructDecl, Ty, TypeParam, fill_type_defaults,
 };
 
 /// An `H::<X>` installed: its template, effect and the effect's arguments.
@@ -36,6 +37,15 @@ pub struct LeftOutMethod {
 
 /// A table by Core W name, over std's (`Layered`).
 type Table<V> = Layered<String, V>;
+
+/// A `const`'s initialiser as written, and the type whose `impl` it is in, which `Self` names.
+#[derive(Debug)]
+pub struct ConstInit {
+    pub expr: ast::Expr,
+    pub head: Option<String>,
+    /// Its value as a pattern reads it, once one has (`pattern/constant.rs`).
+    pub value: OnceLock<Option<Constant>>,
+}
 
 #[derive(Clone)]
 pub struct Decls {
@@ -78,6 +88,8 @@ pub struct Decls {
     builtin_fns: Table<crate::syntax::Builtin>,
     /// Each `const` by Core W name, with its declared type (`Ty::Error` until pass 4 lowers it).
     consts: Table<Ty>,
+    /// The initialiser of each `const` a pattern may name (`pattern/constant.rs`).
+    const_inits: Table<Arc<ConstInit>>,
     handlers: Table<Arc<HandlerSig>>,
     /// Trait core_name -> TraitSig.
     traits: Table<Arc<TraitSig>>,
@@ -135,6 +147,7 @@ impl Default for Decls {
             externs: Layered::default(),
             builtin_fns: Layered::default(),
             consts: Layered::default(),
+            const_inits: Layered::default(),
             handlers: Layered::default(),
             traits: Layered::default(),
             trait_methods: Layered::default(),
@@ -177,6 +190,7 @@ impl Decls {
             externs: self.externs.freeze(),
             builtin_fns: self.builtin_fns.freeze(),
             consts: self.consts.freeze(),
+            const_inits: self.const_inits.freeze(),
             handlers: self.handlers.freeze(),
             traits: self.traits.freeze(),
             trait_methods: self.trait_methods.freeze(),
@@ -296,6 +310,28 @@ impl Decls {
 
     pub fn declare_const(&mut self, name: String, ty: Ty) {
         self.consts.insert(name, ty);
+    }
+
+    /// Keeps `init`, the initialiser of declared `const` `name`, in an `impl` of `head`, where
+    /// its type is one a pattern compares.
+    pub fn declare_const_init(&mut self, name: &str, init: &ast::Expr, head: Option<&str>) {
+        let compared = |t: &Ty| {
+            matches!(t, Ty::Int | Ty::Fixed(_) | Ty::Bool | Ty::Char | Ty::Str)
+                || t.is_byte_view(Mutability::Shared)
+        };
+        if self.consts.get(name).is_some_and(compared) {
+            let init = ConstInit {
+                expr: init.clone(),
+                head: head.map(str::to_string),
+                value: OnceLock::new(),
+            };
+            self.const_inits.insert(name.to_string(), Arc::new(init));
+        }
+    }
+
+    /// The initialiser `declare_const_init` kept.
+    pub fn const_init(&self, name: &str) -> Option<&Arc<ConstInit>> {
+        self.const_inits.get(name)
     }
 
     pub fn declare_handler(&mut self, name: String, sig: Arc<HandlerSig>) {
@@ -590,6 +626,11 @@ impl Decls {
     #[inline]
     pub fn variant_names_of(&self, en: &str) -> Option<&Vec<String>> {
         self.variant_names.get(en)
+    }
+
+    /// Whether some enum declares a variant named `name`.
+    pub fn names_variant(&self, name: &str) -> bool {
+        self.variant_enums.get(name).is_some_and(|n| *n > 0)
     }
 
     /// Whether several enums declare a variant named `name`, so which one a bare `name` is may

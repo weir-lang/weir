@@ -133,6 +133,12 @@ impl<'p> Checker<'p> {
             self.once_each(tps(&e.tparams), || {
                 format!("`{}` declares type parameter", e.name)
             });
+            for v in e.variants.iter().filter(|v| !v.names.is_empty()) {
+                let fields = v.names.iter().zip(&v.fields);
+                self.once_each(fields.map(|(n, (_, at))| (n.as_str(), *at)), || {
+                    format!("variant `{}` declares field", v.name)
+                });
+            }
         }
         for f in &prog.fns {
             self.once_each(tps(&f.tparams), || {

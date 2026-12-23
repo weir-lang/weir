@@ -367,7 +367,7 @@ pub(super) fn lower_struct_item(
             tparams: &sd.tparams,
             caps: &caps,
             self_ty: Some(self_ty),
-            of: BodyOf::Other,
+            of: BodyOf::Drop,
         };
         let mut bl = BodyLowerer::open(env, cx);
         let spec = BodySpec {
@@ -541,6 +541,14 @@ pub(super) fn lower_const_item(
         Some(ast::LiftedFrom::Len) => {
             let hint = "; a length written in place is a constant read at module scope: it may \
                         name `const`s and the module's types, not a local or a type parameter";
+            env.report
+                .note_since(reported, hint, |e| e.rule == SRule::Name);
+        }
+        // A name a block's `const` cannot reach is a local or the function's type parameter.
+        Some(ast::LiftedFrom::Block) => {
+            let hint = "; a `const` in a block is computed at compile time, before the code \
+                        around it runs: it may name `const`s, functions and types, not a local \
+                        or a type parameter";
             env.report
                 .note_since(reported, hint, |e| e.rule == SRule::Name);
         }

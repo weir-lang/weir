@@ -1,0 +1,67 @@
+// surface-only A-struct-update-owned ✅ an update that takes a field that is not `copy` consumes its base as `let S { g, .. } = base;` does: the fields replaced are dropped once the new value is made, a base in a box of its own is homed, a linear struct's every field left is taken, and a type argument only the replaced field names may change (surface.md §5 "struct update")
+//~ OUTCOME value 77
+//~ TRACE new 3, one, made, ghost, two, made, two, three, two
+struct D {
+    n: Int,
+} drop {
+    event(name(self.n))
+}
+
+fn name(n: Int) -> Str {
+    match n {
+        1 => "one",
+        2 => "two",
+        3 => "three",
+        _ => "ghost",
+    }
+}
+
+fn mk(n: Int) -> D {
+    if n == 3 { event("new 3") };
+    D { n }
+}
+
+struct S {
+    a: D,
+    b: D,
+    c: Int,
+}
+
+struct I {
+    n: Int,
+}
+
+struct G<T> {
+    v: T,
+    n: Int,
+}
+
+struct K<T> {
+    v: T,
+    kept: Box<I>,
+}
+
+struct Tok: linear {
+    n: Int,
+    m: Int,
+}
+
+fn main() -> Int with Alloc {
+    let s = S { a: mk(1), b: mk(2), c: 3 };
+    let s = S { a: mk(3), ..s };
+    event("made");
+    // Of a temporary: what is not taken of it is dropped too.
+    let u = S { c: 5, a: mk(2), ..S { a: mk(4), b: mk(2), c: 0 } };
+    let S { a, b, .. } = u;
+    destroy a;
+    event("made");
+    let b2 = b;
+    let s = S { b: b2, ..s };
+    let g = G { v: new I { n: 6 }, n: 1 };
+    let g = G { n: 2, ..g };
+    let h = new G { n: 3, ..g };
+    let k: K<Bool> = K { v: true, ..K { v: 1, kept: new I { n: 0 } } };
+    let tok = Tok { n: 60, ..Tok { n: 1, m: 5 } };
+    let Tok { n, m } = tok;
+    h.v.n +% h.n +% s.c +% n +% m +% (if k.v { k.kept.n } else { 1 })
+}

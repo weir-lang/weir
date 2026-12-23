@@ -1090,7 +1090,7 @@ impl StdDeclarations {
             let mut words = Vec::new();
             node.each_token_in(&mut |n, t| match t.kind {
                 lex::TokenKind::Ident => words.push((t.lo, t.text(self.text))),
-                k => words.extend(lazy::trigger(n, k, t.text(self.text)).map(|key| (t.lo, key))),
+                _ => words.extend(lazy::trigger(n, t, self.text).map(|key| (t.lo, key))),
             });
             StdItem {
                 node,

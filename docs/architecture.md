@@ -8,7 +8,7 @@ First how a program flows through the compiler, then one table row per directory
 
 | Step | Entry function | From → to |
 |---|---|---|
-| 1. Surface lex and parse (`.weir`) | `surface::read::lex::lex`, `surface::read::parse::parse` (src/surface/read/lex.rs, src/surface/read/parse.rs) | text → lossless CST and its typed view (`surface::read::ast`) |
+| 1. Surface lex and parse (`.weir`) | `surface::read::lex::lex`, `surface::read::parse::parse` (src/surface/read/lex.rs, src/surface/read/parse.rs) | text → lossless CST and its typed view (`surface::read::ast`); all `pub`, so a test reads a file with no copy of the reader |
 | 2. Elaboration | `surface::elaborate_with` (src/surface/mod.rs), which runs `surface::lower::lower` (names, capabilities, local inference, patterns, traits to effects) and then `surface::drops::elaborate` (implicit drops and unwind guards) | surface AST → Core W AST (`syntax::Program`) |
 | 2′. Core W parse (`.w`, the prelude) | `syntax::parse_into` (src/syntax/parse/) | text → the same Core W AST; `weir elaborate` prints step 2's result in this syntax (`print::program`) |
 | 3. Compile-time evaluation | `comptime::evaluate` (src/comptime.rs) | `const` values, computed in rounds on the interpreter and written into the program |

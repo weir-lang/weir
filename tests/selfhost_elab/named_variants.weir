@@ -1,0 +1,84 @@
+// Variants with named fields under `Self`, in a box and in a generic enum, constants written out of
+// order beside an operand that moves, and updates of a generic struct from a method's `self`, a
+// call, a borrow and a value taken apart.
+use std::cmp::{DeriveEq, Eq};
+
+pub struct Tag: copy {
+    n: Int,
+}
+
+impl Eq for Tag = DeriveEq;
+
+pub enum Shape<T> {
+    Dot,
+    Rect { w: Int = 4, h: Int, tag: T },
+    Line { len: f64, at: [Int; 2] = [1, 2] },
+    // As many as the bytes read, in Core W's own word for them.
+    Bytes { n: Int },
+}
+
+fn t(n: Int) -> Int {
+    event("t");
+    n
+}
+
+fn sized(n: Int) -> Result<Shape<Tag>, Int> {
+    if n < 0 { Err(n) } else { Ok(Shape::Rect { tag: Tag { n }, h: n }) }
+}
+
+impl Shape<Tag> {
+    fn square(n: Int) -> Shape<Tag> {
+        Self::Rect { tag: Tag { n: 1 }, h: t(n), w: t(n) }
+    }
+
+    // `-1.5` and `[3, 4]` stay where the payload has them, and `t(n)` alone moves.
+    fn line(n: Int) -> Shape<Tag> {
+        Self::Line { at: [3, t(n)], len: -1.5 }
+    }
+
+    fn area(&self) -> Int {
+        match self {
+            Self::Dot => 0,
+            Self::Rect { h, w, tag: Tag { n: 1 } } => *h *% *w,
+            Shape::Rect { tag, .. } if *tag == (Tag { n: 5 }) => 5,
+            Self::Rect { w, .. } => *w,
+            Self::Line { at: [a, b], .. } => *a +% *b,
+            Shape::Bytes { n } => *n,
+        }
+    }
+}
+
+pub struct Pair<A, B> {
+    a: A,
+    b: B,
+    n: Int,
+}
+
+impl Pair<Int, Bool> {
+    fn moved(&self, n: Int) -> Pair<Int, Bool> {
+        Self { n, ..*self }
+    }
+}
+
+fn moved<T: owned>(p: Pair<Int, T>, a: Int) -> Pair<Int, T> {
+    Pair { a: t(a), ..p }
+}
+
+fn read<T: copy>(p: &Pair<Int, T>) -> Pair<Bool, T> {
+    Pair { a: true, ..*p }
+}
+
+fn main() -> Int with Alloc {
+    let boxed = new Shape::Rect { tag: Tag { n: 1 }, h: t(2), w: t(3) };
+    let (square, line) = (Shape::square(4), Shape::line(5));
+    let sum = boxed.area() +% square.area() +% line.area();
+    if let Ok(s) = sized(5) { sum = sum +% s.area() };
+    let bytes: Shape<Tag> = Shape::Bytes { n: 7 };
+    let dot: Shape<Tag> = Shape::Dot;
+    sum = sum +% bytes.area() +% dot.area();
+    let p = Pair { a: 1, b: true, n: 2 };
+    let q = Pair { b: 9, ..p.moved(t(6)) };
+    let r = moved(Pair { a: 10, b: Tag { n: 11 }, n: 12 }, q.n);
+    let s = read(&r);
+    if s.a { sum +% q.a +% q.b +% r.a +% s.b.n +% s.n } else { 0 }
+}

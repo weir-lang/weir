@@ -260,6 +260,13 @@ impl<'p> Checker<'p> {
                 )),
                 _ => None,
             },
+            // Only ever borrowed `&` (W-Const clause 7): read-only, held by no one.
+            ExprKind::Const(_, Some(v)) => Some(PurePlace {
+                ty: Cow::Owned(v.ty.clone()),
+                shared: Some((Cow::Owned(v.ty.clone()), Frozen::Borrow)),
+                crossed: true,
+                owned: None,
+            }),
             ExprKind::Field(b, f)
                 if matches!(&b.kind, ExprKind::Var(x) if x == "self") && ctx.self_ty.is_none() =>
             {

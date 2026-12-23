@@ -7279,6 +7279,90 @@ fn shared_variant_names_navigate_rename_and_complete_over_the_protocol() {
     assert_eq!(client.shutdown_and_exit(), 0);
 }
 
+const VARIANT_FIELDS_SRC: &str = r#"enum Shape: copy {
+    Rect { w: Int, height: Int = 2 },
+    Dot,
+}
+struct Style: copy { line: Int, fill: Int }
+fn area(s: Shape) -> Int {
+    match s {
+        Rect { w, height: h } => w *% h,
+        Dot => 0,
+    }
+}
+fn thick(s: Style) -> Style {
+    Style { line: 9, ..s }
+}
+fn main() -> Int {
+    let k = thick(Style { line: 1, fill: 2 }).fill;
+    area(Shape::Rect { height: 2, w: 1 }) +% k
+}
+"#;
+
+/// A named variant's field is a declaration its literals and patterns name, a shorthand spelled
+/// out by a rename; the braces of either, and of a struct update, complete the fields they do not
+/// name yet.
+#[test]
+fn variant_fields_navigate_rename_and_complete_over_the_protocol() {
+    let src = VARIANT_FIELDS_SRC;
+    definitions_land(
+        "file:///tmp/weir_lsp_variant_fields.weir",
+        src,
+        &[
+            ("in a literal", "height: 2, w", 0, "height: Int", 0),
+            ("in a pattern", "height: h", 0, "height: Int", 0),
+            ("by shorthand", "w, height: h", 0, "w: Int", 0),
+            ("beside a base", "line: 9", 0, "line: Int", 0),
+        ],
+    );
+
+    let prepare = obj([("prepareProvider", Json::Bool(true))]);
+    let mut client = LspClient::start(&[("renameProvider", prepare)]);
+    let want = src.replace("height", "tall");
+    assert_renames(
+        &mut client,
+        "file:///tmp/weir_lsp_variant_fields_rename.weir",
+        src,
+        ("height: Int", 0),
+        "tall",
+        &want,
+        "tall: Int",
+    );
+    let want = (src.replace("{ w: Int", "{ wide: Int"))
+        .replace("{ w, ", "{ wide: w, ")
+        .replace("w: 1", "wide: 1");
+    assert_renames(
+        &mut client,
+        "file:///tmp/weir_lsp_variant_fields_shorthand.weir",
+        src,
+        ("w: Int", 0),
+        "wide",
+        &want,
+        "wide: Int",
+    );
+    assert_eq!(client.shutdown_and_exit(), 0);
+
+    let triggers = Json::Arr(vec![text("."), text(":")]);
+    let provider = obj([("triggerCharacters", triggers)]);
+    let mut client = LspClient::start(&[("completionProvider", provider)]);
+    for (stem, had, now, want) in [
+        ("literal", "height: 2, w: 1 }", "w: 1,  }", "height"),
+        ("pattern", "w, height: h }", "height: h,  }", "w"),
+        ("base", "line: 9, ..s", "line: 9,  ..s", "fill"),
+    ] {
+        let uri = format!("file:///tmp/weir_lsp_variant_fields_{stem}.weir");
+        client.open(&uri, src);
+        let edited = src.replacen(had, now, 1);
+        client.change(&uri, 2, &edited);
+        let at = needle_pos(&edited, now, 0, now.find("  ").expect("a gap") + 1);
+        let offered: Vec<String> = (completions(&mut client, &uri, at).into_iter())
+            .map(|(l, ..)| l)
+            .collect();
+        assert_eq!(offered, [want], "{stem}");
+    }
+    assert_eq!(client.shutdown_and_exit(), 0);
+}
+
 /// The first diagnostics published for `uri`, once opened with `src`, name no missing `main`
 /// exactly when `needs_main` is false.
 fn assert_needs_main(client: &mut LspClient, uri: &str, src: &str, needs_main: bool) {

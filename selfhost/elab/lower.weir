@@ -78,7 +78,7 @@ fn form(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Alloc, Panic,
         Expr::Try(x) => fail::try_(cx, x, want),
         Expr::Coalesce(a, b) => fail::coalesce(cx, a, b, want),
         Expr::Index(x, i) => view::read(cx, x, i, want),
-        Expr::Range(r) => make::range(cx, r, want),
+        Expr::Range { lo, hi, inclusive } => make::range(cx, lo, hi, inclusive, want),
         Expr::Repeat(x, n) => view::repeat(cx, x, n, want),
         Expr::Array(es) => view::array(cx, es, want),
         Expr::If(c, t, f) => control::if_(cx, c, t, f, want),
@@ -87,9 +87,9 @@ fn form(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Alloc, Panic,
         Expr::While(l, c, b) => control::while_(cx, l, c, b),
         Expr::WhileLet(l, m) => control::while_let(cx, l, m),
         Expr::Count(c) => control::count(cx, c),
-        Expr::For(f) => loops::each(cx, f),
-        Expr::Lockstep(f) => loops::lockstep(cx, f),
-        Expr::FieldLoop(f) => reflect::field_loop(cx, f),
+        Expr::For { label, pattern, source, body } => loops::each(cx, label, pattern, source, body),
+        Expr::Lockstep { label, inputs, body } => loops::lockstep(cx, label, inputs, body),
+        Expr::FieldLoop { var, domain, body } => reflect::field_loop(cx, var, domain, body),
         Expr::ReflectField(x, f) => reflect::field(cx, x, f, want),
         Expr::ReflectLit(d, i) => reflect::literal(cx, d, i, want),
         Expr::ReflectMatch(m, x, a) => reflect::match_(cx, m, x, a, want),
@@ -117,12 +117,12 @@ fn form(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Alloc, Panic,
         Expr::Closure(c) => closure::literal(cx, c, want),
         Expr::Dyn(m, c) => closure::boxed(cx, m, c, want),
         Expr::OnAbort(x, g) => install::on_abort(cx, x, g, want),
-        Expr::Destroy(c, x) => install::destroy(cx, c, x),
+        Expr::Destroy(c, x) => install::destroy(cx, c, x, want),
         Expr::Forget(x) => install::forget(cx, x),
         Expr::Discard(x) => install::discard(cx, x),
         Expr::Resume(k, x) => install::resume(cx, k, x, want),
         Expr::Cancel(k) => install::cancel(cx, k),
-        Expr::Par(p) => install::par(cx, p, want),
+        Expr::Par { cap, var, n, body } => install::par(cx, cap, var, n, body),
         Expr::Return(v) => control::return_(cx, v),
         Expr::Break(l, v) => control::break_(cx, l, v),
         Expr::Continue(l) => cx.mk(Node::Continue(l), NEVER),
@@ -160,6 +160,11 @@ pub fn scoped(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Alloc, 
     let s = cx.begin();
     let n = expr(cx, e, want);
     cx.end(s);
+    after(cx, from, n)
+}
+
+// `n` after the statements since `from`, in a block of its own where there are any.
+pub fn after(cx: &mut Cx, from: usize, n: NodeId) -> NodeId with Alloc, Panic {
     if cx.here.stmts.len() == from { return n };
     let ty = cx.ty(n);
     let b = cx.block_from(from, Some(n));
@@ -235,9 +240,8 @@ pub fn block_here(cx: &mut Cx, b: hir::Block, want: Option<TyId>, body: Bool) ->
         return (cx.block_from(from, None), UNIT)
     };
     let s = cx.begin();
-    let before = cx.before();
     let n = expr(cx, t, want);
-    if body { if let Some(w) = want { n = call::weaken(cx, w, Span::none(), before, n) } };
+    if body { if let Some(w) = want { n = call::weaken(cx, w, Span::none(), n) } };
     cx.end(s);
     cx.expect(want, n);
     let ty = cx.ty(n);
@@ -267,9 +271,8 @@ pub fn let_(cx: &mut Cx, name: Name, ty: Option<hir::TypeId>, init: ExprId) with
 // The value of a `let` of type `t`, its temporaries before it.
 fn wanted(cx: &mut Cx, t: TyId, init: ExprId) -> NodeId with Alloc, Panic, Refuse {
     let s = cx.begin();
-    let before = cx.before();
     let n = expr(cx, init, Some(t));
-    let n = call::weaken(cx, t, Span::none(), before, n);
+    let n = call::weaken(cx, t, Span::none(), n);
     cx.end(s);
     cx.unify(t, cx.ty(n));
     n

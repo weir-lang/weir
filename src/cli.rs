@@ -51,8 +51,11 @@ pub enum Command {
     Check {
         explain: Option<u32>,
     },
-    /// Prints the Core W a `.weir` program elaborates to (or prints a `.w` program).
-    Elaborate,
+    /// Prints the Core W a `.weir` program elaborates to (or prints a `.w` program); with
+    /// `reached`, only the items `main` reaches.
+    Elaborate {
+        reached: bool,
+    },
     Run {
         gate: Gate,
         /// The first choices, as `weir explore` prints a path (`coins::CoinPath`).
@@ -285,7 +288,7 @@ impl Command {
             | Command::Query(_)
             | Command::Diagnostics(Scope::Check) => check,
             Command::Check { explain: Some(_) }
-            | Command::Elaborate
+            | Command::Elaborate { .. }
             | Command::Run {
                 gate: Gate::Unchecked,
                 ..
@@ -477,9 +480,9 @@ fn command(
     // The packages' diagnostics, for the commands that check the program and print a result
     // from it.
     let pkg = match cmd {
-        Command::Elaborate | Command::Kernel { .. } | Command::Diagnostics(Scope::Elaboration) => {
-            Vec::new()
-        }
+        Command::Elaborate { .. }
+        | Command::Kernel { .. }
+        | Command::Diagnostics(Scope::Elaboration) => Vec::new(),
         _ if kept.is_some() => packages.kept_diagnostics(an),
         _ => packages.diagnostics(an),
     };
@@ -557,10 +560,26 @@ fn command(
     };
     Ok(match cmd {
         Command::Diagnostics(_) | Command::Test { .. } => unreachable!("answered above"),
-        Command::Elaborate => {
+        Command::Elaborate { reached: false } => {
             warn(err);
             let _ = write!(out, "{}", crate::print::program(prog));
             Exit::Ok
+        }
+        Command::Elaborate { reached: true } => {
+            warn(err);
+            match crate::print::reached(prog) {
+                Some(text) => {
+                    let _ = write!(out, "{text}");
+                    Exit::Ok
+                }
+                None => {
+                    let _ = writeln!(
+                        err,
+                        "`--reached` prints what `main` reaches, and this program has no `main`"
+                    );
+                    Exit::Refused
+                }
+            }
         }
         Command::Check {
             explain: Some(line),
@@ -1473,7 +1492,7 @@ pub fn bind(
                     return Exit::Refused;
                 }
             };
-            let opts = Command::Elaborate.load_options(true);
+            let opts = Command::Elaborate { reached: false }.load_options(true);
             let an = Analysis::load(path, &src, &crate::package::FsLoader, opts);
             if an.program().is_err() {
                 print(
@@ -1791,6 +1810,6 @@ mod tests {
         assert_eq!(test(TestRunner::Run).threads(), check);
         assert_eq!(Command::Check { explain: None }.threads(), check);
         assert_eq!(Command::Check { explain: Some(1) }.threads(), 1);
-        assert_eq!(Command::Elaborate.threads(), 1);
+        assert_eq!(Command::Elaborate { reached: false }.threads(), 1);
     }
 }

@@ -5,12 +5,14 @@ use elab::cx::{Cx};
 use elab::hir;
 use elab::hir::{Path, PatId};
 use elab::name::{Name, SELF_TY, tuple_core};
-use elab::pattern::{ANY, Binder, Ints, Match, Pat, ResolvedId, SlicePat, Step};
+use elab::pattern::{ANY, Binder, Match, Pat, ResolvedId, SlicePat, Step};
 use elab::place::{member};
-use elab::prog::{Item};
+use elab::prog::{Field, Item};
 use elab::scope::{Resolved};
-use elab::types::{DataId, Len, Ty, TyId};
+use elab::types::{ConstId, DataId, Len, Ty, TyId};
 use elab::wide::{Wide, bounds};
+use elab::worth;
+use elab::worth::{Value};
 use refuse::{Refuse};
 use table::{Span, put, rows};
 use token::{IntTy};
@@ -24,23 +26,30 @@ struct At: forget copy {
 }
 
 // Whether `p` tests a variant or takes its value apart, somewhere.
-pub fn opens(cx: &Cx, p: PatId) -> Bool with Panic {
+pub fn opens(cx: &mut Cx, p: PatId) -> Bool with Alloc, Panic {
     match cx.hir.pat_of(p) {
+        hir::Pat::Variant(q, None) => konst(cx, q).is_none(),
         hir::Pat::Variant(_, _) | hir::Pat::Struct(_, _, _) | hir::Pat::Tuple(_) => true,
         hir::Pat::Array(_) | hir::Pat::Reflect(_, _) => true,
         hir::Pat::At(_, q) | hir::Pat::Ref(q) => opens(cx, q),
         hir::Pat::Or(ps) => {
-            for &q in rows(&cx.hir.pat_lists, ps) { if opens(cx, q) { return true } };
+            for k in 0..ps.count() { if opens(cx, rows(&cx.hir.pat_lists, ps)[k]) { return true } };
             false
         },
         _ => false,
     }
 }
 
+// The `const` that `q` names here.
+fn konst(cx: &mut Cx, q: Path) -> Option<ConstId> with Alloc, Panic {
+    worth::at(cx, cx.here.file, q, cx.here.self_ty)
+}
+
 // Whether `p` binds a name.
 pub fn binds(cx: &Cx, p: PatId) -> Bool with Panic {
     match cx.hir.pat_of(p) {
-        hir::Pat::Bind(_) | hir::Pat::At(_, _) | hir::Pat::Rest(Some(_), _) => true,
+        hir::Pat::Bind(n) => worth::named(cx, cx.here.file, n).is_none(),
+        hir::Pat::At(_, _) | hir::Pat::Rest(Some(_), _) => true,
         hir::Pat::Reflect(_, _) => true,
         hir::Pat::Ref(q) => binds(cx, q),
         hir::Pat::Tuple(ps) | hir::Pat::Or(ps) | hir::Pat::Array(ps) => any_binds(cx, ps),
@@ -77,7 +86,9 @@ fn matched(cx: &Cx, a: At) -> Option<Ty> with Panic {
 fn one(cx: &mut Cx, m: &mut Match, p: PatId, a: At) -> ResolvedId with Alloc, Panic, Refuse {
     let of = match cx.hir.pat_of(p) {
         hir::Pat::Wild | hir::Pat::Unit => return ANY,
-        hir::Pat::Bind(name) => {
+        hir::Pat::Bind(name) => if let Some(c) = worth::named(cx, cx.here.file, name) {
+            literal(cx, c)
+        } else {
             let b = Binder { name, reads: a.reads };
             // What a `&` copies out is bound apart from the borrow tested.
             if a.reads.is_some() { Pat::At(b, ANY) } else { Pat::Bind(b) }
@@ -98,7 +109,12 @@ fn one(cx: &mut Cx, m: &mut Match, p: PatId, a: At) -> ResolvedId with Alloc, Pa
             for k in 0..ps.count() { out.push(one(cx, m, rows(&cx.hir.pat_lists, ps)[k], a)) };
             Pat::Or(put(&mut m.lists, &out))
         },
-        hir::Pat::Variant(q, ps) => named(cx, m, q, ps ?? Span::none(), a),
+        hir::Pat::Variant(q, None) => if let Some(c) = konst(cx, q) {
+            literal(cx, c)
+        } else {
+            named(cx, m, q, Span::none(), a)
+        },
+        hir::Pat::Variant(q, Some(ps)) => named(cx, m, q, ps, a),
         hir::Pat::Tuple(ps) => {
             let Some(Item::Data(d)) = cx.prog.item(tuple_core(ps.len)) else {
                 cx.later("a tuple pattern")
@@ -106,22 +122,14 @@ fn one(cx: &mut Cx, m: &mut Match, p: PatId, a: At) -> ResolvedId with Alloc, Pa
             Pat::Struct(d, positions(cx, m, d, ps, a))
         },
         hir::Pat::Struct(q, fs, _) => {
-            let d = strukt(cx, q);
-            let fields = cx.prog.fields_of(d);
-            let out: Buf<ResolvedId> = Buf::new();
-            for i in 0..fields.count() {
-                let f = rows(&cx.prog.fields, fields)[i].param;
-                let p = ANY;
-                for k in 0..fs.count() {
-                    let (name, q) = rows(&cx.hir.fields, fs)[k];
-                    if name == f.name {
-                        let on = of_part(cx, d, f.ty, a);
-                        p = one(cx, m, q, on)
-                    }
-                };
-                out.push(p)
-            };
-            Pat::Struct(d, put(&mut m.lists, &out))
+            if let Some((d, i)) = variant(cx, q, a) {
+                cx.whole(Item::Data(d));
+                let declared = cx.prog.variant(d, i).named;
+                Pat::Variant(d, i, braced(cx, m, d, declared, fs, a))
+            } else {
+                let d = strukt(cx, q);
+                Pat::Struct(d, braced(cx, m, d, cx.prog.fields_of(d), fs, a))
+            }
         },
         hir::Pat::Int(neg, n, s) => ints(cx, Wide::of(neg, n), Wide::of(neg, n), s, a),
         hir::Pat::Byte(b) => {
@@ -146,6 +154,46 @@ fn one(cx: &mut Cx, m: &mut Match, p: PatId, a: At) -> ResolvedId with Alloc, Pa
         hir::Pat::Rest(_, _) => Panic.panic("a rest stands in an array pattern"),
     };
     m.add_pat(of)
+}
+
+// The literal pattern of what `const` `c` is worth.
+fn literal(cx: &mut Cx, c: ConstId) -> Pat with Alloc, Panic, Refuse {
+    cx.here.matched.push(c);
+    match worth::value(cx, c) {
+        Value::Int(v) => {
+            let w = worth::width(cx, c).expect("an integer's type");
+            let v = w.wide(v);
+            Pat::Ints { chars: false, lo: v, hi: v, suffix: w.ty, dom: Some(bounds(w.ty)) }
+        },
+        Value::Bool(b) => Pat::Bool(b),
+        Value::Char(c) => chars(Wide::of(false, u64::from(u32::from(c))), None),
+        Value::Text { bytes, text } => Pat::Str(bytes, text),
+    }
+}
+
+// The patterns `{ f: p, g, .. }` gives the fields `declared` of a struct or a variant of `d`.
+fn braced(
+    cx: &mut Cx,
+    m: &mut Match,
+    d: DataId,
+    declared: Span<Field>,
+    given: Span<(Name, PatId)>,
+    a: At,
+) -> Span<ResolvedId> with Alloc, Panic, Refuse {
+    let out: Buf<ResolvedId> = Buf::new();
+    for i in 0..declared.count() {
+        let f = rows(&cx.prog.fields, declared)[i].param;
+        let found = rows(&cx.hir.fields, given).iter().find(|g| g.0 == f.name).copied();
+        out.push(
+            if let Some((_, p)) = found {
+                let on = of_part(cx, d, f.ty, a);
+                one(cx, m, p, on)
+            } else {
+                ANY
+            },
+        )
+    };
+    put(&mut m.lists, &out)
 }
 
 // One `&` further in, at a value of type `on`.
@@ -250,7 +298,7 @@ fn domain(cx: &Cx, suffix: Option<IntTy>, a: At) -> Option<(Wide, Wide)> with Pa
 }
 
 fn ints(cx: &Cx, lo: Wide, hi: Wide, suffix: Option<IntTy>, a: At) -> Pat with Panic {
-    Pat::Ints(Ints { chars: false, lo, hi, suffix, dom: domain(cx, suffix, a) })
+    Pat::Ints { chars: false, lo, hi, suffix, dom: domain(cx, suffix, a) }
 }
 
 const LAST_CHAR: u64 = 0x10FFFF;
@@ -258,7 +306,7 @@ const LAST_CHAR: u64 = 0x10FFFF;
 // The `char`s from `lo`, to `hi` or alone.
 fn chars(lo: Wide, hi: Option<Wide>) -> Pat {
     let dom = Some((Wide::of(false, 0), Wide::of(false, LAST_CHAR)));
-    Pat::Ints(Ints { chars: true, lo, hi: hi ?? lo, suffix: None, dom })
+    Pat::Ints { chars: true, lo, hi: hi ?? lo, suffix: None, dom }
 }
 
 // An end left out is the type's own.

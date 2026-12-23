@@ -713,40 +713,77 @@ pub(super) fn lower_ensures(
     out
 }
 
-/// Guard `V(p)`'s variant, by its Core name when it is one of `ret`'s, and its payload pattern
-/// `p`. `None`, reported, for a guard of other than one payload pattern.
+/// Guard `V(p)`'s or `V { f: p }`'s variant, by its Core name when it is one of `ret`'s, and its
+/// payload pattern `p`. `None`, reported, for a guard of other than one payload pattern, or in
+/// another form than the variant is declared in.
 fn guard_payload<'p>(
     env: &mut Env,
     g: &'p ast::Pattern,
     ret: &Ty,
 ) -> Option<(String, &'p ast::Pattern)> {
-    let ast::Pattern::Variant {
-        path,
-        args: Some(args),
-        span,
-    } = g
-    else {
-        let msg = "a guard is `V(p) =>`: a variant and its payload's pattern";
-        env.err(SRule::Parse, g.span(), msg);
-        return None;
+    let (path, span, given): (_, _, Vec<(Option<&ast::Ident>, &ast::Pattern)>) = match g {
+        ast::Pattern::Variant {
+            path,
+            args: Some(args),
+            span,
+        } => (path, *span, args.iter().map(|p| (None, p)).collect()),
+        ast::Pattern::Struct {
+            path, fields, span, ..
+        } => {
+            let given = fields.iter().map(|(f, p)| (Some(f), p)).collect();
+            (path, *span, given)
+        }
+        _ => {
+            let msg =
+                "a guard is `V(p) =>` or `V { f: p } =>`: a variant and its payload's pattern";
+            env.err(SRule::Parse, g.span(), msg);
+            return None;
+        }
     };
     let v = path.last().expect("a variant pattern names its variant");
-    let [p] = args.as_slice() else {
-        let msg = format!(
-            "a guard binds the one payload of its variant, and `{}` is written with {}: a variant of more than one payload takes no guard (R-EnsureFact clause 1); return a tuple or a struct as its one payload",
-            v.name,
-            args.len()
-        );
-        env.err(SRule::Type, *span, msg);
-        return None;
-    };
     // The guard names a variant of the result's enum as a pattern would, by its surface
     // name: a module's variants have mangled Core names.
     let core = match ret {
         Ty::Named(en, _, _) => env.decls.variant_core(en, &v.name),
         _ => None,
     };
-    Some((core.map_or_else(|| v.name.clone(), str::to_string), p))
+    let core = core.map_or_else(|| v.name.clone(), str::to_string);
+    let names: Vec<String> = (env.decls.variant(&core))
+        .and_then(|(en, i)| Some(env.decls.enum_decl(en)?.variants.get(*i)?.names.clone()))
+        .unwrap_or_default();
+    let ([(field, p)], 0 | 1) = (given.as_slice(), names.len()) else {
+        let msg = format!(
+            "a guard binds the one payload of its variant, and `{}` {} {}: a variant of more than one payload takes no guard (R-EnsureFact clause 1); return a tuple or a struct as its one payload",
+            v.name,
+            if names.len() > 1 {
+                "has"
+            } else {
+                "is written with"
+            },
+            names.len().max(given.len()),
+        );
+        env.err(SRule::Type, span, msg);
+        return None;
+    };
+    let msg = match (field, names.first()) {
+        (None, None) => return Some((core, p)),
+        (Some(f), Some(n)) if f.name == *n => {
+            env.nav
+                .record_use(f.span, Target::Field(core.clone(), n.clone()));
+            return Some((core, p));
+        }
+        (Some(f), Some(_)) => format!("variant `{}` has no field `{}`", v.name, f.name),
+        (None, Some(n)) => format!(
+            "variant `{0}` names its field, so its guard does: `{0} {{ {n} }} =>`",
+            v.name
+        ),
+        (Some(_), None) => format!(
+            "variant `{0}` has its field by position: its guard is `{0}(…) =>`",
+            v.name
+        ),
+    };
+    env.err(SRule::Name, field.map_or(span, |f| f.span), msg);
+    None
 }
 
 /// The one payload's type of variant `v` (a Core name) of `ret`, at `ret`'s type arguments;

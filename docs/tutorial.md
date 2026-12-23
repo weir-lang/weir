@@ -197,12 +197,12 @@ When only one pattern matters, three forms say so, each a `match` in other words
 ```weir
 enum Shape: copy {
     Square(Int),
-    Rect(Int, Int),
+    Rect { w: Int, h: Int },
     Empty,
 }
 
 fn width(s: Shape) -> Int {
-    if let Rect(w, _) = s { w } else if let Square(side) = s { side } else { 0 }
+    if let Rect { w, .. } = s { w } else if let Square(side) = s { side } else { 0 }
 }
 
 fn square_side(s: Shape) -> Int {
@@ -220,7 +220,8 @@ fn main() -> Int {
         sum +%= n;
         next = if n > 1 { Some(n -% 1) } else { None };
     }
-    sum +% width(Rect(10, 2)) +% width(Square(20)) +% square_side(Square(100)) +% square_side(Empty)
+    let rect = Rect { w: 10, h: 2 };
+    sum +% width(rect) +% width(Square(20)) +% square_side(Square(100)) +% square_side(Empty)
 }
 ```
 
@@ -229,9 +230,9 @@ outcome: value 136
 trace: not a square
 ```
 
-`e` is moved or borrowed as a `match` on it would be, whichever way the test goes: `Shape` is `copy` here, and a value that is not is tested through a borrow, `if let Rect(w, _) = &s`, when it is needed afterwards.
+`e` is moved or borrowed as a `match` on it would be, whichever way the test goes: `Shape` is `copy` here, and a value that is not is tested through a borrow, `if let Rect { w, .. } = &s`, when it is needed afterwards. `Rect` here names its fields, as Rust's struct-like variants do: it is built and matched by them, in any order, where `Square` has one that needs no name.
 
-A field may have a default, written after its type. A literal that leaves the field out takes the default, and one that gives the field takes what it gives; a field without a default is still given in every literal.
+A field may have a default, written after its type. A literal that leaves the field out takes the default, and one that gives the field takes what it gives; a field without a default is still given in every literal. `..base`, last in the braces, takes the fields not given from another value of the struct instead.
 
 ```weir
 struct Retry: copy {
@@ -242,15 +243,17 @@ struct Retry: copy {
 
 fn main() -> Int with Panic {
     let plain = Retry {};
-    let patient = Retry { times: 10 };
+    let patient = Retry { times: 10, ..plain };
+    let slow = Retry { backoff_ms: 200, label: "slow", ..patient };
     event(plain.label);
-    plain.times * patient.backoff_ms + patient.times
+    event(slow.label);
+    plain.times * patient.backoff_ms + slow.times
 }
 ```
 
 ```text
 outcome: value 310
-trace: fetch
+trace: fetch, slow
 ```
 
 A default is a constant: it is computed once, as the program compiles, in the struct's own module, so it may call that module's functions (`times: Int = limit(2)`) but holds nothing that allocates (`Box`, `String`), and `Retry {}` copies the computed values. It changes nothing about who may build the struct: in another module a literal still needs every field `pub` (lesson 18).
@@ -3450,7 +3453,7 @@ outcome: value 8
 trace:
 ```
 
-Try it: replace the pattern with `let hits = e.hits;` and `let key = e.key;`. The checker refuses the first move, ``error[W-Move]: cannot move `Box<Int> in heap` out of a field`` (at `main.weir:17:16`), and names the pattern that does it: ``borrow it, or take the struct apart: `let Entry { hits, .. } = e;` ``.
+Try it: replace the pattern with `let hits = e.hits;` and `let key = e.key;`. The checker refuses the first move, ``error[W-Move]: cannot move `Box<Int> in heap` out of field `hits` `` (at `main.weir:17:16`), and names the pattern that does it: ``borrow it, or take the struct apart: `let Entry { hits, .. } = e;` ``.
 
 A value that owns memory is duplicated with `clone`, from `std::clone`'s `Clone`, which every program loads. `clone` asks for `Alloc`: the copy owns memory of its own, in the region the original is in, so pushing onto `b` leaves `a` as it was. A struct whose fields need no capability to drop takes Rust's `#[derive(Clone)]` as a named impl, `impl Clone for Point = DeriveClone;`. `Tag` holds a `String`, so it writes `clone` out: a derive is checked for any number of fields, and a clone that fails after the first would have to free it. std clones the scalars, `Str`, `Option`, `Result`, `String`, tuples, `Box<T>`, `Buf`, `Deque` and `HashMap`, a collection by cloning each element.
 
@@ -4456,8 +4459,8 @@ fn connection(b: &[u8], lo: usize, hi: usize, http10: Bool) -> Conn with Panic {
                 let comma = find(b, i, e, b',');
                 let s = skip_ows(b, i, comma);
                 let t = trim_ows(b, s, comma);
-                if eq_nocase(b, s, t, "close") { close = true };
-                if eq_nocase(b, s, t, "keep-alive") { keep_alive = true };
+                close |= eq_nocase(b, s, t, "close");
+                keep_alive |= eq_nocase(b, s, t, "keep-alive");
                 i = comma + 1
             }
         };

@@ -60,7 +60,9 @@ usage: weir-mutants [--since <rev>] [--re <regex>]… [--iterate] [-j <n>] [--al
   --no-defer        judge every mutant: by default, once a mutant survives its tests, the
                     later mutants of its function are deferred (not run, listed in
                     deferred.txt, run by --iterate), since the test owed likely kills them too
-  --list            print each mutant and how it would be tested, then exit
+  --list            print each mutant and how it would be tested, then exit; an entry of
+                    mutants/exclude.toml that excludes none is named on stderr, where a pass
+                    refuses
   --exclusions      check that every entry of mutants/exclude.toml excludes a mutant, then exit
   --only-test <target::name>
                     repeatable, with --re: run only these tests under only those mutants,
@@ -224,7 +226,18 @@ fn run_pass(
         };
         return prove::prove(&p, rebuild);
     }
-    let mut mutants = list::list(root, scratch, &select)?;
+    // A list is of help where an exclusion has died, to see what it should name now; only a
+    // pass, whose results the entry would skew, is refused.
+    let mut mutants = match o.mode {
+        Mode::List => {
+            let (mutants, dead) = list::list_with_dead(root, scratch, &select)?;
+            if let Some(dead) = dead {
+                eprintln!("weir-mutants: {dead}");
+            }
+            mutants
+        }
+        _ => list::list(root, scratch, &select)?,
+    };
     if o.mode == Mode::Exclusions {
         println!(
             "weir-mutants: every entry of {} excludes a mutant",

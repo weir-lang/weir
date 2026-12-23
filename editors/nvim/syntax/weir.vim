@@ -93,7 +93,7 @@ let s:builtins = [
       \ 'simd_reduce_or', 'simd_reduce_xor', 'simd_reverse', 'simd_load', 'simd_store',
       \ 'simd_lookup16', 'simd_from_array', 'simd_to_array', 'simd_bitcast',
       \ 'simd_madd', 'simd_saturating_madd',
-      \ 'array_repeat', 'array_get', 'array_replace', 'array_ref', 'array_mut', 'array_view',
+      \ 'array_empty', 'array_repeat', 'array_get', 'array_replace', 'array_ref', 'array_mut', 'array_view',
       \ 'array_view_mut',
       \ 'variants', 'fields', 'type_name',
       \ ]

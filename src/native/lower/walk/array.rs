@@ -81,6 +81,7 @@ impl<'p> FnBuilder<'_, '_, 'p> {
         span: Span,
     ) -> ExprRes {
         match op {
+            ArrayOp::Empty => unreachable!("`lower_builtin` makes an empty array"),
             ArrayOp::Repeat => self.lower_array_repeat(args, expected, span),
             ArrayOp::View | ArrayOp::ViewMut => {
                 let Some((a, n, elem_ty)) = self.array_operand(&args[0], span)? else {
@@ -97,6 +98,12 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 self.lower_array_elem(op, caps, args, span)
             }
         }
+    }
+
+    /// The type `array_empty<T>()` makes.
+    pub(super) fn empty_array(&self, targs: &[(Ty, Span)], span: Span) -> Res<Ty> {
+        let (t, _) = (targs.first()).ok_or_else(|| outside("`array_empty` of no type", span))?;
+        Ok(Ty::Array(Len::Lit(0), Box::new(self.subst_ty(t))))
     }
 
     /// `array_repeat(x, n)`: `x`, a `copy` value, stored into each of the `n` elements in a

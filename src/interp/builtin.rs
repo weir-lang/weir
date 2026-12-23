@@ -110,7 +110,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
         match name {
             Builtin::Simd(op) => self.simd_op(op, targs, caps.to_vec(), vals.into_vec(), env),
-            Builtin::Array(op) => self.array_op(op, caps.to_vec(), vals.into_vec(), env),
+            Builtin::Array(op) => self.array_op(op, targs, caps.to_vec(), vals.into_vec(), env),
             Builtin::Raw(op) => self.raw_op(op, targs, at, caps.to_vec(), vals.into_vec(), env),
             Builtin::Rc(count) => {
                 let payload = vals.pop().expect("arg");

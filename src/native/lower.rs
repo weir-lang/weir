@@ -546,6 +546,7 @@ pub fn lower<'a>(
     cost: bool,
 ) -> Res<(MirProgram, Option<cost::Lowered>)> {
     let groups = Groups::of(idx);
+    let reads = written_reads(idx.program());
     let mut cx = LowerCtx {
         idx,
         sources,
@@ -589,7 +590,8 @@ pub fn lower<'a>(
         drop_memo: RefCell::default(),
         by_name: RefCell::default(),
         variant_at: RefCell::default(),
-        copied: copied_reads(idx.program()),
+        copied: reads.copied,
+        refilled: reads.refilled,
         dyn_tables: dynbox::DynTables::default(),
         with_names: HashMap::new(),
         with_jumps: HashMap::new(),
@@ -1048,8 +1050,15 @@ fn instance_counts<'k>(keys: impl Iterator<Item = &'k UnitKey>) -> Vec<InstanceC
     out
 }
 
-/// The variable reads lowering loads where they are evaluated (decision 578): in each unit body
-/// of `prog` (a function, a clause, a `finally`, drop glue, an extern's model, a `const`
+/// The variable reads of the program that a write in their unit decides something about.
+#[derive(Default)]
+struct WrittenReads {
+    copied: HashSet<crate::syntax::ExprId>,
+    refilled: HashSet<crate::syntax::ExprId>,
+}
+
+/// `copied`: the reads lowering loads where they are evaluated (decision 578): in each unit
+/// body of `prog` (a function, a clause, a `finally`, drop glue, an extern's model, a `const`
 /// initialiser, each with the closures and `with` bodies nested in it), the reads of every name
 /// the unit writes after its `let`: the root of an assignment's place or of a `&mut` borrow, and
 /// a `destroy`, `discard` or `forget` operand (they clear an arena owner's slot). A superset of
@@ -1060,7 +1069,10 @@ fn instance_counts<'k>(keys: impl Iterator<Item = &'k UnitKey>) -> Vec<InstanceC
 /// a value of a non-`copy` type is moved by the read, and the checker allows only a re-assignment
 /// of it after that (W-Move). By name within the unit: a shadowing `let` of a written name is
 /// copied too.
-fn copied_reads(prog: &Program) -> HashSet<crate::syntax::ExprId> {
+///
+/// `refilled`: those of a name the unit assigns, whole or a field of it, by the same measure: a
+/// variable whose slot holds another value after its own was moved out.
+fn written_reads(prog: &Program) -> WrittenReads {
     fn root(e: &Expr) -> Option<&str> {
         match &e.kind {
             ExprKind::Var(x) => Some(x),
@@ -1081,12 +1093,18 @@ fn copied_reads(prog: &Program) -> HashSet<crate::syntax::ExprId> {
                 .filter_map(|s| s.drop.as_ref().map(|d| &d.body)),
         )
         .chain(prog.consts.iter().map(|c| &c.body));
-    let mut out = HashSet::new();
+    let mut out = WrittenReads::default();
     let mut written = HashSet::new();
+    let mut assigned = HashSet::new();
     for b in bodies {
         written.clear();
+        assigned.clear();
         crate::check::walk_block(b, &mut |e| match &e.kind {
-            ExprKind::Assign(lhs, _) | ExprKind::Borrow(Mutability::Mut, lhs) => {
+            ExprKind::Assign(lhs, _) => {
+                written.extend(root(lhs));
+                assigned.extend(root(lhs));
+            }
+            ExprKind::Borrow(Mutability::Mut, lhs) => {
                 written.extend(root(lhs));
             }
             ExprKind::Destroy { var, .. } | ExprKind::Discard(var) | ExprKind::Forget(var) => {
@@ -1101,7 +1119,10 @@ fn copied_reads(prog: &Program) -> HashSet<crate::syntax::ExprId> {
             if let ExprKind::Var(x) = &e.kind
                 && written.contains(x.as_str())
             {
-                out.insert(e.id);
+                out.copied.insert(e.id);
+                if assigned.contains(x.as_str()) {
+                    out.refilled.insert(e.id);
+                }
             }
         });
     }
@@ -1223,9 +1244,12 @@ struct LowerCtx<'a, 'p> {
     by_name: RefCell<HashMap<(usize, usize), NameIndex<'p>>>,
     /// Per enum layout, the position of each variant's layout by name (`variant_layout`).
     variant_at: RefCell<HashMap<LayoutId, HashMap<String, usize>>>,
-    /// The variable reads a later write in their unit may change (`copied_reads`): each is
+    /// The variable reads a later write in their unit may change (`written_reads`): each is
     /// loaded where it is evaluated, so a later operand cannot change it (decision 578).
     copied: HashSet<crate::syntax::ExprId>,
+    /// Those whose variable the unit assigns (`written_reads`): what one moves out may not stay
+    /// in the variable's slot (`moved_pool_cell`).
+    refilled: HashSet<crate::syntax::ExprId>,
     /// `dyn` literals, their call dispatchers, instances and releases (`dynbox`).
     dyn_tables: dynbox::DynTables<'p>,
     /// Per `with` body (by address), the names its code may resolve against a binding outside

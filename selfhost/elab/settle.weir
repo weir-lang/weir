@@ -2,12 +2,13 @@
 // type settled, the forms that a type picks made, and the `let` types Core W must read written
 // down. It goes over the item's rows, not its tree.
 use std::buf::{Buf};
-use elab::core::{BlockId, Mark, Node, NodeId, Stmt, Waiting, Written};
+use builtin::{Op};
+use elab::core::{BlockId, Call, Callee, Mark, Node, NodeId, Stmt, Waiting, Written};
 use elab::cx::{Cx};
 use elab::make::{allocated};
 use elab::name::{Name, WILD};
-use elab::op::{arith_node, negative};
-use elab::types::{Region, Ty, TyId};
+use elab::op::{arith_node, bool_bits, negative};
+use elab::types::{BOOL, NO_TYS, Region, Ty, TyId};
 use elab::walk::{Part, under};
 use refuse::{Refuse};
 use table::{Span, rows};
@@ -41,13 +42,27 @@ fn node(cx: &mut Cx, n: NodeId, ty: TyId) with Alloc, Panic, Refuse {
                 cx.core.set(n, Node::Float(d, Some(FloatTy::F32)))
             }
         },
-        Node::Waits(Waiting::Arith(a)) => {
-            let form = if let Some(b) = a.b {
-                arith_node(cx, a.op, a.a, b, a.panic, a.wrapping)
-            } else if let Node::Int(k, _) = cx.core.get(a.a) {
+        Node::Waits(Waiting::Arith { op, a, b, panic, wraps }) => {
+            let form = if let Some(b) = b {
+                arith_node(cx, op, a, b, panic, wraps)
+            } else if let Node::Int(k, _) = cx.core.get(a) {
                 negative(cx, k, ty)
             } else {
                 Panic.panic("a negated literal")
+            };
+            cx.core.set(n, form)
+        },
+        Node::Waits(Waiting::Bits(o, a, b)) => {
+            let form = if ty == BOOL {
+                bool_bits(cx, o, a, b)
+            } else {
+                let args = cx.list(&[a, b]);
+                Node::Call(Call {
+                    callee: Callee::Op(Op::Bits(o)),
+                    targs: NO_TYS,
+                    caps: Span::none(),
+                    args,
+                })
             };
             cx.core.set(n, form)
         },

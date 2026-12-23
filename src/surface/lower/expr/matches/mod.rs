@@ -10,8 +10,8 @@ mod slice;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use super::BodyLowerer;
 use super::compare::read_through;
+use super::{BodyLowerer, PlaceUse};
 use crate::surface::SRule;
 use crate::surface::drops::WILD_SLOT;
 use crate::surface::lower::caps::Moved;
@@ -288,14 +288,10 @@ impl BodyLowerer<'_> {
             && let ITy::Named(en, ..) = self.infer.shallow_resolve(&scrut_ty)
             && let Some(ed) = self.env.decls.enum_decl(en)
         {
-            empty_missing = Some(ed.variants.first().map(|v| match v.fields.len() {
-                0 => self.env.variant_shown(&v.name),
-                n => format!(
-                    "{}({})",
-                    self.env.variant_shown(&v.name),
-                    vec!["_"; n].join(", ")
-                ),
-            }));
+            empty_missing =
+                Some(ed.variants.first().map(|v| {
+                    (self.env).variant_with(&v.name, &vec!["_".to_string(); v.fields.len()])
+                }));
             let cases = (ed.variants.iter())
                 .map(|v| pattern::Case {
                     alts: vec![pattern::Alt {
@@ -440,8 +436,9 @@ impl BodyLowerer<'_> {
             let (init, init_ty) = match (held, borrow) {
                 (Some(t), _) => (scrut_expr, t),
                 (None, Some(m)) => {
+                    let of = self.hoist_borrowed_temp(scrut_expr, &scrut_ty, span);
                     let t = ITy::Borrow(m, Box::new(scrut_ty), None);
-                    self.typed(ExprKind::Borrow(m, Box::new(scrut_expr)), span, t)
+                    self.typed(ExprKind::Borrow(m, Box::new(of)), span, t)
                 }
                 (None, None) => (scrut_expr, scrut_ty),
             };
@@ -587,7 +584,7 @@ impl BodyLowerer<'_> {
 
     /// The binder of a surface `_` over a by-value payload, which the implicit drops destroy at
     /// its arm's end, or turn back into `_` (`WILD_SLOT`, decision 4306).
-    fn fresh_w(&mut self) -> String {
+    pub(super) fn fresh_w(&mut self) -> String {
         self.next_p += 1;
         format!("{WILD_SLOT}{}", self.next_p)
     }
@@ -639,7 +636,8 @@ impl BodyLowerer<'_> {
     /// `__pN` and tested as `*__pN`: `&v[i]`/`&mut v[i]` on a view is the element borrow
     /// (`buf_ref`/`buf_mut`, as `let e = &v[i]` is), and a by-value scrutinee of type `&E`/`&mut E`
     /// when an arm tests a variant or names a struct's fields (`tests_variant`) makes the `match`
-    /// borrowing, reborrowing a place (`&*e`) and holding any other value (surface.md §5).
+    /// borrowing, reborrowing a place (`&*e`) and holding any other value (surface.md §5). A
+    /// constant under `&` is held as its borrow too.
     fn lower_scrutinee(
         &mut self,
         borrow: Option<Mutability>,
@@ -672,8 +670,20 @@ impl BodyLowerer<'_> {
                 let inner = self.deref_ty(&t);
                 return (borrow, e, inner, Some(t));
             }
-            let (e, t) = self.lower_place_or_expr(scrutinee);
-            return (borrow, e, t, None);
+            let (e, t) = self.lower_place(scrutinee, PlaceUse::Borrow(m), None);
+            let constant = e.is_constant(&|n| self.env.decls.is_variant(n));
+            if m.is_mut() || self.is_local_place(&e) || !constant {
+                return (borrow, e, t, None);
+            }
+            // A constant's borrow is the static's, held as any borrow is.
+            let span = scrutinee.span;
+            let e = self.borrow_operand(m, e, &t, span);
+            if self.is_local_place(&e) {
+                return (borrow, e, t, None);
+            }
+            let lent = ITy::Borrow(m, Box::new(t.clone()), None);
+            let e = self.mk(ExprKind::Borrow(m, Box::new(e)), span, lent.clone());
+            return (borrow, e, t, Some(lent));
         }
         let saved_moved = self.caps.moved();
         let (e, t) = self.lower_expr(scrutinee, None);
@@ -956,7 +966,20 @@ impl BodyLowerer<'_> {
             _ => false,
         };
         if !fits {
-            self.misfit(pattern::str_shown(bytes), &ty, occ, span, em);
+            let mut owner = self.infer.resolve(&ty);
+            while let ITy::Borrow(_, t, _) = owner {
+                owner = *t;
+            }
+            if matches!(&owner, ITy::Named(n, ..) if n == "String__std__string") {
+                let msg = format!(
+                    "{} pattern where `{}` is matched: match its bytes, `match s.as_bytes() {{ b\"…\" => … }}`",
+                    pattern::str_shown(bytes),
+                    self.infer.resolve(&ty).user_shown()
+                );
+                self.err(SRule::Type, span, msg);
+            } else {
+                self.misfit(pattern::str_shown(bytes), &ty, occ, span, em);
+            }
         }
         fits
     }

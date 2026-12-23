@@ -572,8 +572,11 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     /// region `rid`: the cell its region's pool already has here, or, for a value holding
     /// its home's pool moved out of a variable, that variable's storage. The pool stays where
     /// every address taken of it before the move (a closure's environment, a callee's pool
-    /// pointer, a frame) points, so no copy of it goes stale when the moved one grows; `None`
-    /// for a new owner.
+    /// pointer, a frame) points, so no copy of it goes stale when the moved one grows. `None`
+    /// for a new owner; for a copy (a borrow of such a value), which moves nothing; and for a
+    /// value out of a variable its unit assigns again, whose slot the next value takes: this
+    /// one is copied to a slot of its own, and `relocate_pool` tells every environment made
+    /// here where its pool went.
     pub(super) fn moved_pool_cell(
         &mut self,
         init: &Expr,
@@ -586,7 +589,11 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         let ExprKind::Var(x) = &init.kind else {
             return None;
         };
-        if !self.holds_home_owner(ty) || self.cx.has_arena_owner(ty) {
+        if !self.holds_home_owner(ty)
+            || self.cx.has_arena_owner(ty)
+            || self.cx.idx.is_copy_with(ty, TParams::NONE)
+            || self.cx.refilled.contains(&init.id)
+        {
             return None;
         }
         let vb = self.lookup_var(x)?.clone();

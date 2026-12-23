@@ -221,6 +221,69 @@ pub fn program(prog: &Program) -> String {
     out
 }
 
+/// The items outside the prelude that `main` reaches, in `program`'s order: the least set
+/// holding `main` and closed under the names an item's text writes, an enum by a variant's name
+/// too, a `canon` once its effect and its `Self`'s type are in it, and a foreign effect's handlers
+/// with it. A word counts wherever it
+/// stands, so the set may hold an item no run enters and lacks none a reached one names. `None`
+/// for a program with no `main`.
+pub fn reached(prog: &Program) -> Option<String> {
+    let items = collect_items(prog, |f| f != FileId::Prelude);
+    let mut named: HashMap<&str, Vec<usize>> = HashMap::new();
+    // What each effect brings unnamed: its `canon`s, with their `Self`'s name, among it.
+    let mut canons: HashMap<&str, Vec<(usize, Option<&str>)>> = HashMap::new();
+    for (i, it) in items.iter().enumerate() {
+        if let ItemRef::Enum(e) = it {
+            for v in &e.variants {
+                named.entry(&v.name).or_default().push(i);
+            }
+        }
+        if let ItemRef::Canon(c) = it {
+            let head = match c.effect_args.first() {
+                Some((Ty::Named(n, ..), _)) => Some(n.as_str()),
+                _ => None,
+            };
+            canons.entry(&c.effect).or_default().push((i, head));
+        }
+        // The handlers of a foreign effect, which the root supplies and no item names.
+        if let ItemRef::Handler(h) = it
+            && h.foreign.is_some()
+        {
+            canons.entry(&h.effect).or_default().push((i, None));
+        }
+        if let Some(n) = it.name() {
+            named.entry(n).or_default().push(i);
+        }
+    }
+    let mut kept = vec![false; items.len()];
+    let mut work = named.get("main")?.clone();
+    while !work.is_empty() {
+        while let Some(i) = work.pop() {
+            if std::mem::replace(&mut kept[i], true) {
+                continue;
+            }
+            let text = item_quoted(items[i]);
+            let words = text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+            work.extend(words.filter_map(|w| named.get(w)).flatten());
+        }
+        for (e, cs) in &canons {
+            let held = |n: &str| (named.get(n)).is_none_or(|is| is.iter().any(|&i| kept[i]));
+            if held(e) {
+                let served = cs
+                    .iter()
+                    .filter(|(i, head)| !kept[*i] && head.is_none_or(held));
+                work.extend(served.map(|(i, _)| i));
+            }
+        }
+    }
+    let kept: Vec<ItemRef> = (items.into_iter().zip(kept))
+        .filter_map(|(it, k)| k.then_some(it))
+        .collect();
+    let mut out = Out::new(true);
+    print_items(&kept, &mut out);
+    Some(out.text)
+}
+
 /// The name a `use` binds, as its line and each use of it write it.
 fn binding_text(i: &UseItem) -> String {
     match i.raw {
@@ -472,7 +535,13 @@ fn enum_decl(out: &mut Out, e: &EnumDecl) {
         out.put(Name::plain(&v.name));
         shown(out, v.shown.as_deref());
         if !v.fields.is_empty() {
-            list(out, "(", &v.fields, ")", |out, (t, _)| out.put(t));
+            let mut names = v.names.iter();
+            list(out, "(", &v.fields, ")", |out, (t, _)| {
+                if let Some(n) = names.next() {
+                    put!(out; Name::plain(n), ": ");
+                }
+                out.put(t);
+            });
         }
         out.push(',');
     }

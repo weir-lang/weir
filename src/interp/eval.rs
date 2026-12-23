@@ -269,7 +269,15 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 Mode::Ret(self.read(&p)?)
             }
             ExprKind::Borrow(write, x) => {
-                let p = self.place(x, &env)?;
+                // A constant (W-Const clause 8) is no place, but a variant without fields is
+                // written as one: a name no local has.
+                let p = match x.is_place() || !self.idx.is_static(x) {
+                    true => match self.place(x, &env) {
+                        Err(_) if self.idx.is_static(x) => self.static_place(x, &env)?,
+                        p => p?,
+                    },
+                    false => self.static_place(x, &env)?,
+                };
                 Mode::Ret(self.borrow(p, write.is_mut())?)
             }
             ExprKind::Assign(p, rhs) => match self.fused(rhs, &env, 1)? {

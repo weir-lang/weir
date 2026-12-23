@@ -279,12 +279,25 @@ fn enum_decl(p: &mut Parser) -> EnumDecl with Alloc, Panic, Diag {
     EnumDecl { name, shown, destr, fix, affine, copy, align, variants, tparams }
 }
 
-// One variant of an enum: `Name as N(T, …)`.
+// One variant of an enum: `Name as N(T, …)` or `Name as N(f: T, …)`, every field named or none.
 fn variant_decl(p: &mut Parser) -> VariantDecl with Alloc, Panic, Diag {
     let name = p.decl_name("variant");
     let shown = shown_name(p);
-    let fields = opt_list(p, Sym::LParen, Sym::RParen, ty);
-    VariantDecl { name, shown, fields }
+    let names: Buf<String> = Buf::new();
+    let unnamed = false;
+    let fields = opt_list(p, Sym::LParen, Sym::RParen, |p| {
+        let named = p.is_ident_at(0) && p.is_sym_at(1, Sym::Colon);
+        if named && !unnamed {
+            names.push(p.ident());
+            p.bump()
+        } else if named || 0 < names.len() {
+            p.expected("every field of the variant named, `V(x: T, …)`, or none")
+        } else {
+            unnamed = true
+        };
+        ty(p)
+    });
+    VariantDecl { name, shown, fields, names }
 }
 
 // `as N` after a struct's, enum's or variant's name: the name the program wrote.
@@ -432,7 +445,7 @@ fn uses(p: &mut Parser) -> Buf<Use> with Alloc, Panic, Diag {
             path.push(p.ident())
         };
         let bad = path.len() < 2 || !path.get_ref_checked(0).eq_str("std");
-        for s in &path { if has_double_underscore(s.as_bytes()) { bad = true } };
+        for s in &path { bad |= has_double_underscore(s.as_bytes()) };
         if bad {
             let m = String::from_str(
                 "a Core W `use` imports items of a std module: `use std::<module>::{<item>, ..};`",

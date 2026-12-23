@@ -76,6 +76,8 @@ pub struct Uses {
     /// The names a fact's constant part writes where module scope cannot read them (`a` of
     /// `requires b < a * N`), S-Name's: the parameter each names is not also unused.
     spoken: Vec<(Span, String)>,
+    /// The `const`s the patterns of the body being lowered name (`match_const`).
+    matched: Vec<String>,
     imports: Vec<Import>,
     imported: Bits,
 }
@@ -206,6 +208,16 @@ impl Uses {
         if self.judged(at.file) {
             self.shorthands.push(at);
         }
+    }
+
+    /// A pattern names `const` `core`, whose value alone is in the lowered body.
+    pub fn match_const(&mut self, core: &str) {
+        self.matched.push(core.to_string());
+    }
+
+    /// The `const`s patterns named since the last call.
+    pub fn take_matched(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.matched)
     }
 
     /// A fact's constant part writes `name` at `at`, where module scope cannot read it.

@@ -495,7 +495,9 @@ impl<'p> Checker<'p> {
     }
 
     /// The origins of `&place`: the place's root and everything the root currently reaches, or
-    /// only the latter when the place reaches through a borrow. A path of a handler's `self`
+    /// only the latter when the place reaches through a borrow the root is, or through one held
+    /// in a part of the root that has no origins (`&*h.a` and `&h.a.n`, `h.a` a static's borrow;
+    /// W-Const clause 7), which are then none. A path of a handler's `self`
     /// borrows its state (R-Loan), drop glue's `self` whole its storage, and, through a borrow
     /// field, what the fields borrow; in `finally` and drop glue, which own `self`'s fields,
     /// also the field it lies in (all of them for `&self`), which a move or `destroy` of that
@@ -516,7 +518,12 @@ impl<'p> Checker<'p> {
         // An `Element` node's own origins never change, so it stands for what it reaches: kept
         // as the frontier, a borrow through it reaches only its range (R-Disjoint atoms).
         let mut out = ctx.reach_atoms(flow, flow.origins(id));
-        if !ctx.through_root_borrow(place, id) {
+        let of_static = || {
+            flow.origins(id).is_empty()
+                && !matches!(place.kind, ExprKind::Var(_))
+                && (self.loan_place(ctx, flow, place)).is_some_and(|lp| lp.of_static())
+        };
+        if !ctx.through_root_borrow(place, id) && !of_static() {
             out.insert(id);
         }
         out

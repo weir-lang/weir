@@ -70,6 +70,11 @@ pub(super) struct LoanPlace {
 }
 
 impl LoanPlace {
+    /// Whether no storage holds this place: it is reached through a borrow that has no origins,
+    /// a static's (W-Const clause 7).
+    pub(super) fn of_static(&self) -> bool {
+        self.base.is_empty() && self.behind.is_empty() && self.through.is_empty()
+    }
     /// A loan of this place, refining the loans it is reached through.
     pub(super) fn loan(self, excl: bool, what: String, span: Span, lent: Option<Span>) -> Loan {
         Loan {

@@ -37,19 +37,6 @@ pub struct Path: forget copy {
     pub segs: Span<Name>,
 }
 
-pub struct Lanes: forget copy {
-    pub mask: Bool,
-    pub lane: TypeId,
-    pub count: ExprId,
-}
-
-pub struct DynFn: forget copy {
-    pub mutability: Mutability,
-    pub sig: FnType,
-    pub holds: Bool,
-    pub region: Option<Name>,
-}
-
 // A type as written.
 pub enum Type: forget copy {
     // A name, built in or not, its arguments and its `in r`.
@@ -65,12 +52,12 @@ pub enum Type: forget copy {
     // `[T; n]`.
     Array(TypeId, ExprId),
     // `Simd<T, n>`, `Mask<T, n>`.
-    Lanes(Lanes),
+    Lanes { mask: Bool, lane: TypeId, count: ExprId },
     // `Cont<T, k>`, `Queue<T, k>`, `Slots<T, k>`.
     Suspended(Name, TypeId, Kind),
     Fn(FnType),
     // `Box<dyn Fn(…)> in r`; `holds`: `+ &`.
-    Dyn(DynFn),
+    Dyn { mutability: Mutability, sig: FnType, holds: Bool, region: Option<Name> },
 }
 
 pub struct FnType: forget copy {
@@ -277,6 +264,12 @@ pub struct Init: forget copy {
     pub value: ExprId,
 }
 
+// The braces of a literal: the fields given, as written, and the `..base` that gives the others.
+pub struct Inits: forget copy {
+    pub fields: Span<Init>,
+    pub base: Option<ExprId>,
+}
+
 pub enum Cap: forget copy {
     Name(Name),
     // `r.alloc`; `true`: `r.free`.
@@ -285,7 +278,7 @@ pub enum Cap: forget copy {
 
 // What `new` builds.
 pub enum New: forget copy {
-    Fields(Span<Init>),
+    Fields(Inits),
     Args(Span<ExprId>),
     Bare,
 }
@@ -360,10 +353,11 @@ pub struct Method: forget copy {
     pub args: Span<ExprId>,
 }
 
+// Of a struct, or of a variant with named fields.
 pub struct StructLit: forget copy {
     pub path: Path,
     pub targs: Option<Span<TypeId>>,
-    pub fields: Span<Init>,
+    pub init: Inits,
 }
 
 pub struct NewExpr: forget copy {
@@ -371,12 +365,6 @@ pub struct NewExpr: forget copy {
     pub path: Path,
     pub targs: Option<Span<TypeId>>,
     pub init: New,
-}
-
-pub struct RangeExpr: forget copy {
-    pub lo: ExprId,
-    pub hi: ExprId,
-    pub inclusive: Bool,
 }
 
 pub struct Match: forget copy {
@@ -395,38 +383,12 @@ pub struct Count: forget copy {
     pub body: Block,
 }
 
-pub struct For: forget copy {
-    pub label: Option<Name>,
-    pub pattern: PatId,
-    pub source: ExprId,
-    pub body: Block,
-}
-
-pub struct Lockstep: forget copy {
-    pub label: Option<Name>,
-    pub inputs: Span<Input>,
-    pub body: Block,
-}
-
-pub struct FieldLoop: forget copy {
-    pub var: Name,
-    pub domain: Domain,
-    pub body: Block,
-}
-
 pub struct With: forget copy {
     pub binder: Option<Name>,
     pub target: Path,
     pub targs: Option<Span<TypeId>>,
     pub caps: Option<Span<Cap>>,
     pub args: Option<Span<ExprId>>,
-    pub body: Block,
-}
-
-pub struct Par: forget copy {
-    pub cap: Name,
-    pub var: Name,
-    pub n: ExprId,
     pub body: Block,
 }
 
@@ -455,7 +417,7 @@ pub enum Expr: forget copy {
     Try(ExprId),
     Coalesce(ExprId, ExprId),
     Index(ExprId, Index),
-    Range(RangeExpr),
+    Range { lo: ExprId, hi: ExprId, inclusive: Bool },
     // `[x; n]`, `[a, b]`.
     Repeat(ExprId, ExprId),
     Array(Span<ExprId>),
@@ -469,9 +431,10 @@ pub enum Expr: forget copy {
     WhileLet(Option<Name>, ExprId),
     // `for i in lo..hi`.
     Count(Count),
-    For(For),
-    Lockstep(Lockstep),
-    FieldLoop(FieldLoop),
+    For { label: Option<Name>, pattern: PatId, source: ExprId, body: Block },
+    Lockstep { label: Option<Name>, inputs: Span<Input>, body: Block },
+    // `comptime for v in d { … }`.
+    FieldLoop { var: Name, domain: Domain, body: Block },
     ReflectField(ExprId, Name),
     ReflectLit(Domain, Option<Init>),
     // `comptime match`.
@@ -486,12 +449,13 @@ pub enum Expr: forget copy {
     Closure(Closure),
     Dyn(Mutability, ExprId),
     OnAbort(ExprId, Guard),
-    Destroy(Option<Span<Cap>>, Name),
+    // A name, or a path of fields from one.
+    Destroy(Option<Span<Cap>>, ExprId),
     Forget(Name),
     Discard(Name),
     Resume(Name, ExprId),
     Cancel(Name),
-    Par(Par),
+    Par { cap: Name, var: Name, n: ExprId, body: Block },
     Return(Option<ExprId>),
     Break(Option<Name>, Option<ExprId>),
     Continue(Option<Name>),
@@ -580,9 +544,11 @@ pub struct Glue: forget copy {
     pub body: Block,
 }
 
+// Its fields are all `positional` or all `named`.
 pub struct Variant: forget copy {
     pub name: Name,
-    pub fields: Span<TypeId>,
+    pub positional: Span<TypeId>,
+    pub named: Span<Param>,
     // `from`.
     pub converts: Bool,
 }
@@ -781,6 +747,10 @@ pub struct Hir {
     pub fields: Buf<(Name, PatId)>,
     // The `const`s that expressions of the file being built became, which are its last items.
     pub lifted: Buf<Item>,
+    // The `const`s of the blocks being built, the innermost block's last: the name written, and
+    // that of the item each is; and how many the file's blocks have had.
+    pub block_consts: Buf<(Name, Name)>,
+    pub block_const_count: u32,
     // How many operands of comparison chains the item being built has had, bound or not.
     pub chained: u32,
 }
@@ -839,6 +809,8 @@ impl Hir {
             pat_lists: Buf::new(),
             fields: Buf::new(),
             lifted: Buf::new(),
+            block_consts: Buf::new(),
+            block_const_count: 0,
             chained: 0,
         }
     }
@@ -874,8 +846,14 @@ impl Hir {
         Path { segs: put(&mut self.names, segs) }
     }
 
-    // Adds the `const` that `init`, written where a type, a fact or a field's default names one,
-    // is: an item of the file, so `init` is read at module scope. Its name.
+    // The item that `n`, read as a value, is of a block being built: its `const`, else `n`.
+    pub fn block_const(&self, n: Name) -> Name {
+        for &(written, item) in self.block_consts.iter().rev() { if written == n { return item } };
+        n
+    }
+
+    // Adds the `const` that `init`, written where a type, a fact or a field's default names one or
+    // in a block, is: an item of the file, so `init` is read at module scope. Its name.
     pub fn lift(&mut self, name: Name, ty: Option<TypeId>, init: ExprId) -> Name with Alloc, Panic {
         let i = u32::try_from(self.consts.len()).expect("a program has fewer than 2^32 `const`s");
         self.consts.push(Const { name, public: false, ty, init: Some(init) });

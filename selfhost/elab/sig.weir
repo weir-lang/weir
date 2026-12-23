@@ -8,7 +8,7 @@ use std::set::{HashSet};
 use std::string::{String};
 use ast::{Count, Destr, RegionClass};
 use elab::bounds::{facts, limit, row_atom};
-use elab::builtin::{is_type};
+use elab::builtin::{is_core_type, is_type};
 use elab::core::{FnId};
 use elab::copies::{clones};
 use elab::cx::{Cx};
@@ -28,7 +28,7 @@ use elab::template;
 use elab::traits;
 use elab::traits::{Impls, Named, plain};
 use elab::types::{BoundExpr, CapParam, ConstId, DataId, EffectId, Len, LimitId, RowAtom, Ty, TyId};
-use elab::types::{UNIT};
+use elab::types::{NO_TYS, UNIT};
 use refuse::{Refuse};
 use table::{List, Span, put, rows};
 
@@ -305,8 +305,8 @@ pub fn mangle(cx: &mut Cx, f: FileId, name: Name) -> Name with Alloc, Panic {
     let m = cx.scopes.module(f);
     if f.0 == 0 && name == MAIN { return MAIN };
     if m.path != NONE { return cx.names.joined(name, m.path) };
-    if cx.names.op(name).is_some() { return cx.names.suffixed(name, "__0") };
-    name
+    let reserved = cx.names.op(name).is_some() || is_core_type(cx.names.text(name));
+    if reserved { cx.names.suffixed(name, "__0") } else { name }
 }
 
 // The name an item declares, but an `impl`.
@@ -406,7 +406,7 @@ fn data_name(cx: &mut Cx, f: FileId, i: u32, item: hir::Item, shared: &HashSet<K
             } else {
                 mangle(cx, f, v.name)
             };
-            out.push(Variant { core, name: v.name, fields: elab::types::NO_TYS })
+            out.push(Variant { core, name: v.name, fields: NO_TYS, named: Span::none() })
         };
         let vs = put(&mut cx.prog.variants, &out);
         cx.prog.set_shape(d, Shape::Enum(vs));
@@ -490,7 +490,8 @@ fn field_types(cx: &mut Cx, fs: Span<hir::Param>) -> Span<TypeId> with Alloc, Pa
 fn payload_types(cx: &mut Cx, vs: Span<hir::Variant>) -> Span<TypeId> with Alloc, Panic {
     let out: Buf<TypeId> = Buf::new();
     for v in rows(&cx.hir.variants, vs) {
-        out.extend_from_slice(rows(&cx.hir.type_lists, v.fields))
+        out.extend_from_slice(rows(&cx.hir.type_lists, v.positional));
+        for f in rows(&cx.hir.params, v.named) { if let Some(t) = f.ty { out.push(t) } }
     };
     put(&mut cx.hir.type_lists, &out)
 }
@@ -518,8 +519,17 @@ fn data(cx: &mut Cx, d: DataId, item: hir::Item) with Alloc, Panic, Refuse {
             for k in 0..h.variants.len {
                 let v = rows(&cx.hir.variants, h.variants)[usize::from(k)];
                 if v.converts { converts.push(k) };
-                let fields = tys(cx, v.fields, in_field(h.tparams));
-                cx.prog.variants[usize::from(vs.at + k)].fields = fields
+                let named = field_rows(cx, v.named, h.tparams);
+                let fields = if named.len == 0 {
+                    tys(cx, v.positional, in_field(h.tparams))
+                } else {
+                    let ts: Buf<TyId> = Buf::new();
+                    for f in rows(&cx.prog.fields, named) { ts.push(f.param.ty) };
+                    cx.types.list(&ts)
+                };
+                let to = &mut cx.prog.variants[usize::from(vs.at + k)];
+                to.fields = fields;
+                to.named = named
             };
             let converts = put(&mut cx.prog.converts, &converts);
             let to = &mut cx.prog.datas[usize::from(d.0)];
@@ -534,13 +544,7 @@ fn strukt(cx: &mut Cx, d: DataId, h: hir::Struct) with Alloc, Panic, Refuse {
     kinds(cx, d, h.attrs);
     let b = Binders::new(Site::Type);
     let tps = tparams(cx, h.tparams, Span::none(), in_field(h.tparams), &mut b);
-    let out: Buf<Field> = Buf::new();
-    for k in 0..h.fields.count() {
-        let f = rows(&cx.hir.params, h.fields)[k];
-        let of = ty(cx, f.ty.expect("a field has a type"), in_field(h.tparams));
-        let default = if let Some(e) = f.default { Some(default_of(cx, e)) } else { None };
-        out.push(Field { param: plain(f.name, of), public: f.public, default })
-    };
+    let fs = field_rows(cx, h.fields, h.tparams);
     let read = in_signature(h.tparams);
     let invariant = facts(cx, h.invariant, read, UNIT);
     let on_abort = if let Some(n) = h.on_abort {
@@ -564,7 +568,6 @@ fn strukt(cx: &mut Cx, d: DataId, h: hir::Struct) with Alloc, Panic, Refuse {
     } else {
         None
     };
-    let fs = put(&mut cx.prog.fields, &out);
     cx.prog.set_shape(d, Shape::Struct(fs));
     let to = &mut cx.prog.datas[usize::from(d.0)];
     to.tparams = tps;
@@ -572,6 +575,22 @@ fn strukt(cx: &mut Cx, d: DataId, h: hir::Struct) with Alloc, Panic, Refuse {
     to.on_abort = on_abort;
     to.unsafe_portable = unsafe_portable;
     to.drop = drop
+}
+
+// The rows of the named fields `fs` of a struct or a variant whose type has parameters `ps`.
+fn field_rows(cx: &mut Cx, fs: Span<hir::Param>, ps: Span<hir::TParam>) -> Span<Field> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let out: Buf<Field> = Buf::new();
+    for k in 0..fs.count() {
+        let f = rows(&cx.hir.params, fs)[k];
+        let of = ty(cx, f.ty.expect("a field has a type"), in_field(ps));
+        let default = if let Some(e) = f.default { Some(default_of(cx, e)) } else { None };
+        out.push(Field { param: plain(f.name, of), public: f.public, default })
+    };
+    put(&mut cx.prog.fields, &out)
 }
 
 // The `const` a field's default is.

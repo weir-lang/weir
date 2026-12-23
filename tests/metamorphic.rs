@@ -2604,6 +2604,7 @@ impl Collector<'_> {
                             fields: (v.fields.iter())
                                 .map(|(t, sp)| (self.visit_ty(t, &sub), *sp))
                                 .collect(),
+                            names: v.names.clone(),
                             span: v.span,
                         })
                         .collect();

@@ -80,9 +80,8 @@ impl Made {
     // Operand `e` as the `&[u8]` or `&mut [u8]` a built-in takes: lowered on its own, then viewed.
     pub fn view(&mut self, cx: &mut Cx, e: ExprId, m: Mutability) with Alloc, Panic, Refuse {
         let want = if m == Mutability::Mut { cx.types.view(m, U8) } else { BYTES };
-        let before = cx.before();
         let n = expr(cx, e, None);
-        let n = weaken(cx, want, Span::none(), before, n);
+        let n = weaken(cx, want, Span::none(), n);
         if let Ty::Var(_) = cx.form(n) {
             cx.unify(want, cx.ty(n));
         };
@@ -138,16 +137,15 @@ pub fn bare(cx: &mut Cx, n: Name, c: hir::Call, want: Option<TyId>) -> NodeId wi
 
 // `event(x)`: a `Str`, or the bytes of a view, an array, a `Buf` or a `String`.
 fn traced(cx: &mut Cx, x: ExprId, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
-    let before = cx.before();
     let m = hir::Method { recv: x, name: AS_BYTES, targs: None, args: Span::none() };
     let n = if view::has_elem(cx, x) && view::is_text(cx, x) {
         call::method(cx, m, None)
     } else {
         // Its type is its own: what it is called with, not that an `event` takes a `Str`.
         let n = expr(cx, x, None);
-        if view::is_text_of(cx, cx.ty(n)) { call::on(cx, m, before, n, None) } else { n }
+        if view::is_text_of(cx, cx.ty(n)) { call::on(cx, m, n, None) } else { n }
     };
-    let n = weaken(cx, BYTES, Span::none(), before, n);
+    let n = weaken(cx, BYTES, Span::none(), n);
     if !(cx.form(n) is Ty::Borrow(_, _, _)) {
         cx.unify(STR, cx.ty(n));
     };
@@ -497,9 +495,8 @@ fn operands(cx: &mut Cx, m: &mut Made, o: Op, es: &[ExprId], want: Option<TyId>)
         Op::PanicDetail => {
             m.traps(cx);
             for &e in es {
-                let before = cx.before();
                 let n = expr(cx, e, None);
-                m.args.push(weaken(cx, BYTES, Span::none(), before, n))
+                m.args.push(weaken(cx, BYTES, Span::none(), n))
             };
             NEVER
         },
@@ -636,10 +633,9 @@ fn counted(cx: &mut Cx, m: &mut Made, c: Count, es: &[ExprId], want: Option<TyId
 
 // An operand of `swap`: an element's borrow is bound first, for Core W to read a local there.
 fn swapped(cx: &mut Cx, m: &mut Made, e: ExprId) -> TyId with Alloc, Panic, Refuse {
-    let before = cx.before();
     let n = place::place(cx, e, Use::Read, None);
     if let Expr::Borrow(Mutability::Mut, x) = cx.hir.get(e) {
-        if let Expr::Index(_, Index::At(_)) = cx.hir.get(x) { n = cx.hoist(before, n) }
+        if let Expr::Index(_, Index::At(_)) = cx.hir.get(x) { n = cx.hoist(n) }
     };
     m.args.push(n);
     cx.ty(n)
@@ -914,20 +910,17 @@ fn on_float(m: &[u8]) -> Option<Float> {
 }
 
 // `x.m(…)`, a built-in on `x`'s type `t`, `recv` being `x` as `receiver` says it is passed.
-pub fn method(
-    cx: &mut Cx,
-    t: TyId,
-    m: hir::Method,
-    before: u32,
-    recv: NodeId,
-    want: Option<TyId>,
-) -> NodeId with Alloc, Panic, Refuse {
+pub fn method(cx: &mut Cx, t: TyId, m: hir::Method, recv: NodeId, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
     let (of, _) = method_of(cx, t, cx.names.text(m.name)).expect("the caller asked `receiver`");
     let args: Buf<ExprId> = Buf::new();
     let take = |cx: &mut Cx, n: NodeId| cx.hir.expr(Expr::Lowered(n.0), 0);
     if let Method::Buf = of {
         if m.name == LEN {
-            let n = cx.hoist(before, recv);
+            let n = cx.hoist(recv);
             let x = take(cx, n);
             let e = cx.hir.expr(Expr::Field(x, LEN), 0);
             return expr(cx, e, want)

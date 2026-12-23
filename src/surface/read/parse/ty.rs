@@ -372,7 +372,7 @@ impl<'s> Parser<'s> {
     fn row_goes_on(&self, item: bool) -> bool {
         match self.word_at(1) {
             "" | "fn" | "for" => false,
-            w if TYPE_KEYWORDS.contains(&w) => false,
+            w if type_word(w) => false,
             _ => !(item && self.is_sym_at(2, Sym::Colon)),
         }
     }
@@ -791,21 +791,23 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// Whether a payload guard starts here: `V(…) =>` or `E::V(…) =>`, where a term calling a
-    /// function (`cap(…) > i`) has no `=>` after its `)`.
+    /// Whether a payload guard starts here: `V(…) =>`, `E::V(…) =>` or `V { … } =>`, where a term
+    /// calling a function (`cap(…) > i`) has no `=>` after its `)`.
     fn at_guard(&self) -> bool {
         let mut k = 0;
         while self.peek_at(k).kind == TokenKind::Ident && self.is_sym_at(k + 1, Sym::ColonColon) {
             k += 2;
         }
-        if self.peek_at(k).kind != TokenKind::Ident || !self.is_sym_at(k + 1, Sym::LParen) {
+        if self.peek_at(k).kind != TokenKind::Ident
+            || !self.is_sym_at(k + 1, Sym::LParen) && !self.is_sym_at(k + 1, Sym::LBrace)
+        {
             return false;
         }
         let mut depth = 0u32;
         loop {
             match self.peek_at(k).kind {
-                TokenKind::Sym(Sym::LParen) => depth += 1,
-                TokenKind::Sym(Sym::RParen) => {
+                TokenKind::Sym(Sym::LParen | Sym::LBrace) => depth += 1,
+                TokenKind::Sym(Sym::RParen | Sym::RBrace) => {
                     depth -= 1;
                     if depth == 0 {
                         return self.is_sym_at(k + 1, Sym::FatArrow);

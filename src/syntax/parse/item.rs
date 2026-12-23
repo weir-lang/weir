@@ -234,11 +234,26 @@ impl Parser {
             let vstart = p.span();
             let vname = p.decl_name("variant", NameRole::Decl)?;
             let shown = p.shown_name()?;
-            let fields = p.opt_list(Sym::LParen, Sym::RParen, Self::spanned_ty)?;
+            // `V(x: T, …)`: every field is named, or none is.
+            let mut names = Vec::new();
+            let mut unnamed = false;
+            let fields = p.opt_list(Sym::LParen, Sym::RParen, |p| {
+                let named = p.name_at(0) && *p.peek_at(1) == Tok::Sym(Sym::Colon);
+                if named && !unnamed {
+                    names.push(p.ident()?);
+                    p.expect_sym(Sym::Colon)?;
+                } else if named || !names.is_empty() {
+                    return p.expected("every field of the variant named, `V(x: T, …)`, or none");
+                } else {
+                    unnamed = true;
+                }
+                p.spanned_ty()
+            })?;
             Ok(VariantDecl {
                 name: vname,
                 shown,
                 fields,
+                names,
                 span: p.close(vstart),
             })
         })?;

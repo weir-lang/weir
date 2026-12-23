@@ -27,7 +27,10 @@ It grows with the language. When a review rewrites code that checked into a bett
 | a total by `wrapping_sum()`, a checksum by `sum()` | a total is `sum()` (or `product()`), with `Panic` in the row: it traps as `+` does; a checksum or hash is `wrapping_sum()`, the `+%` form | 3 |
 | `Panic` in a row only for `b[i]` | `for i in 0..b.len()`, or a dominating `if n <= b.len()` | 4 |
 | `lo <= i && i < hi`, `c < b'0' \|\| b'9' < c` | `lo <= i < hi` or `i in lo..hi`, `!(c in b'0'..=b'9')`: each operand written and evaluated once, the same facts | 4 |
-| `for i in 0..a.len() { … a[i] … b[i] … }` over two slices of one length, a `zip` whose leftover would be a bug; an index loop, or `iter().enumerate()`, that wants each element of a slice and its index | `for x in a, y in b { … }`, which checks the lengths; `for x in a, i in 0.. { … }` | 4 |
+| `for i in 0..a.len() { … a[i] … b[i] … }` over two slices of one length, a `zip` whose leftover would be a bug; an index loop, or `iter().enumerate()`, that wants each element of a slice and its index | `for x in a, y in b { … }`, which checks the lengths; `for x in a, i in 0.. { … }`, `a` an iterator too | 4 |
+| `if f(x) { any = true }`, `let s = f(x); any = any \|\| s`, to run `f` whatever `any` is | `any \|= f(x)` | 1 |
+| `let s = self.f; let t = item(); g(s, &t)`: a `let` only to lend a value or to keep the order | `g(self.f, &item())`: a value may be lent wherever it stands, and what is written first runs first | 14 |
+| `match a { Some(x) => Some(x), None => b }` | `a.or(b)`; `a ?? d` where `d` is a payload | 1 |
 | `let tag = &p[..4]; let body = &p[4..];` after a length test | `let [tag @ ..[4], body @ ..] = p else { return None };` | 4 |
 | `if 0 < n { s[n -% 1] }`: a wrapping index, which no fact follows | `if 0 < n { s[n - 1] }`: the facts follow `-`, and here keep it from overflowing | 4 |
 | `if i +% j < a.len() { a[i +% j] }`, `if f(x) < n { v[f(x)] }`: a test of an expression or call as written, which gives no fact | `let k = i +% j; if k < a.len() { a[k] }`: bind it, then test and index the local | 4 |
@@ -88,6 +91,8 @@ It grows with the language. When a review rewrites code that checked into a bett
 | a `Pool` installed per fork-join, or a `Join` per task only to wait for it | `with Scope(open()) { fork(\|\| …); … }` under the executor in scope, its tasks borrowing what is bound outside the `with`; a helper that forks into its caller's scope has `Fork inside(x)` in its row | 27 |
 | a doc comment's code fragment, or an example under every `pub fn` | a whole program (`use`, `fn main() -> T with …`, `//> ` lines) where a run says more than the doc's sentence, run by `weir test` | 28 |
 | `#[inline]` or `#[inline(always)]` written by habit on small functions, `always` on every helper of a kernel | no hint where LLVM already inlines; `#[inline]` on a hot helper a profile shows as a call of its own, kept when `perf stat` says it pays; `always` only where `#[inline]` is not enough | 30 |
+| `struct RectOf { w: Int, h: Int }` whose one use is the payload of `Rect(RectOf)`; `Rect(Int, Int)` whose arms must know which is the width | `enum Shape { Rect { w: Int, h: Int }, … }`, built `Shape::Rect { w, h }` and matched `Rect { w, .. }` | 31 |
+| `Opts { a: o.a, b: o.b, depth: 3 }`, or `let S { b, c, .. } = s; S { a: x, b, c }`, to change one field | `Opts { depth: 3, ..o }`, `S { a: x, ..s }`; `o.depth = 3` where `o` itself is to change | 31 |
 
 ## 1. One case: `let … else`, `if let`, `?`, `??`, a method
 
@@ -299,7 +304,7 @@ Every halt with a message is a perform of `Panic` (a checked form without it in 
 
 ## 5. A type's common values and operations live on the type
 
-A value written at several sites, such as a zero, is an inherent `const`; an operation over all of a struct's fields is a method. Callers then read `Counts::ZERO` and `total.add(&c)`. A table is a `const` too, an array of numbers, `Str`s, tuples or `forget` structs (`const NAMES: [Str; 4] = […]`), read as `NAMES[i]` or `for n in &NAMES`, never a function whose `match` returns each entry: native code reads it in place. A `const` calls its own package's functions with no mark; a library writes `pub const fn` on what its users' constants are meant to call (a constructor of a `forget` value, an arithmetic helper), since dropping the mark later breaks them (reference.md §5.10). std's integer methods and `Option`'s are marked, so a table's entry is `u8::try_from(k).unwrap_or(0)`, not a `match` of its own.
+A value written at several sites, such as a zero, is an inherent `const`; an operation over all of a struct's fields is a method. Callers then read `Counts::ZERO` and `total.add(&c)`. A table is a `const` too, an array of numbers, `Str`s, tuples or `forget` structs (`const NAMES: [Str; 4] = […]`), read as `NAMES[i]` or `for n in &NAMES`, never a function whose `match` returns each entry: native code reads it in place. `&NAMES` lasts as long as the program, so a struct or a function's answer holds the table's borrow (`rows: &[Row]`, `fn pick(k: Kind) -> &[Row] { match k { Kind::A => &A_ROWS, Kind::B => &[] } }`), not a copy. A `const` only one function reads stands among its statements, and one a `match` compares with is the arm's pattern (`LF | CR => …`), not a guard `x if x == LF`. A `const` calls its own package's functions with no mark; a library writes `pub const fn` on what its users' constants are meant to call (a constructor of a `forget` value, an arithmetic helper), since dropping the mark later breaks them (reference.md §5.10). std's integer methods and `Option`'s are marked, so a table's entry is `u8::try_from(k).unwrap_or(0)`, not a `match` of its own.
 
 ```weir
 struct Counts: forget copy {
@@ -1606,7 +1611,7 @@ fn main() -> Int {
 
 A reflected name is never empty, so `v.name.as_bytes()[0]` needs no test, written in place as here or through a `let` (reference.md §5.11).
 
-The other way, a variant's index, is `std::cmp`'s derive: `impl Ordinal for Colour = DeriveOrdinal;` gives `c.ordinal()`, Rust's `c as usize`, a load of the tag under `-O` for at most 256 variants, and usable in a `const`. It serves an enum with payloads too, ignoring the payload; no fact bounds it by the variant count, so `table[c.ordinal()]` needs `Panic` or a test.
+The other way, a variant's index, is `std::cmp`'s derive: `impl Ordinal for Colour = DeriveOrdinal;` gives `c.ordinal()`, Rust's `c as usize`, a load of the tag under `-O` for at most 256 variants, and usable in a `const`. It serves an enum with payloads too, ignoring the payload; no fact bounds it by the variant count, so `table[c.ordinal()]` needs `Panic` or a test. Where a table has an entry a variant and its reader no `Panic`, the index is a method whose `match` answers the literals, `fn index(self) -> usize ensures result < COLOURS`, and `TABLE[c.index()]` is proved.
 
 ## 27. A fork-join is a scope over the executor in scope
 
@@ -1838,3 +1843,43 @@ fn main() -> Int with Panic {
 `#[inline(always)]` is for a helper past even the raised threshold, where the measurement says inlining it everywhere pays; it is still a hint. LLVM keeps a call to a function compiled with CPU features its caller lacks, and a recursive call, and `weir build -O --remarks` lists each such call at its line; an `always` mark that would grow one function or the whole program past the build's budget, or that sits in a recursion through other code inlined at every call, is inlined as `#[inline]` instead, with a note on stderr naming it (docs/commands.md "Inline hints"). `#[inline(never)]` keeps a heavy, rarely taken path (a report, a slow fallback) out of a hot caller, when a measurement shows the caller paying for it. A hint is no interface: it changes nothing `weir check`, `weir run` or `weir test` reports, and `weir build` without `-O` (and `weir test --native`) drops it, so measure a `weir build -O` binary.
 
 Do not hint by habit: LLVM inlines small functions unasked, and Rust's reason to write `#[inline]` on a small `pub fn`, making it available to other crates, does not exist here. Do not put `always` on every helper of a kernel: inlined chains multiply what the build compiles, and a copy at every call can cost more cycles than the call did. And a hint on a function of yours does not inline the functions it calls: a caller cannot ask for a call to std's or a package's function to be inlined, and an `always` wrapper around the call inlines the wrapper only.
+
+## 31. A variant names its fields; a changed copy is `..base`
+
+A variant whose payload needs names to be read has them: `Move { by: Int, times: Int }`, not `Move(Int, Int)` with a comment, and not a struct declared only to be `Move`'s payload, which gives the arm a second name to unwrap and the reader a second declaration to find. One field whose type says what it is needs no name (`Num(Int)`, `Add(Box<Expr>, Box<Expr>)`). A payload stays a struct where something beyond the variant takes it whole: a function's parameter, a second variant, or a box around it, which keeps a large variant from sizing every value of the enum (`If(Box<IfExpr>)`).
+
+A value like another but for a field or two is `..base`. The literal then says what changes, and a field added later is carried over instead of failing every copy written by hand.
+
+```weir
+enum Step {
+    Wait,
+    Move { by: Int, times: Int },
+    Say { text: Str, loud: Bool },
+}
+
+struct State: copy {
+    at: Int,
+    said: Int,
+}
+
+fn after(s: State, step: &Step) -> State {
+    match step {
+        Wait => s,
+        Move { by, times } => State { at: s.at +% *by *% *times, ..s },
+        Say { loud: true, .. } => State { said: s.said +% 2, ..s },
+        Say { .. } => State { said: s.said +% 1, ..s },
+    }
+}
+
+fn main() -> Int {
+    let steps = [Move { by: 3, times: 4 }, Wait, Say { text: "here", loud: true }];
+    let s = State { at: 0, said: 0 };
+    for step in &steps { s = after(s, step) };
+    s.at *% 10 +% s.said
+}
+
+//> outcome: value 122
+//> trace:
+```
+
+Where the value itself is to change, assign the field (`s.at = 3`): an update builds a new value, and one that owns something is consumed by it. Give every field by hand where a new field must be thought about at that place, as in a conversion between two forms of one thing.

@@ -407,6 +407,22 @@ fn entry(
             if let Some(d) = &x.doc {
                 markdown::html(s, &page.link(m, d), link);
             }
+            // A variant's documented fields.
+            if !x.members.is_empty() {
+                s.push_str("\n<dl class=\"members\">\n");
+                for f in &x.members {
+                    let _ = write!(
+                        s,
+                        "<dt id=\"{}\"><code class=\"language-weir\">",
+                        Escape(&f.anchor)
+                    );
+                    markdown::linked(s, &f.decl, link);
+                    s.push_str("</code></dt><dd>");
+                    markdown::html(s, &page.link(m, f.doc.as_deref().unwrap_or_default()), link);
+                    s.push_str("</dd>\n");
+                }
+                s.push_str("</dl>\n");
+            }
             s.push_str("</dd>\n");
         }
         s.push_str("</dl>\n");

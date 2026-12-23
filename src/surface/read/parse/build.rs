@@ -15,7 +15,7 @@ use crate::surface::{SRule, SurfaceError};
 use crate::syntax::{
     Abi, BoundAttr, BoundDecl, BoundOptIn, BoundRowAtom, CapArg, CapArgKind, Count, Destr, Edges,
     FactOp, FactTerm, FileId, FloatTy, GroundSpec, HERE, InlineHint, Inside, IntTy, Kind,
-    RegionCap, Sign, Span, TYPE_KEYWORDS,
+    RegionCap, Sign, Span,
 };
 
 /// The typed view of `root`, the tree of `src`, or an `S-Name` per identifier containing `__`,
@@ -70,6 +70,11 @@ struct Builder<'s> {
     /// The `const` items expressions written in place elaborate to, in the order met
     /// (`lift_const`).
     lifted: std::cell::RefCell<Vec<Item>>,
+    /// The `const`s of the blocks being built, innermost last: each one's name as written and
+    /// the name its item takes (`block_consts_in`).
+    block_consts: std::cell::RefCell<Vec<(String, String)>>,
+    /// How many `const`s blocks of the file have declared.
+    block_const_count: std::cell::Cell<usize>,
     /// The `S-Inline` errors of the hints met (`hint`).
     refused: std::cell::RefCell<Vec<SurfaceError>>,
     /// The comparison chains' locals named so far (`__cmpN`, chain.rs).
@@ -144,6 +149,8 @@ impl<'s> Builder<'s> {
             src,
             lifted: Default::default(),
             refused: Default::default(),
+            block_consts: Default::default(),
+            block_const_count: Default::default(),
             cmp_temps: Default::default(),
         }
     }
@@ -331,7 +338,7 @@ impl<'s> Builder<'s> {
                 };
                 ("fact", at, None)
             }
-            LiftedFrom::Check => unreachable!("a `const _` is written, not lifted"),
+            LiftedFrom::Check | LiftedFrom::Block => unreachable!("written, not lifted"),
             LiftedFrom::Default => unreachable!("a default is lifted by `field_default`"),
         };
         let name = Ident {
@@ -341,14 +348,15 @@ impl<'s> Builder<'s> {
         self.push_lifted(name, ty, e, span, Lifted { shown, from })
     }
 
-    /// The `const` struct `strukt`'s field `field`, written `field: ty = e`, lifts `e` to
-    /// (surface.md §3): `default__S__0f`, of the field's type, an item of the file's module, so
-    /// `e` is read at module scope. Named at no text, as a fact's is, and from the struct and
-    /// field, so a file's numbering of its other lifted `const`s does not move it.
-    fn field_default(&self, strukt: &Ident, field: &Ident, ty: Option<Ty>, e: Expr) -> Ident {
+    /// The `const` the field `field` of `owner`, a struct `S` or a variant `E__0V`, written
+    /// `field: ty = e`, lifts `e` to (surface.md §3): `default__S__0f`, of the field's type, an
+    /// item of the file's module, so `e` is read at module scope. Named at no text, as a fact's
+    /// is, and from its owner and field, so a file's numbering of its other lifted `const`s does
+    /// not move it.
+    fn field_default(&self, owner: &str, field: &Ident, ty: Option<Ty>, e: Expr) -> Ident {
         let name = Ident {
             // The digit separates trailing and leading underscores (`A_.b` vs `A._b`).
-            name: format!("default__{}__0{}", strukt.name, field.name),
+            name: format!("default__{owner}__0{}", field.name),
             span: Span {
                 hi: e.span.lo,
                 ..e.span
@@ -393,6 +401,65 @@ impl<'s> Builder<'s> {
     fn len_const(&self, e: Expr) -> Ident {
         let shown = self.shown(e.span);
         self.lift_const(e, LiftedFrom::Len, shown)
+    }
+
+    /// Brings the `const`s of block `n` into scope, each in the whole of it, as an item's name
+    /// is; how many were in scope before, which `end_block_consts` goes back to.
+    fn block_consts_in(&self, n: &Node) -> usize {
+        let mut scope = self.block_consts.borrow_mut();
+        let outer = scope.len();
+        for c in n.child_nodes_of(SyntaxKind::Const) {
+            let name = self.first_ident(c).name;
+            if name == "_" {
+                continue;
+            }
+            // A second one of the block's takes the first's item name, declared twice.
+            let core = match scope[outer..].iter().find(|(n, _)| *n == name) {
+                Some((_, core)) => core.clone(),
+                None => {
+                    let k = self.block_const_count.get();
+                    self.block_const_count.set(k + 1);
+                    // No module's name starts with a digit, so none's item is spelled so.
+                    format!("{name}__{k}b")
+                }
+            };
+            scope.push((name, core));
+        }
+        outer
+    }
+
+    fn end_block_consts(&self, outer: usize) {
+        self.block_consts.borrow_mut().truncate(outer);
+    }
+
+    /// `id`, a value read or bound, under the item name of the innermost block's `const` it is
+    /// the name of. A binder so named is one named like a `const`, which W-Name refuses.
+    fn const_name(&self, id: Ident) -> Ident {
+        let scope = self.block_consts.borrow();
+        match scope.iter().rev().find(|(n, _)| *n == id.name) {
+            Some((_, core)) => Ident {
+                name: core.clone(),
+                span: id.span,
+            },
+            None => id,
+        }
+    }
+
+    /// The `const` at statement `n` of a block, as an item of the file.
+    fn block_const(&self, n: &Node) {
+        let mut name = self.const_name(self.first_ident(n));
+        let shown = self.first_ident(n).name;
+        let from = match name.name == "_" {
+            true => {
+                let k = self.block_const_count.get();
+                self.block_const_count.set(k + 1);
+                name.name = format!("check__{k}b");
+                LiftedFrom::Check
+            }
+            false => LiftedFrom::Block,
+        };
+        let c = self.const_item(n, name, Some(Lifted { shown, from }));
+        self.push_lifted(c.name, c.ty, c.init, c.span, c.lifted.expect("lifted"));
     }
 
     /// The source at `span`, each run of whitespace one space.
@@ -566,9 +633,7 @@ impl<'s> Builder<'s> {
             ExprKind::Path(mut path) if (scope.tparam)(&path[0].name) => {
                 TermConst::Unreachable(path.swap_remove(0))
             }
-            ExprKind::Path(path) if !TYPE_KEYWORDS.contains(&path[0].name.as_str()) => {
-                TermConst::Named(path)
-            }
+            ExprKind::Path(path) if !super::type_word(&path[0].name) => TermConst::Named(path),
             kind => {
                 let e = Expr { kind, span: e.span };
                 let mut unreachable = Vec::new();
@@ -610,7 +675,7 @@ impl<'s> Builder<'s> {
     }
 
     fn param(&self, n: &Node) -> Param {
-        self.param_named(self.first_ident(n), n)
+        self.param_named(self.const_name(self.first_ident(n)), n)
     }
 
     /// The parameter `n`, named `name`: its own name, or the one its pattern is bound from.
@@ -897,6 +962,15 @@ impl<'s> Builder<'s> {
         })
     }
 
+    /// The path of `n`'s own names, a `const`'s where a type's length reads one.
+    fn const_path(&self, n: &Node) -> Vec<Ident> {
+        let mut path = self.ident_toks(n);
+        if path.len() == 1 {
+            path = path.into_iter().map(|id| self.const_name(id)).collect();
+        }
+        path
+    }
+
     /// A vector type's `<T, N>`: its lane type and its lane count, a literal or a `const` path.
     fn lanes(&self, ta: &Node) -> Option<(Ty, ByteLen)> {
         let lane = self.ty(ta.child_node(SyntaxKind::Ty)?);
@@ -904,7 +978,7 @@ impl<'s> Builder<'s> {
             TokenKind::Int(v, _) => Some(ByteLen::Lit(*v)),
             _ => None,
         });
-        let path = self.ident_toks(ta);
+        let path = self.const_path(ta);
         let lanes = lit.or_else(|| (!path.is_empty()).then_some(ByteLen::Const(path)))?;
         Some((lane, lanes))
     }
@@ -979,7 +1053,7 @@ impl<'s> Builder<'s> {
             });
             // The element is the child type; a `const` length's path follows the `;`, and any
             // other length is an expression node, a `const` written in place.
-            let names = self.ident_toks(n);
+            let names = self.const_path(n);
             let len = len.or_else(|| (!names.is_empty()).then_some(ByteLen::Const(names)));
             let len = len.or_else(|| {
                 let e = n.child_nodes().find(|c| c.kind != SyntaxKind::Ty)?;

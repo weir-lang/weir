@@ -164,6 +164,24 @@ enum Want {
     Impl(String, String, Row),
 }
 
+/// A canonical impl an item needs of one of its type parameters at another row than its bound's:
+/// a closure that calls `f: F` and allocates has the row `{Alloc, F::E}`, and its impl's copy
+/// takes `F` at that. The item's `F` is bounded by it too, and each item that uses it supplies it.
+#[derive(Clone, PartialEq)]
+struct Need {
+    tparam: String,
+    trait_: String,
+    row: Row,
+}
+
+/// A use of an item by `by`, the arguments of its type parameters `sub`, at `at`.
+#[derive(Clone)]
+struct User {
+    by: String,
+    sub: Vec<(String, Ty)>,
+    at: Span,
+}
+
 /// How one item is rewritten: the rows its type parameters have as lowered (`cur0`) and in
 /// the copy (`cur1`), what each stand-in becomes (`sigma`), and what each stand-in capability
 /// becomes, per effect (`caps`).
@@ -218,6 +236,10 @@ pub(crate) struct Copied {
     fn_names: Layered<(String, Vec<Row>), String>,
     effects: Layered<String, (String, Row)>,
     declared: Layered<String, ()>,
+    needs: Layered<String, Vec<Need>>,
+    /// The capability parameters each copy was left without (`drop_idle`), by position in the
+    /// list its rows give, the last first.
+    idle: Layered<String, Vec<usize>>,
 }
 
 impl Copied {
@@ -231,7 +253,109 @@ impl Copied {
             fn_names: self.fn_names.freeze(),
             effects: self.effects.freeze(),
             declared: self.declared.freeze(),
+            needs: self.needs.freeze(),
+            idle: self.idle.freeze(),
         }
+    }
+}
+
+/// `f` on each block an item of `prog` after `start` runs.
+fn new_bodies(prog: &mut Program, start: &Prefix, f: &mut dyn FnMut(&mut Block)) {
+    for d in &mut prog.fns[start.fns..] {
+        f(&mut d.body);
+    }
+    for h in &mut prog.handlers[start.handlers..] {
+        h.clauses.iter_mut().for_each(|c| f(&mut c.body));
+        h.finally.iter_mut().for_each(&mut *f);
+    }
+    for s in &mut prog.structs[start.structs..] {
+        s.drop.iter_mut().for_each(|d| f(&mut d.body));
+    }
+    for c in &mut prog.consts[start.consts..] {
+        f(&mut c.body);
+    }
+}
+
+/// Leaves out of each call of a function of `idle` the capabilities at its positions, in turn.
+fn drop_args(c: ChildMut<'_>, idle: &dyn Fn(&str) -> Option<Vec<usize>>) {
+    match c {
+        ChildMut::Block(b) => ChildMut::Block(b).children(|c| drop_args(c, idle)),
+        ChildMut::Expr(e) => {
+            if let ExprKind::Call { callee, caps, .. } = &mut e.kind {
+                for k in idle(callee).unwrap_or_default() {
+                    caps.remove(k);
+                }
+            }
+            ChildMut::Expr(e).children(|c| drop_args(c, idle));
+        }
+    }
+}
+
+/// A copy whose rows give one effect twice, its own `Alloc` and `F::E`'s, may name one of the
+/// two alone, since an effect of a wider row it supplies is supplied once (`Rewrite::remap`).
+/// The other, a stand-in's that its base uses and it does not, goes from its parameters and from
+/// its calls, whose own copies may then be left with one as idle. `copies` are the new ones, each
+/// with the function it copies.
+fn drop_idle(
+    prog: &mut Program,
+    start: &Prefix,
+    copies: &[(usize, String)],
+    bases: &Layered<String, FnDecl>,
+    gone: &mut Layered<String, Vec<usize>>,
+) {
+    if !gone.is_empty() {
+        let before = |f: &str| gone.get(f).cloned();
+        new_bodies(prog, start, &mut |b| drop_args(ChildMut::Block(b), &before));
+    }
+    // A stand-in's capability at `k` whose effect another gives. One the function writes stays:
+    // what it supplies may be named by no code, as a `drops {Alloc}` bound's.
+    let twice = |base: &str, caps: &[CapParam], k: usize| {
+        let c = &caps[k];
+        let own = |f: &FnDecl| f.caps.iter().any(|b| b.name == c.name);
+        !bases.get(base).is_some_and(own)
+            && (caps.iter().enumerate()).any(|(j, d)| {
+                j != k
+                    && d.effect == c.effect
+                    && d.effect_args == c.effect_args
+                    && d.region == c.region
+            })
+    };
+    // Each copy that has one, with the positions its parameters had.
+    let mut left: Vec<(usize, &str, Vec<usize>)> = (copies.iter())
+        .map(|(i, base)| (*i, base.as_str()))
+        .filter(|&(i, base)| {
+            let d = &prog.fns[i];
+            !prog.absent.fns.contains(&d.name) && (0..d.caps.len()).any(|k| twice(base, &d.caps, k))
+        })
+        .map(|(i, base)| (i, base, (0..prog.fns[i].caps.len()).collect()))
+        .collect();
+    let mut all: HashMap<String, Vec<usize>> = HashMap::new();
+    loop {
+        let mut round: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, base, at) in &mut left {
+            let d = &mut prog.fns[*i];
+            let mut named = HashSet::new();
+            crate::check::caps_named(&d.body, &mut named);
+            let idle: Vec<bool> = (d.caps.iter())
+                .map(|c| !named.contains(c.name.as_str()))
+                .collect();
+            for k in (0..idle.len()).rev() {
+                if idle[k] && twice(base, &d.caps, k) {
+                    d.caps.remove(k);
+                    round.entry(d.name.clone()).or_default().push(k);
+                    all.entry(d.name.clone()).or_default().push(at.remove(k));
+                }
+            }
+        }
+        if round.is_empty() {
+            break;
+        }
+        let idle = |f: &str| round.get(f).cloned();
+        new_bodies(prog, start, &mut |b| drop_args(ChildMut::Block(b), &idle));
+    }
+    for (name, mut at) in all {
+        at.sort_unstable_by(|a, b| b.cmp(a));
+        gone.insert(name, at);
     }
 }
 
@@ -255,9 +379,73 @@ struct Copier<'e> {
     /// Each relocated copy whose W-Arity reads as a method call's, at its anchor
     /// (`method_calls`).
     methods: Vec<(ItemId, Span)>,
+    /// The item being rewritten, by its copy's name, an impl by its handler's.
+    item: String,
+    /// The row each type parameter of an item rewritten this run is bounded at.
+    bounded: HashMap<String, HashMap<String, Row>>,
+    needs: Layered<String, Vec<Need>>,
+    /// The uses, this run, of each function and impl generic in rows.
+    users: HashMap<String, Vec<User>>,
 }
 
 impl Copier<'_> {
+    /// Starts rewriting `item`, whose type parameters are bounded at `rows`.
+    fn enter(&mut self, item: &str, rows: &HashMap<String, Row>) {
+        self.item = item.to_string();
+        self.bounded.insert(self.item.clone(), rows.clone());
+    }
+
+    /// Records that `by` uses `item`, and supplies what `item` needs so far.
+    fn uses(&mut self, item: &str, user: User) {
+        let all = self.users.entry(item.to_string()).or_default();
+        if all.iter().any(|u| u.by == user.by && u.sub == user.sub) {
+            return;
+        }
+        all.push(user.clone());
+        for n in self.needs.get(item).cloned().unwrap_or_default() {
+            self.supply(&n, &user);
+        }
+    }
+
+    fn supply(&mut self, n: &Need, u: &User) {
+        if let Some((_, ty)) = u.sub.iter().find(|(p, _)| *p == n.tparam) {
+            self.impl_at(&u.by, &n.trait_, ty, &n.row, u.at);
+        }
+    }
+
+    /// `item` needs `need`, unless its bound is that: so does each of its uses.
+    fn need(&mut self, item: &str, need: Need) {
+        let bounded = self.bounded.get(item).and_then(|r| r.get(&need.tparam));
+        if bounded.is_none_or(|r| *r == need.row) {
+            return;
+        }
+        let all = self.needs.or_default(item.to_string());
+        if all.contains(&need) {
+            return;
+        }
+        all.push(need.clone());
+        for u in self.users.get(item).cloned().unwrap_or_default() {
+            self.supply(&need, &u);
+        }
+    }
+
+    /// Bounds the type parameters `tps` of `item` by what it needs of them too.
+    fn bound_needs(&mut self, item: &str, tps: &mut [TypeParam]) {
+        for n in self.needs.get(item).cloned().unwrap_or_default() {
+            let Some(tp) = tps.iter_mut().find(|tp| tp.name == n.tparam) else {
+                continue;
+            };
+            let declared = &self.bounded[item][&n.tparam];
+            let own = inst_name(&n.trait_, declared);
+            let Some(b) = tp.bound.canon.iter().find(|b| b.effect == own) else {
+                continue;
+            };
+            let mut wider = b.clone();
+            wider.effect = self.effect(&n.trait_, &n.row);
+            tp.bound.canon.push(wider);
+        }
+    }
+
     fn want(&mut self, w: Want, at: Span) {
         if self.seen.add(w.clone()) {
             self.queue.push_back((w, at));
@@ -397,12 +585,18 @@ impl Copier<'_> {
         n
     }
 
-    /// Requires `trait_`'s canonical impl for `ty` at `row`, a row holding `ty`'s own (`row_of`
-    /// of the same impl): its handler's copy at `row`, and, since a copy gives every parameter
-    /// its row, the impls of those parameters' types too, at `row`, which holds their rows.
-    fn impl_at(&mut self, trait_: &str, ty: &Ty, row: &Row, at: Span) {
-        if matches!(ty, Ty::Param(_)) {
-            return;
+    /// Requires, in item `by`, `trait_`'s canonical impl for `ty` at `row`, a row holding `ty`'s
+    /// own (`row_of` of the same impl): its handler's copy at `row`, and, since a copy gives every
+    /// parameter its row, the impls of those parameters' types too, at `row`, which holds their
+    /// rows. A type parameter's is `by`'s to be given (`need`).
+    fn impl_at(&mut self, by: &str, trait_: &str, ty: &Ty, row: &Row, at: Span) {
+        if let Ty::Param(p) = ty {
+            let need = Need {
+                tparam: p.clone(),
+                trait_: trait_.to_string(),
+                row: row.clone(),
+            };
+            return self.need(by, need);
         }
         let env = self.env;
         let Some((imp, sub)) = env.rows.serving(trait_, ty) else {
@@ -414,9 +608,15 @@ impl Copier<'_> {
         );
         for (q, tr) in &imp.params {
             if let Some((_, a)) = sub.iter().find(|(n, _)| n == q) {
-                self.impl_at(tr, a, row, at);
+                self.impl_at(by, tr, a, row, at);
             }
         }
+        let user = User {
+            by: by.to_string(),
+            sub,
+            at,
+        };
+        self.uses(&impl_name(imp, row), user);
     }
 
     fn rename_bounds(&mut self, tparams: &mut [TypeParam], cur: &HashMap<String, Row>) {
@@ -462,7 +662,7 @@ impl Copier<'_> {
                         *caps = rw.remap(&old, caps, &new);
                         *effect = self.effect(&trait_, &r1);
                         let self_ty = self_ty.clone();
-                        self.impl_at(&trait_, &self_ty, &r1, at);
+                        self.impl_at(&self.item.clone(), &trait_, &self_ty, &r1, at);
                     }
                 }
             }
@@ -532,9 +732,12 @@ impl Copier<'_> {
         if *callee != f {
             self.want(Want::Fn(f.to_string(), t1.clone()), at);
         }
+        let by = self.item.clone();
         for ((s, ty), row) in slots.iter().zip(&args).zip(&t1) {
-            self.impl_at(&s.trait_, ty, row, at);
+            self.impl_at(&by, &s.trait_, ty, row, at);
         }
+        let sub = (slots.iter().map(|s| s.tparam.clone())).zip(args).collect();
+        self.uses(&callee.clone(), User { by, sub, at });
     }
 }
 
@@ -678,8 +881,13 @@ pub(crate) fn instantiate(
         copies: Vec::new(),
         caps: Vec::new(),
         methods: Vec::new(),
+        item: String::new(),
+        bounded: HashMap::new(),
+        needs: std::mem::take(&mut copied.needs),
+        users: HashMap::new(),
     };
     let empty = HashMap::new();
+    let mut copies = Vec::new();
     // Every item as lowered: renamed at its own rows.
     for f in &mut prog.fns[start.fns..] {
         let cur0 = env_ref.rows.context(&f.name).map_or(&empty, |c| &c.rows);
@@ -690,6 +898,7 @@ pub(crate) fn instantiate(
             caps: HashMap::new(),
         };
         cp.rename_bounds(&mut f.tparams, cur0);
+        cp.enter(&f.name, cur0);
         cp.block(&rw, &mut f.body);
     }
     let plain = Rewrite {
@@ -698,6 +907,7 @@ pub(crate) fn instantiate(
         sigma: HashMap::new(),
         caps: HashMap::new(),
     };
+    cp.enter("", &empty);
     for h in &mut prog.handlers[handlers_at..] {
         for c in &mut h.clauses {
             cp.block(&plain, &mut c.body);
@@ -776,8 +986,10 @@ pub(crate) fn instantiate(
                 }
                 // After the move: a copy it wants is wanted from here.
                 cp.rename_bounds(&mut d.tparams, &rw.cur1);
+                cp.enter(&d.name, &rw.cur1);
                 cp.block(&rw, &mut d.body);
                 cp.name_caps(d.span.item, &base.caps, &d.caps);
+                copies.push((prog.fns.len(), f));
                 prog.fns.push(d);
             }
             Want::Impl(trait_, handler, row) => {
@@ -816,10 +1028,8 @@ pub(crate) fn instantiate(
                     sigma,
                     caps,
                 };
-                let name = match row == own {
-                    true => handler.clone(),
-                    false => format!("{handler}__row_{}", mangle(&row)),
-                };
+                let name = impl_name(imp, &row);
+                cp.enter(&name, &rw.cur1);
                 h.name = name.clone();
                 if name != handler {
                     cp.shown.push((name.clone(), handler.clone()));
@@ -866,6 +1076,15 @@ pub(crate) fn instantiate(
             }
         }
     }
+    for f in &mut prog.fns[start.fns..] {
+        cp.bound_needs(&f.name, &mut f.tparams);
+    }
+    for h in &mut prog.handlers[handlers_at..] {
+        cp.bound_needs(&h.name, &mut h.tparams);
+    }
+    for c in &mut prog.canons[start.canons..] {
+        cp.bound_needs(&c.handler, &mut c.tparams);
+    }
     // The instances this run named, in name order, which numbers their items.
     let mut effects: Vec<(String, (String, Row))> = (cp.effects.iter())
         .filter(|(n, _)| !copied.declared.contains_key(*n))
@@ -880,7 +1099,9 @@ pub(crate) fn instantiate(
         .map(|(n, _)| n.clone())
         .collect();
     prog.absent.fns.extend(absent);
+    drop_idle(prog, &start, &copies, &copied.fns, &mut copied.idle);
     copied.seen = std::mem::take(&mut cp.seen);
+    copied.needs = std::mem::take(&mut cp.needs);
     copied.effects = std::mem::take(&mut cp.effects);
     copied.fn_names = std::mem::take(&mut cp.fn_names);
     *origins = std::mem::take(&mut cp.origins);
@@ -940,6 +1161,14 @@ pub(crate) fn instantiate(
         shown.push((name, trait_));
     }
     env.records.shown_as(shown);
+}
+
+/// The name of `imp`'s handler's copy at `row`: its own at its own row.
+fn impl_name(imp: &RowImpl, row: &Row) -> String {
+    match *row == own_row(imp) {
+        true => imp.handler.clone(),
+        false => format!("{}__row_{}", imp.handler, mangle(row)),
+    }
 }
 
 /// The row an impl is lowered at: its written effects, and its stand-in when it has rows of

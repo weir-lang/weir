@@ -290,26 +290,31 @@ error[R-EnsureFact]: `8` returns where the function ensures `result < 8`, and no
 
 ## R-EntryFact
 
-From tests/surface/reject/R-iter-chunks-exact-zero.weir.
+From tests/surface/reject/R-entry-fact-array-len-index.weir.
 
 ```weir
-fn count(v: &[u8]) -> usize {
-    let s: usize = 0;
-    for c in v.chunks_exact(0) { s +%= c.len() }
-    s
+fn row(g: &[[Int; 3]; 2], i: usize) -> usize {
+    g[i].len()
 }
 
-fn main() -> usize { count(b"abcd") }
+fn main() -> usize {
+    row(&[[1; 3]; 2], 1)
+}
 ```
 
 ```text
-error[R-EntryFact]: `for c in v.chunks_exact(0) { s +%= c.len() }` needs `0 < 0usize`
- --> example.weir:3:5
+error[R-EntryFact]: `g[i]` needs `i < g.len`
+ --> example.weir:2:5
   |
-3 |     for c in v.chunks_exact(0) { s +%= c.len() }
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  = `std::slice::chunks_exact` requires `0 < n` at entry, and no fact here proves it; it names only
-    literals, and it is false of them; establish it with a dominating `if`, or call a checked form
+2 |     g[i].len()
+  |     ^^^^
+  = `array_ref` requires `i < a.len` at entry, and no fact here proves it; no fact here names `i`
+    beyond its type; establish it with a dominating `if`, write `requires i < 2` on `row` so its
+    callers establish it, or call a checked form
+help: write `requires i < 2` on `row`
+  |
+1 | fn row(g: &[[Int; 3]; 2], i: usize) -> usize requires i < 2 {
+  |                                              +++++++++++++++
 ```
 
 ## R-Envelope
@@ -882,45 +887,37 @@ error[R-Path]: `op_openat` takes 3 operands, 2 given
 
 ## R-Reflect
 
-From tests/surface/reject/R-reflect-invariant.weir.
+From tests/surface/reject/R-reflect-every-field.weir.
 
 ```weir
-// `Span` declares an invariant a field-by-field `DeriveDecode` could break.
-trait Decode {
-    fn decode(n: Int) -> Self with Throw;
+use std::cmp::{DeriveEq, Eq};
+
+struct A(pub u32): copy;
+
+struct B(pub u32): copy;
+
+struct P {
+    a: A,
+    n: Int,
+    b: B,
+    c: A,
+    d: Option<B>,
 }
 
-impl Decode for Int {
-    fn decode(n: Int) -> Int with Throw {
-        if n == 0 { throw("zero") } else { n }
-    }
-}
+impl Eq for P = DeriveEq;
 
-impl DeriveDecode<T: reflect struct(Decode)> Decode for T {
-    fn decode(n: Int) -> T with Throw {
-        T { [f]: f::decode(n) }
-    }
-}
-
-struct Span: copy invariant lo <= hi {
-    lo: Int,
-    hi: Int,
-}
-
-impl Decode for Span = DeriveDecode;
-
-fn main() -> Int {
-    0
-}
+fn main() {}
 ```
 
 ```text
-error[R-Reflect]: `Span` does not satisfy `T: reflect struct(Decode)` of handler `DeriveDecode`
-  --> example.weir:23:24
+error[R-Reflect]: `P` does not satisfy `T: reflect(Eq)` of handler `DeriveEq`
+  --> example.weir:15:17
    |
-23 | impl Decode for Span = DeriveDecode;
-   |                        ^^^^^^^^^^^^
-   = `Span` declares an `invariant`, which code over abstract fields cannot establish
+15 | impl Eq for P = DeriveEq;
+   |                 ^^^^^^^^
+   = field `a: A` of `P` has no canonical `Eq`; field `b: B` of `P` has no canonical `Eq`; field
+     `d: Option<B>` of `P` has no canonical `Eq`: `canon Eq<Option<T>>` matches it at `T = B`, and
+     no canonical handler of `Eq<B>` serves `T: canon(Eq)` of `canon Eq<Option<T>>`
 ```
 
 ## R-RegionRef
@@ -1825,20 +1822,19 @@ error[W-Move]: use of moved value `f`
 
 ## W-Name
 
-From tests/surface/reject/R-surface-for-counter-like-variant.weir.
+From tests/surface/reject/R-variant-dup-field.weir.
 
 ```weir
-enum E { nn, B }
-fn main() -> Int { let t = 0; for nn in 0..4 { t +%= nn }; t }
+enum E: forget { V { x: Int, x: Bool } }
+fn main() -> Int { 0 }
 ```
 
 ```text
-error[W-Name]: value or region `nn` is named like the variant `nn`
- --> example.weir:2:35
+error[W-Name]: variant `V` declares field `x` twice
+ --> example.weir:1:30
   |
-2 | fn main() -> Int { let t = 0; for nn in 0..4 { t +%= nn }; t }
-  |                                   ^^
-  = rename it, a bare `nn` is the variant
+1 | enum E: forget { V { x: Int, x: Bool } }
+  |                              ^^^^^^^
 ```
 
 ## W-Root

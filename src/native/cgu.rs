@@ -35,7 +35,7 @@ struct Function<'a> {
 
 struct Module<'a> {
     common: String,
-    constants: Vec<(&'a str, &'a str)>,
+    constants: Vec<(&'a str, Cow<'a, str>)>,
     functions: Vec<Function<'a>>,
 }
 
@@ -85,7 +85,13 @@ impl<'a> Module<'a> {
             } else if line.starts_with("@.") {
                 // Only unnamed_addr constants: the emitter interns every relocation target
                 // before its containing data, so selection needs one backwards pass.
-                constants.push((globals(line).next().expect("a constant name"), line));
+                let name = globals(line).next().expect("a constant name");
+                // A borrow of a constant has one address in every unit (W-Const clause 9).
+                let line = match name.starts_with(".data.") || name.starts_with(".bytes.") {
+                    true => Cow::Owned(line.replacen("private", "linkonce_odr hidden", 1)),
+                    false => Cow::Borrowed(line),
+                };
+                constants.push((name, line));
             } else if line.contains(" = internal thread_local") {
                 // Unlike their accessors the two cells of inner_note must be shared by all
                 // units on a thread, even when a drive and its step land in different ones.
@@ -219,7 +225,7 @@ impl<'a> Module<'a> {
             let mut used: std::collections::HashSet<_> =
                 globals(&text).filter(|s| s.starts_with('.')).collect();
             let mut data = Vec::new();
-            for &(name, line) in self.constants.iter().rev() {
+            for (name, line) in self.constants.iter().rev() {
                 if used.contains(name) {
                     used.extend(globals(line).skip(1));
                     data.push(line);
@@ -404,6 +410,30 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    /// A borrow of a constant is one address in every unit (W-Const clause 9): each unit that
+    /// uses its global defines it under the one name the linker keeps. A string's own global,
+    /// whose address nothing reads, stays the unit's.
+    #[test]
+    fn units_share_the_globals_borrows_name() {
+        let ir = [
+            "@.str.0 = private unnamed_addr constant [1 x i8] c\"a\"\n".to_string(),
+            "@.data.0 = private unnamed_addr constant <{ ptr }> <{ ptr @.str.0 }>, align 8\n"
+                .into(),
+            def("a", "", &[], 400).replacen("  ret void", "  ;@.data.0\n  ret void", 1),
+            def("b", "", &[], 400).replacen("  ret void", "  ;@.data.0\n  ret void", 1),
+        ]
+        .concat();
+        let units = Module::partition(&ir, 2).units(2);
+        assert_eq!(units.len(), 2);
+        for u in units {
+            assert!(
+                u.contains("@.data.0 = linkonce_odr hidden unnamed_addr constant")
+                    && u.contains("@.str.0 = private unnamed_addr constant"),
+                "{u}"
+            );
+        }
     }
 
     #[test]

@@ -124,7 +124,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         if self.raw[a].read_only {
             return viol(
                 Monitor::Raw,
-                format!("`{op}` requires writable storage, not a static byte string"),
+                format!("`{op}` requires writable storage, not a static byte string or `const`"),
             );
         }
         Ok(())

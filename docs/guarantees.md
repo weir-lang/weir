@@ -28,7 +28,7 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | 8.7 | `terminal-return` | 13 | 6 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.8 | `foreign-unwind` | 15 | 0 | no | none |
 | 8.9 | `receiver-loan` | 173 | 76 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `wf_step_loan`, `w4_sound` |
-| 8.10 | `borrow-liveness` | 281 | 118 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.10 | `borrow-liveness` | 283 | 118 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.11 | `cont-capture` | 38 | 8 | yes | `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.12 | `migration` | 201 | 0 | no | none |
 | 8.14 | `ambient` | 152 | 35 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
@@ -39,11 +39,11 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | 8.20 | `raw` | 96 | 0 | no | none |
 | 8.21 | `lock-thread` | 4 | 0 | no | none |
 | 8.22 | `effect-row` | 204 | 0 | no | none |
-| 8.23 | `frozen-referent` | 442 | 192 | yes | `w4_sound` |
+| 8.23 | `frozen-referent` | 446 | 192 | yes | `w4_sound` |
 | 8.24 | `noalias` | 65 | 7 | yes | `w4_sound` |
 | 8.25 | `region-identity` | 70 | 9 | no | none |
 
-Corpus: 7025 cases, 4381 of them reject cases; 2971 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1546 cases, 1012 of them reject cases, 752 with an `UNCHECKED violation` line; 343 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
+Corpus: 7042 cases, 4389 of them reject cases; 2977 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1546 cases, 1012 of them reject cases, 752 with an `UNCHECKED violation` line; 344 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
 
 <!-- guarantees.py: end generated block -->
 

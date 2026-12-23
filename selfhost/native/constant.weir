@@ -1,19 +1,28 @@
-// `const`s and float literals.
+// `const`s, the constants a program borrows, and float literals.
 //
-// A `const` is a global. One made of literals, as every table is, is its bytes, which LLVM reads
-// through; any other is filled before the program starts by its initialiser's function.
+// A `const` is a global, and so is a constant written where it is lent (docs/core.md W-Const,
+// clause 7). One made of literals, as every table is, is its bytes, which LLVM reads through; any
+// other is filled before the program starts by its initialiser's function.
 use std::buf::{Buf};
 use std::bytes::{parse_f32, parse_f64};
-use table::{rows};
+use builtin::{Arith, Array, Float, Op};
+use table::{Span, rows};
 use token::{FloatTy};
-use native::types::{TyId, Ty, Region, NO_TYS, ROOT, UNIT};
-use native::index::{Index, ConstId, ExprId, Name, Expr, EffectAt, CapVar, Item, Root};
+use native::types::{BOOL, BYTES, CHAR, EnvId, STR, TyId, Ty, Region, NO_TYS, ROOT, UNIT};
+use native::index::{Block, Body, Call, Callee, Index, ConstId, ExprId, Name, Expr, EffectAt, CapVar};
+use native::index::{Item, Make, Root};
 use native::lower::{Cx, Bound, Filled};
 use native::insts::{Inst, What, Cap, NO_CAPS, NO_FNS};
 use native::layout::{Tag};
-use native::expr::{Out, To, block, deliver, read_at};
+use native::expr::{Out, To, block, deliver, expr, literal_ty, read_at};
 use native::mir::{Mir, Build, Code, Held, Global, Rep, Val};
+use native::value::{arg_id, type_arg};
+use native::bytes::{constant_of};
 use refuse::{Refuse};
+
+// How many elements an `array_repeat` in a global's own bytes writes: a longer one is filled in by
+// code.
+const REPEATS: u64 = 65536;
 
 pub fn constant(cx: &mut Cx, idx: &Index, c: ConstId, to: To) -> Out with
     Alloc,
@@ -21,35 +30,182 @@ pub fn constant(cx: &mut Cx, idx: &Index, c: ConstId, to: To) -> Out with
     Code,
     Refuse,
 {
+    let p = storage(cx, idx, c);
+    read_at(cx, idx, p.ty, p.val, to)
+}
+
+// The type of `c` and the address of its global.
+pub fn storage(cx: &mut Cx, idx: &Index, c: ConstId) -> Out with Alloc, Panic, Code, Refuse {
     let ty = cx.types.subst(idx.constant(c).ty, ROOT);
     let g = cx.consts.get(&c).copied() ?? made(cx, idx, c, ty);
-    read_at(cx, idx, ty, Val::Global(g), to)
+    Out { ty, val: Val::Global(g) }
 }
 
 // The global of `c`, met for the first time.
 fn made(cx: &mut Cx, idx: &Index, c: ConstId, ty: TyId) -> Global with Alloc, Panic, Code, Refuse {
-    let l = cx.layout(idx, ty);
     let held: Buf<Held> = Buf::new();
-    let g = match idx.constant(c).value.block.tail {
-        Some(e) if known(cx, idx, c, ty, 0, &mut held) => {
-            let _ = e;
-            held.sort_by_key(|h| h.at);
-            fixed(l.size, l.align, &held)
-        },
-        _ => {
-            let g = Code.global(l.size, l.align);
-            let by = cx.insts.want(Inst {
-                what: What::Const(c),
-                env: ROOT,
-                caps: NO_CAPS,
-                fns: NO_FNS,
-            });
-            cx.inits.push(Filled { global: g, by });
-            g
-        },
-    };
+    let known = known(cx, idx, c, ty, 0, &mut held);
+    let g = global(cx, idx, ty, known, &mut held, What::Const(c), ROOT);
     cx.consts.insert(c, g);
     g
+}
+
+// The global of a value of type `ty`, which is `held` where that is `known`, and which `fills`
+// stores in `env` before the program starts elsewhere.
+fn global(
+    cx: &mut Cx,
+    idx: &Index,
+    ty: TyId,
+    known: Bool,
+    held: &mut Buf<Held>,
+    fills: What,
+    env: EnvId,
+) -> Global with Alloc, Panic, Code, Refuse {
+    let l = cx.layout(idx, ty);
+    if known {
+        held.sort_by_key(|h| h.at);
+        return fixed(l.size, l.align, held)
+    };
+    // One lowered twice in an instance is one global.
+    let by = cx.insts.want(Inst { what: fills, env, caps: NO_CAPS, fns: NO_FNS });
+    if let Some(f) = cx.inits.iter().find(|f| f.by == by) { return f.global };
+    let g = Code.global(l.size, l.align);
+    cx.inits.push(Filled { global: g, by });
+    g
+}
+
+// The type of `e` and the address of the global that holds it, where `e` is a constant written out:
+// literals, `const`s and what is made of them. `want`: the type its place expects.
+pub fn written(cx: &mut Cx, idx: &Index, e: ExprId, want: Option<TyId>) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    if !is_constant(idx, e) { return None };
+    if let Expr::Const(c) = idx.expr(e) { return Some(storage(cx, idx, c)) };
+    // `&TABLE.f` is that part of the `const`'s own.
+    if let Expr::Field(_, _) = idx.expr(e) { return None };
+    let ty = typed(cx, idx, e, want);
+    let held: Buf<Held> = Buf::new();
+    let known = literal(cx, idx, e, ty, 0, &mut held);
+    let (unit, env) = (cx.here.unit, cx.here.env);
+    let g = global(cx, idx, ty, known, &mut held, What::Static(e, ty, unit), env);
+    Some(Out { ty, val: Val::Global(g) })
+}
+
+fn is_constant(idx: &Index, e: ExprId) -> Bool with Panic {
+    let all = |es: Span<ExprId>| {
+        for &e in rows(&idx.args, es) { if !is_constant(idx, e) { return false } };
+        true
+    };
+    match idx.expr(e) {
+        Expr::Unit | Expr::Bool(_) | Expr::Char(_) | Expr::Int(_, _) | Expr::Float(_, _) => true,
+        Expr::Str(_) | Expr::ByteStr(_) | Expr::Const(_) => true,
+        Expr::Field(b, _) => idx.expr(b) is Expr::Const(_) | Expr::Field(_, _)
+            && is_constant(idx, b),
+        Expr::Array(es) => all(es),
+        Expr::Make(m) => {
+            for f in rows(&idx.inits, rows(&idx.makes, m)[0].fields) {
+                if !is_constant(idx, f.value) { return false }
+            };
+            true
+        },
+        Expr::Call(c) => {
+            let c = rows(&idx.calls, c)[0];
+            makes(c) && all(c.args)
+        },
+        _ => false,
+    }
+}
+
+// Whether `c`, of constants, is one: a negative literal, `array_empty` or `array_repeat`.
+fn makes(c: Call) -> Bool {
+    let Callee::Op(o) = c.callee else { return false };
+    match o {
+        Op::Array(a) => a is Array::Empty | Array::Repeat,
+        Op::Arith(a) => a is Arith::SubProved,
+        Op::Float(f) => f is Float::Neg,
+        _ => false,
+    }
+}
+
+// The type of the constant `e`.
+fn typed(cx: &mut Cx, idx: &Index, e: ExprId, want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    match idx.expr(e) {
+        Expr::Unit => UNIT,
+        Expr::Bool(_) => BOOL,
+        Expr::Char(_) => CHAR,
+        Expr::Str(_) => STR,
+        Expr::ByteStr(_) => BYTES,
+        Expr::Int(_, Some(t)) => cx.types.of(Ty::Fixed(t)),
+        Expr::Int(_, None) => literal_ty(cx, want),
+        Expr::Float(_, t) => float_ty(cx, t, want),
+        Expr::Const(c) => cx.types.subst(idx.constant(c).ty, ROOT),
+        Expr::Array(es) => {
+            let of = elem(cx, want);
+            let t = typed(cx, idx, rows(&idx.args, es)[0], of);
+            cx.types.of(Ty::Array(u64::from(es.len), t))
+        },
+        Expr::Make(m) => made_ty(cx, idx, rows(&idx.makes, m)[0], want),
+        Expr::Call(c) => {
+            let c = rows(&idx.calls, c)[0];
+            match c.callee {
+                Callee::Op(Op::Array(Array::Empty)) => empty(cx, idx, c),
+                Callee::Op(Op::Array(_)) => {
+                    let of = elem(cx, want);
+                    let t = typed(cx, idx, arg_id(idx, c, 0), of);
+                    let n = constant_of(cx, idx, arg_id(idx, c, 1));
+                    cx.types.of(Ty::Array(n, t))
+                },
+                // `0 - k`, and the float `-k`.
+                Callee::Op(Op::Arith(_)) => typed(cx, idx, arg_id(idx, c, 1), want),
+                _ => typed(cx, idx, arg_id(idx, c, 0), want),
+            }
+        },
+        _ => cx.refuse(idx, "a borrow of this constant, in", cx.here.unit),
+    }
+}
+
+// The type of the elements of `want`, if it is an array's.
+fn elem(cx: &Cx, want: Option<TyId>) -> Option<TyId> with Panic {
+    if let Ty::Array(_, t) = cx.types.get(want?) { Some(t) } else { None }
+}
+
+// The type the literal `m` makes.
+fn made_ty(cx: &mut Cx, idx: &Index, m: Make, want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let args = match m.types {
+        Some(ts) => {
+            let args: Buf<TyId> = Buf::new();
+            for i in 0..cx.types.tys(ts).len() {
+                let t = cx.types.tys(ts)[i];
+                args.push(cx.read(t))
+            };
+            cx.types.list(&args)
+        },
+        None if idx.data(m.data).generics.types == 0 => NO_TYS,
+        None => {
+            if let Some(w) = want {
+                if let Ty::Named(d, _, _) = cx.types.get(w) { if d == m.data { return w } }
+            };
+            cx.refuse(idx, "a borrow of a constant that omits its type arguments, in", cx.here.unit)
+        },
+    };
+    cx.types.of(Ty::Named(m.data, cx.around(), args))
+}
+
+// The type `array_empty<T>()` makes.
+pub fn empty(cx: &mut Cx, idx: &Index, c: Call) -> TyId with Alloc, Panic, Refuse {
+    let t = type_arg(cx, idx, c, 0);
+    cx.types.of(Ty::Array(0, t))
 }
 
 // Whether `c`'s value, of type `ty`, is literals: its scalars but the zeros go to `out`, from
@@ -93,6 +249,11 @@ fn literal(cx: &mut Cx, idx: &Index, e: ExprId, ty: TyId, at: u64, out: &mut Buf
             out.push(Held { at: at + 8, rep: Rep::I64, val: Val::Bits(u64::from(b.len())) })
         },
         Expr::Const(c) => return known(cx, idx, c, ty, at, out),
+        Expr::Field(b, n) => {
+            let Some(e) = member(idx, b, n) else { return false };
+            return literal(cx, idx, e, ty, at, out)
+        },
+        Expr::Call(c) => return computed(cx, idx, rows(&idx.calls, c)[0], ty, at, out),
         Expr::Array(es) => {
             let Ty::Array(_, u) = cx.types.get(ty) else { Panic.panic("an array") };
             let size = cx.layout(idx, u).size;
@@ -120,6 +281,59 @@ fn literal(cx: &mut Cx, idx: &Index, e: ExprId, ty: TyId, at: u64, out: &mut Buf
     true
 }
 
+// What field `n` of the constant `e` is written as, where that is seen without evaluating it.
+fn member(idx: &Index, e: ExprId, n: Name) -> Option<ExprId> with Panic {
+    match idx.expr(e) {
+        Expr::Const(c) => {
+            let b = idx.constant(c).value.block;
+            if b.stmts.len != 0 { None } else { member(idx, b.tail?, n) }
+        },
+        Expr::Field(b, of) => member(idx, member(idx, b, of)?, n),
+        Expr::Make(m) => {
+            let m = rows(&idx.makes, m)[0];
+            let at = idx.field_at(m.data, 0, n)?;
+            for f in rows(&idx.inits, m.fields) { if f.field == at { return Some(f.value) } };
+            None
+        },
+        _ => None,
+    }
+}
+
+// As `literal`, of the call `c`.
+fn computed(cx: &mut Cx, idx: &Index, c: Call, ty: TyId, at: u64, out: &mut Buf<Held>) -> Bool with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let Callee::Op(o) = c.callee else { return false };
+    let rep = cx.layout(idx, ty).rep;
+    match o {
+        Op::Array(Array::Empty) => (),
+        Op::Array(Array::Repeat) => {
+            let Ty::Array(n, u) = cx.types.get(ty) else { Panic.panic("an array") };
+            if REPEATS < n { return false };
+            let size = cx.layout(idx, u).size;
+            for i in 0..n {
+                if !literal(cx, idx, arg_id(idx, c, 0), u, at + i * size, out) { return false }
+            }
+        },
+        Op::Arith(Arith::SubProved) => {
+            let (Expr::Int(a, _), Expr::Int(b, _)) = (idx.expr(arg_id(idx, c, 0)), idx.expr(
+                arg_id(idx, c, 1),
+            )) else { return false };
+            out.push(Held { at, rep, val: Val::Bits(a -% b) })
+        },
+        Op::Float(Float::Neg) => {
+            let Expr::Float(n, _) = idx.expr(arg_id(idx, c, 0)) else { return false };
+            let Val::Real(b) = rounded(idx, n, rep) else { return false };
+            out.push(Held { at, rep, val: Val::Real(b ^ 1 << 63) })
+        },
+        _ => return false,
+    };
+    true
+}
+
 // The value of the digits of name `n`, rounded once to `r`.
 fn rounded(idx: &Index, n: Name, r: Rep) -> Val with Panic {
     let b = idx.text(n);
@@ -139,15 +353,20 @@ pub fn float(
     want: Option<TyId>,
     to: To,
 ) -> Out with Alloc, Panic, Code, Refuse {
-    let ty = match t {
+    let ty = float_ty(cx, t, want);
+    let v = rounded(idx, n, cx.layout(idx, ty).rep);
+    deliver(cx, idx, ty, v, to)
+}
+
+// The type of a float literal that writes `t`, where `want` is expected.
+fn float_ty(cx: &mut Cx, t: Option<FloatTy>, want: Option<TyId>) -> TyId with Alloc, Panic {
+    match t {
         Some(t) => cx.types.of(Ty::Float(t)),
         None => match want {
             Some(w) if is_float(cx, w) => w,
             _ => cx.types.of(Ty::Float(FloatTy::F64)),
         },
-    };
-    let v = rounded(idx, n, cx.layout(idx, ty).rep);
-    deliver(cx, idx, ty, v, to)
+    }
 }
 
 fn is_float(cx: &Cx, t: TyId) -> Bool with Panic {
@@ -182,6 +401,30 @@ pub fn initialiser(cx: &mut Cx, idx: &Index, c: ConstId, m: &mut Mir) with
         given(cx, idx, CapVar(2), "Panic", Root::Panic);
         let g = cx.consts.get(&c).copied().expect("a global is made before it is filled");
         block(cx, idx, decl.value.block, Some(ty), To::At(Val::Global(g)));
+        if live() { cx.give_back(idx, Val::Undef) };
+        cx.close()
+    };
+    m.finish()
+}
+
+// The function of instance `at` that stores the constant `e`, of type `ty` and written in `unit`,
+// in its global.
+pub fn stores(cx: &mut Cx, idx: &Index, at: Inst, e: ExprId, ty: TyId, unit: Name, m: &mut Mir) with
+    Alloc {alloc: tail},
+    Panic,
+    Refuse,
+{
+    let none: Buf<Rep> = Buf::new();
+    let by = cx.insts.want(at);
+    let g = cx.inits.iter().find(|f| f.by == by).expect(
+        "a global is made before it is filled",
+    ).global;
+    m.start(idx.text(unit), &none, None);
+    {
+        with Build(m);
+        let block = Block { stmts: Span::none(), tail: Some(e) };
+        cx.enter(unit, at.env, Body { block, vars: 0, caps: 0, loops: 0 }, UNIT);
+        expr(cx, idx, e, Some(ty), To::At(Val::Global(g)));
         if live() { cx.give_back(idx, Val::Undef) };
         cx.close()
     };

@@ -3,14 +3,14 @@
 //! change what it yields, or writes by name what it lends. Lowering binds a borrowed temporary
 //! before its statement, so what is written before the temporary is evaluated after it; here,
 //! before the implicit drops of a body are placed, each operand the temporary could change is
-//! bound first.
+//! bound first, and with it each written earlier that it could change in turn.
 //!
 //! One walk visits a statement in written order, each temporary's value where the temporary
 //! stands, and logs what each operand reads and writes (`Does`, over `Spot`s). A temporary looks
 //! up in the log only the spots it touches, so a statement costs what it holds.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::{IdGen, Index, take_expr, temp_annotation};
 use crate::fxhash::{FxMap, FxSet};
@@ -66,6 +66,9 @@ enum Spot {
     State,
     /// What the program shows outside: its trace.
     World,
+    /// The values whose drop runs something, which code that ends the statement drops, the last
+    /// made first.
+    Made,
 }
 
 /// What evaluating something does.
@@ -157,10 +160,26 @@ struct Order<'a, 'p> {
     carries: RefCell<FxMap<Ty, Carries>>,
 }
 
+/// Whether `name` is `prefix` and a number.
+fn numbered(name: &str, prefix: &str) -> bool {
+    (name.strip_prefix(prefix))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Whether `name` is a temporary lowering bound before the statement that uses it, `__b1`.
 fn is_temp(name: &str) -> bool {
-    (name.strip_prefix("__b"))
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    numbered(name, "__b")
+}
+
+/// Whether `name` is one lowering gave an operand it bound in a block of its own, `__u1`
+/// (`lower/expr/construct.rs`).
+fn is_operand(name: &str) -> bool {
+    numbered(name, "__u")
+}
+
+/// Whether `name` holds an operand bound ahead of the one place that uses it, `__o1` or `__u1`.
+pub(super) fn is_bound(name: &str) -> bool {
+    numbered(name, "__o") || is_operand(name)
 }
 
 /// The temporary `s` binds, and its value.
@@ -169,6 +188,32 @@ fn temp_let(s: &Stmt) -> Option<(&str, &Expr)> {
         Stmt::Let { name, init, .. } if is_temp(name) => Some((name, init)),
         _ => None,
     }
+}
+
+/// Moves the temporary of each `{ let __b1 = &e; 3usize }` under `e` to `run`, the length left in
+/// its place: `run`'s names by the lengths they stand for. What runs apart from the statement, a
+/// block's or an arm's, keeps its own.
+fn lift_lengths(e: &mut Expr, run: &mut Vec<Stmt>, lengths: &mut HashMap<ExprId, String>) {
+    if let ExprKind::Block(b) = &mut e.kind {
+        if let [s] = &b.stmts[..]
+            && let Some((name, _)) = temp_let(s)
+            && let Some(n) = &b.tail
+            && matches!(n.kind, ExprKind::IntLit(..) | ExprKind::Const(..))
+        {
+            lengths.insert(n.id, name.to_string());
+            run.append(&mut b.stmts);
+            *e = *b.tail.take().expect("the length");
+        }
+        return;
+    }
+    if let ExprKind::Match { scrutinee, .. } = &mut e.kind {
+        return lift_lengths(scrutinee, run, lengths);
+    }
+    ChildMut::Expr(e).children(|c| {
+        if let ChildMut::Expr(x) = c {
+            lift_lengths(x, run, lengths);
+        }
+    });
 }
 
 /// The operands of `place op= e`, `place = place op e` whose two places are one expression: the
@@ -230,6 +275,8 @@ struct Node {
     id: ExprId,
     /// The visited operand it is part of; itself for the largest.
     whole: usize,
+    /// Its entries in the log, with those of what it is made of and their temporaries.
+    log: (usize, usize),
     /// It is evaluated already, bound or with a temporary it is part of.
     done: bool,
     /// Something may take it as a value from a local.
@@ -247,27 +294,44 @@ struct Entry {
     leaves: bool,
 }
 
-/// Entries by the spots they touch.
+/// Entries by the spots they touch, in the log's order.
 #[derive(Default)]
 struct Touched {
-    at: FxMap<Spot, Vec<usize>>,
+    at: FxMap<Spot, VecDeque<usize>>,
     /// By each spot that holds one they touch, itself included.
-    under: FxMap<Spot, Vec<usize>>,
+    under: FxMap<Spot, VecDeque<usize>>,
+}
+
+/// Moves the entries of `from` that come before entry `before` to `out`.
+fn take_before(from: &mut VecDeque<usize>, before: usize, out: &mut Vec<usize>) {
+    while let Some(at) = from.pop_front_if(|at| *at < before) {
+        out.push(at);
+    }
 }
 
 impl Touched {
     fn add(&mut self, s: Spot, up: impl Iterator<Item = Spot>, entry: usize) {
-        self.at.entry(s).or_default().push(entry);
+        self.at.entry(s).or_default().push_back(entry);
         for s in std::iter::once(s).chain(up) {
-            self.under.entry(s).or_default().push(entry);
+            self.under.entry(s).or_default().push_back(entry);
         }
     }
 
-    /// Takes the entries that touch what overlaps `s`, which `up` hold.
-    fn take(&mut self, s: Spot, up: impl Iterator<Item = Spot>, out: &mut Vec<usize>) {
-        out.extend(self.under.remove(&s).into_iter().flatten());
+    /// Takes the entries before `before` that touch what overlaps `s`, which `up` hold.
+    fn take(
+        &mut self,
+        s: Spot,
+        up: impl Iterator<Item = Spot>,
+        before: usize,
+        out: &mut Vec<usize>,
+    ) {
+        if let Some(from) = self.under.get_mut(&s) {
+            take_before(from, before, out);
+        }
         for s in up {
-            out.extend(self.at.remove(&s).into_iter().flatten());
+            if let Some(from) = self.at.get_mut(&s) {
+                take_before(from, before, out);
+            }
         }
     }
 }
@@ -275,6 +339,8 @@ impl Touched {
 /// A walk over one statement in written order.
 struct Walk<'w, 'e> {
     temps: &'w Temps<'w, 'e>,
+    /// The temporary each length stands for (`lift_lengths`).
+    lengths: &'w HashMap<ExprId, String>,
     met: Vec<bool>,
     left: usize,
     nodes: Vec<Node>,
@@ -282,10 +348,10 @@ struct Walk<'w, 'e> {
     readers: Touched,
     writers: Touched,
     /// The entries that may stop, those that write, those that call and those that may leave.
-    stoppers: Vec<usize>,
-    changers: Vec<usize>,
-    runners: Vec<usize>,
-    leavers: Vec<usize>,
+    stoppers: VecDeque<usize>,
+    changers: VecDeque<usize>,
+    runners: VecDeque<usize>,
+    leavers: VecDeque<usize>,
     steps: Vec<Step>,
 }
 
@@ -790,6 +856,9 @@ impl Order<'_, '_> {
         if matches!(&e.kind, ExprKind::Var(x) if self.idx.variant(x).is_some()) {
             return;
         }
+        if (self.idx).needs_drop_with(&self.types[e.id], self.tparams.into()) {
+            d.writes.push(Spot::Made);
+        }
         if matches!(
             e.kind,
             ExprKind::Var(_)
@@ -836,16 +905,11 @@ impl Order<'_, '_> {
             ExprKind::Perform { cap, args, .. } => {
                 d.runs = true;
                 d.both([Spot::World; 2]);
-                let trait_ = (self.effects.get(cap).and_then(|e| e.as_deref()))
-                    .is_some_and(|e| self.idx.is_trait_effect(e));
-                // A trait's method keeps no state of its own.
-                if !trait_ {
-                    let cap = CapArg {
-                        kind: CapArgKind::Name(cap.clone()),
-                        span: e.span,
-                    };
-                    self.through_caps(&[cap], d);
-                }
+                let cap = CapArg {
+                    kind: CapArgKind::Name(cap.clone()),
+                    span: e.span,
+                };
+                self.through_caps(&[cap], d);
                 self.through_args(args, d);
             }
             ExprKind::New { cap, .. } | ExprKind::Dyn { cap, .. } => {
@@ -939,6 +1003,7 @@ impl Order<'_, '_> {
         w.nodes.push(Node {
             id: e.id,
             whole: n,
+            log: (w.log.len(), w.log.len()),
             done: false,
             binds,
         });
@@ -951,7 +1016,10 @@ impl Order<'_, '_> {
         if w.left == 0 {
             return usize::MAX;
         }
-        let binds = binds && !matches!(self.types[e.id], Ty::Fn(_) | Ty::Never);
+        if let Some(of) = w.lengths.get(&e.id) {
+            self.meet(of, w);
+        }
+        let binds = binds && !matches!(self.types[e.id], Ty::Fn(_));
         let n = Self::open(w, e, binds);
         let mut own = Does::default();
         let mut parts = Vec::new();
@@ -979,14 +1047,28 @@ impl Order<'_, '_> {
                         let mut length = Does::default();
                         self.measure(x, &mut length);
                         self.enter(i, &length, w);
+                        w.nodes[i].log.1 = w.log.len();
                     }
                 }
-                Part::Child(b @ Child::Block(_)) => {
-                    b.children(|s| {
-                        if let Child::Expr(x) = s {
-                            inner.push(self.walk(x, false, w));
-                        }
-                    });
+                Part::Child(Child::Block(b)) => {
+                    // What a `let` of a plain block is given is an operand too, where it names
+                    // no local of the block: `{ let __b1 = f(); let __b2 = __b0; … }`.
+                    let plain = matches!(e.kind, ExprKind::Block(_));
+                    let mut own: Vec<&str> = Vec::new();
+                    for s in &b.stmts {
+                        let (init, binds) = match s {
+                            Stmt::Let { name, init, .. } => {
+                                let free = plain && !names_any(Child::Expr(init), &own);
+                                own.push(name);
+                                (init, free)
+                            }
+                            Stmt::Expr(x) => (x, false),
+                        };
+                        inner.push(self.walk(init, binds, w));
+                    }
+                    if let Some(t) = &b.tail {
+                        inner.push(self.walk(t, false, w));
+                    }
                 }
             }
         }
@@ -996,6 +1078,7 @@ impl Order<'_, '_> {
             }
         }
         self.enter(n, &own, w);
+        w.nodes[n].log.1 = w.log.len();
         n
     }
 
@@ -1020,16 +1103,16 @@ impl Order<'_, '_> {
             w.writers.add(s, self.up(s), at);
         }
         if d.stops {
-            w.stoppers.push(at);
+            w.stoppers.push_back(at);
         }
         if !d.writes.is_empty() {
-            w.changers.push(at);
+            w.changers.push_back(at);
         }
         if d.runs {
-            w.runners.push(at);
+            w.runners.push_back(at);
         }
         if d.leaves {
-            w.leavers.push(at);
+            w.leavers.push_back(at);
         }
         w.log.push(entry);
     }
@@ -1044,8 +1127,41 @@ impl Order<'_, '_> {
         n.children(|c| self.meet_in(c, w));
     }
 
+    /// Adds to `out` the entries before those of `log` that are `apart` from one of them. Each is
+    /// evaluated ahead from here on, so no list keeps it. What is evaluated ahead already, a
+    /// temporary or what was bound for one, moves nothing more.
+    fn clashes(&self, log: (usize, usize), w: &mut Walk<'_, '_>, out: &mut Vec<usize>) {
+        let (before, end) = log;
+        for at in before..end {
+            let top = w.whole(w.log[at].node);
+            if w.nodes[top].done {
+                continue;
+            }
+            let entry = &w.log[at];
+            for &s in entry.reads.iter().chain(&entry.writes) {
+                w.writers.take(s, self.up(s), before, out);
+            }
+            for &s in &entry.writes {
+                w.readers.take(s, self.up(s), before, out);
+            }
+            if entry.stops {
+                take_before(&mut w.changers, before, out);
+            }
+            if entry.stops || !entry.writes.is_empty() {
+                take_before(&mut w.stoppers, before, out);
+            }
+            if entry.runs {
+                take_before(&mut w.leavers, before, out);
+            }
+            if entry.leaves {
+                take_before(&mut w.runners, before, out);
+            }
+        }
+    }
+
     /// The first use of `name`, if it is a temporary: its value is evaluated here, before the
-    /// statement, so what was written before it and is `apart` from it is bound first.
+    /// statement, so what was written before it and is `apart` from it is bound first, and what
+    /// was written before that and is `apart` from that.
     fn meet<'e>(&self, name: &str, w: &mut Walk<'_, 'e>) {
         let Some(&(k, init)) = w.temps.get(name) else {
             return;
@@ -1056,43 +1172,24 @@ impl Order<'_, '_> {
         let from = w.log.len();
         let n = self.walk(init, false, w);
         w.left -= 1;
-        // What the value does, but for its own temporaries and what was bound for them. Every
-        // entry a spot leads to is evaluated ahead from here on, so its list is taken whole.
         let mut hit: Vec<usize> = Vec::new();
-        for at in from..w.log.len() {
+        self.clashes((from, w.log.len()), w, &mut hit);
+        let mut bound = Vec::new();
+        while let Some(at) = hit.pop() {
             let top = w.whole(w.log[at].node);
             if w.nodes[top].done {
                 continue;
             }
-            let entry = &w.log[at];
-            for &s in entry.reads.iter().chain(&entry.writes) {
-                w.writers.take(s, self.up(s), &mut hit);
+            if w.nodes[top].binds {
+                self.clashes(w.nodes[top].log, w, &mut hit);
+                bound.push(top);
             }
-            for &s in &entry.writes {
-                w.readers.take(s, self.up(s), &mut hit);
-            }
-            if entry.stops {
-                hit.append(&mut w.changers);
-            }
-            if entry.stops || !entry.writes.is_empty() {
-                hit.append(&mut w.stoppers);
-            }
-            if entry.runs {
-                hit.append(&mut w.leavers);
-            }
-            if entry.leaves {
-                hit.append(&mut w.runners);
-            }
+            w.nodes[top].done = true;
         }
-        hit.retain(|&at| at < from);
-        hit.sort_unstable();
-        for at in hit {
-            let node = w.log[at].node;
-            let top = w.whole(node);
-            if !std::mem::replace(&mut w.nodes[top].done, true) && w.nodes[top].binds {
-                w.steps.push(Step::Bind(w.nodes[top].id));
-            }
-        }
+        // In written order.
+        bound.sort_unstable();
+        let binds = bound.iter().map(|&top| Step::Bind(w.nodes[top].id));
+        w.steps.extend(binds);
         if n != usize::MAX {
             w.nodes[n].done = true;
         }
@@ -1138,9 +1235,23 @@ impl Order<'_, '_> {
         b.stmts = out;
     }
 
-    fn statement(&mut self, run: Vec<Stmt>, e: &mut Expr, out: &mut Vec<Stmt>) {
+    fn statement(&mut self, mut run: Vec<Stmt>, e: &mut Expr, out: &mut Vec<Stmt>) {
         let from = out.len();
-        self.written(run, e, out);
+        let mut lengths = HashMap::new();
+        lift_lengths(e, &mut run, &mut lengths);
+        let mut k = 0;
+        while k < run.len() {
+            let (Stmt::Let { init, .. } | Stmt::Expr(init)) = &mut run[k];
+            let mut x = Expr {
+                kind: std::mem::replace(&mut init.kind, ExprKind::Unit),
+                ..*init
+            };
+            lift_lengths(&mut x, &mut run, &mut lengths);
+            let (Stmt::Let { init, .. } | Stmt::Expr(init)) = &mut run[k];
+            *init = x;
+            k += 1;
+        }
+        self.written(run, &lengths, e, out);
         for s in &mut out[from..] {
             let (Stmt::Let { init, .. } | Stmt::Expr(init)) = s;
             self.values_first(init);
@@ -1150,7 +1261,13 @@ impl Order<'_, '_> {
 
     /// Pushes `run`, the temporaries of the statement `e`, to `out` in written order, each after
     /// the operands bound for it.
-    fn written(&mut self, run: Vec<Stmt>, e: &mut Expr, out: &mut Vec<Stmt>) {
+    fn written(
+        &mut self,
+        run: Vec<Stmt>,
+        lengths: &HashMap<ExprId, String>,
+        e: &mut Expr,
+        out: &mut Vec<Stmt>,
+    ) {
         let (steps, met, late) = {
             let temps: Temps<'_, '_> = (run.iter().enumerate())
                 .filter_map(|(k, s)| temp_let(s).map(|(n, init)| (n, (k, init))))
@@ -1164,16 +1281,17 @@ impl Order<'_, '_> {
             }
             let mut w = Walk {
                 temps: &temps,
+                lengths,
                 met: vec![false; run.len()],
                 left: run.len(),
                 nodes: Vec::new(),
                 log: Vec::new(),
                 readers: Touched::default(),
                 writers: Touched::default(),
-                stoppers: Vec::new(),
-                changers: Vec::new(),
-                runners: Vec::new(),
-                leavers: Vec::new(),
+                stoppers: VecDeque::new(),
+                changers: VecDeque::new(),
+                runners: VecDeque::new(),
+                leavers: VecDeque::new(),
                 steps: Vec::new(),
             };
             if !run.is_empty() {
@@ -1245,7 +1363,34 @@ impl Order<'_, '_> {
         ) {
             match n {
                 ChildMut::Expr(e) => order.replace(e, binds, late),
-                ChildMut::Block(b) => ChildMut::Block(b).children(|c| go(order, c, binds, late)),
+                ChildMut::Block(b) => {
+                    // An operand lowering bound in the block is bound ahead as it is: were it
+                    // moved back in, an exit would drop it before what was made after it.
+                    let bound = |s: &Stmt| match s {
+                        Stmt::Let { name, init, .. } if is_operand(name) => {
+                            binds.contains_key(&init.id).then_some(init.id)
+                        }
+                        _ => None,
+                    };
+                    let mut ahead = Vec::new();
+                    if b.stmts.iter().any(|s| bound(s).is_some()) {
+                        for s in std::mem::take(&mut b.stmts) {
+                            match bound(&s) {
+                                Some(id) => ahead.push((id, s)),
+                                None => b.stmts.push(s),
+                            }
+                        }
+                    }
+                    for (id, mut s) in ahead {
+                        let (Stmt::Let { init, .. } | Stmt::Expr(init)) = &mut s;
+                        ChildMut::Expr(init).children(|c| go(order, c, binds, late));
+                        if late.contains(&id) {
+                            order.view_first(init);
+                        }
+                        binds.insert(id, Some(s));
+                    }
+                    ChildMut::Block(b).children(|c| go(order, c, binds, late));
+                }
             }
         }
         ChildMut::Expr(e).children(|c| go(self, c, binds, late));
@@ -1421,6 +1566,24 @@ fn open_range(e: &Expr) -> Option<(&Expr, &Expr, &Expr)> {
         return None;
     };
     (len.span == e.span && low.span != e.span).then_some((view, low, len))
+}
+
+/// Whether a variable under `n` has one of `names`.
+fn names_any(n: Child<'_>, names: &[&str]) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    if let Child::Expr(Expr {
+        kind: ExprKind::Var(x),
+        ..
+    }) = n
+        && names.contains(&x.as_str())
+    {
+        return true;
+    }
+    let mut found = false;
+    n.children(|c| found = found || names_any(c, names));
+    found
 }
 
 /// The names of the temporaries `stmts` and `e` use.

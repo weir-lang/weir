@@ -63,6 +63,17 @@ pub enum Mode {
     Mut,
 }
 
+/// What a captured local's type is to a closure body that uses a value of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Taken {
+    /// `copy`: read.
+    Copied,
+    /// An `&mut`: lent on, `&mut *x`, as at a call outside a closure.
+    Reborrowed,
+    /// Any other: moved.
+    Moved,
+}
+
 /// What a closure body does with one captured local.
 #[derive(Clone, Debug, Default)]
 pub struct Use {
@@ -71,13 +82,11 @@ pub struct Use {
     pub moved: Option<Span>,
 }
 
-/// A closure body's uses of its captures (by placeholder, in first-use order) and of the
-/// enclosing method's `self`.
+/// A closure body's uses of its captures, by placeholder, in first-use order.
 #[derive(Default)]
 pub struct Uses {
     pub order: Vec<String>,
     pub of: HashMap<String, Use>,
-    pub selfs: Vec<Span>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,16 +96,16 @@ enum At {
     Write,
 }
 
-/// The uses in `body` of the locals `captured` names; `is_copy` says whether an expression's
-/// value is `copy`, so a by-value use of it moves nothing.
+/// The uses in `body` of the locals `captured` names; `taken` says what a by-value use of an
+/// expression does to the place it is.
 pub fn uses(
     body: &Block,
     captured: &dyn Fn(&str) -> bool,
-    is_copy: &dyn Fn(ExprId) -> bool,
+    taken: &dyn Fn(ExprId) -> Taken,
 ) -> Uses {
     let mut w = UseWalk {
         captured,
-        is_copy,
+        taken,
         out: Uses::default(),
     };
     w.block(body);
@@ -105,7 +114,7 @@ pub fn uses(
 
 struct UseWalk<'a> {
     captured: &'a dyn Fn(&str) -> bool,
-    is_copy: &'a dyn Fn(ExprId) -> bool,
+    taken: &'a dyn Fn(ExprId) -> Taken,
     out: Uses,
 }
 
@@ -140,9 +149,21 @@ impl UseWalk<'_> {
     }
 
     fn expr(&mut self, e: &Expr, at: At) {
-        let moves = at == At::Value && !(self.is_copy)(e.id);
+        let (at, moves) = match (at, &e.kind) {
+            (
+                At::Value,
+                ExprKind::Var(_)
+                | ExprKind::Field(..)
+                | ExprKind::ReflectField(..)
+                | ExprKind::Deref(..),
+            ) => match (self.taken)(e.id) {
+                Taken::Copied => (at, false),
+                Taken::Reborrowed => (At::Write, false),
+                Taken::Moved => (at, true),
+            },
+            _ => (at, false),
+        };
         match &e.kind {
-            ExprKind::Var(x) if x == SELF_PARAM => self.out.selfs.push(e.span),
             ExprKind::Var(x) if (self.captured)(x) => {
                 let span = e.span;
                 let u = self.entry(x);
@@ -264,7 +285,8 @@ impl Closure {
         Ty::Named(name.into(), homed.then(|| AMBIENT.into()), args.collect())
     }
 
-    /// The struct's declaration: `forget copy` unless a capture is `&mut` (R-Kinds).
+    /// The struct's declaration: `forget copy` unless a capture is `&mut` (R-Kinds). Its type
+    /// parameters are the impl's without their trait bounds, which only the body uses.
     pub fn struct_decl(
         name: &str,
         tparams: &[TypeParam],
@@ -296,14 +318,27 @@ impl Closure {
             on_abort: None,
             drop: None,
             span,
-            tparams: tparams.to_vec(),
+            tparams: (tparams.iter().cloned())
+                .map(|mut tp| {
+                    tp.bound.canon.clear();
+                    if !tp.bound.writes_type_bounds() {
+                        tp.bound.span = None;
+                    }
+                    tp
+                })
+                .collect(),
         }
     }
 }
 
-/// The struct's type parameters: the enclosing item's that the captures and the trait's
-/// arguments name, with their kind bounds (a trait bound is a capability the body cannot use).
-pub fn struct_tparams(enclosing: &[TypeParam], named: &[String]) -> Vec<TypeParam> {
+/// The impl's type parameters: the enclosing item's that the captures and the trait's arguments
+/// name, with their kind bounds and, for one of `called`, whose impls the body calls, the traits
+/// with a row it is bounded by (any other trait bound is a capability the body cannot use).
+pub fn impl_tparams(
+    enclosing: &[TypeParam],
+    named: &[String],
+    called: &[String],
+) -> Vec<TypeParam> {
     (TypeParam::types(enclosing))
         .filter(|tp| named.contains(&tp.name))
         .map(|tp| {
@@ -314,6 +349,12 @@ pub fn struct_tparams(enclosing: &[TypeParam], named: &[String]) -> Vec<TypePara
                 copy: b.copy,
                 portable: b.portable,
                 fix: b.fix,
+                owned: b.owned,
+                canon: if called.contains(&tp.name) {
+                    b.canon.clone()
+                } else {
+                    Vec::new()
+                },
                 ..TypeBoundDecl::default()
             };
             if bound.writes_type_bounds() {

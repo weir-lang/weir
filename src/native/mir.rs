@@ -723,6 +723,9 @@ pub enum Operand {
     /// The address of a read-only global holding these bytes, one per distinct contents (a
     /// `b"…"` literal's view, decision 4298).
     Bytes(Vec<u8>),
+    /// The address of the read-only global holding a borrowed constant (`&C`), one per distinct
+    /// contents.
+    Static(ConstData),
     /// The address of `place` for the length of one runtime call, which keeps no copy of it; an
     /// address that outlives the statement is `Rvalue::AddrOf`, so the frame pass sees it.
     Addr(Place),
@@ -747,6 +750,7 @@ impl Operand {
             | Operand::FnAddr(_)
             | Operand::RtAddr(_)
             | Operand::Bytes(_)
+            | Operand::Static(_)
             | Operand::Addr(_) => MirTy::Ptr,
             Operand::Place(p) => p.ty,
         }

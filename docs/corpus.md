@@ -6985,6 +6985,8 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **A-struct-recursive-box** ✅ A recursive field in a `Box` has a finite size
 
+**R-variant-dup-field** ❌ W-Name
+
 #### L.13 Diagnostic locations (Final)
 
 Each case puts the offending construct on a different line from the item or block that encloses it, so the annotated line pins the primary span (decision 98).
@@ -13497,6 +13499,28 @@ A `const`'s initialiser is checked as a body under the compile-time root (`Alloc
 
 **A-const-array-str** ✅ W-Const: `const` arrays of `Str` (decision 8930)
 
+**R-const-borrow-copy-escapes** ❌ R-Escape: a by-value use of a `const` is a copy of its own, so a borrow of the local or temporary holding it ends with it, and so does one of a literal that names a local (W-Const clause 7, decision 16000)
+
+**A-const-borrow-held-field** ✅ W-Const clause 7: `&h.a.n`, a field reached through a static's borrow a struct holds, has no origins, so it leaves the function `h` is a local of (decision 16000)
+
+**R-const-borrow-held-field-local** ❌ R-Escape: beside A-const-borrow-held-field, `&h.a.n` where `h.a` borrows a local ends with that local, and so does a field of the struct itself, which holds statics only (W-Const clause 7, decision 16000)
+
+**A-const-borrow-held-reborrow** ✅ W-Const clause 7: a reborrow `&*h.a` of a static's borrow a struct holds has no origins, so the struct is written while the reborrow lives (decision 16000)
+
+**R-const-borrow-held-reborrow-local** ❌ R-Loan: beside A-const-borrow-held-reborrow, a reborrow `&*h.a` where `h.a` borrows a local holds that local's loan, which a write of the local ends (W-Const clause 7, decision 16000)
+
+**A-const-borrow-literal** ✅ W-Const clause 7: a borrow of a constant written in place, a literal, a negative one, an array, a struct or a variant of constants, is a static's, at the type the checker gives each literal (decision 16000)
+
+**R-const-borrow-mut** ❌ W-Type: a static is never written: no `&mut` of a constant, and no write through its `&` (W-Const clause 7, decision 16000)
+
+**R-const-borrow-not-frozen** ❌ W-Type: a constant of a type that is not frozen has no static: a struct with drop glue, whose glue would never run, a `linear` one, never consumed, and a variant of a type that may own (W-Const clause 7, decision 16000)
+
+**A-const-borrow-part** ✅ W-Const clause 7: a borrow, view or element range taken through a static's borrow has no origins either, so a closure handed on returns one and handler state holds one (decision 16000)
+
+**A-const-borrow-static** ✅ W-Const clause 7: `&C` of a `const` borrows the one copy the program keeps, so it leaves a function, a `match` arm, a loop and a block, and is stored where a `'static` borrow would be (decision 16000)
+
+**A-const-borrow-strands** ✅ W-Const clause 7: every thread's `&C` reads one static, which no thread owns, of an `affine` type too, and no two of them race (decision 16000)
+
 **A-const-bytes-contents** ✅ W-Const: a `Array[4] u8` `const` with written contents
 
 **A-const-bytes-len** ✅ R-Bytes, W-Const: `Array[N] u8` sized by a `usize` `const`
@@ -13570,6 +13594,10 @@ A `const`'s initialiser is checked as a body under the compile-time root (`Alloc
 **A-const-size-of** ✅ W-Const, R-Array: `size_of<T>()` and `align_of<T>()` are safe `usize`s of `T`'s layout (`Index::layout`, native code's); a `const` reading them has its value at check time, so it is an array length and a fact term (decision 9610)
 
 **R-const-size-of-facts** ❌ R-EntryFact: a `size_of` read through a `const` is its number, so an index at it is out of range; one read in a body is a `usize` with no fact, so an index at it is unproved (decision 9610)
+
+**R-const-static-array-written** ❌ W-Type: an element of a static array is not replaced through a borrow of the array (W-Const clause 7, decision 16000)
+
+**R-const-static-written** ❌ W-Type: no code writes a static, through an `&mut` made of its `&` either, nor through one of a view's element (W-Const clause 7, decision 16000)
 
 **A-const-str** ✅ W-Const: a `Str` `const`
 
@@ -14085,6 +14113,8 @@ A trait effect's `canon` table names the one handler serving it at a type, and `
 
 **R-variant-match-other-type** ❌ W-FieldLoop
 
+**A-variant-named-payload** ✅ W-FieldLoop: a payload field that is declared with a name is reflected by it, and is otherwise positional
+
 **A-variant-names-payload** ✅ W-FieldLoop: variant names and indices, and an enum payload field's name is its position
 
 **A-variant-struct-one-variant** ✅ W-FieldLoop: a struct reflects as one variant named as the struct
@@ -14449,6 +14479,8 @@ Bit counts, byte swaps and rotations of fixed-width integers, scalar and lane-wi
 
 **A-array-elements** ✅ R-Array: an array literal and each element built-in in both forms: `array_get`, `array_replace`, `array_ref` and `array_mut` with `[p]` check the index, and without it are proved by `i < a.len`, `a.len` the constant 4 (decision 4350)
 
+**A-array-empty** ✅ R-Array: `array_empty<T>()` is the `Array[0] T` of any `T`, a box, a `linear` struct, an atomic and a type parameter of any kind included, and its borrow is a static's (W-Const clause 7, decision 16001)
+
 **A-array-field-box** ✅ R-Array: an array is a struct field by value, laid out as `n * size(T)` at `align(T)`, and its elements are reached through the field, also behind a `Box` (decision 4350)
 
 **A-array-field-range-live** ✅ R-Loan: a range of an array field's view is read while its struct lives, and a write to another field does not end its loan; the control of decision 10050's field path
@@ -14512,6 +14544,8 @@ Bit counts, byte swaps and rotations of fixed-width integers, scalar and lane-wi
 **A-bytes-read-after-destroy-raw-elem** ✅ value 3: `destroy_raw` of a byte array's first element, through the pointer `slice_ptr` took from its view, leaves the others readable by the byte built-ins
 
 **R-droprow-held-glue-homed** ❌ R-DropRow: destroying a homed holder `S[heap]` runs the glue of its field `Calm`, which takes `Panic`, and none is in scope (R-DropRow clause 9)
+
+**A-moved-holder-refilled** ✅ W-Move: a value moved out of a variable is its new binding's, and a borrow of one bound again is a copy, whatever the variable takes afterwards: `let of = e; of = t` leaves `e` on what it borrowed; `let y = x; x = mk(…)` keeps both, straight, in a branch, in a `with`, in a loop, and for an enum refilled with another variant, each value read and released once
 
 **A-ref-array-op-assign-replace** ✅ W-Type: surface `a[i] op= x` on an array a `Ref` or `Rc` reaches is a read `array_get` and a store `array_replace`, which make no `&mut` into the handle's storage (W-Type clause 20), so it writes the array in place (decision 7730)
 

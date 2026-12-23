@@ -1,0 +1,71 @@
+// A closure's captures stand in the order its body first names them, a temporary's before the
+// expression it is bound for (docs/surface.md §5): a `copy` local, a borrowed one, one written, an
+// `&mut` lent on, a callback of the function around and `self`, each before and after the others.
+use std::buf::{Buf};
+
+fn app<G: Fn(Int) -> Int>(g: G) -> Int with G::E {
+    g(1) +% g(2)
+}
+
+fn size(b: &Buf<Int>) -> Int {
+    if b.len() == 0 { 0 } else { 10 }
+}
+
+fn grow(b: &mut Buf<Int>, n: Int) with Alloc {
+    b.push(n)
+}
+
+struct Row {
+    k: Int,
+}
+
+impl Row {
+    fn copied_last(&self, n: Int) -> Int with Alloc {
+        app(|x| (x +% self.k) +% *Box::new(n))
+    }
+
+    fn all<F: Fn(Int) -> Int + owned>(&mut self, f: F, out: &mut Buf<Int>, n: Int) -> Int with
+        F::E,
+        Alloc,
+        Free,
+    {
+        let held: Buf<Int> = Buf::new();
+        held.push(3);
+        let t = 0;
+        let a = app(|x| {
+            t +%= n;
+            let y = f(x) +% size(&held);
+            grow(out, y);
+            self.k +%= 1;
+            t
+        });
+        let b = app(|x| {
+            let s = size(&held) +% self.k;
+            let y = f(x);
+            grow(out, y);
+            t +%= s;
+            t +% n
+        });
+        a +% b +% t
+    }
+}
+
+fn after_call<F: Fn(Int) -> Int>(f: F, n: Int, k: Int) -> Int with F::E, Alloc {
+    app(|x| f(x) +% *Box::new(n) +% k)
+}
+
+fn main() -> Int with Alloc, Free {
+    let r = Row { k: 5 };
+    let out: Buf<Int> = Buf::new();
+    let m = 1;
+    let a = r.all(|x| x +% m, &mut out, 2);
+    let b = after_call(
+        |x| {
+            m +%= 1;
+            x +% m
+        },
+        6,
+        7,
+    );
+    a +% 100 *% size(&out) +% r.copied_last(4) +% b +% m
+}

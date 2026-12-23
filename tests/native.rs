@@ -1825,6 +1825,43 @@ fn main() -> Int { sum(11usize) +% wrap<usize, Int>(name_len(2usize)) }
     }
 }
 
+/// W-Const clause 7 (decision 16000): every borrow of one `const`, by any function, is the address
+/// of one read-only global, and unoptimised code copies the table nowhere; an array literal of
+/// constants has a global of its own.
+#[test]
+fn const_borrow_is_one_global_without_a_copy() {
+    let src = r#"
+const TABLE: Array[4] Int = [31, 41, 59, 26];
+fn whole() -> &Slice Int { array_view(&TABLE) }
+fn one(i: usize) -> &Int requires i < 4 { array_ref(&TABLE, i) }
+fn written() -> &Array[2] Int { &[77, 78] }
+fn main() -> Int {
+    let w = whole();
+    let o = one(1usize);
+    let l = written();
+    wrap<usize, Int>(w.len) +% *o +% array_get(l, 0usize)
+}
+"#;
+    in_slice("const-borrow", src);
+    let ir = emit_ir(src);
+    let globals = |byte: &str| {
+        (ir.lines())
+            .filter(|l| l.starts_with("@.data.") && l.contains(" constant ") && l.contains(byte))
+            .count()
+    };
+    assert_eq!((globals("\\1F\\00"), globals("M\\00")), (1, 1), "{ir}");
+    for f in ["whole", "one", "written"] {
+        let body = (ir.split("\ndefine "))
+            .find(|d| (d.lines().next()).is_some_and(|h| h.contains(&format!("@w.fn_{f}."))))
+            .unwrap_or_else(|| panic!("no `{f}` in:\n{ir}"));
+        let body = &body[..body.find("\n}").expect("the function ends")];
+        assert!(
+            body.contains("@.data.") && !body.contains("memcpy") && !body.contains("[32 x i8]"),
+            "`{f}` copies its table:\n{body}"
+        );
+    }
+}
+
 /// A `&Slice u8` `const` is a static view of a read-only byte string (`frozen_value`'s view arm,
 /// decision 8931), alone and as a struct field. Before this test only
 /// `corpus_accept_differential` (A-const-bytes-view) built one natively, so the mutation pass's

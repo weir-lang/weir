@@ -250,6 +250,12 @@ impl Scope {
         }
     }
 
+    /// The item `file` declares or imports as `name`.
+    pub fn item_named(&self, file: FileId, name: &str) -> Option<&ItemEntry> {
+        let m = self.modules.get(&file)?;
+        (m.items.get(name)).or_else(|| m.imported_items.get(name))
+    }
+
     /// The scope of `file`'s module.
     pub fn module(&self, file: FileId) -> Option<&ModuleInfo> {
         self.modules.get(&file)
@@ -411,9 +417,13 @@ impl Scope {
     /// The Core W name of item `surface_name` of `file`: suffixed by its module path, except the
     /// entry's `main`, the program's root (surface.md §11). A root-module item named as a
     /// built-in takes `__0`, which no module path spells: Core W reads a call of a built-in's
-    /// name as the built-in whatever binds it, and the item shadows it in its module (§7).
+    /// name as the built-in whatever binds it, and the item shadows it in its module (§7). So
+    /// does one named by a type word of Core W's alone (`Slice`).
     pub fn mangle(&self, file: FileId, surface_name: &str) -> String {
-        let builtin = || crate::syntax::Builtin::from_name(surface_name).is_some();
+        let builtin = || {
+            crate::syntax::Builtin::from_name(surface_name).is_some()
+                || super::core_type_word(surface_name)
+        };
         match self.modules.get(&file) {
             Some(_) if file == FileId::ENTRY && surface_name == "main" => "main".to_string(),
             Some(m) if m.suffix.is_empty() && builtin() => format!("{surface_name}__0"),

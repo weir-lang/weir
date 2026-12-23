@@ -1001,7 +1001,8 @@ pub fn lower_ty(env: &mut Env, ty: &ast::Ty, sc: TyScope<'_>) -> Ty {
             if path.len() == 1
                 && path[0].name == "Bytes"
                 && args.is_empty()
-                && region.is_none() =>
+                && region.is_none()
+                && env.scope.item_named(ty.span.file, "Bytes").is_none() =>
         {
             env.err(
                 SRule::Name,
@@ -1011,7 +1012,10 @@ pub fn lower_ty(env: &mut Env, ty: &ast::Ty, sc: TyScope<'_>) -> Ty {
             Ty::Error
         }
         ast::TyKind::Named { path, args, .. }
-            if path.len() == 1 && path[0].name == "Slice" && !args.is_empty() =>
+            if path.len() == 1
+                && path[0].name == "Slice"
+                && !args.is_empty()
+                && env.scope.item_named(ty.span.file, "Slice").is_none() =>
         {
             env.err(
                 SRule::Name,

@@ -10,7 +10,7 @@ use std::map::{HashMap};
 use std::slice::{sort, sort_by};
 use elab::cx::{Cx};
 use elab::name::{Name};
-use elab::pattern::{ANY, Alt, Binder, Bound, Case, IntCase, IntTest, Ints, Length, Match, OccId};
+use elab::pattern::{ANY, Alt, Binder, Bound, Case, IntCase, IntTest, Length, Match, OccId};
 use elab::pattern::{Pat, ResolvedId, ROOT, SlicePat, SliceTest, Slot, Step, Tree, TreeId};
 use elab::types::{DataId};
 use elab::wide::{LEAST, MOST, Wide, bounds};
@@ -203,9 +203,10 @@ fn alike(m: &Match, p: Pat, q: Pat) -> Bool with Panic {
                 && equal(m, s.suffix, t.suffix)
         },
         // One literal at two types has two sets of values beside it.
-        (Pat::Ints(i), Pat::Ints(j)) => {
-            i.chars == j.chars && i.lo == j.lo && i.hi == j.hi && i.dom == j.dom
-        },
+        (Pat::Ints { chars, lo, hi, dom, .. }, Pat::Ints { chars: c, lo: l, hi: h, dom: d, .. }) => chars == c
+            && lo == l
+            && hi == h
+            && dom == d,
         (Pat::Bool(a), Pat::Bool(b)) => a == b,
         (Pat::Str(a, s), Pat::Str(b, t)) => a == b && s == t,
         _ => false,
@@ -229,7 +230,7 @@ fn nodes(m: &Match, p: ResolvedId) -> usize with Panic {
             for &q in rows(&m.lists, s.prefix) { n += nodes(m, q) };
             for &q in rows(&m.lists, s.suffix) { n += nodes(m, q) }
         },
-        Pat::Any | Pat::Bind(_) | Pat::Ints(_) | Pat::Bool(_) | Pat::Str(_, _) => (),
+        Pat::Any | Pat::Bind(_) | Pat::Ints { .. } | Pat::Bool(_) | Pat::Str(_, _) => (),
     };
     n
 }
@@ -430,7 +431,7 @@ fn test(cx: &Cx, w: &mut Work, occs: &[OccId], rs: &[Row], c: usize, p: Pat) -> 
             let then = split(cx, w, &occs.0, &rs);
             w.m.add_tree(Tree::Array(occs.1, ps.len, then))
         },
-        Pat::Ints(i) => ints(cx, w, occs, rs, c, i.chars),
+        Pat::Ints { chars, .. } => ints(cx, w, occs, rs, c, chars),
         Pat::Bool(_) => bools(cx, w, occs, rs, c),
         Pat::Str(bytes, _) => {
             // Byte strings among slice patterns are slices of their bytes.
@@ -488,7 +489,7 @@ fn tests_only(m: &Match, p: Pat) -> Bool with Panic {
             for &q in rows(&m.lists, ps) { if !tests_only(m, m.pat(q)) { return false } };
             true
         },
-        Pat::Any | Pat::Ints(_) | Pat::Bool(_) | Pat::Str(_, _) => true,
+        Pat::Any | Pat::Ints { .. } | Pat::Bool(_) | Pat::Str(_, _) => true,
     }
 }
 
@@ -849,10 +850,10 @@ fn ints(cx: &Cx, w: &mut Work, occs: &[OccId], rs: &[Row], c: usize, chars: Bool
     let dom: Option<(Wide, Wide)> = None;
     let cuts: Buf<Wide> = Buf::new();
     for &r in rs {
-        let Pat::Ints(i) = w.cell(r, c) else { continue };
-        if dom.is_none() { dom = i.dom };
-        cuts.push(i.lo);
-        cuts.push(i.hi.next())
+        let Pat::Ints { lo, hi, dom: own, .. } = w.cell(r, c) else { continue };
+        if dom.is_none() { dom = own };
+        cuts.push(lo);
+        cuts.push(hi.next())
     };
     // A type not known yet has values that no literal is.
     let (least, most) = dom ?? (LEAST, MOST);
@@ -868,9 +869,9 @@ fn ints(cx: &Cx, w: &mut Work, occs: &[OccId], rs: &[Row], c: usize, chars: Bool
     // The rows that take the values from each cut to the next, in their order.
     let takes: Buf<(usize, usize)> = Buf::new();
     for &r in rs, i in 0.. {
-        let (from, to) = if let Pat::Ints(x) = w.cell(r, c) {
-            let end = x.hi.next();
-            (cuts.partition_point(|k| *k < x.lo), cuts.partition_point(|k| *k < end))
+        let (from, to) = if let Pat::Ints { lo, hi, .. } = w.cell(r, c) {
+            let end = hi.next();
+            (cuts.partition_point(|k| *k < lo), cuts.partition_point(|k| *k < end))
         } else {
             (0, cuts.len() - 1)
         };
@@ -894,7 +895,7 @@ fn ints(cx: &Cx, w: &mut Work, occs: &[OccId], rs: &[Row], c: usize, chars: Bool
         for &(_, i) in &takes[from..next] {
             let r = rs[i];
             if first.is_none() {
-                if let Pat::Ints(x) = w.cell(r, c) { first = Some((i, x.suffix)) }
+                if let Pat::Ints { suffix, .. } = w.cell(r, c) { first = Some((i, suffix)) }
             };
             srs.push(w.replace(r, c, &[ANY; 0], at))
         };
@@ -947,7 +948,7 @@ fn leaves(n: usize) -> usize with Panic {
 fn byte(w: &mut Work, b: u8) -> ResolvedId with Alloc, Panic {
     let v = Wide::of(false, u64::from(b));
     let dom = Some(bounds(Some(IntTy::U8)));
-    w.m.add_pat(Pat::Ints(Ints { chars: false, lo: v, hi: v, suffix: None, dom }))
+    w.m.add_pat(Pat::Ints { chars: false, lo: v, hi: v, suffix: None, dom })
 }
 
 // The cell of a slice's column as a slice pattern, `None` where it takes every one.

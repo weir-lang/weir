@@ -37,8 +37,8 @@ pub struct ReflVariant {
     pub fields: Vec<ReflField>,
 }
 
-/// One field of a reflected variant: a struct field by name, a payload field by position
-/// (its name is its index in decimal).
+/// One field of a reflected variant: a struct field by name, a payload field by position,
+/// whose name is the one it declares, else its index in decimal.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReflField {
     pub name: String,
@@ -608,7 +608,7 @@ impl<'p> Index<'p> {
                 index,
                 fields: (v.fields.iter().enumerate())
                     .map(|(i, (t, _))| ReflField {
-                        name: i.to_string(),
+                        name: v.field_name(i),
                         index: i,
                         ty: at(&e.tparams, t),
                     })

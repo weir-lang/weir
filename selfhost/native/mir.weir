@@ -208,21 +208,6 @@ pub enum Rmw: forget copy {
     MinU,
 }
 
-// An atomic compare and exchange: `ok` is whether the cell held `old` and now holds `new`, `was`
-// what it held.
-pub struct Trade: forget copy {
-    pub was: Reg,
-    pub ok: Reg,
-    pub rep: Rep,
-    pub cell: Val,
-    pub old: Val,
-    pub new: Val,
-    pub order: Ordering,
-    pub failed: Ordering,
-    // Whether it may fail though the cell held `old`.
-    pub weak: Bool,
-}
-
 // The runtime's functions the slice calls: `Rt::sig` says how, and `emit` declares each one named.
 pub enum Rt: forget copy {
     Fatal,
@@ -403,7 +388,20 @@ pub enum Inst: forget copy {
     LoadAtomic(Reg, Rep, Val, Ordering),
     StoreAtomic(Rep, Val, Val, Ordering),
     Exchange(Reg, Rmw, Rep, Val, Val, Ordering),
-    Trade(Trade),
+    // A compare and exchange: `ok` is whether the cell held `old` and now holds `next`, `was` what
+    // it held.
+    Trade {
+        was: Reg,
+        ok: Reg,
+        rep: Rep,
+        cell: Val,
+        old: Val,
+        next: Val,
+        order: Ordering,
+        failed: Ordering,
+        // Whether it may fail though the cell held `old`.
+        weak: Bool,
+    },
     // The second is whether for the compiler alone.
     Fence(Ordering, Bool),
     // The address, and whether it is to be written.
@@ -811,10 +809,10 @@ pub fn each_use<F: Fn(Val, Rep)>(m: &Mir, of: Fun, i: Inst, f: F) with F::E, Pan
             f(v, r);
             f(p, Rep::Ptr)
         },
-        Inst::Trade(t) => {
-            f(t.cell, Rep::Ptr);
-            f(t.old, t.rep);
-            f(t.new, t.rep)
+        Inst::Trade { rep, cell, old, next, .. } => {
+            f(cell, Rep::Ptr);
+            f(old, rep);
+            f(next, rep)
         },
         Inst::Fence(_, _) => (),
         MulAdd(_, r, a, b, c) => {
@@ -863,9 +861,9 @@ pub fn each_def<F: Fn(Reg, Rep)>(m: &Mir, i: Inst, f: F) with F::E, Panic {
         Load(d, r, _, _) | Inst::Bin(d, _, r, _, _) | MulAdd(d, r, _, _, _) => f(d, r),
         Inst::Select(d, r, _, _, _) | Inst::Cast(d, _, _, r, _) => f(d, r),
         LoadAtomic(d, r, _, _) | Exchange(d, _, r, _, _, _) => f(d, r),
-        Inst::Trade(t) => {
-            f(t.was, t.rep);
-            f(t.ok, I1)
+        Inst::Trade { was, ok, rep, .. } => {
+            f(was, rep);
+            f(ok, I1)
         },
         StoreAtomic(_, _, _, _) | Inst::Fence(_, _) | Prefetch(_, _) => (),
         Offset(d, _, _, _) | Within(d, _, _, _) | First(d, _) => f(d, Rep::Ptr),

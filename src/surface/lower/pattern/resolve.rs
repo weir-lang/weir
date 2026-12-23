@@ -2,13 +2,14 @@
 //! its paths to the variants, structs and constants `env` declares, its literals checked against
 //! the scrutinee's type, and its binders checked; and the enums the resolved patterns name.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::super::super::SRule;
 use super::super::super::read::ast::{self, Ident};
-use super::super::env::{Env, first_index, subst_for};
+use super::super::env::{Env, subst_for};
 use super::super::ity::{ITy, subst_ty_to_ity};
+use super::constant::{const_at, const_pat};
 use super::{Enums, IntDom, MAX_SEGMENTS, MAX_SIDE, Pat, PatError, SliceStep};
 use crate::surface::nav::Target;
 use crate::syntax::{IntTy, Len, Span, encode_char};
@@ -43,8 +44,8 @@ pub(in crate::surface::lower) fn resolve(
 }
 
 /// Whether `p` writes a variant `V` or `E::V` that no name in scope resolves, a bare `V` that
-/// several enums declare, an integer pattern, whose coverage the type's values bound, or an
-/// array pattern, which is a slice's at a view, so the scrutinee's type may (`resolve`).
+/// several enums declare, a `const`, an integer pattern, whose coverage the type's values bound,
+/// or an array pattern, which is a slice's at a view, so the scrutinee's type may (`resolve`).
 pub(in crate::surface::lower) fn needs_type(env: &Env, p: &ast::Pattern) -> bool {
     match p {
         ast::Pattern::Variant { path, args, .. } => {
@@ -52,13 +53,23 @@ pub(in crate::surface::lower) fn needs_type(env: &Env, p: &ast::Pattern) -> bool
                 || matches!(path.as_slice(), [v] if env.decls.several_variants(&v.name))
                 || args.iter().flatten().any(|a| needs_type(env, a))
         }
-        ast::Pattern::Struct { fields, .. } => fields.iter().any(|(_, a)| needs_type(env, a)),
+        ast::Pattern::Struct { path, fields, .. } => {
+            let variant = match path.as_slice() {
+                [v] => {
+                    env.decls.names_variant(&v.name)
+                        && (!env.peek_variant_path(path) || env.decls.several_variants(&v.name))
+                }
+                _ => !env.peek_variant_path(path),
+            };
+            variant || fields.iter().any(|(_, a)| needs_type(env, a))
+        }
         // `()` checks it stands at `()` (decision 9440).
         ast::Pattern::Tuple(parts, _) if parts.is_empty() => true,
         ast::Pattern::Tuple(parts, _) => parts.iter().any(|a| needs_type(env, a)),
         ast::Pattern::Array(..) | ast::Pattern::Reflect { binder: None, .. } => true,
         ast::Pattern::Or(alts, _) => alts.iter().any(|a| needs_type(env, a)),
         ast::Pattern::At(_, p, _) => needs_type(env, p),
+        ast::Pattern::Binder(id) => env.const_named(id.span.file, &id.name).is_some(),
         // `&p` checks it stands at a borrow.
         ast::Pattern::Int(..) | ast::Pattern::Range { .. } | ast::Pattern::Ref(..) => true,
         _ => false,
@@ -67,7 +78,7 @@ pub(in crate::surface::lower) fn needs_type(env: &Env, p: &ast::Pattern) -> bool
 
 /// An integer literal pattern's interval at `ty` (its suffix's, when it has one): `S-Type`
 /// when the type is known and `v` lies outside it.
-fn int_pat(
+pub(super) fn int_pat(
     (lo, hi): (i128, i128),
     suf: Option<IntTy>,
     span: Span,
@@ -176,7 +187,13 @@ fn resolve_inner(
 ) -> Pat {
     match p {
         ast::Pattern::Wildcard(_) => Pat::Any(None),
-        ast::Pattern::Binder(id) => Pat::Any(Some(id.clone())),
+        ast::Pattern::Binder(id) => {
+            let path = std::slice::from_ref(id);
+            match const_at(env, path, self_head) {
+                Some(core) => const_pat(env, &core, path, id.span, ty, errors),
+                None => Pat::Any(Some(id.clone())),
+            }
+        }
         ast::Pattern::Int(v, suf, span) => int_pat((*v, *v), *suf, *span, ty, errors),
         ast::Pattern::Range {
             lo,
@@ -293,6 +310,10 @@ fn resolve_inner(
         ast::Pattern::Variant { path, args, span } => {
             let written = written(path);
             let reported = env.report.mark();
+            let konst = match args {
+                None => const_at(env, path, self_head),
+                Some(_) => None,
+            };
             // `Self::V` is a variant of the enum `Self` names, as `E::V` written out is.
             let self_variant = match (path.as_slice(), self_head) {
                 ([s, v], Some(head)) if s.name == "Self" => env.type_variant(head, v),
@@ -303,6 +324,17 @@ fn resolve_inner(
                 ([_], Some(t)) => env.variant_of_type(path, matched(t)),
                 _ => None,
             };
+            if let Some(core) = konst {
+                let Some((en, _)) = self_variant.or(bare) else {
+                    return const_pat(env, &core, path, *span, ty, errors);
+                };
+                let en = env.scope.declared_name(&en);
+                let msg = format!(
+                    "`{written}` is both a `const` in scope and a variant of `{en}`, the type matched: write the variant `{en}::{written}`, or test the `const` in a guard, `x if x == {written}`"
+                );
+                errors.push((SRule::Name, *span, msg));
+                return Pat::Any(None);
+            }
             let resolved = (self_variant.or(bare))
                 .or_else(|| env.resolve_variant_path(path))
                 .or_else(|| {
@@ -331,27 +363,22 @@ fn resolve_inner(
                 }
                 return Pat::Any(None);
             };
-            let decl = &(env.decls.enum_decl(&en).expect("declared"));
-            let fields: Vec<_> = (env
-                .decls
-                .variant_index(&en, &variant)
-                .map(|i| &decl.variants[i]))
-            .map_or(&[][..], |v| &v.fields[..])
-            .iter()
-            .map(|(t, _)| t)
-            .collect();
-            let arity = fields.len();
-            // Each field's type at the scrutinee's instance, for the variants inside.
-            let field_tys: Vec<ITy> = match ty.map(matched) {
-                Some(ITy::Named(n, _, targs)) if *n == en => {
-                    let sub = subst_for(&decl.tparams, targs);
-                    (fields.iter()).map(|t| subst_ty_to_ity(t, &sub)).collect()
-                }
-                _ => Vec::new(),
-            };
+            let (names, field_tys) = payload_of(env, &en, &variant, ty);
+            let arity = field_tys.len();
             let args: Vec<Rc<Pat>> = (args.iter().flatten().enumerate())
-                .map(|(i, a)| Rc::new(resolve_inner(env, a, self_head, field_tys.get(i), errors)))
+                .map(|(i, a)| {
+                    let ty = field_tys.get(i).and_then(Option::as_ref);
+                    Rc::new(resolve_inner(env, a, self_head, ty, errors))
+                })
                 .collect();
+            if !names.is_empty() {
+                let msg = format!(
+                    "variant `{written}` names its fields, so its pattern does: `{written} {{ {} }}`, `..` for those it leaves out",
+                    names.join(", ")
+                );
+                errors.push((SRule::Match, *span, msg));
+                return Pat::Any(None);
+            }
             if args.len() != arity {
                 let msg = format!(
                     "variant `{written}` has {arity} field{}; the pattern gives {}",
@@ -376,97 +403,222 @@ fn resolve_inner(
         } => {
             let written = written(path);
             let reported = env.report.mark();
+            let braces = (&fields[..], *rest, *span);
             let st = match (path.as_slice(), self_head) {
                 ([one], Some(s)) if one.name == "Self" => Some(s.to_string()),
-                _ => env.resolve_item_path(path).map(|id| id.name),
+                _ => match braced(env, path, self_head, ty) {
+                    Some(Braced::Variant(en, variant)) => {
+                        let (names, tys) = payload_of(env, &en, &variant, ty);
+                        if names.is_empty() {
+                            for (_, p) in fields {
+                                resolve_inner(env, p, self_head, None, errors);
+                            }
+                            let form = match tys.len() {
+                                0 => format!("has no fields: its pattern is its name, `{written}`"),
+                                n => format!(
+                                    "has fields by position: its pattern is `{written}({})`",
+                                    vec!["_"; n].join(", ")
+                                ),
+                            };
+                            let msg = format!("variant `{written}` {form}");
+                            errors.push((SRule::Match, *span, msg));
+                            return Pat::Any(None);
+                        }
+                        let owner = ("variant", variant.as_str(), written.as_str());
+                        let fields = (names.iter().map(String::as_str)).zip(tys).collect();
+                        let args = field_pats(env, owner, fields, braces, self_head, errors);
+                        return Pat::Ctor {
+                            en,
+                            variant,
+                            span: *span,
+                            args,
+                        };
+                    }
+                    Some(Braced::Item(st)) => Some(st),
+                    None => None,
+                },
             };
             let Some(decl) = st.as_ref().and_then(|s| env.decls.struct_decl(s)).cloned() else {
                 if env.report.clean_since(reported) {
-                    errors.push((SRule::Name, *span, format!("unknown struct `{written}`")));
+                    let msg = format!(
+                        "unknown struct or variant `{written}`{}",
+                        env.variant_hint(path)
+                    );
+                    errors.push((SRule::Name, *span, msg));
                 }
                 return Pat::Any(None);
             };
             let st = st.expect("resolved");
-            let mut args: Vec<Option<Rc<Pat>>> = vec![None; decl.fields.len()];
             // Each field's type at the scrutinee's instance, for the variants inside.
             let sub = match ty.map(matched) {
                 Some(ITy::Named(n, _, targs)) if *n == st => Some(subst_for(&decl.tparams, targs)),
                 _ => None,
             };
-            let field_ix = first_index(&decl.fields, |f| &f.name);
-            for (name, p) in fields {
-                let at = field_ix.get(name.name.as_str()).copied();
-                let field_ty = sub.as_ref().and_then(|sub| {
-                    let f = &decl.fields[at?];
-                    Some(subst_ty_to_ity(&f.ty, sub))
-                });
-                let pat = Rc::new(resolve_inner(env, p, self_head, field_ty.as_ref(), errors));
-                match at {
-                    Some(i) if args[i].is_none() => {
-                        let target = Target::Field(st.clone(), name.name.clone());
-                        env.nav.record_use(name.span, target);
-                        env.check_field_vis(&st, &name.name, name.span);
-                        args[i] = Some(pat);
-                    }
-                    Some(_) => {
-                        let msg = format!("field `{}` is named twice in one pattern", name.name);
-                        errors.push((SRule::Match, name.span, msg));
-                    }
-                    None => {
-                        let msg = format!("struct `{written}` has no field `{}`", name.name);
-                        errors.push((SRule::Name, name.span, msg));
-                    }
-                }
-            }
-            // Outside its module a struct's private fields are matched only by `..` (§11).
-            let hidden = (env.scope.hidden_fields(&st, span.file))
-                .map(|v| (v.private.clone(), env.scope.module_display(v.file)));
-            let unnamed = |private: bool| -> Vec<String> {
-                (decl.fields.iter().zip(&args))
-                    .filter(|(f, a)| {
-                        a.is_none()
-                            && private == hidden.as_ref().is_some_and(|(h, _)| h.contains(&f.name))
-                    })
-                    .map(|(f, _)| format!("`{}`", f.name))
-                    .collect()
-            };
-            let (unnamed, unnamed_private) = (unnamed(false), unnamed(true));
-            let plural = |n: usize| if n == 1 { "" } else { "s" };
-            if !rest && let Some((_, module)) = hidden.filter(|_| !unnamed_private.is_empty()) {
-                let msg = format!(
-                    "pattern `{written} {{ … }}` must end with `..`: field{} {} of `{written}` \
-                     {} private to module `{module}`",
-                    plural(unnamed_private.len()),
-                    unnamed_private.join(", "),
-                    if unnamed_private.len() == 1 {
-                        "is"
-                    } else {
-                        "are"
-                    },
-                );
-                errors.push((SRule::Match, *span, msg));
-            } else if !rest && !unnamed.is_empty() {
-                let msg = format!(
-                    "pattern `{written} {{ … }}` does not name field{} {}: name {} or end the \
-                     pattern with `..`",
-                    plural(unnamed.len()),
-                    unnamed.join(", "),
-                    if unnamed.len() == 1 { "it" } else { "them" },
-                );
-                errors.push((SRule::Match, *span, msg));
-            }
-            let wild = Rc::new(Pat::Any(None));
+            let tys = (decl.fields.iter())
+                .map(|f| {
+                    let ty = sub.as_ref().map(|sub| subst_ty_to_ity(&f.ty, sub));
+                    (f.name.as_str(), ty)
+                })
+                .collect();
+            let owner = ("struct", st.as_str(), written.as_str());
+            let args = field_pats(env, owner, tys, braces, self_head, errors);
             Pat::Struct {
                 st,
                 written,
                 span: *span,
                 fields: decl.fields.iter().map(|f| f.name.clone()).collect(),
-                args: (args.into_iter())
-                    .map(|a| a.unwrap_or_else(|| wild.clone()))
-                    .collect(),
+                args,
             }
         }
     }
+}
+
+/// What the head of a braced pattern names.
+enum Braced {
+    /// `(enum, variant)`, by Core W names.
+    Variant(String, String),
+    /// Any other item, by its Core W name.
+    Item(String),
+}
+
+/// What `path { … }` names at a position of type `ty`, resolved as the head of `path(…)` is: a
+/// bare name is first the variant of the enum matched (surface.md §11). `None` where nothing
+/// is, which may be reported.
+fn braced(
+    env: &mut Env,
+    path: &[Ident],
+    self_head: Option<&str>,
+    ty: Option<&ITy>,
+) -> Option<Braced> {
+    let of_type = |env: &mut Env| env.variant_of_type(path, matched(ty?));
+    let known = match (path, self_head) {
+        ([s, v], Some(head)) if s.name == "Self" => env.type_variant(head, v),
+        ([_], _) => of_type(env),
+        _ => None,
+    };
+    if let Some((en, v)) = known {
+        return Some(Braced::Variant(en, v));
+    }
+    let reported = env.report.mark();
+    let item = match env.resolve_item_path(path) {
+        Some(id) => id.name,
+        None => {
+            // `E::V` of an enum the file does not name (decision 4295).
+            let (en, v) = (path.len() > 1).then(|| of_type(env)).flatten()?;
+            env.report.drop_errors_since(reported);
+            return Some(Braced::Variant(en, v));
+        }
+    };
+    Some(match env.decls.variant(&item) {
+        Some((en, _)) => Braced::Variant(en.clone(), item),
+        None => Braced::Item(item),
+    })
+}
+
+/// The field names of variant `variant` of enum `en` (none where they are positional), and each
+/// field's type at the instance `ty`, the scrutinee's, for the variants inside; no type where the
+/// scrutinee is of another.
+fn payload_of(
+    env: &Env,
+    en: &str,
+    variant: &str,
+    ty: Option<&ITy>,
+) -> (Vec<String>, Vec<Option<ITy>>) {
+    let decl = env.decls.enum_decl(en).expect("declared");
+    let Some(i) = env.decls.variant_index(en, variant) else {
+        return (Vec::new(), Vec::new());
+    };
+    let v = &decl.variants[i];
+    let sub = match ty.map(matched) {
+        Some(ITy::Named(n, _, targs)) if n == en => Some(subst_for(&decl.tparams, targs)),
+        _ => None,
+    };
+    let tys = (v.fields.iter())
+        .map(|(t, _)| sub.as_ref().map(|sub| subst_ty_to_ity(t, sub)))
+        .collect();
+    (v.names.clone(), tys)
+}
+
+/// The patterns `{ f: p, g, .. }` gives the fields `declared` of `owner`, in declared order, `_`
+/// for each it leaves to `..`. `owner` is what it is, its Core W name and its name as written.
+fn field_pats(
+    env: &mut Env,
+    (what, core, written): (&str, &str, &str),
+    declared: Vec<(&str, Option<ITy>)>,
+    (fields, rest, span): (&[(Ident, ast::Pattern)], bool, Span),
+    self_head: Option<&str>,
+    errors: &mut Vec<PatError>,
+) -> Vec<Rc<Pat>> {
+    let mut args: Vec<Option<Rc<Pat>>> = vec![None; declared.len()];
+    // The first of a name declared twice.
+    let field_ix: HashMap<&str, usize> = (declared.iter().enumerate().rev())
+        .map(|(i, (n, _))| (*n, i))
+        .collect();
+    for (name, p) in fields {
+        let at = field_ix.get(name.name.as_str()).copied();
+        let field_ty = at.and_then(|i| declared[i].1.as_ref());
+        let pat = Rc::new(resolve_inner(env, p, self_head, field_ty, errors));
+        match at {
+            Some(i) if args[i].is_none() => {
+                let target = Target::Field(core.to_string(), name.name.clone());
+                env.nav.record_use(name.span, target);
+                env.check_field_vis(core, &name.name, name.span);
+                args[i] = Some(pat);
+            }
+            Some(_) => {
+                let msg = format!("field `{}` is named twice in one pattern", name.name);
+                errors.push((SRule::Match, name.span, msg));
+            }
+            None => {
+                let msg = format!("{what} `{written}` has no field `{}`", name.name);
+                errors.push((SRule::Name, name.span, msg));
+            }
+        }
+    }
+    // Outside its module a struct's private fields are matched only by `..` (§11).
+    let hidden = (env.scope.hidden_fields(core, span.file))
+        .map(|v| (v.private.clone(), env.scope.module_display(v.file)));
+    let unnamed = |private: bool| -> Vec<String> {
+        (declared.iter().zip(&args))
+            .filter(|((f, _), a)| {
+                a.is_none()
+                    && private
+                        == hidden
+                            .as_ref()
+                            .is_some_and(|(h, _)| h.iter().any(|h| h == f))
+            })
+            .map(|((f, _), _)| format!("`{f}`"))
+            .collect()
+    };
+    let (unnamed, unnamed_private) = (unnamed(false), unnamed(true));
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    if !rest && let Some((_, module)) = hidden.filter(|_| !unnamed_private.is_empty()) {
+        let msg = format!(
+            "pattern `{written} {{ … }}` must end with `..`: field{} {} of `{written}` {} \
+             private to module `{module}`",
+            plural(unnamed_private.len()),
+            unnamed_private.join(", "),
+            if unnamed_private.len() == 1 {
+                "is"
+            } else {
+                "are"
+            },
+        );
+        errors.push((SRule::Match, span, msg));
+    } else if !rest && !unnamed.is_empty() {
+        let msg = format!(
+            "pattern `{written} {{ … }}` does not name field{} {}: name {} or end the pattern \
+             with `..`",
+            plural(unnamed.len()),
+            unnamed.join(", "),
+            if unnamed.len() == 1 { "it" } else { "them" },
+        );
+        errors.push((SRule::Match, span, msg));
+    }
+    let wild = Rc::new(Pat::Any(None));
+    (args.into_iter())
+        .map(|a| a.unwrap_or_else(|| wild.clone()))
+        .collect()
 }
 
 /// `[p, …]` at a position of type `ty`: an array pattern at an array (a rest standing for the
@@ -855,7 +1007,7 @@ fn tuple_struct_pat(
 }
 
 /// A path as the source writes it.
-fn written(path: &[Ident]) -> String {
+pub(super) fn written(path: &[Ident]) -> String {
     (path.iter())
         .map(|i| i.name.as_str())
         .collect::<Vec<_>>()
@@ -864,7 +1016,7 @@ fn written(path: &[Ident]) -> String {
 
 /// The type a pattern that takes a value apart or tests it does so at, at a position of type
 /// `ty`: through every borrow and box (surface.md §5).
-fn matched(mut ty: &ITy) -> &ITy {
+pub(super) fn matched(mut ty: &ITy) -> &ITy {
     while let ITy::Borrow(_, inner, _) | ITy::Boxed(_, inner) = ty {
         ty = inner;
     }

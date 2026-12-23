@@ -125,10 +125,22 @@ pub(super) enum ObjKind<'p> {
 /// reads as the same value either way (`Obj::elem`), and a store that cannot hold a write turns
 /// into values (`Obj::set_elem`). A copy, the byte built-ins, a whole access, `simd_from_array`
 /// and a frozen constant read a byte store's bytes at once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Store {
     Fields,
     Bytes,
+}
+
+/// The name of every cell that holds a static (`M::static_place`).
+pub(super) static STATIC_CELL: &str = "a constant's static";
+
+/// Which constant a static holds (`M::static_place`): a `const`, by name, the empty array of
+/// elements of one layout and store, or the constant written at an expression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Static<'p> {
+    Const(&'p str),
+    Empty((usize, usize), Store),
+    Written(ExprId),
 }
 
 impl Store {

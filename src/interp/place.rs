@@ -806,6 +806,18 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         });
     }
 
+    /// Frozen-referent: a write of a static, which its borrows freeze for the whole run, is a
+    /// hit where it is made (W-Const clause 7).
+    fn static_written(&self) {
+        self.frozen.borrow_mut().get_or_insert_with(|| FrozenHit {
+            raw: false,
+            detail: "a constant's static, which every borrow of it freezes, is written".into(),
+            span: self.span,
+            trace: self.trace.len(),
+            stdout: self.stdout.len(),
+        });
+    }
+
     /// Ends a run that ended in `r` with its frozen-referent hit, as the run stood when it was
     /// noted, unless another monitor's violation ended it or a sleep set cut it short.
     pub(super) fn frozen_report<T>(&mut self, r: R<T>) -> R<T> {
@@ -871,7 +883,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         self.stamp += 1;
         let t = self.stamp;
         let (mut slot, rest) = match p.root {
-            Root::Cell(c) => (Slot::Cell(c), &p.path[..]),
+            Root::Cell(c) => {
+                if self.is_static(c) {
+                    self.static_written();
+                }
+                (Slot::Cell(c), &p.path[..])
+            }
             Root::Raw(a, k) => {
                 self.raw[a].top = t;
                 (Slot::Raw(a, k), &p.path[..])

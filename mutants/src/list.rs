@@ -111,23 +111,33 @@ pub struct Only<'a> {
 }
 
 /// The mutants of the tree at `root` that `mutants/exclude.toml` does not exclude, narrowed by
-/// `select`. An exclusion that matches no mutant of the tree is an error naming it: the code it
-/// was written for has changed.
-pub fn list(root: &Path, scratch: &Path, select: &Only) -> Result<Vec<Mutant>, String> {
+/// `select`, and what the exclusions that match no mutant of the tree say, when some do
+/// (`exclude::dead_report`): the code they were written for has changed.
+pub fn list_with_dead(
+    root: &Path,
+    scratch: &Path,
+    select: &Only,
+) -> Result<(Vec<Mutant>, Option<String>), String> {
     let keep: Vec<Regex> = (select.filters.iter())
         .map(|r| Regex::new(r).map_err(|e| format!("regex {r:?}: {e}")))
         .collect::<Result<_, _>>()?;
     let exclusions = exclude::read(&root.join(exclude::FILE))?;
     let (mut mutants, dead) = exclude::apply(&exclusions, tree(root)?);
-    if !dead.is_empty() {
-        return Err(exclude::dead_report(&dead));
-    }
+    let dead = (!dead.is_empty()).then(|| exclude::dead_report(&dead));
     if let Some(rev) = select.since {
         let base = base(root, scratch, rev)?;
         mutants = owed(mutants, &base);
     }
     mutants.retain(|m| keep.is_empty() || keep.iter().any(|r| r.is_match(&m.name)));
-    Ok(mutants)
+    Ok((mutants, dead))
+}
+
+/// `list_with_dead` for a pass, which an exclusion that matches no mutant refuses.
+pub fn list(root: &Path, scratch: &Path, select: &Only) -> Result<Vec<Mutant>, String> {
+    match list_with_dead(root, scratch, select)? {
+        (_, Some(dead)) => Err(dead),
+        (mutants, None) => Ok(mutants),
+    }
 }
 
 /// What the tree's build reads of a revision: enough for `cargo mutants --list` there, which

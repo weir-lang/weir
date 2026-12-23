@@ -147,26 +147,24 @@ fn state_range(cx: &mut Cx, e: ExprId) -> Option<Held> with Alloc, Panic, Refuse
     Some(Held { bind: Stmt::Let(c, None, held), range: row(cx, Expr::Borrow(m, range)) })
 }
 
-// Whether the path `e` starts at a local, not at a `const`.
-fn is_local(cx: &Cx, e: ExprId) -> Bool with Panic {
-    match cx.hir.get(e) {
-        Expr::Name(n) => n == SELF || cx.local(n).is_some(),
-        Expr::Field(b, _) => is_local(cx, b),
-        _ => true,
-    }
-}
-
-pub fn each(cx: &mut Cx, f: hir::For) -> NodeId with Alloc, Panic, Refuse {
-    let (var, body) = match cx.hir.pat_of(f.pattern) {
-        hir::Pat::Bind(n) => (n, f.body),
-        hir::Pat::Wild => (WILD, f.body),
+// `for pattern in over { body }`.
+pub fn each(
+    cx: &mut Cx,
+    label: Option<Name>,
+    pattern: hir::PatId,
+    over: ExprId,
+    body: Block,
+) -> NodeId with Alloc, Panic, Refuse {
+    let (var, body) = match cx.hir.pat_of(pattern) {
+        hir::Pat::Bind(n) => (n, body),
+        hir::Pat::Wild => (WILD, body),
         _ => {
             let var = cx.names.of(b"__for");
             let init = name(cx, var);
-            (var, after(cx, Stmt::LetPat(f.pattern, None, init, None), f.body))
+            (var, after(cx, Stmt::LetPat(pattern, None, init, None), body))
         },
     };
-    let e = Each { label: f.label, var, source: f.source, body };
+    let e = Each { label, var, source: over, body };
     if let Expr::Method(m) = cx.hir.get(e.source) {
         if m.name == CHUNKS_EXACT && m.targs.is_none() {
             return chunked(cx, e, m.recv, cx.hir.nth(m.args, 0))
@@ -208,13 +206,7 @@ pub fn each(cx: &mut Cx, f: hir::For) -> NodeId with Alloc, Panic, Refuse {
         e.var = x;
         return again(cx, s, e)
     };
-    // `for __i in 0..v.len { let x = &v[__i]; … }`, a `const` array bound once before it.
-    if v.is_array() && v.borrow.is_none() && !is_local(cx, place) {
-        let before = cx.before();
-        let n = place::place(cx, place, Use::Read, None);
-        let n = cx.hoist(before, n);
-        place = row(cx, Expr::Lowered(n.0))
-    };
+    // `for __i in 0..v.len { let x = &v[__i]; … }`.
     let i = cx.names.of(b"__i");
     let at = name(cx, i);
     let at = row(cx, Expr::Index(place, Index::At(at)));
@@ -228,8 +220,7 @@ pub fn each(cx: &mut Cx, f: hir::For) -> NodeId with Alloc, Panic, Refuse {
 // `{ s; the loop e }`.
 fn again(cx: &mut Cx, s: Stmt, e: Each) -> NodeId with Alloc, Panic, Refuse {
     let pattern = cx.hir.pat(if e.var == WILD { hir::Pat::Wild } else { hir::Pat::Bind(e.var) });
-    let f = hir::For { label: e.label, pattern, source: e.source, body: e.body };
-    lowered(cx, &[s], Expr::For(f))
+    lowered(cx, &[s], Expr::For { label: e.label, pattern, source: e.source, body: e.body })
 }
 
 // One round over items: `match item { Some(x) => body, None => break }`.
@@ -383,7 +374,13 @@ struct Sized: forget copy {
 
 // `for x in a, y in b, i in 0.. { … }`: one counted loop over the first source's length, once the
 // others are known to have it. Every item is bound before any pattern, which may shadow a source.
-pub fn lockstep(cx: &mut Cx, f: hir::Lockstep) -> NodeId with Alloc, Panic, Refuse {
+pub fn lockstep(
+    cx: &mut Cx,
+    label: Option<Name>,
+    inputs: Span<hir::Input>,
+    body: Block,
+) -> NodeId with Alloc, Panic, Refuse {
+    if let Some(k) = lone_iterator(cx, inputs) { return numbered(cx, label, inputs, body, k) };
     let n = cx.numbered();
     let i = cx.names.fresh(Fresh::Zip, n);
     let panic = panic_cap(cx);
@@ -393,16 +390,16 @@ pub fn lockstep(cx: &mut Cx, f: hir::Lockstep) -> NodeId with Alloc, Panic, Refu
         Buf<Stmt>,
     ) = (Buf::new(), Buf::new(), Buf::new());
     let ranges: Buf<Option<Held>> = Buf::new();
-    for k in 0..f.inputs.count() {
-        let s = rows(&cx.hir.inputs, f.inputs)[k];
+    for k in 0..inputs.count() {
+        let s = rows(&cx.hir.inputs, inputs)[k];
         ranges.push(if s.counts { None } else { state_range(cx, s.source) })
     };
     let sized: Buf<Sized> = Buf::new();
     // Each shared source that is a path of a state's, and the local its borrow is held in: written
     // again it is that local, so their lengths are one.
     let states: Buf<(ExprId, ExprId)> = Buf::new();
-    for k in 0..f.inputs.len {
-        let s = rows(&cx.hir.inputs, f.inputs)[usize::from(k)];
+    for k in 0..inputs.len {
+        let s = rows(&cx.hir.inputs, inputs)[usize::from(k)];
         let local = cx.names.fresh_part(Fresh::Zip, n, k);
         let at = name(cx, i);
         let item = if s.counts {
@@ -446,10 +443,7 @@ pub fn lockstep(cx: &mut Cx, f: hir::Lockstep) -> NodeId with Alloc, Panic, Refu
         let temp = cx.names.fresh_part(Fresh::Item, n, k);
         binds.push(Stmt::Let(temp, None, item));
         let x = name(cx, temp);
-        opened.push(match cx.hir.pat_of(s.pattern) {
-            hir::Pat::Bind(b) => Stmt::Let(b, None, x),
-            _ => Stmt::LetPat(s.pattern, None, x, None),
-        })
+        opened.push(open_item(cx, s.pattern, x))
     };
     let first = sized[0];
     let at = first.base;
@@ -472,12 +466,88 @@ pub fn lockstep(cx: &mut Cx, f: hir::Lockstep) -> NodeId with Alloc, Panic, Refu
         }
     };
     binds.append(&mut opened);
-    let body = row(cx, Expr::Block(f.body));
+    let body = row(cx, Expr::Block(body));
     let body = block(cx, &binds, Some(body));
     let lo = number(cx, 0);
     let hi = method(cx, first.base, "len", &[lo; 0]);
-    let l = hir::Count { label: f.label, var: i, lo, hi, inclusive: false, body };
+    let l = hir::Count { label, var: i, lo, hi, inclusive: false, body };
     lowered(cx, &lets, Expr::Count(l))
+}
+
+// `let p = x;`, `x` the local an item is held in.
+fn open_item(cx: &Cx, p: hir::PatId, x: ExprId) -> Stmt with Panic {
+    match cx.hir.pat_of(p) {
+        hir::Pat::Bind(b) => Stmt::Let(b, None, x),
+        _ => Stmt::LetPat(p, None, x, None),
+    }
+}
+
+// The one source that is no counter, where a `for` pulls its items.
+fn lone_iterator(cx: &mut Cx, inputs: Span<hir::Input>) -> Option<u32> with Alloc, Panic, Refuse {
+    let of: Option<u32> = None;
+    for s in rows(&cx.hir.inputs, inputs), k in 0u32.. {
+        if s.counts { continue };
+        if of.is_some() { return None };
+        of = Some(k)
+    };
+    let s = rows(&cx.hir.inputs, inputs)[usize::from(of?)];
+    let v = view_of(cx, source(cx, s.source).0);
+    if v.is_view() || v.is_array() { None } else { of }
+}
+
+// `for x in it, i in lo.. { … }`, source `at` an iterator and every other a counter: `{ let n = 0;
+// for x in it { let i = lo + n; n = n +% 1; … } }`, so that a `continue` counts.
+fn numbered(
+    cx: &mut Cx,
+    label: Option<Name>,
+    inputs: Span<hir::Input>,
+    body: Block,
+    at: u32,
+) -> NodeId with Alloc, Panic, Refuse {
+    let b = cx.numbered();
+    let count = cx.names.fresh(Fresh::Zip, b);
+    let panic = panic_cap(cx);
+    let n = name(cx, count);
+    let (lets, binds, opened): (
+        Buf<Stmt>,
+        Buf<Stmt>,
+        Buf<Stmt>,
+    ) = (Buf::new(), Buf::new(), Buf::new());
+    lets.push(Stmt::Let(count, None, number(cx, 0)));
+    let pulled = None;
+    // The loop evaluates its source after `lets`, so one written before a start that runs code is
+    // held there, a borrow as the borrow.
+    let runs = false;
+    for s in &rows(&cx.hir.inputs, inputs)[usize::from(at)..] {
+        if s.counts && !(cx.hir.get(s.source) is Expr::Int(_, _)) { runs = true }
+    };
+    for k in 0..inputs.len {
+        let s = rows(&cx.hir.inputs, inputs)[usize::from(k)];
+        let local = cx.names.fresh_part(Fresh::Zip, b, k);
+        let item = cx.names.fresh_part(Fresh::Item, b, k);
+        if s.counts {
+            let v = counter(cx, s.source, local, n, panic, &mut lets);
+            binds.push(Stmt::Let(item, None, v))
+        } else {
+            let on = s.source;
+            if runs {
+                lets.push(Stmt::Let(local, None, on));
+                let held = name(cx, local);
+                on = if let (_, Some(m)) = source(cx, on) { reborrow(cx, m, held) } else { held }
+            };
+            pulled = Some((on, item))
+        };
+        let x = name(cx, item);
+        opened.push(open_item(cx, s.pattern, x))
+    };
+    let (source, item) = pulled.expect("an iterator among the sources");
+    let one = row(cx, Expr::Int(1, None));
+    binds.push(Stmt::Expr(row(cx, Expr::Assign(Some(BinOp::WrapAdd), n, one))));
+    binds.append(&mut opened);
+    let body = row(cx, Expr::Block(body));
+    let body = block(cx, &binds, Some(body));
+    let pattern = cx.hir.pat(hir::Pat::Bind(item));
+    lowered(cx, &lets, Expr::For { label, pattern, source, body })
 }
 
 // The item of a counter from `lo`, `at` the loop's: `lo + at` in the type of `lo`, `at` alone from

@@ -490,6 +490,41 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 }
                 Ok(Lowered::of(Some(Operand::local(dst, place.ty)), pty))
             }
+            // A constant's address is its read-only global's (W-Const clause 7), a field path's
+            // that part of the `const`'s.
+            ExprKind::Borrow(_, x) if self.cx.idx.is_static(x) => {
+                let (mut x, mut path) = (&**x, Vec::new());
+                while let ExprKind::Field(b, f) = &x.kind {
+                    path.push(f);
+                    x = b;
+                }
+                let (ty, d) = match &x.kind {
+                    ExprKind::Call { targs, .. } if x.is_empty_array() => {
+                        let ty = self.empty_array(targs, span)?;
+                        let d = self.static_data(&ty, None, span)?;
+                        (ty, d)
+                    }
+                    _ => {
+                        let v = (self.cx.idx.constant(x))
+                            .ok_or_else(|| Outside::at("a constant without a value", span))?;
+                        let d = self.static_data(&v.ty, Some(&v.value), span)?;
+                        (v.ty, d)
+                    }
+                };
+                let lent = |t: Ty| Ty::Borrow(Mutability::Shared, Box::new(t), None);
+                if path.is_empty() {
+                    return Ok(Lowered::of(Some(Operand::Static(d)), lent(ty)));
+                }
+                let whole = self.cx.mir_ty(&ty, span)?;
+                let ptr = self.cx.mir_ty(&lent(ty.clone()), span)?;
+                let at = self.temp_local(ptr, Rvalue::Use(Operand::Static(d)));
+                let mut part = (Place::deref(at, whole), ty);
+                for f in path.into_iter().rev() {
+                    part = self.field_place(part.0, part.1, f, span)?;
+                }
+                let addr = self.addr_of_place(part.0);
+                Ok(Lowered::of(Some(addr), lent(part.1)))
+            }
             ExprKind::Borrow(mutbl, inner) => {
                 let (place, pty) = self.lower_place(inner)?;
                 if matches!(pty, Ty::Slice(..)) {
@@ -1415,13 +1450,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             }
             (_, Frozen::Bytes(_) | Frozen::Array(_)) => {
                 let mty = self.cx.mir_ty(ty, span)?;
-                let (size, align) = self.cx.layouts.type_layout(mty);
-                let mut d = ConstData {
-                    bytes: vec![0; size],
-                    align,
-                    relocs: Vec::new(),
-                };
-                self.const_data(ty, v, 0, &mut d, span)?;
+                let d = self.static_data(ty, Some(v), span)?;
                 let rv = if d.relocs.is_empty() && d.bytes.iter().all(|&x| x == 0) {
                     Rvalue::ZeroInit(mty)
                 } else {
@@ -1455,6 +1484,21 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             }
             _ => return Err(Outside::at(format!("a frozen value of `{ty}`"), span)),
         })
+    }
+
+    /// The read-only global holding frozen value `v` of type `ty`, zeroed without one.
+    fn static_data(&mut self, ty: &Ty, v: Option<&Frozen>, span: Span) -> Res<ConstData> {
+        let mty = self.cx.mir_ty(ty, span)?;
+        let (size, align) = self.cx.layouts.type_layout(mty);
+        let mut d = ConstData {
+            bytes: vec![0; size],
+            align,
+            relocs: Vec::new(),
+        };
+        if let Some(v) = v {
+            self.const_data(ty, v, 0, &mut d, span)?;
+        }
+        Ok(d)
     }
 
     /// Writes frozen value `v` of type `ty` into `d` at byte `off`, as its type's layout holds

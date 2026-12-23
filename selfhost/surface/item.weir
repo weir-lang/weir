@@ -3,7 +3,7 @@
 use surface::expr::{block, expr, field_name};
 use surface::parse::{Fail, Failed, Parser, Recovery, Span, comma_list, opt_list};
 use surface::token::{Sym, Syntax, Tok};
-use surface::tree::{Kind};
+use surface::tree::{Kind, Open};
 use surface::ty::{Decl, Site, Tail, Words, bound_expr, clause_param, control_kind, decl_name};
 use surface::ty::{ensure_atoms, fact_atoms, handler_field, is_component, item_ty};
 use surface::ty::{name, opt_row, opt_targs, opt_tparams, opt_within, param, params, qual_name};
@@ -420,7 +420,7 @@ fn limit_item(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // `const NAME: T = e;`.
-fn const_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+pub fn const_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     p.bump_kw();
     decl_name(p, Decl::Const);
     p.expect_sym(Sym::Colon);
@@ -519,7 +519,12 @@ fn struct_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
             p.close(n)
         };
         if p.is_sym(Sym::Semi) { p.fail_str(NO_FIELDS) };
-        comma_list(p, Sym::LBrace, Sym::RBrace, struct_field)
+        comma_list(p, Sym::LBrace, Sym::RBrace, |p| {
+            let n = open_field(p);
+            p.eat_kw(Word::Pub);
+            defaulted_field(p, "a struct field");
+            p.close(n)
+        })
     };
     if !p.is_kw(Word::Drop) { return };
     let n = p.open(Kind::DropGlue);
@@ -539,16 +544,18 @@ fn tuple_struct_field(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     p.close(n)
 }
 
-// `[pub] name: T [= e]`, `e` its default.
-fn struct_field(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+// A named field's node, from its doc comment.
+fn open_field(p: &mut Parser) -> Open with Alloc, Panic {
     let m = p.mark_doc();
-    let n = p.tree.open(m, Kind::Param);
-    p.eat_kw(Word::Pub);
-    field_name(p, "a struct field");
+    p.tree.open(m, Kind::Param)
+}
+
+// `name: T [= e]`, a field of `what`, `e` its default.
+fn defaulted_field(p: &mut Parser, what: Str) with Alloc, Panic, Syntax, Fail {
+    field_name(p, what);
     p.expect_sym(Sym::Colon);
     item_ty(p);
-    if p.eat_sym(Sym::Assign) { expr(p) };
-    p.close(n)
+    if p.eat_sym(Sym::Assign) { expr(p) }
 }
 
 fn enum_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
@@ -562,9 +569,29 @@ fn enum_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
         // `from V(X)`: a conversion variant.
         if p.is_kw(Word::From) && p.is_ident_at(1) { p.bump_kw() };
         decl_name(p, Decl::Variant);
-        opt_list(p, Sym::LParen, Sym::RParen, |p| {
-            ty(p);
-        });
+        if p.is_sym(Sym::LBrace) {
+            variant_fields(p)
+        } else {
+            opt_list(p, Sym::LParen, Sym::RParen, |p| {
+                ty(p);
+            })
+        };
+        p.close(n)
+    })
+}
+
+// `{ f: A, g: B = e }` of a variant: a struct's fields, as visible as the enum.
+fn variant_fields(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    if p.is_sym_at(1, Sym::RBrace) {
+        p.fail_str("a variant with no fields is its name alone, without braces")
+    };
+    comma_list(p, Sym::LBrace, Sym::RBrace, |p| {
+        let n = open_field(p);
+        if p.is_kw(Word::Pub) && !p.is_sym_at(1, Sym::Colon) {
+            p.note_str(p.span(), "a variant's fields are as visible as its enum: drop the `pub`");
+            p.bump_kw()
+        };
+        defaulted_field(p, "a variant's field");
         p.close(n)
     })
 }

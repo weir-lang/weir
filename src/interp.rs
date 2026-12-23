@@ -1513,6 +1513,8 @@ struct M<'a, 'p, 't> {
     /// viewed (`bytes::static_bytes`): made at first use and never freed, as native code's
     /// read-only global, so commuted first uses differ only in an opaque id.
     statics: std::collections::HashMap<Vec<u8>, Id>,
+    /// The cell of each static a borrow named (`array::static_place`), under the same rule.
+    static_cells: std::collections::HashMap<object::Static<'p>, Id>,
     /// A run under the compile-time root (`eval_const`), where an `extern` call stops the run
     /// (R-Comptime clause 5).
     comptime: bool,
@@ -2025,6 +2027,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             homes: std::collections::HashMap::new(),
             array_views: std::collections::HashMap::new(),
             statics: std::collections::HashMap::new(),
+            static_cells: std::collections::HashMap::new(),
             comptime: setup.comptime,
             cancel: setup.cancel,
             reserve,

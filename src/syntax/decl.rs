@@ -195,6 +195,9 @@ pub struct VariantDecl {
     /// `as N`: the name the program wrote, which `v.name` yields (`StructDecl::shown`).
     pub shown: Option<String>,
     pub fields: Vec<(Ty, Span)>,
+    /// Each field's name, which a field binder's `f.name` yields and nothing else reads: a
+    /// payload is built and matched by position. Empty where the fields have none.
+    pub names: Vec<String>,
     pub span: Span,
 }
 
@@ -226,6 +229,13 @@ impl VariantDecl {
     /// The name `v.name` yields: the one the program wrote.
     pub fn shown_name(&self) -> &str {
         self.shown.as_deref().unwrap_or(&self.name)
+    }
+}
+
+impl VariantDecl {
+    /// What `f.name` yields of field `i`: its name, else its position in decimal.
+    pub fn field_name(&self, i: usize) -> String {
+        self.names.get(i).cloned().unwrap_or_else(|| i.to_string())
     }
 }
 
@@ -1186,6 +1196,7 @@ impl SpansMut for EnumDecl {
                 name: _,
                 shown: _,
                 fields,
+                names: _,
                 span,
             } = v;
             fields.spans_mut(f);

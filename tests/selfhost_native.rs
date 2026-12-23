@@ -27,10 +27,10 @@ use weir::Analysis;
 use weir::native::{self, BuildOpts, EmitOpts, OptLevel, compile_llvm};
 
 /// How many of `programs` the backend compiles.
-const COMPILED: usize = 1839;
+const COMPILED: usize = 1846;
 
 /// How many of `surface_programs` the whole compiler, `selfhost/weirc.weir`, compiles.
-const COMPILED_WHOLE: usize = 1546;
+const COMPILED_WHOLE: usize = 1603;
 
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -254,7 +254,7 @@ impl Program {
         let core = if path.ends_with(".w") && !src.lines().any(|l| l.starts_with("use ")) {
             src.clone()
         } else {
-            let opts = weir::cli::Command::Elaborate.load_options(false);
+            let opts = weir::cli::Command::Elaborate { reached: false }.load_options(false);
             let an = Analysis::load(&path, &src, &weir::package::FsLoader, opts);
             let mut prog = an.program().ok()?.clone();
             prog.uses.clear();

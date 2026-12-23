@@ -684,6 +684,14 @@ impl BodyLowerer<'_> {
                 (Err(_), None) => {}
             }
             self.read_local(&callee_name);
+            if let Some(why) = self.uncallable(&local.ty) {
+                let msg = format!("`{callee_name}` is not callable: {why}");
+                self.err(SRule::Type, span, msg);
+                for a in args {
+                    self.lower_expr(a, None);
+                }
+                return self.error_node(span);
+            }
             // A closure stored in a struct holds what it captures, and no field holds a `fn`
             // value (W-FnValue).
             if local.core.starts_with(PLACEHOLDER) {
@@ -716,10 +724,9 @@ impl BodyLowerer<'_> {
                 let _ = self.lower_expr(&args[0], None);
                 return self.error_node(span);
             }
-            let before = self.before();
             let (arg_e, arg_t) = self.event_bytes_arg(&args[0]);
             let view = ITy::byte_view(Mutability::Shared);
-            let (arg_e, arg_t) = self.weaken_arg(&view, &[], before, arg_e, arg_t);
+            let (arg_e, arg_t) = self.weaken_arg(&view, &[], arg_e, arg_t);
             let bytes = matches!(self.infer.shallow_resolve(&arg_t), ITy::Borrow(_, b, _)
                 if matches!(self.infer.shallow_resolve(b), ITy::Slice(e)
                     if self.infer.shallow_resolve(e).is_u8()));
@@ -921,7 +928,6 @@ impl BodyLowerer<'_> {
         if indexed_place(arg) && self.peek(arg, |me, ty| text(me, ty)) {
             return self.lower_receiver_method_call(arg, &bytes(), None, &[], arg.span, None);
         }
-        let before = self.before();
         // `event(id(s))` must infer `id`'s T from `s`, not force it to `Str` before
         // deciding whether the result needs a byte view.
         let (expr, ty) = self.lower_expr(arg, None);
@@ -932,10 +938,28 @@ impl BodyLowerer<'_> {
             ref_depth: self.ref_depth(&ty),
             expr,
             ty,
-            before,
-            derefs_above: 0,
         };
         self.method_on(arg, recv, None, &bytes(), None, &[], arg.span, None)
+    }
+
+    /// Why a local of type `ty`, which no closure trait serves, cannot be called: it is no
+    /// callback, closure or `dyn` box. `None` for one that can, or whose type is in error or not
+    /// known, which inference reports.
+    fn uncallable(&self, ty: &ITy) -> Option<String> {
+        let ty = self.infer.resolve(ty);
+        let mut base = &ty;
+        while let ITy::Borrow(_, inner, _) = base {
+            base = inner;
+        }
+        match base {
+            ITy::Fn(..) | ITy::Dyn(..) | ITy::Error => None,
+            ITy::Var(_) if !self.infer.is_literal(base) => None,
+            ITy::Param(p) => Some(format!("type parameter `{p}` has no `Fn` bound")),
+            t => {
+                let t = self.infer.literal_default(t).unwrap_or(t.clone());
+                Some(format!("its type is `{}`", self.infer.zonk_lossy(&t)))
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -964,6 +988,7 @@ impl BodyLowerer<'_> {
             ITy::Fn(rps, caps, pts, ret, _, _) => {
                 (rps.clone(), caps.clone(), pts.clone(), (**ret).clone())
             }
+            // Its type is an error already reported.
             _ => (Vec::new(), Vec::new(), Vec::new(), ITy::Error),
         };
         let core_targs: Vec<(ITy, Span)> = targs
@@ -1154,14 +1179,11 @@ impl BodyLowerer<'_> {
 
     /// `e` lowered as a method's receiver, a place where it is one.
     fn lower_receiver(&mut self, e: &ast::Expr) -> LoweredRecv {
-        let before = self.before();
         let (expr, ty) = self.lower_place_or_expr(e);
         LoweredRecv {
             ref_depth: self.ref_depth(&ty),
             expr,
             ty,
-            before,
-            derefs_above: 0,
         }
     }
 
@@ -1775,28 +1797,22 @@ impl BodyLowerer<'_> {
         if matches!(mname, "expect" | "unwrap")
             && let Some(hint) = self.try_operand_hint(recv, span, expected)
         {
-            let before = self.before();
             let (expr, ty, held) = self.hold_operand(recv, &hint);
             let lowered = LoweredRecv {
                 ref_depth: 0,
                 expr,
                 ty,
-                before,
-                derefs_above: 0,
             };
             let out = self.method_on(recv, lowered, None, method, targs, args, span, expected);
             return self.held_by(held, out, span);
         }
         // The receiver is lowered once, as a place, and its type, through every `&`, picks the
         // method: a built-in, else an inherent method, else a trait's (`method_on`).
-        let before = self.before();
         let (expr, ty) = self.lower_place_or_expr(recv);
         let lowered = LoweredRecv {
             ref_depth: self.ref_depth(&ty),
             expr,
             ty,
-            before,
-            derefs_above: 0,
         };
         self.method_on(recv, lowered, None, method, targs, args, span, expected)
     }
@@ -1835,15 +1851,12 @@ impl BodyLowerer<'_> {
             recv: std::ptr::from_ref(recv),
             found: PlaceUse::Read,
         });
-        let before = self.before();
         let (expr, ty) = self.lower_place(recv, PlaceUse::Borrow(Mutability::Shared), None);
         let known = !self.infer.has_unsolved(&ty);
         let lowered = LoweredRecv {
             ref_depth: self.ref_depth(&ty),
             expr,
             ty,
-            before,
-            derefs_above: 0,
         };
         self.method_on(recv, lowered, None, method, targs, args, span, expected);
         let found = self.recv_probe.take().map_or(PlaceUse::Read, |p| p.found);
@@ -1866,6 +1879,31 @@ impl BodyLowerer<'_> {
         depth
     }
 
+    /// `x` read down to one borrow where the built-in `m` is of what that one is of: `w.len()` on
+    /// a `w: &&[u8]` is the view's length, as an inherent method is found through every `&`. A
+    /// trait's `m` at the type `x` has, an impl for `&[u8]`, is met first.
+    fn under_borrows(&mut self, recv: &ast::Expr, x: LoweredRecv, m: &str) -> LoweredRecv {
+        if x.ref_depth < 2 || self.builtin_method(&x.ty, m).is_some() {
+            return x;
+        }
+        let n = x.ref_depth - 1;
+        let mut one = self.infer.shallow_resolve(&x.ty);
+        for _ in 0..n {
+            if let ITy::Borrow(_, inner, _) = one {
+                one = self.infer.shallow_resolve(inner);
+            }
+        }
+        if self.builtin_method(one, m).is_none() || self.trait_gives(recv, false, m, recv.span) {
+            return x;
+        }
+        let (expr, ty) = self.deref_layers(x.expr, &x.ty, n, recv.span);
+        LoweredRecv {
+            expr,
+            ty,
+            ref_depth: 1,
+        }
+    }
+
     /// `x.m(a)` on the lowered receiver `x`: a built-in, an inherent method or a trait's of its
     /// type through every `&`; failing those, on a `Box<T>`, `Rc<T>` or `Arc<T>`, the method of
     /// `T` on `*x`, as Rust's auto-deref finds it (surface.md §10). `outer` is the pointer type
@@ -1883,6 +1921,7 @@ impl BodyLowerer<'_> {
         expected: Option<&ITy>,
     ) -> (Expr, ITy) {
         let mname = method.name.as_str();
+        let lowered = self.under_borrows(recv, lowered, mname);
         let ref_depth = lowered.ref_depth;
         let mut base_ty = self.infer.shallow_resolve(&lowered.ty);
         while let ITy::Borrow(_, inner, _) = base_ty {
@@ -1896,13 +1935,11 @@ impl BodyLowerer<'_> {
         if let Some((target, mut pass)) = self.builtin_method(&lowered.ty, mname) {
             self.check_reduce_name(&base_ty, mname, method.span);
             // `len` reads the field `len` of its receiver: one that is no place (`mk().len()`,
-            // `f(&v).len()`, the `&w[1..]` of `w[1..].len()`) is bound first, from where the
-            // receiver began, as `lower_field_base` binds a reference.
+            // `f(&v).len()`, the `&w[1..]` of `w[1..].len()`) is bound first, as
+            // `lower_field_base` binds a reference.
             let mut lowered = lowered;
             if matches!((&target, pass), (MethodBuiltin::Buf, None)) {
-                let LoweredRecv { before, ty, .. } = &lowered;
-                let (before, ty) = (*before, ty.clone());
-                lowered.expr = self.hoist_borrowed_temp(before, lowered.expr, &ty, recv.span);
+                lowered.expr = self.hoist_borrowed_temp(lowered.expr, &lowered.ty, recv.span);
             }
             // A built-in that borrows its receiver takes a borrowed one as it is.
             if ref_depth > 0 && pass != Some(ast::RecvKind::Value) {
@@ -2119,23 +2156,15 @@ impl BodyLowerer<'_> {
             (_, lowered) => lowered,
         };
         if let (Some(inner), Some(lowered)) = (pointee, lowered) {
-            let LoweredRecv {
-                expr,
-                ty,
-                before,
-                derefs_above,
-                ..
-            } = lowered;
-            let expr = self.hoist_borrowed_temp(before, expr, &ty, recv.span);
-            let (expr, _) = self.deref_layers(before, expr, &ty, ref_depth, recv.span);
+            let LoweredRecv { expr, ty, .. } = lowered;
+            let expr = self.hoist_borrowed_temp(expr, &ty, recv.span);
+            let (expr, _) = self.deref_layers(expr, &ty, ref_depth, recv.span);
             let deref = ExprKind::Deref(Box::new(expr), Vec::new());
             let expr = self.mk(deref, recv.span, inner.clone());
             let lowered = LoweredRecv {
                 expr,
                 ref_depth: self.ref_depth(&inner),
                 ty: inner,
-                before,
-                derefs_above: derefs_above + ref_depth + 1,
             };
             let outer = outer.unwrap_or(base_ty);
             let outer = Some(outer);
@@ -2148,6 +2177,11 @@ impl BodyLowerer<'_> {
                 "; a `Str` prints as `{mname}(&s)` (`use std::string::{{{mname}}};`), or \
                  `Stdout.write(s)` writes it as it is"
             ),
+            ("as_str", ITy::Named(n, ..)) if n == "String__std__string" => {
+                "; a `Str` is text the program writes, and a `String`'s is seen as its bytes: \
+                 `match s.as_bytes() { b\"…\" => … }`, `s.as_bytes() == b\"…\"`"
+                    .to_string()
+            }
             _ => String::new(),
         };
         let shown = outer.unwrap_or(base_ty);

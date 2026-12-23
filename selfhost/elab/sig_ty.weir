@@ -18,7 +18,7 @@ use elab::prog::{CanonBound, Item, Reflect, Sort, TParam};
 use elab::scope::{Resolved};
 use elab::sig::{lost};
 use elab::types::{Bound, BoundId, CapParam, DataId, EffectId, FnTy, Leaves, Len, NO_BOUND, NO_ORIGINS};
-use elab::types::{REGIONS, Region, RowAtom, Ty, TyId, UNIT};
+use elab::types::{FnTyId, REGIONS, Region, RowAtom, Ty, TyId, UNIT};
 use refuse::{Refuse};
 use table::{List, Span, put, rows};
 use token::{FloatTy, IntTy};
@@ -190,15 +190,15 @@ pub fn ty(cx: &mut Cx, t: TypeId, r: Reading) -> TyId with Alloc, Panic, Refuse 
             let u = ty(cx, u, r);
             Ty::Array(len(cx, n), u)
         },
-        Type::Lanes(l) => {
-            let u = ty(cx, l.lane, r);
+        Type::Lanes { mask, lane, count } => {
+            let u = ty(cx, lane, r);
             let lane = match cx.types.get(u) {
                 Ty::Fixed(i) => Lane::Int(i),
                 Ty::Float(f) => Lane::Float(f),
                 _ => cx.later("a vector of these lanes"),
             };
-            let n = len(cx, l.count);
-            if l.mask { Ty::Mask(n, lane) } else { Ty::Simd(n, lane) }
+            let n = len(cx, count);
+            if mask { Ty::Mask(n, lane) } else { Ty::Simd(n, lane) }
         },
         Type::Suspended(n, u, k) => {
             let u = ty(cx, u, r);
@@ -216,7 +216,10 @@ pub fn ty(cx: &mut Cx, t: TypeId, r: Reading) -> TyId with Alloc, Panic, Refuse 
             let regions = cx.types.names.list(&regions);
             return cx.types.fn_ty(FnTy { regions, caps, params, ret, limit, portable: f.portable })
         },
-        Type::Dyn(d) => return boxed_closure(cx, d, r),
+        Type::Dyn { mutability, sig, holds, region: at } => {
+            let at = if let Some(n) = at { region(cx, n) } else { r.unwritten };
+            Ty::Dyn(at, mutability, holds, boxed_sig(cx, sig, r))
+        },
         Type::Path(p, args, at) => return named(cx, p, args, at, r),
     };
     cx.types.of(of)
@@ -294,11 +297,9 @@ fn fn_caps(cx: &mut Cx, atoms: Span<Atom>, r: Reading, b: &mut Binders) -> List<
     cx.types.caps.list(&b.caps)
 }
 
-// `Box<dyn Fn(…)>`: a borrowed parameter's unwritten regions are one binder of its own, `__rN`,
-// which a borrowed result takes when there is one.
-fn boxed_closure(cx: &mut Cx, d: hir::DynFn, r: Reading) -> TyId with Alloc, Panic, Refuse {
-    let at = if let Some(n) = d.region { region(cx, n) } else { r.unwritten };
-    let f = d.sig;
+// The `Fn(…)` of a `Box<dyn Fn(…)>`: a borrowed parameter's unwritten regions are one binder of its
+// own, `__rN`, which a borrowed result takes when there is one.
+fn boxed_sig(cx: &mut Cx, f: hir::FnType, r: Reading) -> FnTyId with Alloc, Panic, Refuse {
     let r = in_fn(r);
     let b = Binders::new(Site::Code);
     let caps = fn_caps(cx, f.row, r, &mut b);
@@ -323,16 +324,9 @@ fn boxed_closure(cx: &mut Cx, d: hir::DynFn, r: Reading) -> TyId with Alloc, Pan
     } else {
         UNIT
     };
-    let f = FnTy {
-        regions: cx.types.names.list(&regions),
-        caps,
-        params: cx.types.list(&params),
-        ret,
-        limit: None,
-        portable: false,
-    };
-    let f = cx.types.fn_id(f);
-    cx.types.of(Ty::Dyn(at, d.mutability, d.holds, f))
+    let regions = cx.types.names.list(&regions);
+    let params = cx.types.list(&params);
+    cx.types.fn_id(FnTy { regions, caps, params, ret, limit: None, portable: false })
 }
 
 fn is_borrow(cx: &Cx, t: TypeId) -> Bool with Panic {

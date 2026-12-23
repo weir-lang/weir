@@ -253,11 +253,13 @@ pub struct Const {
 }
 
 /// A `const` elaboration names: one it adds to the file's module for an expression written in
-/// place, which is read at module scope (surface.md §10), or a `const _` (§3). No expression
-/// names it, nothing reports it unused and `weir interface` lists none.
+/// place, which is read at module scope (surface.md §10), a `const _` (§3), or a `const` of a
+/// block (§5). No expression outside its block names it, only a block's is reported unused, and
+/// `weir interface` lists none.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lifted {
-    /// The expression as written (`_` for a `const _`), which messages show for its name.
+    /// The expression as written (`_` for a `const _`, a block's `const`'s name), which messages
+    /// show for its name.
     pub shown: String,
     pub from: LiftedFrom,
 }
@@ -276,6 +278,9 @@ pub enum LiftedFrom {
     Check,
     /// `default__S__0f`, of the field's type: struct `S`'s field `f` written `f: τ = e`.
     Default,
+    /// `N__kb`: a `const N` among a block's statements, which the names it is in scope of are
+    /// written as (`Builder::const_name`).
+    Block,
 }
 
 /// `effect Name<tparams> [: Parent (+ Parent)*] [default battr+] { ops }`.
@@ -437,10 +442,19 @@ pub struct Enum {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Variant {
     pub name: Ident,
-    pub fields: Vec<Ty>,
+    pub payload: Payload,
     /// `from V(X)`: `?` on a `Result<_, X>` wraps its error by this variant (surface.md §3).
     pub converts: bool,
     pub span: Span,
+}
+
+/// What a variant holds, in declared order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Payload {
+    /// `V` or `V(A, B)`.
+    Positional(Vec<Ty>),
+    /// `V { f: A, g: B = e }`: one field or more.
+    Named(Vec<Param>),
 }
 
 /// A function, or a method of an `impl` (then `recv` may be set).
@@ -957,6 +971,13 @@ pub struct FieldInit {
     pub value: Expr,
 }
 
+/// The braces of a literal: the fields given, as written, and `..base`, which gives the others.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldInits {
+    pub fields: Vec<FieldInit>,
+    pub base: Option<Box<Expr>>,
+}
+
 /// A `match` pattern (surface.md §5). A name starting with an uppercase letter is a variant, any
 /// other name a binder.
 #[derive(Clone, Debug, PartialEq)]
@@ -971,8 +992,8 @@ pub enum Pattern {
         args: Option<Vec<Pattern>>,
         span: Span,
     },
-    /// `[m::]S { f: p, g, .. }`: each named field's pattern (`g` alone is the binder `g`), and
-    /// whether `..` stands for the others.
+    /// `[m::]S { f: p, g, .. }`, a struct's or a variant's with named fields: each named field's
+    /// pattern (`g` alone is the binder `g`), and whether `..` stands for the others.
     Struct {
         path: Vec<Ident>,
         fields: Vec<(Ident, Pattern)>,
@@ -1184,11 +1205,11 @@ pub enum ExprKind {
         args: Vec<Expr>,
     },
     Field(Box<Expr>, Ident),
-    /// `Path[::<τ̄>] { f: e, … }`
+    /// `Path[::<τ̄>] { f: e, …, ..base }`: a struct, or a variant with named fields.
     StructLit {
         path: Vec<Ident>,
         targs: Option<Vec<Ty>>,
-        fields: Vec<FieldInit>,
+        init: FieldInits,
     },
     /// `new[[c]] Path[::<τ̄>] { … }`, `new[[c]] Path[::<τ̄>](…)` or a nullary `new[[c]] Path`
     New {
@@ -1204,7 +1225,14 @@ pub enum ExprKind {
     /// `e?`
     Try(Box<Expr>),
     /// `a ?? b`: `match a { Some(v) => v, None => b }` (surface.md §5).
-    Coalesce(Box<Expr>, Box<Expr>),
+    Coalesce {
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+        /// The `??`, and the blanks around it where nothing else stands between the operands.
+        op: Span,
+        /// `lhs` is written in parentheses, which its span leaves out.
+        grouped: bool,
+    },
     /// `base[i]` (one byte), or `base[lo..hi]` (a range, only under `&` or `&mut`).
     Index {
         base: Box<Expr>,
@@ -1339,10 +1367,10 @@ pub enum ExprKind {
         closure: Box<Expr>,
     },
     OnAbort(Box<Expr>, Guard),
-    /// `destroy[[caps]] x`
+    /// `destroy[[caps]] x`, `destroy x.f`: `place` a name or a path of fields from one.
     Destroy {
         caps: Option<Vec<CapArg>>,
-        var: Ident,
+        place: Box<Expr>,
     },
     Forget(Ident),
     Discard(Ident),
@@ -1428,10 +1456,10 @@ pub enum FieldDomain {
     VariantFields(Ident),
 }
 
-/// What `new` allocates: a struct literal's fields, or a variant's payload (`None` for a
-/// nullary variant written without parentheses).
+/// What `new` allocates: a literal's braces (a struct's, or a variant's with named fields), or a
+/// variant's positional payload (`None` for a nullary variant written without parentheses).
 #[derive(Clone, Debug, PartialEq)]
 pub enum NewInit {
-    Struct(Vec<FieldInit>),
+    Named(FieldInits),
     Variant(Option<Vec<Expr>>),
 }

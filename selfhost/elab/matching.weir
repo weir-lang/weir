@@ -8,6 +8,7 @@ use ast::{MatchMode, Mutability};
 use builtin::{Array, Op};
 use elab::call;
 use elab::chain::{all, both};
+use elab::constant;
 use elab::control::{join};
 use elab::core::{Arm, Call, Callee, Init, Node, NodeId, Pat, Stmt, Written};
 use elab::cx::{Cx};
@@ -263,7 +264,10 @@ pub fn match_(cx: &mut Cx, m: hir::Match, want: Option<TyId>) -> NodeId with All
         // What is not tested at once is held first.
         let name = cx.place_name();
         let init = match s.lent {
-            Some(b) if !s.held => place::one_borrow(cx, b, s.node),
+            Some(b) if !s.held => {
+                let on = cx.hoist(s.node);
+                place::one_borrow(cx, b, on)
+            },
             _ => s.node,
         };
         cx.bind_as(name, name, cx.ty(init));
@@ -334,9 +338,16 @@ fn scrutinee(cx: &mut Cx, borrow: Option<Mutability>, x: ExprId, tests: Bool) ->
             let ty = place::target(cx, cx.ty(n)) ?? cx.ty(n);
             return Scrutinee { lent: borrow, node: n, ty, matched: ty, held: true }
         };
-        let n = place::place(cx, x, Use::Read, None);
+        let n = place::place(cx, x, Use::Borrow(m), None);
         let ty = cx.ty(n);
-        return Scrutinee { lent: borrow, node: n, ty, matched: ty, held: false }
+        // A constant's borrow is the static's, held as any borrow is.
+        let held = m == Mutability::Shared && constant::is_constant(cx, n);
+        if held {
+            n = constant::operand(cx, m, n);
+            held = !cx.core.is_place(n);
+            if held { n = place::one_borrow(cx, m, n) }
+        };
+        return Scrutinee { lent: borrow, node: n, ty, matched: ty, held }
     };
     let moved = cx.here.moved.len();
     let n = expr(cx, x, None);

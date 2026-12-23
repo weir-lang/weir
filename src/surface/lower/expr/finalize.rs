@@ -126,6 +126,13 @@ impl BodyLowerer<'_> {
         if let Some(d) = self.per.deferred.remove(&id) {
             self.settle_deferred(e, d);
         }
+        if let Some(op) = self.per.deferred_bits.remove(&id)
+            && self.infer.resolve(self.ity(id)) == ITy::Bool
+            && let ExprKind::Call { args, .. } = std::mem::replace(&mut e.kind, ExprKind::Unit)
+        {
+            let [l, r] = <[Expr; 2]>::try_from(args).expect("two operands");
+            e.kind = self.bool_bits(op, l, r, span);
+        }
         // An unsuffixed literal that settled to a fixed width carries it: Core W types a bare
         // `Int` literal from its context, which a comparison's left operand or a built-in's
         // argument (`bit_xor(14695981039346656037, seed)`) does not have. A literal past `Int`'s

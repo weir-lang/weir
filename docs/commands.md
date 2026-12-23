@@ -556,17 +556,22 @@ weir fmt --write examples std/buf.weir
 ### weir elaborate
 
 ```text
-usage: weir elaborate [--format human|short|json] <file.w|file.weir>
+usage: weir elaborate [--reached] [--format human|short|json] <file.w|file.weir>
 ```
 
 Prints the Core W a surface program elaborates to (a `.w` program is printed back), its warnings and errors on stderr in the `human` or `short` layout. `--format json` prints the elaboration's diagnostics as `weir check --format json` does, and no Core W.
 
-A file with no `main` (a library, a std module) elaborates too and is printed whole, so two binaries' output over std compares byte for byte.
+The program is printed as `weir check` judges it: every item of its own files, since each is checked whether or not anything calls it, and the std items they reach.
+The prelude's items (`Option`, `Alloc`, …) are never printed: another reader of the text needs src/prelude.rs's too.
+`--reached` prints only the items `main` reaches by name, still a program on its own: an item, an enum by a variant's name, an `impl` once its trait and its type are reached, and a `link` or `model` handler once its effect is.
+It takes a word for a name wherever it stands, so it prints more than runs; `weir build --instances` lists what a build compiles.
+A file with no `main` (a library, a std module) elaborates too and is printed whole, so two binaries' output over std compares byte for byte; `--reached` refuses one (exit 2).
 
-Exit: 0, 1 with `S-` diagnostics.
+Exit: 0, 1 with `S-` diagnostics, 2 for `--reached` with no `main`.
 
 ```sh
 weir elaborate examples/tour.weir
+weir elaborate --reached examples/wc.weir
 ```
 
 ### weir query
@@ -866,7 +871,7 @@ weir lsp   # started by the editor: see editors/nvim/, editors/vscode/, editors/
 | `WEIR_KEEP_ELIDED=1` | `weir build` | the reference build of the native differential: a `[p]` site whose check the checker's facts entail, which native code computes unchecked (core.md §1.3), keeps its check, and a failure halts `an entailed check failed` at the site instead of panicking; read once. A run of the native suites under it with no such halt shows no record was wrong |
 | `WEIR_HOME` | `weir fetch` and every command that reads dependencies | the dependency cache |
 | `XDG_CACHE_HOME` | `weir check`, `weir build`, `weir fetch`, `weir lsp`, `weir run`, `weir explore`, `weir test` | the caches' parent (default `~/.cache`) |
-| `WEIR_CHECK_CACHE=0` | `weir check`, `weir build`, `weir run`, `weir explore`, `weir test` | reads and keeps no check, IR, object list or test result (below); does not disable clang's object reuse |
+| `WEIR_CHECK_CACHE=0` | `weir check`, `weir build`, `weir run`, `weir explore`, `weir test` | reads and keeps no check, IR, object list or test result (below); any other value (`off`) leaves them on; does not disable clang's object reuse |
 | `WEIR_TEST_CACHE=0` | `weir test` | reruns interpreted tests even if a result was kept; the check can still be reused |
 | `WEIR_CHECK_THREADS` | every command that checks, `weir lsp` | how many threads a check runs its instance checks on (default: the cpus the process may run on; `1` checks on one). Output is the same at any count: each check a worker ran ahead is kept only where what it read is what the one-thread order reads there, and checked again otherwise; read once |
 | `TMPDIR` | `weir build` | scratch files, and the runtime cache when no home is known |
@@ -1183,7 +1188,7 @@ An rlimit (`RLIMIT_AS`, `RLIMIT_DATA`) would not do: ThreadSanitizer builds, whi
 - `--iterate` skips what the last pass caught or found unviable (by key, `caught.keys` and `unviable.keys`) and carries those into this pass's lists, so a slow pass can be stopped, its kills merged and the rest rerun on more cpus, losing only the mutants in flight; its missed, timed-out and deferred mutants run again;
 - `--no-defer` judges every mutant (above);
 - `--rerecord` reuses no kept recording;
-- `--list` prints each mutant's route;
+- `--list` prints each mutant's route, and names on stderr an exclusion that matches no mutant, which a pass refuses;
 - `--keep` keeps the scratch trees;
 - `--only-test <target::name>` (repeatable, with `--re`) proves a kill without the fixed cost: it runs only those tests under only those mutants, each mutant's tests a process per target, and prints `caught <mutant> by <target::name>` or `MISSED <mutant>` per mutant, then `weir-mutants: --only-test: …`; exit 0, 2 or 3 as a pass. It writes nothing to mutants.out.
 

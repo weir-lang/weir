@@ -5,9 +5,9 @@
 use super::ty::{BOUND_COMPONENTS, TpSite};
 use super::*;
 
-/// Core W's type names, and `Self`, which names an impl's own type.
+/// The built-in type names, and `Self`, which names an impl's own type.
 fn type_keyword(name: &str) -> bool {
-    name == "Self" || TYPE_KEYWORDS.contains(&name)
+    name == "Self" || type_word(name)
 }
 
 /// The attributes written after a handler's `:`.
@@ -398,7 +398,7 @@ impl<'s> Parser<'s> {
     }
 
     /// `const NAME: ty = e;`, after `const`.
-    fn const_decl(&mut self) -> PResult<()> {
+    pub(super) fn const_decl(&mut self) -> PResult<()> {
         self.decl_name("const")?;
         self.expect_sym(Sym::Colon)?;
         self.ty()?;
@@ -513,12 +513,7 @@ impl<'s> Parser<'s> {
             self.comma_list(Sym::LBrace, Sym::RBrace, |p| {
                 p.doc_sub(SyntaxKind::Param, |p| {
                     p.eat_kw("pub");
-                    p.field_named("a struct field")?;
-                    // `= e`: the field's default, a `const` (surface.md §3).
-                    if p.eat_sym(Sym::Assign) {
-                        p.expr()?;
-                    }
-                    Ok(())
+                    p.defaulted_field("a struct field")
                 })
             })?;
         }
@@ -544,9 +539,39 @@ impl<'s> Parser<'s> {
                     p.bump_kw();
                 }
                 p.decl_name("variant")?;
+                if p.is_sym(Sym::LBrace) {
+                    return p.variant_fields();
+                }
                 p.opt_list(Sym::LParen, Sym::RParen, Self::ty)
             })
         })
+    }
+
+    /// `{ f: A, g: B = e }` of a variant: a struct's fields, as visible as the enum.
+    fn variant_fields(&mut self) -> PResult<()> {
+        if self.is_sym_at(1, Sym::RBrace) {
+            return self.err_here("a variant with no fields is its name alone, without braces");
+        }
+        self.comma_list(Sym::LBrace, Sym::RBrace, |p| {
+            p.doc_sub(SyntaxKind::Param, |p| {
+                if p.is_kw("pub") && !p.is_sym_at(1, Sym::Colon) {
+                    let msg = "a variant's fields are as visible as its enum: drop the `pub`";
+                    p.errors
+                        .push(SurfaceError::new(SRule::Parse, p.span(), msg));
+                    p.bump_kw();
+                }
+                p.defaulted_field("a variant's field")
+            })
+        })
+    }
+
+    /// `name: ty [= e]`, a field of `what`; `e` its default, a `const` (surface.md §3).
+    fn defaulted_field(&mut self, what: &str) -> PResult<()> {
+        self.field_named(what)?;
+        if self.eat_sym(Sym::Assign) {
+            self.expr()?;
+        }
+        Ok(())
     }
 
     /// A `fn` item or an impl's method; `trait_impl`: a method of `impl Tr for T`, which

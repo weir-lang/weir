@@ -1,0 +1,202 @@
+// Struct updates, `S { f: e, …, ..base }` (docs/surface.md §5): `base` runs last and gives every
+// field not written, read from it where each is `copy`, else moved out as it is taken apart.
+use std::buf::{Buf};
+use ast::{Destr, MatchMode};
+use elab::core::{Arm, Init, Node, NodeId, Pat};
+use elab::cx::{Cx};
+use elab::hir::{Expr, ExprId, UnOp};
+use elab::lower::{after};
+use elab::make::{Made, operand, stays};
+use elab::name::{Fresh, Name, SELF};
+use elab::place;
+use elab::place::{is_copy, member};
+use elab::prog::{Param, Sort};
+use elab::types::{Binds, DataId, NEVER, Region, Ty, TyId, UNIT};
+use refuse::{Refuse};
+use table::{put, rows};
+
+// The update of struct `d` at `m` whose fields `given` are lowered, its others from `base`.
+pub fn update(cx: &mut Cx, d: DataId, m: Made, given: &mut Buf<Init>, base: ExprId) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let taken: Buf<Param> = Buf::new();
+    for f in rows(&cx.prog.fields, cx.prog.fields_of(d)) {
+        if !given.iter().any(|g| g.name == f.param.name) { taken.push(f.param) }
+    };
+    let at = lowered(cx, d, m, &taken, base);
+    let from = cx.here.stmts.len();
+    let home = match cx.form(at) {
+        Ty::Named(e, home, args) if e == d => {
+            for k in 0..cx.types.tys(args).len() {
+                let (a, b) = (cx.types.tys(m.targs)[k], cx.types.tys(args)[k]);
+                cx.unify(a, b);
+            };
+            home
+        },
+        Ty::Var(_) => {
+            cx.unify(m.ty, cx.ty(at));
+            m.home
+        },
+        // The fields given run, then `base`, which never gives the others.
+        Ty::Never => {
+            bind(cx, given);
+            let b = cx.block_from(from, Some(at));
+            return cx.mk(Node::Block(b), NEVER)
+        },
+        _ => cx.later("an update from a value of another type"),
+    };
+    let copies = true;
+    for p in &mut taken {
+        let wanted = member(cx, d, m.home, m.targs, p.ty);
+        p.ty = member(cx, d, home, m.targs, p.ty);
+        cx.unify(wanted, p.ty);
+        copies = copies && is_copy(cx, p.ty)
+    };
+    // A field of a handler's state, or of the value dropped, is owned where it may be taken apart.
+    let owned = match cx.core.get(at) {
+        Node::Field(b, _) => if let Node::Var(x) = cx.core.get(b) { x == SELF } else { false },
+        Node::Deref(_, _) => false,
+        _ => true,
+    };
+    let linear = cx.prog.data(d).destr is Destr::Linear;
+    let made = if !linear && (copies || !owned) {
+        read(cx, d, m, given, &taken, at)
+    } else if owned {
+        apart(cx, d, m, given, &taken, at)
+    } else {
+        cx.later("an update that moves out of a borrow")
+    };
+    after(cx, from, made)
+}
+
+// `base` as a place, or a value of `d` whose home and type arguments are its own but where a field
+// `taken` names them.
+fn lowered(cx: &mut Cx, d: DataId, m: Made, taken: &Buf<Param>, base: ExprId) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    if cx.hir.get(base) is Expr::Index(_, _) | Expr::Unary(UnOp::Deref, _) {
+        return place::base(cx, base, place::Use::Read)
+    };
+    let home = if m.home.is_some() {
+        let here = cx.ambient();
+        Some(cx.infer.fresh_region(here))
+    } else {
+        None
+    };
+    let tparams = cx.prog.data(d).tparams;
+    let targs: Buf<TyId> = Buf::new();
+    for i in 0..tparams.count() {
+        let p = rows(&cx.prog.tparams, tparams)[i];
+        if !(p.sort is Sort::Type) { continue };
+        let named = false;
+        for f in taken { if names(cx, f.ty, p.name) { named = true } };
+        let t = if named { cx.types.tys(m.targs)[targs.len()] } else { cx.fresh_ty() };
+        targs.push(t)
+    };
+    let targs = cx.types.list(&targs);
+    let want = cx.types.of(Ty::Named(d, home, targs));
+    place::place(cx, base, place::Use::Read, Some(want))
+}
+
+// Whether type `t` names type parameter `p`: whether giving it one changes it.
+fn names(cx: &mut Cx, t: TyId, p: Name) -> Bool with Alloc, Panic {
+    let b = Binds::new();
+    b.home = Region::Home;
+    b.types.push((p, UNIT));
+    cx.types.subst(t, &b) != t
+}
+
+// The struct with the fields `taken` read from `at`, which stays whole.
+fn read(
+    cx: &mut Cx,
+    d: DataId,
+    m: Made,
+    given: &mut Buf<Init>,
+    taken: &Buf<Param>,
+    at: NodeId,
+) -> NodeId with Alloc, Panic {
+    let place = if cx.core.is_place(at) || cx.is_const_path(at) {
+        at
+    } else {
+        bind(cx, given);
+        held(cx, at)
+    };
+    for p in taken {
+        let of = again(cx, place);
+        given.push(Init { name: p.name, value: cx.mk(Node::Field(of, p.name), p.ty) })
+    };
+    literal(cx, d, m, given)
+}
+
+// `match at { S(__w1, __u2) => S { f: e, g: __u2 } }`: what the update replaces is dropped where
+// the arm ends, once the new value is made.
+fn apart(
+    cx: &mut Cx,
+    d: DataId,
+    m: Made,
+    given: &mut Buf<Init>,
+    taken: &Buf<Param>,
+    at: NodeId,
+) -> NodeId with Alloc, Panic {
+    bind(cx, given);
+    let on = match cx.core.get(at) {
+        Node::Var(x) => {
+            cx.here.moved.push(x);
+            at
+        },
+        Node::Field(_, _) => at,
+        _ => operand(cx, at),
+    };
+    let binders: Buf<Name> = Buf::new();
+    let fields = cx.prog.fields_of(d);
+    for i in 0..fields.count() {
+        let name = rows(&cx.prog.fields, fields)[i].param.name;
+        let Some(p) = taken.iter().find(|p| p.name == name).copied() else {
+            binders.push(cx.wild_name());
+            continue
+        };
+        let x = cx.temp_name(Fresh::Operand);
+        binders.push(x);
+        given.push(Init { name, value: cx.mk(Node::Var(x), p.ty) })
+    };
+    let body = literal(cx, d, m, given);
+    let binders = put(&mut cx.core.names, &binders);
+    let pats = put(&mut cx.core.pats, &[Pat { data: d, variant: 0, binders }]);
+    let arms = put(&mut cx.core.arms, &[Arm { pats, body }]);
+    cx.mk(Node::Match(MatchMode::Value, on, arms), m.ty)
+}
+
+fn literal(cx: &mut Cx, d: DataId, m: Made, given: &Buf<Init>) -> NodeId with Alloc, Panic {
+    let inits = put(&mut cx.core.inits, given);
+    cx.mk(Node::Struct(d, m.targs, inits), m.ty)
+}
+
+// Binds the fields given, as written, ahead of what `base` then runs.
+fn bind(cx: &mut Cx, given: &mut Buf<Init>) with Alloc, Panic {
+    for g in given { if !stays(cx, g.value) { g.value = operand(cx, g.value) } }
+}
+
+// `n` as a place read more than once: the value it is rooted at is bound first.
+fn held(cx: &mut Cx, n: NodeId) -> NodeId with Alloc, Panic {
+    if cx.core.is_place(n) { return n };
+    let of = match cx.core.get(n) {
+        Node::Field(b, f) => Node::Field(held(cx, b), f),
+        Node::Deref(b, caps) => Node::Deref(held(cx, b), caps),
+        _ => return operand(cx, n),
+    };
+    cx.mk(of, cx.ty(n))
+}
+
+// Place `n`, or a path of a `const`, once more.
+fn again(cx: &mut Cx, n: NodeId) -> NodeId with Alloc, Panic {
+    let of = match cx.core.get(n) {
+        Node::Field(b, f) => Node::Field(again(cx, b), f),
+        Node::Deref(b, caps) => Node::Deref(again(cx, b), caps),
+        same => same,
+    };
+    cx.mk(of, cx.ty(n))
+}

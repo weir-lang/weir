@@ -91,27 +91,27 @@ impl BodyLowerer<'_> {
             return self.error_node(span);
         };
         // A range without an end reads its base twice, for its length too: a base that is no
-        // path of places is bound first, as `&e`'s operand is.
+        // path of places is bound first, as `&e`'s operand is, and so is one through an element
+        // under `&mut`, whose borrow a second reading of the element would end.
         if let ast::IndexArg::Range { hi: None, .. } = index
             && !view.is_array()
-            && !read_again(base)
+            && !(read_again(base) && (!mutable || is_place(base)))
         {
-            let before = self.before();
             let (e, t) = self.lower_expr(&Self::byte_view(base, view, mutable), None);
-            let place = self.hoist_borrowed_temp(before, e, &t, base.span);
+            let bound = match e.kind {
+                ExprKind::Var(_) => e,
+                _ => self.bind_value_temp(e, &t, base.span),
+            };
+            let ExprKind::Var(name) = &bound.kind else {
+                unreachable!("a temporary is a local")
+            };
             // A scope of its own: a peek at the range leaves no local behind.
             self.push_scope();
-            let out = (self.place_ast(&place, base.span))
-                .map(|b| self.lower_index_borrow(mutable, &b, index, span, expected));
+            let name = self.bind_local(name, None, t);
+            let b = Self::name_ast(&name, base.span);
+            let out = self.lower_index_borrow(mutable, &b, index, span, expected);
             self.pop_scope();
-            return out.unwrap_or_else(|| {
-                self.err(
-                    SRule::Type,
-                    span,
-                    "a range without an end (`v[a..]`) reads its base twice, and this base is a temporary after other code of the statement: bind it first, `let v = …;`, and use `v`",
-                );
-                self.error_node(span)
-            });
+            return out;
         }
         match index {
             ast::IndexArg::Range { lo, hi }
@@ -186,14 +186,24 @@ impl BodyLowerer<'_> {
         Some(ast::Expr { kind, span })
     }
 
+    /// The type of the elements of `base`, for a value written before `base` is lowered: `None`
+    /// where it is not yet known and `base` is no place, whose type would be the lookup's own.
+    pub(super) fn elem_hint(&mut self, base: &ast::Expr) -> Option<ITy> {
+        let place = super::array::is_place(base);
+        self.peek(base, |bl, t| {
+            let t = bl.infer.resolve(&bl.view_elem(t)?);
+            (place || !(bl.infer.has_unsolved(&t) || bl.infer.holds_open_region(&t))).then_some(t)
+        })
+    }
+
     /// The element type a range of `base` holds, as a message names it, when `base` is an
     /// array, a `Buf` or a slice of elements other than `u8`; `None` for bytes.
     fn range_elem(&mut self, base: &ast::Expr) -> Option<String> {
-        let t = self.peek(base, |bl, ty| bl.view_elem(ty))?;
-        if self.infer.shallow_resolve(&t).is_u8() {
-            return None;
-        }
-        Some(self.infer.zonk_lossy(&t).to_string())
+        self.peek(base, |bl, ty| {
+            let t = bl.view_elem(ty)?;
+            let t = bl.infer.literal_default(&t).unwrap_or(t);
+            (!bl.infer.shallow_resolve(&t).is_u8()).then(|| bl.infer.zonk_lossy(&t).to_string())
+        })
     }
 
     /// The view `base[…]` indexes, peeked once; `None`, reported as `S-Type` at `span`, when no
@@ -494,7 +504,7 @@ impl BodyLowerer<'_> {
         };
         let bv = format!("__bv{k}");
         if bin.is_none()
-            && let Some(elem) = self.peek(base, |bl, t| bl.view_elem(t))
+            && let Some(elem) = self.elem_hint(base)
         {
             self.let_types.insert(bv.clone(), elem);
         }

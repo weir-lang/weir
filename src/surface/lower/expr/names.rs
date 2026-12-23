@@ -15,11 +15,11 @@ impl<'a> BodyLowerer<'a> {
     ) -> (Expr, ITy) {
         if id.name == "self" {
             if self.local_key(id) == SELF_PARAM
-                && let Some(ty) = self.lookup_local(SELF_PARAM)
+                && let Some(Local { ty, core, .. }) = self.local(SELF_PARAM).cloned()
             {
-                self.caps.mark_moved(SELF_PARAM);
+                self.caps.mark_moved(&core);
                 self.unify_expected(expected, &ty);
-                return self.typed(ExprKind::Var(SELF_PARAM.into()), span, ty);
+                return self.typed(ExprKind::Var(core), span, ty);
             }
             // A handler's state is no value: Core W types `self` whole as an error, and
             // the `Field` arm reads `self.f` from the clause context.

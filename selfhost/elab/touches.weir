@@ -27,6 +27,9 @@ pub enum Spot: forget copy {
     State,
     // What the program shows outside: its trace.
     World,
+    // The values whose drop runs something, which code that ends the statement drops, the last made
+    // first.
+    Made,
 }
 
 impl Eq for Spot = DeriveEq;
@@ -488,7 +491,11 @@ impl Touches {
         Alloc,
         Panic,
     {
-        match cx.core.get(n) {
+        let form = cx.core.get(n);
+        if form is Node::Variant(_, _) { return };
+        let ty = cx.ty(n);
+        if carries(cx, ty).drops { d.writes.push(Spot::Made) };
+        match form {
             Node::Var(_) | Node::Field(_, _) | Node::ReflectField(_, _) | Node::Deref(_, _) => {
                 return self.place(cx, n, Use::Read, d, parts)
             },
@@ -529,7 +536,7 @@ impl Touches {
                     d.both(Spot::Behind(x, WHOLE))
                 }
             },
-            Node::Activate(_, _) | Node::Par(_) | Node::Resume(_, _) | Node::Cancel(_) => {
+            Node::Activate(_, _) | Node::Par { .. } | Node::Resume(_, _) | Node::Cancel(_) => {
                 d.outside()
             },
             Node::Abort(_) | Node::Return(_, _) | Node::Break(_, _) | Node::Continue(_) => {

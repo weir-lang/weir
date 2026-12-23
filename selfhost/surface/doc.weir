@@ -246,8 +246,7 @@ impl Draft {
 
     fn items(&mut self, o: Opening, edge: Mark) -> Inside with Alloc {
         let Opening { list } = o;
-        // A comment on the opening delimiter's line breaks nothing around it.
-        self.hard = false;
+        // A comment on the opening delimiter's line is inside the list.
         self.last_hard = false;
         let items = self.ops.len();
         self.ops.push(Op::Items(0));
@@ -276,8 +275,8 @@ impl Draft {
         let Scope { at, hard: before } = list;
         let to = self.here();
         if let List(_, shapes) = self.ops[at] { self.ops[at] = Op::List(to, shapes) };
-        // Nor does one on the closing delimiter's.
-        self.hard = hard || before
+        // One on the closing delimiter's is outside it, in what is around it.
+        self.hard = self.hard || hard || before
     }
 }
 
@@ -378,21 +377,11 @@ impl Draft {
                     out.mark(m, here);
                     continue
                 },
-                Indent(end) => Frame { end, shape: here.shape, indent: here.indent + INDENT },
-                Items(end) => Frame {
-                    end,
-                    shape: here.shape,
-                    indent: if here.shape == Shape::Spilled {
-                        here.indent
-                    } else {
-                        here.indent + INDENT
-                    },
-                },
-                Last(end) => Frame {
-                    end,
-                    shape: if here.shape == Shape::Flat { Shape::Flat } else { Shape::Broken },
-                    indent: here.indent,
-                },
+                Indent(end) => Frame { end, indent: here.indent + INDENT, ..here },
+                Items(end) if here.shape == Shape::Spilled => Frame { end, ..here },
+                Items(end) => Frame { end, indent: here.indent + INDENT, ..here },
+                Last(end) if here.shape == Shape::Flat => Frame { end, ..here },
+                Last(end) => Frame { end, shape: Shape::Broken, ..here },
                 Group(end, shapes) | List(end, shapes) => {
                     outer.push(here);
                     let shape = if here.shape != Shape::Broken {
@@ -400,7 +389,7 @@ impl Draft {
                     } else {
                         choose(shapes, ops, i, end, &outer, width.saturating_sub(out.column()))
                     };
-                    here = Frame { end, shape, indent: here.indent };
+                    here = Frame { end, shape, ..here };
                     continue
                 },
             };

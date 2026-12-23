@@ -483,6 +483,8 @@ enum Val<'a> {
     },
     /// The address of byte global `@.bytes.id`.
     Bytes(usize),
+    /// The address of `@.data.id`.
+    Data(usize),
 }
 
 impl Display for Val<'_> {
@@ -499,6 +501,7 @@ impl Display for Val<'_> {
                 "getelementptr inbounds ({{ i64, [{len} x i8] }}, ptr @.str.{id}, i64 0, i32 1, i64 0)"
             ),
             Val::Bytes(id) => write!(f, "@.bytes.{id}"),
+            Val::Data(id) => write!(f, "@.data.{id}"),
         }
     }
 }
@@ -991,12 +994,11 @@ struct Emitter<'a> {
     /// Each `@.str.N` global's `N`, by contents, and the contents by `N`.
     strings: FxMap<&'a str, usize>,
     string_list: Vec<&'a str>,
-    /// The same for the `@.bytes.N` globals (byte strings, `Rvalue::ConstData` without
-    /// addresses).
+    /// The same for the `@.bytes.N` globals (byte strings, `ConstData` of bytes alone).
     bytes: FxMap<&'a [u8], usize>,
     byte_list: Vec<&'a [u8]>,
-    /// The `@.data.N` globals (`Rvalue::ConstData` holding addresses) by contents, and each
-    /// one's definition by `N`.
+    /// The `@.data.N` globals (every other `ConstData`) by contents, and each one's definition
+    /// by `N`.
     data: HashMap<&'a ConstData, usize>,
     data_list: Vec<String>,
     intrinsics: BTreeSet<Intrinsic>,
@@ -1173,6 +1175,16 @@ impl<'a> Emitter<'a> {
         ));
         self.data.insert(d, id);
         id
+    }
+
+    /// The address of the one read-only global that holds `d`, whether a use copies it
+    /// (`Rvalue::ConstData`) or borrows it (`Operand::Static`): `@.bytes.N` for bytes alone,
+    /// aligned to 1, else `@.data.N`, which keeps the value's alignment.
+    fn const_global(&mut self, d: &'a ConstData) -> Val<'a> {
+        match d.relocs.is_empty() && d.align <= 1 {
+            true => Val::Bytes(self.intern_bytes(&d.bytes)),
+            false => Val::Data(self.intern_data(d)),
+        }
     }
 
     fn emit_fn(&mut self, b: &mut Body<'a>) {
@@ -1761,6 +1773,7 @@ impl<'a> Emitter<'a> {
                 Val::Fn(rt.name())
             }
             Operand::Bytes(bytes) => Val::Bytes(self.intern_bytes(bytes)),
+            Operand::Static(d) => self.const_global(d),
             Operand::Addr(p) => self.emit_place_addr(b, p).ptr,
             Operand::Place(p) => {
                 assert_ne!(self.pass(p.ty), Pass::Mem, "a value in memory loaded whole");
@@ -2413,11 +2426,7 @@ impl<'a> Emitter<'a> {
             }
             Rvalue::ZeroInit(t) => Self::store(b, self.ir(*t), zero_val(*t), &dst_addr),
             Rvalue::ConstData(d) => {
-                let src = if d.relocs.is_empty() {
-                    format!("@.bytes.{}", self.intern_bytes(&d.bytes))
-                } else {
-                    format!("@.data.{}", self.intern_data(d))
-                };
+                let src = self.const_global(d);
                 let cpy = Intrinsic::MemCpy;
                 self.intrinsics.insert(cpy);
                 ir!(

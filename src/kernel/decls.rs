@@ -534,8 +534,13 @@ impl<'p> W<'p> {
                 name,
                 shown: _,
                 fields,
+                names,
                 span,
             } = v;
+            // The model's payloads are positional, so W-Name's one judgment of these is weir's.
+            if (names.iter().enumerate()).any(|(i, n)| names[..i].contains(n)) {
+                w.reject("two payload fields of one name", *span)?;
+            }
             w.open('{');
             w.field("name", name);
             w.key("payload").list(fields, |w, (t, span)| {

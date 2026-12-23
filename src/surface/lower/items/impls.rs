@@ -122,6 +122,7 @@ pub(super) fn lower_impls<'a>(
                             .expect("an impl's `const` is written with its type");
                     let ty = lower_ty(env, written, TyScope::new(&impl_tp_names));
                     env.decls.declare_const(cname.clone(), ty);
+                    env.decls.declare_const_init(&cname, &c.init, Some(&head));
                     env.decls.declare_inherent_const(
                         head.clone(),
                         c.name.name.clone(),

@@ -901,6 +901,9 @@ impl<'p> Checker<'p> {
         served: &str,
     ) -> Option<String> {
         let need: Vec<&str> = rb.traits.iter().map(|(t, _)| t.as_str()).collect();
+        // Each field with no canonical handler, and each type that lacks one, named once.
+        let mut lacking: Vec<String> = Vec::new();
+        let mut lacks: Vec<(&Ty, &str)> = Vec::new();
         if let Ty::Param(p) = ty {
             let Some(have) =
                 tp_lookup(self.scope.tparams.tps(), p).and_then(|tp| tp.bound.reflect.as_ref())
@@ -949,9 +952,13 @@ impl<'p> Checker<'p> {
                     ));
                 }
                 for t in &need {
+                    if lacks.contains(&(&f.ty, *t)) {
+                        continue;
+                    }
                     let one = std::slice::from_ref(&f.ty);
                     if let Some(why) = self.unresolved_under(t, one, open, served, Link::Bound) {
-                        return Some(format!(
+                        lacks.push((&f.ty, *t));
+                        lacking.push(format!(
                             "field `{}: {}` of `{n}` has no canonical `{t}`{}",
                             f.name,
                             f.ty,
@@ -961,7 +968,7 @@ impl<'p> Checker<'p> {
                 }
             }
         }
-        None
+        (!lacking.is_empty()).then(|| lacking.join("; "))
     }
 
     /// R-Canon clauses 1–2 at the declarations, and the canonical handler's type arguments
@@ -1489,7 +1496,7 @@ impl<'p> Checker<'p> {
         // Each Δ_inst capability, as an argument the installation supplies, admits the bound's
         // capability of its effect.
         let row = self.idx.trait_row(&h.effect);
-        for ((p, cc), got) in h.caps.iter().zip(caps).zip(&s.bounds) {
+        for (i, ((p, cc), got)) in h.caps.iter().zip(caps).zip(&s.bounds).enumerate() {
             let assumed = match &cc {
                 CanonCap::Row(x, _) => {
                     match (row.iter().position(|r| *r == x.as_str())).and_then(|j| bs.bounds.get(j))
@@ -1509,6 +1516,28 @@ impl<'p> Checker<'p> {
                 "it needs {} of what an installation supplies",
                 needs.join(", ")
             );
+            // What in its clauses asks for each, as R-Bound says it of a call: the call that
+            // does, and the callee whose row may ask for less.
+            for (n, _) in &lacks {
+                let asks = (s.why.iter()).find(
+                    |k| matches!(&k.need, Need::Cap(j, m) if *j == i && m.slot() == n.slot()),
+                );
+                let Some(k) = asks else { continue };
+                let need = n.on(&p.name);
+                let (rule, span, why, req, hops) = match &k.root {
+                    Some(r) => (r.rule, r.span, &r.msg, &r.req, &r.hops[..]),
+                    None => (k.rule, k.span, &k.msg, &need, &[][..]),
+                };
+                if rule == Rule::Bound {
+                    msg.push_str(&format!("; {rule}: {why}"));
+                }
+                notes.extend(hops.iter().cloned());
+                notes.push(Note {
+                    span,
+                    msg: format!("{req} required here"),
+                    surface: None,
+                });
+            }
             // `shared` asks that a use borrow no state exclusively: say why the bound's is not.
             if lacks
                 .iter()

@@ -155,6 +155,12 @@ fn entry(s: &mut String, page: &Page<'_>, m: &Module, e: &Entry, level: usize) {
                 let _ = write!(s, ": {}", page.link(m, &d.replace('\n', " ")));
             }
             s.push('\n');
+            // A variant's documented fields.
+            for f in &x.members {
+                let doc = f.doc.as_deref().unwrap_or_default().replace('\n', " ");
+                let doc = page.link(m, &doc);
+                let _ = writeln!(s, "  - <a id=\"{}\"></a>`{}`: {doc}", f.anchor, f.decl);
+            }
         }
         s.push('\n');
     }

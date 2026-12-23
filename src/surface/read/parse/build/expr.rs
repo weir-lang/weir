@@ -38,9 +38,11 @@ impl<'s> Builder<'s> {
         let mut scopes = Vec::new();
         let mut stmts = Vec::new();
         let mut tail = None;
+        let outer = self.block_consts_in(n);
         for ch in n.child_nodes() {
             match ch.kind {
                 SyntaxKind::Error => {}
+                SyntaxKind::Const => self.block_const(ch),
                 SyntaxKind::StmtLet => {
                     let span = ch.span(self.file);
                     let ty = ch.child_node(SyntaxKind::Ty).map(|t| self.ty(t));
@@ -64,7 +66,7 @@ impl<'s> Builder<'s> {
                         );
                     stmts.push(match (pattern, els) {
                         (None, None) => Stmt::Let {
-                            name: self.first_ident(ch),
+                            name: self.const_name(self.first_ident(ch)),
                             ty,
                             init,
                             span,
@@ -72,7 +74,7 @@ impl<'s> Builder<'s> {
                         // A name before `else` is the pattern it is in a `match` arm.
                         (pattern, els) => Stmt::LetPat {
                             pattern: pattern
-                                .unwrap_or_else(|| Self::name_pattern(self.first_ident(ch))),
+                                .unwrap_or_else(|| self.name_pattern(self.first_ident(ch))),
                             ty,
                             init,
                             els,
@@ -90,6 +92,7 @@ impl<'s> Builder<'s> {
                 }
             }
         }
+        self.end_block_consts(outer);
         let end = n
             .tokens()
             .rev()
@@ -231,7 +234,7 @@ impl<'s> Builder<'s> {
                 }
                 ExprKind::Interp(parts)
             }
-            SyntaxKind::ExprName => ExprKind::Name(self.first_ident(n)),
+            SyntaxKind::ExprName => ExprKind::Name(self.const_name(self.first_ident(n))),
             SyntaxKind::ExprPath => ExprKind::Path(self.ident_toks(n)),
             SyntaxKind::ExprCall => {
                 let callee_node = n
@@ -352,12 +355,8 @@ impl<'s> Builder<'s> {
             SyntaxKind::ExprStructLit => {
                 let path = self.ident_toks(n);
                 let targs = self.targs_in(n);
-                let fields = self.field_inits_in(n);
-                ExprKind::StructLit {
-                    path,
-                    targs,
-                    fields,
-                }
+                let init = self.field_inits_in(n);
+                ExprKind::StructLit { path, targs, init }
             }
             SyntaxKind::ExprNew => {
                 let cap = n.child_node(SyntaxKind::CapArg).map(|c| self.cap_arg(c));
@@ -366,7 +365,7 @@ impl<'s> Builder<'s> {
                 let init = match n.child_node(SyntaxKind::Args) {
                     Some(a) => NewInit::Variant(Some(self.args(a))),
                     None if n.tokens().any(|t| t.kind == TokenKind::Sym(Sym::LBrace)) => {
-                        NewInit::Struct(self.field_inits_in(n))
+                        NewInit::Named(self.field_inits_in(n))
                     }
                     None => NewInit::Variant(None),
                 };
@@ -476,10 +475,21 @@ impl<'s> Builder<'s> {
                 ExprKind::Try(Box::new(inner))
             }
             SyntaxKind::ExprCoalesce => {
-                let mut exprs = n.child_nodes().map(|c| self.expr(c));
-                let lhs = exprs.next().unwrap();
-                let rhs = exprs.next().unwrap();
-                ExprKind::Coalesce(Box::new(lhs), Box::new(rhs))
+                let mut nodes = n.child_nodes();
+                let (l, r) = (nodes.next().unwrap(), nodes.next().unwrap());
+                let token = n.tokens().next().expect("the `??`").span(self.file);
+                let between = Span {
+                    lo: l.span(self.file).hi,
+                    hi: r.span(self.file).lo,
+                    ..token
+                };
+                let bare = self.src[between.lo as usize..between.hi as usize].trim() == "??";
+                ExprKind::Coalesce {
+                    lhs: Box::new(self.expr(l)),
+                    rhs: Box::new(self.expr(r)),
+                    op: if bare { between } else { token },
+                    grouped: l.kind == SyntaxKind::ExprParen,
+                }
             }
             SyntaxKind::ExprAssign => {
                 let mut exprs = n.child_nodes().map(|c| self.expr(c));
@@ -623,7 +633,7 @@ impl<'s> Builder<'s> {
                         body.stmts.insert(0, bind);
                         var
                     }
-                    None => self.first_ident(n),
+                    None => self.const_name(self.first_ident(n)),
                 };
                 match second {
                     Some(hi) => ExprKind::For {
@@ -795,8 +805,21 @@ impl<'s> Builder<'s> {
                 let caps = n
                     .child_node(SyntaxKind::CapArgs)
                     .map(|ca| self.cap_args(ca));
-                let var = self.first_ident(n);
-                ExprKind::Destroy { caps, var }
+                let path = n.child_node(SyntaxKind::ExprField);
+                let place = path.map_or_else(
+                    || {
+                        let var = self.first_ident(n);
+                        Expr {
+                            span: var.span,
+                            kind: ExprKind::Name(var),
+                        }
+                    },
+                    |p| self.expr(p),
+                );
+                ExprKind::Destroy {
+                    caps,
+                    place: Box::new(place),
+                }
             }
             SyntaxKind::ExprForget => {
                 let var = self.first_ident(n);
@@ -878,7 +901,7 @@ impl<'s> Builder<'s> {
         let clauses = n.children.split(|c| matches!(c, Child::Token(t) if t.kind == TokenKind::Sym(Sym::Comma)))
             .map(|part| {
                 let pattern = part.iter().find_map(|c| match c {
-                    Child::Token(t) if t.kind == TokenKind::Ident => Some(Pattern::Binder(self.ident_tok(t))),
+                    Child::Token(t) if t.kind == TokenKind::Ident => Some(Pattern::Binder(self.const_name(self.ident_tok(t)))),
                     Child::Node(p) if p.kind == SyntaxKind::Pattern => Some(self.pattern(p)),
                     _ => None,
                 }).expect("a parsed loop binding");
@@ -932,20 +955,25 @@ impl<'s> Builder<'s> {
     }
 
     /// A shorthand field `g` is `g: g`, the value the local `g` at the field name's span.
-    fn field_inits_in(&self, n: &Node) -> Vec<FieldInit> {
-        n.child_nodes_of(SyntaxKind::FieldInit)
+    fn field_inits_in(&self, n: &Node) -> FieldInits {
+        let base = (n.child_node(SyntaxKind::StructBase))
+            .and_then(|b| b.child_nodes().next())
+            .map(|e| Box::new(self.expr(e)));
+        let fields = n
+            .child_nodes_of(SyntaxKind::FieldInit)
             .map(|fi| {
                 let name = self.first_ident(fi);
                 let value = match fi.child_nodes().next() {
                     Some(e) => self.expr(e),
                     None => Expr {
                         span: name.span,
-                        kind: ExprKind::Name(name.clone()),
+                        kind: ExprKind::Name(self.const_name(name.clone())),
                     },
                 };
                 FieldInit { name, value }
             })
-            .collect()
+            .collect();
+        FieldInits { fields, base }
     }
 
     fn arm(&self, n: &Node) -> Arm {
@@ -1045,7 +1073,8 @@ impl<'s> Builder<'s> {
 
     /// The pattern a lone name is (surface.md §5): `_`, `true` or `false`, a variant when it
     /// starts with an uppercase letter, any other a binder.
-    fn name_pattern(id: Ident) -> Pattern {
+    fn name_pattern(&self, id: Ident) -> Pattern {
+        let id = self.const_name(id);
         match id.name.as_str() {
             "_" => Pattern::Wildcard(id.span),
             "true" | "false" => Pattern::Bool(id.name == "true", id.span),
@@ -1140,7 +1169,7 @@ impl<'s> Builder<'s> {
             };
         }
         if let Some(alt) = n.child_node(SyntaxKind::PatternAlt) {
-            let id = self.first_ident(n);
+            let id = self.const_name(self.first_ident(n));
             return Pattern::At(id, Box::new(self.pattern_alt(alt)), span);
         }
         // The lexer checked every escape of a string and reported a bad byte-string character.
@@ -1175,7 +1204,7 @@ impl<'s> Builder<'s> {
                     let name = self.first_ident(f);
                     let pat = match f.child_node(SyntaxKind::Pattern) {
                         Some(p) => self.pattern(p),
-                        None => Pattern::Binder(name.clone()),
+                        None => Pattern::Binder(self.const_name(name.clone())),
                     };
                     (name, pat)
                 })
@@ -1190,7 +1219,7 @@ impl<'s> Builder<'s> {
         let has_parens = n.tokens().any(|t| t.kind == TokenKind::Sym(Sym::LParen));
         let ids = self.ident_toks(n);
         if ids.len() == 1 && !has_parens {
-            return Self::name_pattern(ids.into_iter().next().unwrap());
+            return self.name_pattern(ids.into_iter().next().unwrap());
         }
         let args = has_parens.then(|| {
             n.child_nodes_of(SyntaxKind::Pattern)

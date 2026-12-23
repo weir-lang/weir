@@ -1647,7 +1647,8 @@ impl<'a, 'p> BodyElab<'a, 'p> {
     /// exit may destroy or consume while that borrow is in flight: `f.write(b, f.size()?)` is
     /// `{ let __t1 = b; let __t2 = f.size()?; f.write(__t1, __t2) }`.
     /// A borrow of a place, a literal and a closure stay where they are: evaluating them later
-    /// observes nothing. `true` when `e` was rewritten.
+    /// observes nothing. So does an operand bound already (`order::is_bound`), whose own slot an
+    /// exit drops in its turn. `true` when `e` was rewritten.
     fn bind_operands(&mut self, e: &mut Expr) -> bool {
         if self.unsafe_depth > 0 {
             return false;
@@ -1704,7 +1705,8 @@ impl<'a, 'p> BodyElab<'a, 'p> {
                     | ExprKind::ByteStr(_)
                     | ExprKind::Const(..)
                     | ExprKind::Closure { .. }
-            ) || matches!(&op.kind, ExprKind::Borrow(_, p) if p.is_place());
+            ) || matches!(&op.kind, ExprKind::Borrow(_, p) if p.is_place())
+                || matches!(&op.kind, ExprKind::Var(x) if order::is_bound(x));
             if stays {
                 continue;
             }

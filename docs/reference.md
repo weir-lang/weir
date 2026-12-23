@@ -60,7 +60,7 @@ No word is reserved by the lexer: the parser recognises each word below where it
 | limits (§6.7) | `names` `any` `only` `except` `ground` `edges` |
 | region names (§7) | `heap` `home` `caller` |
 
-The names of the built-in types (§9.1) cannot name a declaration of yours. A function of yours may have the name of a built-in function (§10).
+The names of the built-in types (§9.1) cannot name a declaration of yours. `Slice` and `Bytes` are free, except for a type parameter or an associated type: `[T]` and `[u8]` are how those types are written. A function of yours may have the name of a built-in function (§10).
 
 ```weir
 fn main() -> Int {
@@ -238,7 +238,7 @@ array = "[" ty ";" ( int | NAME | expr ) "]" ;    (* the length: a literal, a `u
 view  = "[" ty "]" ;                       (* only behind `&` or `&mut` *)
 ```
 
-`[T; N]` is `N` values of `T` stored inline, with no allocation; `[x; N]` repeats a `copy` value and `[a, b, c]` lists the elements. The elements have one type: an unsuffixed integer literal among them takes the type of the others, as an operand takes the other operand's (§1.4), so `[b'+', id, 0, 0]` with `id: u8` is a `[u8; 4]`, and so is `[b'?', 0, 0, 0]` (a byte literal is a `u8` where nothing else says), while `[0, 1]`, with nothing to say, is an `[Int; 2]`; a literal out of the type it takes (`[id, 300]`) and elements of two types (`[id, 1u16]`) are errors. `[]` is the empty array where the type it must have is written down as a `[T; 0]` (a `let` annotation, a parameter, a field, a result) and `T` is a number, `Bool`, `char`, `Str`, a tuple of them or an array of them: `let none: [i32; 0] = [];`, and `let e: [(u8, u8); 0] = [];` passed as `f(&e)` to an `&[(u8, u8)]`. It reads only that written type, never a later use; with none, write `[x; 0]` for an empty array of a `copy` element; `[]` makes no empty array of slices (`[&[u8]; 0]` is `S-Type`), and where an empty slice is what is wanted, `&[]` at an expected `&[T]` is one for the same `T`s, and `&xs[..0]` of a slice you have for any `T`. An array is `copy` when `T` is, `[u8; N]` included: passing or assigning it copies all `N` elements, so pass `&a` where no copy is meant. `&[T]` and `&mut [T]` are views of consecutive elements owned elsewhere: of an array, of a `Buf<T>` (std's growable buffer), or of part of either, written `&a[lo..hi]`. `[u8; N]` and `&[u8]` are the byte forms every I/O operation takes; a byte string literal is a `&[u8]`. `a.len()` is the length; indexing is §3.7.
+`[T; N]` is `N` values of `T` stored inline, with no allocation; `[x; N]` repeats a `copy` value and `[a, b, c]` lists the elements. The elements have one type: an unsuffixed integer literal among them takes the type of the others, as an operand takes the other operand's (§1.4), so `[b'+', id, 0, 0]` with `id: u8` is a `[u8; 4]`, and so is `[b'?', 0, 0, 0]` (a byte literal is a `u8` where nothing else says), while `[0, 1]`, with nothing to say, is an `[Int; 2]`; a literal out of the type it takes (`[id, 300]`) and elements of two types (`[id, 1u16]`) are errors. `[]` is the empty array of any `T`, a type parameter or a type that is not `copy` included: `let none: [i32; 0] = [];`, `f(&[])` at an `&[String]`. `T` comes from the type expected there or from a later use, as any inferred type does, and an `[]` nothing gives a type is `S-Type`. An array is `copy` when `T` is, `[u8; N]` included: passing or assigning it copies all `N` elements, so pass `&a` where no copy is meant. `&[T]` and `&mut [T]` are views of consecutive elements owned elsewhere: of an array, of a `Buf<T>` (std's growable buffer), or of part of either, written `&a[lo..hi]`. `[u8; N]` and `&[u8]` are the byte forms every I/O operation takes; a byte string literal is a `&[u8]`. `a.len()` is the length; indexing is §3.7.
 
 A length is a literal, a `usize` `const`, or a constant expression written in place, as Rust's: `[u64; (PAGE - 16) / 16]`, `[0u64; PAGE / size_of::<Slot>()]`. `size_of::<T>()` and `align_of::<T>()` are `T`'s size and alignment in bytes as `usize`s, padding and `align(N)` included, the layout native code lays it out by: a struct's fields in their declared order at C's offsets, an enum as Rust's `#[repr(C, u8)]` (its tag the smallest unsigned integer that numbers the variants, none for one variant, then each variant's fields as a C struct, so a field-less enum is 1 byte, `Option<u8>` 2 and `Option<u64>` 16), except that a field-less variant beside one holding only a borrow or a `Box` is that pointer, null (`Option<&T>` and `Option<Box<T>>` are 8). In a `const` or a length they are numbers the compiler knows, so a node can be sized from its fields' types and a page (`const CAP: usize = (4096 - size_of::<Header>()) / size_of::<Slot>();`). A length written in place is read where the module's items are: it may name `const`s and types, not a local, `Self` or a type parameter, so a length cannot yet depend on a type parameter's size (write one `const` per concrete type).
 
@@ -267,7 +267,7 @@ fn main() -> Int {
 reference = "&" [ "mut" ] ty ;
 ```
 
-`&T` is a shared borrow and `&mut T` an exclusive one, as in Rust, but with no lifetime parameters to write. A reference cannot outlive what it borrows, and `&` and `&mut` exclude each other both ways (rule R-Loan): an `&mut` or a write of a place ends the borrows of it taken before, a shared borrow of a place ends a live `&mut` of it unless it is taken through that `&mut` (`&*m`, `&m.f`), and a call ends what its footprint writes through its `&mut` operands. An `&mut` is a `copy` value, and copying it out of a place `m` (into a `let`, a struct, a closure, a call's argument, a return) is the reborrow `&mut *m`, as Rust's implicit reborrow: `m` stays usable, and a later write through `m` ends the copy and what was borrowed through it (`let b = m; *m = 2; *b` is R-Loan), as does a copy of a `copy` struct holding an `&mut` (design decision 86). So an `&mut` used again inside a later argument of a call that takes it, `put(b, put(b, 1))`, is R-Loan: bind the inner call with `let` first (docs/idioms.md §12). Every `&mut` argument of a call is two-phase, not only a method's receiver: it starts at the call, after the later arguments, so `g(&mut n, f(&n))` reads `n` first. Reading a local or a field by value takes no borrow, so it is allowed beside a live `&mut` of it; an index `a[i]` or a method taking `&self` borrows. A method call borrows its receiver with no `&` written, so an R-Loan report names that borrow by the call as written and points at the call: `let v = table.get(&key); table.insert("b", 2); v` is ``error[R-Loan]: `v` holds the shared loan of `table` that `table.get(&key)` takes, ended by the call `table.insert("b", 2)`, which writes through the receiver `table` `` at the use of `v`, with notes at both calls, and an indexed receiver is named as written too (`` the `&mut` borrow of `s[i]` that `s[i].set(3)` takes ``). `*r` reads or writes through a reference; a field access or method call goes through any number of references by itself. Locals are mutable without `mut`: the word appears only in `&mut` and on handler state (§6.3). A borrow or a dereference of a value that has no name is of a temporary that lives to the end of the enclosing block: `f(&Minus)`, `f(&Number(5))`, `*x.unwrap_or(&0)` and `first(&v).len` are accepted, and a borrow of such a temporary that would outlive the block is R-Escape. One limit as of 0.1.0: once a call of the same statement comes before it, only a literal, a `const` or a variant without fields is given a temporary (`f(g(), &0)` is accepted; `f(g(), &h())` and `g() + *h()` are W-Type "only places can be borrowed" or "dereferenced"), so bind the value with `let` first. Nor is such a value evaluated ahead of a read of a local it writes: `g(n, &bump(&mut n))` would hand `g` the `n` that `bump` wrote, so it is ``S-Type: this call writes `n`, which the statement read before it; bind the call with `let` first``, while `g(n, &bump(&mut m))` and `f(&bump(&mut n), n)` are accepted.
+`&T` is a shared borrow and `&mut T` an exclusive one, as in Rust, but with no lifetime parameters to write. A reference cannot outlive what it borrows, and `&` and `&mut` exclude each other both ways (rule R-Loan): an `&mut` or a write of a place ends the borrows of it taken before, a shared borrow of a place ends a live `&mut` of it unless it is taken through that `&mut` (`&*m`, `&m.f`), and a call ends what its footprint writes through its `&mut` operands. An `&mut` is a `copy` value, and copying it out of a place `m` (into a `let`, a struct, a closure, a call's argument, a return) is the reborrow `&mut *m`, as Rust's implicit reborrow: `m` stays usable, and a later write through `m` ends the copy and what was borrowed through it (`let b = m; *m = 2; *b` is R-Loan), as does a copy of a `copy` struct holding an `&mut` (design decision 86). So an `&mut` used again inside a later argument of a call that takes it, `put(b, put(b, 1))`, is R-Loan: bind the inner call with `let` first (docs/idioms.md §12). Every `&mut` argument of a call is two-phase, not only a method's receiver: it starts at the call, after the later arguments, so `g(&mut n, f(&n))` reads `n` first. Reading a local or a field by value takes no borrow, so it is allowed beside a live `&mut` of it; an index `a[i]` or a method taking `&self` borrows. A method call borrows its receiver with no `&` written, so an R-Loan report names that borrow by the call as written and points at the call: `let v = table.get(&key); table.insert("b", 2); v` is ``error[R-Loan]: `v` holds the shared loan of `table` that `table.get(&key)` takes, ended by the call `table.insert("b", 2)`, which writes through the receiver `table` `` at the use of `v`, with notes at both calls, and an indexed receiver is named as written too (`` the `&mut` borrow of `s[i]` that `s[i].set(3)` takes ``). `*r` reads or writes through a reference; a field access or method call goes through any number of references by itself. Locals are mutable without `mut`: the word appears only in `&mut` and on handler state (§6.3). A shared borrow of a constant, a value the program's text fixes, is of the one copy the program keeps and lasts as long as the program [from Rust: rvalue static promotion]: `&TABLE` of a `const`, a field, an element or a range of one, `&[1, 2, 3]`, `&[]`, `&-1`, `None => &0`. So a function returns it and a struct keeps it with no lifetime to name, where the type owns nothing: `&None` of an `Option<Box<T>>` or of a type not known yet there (`let r = &None;`), `&[x]` of a local `x`, an `&mut` and an `&[0; N]` past 65536 elements or with a `const` for `N` are not. A borrow or a dereference of any other value that has no name is of a temporary that lives to the end of the enclosing block: `f(&Minus)`, `f(&Number(5))`, `*x.unwrap_or(&0)` and `first(&v).len` are accepted, and a borrow of such a temporary that would outlive the block is R-Escape. One limit as of 0.1.0: once a call of the same statement comes before it, only a literal, a `const` or a variant without fields is given a temporary (`f(g(), &0)` is accepted; `f(g(), &h())` and `g() + *h()` are W-Type "only places can be borrowed" or "dereferenced"), so bind the value with `let` first. Nor is such a value evaluated ahead of a read of a local it writes: `g(n, &bump(&mut n))` would hand `g` the `n` that `bump` wrote, so it is ``S-Type: this call writes `n`, which the statement read before it; bind the call with `let` first``, while `g(n, &bump(&mut m))` and `f(&bump(&mut n), n)` are accepted.
 
 ```weir
 fn bump(n: &mut Int) {
@@ -453,7 +453,7 @@ if      = "if" cond block [ "else" ( block | if ) ] ;
 cond    = expr | "let" pattern "=" expr ;                               (* `if let`, `while let`: §3.4, §4.4 *)
 ```
 
-Blocks, `if` and `match` are expressions. Operands are evaluated left to right. In the condition of an `if` or `while` (the expression after `=` of an `if let` or `while let` included) and the subject of a `match`, a struct literal must be in parentheses. `match`, the loops and `with` are in §4 and §6.4.
+Blocks, `if` and `match` are expressions. Operands are evaluated left to right, one that is lent (`&f()`, `f().m()`) among them wherever it stands: `add(next(), &next())` runs the two calls as written, and the value lent lives to the end of the block. In the condition of an `if` or `while` (the expression after `=` of an `if let` or `while let` included) and the subject of a `match`, a struct literal must be in parentheses. `match`, the loops and `with` are in §4 and §6.4.
 
 ### 3.1 Operators
 
@@ -471,10 +471,10 @@ From the tightest binding to the loosest. All binary operators but `??`, the com
 | 4 | `+\|` `-\|` | integers | saturate |
 | 3, 4 | `*` `/` `%` `+` `-` | floats | IEEE 754; never trap |
 | 5 | `<<` `>>` | integers | **trap** when the shift amount is negative or not below the type's width; `>>` is arithmetic on signed types. The amount has the shifted value's type or any unsigned integer type (`1usize << lg` with `lg: u64`), and is typed on its own: its literals take the type of the rest of it (`x << (64 - s)` with `x: u64`, `s: usize` is a `usize` amount), an amount of literals alone the shifted value's (`x << 3`). On a `Simd` the amount is one value of the lane type, every lane's (`v >> 4`, proved without `Panic` as a scalar shift is), or a vector, one per lane, which always needs `Panic` |
-| 6 | `&` | integers | bitwise and |
-| 7 | `^` | integers | bitwise exclusive or |
-| 8 | `\|` | integers | bitwise or |
-| 9 | `==` `!=` `<` `<=` `>` `>=` | both operands of one type | numbers and `Bool` directly; any other type through its `Eq` or `Ord` impl (§5.8); `lo <= i < hi` chains |
+| 6 | `&` | integers, `Bool` | bitwise and; on `Bool` both sides are evaluated |
+| 7 | `^` | integers, `Bool` | bitwise exclusive or |
+| 8 | `\|` | integers, `Bool` | bitwise or; on `Bool` both sides are evaluated |
+| 9 | `==` `!=` `<` `<=` `>` `>=` | both operands of one type | numbers and `Bool` directly; any other type through its `Eq` or `Ord` impl (§5.8), two slices `&[T]` element by element through `T`'s, so of `f64` or `&[U]`, which have none, in a loop; `lo <= i < hi` chains |
 | 9 | `x in lo..hi` `x in lo..=hi` | `x` and the ends of one type | `lo <= x < hi` (`x <= hi` for `..=`), `x` evaluated first; makes no range |
 | 9 | `e is p` | a pattern of `e`'s type that binds nothing | whether `e` matches `p` (§4.2); `e`, a place, is only read |
 | 10 | `&&` | `Bool` | evaluates its right side only if the left is `true` |
@@ -580,7 +580,7 @@ assign_op = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "+%=" | "-%=" | "*%=" | "+|
 place  = name | place "." name | place "." int | "*" place | place "[" expr "]" ;
 ```
 
-Assignment is a statement, not an expression. Each compound form `x op= e` computes `x = x op e` with the operator `op` of §3.1, and so traps, wraps or saturates as `op` does: `+=`, `-=`, `*=`, `/=` and `%=` trap; `+%=`, `-%=` and `*%=` wrap; `+|=`, `-|=` and `*|=` saturate; `&=`, `|=` and `^=` are bitwise; `<<=` and `>>=` shift and trap as `<<` and `>>` do. It evaluates `e` before the place, as Rust does on its primitive types: in `a[i] += e` an `e` that halts does so before an out-of-bounds `i` is reported, where `a[i] = a[i] + e` reports the index first; the stored value is the same. So `x /= e` and `x %= e` on integers halt on a zero divisor (`halt "division by zero"`) and on `MIN / -1` where the row has `Panic`, and without `Panic` are accepted only where the facts prove the divisor is neither: a literal divisor such as `2` is, and an unconstrained `d` is ``R-OverflowFact: `/` may overflow or divide by zero``. On floats `+=` to `%=` are the IEEE operations and never trap; the others are integer-only. `<<=` and `>>=` are written without a space inside them, as `<<` and `>>` are. Assigning to a local that owns a value destroys the old value first.
+Assignment is a statement, not an expression. Each compound form `x op= e` computes `x = x op e` with the operator `op` of §3.1, and so traps, wraps or saturates as `op` does: `+=`, `-=`, `*=`, `/=` and `%=` trap; `+%=`, `-%=` and `*%=` wrap; `+|=`, `-|=` and `*|=` saturate; `&=`, `|=` and `^=` are bitwise, on a `Bool` too (`any |= f(x)` always calls `f`); `<<=` and `>>=` shift and trap as `<<` and `>>` do. It evaluates `e` before the place, as Rust does on its primitive types: in `a[i] += e` an `e` that halts does so before an out-of-bounds `i` is reported, where `a[i] = a[i] + e` reports the index first; the stored value is the same. So `x /= e` and `x %= e` on integers halt on a zero divisor (`halt "division by zero"`) and on `MIN / -1` where the row has `Panic`, and without `Panic` are accepted only where the facts prove the divisor is neither: a literal divisor such as `2` is, and an unconstrained `d` is ``R-OverflowFact: `/` may overflow or divide by zero``. On floats `+=` to `%=` are the IEEE operations and never trap; the others are integer-only. `<<=` and `>>=` are written without a space inside them, as `<<` and `>>` are. Assigning to a local that owns a value destroys the old value first.
 
 ```weir
 fn halve(x: Int) -> Int {
@@ -854,7 +854,7 @@ fn main() -> Int {
 //> trace:
 ```
 
-`a ?? b` takes an `Option<T>` and gives the `T` of a `Some`; on `None` it evaluates `b`, a `T`, and gives that. It is the `match` it reads as, `match a { Some(v) => v, None => b }`: `a` is evaluated once, `b` only on `None`, and `b` is no closure, so it performs what is in scope, may `return`, `break`, `continue`, throw or panic, and a `return` or `?` in it leaves the enclosing function. So `o ?? d` is a default made only when needed, and `let x = o ?? return None;` (or `?? continue`, `?? break`) is the one-case form of `let Some(x) = o else { … };` (§4.1). `??` binds more loosely than `||` and more tightly than a range, and associates to the right: `a ?? b ?? c` tries `a`, then `b`, then gives `c`. Where the `??` is expected to give a type, as under `let x: T = …`, that type constrains the payload and the fallback. A call that leaves the payload region open takes it from the expected type, as for `?`. `x??` is the operator: two `?` in a row are written `(x?)?`. The left side is an `Option`; a `Result` there is an error naming `r.ok() ?? d`.
+`a ?? b` takes an `Option<T>` and gives the `T` of a `Some`; on `None` it evaluates `b`, a `T`, and gives that. It is the `match` it reads as, `match a { Some(v) => v, None => b }`: `a` is evaluated once, `b` only on `None`, and `b` is no closure, so it performs what is in scope, may `return`, `break`, `continue`, throw or panic, and a `return` or `?` in it leaves the enclosing function. So `o ?? d` is a default made only when needed, and `let x = o ?? return None;` (or `?? continue`, `?? break`) is the one-case form of `let Some(x) = o else { … };` (§4.1). `??` binds more loosely than `||` and more tightly than a range, and associates to the right: `a ?? b ?? c` tries `a`, then `b`, then gives `c`. The first of two `Option`s that holds a value is `a.or(b)`: `a ?? b` with `b` an `Option` too is an error that says so. Where the `??` is expected to give a type, as under `let x: T = …`, that type constrains the payload and the fallback. A call that leaves the payload region open takes it from the expected type, as for `?`. `x??` is the operator: two `?` in a row are written `(x?)?`. The left side is an `Option`; a `Result` there is an error naming `r.ok() ?? d`.
 
 ```weir
 fn lookup(xs: &[Int], i: usize) -> Option<Int> {
@@ -923,12 +923,12 @@ A closure literal means one of three things, decided by the type it is passed fo
 | expected type | the closure | captures |
 |---|---|---|
 | `fn(A) -> R` | lives for the call it is passed to; may use the capabilities of the code around it | borrowed |
-| a type parameter `F: Fn(A) -> R` | a value of a type of its own: stored, returned, called as `f(x)` in code whose row names `F::E`; its row is what its body performs of the capabilities in scope where it is written, supplied by the code that calls it | `copy` locals copied, others borrowed |
+| a type parameter `F: Fn(A) -> R` | a value of a type of its own: stored, returned, called as `f(x)` in code whose row names `F::E`; its row is what its body performs of the capabilities in scope where it is written, supplied by the code that calls it | `copy` locals copied, others borrowed, a method's `self` as any local; an `&mut` is lent on by each use |
 | `Box<dyn Fn(A) -> R>` (`FnMut`, `+ &`), or `Box::new` of the closure there | allocated (needs `Alloc`); stored, returned, called as `f(x)`; a borrow in `A` comes from any region at each call (§2.7) | `copy` locals copied into the box, anything else refused (R-Dyn); a reference only into a `+ &` box (§2.7) |
 
 A parameter is a name or a pattern that matches every value, as a `let`'s is (§4.1) [from Rust]: `|(a, b)| a + b` takes a pair apart, `|&x| x` copies out of a borrow, `|Pt { x, .. }| *x` over a `&Pt` borrows a field. An or-pattern there is written in parentheses, since `|` ends the list.
 
-Every one of the three is called as `f(x)`; a field holding a box or a value of a bounded type is called `(s.f)(x)`, since `s.f(x)` calls a method `f`. Under a bound `F: Fn(A) -> R`, `f(x)` is the bound's method `call` (Rust's `Fn::call`), which takes `f` by `&mut`, and each argument is typed from `A` as a function's argument is from its parameter, so `f(1)` under `Fn(u8) -> u8` passes a `u8`. Writing `f.call(x)` means the same, but is not needed. A call with another number of arguments than the bound's is `S-Type`, and a value of a type parameter with no `Fn` bound is not callable (`W-Type`).
+Every one of the three is called as `f(x)`; a field holding a box or a value of a bounded type is called `(s.f)(x)`, since `s.f(x)` calls a method `f`. Under a bound `F: Fn(A) -> R`, `f(x)` is the bound's method `call` (Rust's `Fn::call`), which takes `f` by `&mut`, and each argument is typed from `A` as a function's argument is from its parameter, so `f(1)` under `Fn(u8) -> u8` passes a `u8`. Writing `f.call(x)` means the same, but is not needed. A call with another number of arguments than the bound's is `S-Type`, and so is a call of a value of any other type, or of a type parameter with no `Fn` bound.
 
 **`return` and `?` leave the closure**, whichever of the three it is, as in Rust: `return e` in a closure's body makes `e` the closure's result, and `?` returns `None`, or the `Err` converted as §3.6 says, from the closure when the closure's result type is an `Option` or a `Result`, never from the code around it. That result type is the one written after the bars, else the expected type's: a closure passed for `F: Fn(u32) -> Option<u32>` answers an `Option<u32>`, so `|x| { let y = half(x)?; Some(y +% 1) }` needs no annotation there. Where nothing has fixed it when the `?` is reached (a closure `map` stores, whose result is its own), write it, `|x| -> Option<u32> { … }`: the message says so, and a `?` on a `Result` there throws through a `Throw` in scope instead, as it does outside a `Result` function (§3.6). What the body owns at the exit is dropped there, and a linear value is consumed by its `#[on_abort]` consumer, as at a function's early return. `break` and `continue` never cross the bars (`W-Exit`): a closure written in a loop is a body of its own, and a `return` in a closure written inside another leaves the inner one.
 
@@ -981,10 +981,10 @@ fn main() -> Int with Panic {
 ### 3.10 `new`
 
 ```ebnf
-new = "new" [ "[" name "]" ] path [ "{" ( name [ ":" expr ] ),* "}" | "(" expr,* ")" ] ;
+new = "new" [ "[" name "]" ] path [ inits | "(" expr,* ")" ] ;    (* `inits`: a literal's braces, §5.2 *)
 ```
 
-`new S { … }` and `new V(…)` build a struct or an enum variant directly in a fresh allocation and give a `Box` of it. `Box::new(e)` does the same for any value. Both allocate through the `Alloc` capability in scope, in the region it serves; `new[c] …` names the capability. A box is freed where its owner goes out of scope, which uses the same capability: an `Alloc` also frees.
+`new S { … }`, `new V(…)` and `new V { … }` build a struct or an enum variant directly in a fresh allocation and give a `Box` of it. `Box::new(e)` does the same for any value. Both allocate through the `Alloc` capability in scope, in the region it serves; `new[c] …` names the capability. A box is freed where its owner goes out of scope, which uses the same capability: an `Alloc` also frees.
 
 ```weir
 struct Point {
@@ -1006,7 +1006,7 @@ fn main() -> Int with Alloc {
 
 ### 3.11 `destroy`, `discard` and `forget`
 
-A value that owns something (a box, a struct with a `drop` block, §5.6) is destroyed where its scope ends, in reverse order of declaration, and on every early exit; you rarely write it. Assigning over a place, a local, a field, `*p` or an element, destroys the value it held, once the new one is computed; the first assignment to a `let x: T;` destroys nothing. What destroying takes, `Free` for a box, comes from the row of the function the drop is in. `destroy x` does it earlier. `discard x` consumes a `linear` value (§5.2) without running anything: it is how the functions that finish a linear value end. Only the module declaring a linear type may discard its values, since the obligation is that module's: elsewhere you call one of its consuming methods (`w.close()` for a `std::fs` `Writer`). Outside that module a `discard` that would abandon a value of the type, held directly or inside a tuple, an `Option`, a field or a payload, is an error, as is one of a value whose type is a parameter `T: linear`, which may be any module's type; so is a pattern taking apart, by value, a linear struct with a private field, whose `..` would drop that field. `forget x` gives up a value of a `forget` type. A struct with a `drop` block gives up what it owns the same way, in its own module only: a by-value pattern moving a field out of it (`let Socket { fd } = self;`) takes it apart and runs no `drop` block, each field then an owned value of its own, so `Socket::into_fd` hands its descriptor on unclosed and `Socket::close` answers the close's error. Such a pattern binds every field that is not `copy` by name, and outside the module it is ``S-Match``, which names the type's methods taking `self`. A struct that also holds a raw pointer (`Ptr`) is taken apart only inside `unsafe`, even in its module (`W-Move`): its `drop` block alone destroys what its storage holds, and inside `unsafe` that is the code's to do.
+A value that owns something (a box, a struct with a `drop` block, §5.6) is destroyed where its scope ends, in reverse order of declaration, and on every early exit; you rarely write it. Assigning over a place, a local, a field, `*p` or an element, destroys the value it held, once the new one is computed; the first assignment to a `let x: T;` destroys nothing. What destroying takes, `Free` for a box, comes from the row of the function the drop is in. `destroy x` does it earlier, and `destroy x.f` for one field where a field may be moved out alone (`self.f` in a handler's `finally` or a `drop` block), never an element: assign over it, or `remove` it from its `Buf`. `discard x` consumes a `linear` value (§5.2) without running anything: it is how the functions that finish a linear value end. Only the module declaring a linear type may discard its values, since the obligation is that module's: elsewhere you call one of its consuming methods (`w.close()` for a `std::fs` `Writer`). Outside that module a `discard` that would abandon a value of the type, held directly or inside a tuple, an `Option`, a field or a payload, is an error, as is one of a value whose type is a parameter `T: linear`, which may be any module's type; so is a pattern taking apart, by value, a linear struct with a private field, whose `..` would drop that field. `forget x` gives up a value of a `forget` type. A struct with a `drop` block gives up what it owns the same way, in its own module only: a by-value pattern moving a field out of it (`let Socket { fd } = self;`) takes it apart and runs no `drop` block, each field then an owned value of its own, so `Socket::into_fd` hands its descriptor on unclosed and `Socket::close` answers the close's error. Such a pattern binds every field that is not `copy` by name, and outside the module it is ``S-Match``, which names the type's methods taking `self`. A struct that also holds a raw pointer (`Ptr`) is taken apart only inside `unsafe`, even in its module (`W-Move`): its `drop` block alone destroys what its storage holds, and inside `unsafe` that is the code's to do.
 
 ```weir
 struct Guard {
@@ -1095,7 +1095,8 @@ fn main() {
 ## 4. Statements and patterns
 
 ```ebnf
-stmt = let | assign | with_head ";" | expr ";" | blocklike ;    (* `assign`: §3.2 *)
+stmt = let | assign | with_head ";" | expr ";" | blocklike      (* `assign`: §3.2 *)
+     | "const" ( NAME | "_" ) ":" ty "=" expr ";" ;             (* a `const` of the block (§5.10) *)
 blocklike = if | match | loop | while | for | with | block ;    (* as a statement, needs no `;` *)
 ```
 
@@ -1189,7 +1190,8 @@ alt     = "_" | name                                         (* matches anything
         | name "@" alt                                       (* binds what `alt` matches *)
         | [ ( Name | "Self" ) "::" ] Name [ "(" pattern,* ")" ]   (* an enum variant; `Self::V` in its `impl`; or a tuple struct *)
         | "&" alt                                            (* a borrow; `alt` matches what it points to *)
-        | ( Name | "Self" ) "{" ( name [ ":" pattern ] ),* [ ".." ] "}"    (* a struct; `..` skips the rest *)
+        | ( Name | "Self" | ( Name | "Self" ) "::" Name ) "{" ( name [ ":" pattern ] ),* [ ".." ] "}"
+                                                             (* a struct or a variant with named fields; `..` skips the rest *)
         | "(" pattern "," pattern,* ")" | "(" pattern ")"     (* a tuple; a pattern grouped *)
         | "[" ( pattern | rest | segment ),* "]" ;            (* one `rest` at most *)
 rest    = [ name "@" ] ".." ;                                (* the elements between, `name` binding them as a view *)
@@ -1197,9 +1199,11 @@ segment = [ name "@" ] ".." "[" int "]" ;                    (* a fixed number o
 lit     = [ "-" ] int | byte | char ;
 ```
 
-A pattern takes a value apart and binds its parts. In `let`, in a `for` head and wherever one pattern must match every value, only names, `_`, struct patterns, tuple patterns and array patterns are *irrefutable*; `let Some(x) = o;` is rejected because `None` is not covered. A pattern that may not match goes in a `match` arm, an `if let` (§3.4), a `while let` (§4.4) or a `let … else` (§4.1), or, binding nothing, after `is` (§3.1). A variant is written bare (`Some(x)`) or with its enum (`Shape::Dot`). Matching a value moves the parts it binds; matching a borrow (`match &v`, or a value whose type is a reference) binds borrows of the parts and leaves the value in place. The alternatives of `p | q` bind the same names at the same types. `x @ p` binds `x` to the value `p` matches, as well as what `p` binds; by value, `x` and a binder inside `p` cannot both take a part that is not `copy` (bind by borrow instead).
+A pattern takes a value apart and binds its parts. In `let`, in a `for` head and wherever one pattern must match every value, only names, `_`, struct patterns, tuple patterns and array patterns are *irrefutable*; `let Some(x) = o;` is rejected because `None` is not covered. A pattern that may not match goes in a `match` arm, an `if let` (§3.4), a `while let` (§4.4) or a `let … else` (§4.1), or, binding nothing, after `is` (§3.1). A variant is written bare (`Some(x)`) or with its enum (`Shape::Dot`). Matching a value moves the parts it binds; matching a borrow (`match &v`, or a value whose type is a reference) binds borrows of the parts and leaves the value in place. The alternatives of `p | q` bind the same names at the same types, and may stand inside a payload: `Sym(Comma | Semi)`. `x @ p` binds `x` to the value `p` matches, as well as what `p` binds; by value, `x` and a binder inside `p` cannot both take a part that is not `copy` (bind by borrow instead).
 
-A pattern cannot name a `const`: `LIMIT => …` is ``S-Name: unknown variant `LIMIT` ``. Test it in a guard (`x if x == LIMIT`), or make the values an enum.
+A `const` in a pattern is its value [from Rust]: `LIMIT => …`, `Self::NONE | b' ' => …` and `n is http::OK` test and cover what the literal would, so two arms of one value are the unreachable-pattern warning. It is an integer, a `char`, a `Bool`, a `Str` or a `&[u8]`, and its initialiser a literal, or operators over literals and other such `const`s, since patterns are read before any code runs; one that calls a function, or is of another type, is `S-Match`: test it in a guard (`x if x == LIMIT`). A name that is both a `const` in scope and a variant of the enum matched is `S-Name`: write the variant `Enum::V`. The ends of a range are literals.
+
+A variant whose fields have names (§5.3) is matched by them, as a struct is: `Rect { w, h }`, `Rect { w: 0, .. }`, `Shape::Rect { h: 1..=9, .. }`. A field the pattern leaves out needs the `..` (``S-Match: pattern `Rect { … }` does not name field `h`: name it or end the pattern with `..` ``), one the variant lacks is `S-Name`, and `Rect(w, h)` is `S-Match`, naming the form to write.
 
 A tuple struct (§5.2) is matched as a variant is, `Meters(m)`, and is irrefutable. `&p` matches a borrow, `&T` or `&mut T`, and `p` the `T` it points to [from Rust]: each name `p` binds is the value at its position read through the borrow, a copy, so it must be `copy` (``S-Match`` otherwise: drop the `&` and bind the borrow). `Some(&x)` over the `Option<&Int>` that `get` answers binds an `Int`, `[&x]` over a `&[&Int]` too, `&Some(x)` over an `&Option<Int>` binds the `Int`, and `for &x in &xs` copies each element. `p` is a name, `_` or a variant pattern (`&x`, `&&x`, `&_`, `&Some(x)`; a variant under `&` only where the match holds no borrow of that position already: inside `match &o`, or as a slice pattern's element, `&Some(x)` is ``S-Type`` and `&x` then a test of `x` is the form), and at the top of a pattern also a tuple or a struct (`let &(a, b) = r;`, `for &(k, v) in pairs.iter()`); a literal, a range, a `Bool`, a string, an array or a slice under `&`, or a tuple or a struct under one inside another pattern (`Some(&(x, y))`), is ``S-Match``: bind the borrow and test what it points to in the arm, `Some(b) if *b == b'x'` or `Some(b) => match *b { (x, y) => … }`. At a value that is no borrow `&p` is ``S-Type``, and so is the top of a `match &e`, whose patterns match `e` itself.
 
@@ -1471,7 +1475,7 @@ label = "'" name ;
 
 `loop` repeats until a `break`; `break v` makes `v` the value of the `loop` expression. `while c { … }` tests before each round. `while let pattern = e { … }` evaluates `e` before each round, runs the block with the pattern's names bound while `e` matches, and ends the loop the first time it does not: it is `loop { match e { pattern => { … }, _ => break } }`, so `e` is a `match` subject as an `if let`'s is (§3.4), and `break`, `continue` and a label mean this loop. `for` has three forms: over an integer range (`for i in a..b`, `a..=b`), where the checker knows `i` lies in the range, so `v[i]` under `for i in 0..v.len()` needs no `Panic`; over a borrow of a collection (`for x in &v`, `for x in &mut v`), where `x` is a reference to each element, counted over its indices, so `realtime` code may write it: a `Buf`, a slice, an array, and any type with `len()` and `get(i)`/`get_mut(i)` taking a `usize`, such as `Deque`; and over any iterator or cursor (`for x in it`), which pulls each item. A borrow of a collection with no indices is pulled through its own `iter()` (`iter_mut()`), as in Rust: `for (k, v) in &m` pulls a `HashMap`'s `m.iter()` and `for (k, v) in &mut m` its `m.iter_mut()`, and likewise for `BTreeMap`, `HashSet`, `BTreeSet`, `BinaryHeap` and any type with an inherent `iter(&self)`; the loop borrows the collection as the `iter()` loop does, so its body reads it and does not change it. `for x in &e` over a type with neither form is an error naming the type. An array value of `copy` elements is iterated by value, as in Rust 2021: `for k in [1, 2]` and `for x in a` give each element, the array copied once at entry, so the body may write `a`; over an array of other elements `for x in a` is an error naming `&a` and `&mut a`, since nothing moves an element out of an array, and so is one whose element type is not yet known at the loop (`let a = [None, None];` written to only after it), which says to write the array's type. `for c in s.chunks_exact(n)` gives each whole chunk of `n` elements of a `Buf`, slice or array, leaving the last `len % n`: a positive literal `n` makes `n <= c.len()` a fact in the body, and any other `usize` expression `n` is a `panic` when it is 0 in a function with `Panic`, and must be proved above 0 without one. `continue` starts the next round. A label names a loop so that `break 'l` and `continue 'l` reach it from an inner one. `return e` leaves the enclosing function or closure with `e`; a function's last expression is its result, so `return` is for early exits. Every owned local is destroyed on the way out of a loop or function, as at the end of its scope.
 
-A lockstep `for` runs several sources in one counted loop: `for x in a, y in b, z in &mut out { … }` binds the elements at one index of each borrow of a `Buf`, a slice or an array, and a clause `i in 0..` (or `lo..`, with no end) binds that index, in the integer type of `lo` (`i in 0u32..` a `u32`; `usize` with no suffix): a type narrower than `usize` halts where the counter leaves it, so it needs `Panic`; each source is evaluated once, left to right, and held for the whole loop. Its sources' lengths must be equal, never cut to the shortest: in a function with `Panic` the loop tests them first and halts when they differ; without `Panic` a fact must prove them equal (`requires a.len() == b.len()`, or a guard such as `if a.len() != b.len() { return None }`), or arrays have one written length.
+A lockstep `for` runs several sources in one counted loop: `for x in a, y in b, z in &mut out { … }` binds the elements at one index of each borrow of a `Buf`, a slice or an array, and a clause `i in 0..` (or `lo..`, with no end) binds that index, in the integer type of `lo` (`i in 0u32..` a `u32`; `usize` with no suffix): a type narrower than `usize` halts where the counter leaves it, so it needs `Panic`; each source is evaluated once, left to right, and held for the whole loop. Its sources' lengths must be equal, never cut to the shortest: in a function with `Panic` the loop tests them first and halts when they differ; without `Panic` a fact must prove them equal (`requires a.len() == b.len()`, or a guard such as `if a.len() != b.len() { return None }`), or arrays have one written length. One source may instead be an iterator, or anything a `for` pulls, with counters beside it: `for tok in lexer, i in 0.. { … }` counts what it pulls. Two iterators are `for (x, y) in a.zip(b)`, which stops at the shorter.
 
 A borrowed range can go directly in a loop header. `for x in &mut buf[lo..hi]` takes the view once, as if it were bound just before the loop. The same holds in `for i in 0.., x in &bytes[start..]`: the counter starts at zero even when `start` is nonzero. Changing a bound or a row index in the body does not change the source. Bounds on the slice itself still have to be proved or checked.
 
@@ -1671,9 +1675,11 @@ struct = [ "#[" "on_abort" "=" name "]" ] "struct" Name [ tparams ] [ ":" sattr+
        | [ "#[" "on_abort" "=" name "]" ] "struct" Name [ tparams ] "(" ( [ "pub" ] ty ),+ ")" [ ":" sattr+ ]
          ( ";" | "drop" [ "within" bexpr ] [ row ] block ) ;     (* a tuple struct *)
 sattr  = "copy" | "forget" | "destruct" | "linear" | "fix" | "affine" | "align" "(" int ")" ;
+literal = path inits ;
+inits   = "{" ( name [ ":" expr ] ),* [ ".." expr ] "}" ;        (* no comma after `..e` *)
 ```
 
-A struct is built with `Name { field: value, … }` (`field` alone means `field: field`) and read with `.field`. The attribute after `:` is its *destruction kind*, which says what may happen to a value when it is no longer used:
+A struct is built with `Name { field: value, … }` (`field` alone means `field: field`) and read with `.field`. `Name { field: value, ..base }` takes the other fields from `base` (*struct update*, below). The attribute after `:` is its *destruction kind*, which says what may happen to a value when it is no longer used:
 
 | kind | a value | at the end of its scope |
 |---|---|---|
@@ -1776,13 +1782,53 @@ fn main() -> Int {
 //> trace: job
 ```
 
+*Struct update* [from Rust]: `S { f: a, ..base }` is a new `S` whose `f` is `a` and whose every other field is `base`'s, one with a default included. The fields given are evaluated first, as written, then `base`, which ends the literal, with no comma after it. `base` is an `S`, not a borrow of one: from a `b: &S` it is `..*b`. Its type arguments may differ from the new value's where no field taken names them: `Tagged { tag: true, ..t }` makes a `Tagged<Bool>` of a `Tagged<Int>`. It takes those fields as code written by hand would:
+
+- where each of them is `copy` (and `S` is not `linear`), they are read, and a `base` that is a variable, a field, `*b` or an element `v[i]` stays usable;
+- otherwise `base` is consumed, as `let S { g, h, .. } = base;` consumes it: the fields replaced are destroyed once the new value is made. A field that is not `copy` cannot leave a borrow, a box or another struct's field (`W-Move`, naming it), a `linear` field cannot be replaced unseen (`R-Linear`), and a struct with a `drop` block is taken apart only in its own module (`S-Match`), and there only where the fields replaced are `copy`.
+
+An update writes every field, so a struct with a private field is updated only by the module declaring it, as it is built only there (``S-Name``), where Rust's first form let any module copy the private fields it did not name (RFC 736). A `base` that gives no field (each is given) is `S-Type`, as are a tuple struct and an enum's variant, whose value may be another variant's.
+
+```weir
+struct Opts {
+    jobs: Int = 1,
+    depth: Int = 8,
+    name: Str,
+}
+
+struct Page {
+    title: Str,
+    body: Box<Int>,
+    hits: Int,
+}
+
+fn deeper(o: &Opts) -> Opts {
+    Opts { depth: o.depth +% 1, ..*o }
+}
+
+fn main() -> Int with Alloc {
+    let base = Opts { name: "base" };
+    let o = deeper(&Opts { jobs: 4, ..base });
+    event(base.name);
+    let page = Page { title: "draft", body: Box::new(7), hits: 0 };
+    // `body` moves out of `page`, which is gone.
+    let page = Page { title: "final", ..page };
+    event(page.title);
+    o.jobs *% 10 +% o.depth +% *page.body
+}
+
+//> outcome: value 56
+//> trace: base, final
+```
+
 ### 5.3 Enums
 
 ```ebnf
-enum = "enum" Name [ tparams ] [ ":" sattr+ ] "{" ( [ "from" ] Name [ "(" ty,* ")" ] ),* "}" ;
+enum    = "enum" Name [ tparams ] [ ":" sattr+ ] "{" ( [ "from" ] Name [ payload ] ),* "}" ;
+payload = "(" ty,* ")" | "{" ( name ":" ty [ "=" expr ] ),+ "}" ;
 ```
 
-An enum is one of its variants, each with positional fields or none. A variant lives in its enum: `Expr::Num(2)` builds one and `Expr::Num(n)` matches one wherever `Expr` is in scope. Written bare, `Num(2)` works where the name is unambiguous: when nothing else in scope is named `Num` (a local, a function, a type, a `const`, a prelude name such as `Some`, `Ok` or `Unit`) and exactly one enum the module declares has a variant `Num`, or a `use` imports one by name (`use ast::{Num};`); failing those, exactly one enum a `use` imports by its name (`use ast::{Expr};`). So two enums may both have a `Unit` variant, `Ty::Unit` and `Expr::Unit`, and a variant may be named `Int` or `Ok`: such a variant is written qualified in an expression, a bare `Unit` keeping its built-in meaning (where a `Ty` is expected it is ``S-Type: `Unit` here is the built-in type `Unit`, but a `Ty` is expected, whose own variant `Unit` is written `Ty::Unit` ``, with that fix), and a bare name two enums share is ``S-Name: `Lit` names a variant of `Expr` and of `Ty`: write `Expr::Lit` or `Ty::Lit` ``. Your module's own `Guard` stays its own beside an imported enum that also has one. `match` takes a variant apart (§4.3). Enums take the destruction kinds of structs. A recursive enum holds itself through a `Box`.
+An enum is one of its variants, each with positional fields, named fields (`Rect { w: Int, h: Int }`, below) or none. A variant lives in its enum: `Expr::Num(2)` builds one and `Expr::Num(n)` matches one wherever `Expr` is in scope. Written bare, `Num(2)` works where the name is unambiguous: when nothing else in scope is named `Num` (a local, a function, a type, a `const`, a prelude name such as `Some`, `Ok` or `Unit`) and exactly one enum the module declares has a variant `Num`, or a `use` imports one by name (`use ast::{Num};`); failing those, exactly one enum a `use` imports by its name (`use ast::{Expr};`). So two enums may both have a `Unit` variant, `Ty::Unit` and `Expr::Unit`, and a variant may be named `Int` or `Ok`: such a variant is written qualified in an expression, a bare `Unit` keeping its built-in meaning (where a `Ty` is expected it is ``S-Type: `Unit` here is the built-in type `Unit`, but a `Ty` is expected, whose own variant `Unit` is written `Ty::Unit` ``, with that fix), and a bare name two enums share is ``S-Name: `Lit` names a variant of `Expr` and of `Ty`: write `Expr::Lit` or `Ty::Lit` ``. Your module's own `Guard` stays its own beside an imported enum that also has one. `match` takes a variant apart (§4.3). Enums take the destruction kinds of structs. A recursive enum holds itself through a `Box`.
 
 In a pattern a bare name is first a variant of the enum matched, when it has one so named, whatever else carries the name: `match width { I8 => 1, U8 => 1 }` needs no `Width::` beside an `enum Rep { I8, Ptr }`, and `None =>` on an enum with its own `None` is that one. Only a name the enum lacks is looked up as an expression's is.
 
@@ -1810,7 +1856,46 @@ fn main() -> Int with Alloc {
 //> trace:
 ```
 
-`from` before a variant makes it a *conversion variant*: `?` on a `Result<T, X>` wraps the `X` by it where it returns from a function returning `Result<U, E>` of the enum `E`, and where it throws, no `Throw<X>` is in scope but a `Throw` of the enum is (§3.6). It has exactly one field, whose type names none of the enum's type parameters, and no two conversion variants of one enum have the same field type. Otherwise it is an ordinary variant, built and matched as any. `from` is a word only there: a variant named `from` is still one.
+A variant with *named fields* [from Rust] is declared, built and matched as a struct is: `Rect { w: Int, h: Int }`, `Shape::Rect { h: 2, w }`, `Rect { w, .. }`. Its operands are evaluated as written, in whatever order. A field may have a default (§5.2), which a literal may leave out; every other field is given (`S-Type` naming the ones left out), and a field given twice or one the variant lacks is `S-Name`. Each variant is written in the form it was declared in: `Rect(1, 2)` is `S-Type` and names the braces. Its fields are as visible as the enum, so none takes `pub`, and there is no `v.w`: a value is one of several variants, so its fields are reached by matching it, and `..base` updates a struct, not a variant. Reflection sees the names, so a derived `Debug` writes `Rect { w: 1, h: 2 }` (§5.11).
+
+```weir
+enum Shape {
+    Circle(Int),
+    Rect { w: Int, h: Int = 1 },
+    Text { at: (Int, Int), text: Str },
+}
+
+fn area(s: &Shape) -> Int {
+    match s {
+        Circle(r) => 3 *% *r *% *r,
+        Rect { w, h } => *w *% *h,
+        Text { text, .. } => text.len().wrap(),
+    }
+}
+
+fn wide(s: &Shape) -> Bool {
+    match s {
+        Rect { w, h } if *w > *h => true,
+        Text { at: (0, _), .. } => true,
+        Circle(_) | Rect { .. } | Text { .. } => false,
+    }
+}
+
+fn main() -> Int {
+    let a = Shape::Rect { w: 6 };
+    let b = Rect { h: 4, w: 3 };
+    let c = Text { at: (0, 2), text: "hello" };
+    if !wide(&a) || wide(&b) || !wide(&c) {
+        return 0;
+    }
+    area(&a) +% area(&b) +% area(&c) +% area(&Circle(1))
+}
+
+//> outcome: value 26
+//> trace:
+```
+
+`from` before a variant makes it a *conversion variant*: `?` on a `Result<T, X>` wraps the `X` by it where it returns from a function returning `Result<U, E>` of the enum `E`, and where it throws, no `Throw<X>` is in scope but a `Throw` of the enum is (§3.6). It has exactly one field (`from Disk(DiskError)`, or `from Disk { why: DiskError }`), whose type names none of the enum's type parameters, and no two conversion variants of one enum have the same field type. Otherwise it is an ordinary variant, built and matched as any. `from` is a word only there: a variant named `from` is still one.
 
 An enum with type parameters declared `: copy` is `copy` exactly when its type arguments are: `std::error::Error<M: linear>: copy` makes `Error<Str>` copied, and `Error<String>` moved, so its second use is `W-Move`.
 
@@ -1944,7 +2029,7 @@ fn main() -> Int {
 
 ### 5.6 `drop` blocks
 
-A `drop` block after a struct's fields is its destructor: it runs when a value is destroyed, with `self` naming the value, before the fields are destroyed in turn. That is at the end of the owner's scope, on `destroy`, and when an abort unwinds through the scope. A drop block that performs effects declares a row, `drop with Log { … }`, and the value can then be destroyed only where that effect is available. A `linear` struct has no drop block.
+A `drop` block after a struct's fields is its destructor: it runs when a value is destroyed, with `self` naming the value, before the fields are destroyed in the order they are declared (a tuple's and an array's elements first to last). That is at the end of the owner's scope, on `destroy`, and when an abort unwinds through the scope. A drop block that performs effects declares a row, `drop with Log { … }`, and the value can then be destroyed only where that effect is available. A `linear` struct has no drop block.
 A drop block may write through a borrow the struct holds: a struct holding `&mut Buf<T>` declares `drop with Free in home { self.b.truncate(self.lo) }` and destroys the borrowed buffer's elements when it is dropped, as `std::map`'s `drain` iterator empties the map's buffer, even when the loop over it ends early.
 
 ```weir
@@ -2179,9 +2264,11 @@ const = "const" ( NAME | "_" ) ":" ty "=" expr ";" ;
 const_fn = "pub" "const" "fn" … ;   (* a function another package's `const` may call *)
 ```
 
-A `const` is a value computed at compile time and usable wherever a value is, and, when it is a `usize`, as an array length. Its type is frozen: a number, `Bool`, `char`, `Unit`, `Str`, a byte view `&[u8]`, an array `[T; N]` of a frozen `T` (`[Str; 4]`, `[(i64, Op); 22]`, `[[i32; 3]; 2]`), or a `forget` struct, enum or tuple of those. Each use is a copy of the value; native code reads an indexed or iterated array `const` in place from read-only memory. An owner (`Box`, `[Box<T>; N]`), a value with a home, a `fn` value or another borrow is no `const`: write a function returning it, or a local. Its initialiser may call functions; arithmetic in it may trap, which is then a compile-time error. A compile-time `usize` must fit 32 bits, so that it means the same on every target (`R-Comptime`): `usize::MAX` is no `const` value.
+A `const` is a value computed at compile time and usable wherever a value is, and, when it is a `usize`, as an array length and, when a pattern can compare it, as a pattern (§4.2). Its type is frozen: a number, `Bool`, `char`, `Unit`, `Str`, a byte view `&[u8]`, an array `[T; N]` of a frozen `T` (`[Str; 4]`, `[(i64, Op); 22]`, `[[i32; 3]; 2]`), or a `forget` struct, enum or tuple of those. Each use by value is a copy of it; `&TABLE`, `&TABLE[i]`, `TABLE.iter()` and every other shared borrow is of the one the program keeps in read-only memory, copies nothing and lasts as long as the program (§2.4). One `const` has one address in a run; whether two `const`s, or a `const` and a literal, of equal contents share theirs is unspecified, as in Rust. An owner (`Box`, `[Box<T>; N]`), a value with a home, a `fn` value or another borrow is no `const`: write a function returning it, or a local. Its initialiser may call functions; arithmetic in it may trap, which is then a compile-time error. A compile-time `usize` must fit 32 bits, so that it means the same on every target (`R-Comptime`): `usize::MAX` is no `const` value.
 
 Within a package, a `const` may call any of the package's functions whose row the compile-time root supplies (`Alloc`, `Free`, `Panic`). A function of another package, std's included, it may call only when that package declares it `pub const fn`, as Rust's `const fn` [from Rust]: the mark is in the function's interface (its `.iface` header reads `pub const fn`), so the package promises that its constants keep evaluating, and removing it is a breaking change (`weir interface --since`). Calling an unmarked one is `error[R-Comptime]` at the call, also when it is reached through a function of the `const`'s own package. A `const fn`'s body may in turn call only `const fn`s of other packages and no `extern`; it may still panic. A trait's methods and an `impl Tr for T`'s take no mark: a `const` reaches another package's trait impls only through the trait (core.md R-Comptime clause 8). std marks a function when what it runs stays in its own module: the integer methods, a byte's ASCII classes and case mappings, and the methods of `Option`, whose closure arguments run as the calling `const`'s own code, so `u8::try_from(k).unwrap_or(0)` fills a table; a method that runs a trait's impls from other modules (`Option::cloned` through `Clone`) stays unmarked. `Result`'s methods are not marked yet. Each `const` runs on at most ten million units of fuel (the units `--max-fuel` counts, not the machine steps `--trace-steps` prints), ten times what `weir test` gives a test, about a second of the interpreter: past them the `const` is `error[R-Comptime]`, "evaluating `T` exhausts its 10 million units of fuel per `const`", and the message says to split the computation over several `const`s or compute the value at start-up.
+
+A `const` may stand among a block's statements [from Rust]: its name is in scope in the whole of that block and nowhere else, and hides an outer one. It is computed at compile time all the same, so its initialiser names `const`s, functions and types, never a local (`S-Name`) or a type parameter (`W-Name`) of the function around it.
 
 A `const` named `_` is a compile-time check [from Rust: `const _: () = assert!(…);`]: `const _: Unit = examples();` evaluates `examples()` as every `const` is evaluated, under `weir check` (`--lib` too), `weir run`, `weir test` (in a package, of every module) and `weir build`, so an initialiser that panics stops the program with `error[R-Comptime]` (idioms.md §26). Nothing can name it: a module declares any number of them, `_` in an expression is `S-Name` (`` `_` is not in scope ``), and `pub const _` and a `const _` in an `impl` or a trait are `S-Name`. It is a root of `S-UnusedItem`'s reach (§11), so what it calls is used. A named `const` nothing reads is evaluated all the same, and `S-UnusedItem` reports it with a help line to name it `_` when it is such a check.
 
@@ -2252,7 +2339,7 @@ fn main() -> Int with Panic {
 
 ### 5.11 Reflection: `comptime for`
 
-`comptime for v in variants::<T>() { … }` repeats its body once per variant of `T`, `comptime for f in fields::<T>() { … }` once per field of a struct `T`, and `comptime for f in v.fields() { … }` once per payload field of the variant `v`; `T` is a concrete struct or enum, or a type parameter bounded `reflect(Tr, …)`, which also lets a field's value use each `Tr` (tutorial.md "Derived impls"). The body is checked once, over an abstract variant or field, and runs once per variant or field of the type (core.md W-FieldLoop). In it `v.name` and `f.name` are the binder's name as the program wrote it (a `Str`; a struct is one variant named after it, a tuple variant's fields are `0`, `1`, …), `v.index` and `f.index` its place in declaration order (a `usize`), and `type_name::<T>()` names a type. A name is never empty, whichever variant or field the body is checked for, so `v.name.as_bytes()[0]` needs no test and no `Panic` (§3.7), written in place or after `let name = v.name.as_bytes();`; a later byte needs a test, since no one name's length is known there.
+`comptime for v in variants::<T>() { … }` repeats its body once per variant of `T`, `comptime for f in fields::<T>() { … }` once per field of a struct `T`, and `comptime for f in v.fields() { … }` once per payload field of the variant `v`; `T` is a concrete struct or enum, or a type parameter bounded `reflect(Tr, …)`, which also lets a field's value use each `Tr` (tutorial.md "Derived impls"). The body is checked once, over an abstract variant or field, and runs once per variant or field of the type (core.md W-FieldLoop). In it `v.name` and `f.name` are the binder's name as the program wrote it (a `Str`; a struct is one variant named after it, a variant's fields without names are `0`, `1`, …), `v.index` and `f.index` its place in declaration order (a `usize`), and `type_name::<T>()` names a type. A name is never empty, whichever variant or field the body is checked for, so `v.name.as_bytes()[0]` needs no test and no `Panic` (§3.7), written in place or after `let name = v.name.as_bytes();`; a later byte needs a test, since no one name's length is known there.
 
 `[v](p)` matches the variant `v` and binds `p` to a borrow of it, whose field `f` is `p.[f]`. A reflected literal builds a value: `[v] { [f]: e }` is the variant `v`, `e` evaluated once per payload field `f` as that field's value (`T { [f]: e }` builds a struct), and `[v] {}` is the variant `v` itself, evaluating nothing. `[v] {}` is written where the declaration of the type `v` ranges over gives no variant a payload field: the body is checked once for every variant, so an enum with a field in any variant is refused (`W-FieldLoop`, naming that variant), and so is a type parameter, whose `reflect` bound promises nothing of payloads; there `[v] { [f]: e }` builds it.
 

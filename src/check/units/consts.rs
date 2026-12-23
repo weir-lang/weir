@@ -4,65 +4,6 @@
 
 use super::*;
 
-/// Whether `ty` is frozen (W-Const clause 1): `Unit`, `Bool`, `char`, `Int`, a fixed-width integer,
-/// `Str`, a shared `&Slice u8` view of static bytes, an array of a frozen type, or a `forget`
-/// struct or enum without a home whose fields are frozen; else the first part that is not.
-fn not_frozen(idx: &Index, ty: &Ty, seen: &mut Vec<Ty>) -> Option<Ty> {
-    match ty {
-        Ty::Unit
-        | Ty::Bool
-        | Ty::Char
-        | Ty::Int
-        | Ty::Fixed(_)
-        | Ty::Float(_)
-        | Ty::Str
-        | Ty::Error => None,
-        // A static byte view, as a byte string is: it borrows nothing, as a `Str` owns nothing.
-        Ty::Borrow(Mutability::Shared, _, None) if ty.is_byte_view(Mutability::Shared) => None,
-        Ty::Array(_, t) => not_frozen(idx, t, seen),
-        // A vector has no frozen form: a `const` of one is written as its lanes' `const`s.
-        Ty::Simd(..) | Ty::Mask(..) => Some(ty.clone()),
-        Ty::Named(n, None, targs) if !idx.homed(n) => {
-            if seen.contains(ty) {
-                return None;
-            }
-            if idx.destr_with(ty, TParams::NONE) != Destr::Forget
-                || idx.needs_drop_with(ty, TParams::NONE)
-            {
-                return Some(ty.clone());
-            }
-            seen.push(ty.clone());
-            let fields = idx.fields_at(n, targs)?;
-            fields.iter().find_map(|f| not_frozen(idx, f, seen))
-        }
-        Ty::Named(..)
-        | Ty::Never
-        | Ty::NewQueue
-        | Ty::Waker
-        | Ty::Fd
-        | Ty::Group
-        | Ty::Mem(_)
-        | Ty::NewSlots
-        | Ty::Answer(_)
-        | Ty::Dyn(..)
-        | Ty::Param(_)
-        | Ty::Owner(..)
-        | Ty::Fn(..)
-        | Ty::Borrow(..)
-        | Ty::Boxed(..)
-        | Ty::RRef(..)
-        | Ty::Ptr(..)
-        | Ty::Slice(..)
-        | Ty::Gen(..)
-        | Ty::Rc(..)
-        | Ty::Cont(..)
-        | Ty::Queue(..)
-        | Ty::Atomic(_)
-        | Ty::Mutex(_)
-        | Ty::Slots(..) => Some(ty.clone()),
-    }
-}
-
 impl<'p> Checker<'p> {
     /// W-Const, R-Bound at a `const` naming a capability the compile-time root lacks, and
     /// R-Comptime for an evaluation that gave no value (`report_eval`). Returns where each

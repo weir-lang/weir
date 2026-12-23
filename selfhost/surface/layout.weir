@@ -363,7 +363,7 @@ fn breaks(by: Kind, open: Sym) -> Option<Breaks> {
         LBrace => match by {
             Effect | Trait | Impl | Handler => Breaks::Members,
             Struct | Enum | ExprMatch => Breaks::Always,
-            ExprStructLit | ExprNew => Breaks::Fit(Edge::Spaced),
+            ExprStructLit | ExprNew | Variant => Breaks::Fit(Edge::Spaced),
             PatternAlt => Breaks::Never(Edge::Spaced),
             BoundDecl | BoundRow | BoundNames | BoundGround | DropsBound => Breaks::Never(bare),
             UseList | OriginList | Edges | Ty | ExternRow => Breaks::Never(bare),
@@ -508,7 +508,7 @@ impl Walk {
         while rest.at != rest.end {
             if self.is_sym(rest.at, Sym::Comma) {
                 return Item {
-                    run: Run { at: r.at, end: rest.at },
+                    run: Run { end: rest.at, ..r },
                     comma: Some(rest.at),
                     rest: self.after(rest),
                 }
@@ -752,7 +752,7 @@ impl Walk {
         while r.at != r.end {
             let operand = self.after(r);
             mark(Mark::Line);
-            self.seq(by, Run { at: r.at, end: self.tree.end(operand.at) });
+            self.seq(by, Run { end: self.tree.end(operand.at), ..r });
             r = self.after(operand)
         }
     }
@@ -789,10 +789,10 @@ impl Walk {
                 Leaf(t) => {
                     if let Sym(open) = t {
                         if let Some(how) = breaks(by, open) {
-                            let from = Run { at: i, end: r.end };
+                            let from = Run { at: i, ..r };
                             if let Some(close) = self.matching(open, from) {
                                 self.list(by, i, self.run(self.tree.end(i), close), how);
-                                r = self.after(Run { at: close, end: r.end });
+                                r = self.after(Run { at: close, ..r });
                                 continue
                             }
                         }
@@ -891,7 +891,7 @@ impl Walk {
             }
         };
         let any = false;
-        for which in ATTRS {
+        for &which in &ATTRS {
             let r = self.run(i, past.at);
             while r.at != r.end {
                 if self.tree.attr(r.at) == Some(which) {
@@ -944,7 +944,7 @@ impl Walk {
                     match how {
                         Members => {
                             let next = self.after(r);
-                            self.seq(by, Run { at: r.at, end: self.tree.end(r.at) });
+                            self.seq(by, Run { end: self.tree.end(r.at), ..r });
                             r = next
                         },
                         _ => {
@@ -981,7 +981,8 @@ impl Walk {
         match it.comma {
             Some(c) if one || it.rest.at != it.rest.end => self.written(c, How::Whole),
             Some(c) => self.written(c, How::IfBroken),
-            None if one => Comma::Absent,
+            // Nothing follows a literal's `..base`, a comma included.
+            None if one || self.tree.is(it.run.at, Kind::StructBase) => Comma::Absent,
             None => Comma::Added(self.take_trail(it.run)),
         }
     }
@@ -1140,7 +1141,7 @@ impl Walk {
             if broken { self.member_break(r.at != first, r.at) } else { mark(Mark::Line) };
             let end = self.after(r);
             while end.at != close && self.tree.tok(end.at).is_some() { end = self.after(end) };
-            self.seq(Kind::Block, Run { at: r.at, end: end.at });
+            self.seq(Kind::Block, Run { end: end.at, ..r });
             r = end
         };
         self.lead(self.first(close));
@@ -1163,7 +1164,7 @@ impl Walk {
         let members: u32 = 0;
         while r.at != r.end {
             match self.tree.kind(r.at) {
-                Some(StmtLet) | Some(StmtWith) | Some(StmtExpr) => return true,
+                Some(Const) | Some(StmtLet) | Some(StmtWith) | Some(StmtExpr) => return true,
                 Some(_) => members += 1,
                 None => if members == 0 { members = 1 },
             };

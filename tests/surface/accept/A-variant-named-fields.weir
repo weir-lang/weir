@@ -1,0 +1,82 @@
+// surface-only A-variant-named-fields ✅ a variant's fields may have names (surface.md §3): it is built `V { f: a }` and matched `V { f, .. }`, through `&`, `&mut`, a box, or-patterns, guards and nested patterns, with generic, owning and linear payloads
+//~ OUTCOME value 1331
+//~ TRACE one, four, five, three, two
+struct D {
+    n: Int,
+} drop {
+    say(self.n)
+}
+
+fn say(n: Int) {
+    event(match n {
+        1 => "one",
+        2 => "two",
+        3 => "three",
+        4 => "four",
+        _ => "five",
+    })
+}
+
+enum Node<T> {
+    Leaf { value: T, tag: D },
+    Pair { left: Box<Node<T>>, right: Box<Node<T>>, weight: Int },
+    Empty,
+}
+
+fn sum(n: &Node<Int>) -> Int {
+    match n {
+        Leaf { value: 0, .. } => 100,
+        Leaf { value, .. } if *value > 50 => 50,
+        Leaf { value: v @ (1 | 2 | 3), tag: _ } => *v,
+        Leaf { value, .. } => *value,
+        Pair { left: Leaf { value: 9, .. } | Empty, right, .. } => sum(right),
+        Pair { left, right: Empty, weight } => sum(left) +% *weight,
+        Pair { left, right, weight: 0 } => sum(left) +% sum(right),
+        Pair { weight, .. } => *weight,
+        Empty => 0,
+    }
+}
+
+fn heavier(n: &mut Node<Int>) {
+    if let Pair { weight, .. } = n { *weight = *weight +% 10 }
+}
+
+fn tag(n: Node<Int>) -> D with Free {
+    match n {
+        Leaf { tag, .. } => tag,
+        Pair { .. } | Empty => D { n: 5 },
+    }
+}
+
+// A linear payload is taken apart, never left out.
+enum Held: linear {
+    Tok { d: D, k: Int },
+    Nothing,
+}
+
+fn spend(h: Held) -> Int {
+    match h {
+        Tok { d, k } => {
+            let D { n } = d;
+            n +% k
+        },
+        Nothing => 0,
+    }
+}
+
+fn main() -> Int with Alloc {
+    // A box takes the fields of a variant as of a struct.
+    let left = new Leaf { value: 7, tag: D { n: 1 } };
+    let p = Pair { left, right: new Empty, weight: 5 };
+    let total = sum(&p);
+    heavier(&mut p);
+    total = total +% sum(&p) *% 10;
+    let one = tag(p);
+    total = total +% one.n *% 100;
+    let t = tag(Leaf::<Int> { value: 1, tag: D { n: 4 } });
+    total = total +% t.n *% 100;
+    destroy t;
+    destroy one;
+    let last = Node::Leaf { tag: D { n: 2 }, value: 60 };
+    total +% sum(&last) +% spend(Held::Tok { d: D { n: 3 }, k: 146 })
+}

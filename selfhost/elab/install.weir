@@ -11,15 +11,15 @@ use elab::core;
 use elab::core::{Cap, HandlerId, Node, NodeId};
 use elab::cx::{Cx, Local};
 use elab::hir;
-use elab::hir::{Block, ExprId, Guard, Limiting};
+use elab::hir::{Block, Expr, ExprId, Guard, Limiting, Stmt};
 use elab::lower::{block, block_here, expr};
-use elab::name::{ALLOC, Name};
+use elab::name::{ALLOC, Fresh, Name};
 use elab::prog::{Answer, Item};
 use elab::scope::{Resolved};
 use elab::template;
 use elab::types::{CapParam, Region, Ty, TyId, UNIT};
 use refuse::{Refuse};
-use table::{List, Span, rows};
+use table::{List, Span, put, rows};
 
 pub fn with(cx: &mut Cx, w: hir::With, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
     let local = activated(cx, w);
@@ -173,7 +173,21 @@ fn ended(cx: &mut Cx, x: Name) -> Name with Alloc, Panic {
     core
 }
 
-pub fn destroy(cx: &mut Cx, c: Option<Span<hir::Cap>>, x: Name) -> NodeId with Alloc, Panic {
+// `destroy x`; `destroy x.f` is `{ let t = x.f; destroy t }`, the field moved out and ended.
+pub fn destroy(
+    cx: &mut Cx,
+    c: Option<Span<hir::Cap>>,
+    place: ExprId,
+    want: Option<TyId>,
+) -> NodeId with Alloc, Panic, Refuse {
+    let Expr::Name(x) = cx.hir.get(place) else {
+        let name = cx.temp_name(Fresh::Ended);
+        let at = cx.hir.expr(Expr::Name(name), 0);
+        let end = cx.hir.expr(Expr::Destroy(c, at), 0);
+        let stmts = put(&mut cx.hir.stmts, &[Stmt::Let(name, None, place)]);
+        let whole = cx.hir.expr(Expr::Block(Block { stmts, tail: Some(end) }), 0);
+        return expr(cx, whole, want)
+    };
     let x = ended(cx, x);
     let caps = if let Some(cs) = c {
         let cs = call::named(cx, cs);
@@ -220,13 +234,17 @@ pub fn cancel(cx: &mut Cx, k: Name) -> NodeId with Alloc, Panic {
     cx.mk(Node::Cancel(core_of(cx, k)), UNIT)
 }
 
-pub fn par(cx: &mut Cx, p: hir::Par, _want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
-    let n = expr(cx, p.n, None);
-    let cap = cap::text(cx, cx.cap_given(hir::Cap::Name(p.cap)));
+pub fn par(cx: &mut Cx, cap: Name, var: Name, n: ExprId, body: Block) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let n = expr(cx, n, None);
+    let cap = cap::text(cx, cx.cap_given(hir::Cap::Name(cap)));
     let d = cx.open();
-    let var = cx.bind(p.var, cx.ty(n));
-    let (body, ty) = block_here(cx, p.body, Some(UNIT), false);
+    let var = cx.bind(var, cx.ty(n));
+    let (body, ty) = block_here(cx, body, Some(UNIT), false);
     cx.unify(UNIT, ty);
     cx.close(d);
-    cx.mk(Node::Par(core::Par { cap, var, n, body }), UNIT)
+    cx.mk(Node::Par { cap, var, n, body }, UNIT)
 }

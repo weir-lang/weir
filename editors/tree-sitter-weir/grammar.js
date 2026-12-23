@@ -530,10 +530,14 @@ module.exports = grammar({
     enum_variant_list: $ => seq('{', commaSep($.enum_variant), '}'),
 
     // `from V(X)`: a conversion variant, which `?` wraps an `X` error by; `from` alone is a name.
+    // `V { f: A }` names its fields.
     enum_variant: $ => seq(
       optional(field('conversion', 'from')),
       field('name', choice($.identifier, alias('from', $.identifier))),
-      optional(seq('(', commaSep($._type), ')')),
+      optional(choice(
+        seq('(', commaSep($._type), ')'),
+        field('body', $.field_declaration_list),
+      )),
     ),
 
     function_item: $ => seq(
@@ -601,16 +605,22 @@ module.exports = grammar({
     requires_clause: $ => seq('requires', sep1($.fact, choice(',', '&&'))),
 
     // `ensures result <= n`: facts of the result (R-EnsureFact), `result` a plain identifier;
-    // `Some((i, j)) => i < j && j < n`: facts of the payload of a result of variant `Some`.
+    // `Some((i, j)) => i < j && j < n`: facts of the payload of a result of variant `Some`;
+    // `Found { at } => at < n`, of one whose field is named.
     ensures_clause: $ => seq('ensures', sep1($.fact_chain, ',')),
 
     fact_chain: $ => seq(optional($.fact_guard), sep1($.fact, '&&')),
 
     fact_guard: $ => seq(
-      field('variant', choice($.identifier, $.scoped_identifier)),
-      '(',
-      commaSep($._pattern),
-      ')',
+      choice(
+        seq(
+          field('variant', choice($.identifier, $.scoped_identifier)),
+          '(',
+          commaSep($._pattern),
+          ')',
+        ),
+        $.struct_pattern,
+      ),
       '=>',
     ),
 
@@ -1005,6 +1015,7 @@ module.exports = grammar({
 
     _statement: $ => choice(
       $.let_declaration,
+      $.const_item,
       $.with_declaration,
       $.expression_statement,
     ),
@@ -1134,7 +1145,15 @@ module.exports = grammar({
       alias($.generic_function, $.generic_type),
     ),
 
-    field_initializer_list: $ => seq('{', commaSep($.field_initializer), '}'),
+    field_initializer_list: $ => seq(
+      '{',
+      repeat(seq($.field_initializer, ',')),
+      optional(choice($.field_initializer, $.base_field_initializer)),
+      '}',
+    ),
+
+    // `..base`, last: the struct whose value gives every field not named.
+    base_field_initializer: $ => seq('..', $._expression),
 
     // `f: e`, or `f` alone for `f: f`.
     field_initializer: $ => seq(
@@ -1330,7 +1349,17 @@ module.exports = grammar({
 
     continue_expression: $ => seq('continue', optional($.label)),
 
-    destroy_expression: $ => seq('destroy', optional($.cap_arguments), $.identifier),
+    // `destroy x`, `destroy x.f`: a local, or a path of its fields.
+    destroy_expression: $ => prec.right(PREC.postfix + 1, seq(
+      'destroy',
+      optional($.cap_arguments),
+      $.identifier,
+      repeat(seq('.', field('field', choice(
+        alias($.identifier, $.field_identifier),
+        $.integer_literal,
+        $.float_literal,
+      )))),
+    )),
 
     forget_expression: $ => seq('forget', $.identifier),
 

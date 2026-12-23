@@ -52,6 +52,59 @@ fn an_error_names_the_form_to_write() {
                 "main.weir:31:17: note: `f` performs where it was written",
             ],
         ),
+        (
+            "reject/R-canon-closure-callee-panic",
+            &[
+                "it needs `Panic.panic: terminal` of what an installation supplies",
+                "does not satisfy `put`'s bound: it supplies `panic: raise`",
+            ],
+        ),
+        (
+            "reject/R-reflect-every-field",
+            &[
+                "field `a: A` of `P` has no canonical `Eq`; field `b: B`",
+                "; field `d: Option<B>`",
+            ],
+        ),
+        (
+            "reject/S-name-closure-row-handler",
+            &[
+                "`Same` is a handler",
+                "brace the body",
+                "{ with Same { … } }",
+            ],
+        ),
+        (
+            "reject/S-type-closure-handler-state",
+            &[
+                "cannot name the `self` of a handler or a `drop` block",
+                "let n = self.n;",
+            ],
+        ),
+        (
+            "reject/S-type-closure-drop-state",
+            &["cannot name the `self` of a handler or a `drop` block"],
+        ),
+        (
+            "reject/S-type-closure-param-called",
+            &["type cannot be inferred; annotate"],
+        ),
+        (
+            "reject/S-type-slice-elements-compared",
+            &["which a slice has none of", "for x in a, y in b { … }"],
+        ),
+        (
+            "reject/S-parse-destroy-element",
+            &["never an element", "`v[i] = x`", "`v.remove(i)`"],
+        ),
+        (
+            "reject/S-type-text-pattern-string",
+            &["as_bytes()", "b\"…\""],
+        ),
+        (
+            "reject/S-type-bool-bits-number",
+            &["the left is `Bool`, the right `Int`"],
+        ),
     ] {
         let got = said(case);
         for want in wants {

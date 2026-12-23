@@ -10,7 +10,8 @@ use builtin;
 use builtin::{Array, Op};
 use elab::builtins::{Made};
 use elab::cap::{panic_cap};
-use elab::core::{FnId, Node, NodeId, Stmt as CoreStmt, Written};
+use elab::constant;
+use elab::core::{Call, Callee, FnId, Node, NodeId, Stmt as CoreStmt, Written};
 use elab::cx::{Cx};
 use elab::hir;
 use elab::hir::{Block, Expr, ExprId, Index, Stmt, Type, UnOp};
@@ -18,11 +19,12 @@ use elab::infer::{Lit};
 use elab::lower::{expr, wanted_form};
 use elab::name::{AS_MUT_SLICE, BUF, Fresh, ITERATOR, LEN, Name, SELF, SELF_PARAM, STD_ITER, STRING};
 use elab::name::{U8 as U8_NAME, USIZE as USIZE_NAME};
+use elab::op::{is_quiet, temporary};
 use elab::place;
 use elab::place::{Use, exclusive, is_copy, one_deref};
 use elab::prog::{Item};
 use elab::trait_call::{implements, is_method};
-use elab::types::{Len, Ty, TyId, U8, USIZE};
+use elab::types::{Len, Ty, TyId, U8, USIZE, VARS};
 use refuse::{Refuse};
 use table::{Span, put, rows};
 use token::{IntTy};
@@ -34,6 +36,8 @@ pub struct View: forget copy {
     // Whether its elements are known to be `copy`, and to be `u8`.
     pub copy: Bool,
     pub bytes: Bool,
+    // The borrows around that one: 1 of a `&&[T]`, whose shape is `Other`.
+    pub above: usize,
 }
 
 pub enum Shape: forget copy {
@@ -45,8 +49,6 @@ pub enum Shape: forget copy {
     Mutex,
     Other,
 }
-
-const OTHER: View = View { borrow: None, shape: Shape::Other, copy: false, bytes: false };
 
 impl View {
     // A `Buf` or a slice.
@@ -70,6 +72,12 @@ pub fn view_at(cx: &Cx, t: TyId) -> View with Panic {
         Ty::Borrow(m, u, _) => (Some(m), cx.form_of(u)),
         f => (None, f),
     };
+    let above = 0usize;
+    let under = inner;
+    while let Ty::Borrow(_, u, _) = under {
+        above += 1;
+        under = cx.form_of(u)
+    };
     let elem = elem_at(cx, t);
     let shape = match inner {
         Ty::Slice(_) => Shape::Slice,
@@ -80,10 +88,10 @@ pub fn view_at(cx: &Cx, t: TyId) -> View with Panic {
         _ if elem.is_some() => Shape::Buf,
         _ => Shape::Other,
     };
-    let Some(u) = elem else { return View { borrow, shape, copy: false, bytes: false } };
+    let Some(u) = elem else { return View { borrow, shape, copy: false, bytes: false, above } };
     let bytes = cx.infer.shallow(&cx.types, u) == U8
         || cx.infer.lit(&cx.types, u) is Some(Lit::Byte);
-    View { borrow, shape, copy: is_copy(cx, u), bytes }
+    View { borrow, shape, copy: is_copy(cx, u), bytes, above }
 }
 
 // The element type of a view or an array of type `t`, through at most one borrow.
@@ -114,28 +122,31 @@ pub fn is_buf(cx: &Cx, d: elab::types::DataId) -> Bool with Panic {
 }
 
 // What `f` answers of the type of the place `e`, which is lowered for it to look at and forgotten.
+// A range is a place of type `[T]`, which only its borrow lowers to.
 fn look<R: owned>(
     cx: &mut Cx,
     e: ExprId,
     f: fn(&mut Cx, TyId) -> R with Alloc, Panic {panic: terminal},
 ) -> R with Alloc, Panic, Refuse {
     cx.tried(|cx: &mut Cx| {
-        let n = place::place(cx, e, Use::Read, None);
-        f(cx, cx.ty(n))
+        let t = if ranged(cx, e).is_some() {
+            let b = borrowed(cx, Mutability::Shared, e);
+            let n = expr(cx, b, None);
+            place::target(cx, cx.ty(n)) ?? cx.ty(n)
+        } else {
+            let n = place::place(cx, e, Use::Read, None);
+            cx.ty(n)
+        };
+        f(cx, t)
     })
 }
 
 // What `base` is. An answer inference can no longer change is kept, so a chain of index steps
 // looks at each link once.
 pub fn view_of(cx: &mut Cx, base: ExprId) -> View with Alloc, Panic, Refuse {
-    match cx.hir.get(base) {
-        Expr::Name(n) => {
-            let n = if n == SELF { SELF_PARAM } else { n };
-            if let Some(l) = cx.local(n) { return view_at(cx, l.ty) }
-        },
-        // A range is a view only once borrowed.
-        Expr::Index(_, Index::Range(_, _)) => return OTHER,
-        _ => (),
+    if let Expr::Name(n) = cx.hir.get(base) {
+        let n = if n == SELF { SELF_PARAM } else { n };
+        if let Some(l) = cx.local(n) { return view_at(cx, l.ty) }
     };
     if let Some(&v) = cx.here.seen.get(&base) { return v };
     let (v, known) = look(cx, base, |cx: &mut Cx, t| {
@@ -271,8 +282,12 @@ fn bind_as(cx: &mut Cx, n: Name, t: Name, init: ExprId) -> Stmt with Alloc, Pani
 
 // `let n = init;`, the value of an element of `x`.
 fn bind_elem(cx: &mut Cx, n: Name, x: ExprId, init: ExprId) -> Stmt with Alloc, Panic, Refuse {
-    let m = cx.infer.mark();
-    let of = look(cx, x, |cx: &mut Cx, t| cx.infer.resolved_at(&mut cx.types, elem_at(cx, t)?, m));
+    // What is not known yet of the type of no place is the look's own, and gone with it.
+    let place = is_place(cx, x);
+    let of = look(cx, x, |cx: &mut Cx, t| -> Option<TyId> {
+        let t = cx.infer.resolve(&mut cx.types, elem_at(cx, t)?);
+        if place || !cx.types.has(t, VARS) { Some(t) } else { None }
+    });
     if let Some(t) = of { Stmt::LetAt(n, t.0, init) } else { bind(n, init) }
 }
 
@@ -359,10 +374,9 @@ pub fn elem(cx: &mut Cx, e: ExprId, x: ExprId, u: Use) -> Option<NodeId> with Al
     };
     if !in_place { return None };
     let m = if exclusive(u) { Mutability::Mut } else { Mutability::Shared };
-    let before = cx.before();
     let b = borrowed(cx, m, e);
     let n = expr(cx, b, None);
-    let n = cx.hoist(before, n);
+    let n = cx.hoist(n);
     if exclusive(u) { if let Node::Var(_) = cx.core.get(n) { cx.here.elem = Some((e, n)) } };
     Some(one_deref(cx, n))
 }
@@ -374,53 +388,13 @@ fn rebased(cx: &mut Cx, e: ExprId, root: ExprId) -> ExprId with Alloc, Panic {
     row(cx, Expr::Field(b, f))
 }
 
-// `{ let __bpK = &x[i]; (*__bpK).f… }`, the field `e` of an element read in place where its
-// borrow cannot be bound before the statement, something of it having been lowered; `None`
-// elsewhere.
-pub fn field(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> Option<NodeId> with
-    Alloc,
-    Panic,
-    Refuse,
-{
-    let root = elem_of(cx, e)?;
-    if cx.unstarted() { return None };
-    let Expr::Index(x, _) = cx.hir.get(root) else { return None };
-    let v = view_of(cx, x);
-    if !(v.is_array() || v.is_view()) { return None };
-    if let Shape::Buf = v.shape { if v.copy { return None } };
-    let (first, p) = held(cx, e, root, Mutability::Shared);
-    let b = block(cx, &[first], Some(p));
-    Some(expr(cx, b, want))
-}
-
-// `let __bpK = &root;` and the field `e` of `root` through it.
-fn held(cx: &mut Cx, e: ExprId, root: ExprId, m: Mutability) -> (Stmt, ExprId) with Alloc, Panic {
-    let k = cx.numbered();
-    let bp = cx.names.fresh(Fresh::Target, k);
-    let of = starred(cx, bp);
-    let p = rebased(cx, e, of);
-    let b = borrowed(cx, m, root);
-    (bind(bp, b), p)
-}
-
-// `&x` where it is a view, an element's borrow, a field of an element's, or an array unsized;
-// `None`: a place's.
+// `&x` where it is a view, an element's borrow or an array unsized; `None`: a place's.
 pub fn borrow(cx: &mut Cx, m: Mutability, x: ExprId, want: Option<TyId>) -> Option<NodeId> with
     Alloc,
     Panic,
     Refuse,
 {
     if let Expr::Index(b, i) = cx.hir.get(x) { return Some(index(cx, m, b, i, want)) };
-    if let Some(root) = elem_of(cx, x) {
-        let Expr::Index(b, _) = cx.hir.get(root) else { return None };
-        let v = view_of(cx, b);
-        if (v.is_view() || v.is_array()) && !cx.unstarted() {
-            let (first, p) = held(cx, x, root, m);
-            let p = borrowed(cx, m, p);
-            let b = block(cx, &[first], Some(p));
-            return Some(expr(cx, b, want))
-        }
-    };
     unsize(cx, m, x, want)
 }
 
@@ -432,12 +406,21 @@ fn unsize(cx: &mut Cx, m: Mutability, x: ExprId, want: Option<TyId>) -> Option<N
 {
     let Some(Ty::Borrow(_, to, _)) = wanted_form(cx, want) else { return None };
     let Ty::Slice(t) = cx.form_of(to) else { return None };
-    let x = if let Expr::Array(Span { len: 0, .. }) = cx.hir.get(x) {
-        let z = blank(cx, t);
-        let n = row(cx, Expr::Int(0, None));
-        row(cx, Expr::Repeat(z, n))
-    } else {
-        x
+    // One written out is made of the elements expected.
+    let len = match cx.hir.get(x) {
+        Expr::Array(es) => Some(u64::from(es.len)),
+        Expr::Repeat(_, n) => if let Expr::Int(k, _) = cx.hir.get(n) { Some(k) } else { None },
+        _ => None,
+    };
+    if let Some(k) = len {
+        let of = cx.types.of(Ty::Array(Len::Lit(k), t));
+        let n = expr(cx, x, Some(of));
+        let n = constant::operand(cx, m, n);
+        let n = place::one_borrow(cx, m, n);
+        let a = row(cx, Expr::Lowered(n.0));
+        let o = if m == Mutability::Mut { Array::ViewMut } else { Array::View };
+        let a = op_call(cx, Op::Array(o), &[a]);
+        return Some(expr(cx, a, want))
     };
     let v = view_of(cx, x);
     if v.borrow.is_some() || !v.is_array() { return None };
@@ -485,15 +468,14 @@ fn index(cx: &mut Cx, m: Mutability, x: ExprId, i: Index, want: Option<TyId>) ->
     let v = view_of(cx, x);
     let e = match i {
         Index::Range(lo, hi) => {
-            if hi.is_none() && !v.is_array() && !read_again(cx, x) {
-                let before = cx.before();
+            // A second reading of an element under `&mut` would end the first one's borrow.
+            let twice = read_again(cx, x) && (m == Mutability::Shared || is_place(cx, x));
+            if hi.is_none() && !v.is_array() && !twice {
                 let b = handed(cx, x, v, m);
                 let n = expr(cx, b, None);
-                let n = cx.hoist(before, n);
+                if !(cx.core.get(n) is Node::Var(_)) { n = cx.temporary(n) };
                 let d = cx.open();
-                let Some(x) = as_written(cx, n) else {
-                    cx.later("a range without an end of a temporary")
-                };
+                let x = as_written(cx, n).expect("a local is a path");
                 let out = index(cx, m, x, i, want);
                 cx.close(d);
                 return out
@@ -519,10 +501,16 @@ fn index(cx: &mut Cx, m: Mutability, x: ExprId, i: Index, want: Option<TyId>) ->
             std_call(cx, name, &[b, i])
         },
         Index::At(i) if v.is_array() => {
-            let (a, first) = array_arg(cx, x, v, m);
+            let a = lent(cx, x, v, m);
+            // The element outlives no block of its own, so what `x` makes is a temporary of the
+            // statement.
+            if !is_place(cx, x) {
+                let n = expr(cx, a, None);
+                if !(cx.core.get(n) is Node::Borrow(_, _)) { n = cx.hoist(n) };
+                a = row(cx, Expr::Lowered(n.0))
+            };
             let o = if m == Mutability::Mut { Array::Mut } else { Array::Ref };
-            let call = op_call(cx, Op::Array(o), &[a, i]);
-            after(cx, first, call)
+            op_call(cx, Op::Array(o), &[a, i])
         },
         Index::At(_) => cx.later("an element of this type"),
     };
@@ -808,7 +796,7 @@ pub fn repeat(cx: &mut Cx, x: ExprId, n: ExprId, want: Option<TyId>) -> NodeId w
     expr(cx, e, want)
 }
 
-// `[a, b, …]`; `[]` is `[z; 0]`, `z` any value of the element's type.
+// `[a, b, …]`; `[]` is `array_empty`, of an element type the context gives.
 pub fn array(cx: &mut Cx, es: Span<ExprId>, want: Option<TyId>) -> NodeId with
     Alloc,
     Panic,
@@ -816,10 +804,14 @@ pub fn array(cx: &mut Cx, es: Span<ExprId>, want: Option<TyId>) -> NodeId with
 {
     let t = if let Some(Ty::Array(_, t)) = wanted_form(cx, want) { t } else { cx.fresh_ty() };
     if es.len == 0 {
-        let z = blank(cx, t);
-        let n = row(cx, Expr::Int(0, None));
-        let e = op_call(cx, Op::Array(Array::Repeat), &[z, n]);
-        return expr(cx, e, want)
+        let of = cx.types.of(Ty::Array(Len::Lit(0), t));
+        let targs = cx.types.list(&[t]);
+        let callee = Callee::Op(Op::Array(Array::Empty));
+        let n = cx.mk(
+            Node::Call(Call { callee, targs, caps: Span::none(), args: Span::none() }),
+            of,
+        );
+        return cx.expect(want, n)
     };
     let out: Buf<NodeId> = Buf::new();
     for i in 0..es.count() {
@@ -833,33 +825,6 @@ pub fn array(cx: &mut Cx, es: Span<ExprId>, want: Option<TyId>) -> NodeId with
     cx.expect(want, n)
 }
 
-// A literal of type `t`, which an array of none repeats.
-fn blank(cx: &mut Cx, t: TyId) -> ExprId with Alloc, Panic, Refuse {
-    let e = match cx.form_of(t) {
-        Ty::Int => Expr::Int(0, None),
-        Ty::Fixed(i) => Expr::Int(0, Some(i)),
-        Ty::Float(f) => Expr::Float(cx.names.of(b"0.0"), Some(f)),
-        Ty::Bool => Expr::Bool(false),
-        Ty::Char => Expr::Char('\0'),
-        Ty::Str => Expr::Str(elab::name::NONE),
-        Ty::Array(Len::Lit(m), u) => {
-            let z = blank(cx, u);
-            let n = row(cx, Expr::Int(m, None));
-            return op_call(cx, Op::Array(Array::Repeat), &[z, n])
-        },
-        Ty::Named(_, _, args) => {
-            let zs: Buf<ExprId> = Buf::new();
-            for i in 0..cx.types.tys(args).len() {
-                let u = cx.types.tys(args)[i];
-                zs.push(blank(cx, u))
-            };
-            Expr::Tuple(put(&mut cx.hir.expr_lists, &zs))
-        },
-        _ => cx.later("an empty array of this type"),
-    };
-    row(cx, e)
-}
-
 // The operands of array built-in `o`, which no program names: the form an index, a repeat or a
 // view stands for. The element ones trap.
 pub fn array_op(cx: &mut Cx, m: &mut Made, o: Array, es: &[ExprId], want: Option<TyId>) -> TyId with
@@ -867,6 +832,7 @@ pub fn array_op(cx: &mut Cx, m: &mut Made, o: Array, es: &[ExprId], want: Option
     Panic,
     Refuse,
 {
+    if o is Array::Empty { Panic.panic("`array` makes one") };
     if o is Array::Repeat {
         let elem = if let Some(Ty::Array(_, t)) = wanted_form(cx, want) { Some(t) } else { None };
         let t = m.arg(cx, es[0], elem);
@@ -897,10 +863,19 @@ pub fn array_op(cx: &mut Cx, m: &mut Made, o: Array, es: &[ExprId], want: Option
     }
 }
 
+// `m` on what its receiver's `n` borrows more than one are of; `None` where a trait gives the
+// receiver itself that method, which is met first.
+fn under(cx: &mut Cx, m: hir::Method, n: usize) -> Option<hir::Method> with Alloc, Panic, Refuse {
+    if trait_gives(cx, m) { return None };
+    let m = m;
+    for _ in 0..n { m.recv = row(cx, Expr::Unary(UnOp::Deref, m.recv)) };
+    Some(m)
+}
+
 // `x.m(…)` where `m` is a method of a view, an array or a buffer that std's functions or the
 // array built-ins are: `len`, `iter`, `copy_from_slice` and the like, then the functions of
-// `std::bytes` and `std::slice` over such a view, unless a trait gives `x` that method. `None`:
-// another method.
+// `std::bytes` and `std::slice` over such a view, unless a trait gives `x` that method. Each is
+// found through every borrow of the view. `None`: another method.
 pub fn method(cx: &mut Cx, m: hir::Method, want: Option<TyId>) -> Option<NodeId> with
     Alloc,
     Panic,
@@ -908,11 +883,24 @@ pub fn method(cx: &mut Cx, m: hir::Method, want: Option<TyId>) -> Option<NodeId>
 {
     let x = m.recv;
     let name: Buf<u8> = Buf::from_slice(cx.names.text(m.name));
+    if name.as_bytes() is b"len"
+        | b"iter"
+        | b"iter_mut"
+        | b"as_slice"
+        | b"as_mut_slice"
+        | b"copy_from_slice" {
+        let above = view_of(cx, x).above;
+        if 0 < above {
+            let m = under(cx, m, above)?;
+            return method(cx, m, want)
+        }
+    };
     let e = match name.as_bytes() {
         b"copy_from_slice" => copy(cx, x, cx.hir.nth(m.args, 0))?,
         b"iter_mut" => {
             let v = view_of(cx, x);
             let s = match v.shape {
+                _ if of_range(cx, x).is_some() => borrowed(cx, Mutability::Mut, x),
                 Shape::Slice => lent(cx, x, v, Mutability::Mut),
                 Shape::Array(_) => sliced(cx, x, v, Mutability::Mut),
                 // The cursor is over the view, whose loan keeps the facts about the length.
@@ -933,6 +921,7 @@ pub fn method(cx: &mut Cx, m: hir::Method, want: Option<TyId>) -> Option<NodeId>
         b"len" => {
             let v = view_of(cx, x);
             if let Some(n) = length(cx, v) {
+                if !is_quiet_place(cx, x) { return Some(measured(cx, x, v, n, want)) };
                 n
             } else {
                 // The length an element holds is read in place.
@@ -953,6 +942,34 @@ pub fn method(cx: &mut Cx, m: hir::Method, want: Option<TyId>) -> Option<NodeId>
     Some(expr(cx, e, want))
 }
 
+// Whether evaluating `x`, or what it borrows, runs no code and cannot trap: a `const`, a local, a
+// field of one or what either points to, an index or a `Gen`'s node aside.
+fn is_quiet_place(cx: &mut Cx, x: ExprId) -> Bool with Alloc, Panic, Refuse {
+    let of = if let Expr::Borrow(_, e) = cx.hir.get(x) { e } else { x };
+    if let Expr::Name(_) = cx.hir.get(of) { return true };
+    cx.tried(|cx: &mut Cx| {
+        let had = cx.temporaries();
+        let n = place::place(cx, of, Use::Read, None);
+        cx.temporaries() == had && (cx.is_const_path(n) || is_quiet(cx, n))
+    })
+}
+
+// `{ let __bN = &x; n }`, the length `n` of the array `x` is, whose type says it: `x` runs in its
+// turn, for which elab::order makes the `let` a temporary of the statement.
+fn measured(cx: &mut Cx, x: ExprId, v: View, n: ExprId, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let x = lent(cx, x, v, Mutability::Shared);
+    let x = expr(cx, x, None);
+    let from = cx.here.stmts.len();
+    temporary(cx, x);
+    let n = expr(cx, n, want);
+    let b = cx.block_from(from, Some(n));
+    cx.mk(Node::Block(b), cx.ty(n))
+}
+
 // `x[..]`, borrowed.
 fn whole(cx: &mut Cx, x: ExprId, m: Mutability) -> ExprId with Alloc, Panic {
     let all = row(cx, Expr::Index(x, Index::Range(None, None)));
@@ -964,12 +981,18 @@ fn ranged(cx: &Cx, x: ExprId) -> Option<ExprId> with Panic {
     if let Expr::Index(b, Index::Range(_, _)) = cx.hir.get(x) { Some(b) } else { None }
 }
 
+// What `x` is a range of, a view or an array.
+fn of_range(cx: &mut Cx, x: ExprId) -> Option<View> with Alloc, Panic, Refuse {
+    let v = view_of(cx, ranged(cx, x)?);
+    if v.is_view() || v.is_array() { Some(v) } else { None }
+}
+
 // `x.copy_from_slice(src)` on a slice, an array or a range of either or of a buffer.
 fn copy(cx: &mut Cx, x: ExprId, src: ExprId) -> Option<ExprId> with Alloc, Panic, Refuse {
-    let v = view_of(cx, ranged(cx, x) ?? x);
+    let v = view_of(cx, x);
     let bytes = v.is_bytes();
-    let s = if ranged(cx, x).is_some() && (v.is_view() || v.is_array()) {
-        bytes = v.bytes;
+    let s = if let Some(of) = of_range(cx, x) {
+        bytes = of.bytes;
         borrowed(cx, Mutability::Mut, x)
     } else {
         match v.shape {
@@ -1047,6 +1070,10 @@ fn routed(cx: &mut Cx, m: hir::Method, name: &[u8]) -> Option<ExprId> with Alloc
         };
         let Ty::Slice(t) = cx.types.get(s) else { continue };
         let v = view_of(cx, ranged(cx, x) ?? x);
+        if 0 < v.above && ranged(cx, x).is_none() {
+            let m = under(cx, m, v.above)?;
+            return routed(cx, m, name)
+        };
         if let Route::Bytes = r { if t != U8 || !v.bytes { continue } };
         let s = if ranged(cx, x).is_some() {
             if !v.is_view() && !v.is_array() { continue };
@@ -1096,7 +1123,7 @@ fn buf_declares(cx: &mut Cx, name: &[u8]) -> Bool with Alloc, Panic {
 
 // Whether a trait gives `m`'s receiver a method of that name, which a module's function never
 // overrides. The type asked is the receiver's past its borrows, but a slice's own shared one.
-fn trait_gives(cx: &mut Cx, m: hir::Method) -> Bool with Alloc, Panic, Refuse {
+pub fn trait_gives(cx: &mut Cx, m: hir::Method) -> Bool with Alloc, Panic, Refuse {
     let Some(d) = cx.prog.traits_with(m.name) else { return false };
     let x = if ranged(cx, m.recv).is_some() {
         borrowed(cx, Mutability::Shared, m.recv)

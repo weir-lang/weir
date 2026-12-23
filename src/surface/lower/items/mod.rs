@@ -891,6 +891,7 @@ fn lower_set(
             }
         }
         env.decls.declare_const(c.cname.clone(), ty);
+        env.decls.declare_const_init(&c.cname, &c.ast.init, None);
         if let Some(l) = &c.ast.lifted {
             env.records.len_const(c.cname.clone(), l.shown.clone());
         }
@@ -921,6 +922,8 @@ fn lower_set(
         .extend(absent_impls(&mut env, &left_out.impls));
     let unwritten = prog.canons.len() - start.canons;
     let copies = copy_clones(&mut env, &d);
+    // Each has an item of its own: under its type's, the `const` graph sees a cycle through a
+    // `const` of that type.
     for (at, c) in copies {
         let id = ItemId(prog.items.len() as u32);
         prog.items.push(Default::default());
@@ -1124,7 +1127,7 @@ fn lower_set(
             demand.enter(Some(Item::Body(Pass::Handler, i)));
             demand.handler_decl(&h_decl);
             lowered.handlers[i] = Some(d.rebased(h_decl, h.id));
-            scan_made(&mut demand, &out, &mut made);
+            scan_made(&mut demand, &mut env, &out, &mut made);
         }
         while let Some(k) = demand.next(Pass::Impl) {
             let task = &trait_impl_tasks[k];
@@ -1134,7 +1137,7 @@ fn lower_set(
             demand.enter(Some(Item::Body(Pass::Impl, k)));
             demand.handler_decl(&h_decl);
             lowered.impls[k] = Some(d.rebased(h_decl, task.item_id));
-            scan_made(&mut demand, &out, &mut made);
+            scan_made(&mut demand, &mut env, &out, &mut made);
         }
         while let Some(i) = demand.next(Pass::Struct) {
             let s = &d.structs[i];
@@ -1142,7 +1145,7 @@ fn lower_set(
             demand.enter(Some(Item::Body(Pass::Struct, i)));
             demand.struct_decl(&s_decl);
             lowered.structs[i] = Some(d.rebased(s_decl, s.id));
-            scan_made(&mut demand, &out, &mut made);
+            scan_made(&mut demand, &mut env, &out, &mut made);
         }
         while let Some(i) = demand.next(Pass::Fn) {
             let t = &tasks[i];
@@ -1160,7 +1163,7 @@ fn lower_set(
             demand.enter(Some(Item::Body(Pass::Fn, i)));
             demand.fn_decl(&f_decl);
             lowered.fns[i] = Some(d.rebased(f_decl, t.item));
-            scan_made(&mut demand, &out, &mut made);
+            scan_made(&mut demand, &mut env, &out, &mut made);
         }
         while let Some(i) = demand.next(Pass::Template) {
             let t = &templates[i];
@@ -1168,7 +1171,7 @@ fn lower_set(
             demand.enter(Some(Item::Body(Pass::Template, i)));
             demand.fn_decl(&f_decl);
             lowered.templates[i] = Some(d.rebased(f_decl, t.item));
-            scan_made(&mut demand, &out, &mut made);
+            scan_made(&mut demand, &mut env, &out, &mut made);
         }
         while let Some(i) = demand.next(Pass::Extern) {
             let x = &d.externs[i];
@@ -1176,7 +1179,7 @@ fn lower_set(
             demand.enter(Some(Item::Body(Pass::Extern, i)));
             demand.extern_decl(&x_decl);
             lowered.externs[i] = Some(d.rebased(x_decl, x.id));
-            scan_made(&mut demand, &out, &mut made);
+            scan_made(&mut demand, &mut env, &out, &mut made);
         }
         while let Some(i) = demand.next(Pass::Const) {
             let c = &d.consts[i];
@@ -1184,7 +1187,7 @@ fn lower_set(
             demand.enter(Some(Item::Body(Pass::Const, i)));
             demand.const_decl(&c_decl);
             lowered.consts[i] = Some(d.rebased(c_decl, c.id));
-            scan_made(&mut demand, &out, &mut made);
+            scan_made(&mut demand, &mut env, &out, &mut made);
         }
         demand.scan_early(&early);
         if demand.waiting() {
@@ -1202,7 +1205,7 @@ fn lower_set(
         for h in &out.prog.handlers[before..] {
             demand.handler_decl(h);
         }
-        scan_made(&mut demand, &out, &mut made);
+        scan_made(&mut demand, &mut env, &out, &mut made);
     }
     let exported: Vec<(String, FileId)> = match export {
         true => demand.item_files().collect(),
@@ -1388,10 +1391,13 @@ fn unreached_traits(tparams: &[TypeParam], traits: &mut std::collections::BTreeS
 }
 
 /// Reaches what the bodies lowered since `made` made beside their items: each closure
-/// literal's struct, handler and `canon` declaration (surface.md §5), and for each instance of
+/// literal's struct, handler and `canon` declaration (surface.md §5), for each instance of
 /// an effect-generic handler, what its glue will name (surface.md §3): the generic function,
-/// `std::effect`'s `Op` and `Forward`.
-fn scan_made(demand: &mut Demand<'_>, out: &Output, made: &mut (usize, usize)) {
+/// `std::effect`'s `Op` and `Forward`; and each `const` a pattern names (§5 "Patterns").
+fn scan_made(demand: &mut Demand<'_>, env: &mut Env, out: &Output, made: &mut (usize, usize)) {
+    for c in env.uses.take_matched() {
+        demand.reach(&c);
+    }
     for g in &out.closures[made.0..] {
         demand.struct_decl(&g.strukt);
         demand.handler_decl(&g.handler);
@@ -1601,7 +1607,8 @@ fn judge_items(
     // A `const` elaboration lifted out of a length or a fact term is no item the program wrote,
     // and a `const _` is a compile-time check, a root of the reach.
     for (i, c) in d.consts.iter().enumerate() {
-        if private(c.file, c.public) && c.ast.lifted.is_none() {
+        let written = (c.ast.lifted.as_ref()).is_none_or(|l| l.from == ast::LiftedFrom::Block);
+        if private(c.file, c.public) && written {
             found.push((Item::Body(Pass::Const, i), ItemKind::Const, c.ast.name.span));
         }
     }

@@ -80,10 +80,13 @@ fn parse_num(d0: u8, d1: u8) -> Ast with Throw<ParseError> {
             assert_eq!(e.attrs[0].0, Attr::Copy);
             assert_eq!(e.variants.len(), 2);
             assert_eq!(e.variants[0].name.name, "BadDigit");
-            assert_eq!(e.variants[0].fields.len(), 1);
-            assert_eq!(e.variants[0].fields[0].kind, TyKind::Fixed(IntTy::U8));
+            let Payload::Positional(digit) = &e.variants[0].payload else {
+                panic!("expected a positional payload");
+            };
+            assert_eq!(digit.len(), 1);
+            assert_eq!(digit[0].kind, TyKind::Fixed(IntTy::U8));
             assert_eq!(e.variants[1].name.name, "Overflow");
-            assert!(e.variants[1].fields.is_empty());
+            assert_eq!(e.variants[1].payload, Payload::Positional(Vec::new()));
         }
         other => panic!("expected enum, got {other:?}"),
     }
@@ -669,7 +672,7 @@ fn coalesce_precedence_associativity_and_tokens() {
     fn shape(e: &Expr) -> String {
         match &e.kind {
             ExprKind::Name(n) => n.name.clone(),
-            ExprKind::Coalesce(a, b) => format!("({} ?? {})", shape(a), shape(b)),
+            ExprKind::Coalesce { lhs, rhs, .. } => format!("({} ?? {})", shape(lhs), shape(rhs)),
             ExprKind::Binary(BinOp::Or, a, b) => format!("({} || {})", shape(a), shape(b)),
             ExprKind::Binary(BinOp::Add, a, b) => format!("({} + {})", shape(a), shape(b)),
             ExprKind::Range { lo, hi, .. } => format!("({}..{})", shape(lo), shape(hi)),
@@ -1106,7 +1109,9 @@ fn fact_terms_split_into_signed_operands() {
             LiftedFrom::Fact { unreachable } => (unreachable.iter())
                 .map(|s| &src[s.lo as usize..s.hi as usize])
                 .collect(),
-            LiftedFrom::Len | LiftedFrom::Check | LiftedFrom::Default => panic!("a fact's"),
+            LiftedFrom::Len | LiftedFrom::Check | LiftedFrom::Default | LiftedFrom::Block => {
+                panic!("a fact's")
+            }
         })
         .collect();
     assert_eq!(spans, [vec![], vec![], vec!["j"]]);

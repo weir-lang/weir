@@ -1190,10 +1190,13 @@ impl BytesOp {
 }
 
 named_enum! {
-    /// An inline-array built-in (R-Array, systems.md §22): `array_repeat(x, n)` makes one, the
-    /// rest read, replace or borrow an element or view the whole as a `Slice`.
+    /// An inline-array built-in (R-Array, systems.md §22): `array_empty<T>()` and
+    /// `array_repeat(x, n)` make one, the rest read, replace or borrow an element or view the
+    /// whole as a `Slice`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum ArrayOp {
+        /// `array_empty<T>()`: the array of no `T`, of any element type.
+        Empty => "array_empty",
         /// `array_repeat(x, n)`: `n` copies of a `copy` `x`, `n` a literal or `usize` `const`.
         Repeat => "array_repeat",
         /// `array_get[p](a, i)`: a copy of `a[i]`, of a `copy` `T`; written without `[p]`, the
@@ -1226,7 +1229,7 @@ impl ArrayOp {
                 Some((&["a", "i"], &[("i", FactOp::Lt, "a.len")]))
             }
             ArrayOp::Replace => Some((&["a", "i", "x"], &[("i", FactOp::Lt, "a.len")])),
-            ArrayOp::Repeat | ArrayOp::View | ArrayOp::ViewMut => None,
+            ArrayOp::Empty | ArrayOp::Repeat | ArrayOp::View | ArrayOp::ViewMut => None,
         }
     }
 }
@@ -1917,6 +1920,7 @@ impl Builtin {
                 }
             }
             Builtin::Array(op) => match op {
+                ArrayOp::Empty => s(0, C::None).targs(Exact(1)),
                 ArrayOp::Repeat => s(2, C::None),
                 ArrayOp::Get | ArrayOp::Ref | ArrayOp::Mut => s(2, C::Panic),
                 ArrayOp::Replace => s(3, C::Panic).loud(),

@@ -267,6 +267,76 @@ impl Expr {
         }
     }
 
+    /// Whether `self` is `array_empty<T>()`, a constant whatever `T` is (W-Const clause 7).
+    pub fn is_empty_array(&self) -> bool {
+        matches!(&self.kind, ExprKind::Call { callee, .. } if callee == ArrayOp::Empty.name())
+    }
+
+    /// Whether `self` is written as a constant (W-Const clause 7): a literal, a negative one, a
+    /// `const` or a field of one, an empty array, or an array, struct or variant (`variant`
+    /// answers for a name) of constants. It runs no code.
+    pub fn is_constant(&self, variant: &impl Fn(&str) -> bool) -> bool {
+        fn const_path(e: &Expr) -> bool {
+            match &e.kind {
+                ExprKind::Const(..) => true,
+                ExprKind::Field(b, _) => const_path(b),
+                _ => false,
+            }
+        }
+        let all = |es: &[Expr]| es.iter().all(|x| x.is_constant(variant));
+        match &self.kind {
+            ExprKind::Var(n) => variant(n),
+            ExprKind::ArrayLit(es) => all(es),
+            ExprKind::StructLit(_, _, fs) => fs.iter().all(|f| f.value.is_constant(variant)),
+            ExprKind::Call {
+                callee, caps, args, ..
+            } => {
+                caps.is_empty()
+                    && match Builtin::from_name(callee) {
+                        Some(
+                            Builtin::Array(ArrayOp::Empty | ArrayOp::Repeat)
+                            | Builtin::Proved(ProvedOp::Sub)
+                            | Builtin::Float(FloatOp::Neg),
+                        ) => true,
+                        Some(_) => false,
+                        None => variant(callee),
+                    }
+                    && all(args)
+            }
+            _ => self.is_literal() || const_path(self),
+        }
+    }
+
+    /// Whether `self` is a constant whose borrow, at a frozen type, is of the one read-only copy
+    /// the program keeps (W-Const clause 7): any but one whose `array_repeat`s make a table of
+    /// more than `STATIC_REPEAT` elements, or of `const`s, or of a length that is a name.
+    pub fn is_static(&self, variant: &impl Fn(&str) -> bool) -> bool {
+        self.is_constant(variant) && self.repeats_fit(1)
+    }
+
+    /// Whether constant `self`, written `times` times, stays within `STATIC_REPEAT`.
+    fn repeats_fit(&self, times: u64) -> bool {
+        match &self.kind {
+            ExprKind::Const(..) | ExprKind::Field(..) => times == 1,
+            ExprKind::ArrayLit(es) => es.iter().all(|x| x.repeats_fit(times)),
+            ExprKind::StructLit(_, _, fs) => fs.iter().all(|f| f.value.repeats_fit(times)),
+            ExprKind::Call { callee, args, .. } if callee == ArrayOp::Repeat.name() => {
+                let [x, n] = &args[..] else {
+                    return false;
+                };
+                let n = match n.kind {
+                    ExprKind::IntLit(n, _) => Some(n),
+                    ExprKind::Int(n) => u64::try_from(n).ok(),
+                    _ => None,
+                };
+                n.map(|n| n.saturating_mul(times))
+                    .is_some_and(|n| n <= STATIC_REPEAT && x.repeats_fit(n.max(2)))
+            }
+            ExprKind::Call { args, .. } => args.iter().all(|x| x.repeats_fit(times)),
+            _ => true,
+        }
+    }
+
     /// Whether `self` is a literal: a value written out, which runs no code and reads nothing.
     pub fn is_literal(&self) -> bool {
         matches!(
@@ -282,6 +352,9 @@ impl Expr {
         )
     }
 }
+
+/// The most elements the `array_repeat`s of one static make (W-Const clause 7).
+const STATIC_REPEAT: u64 = 1 << 16;
 
 /// A node of a body: a block or an expression (`Child::try_children`).
 #[derive(Clone, Copy)]

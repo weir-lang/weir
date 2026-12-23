@@ -1,5 +1,6 @@
 // The expression grammar: blocks and statements, operators by precedence, postfix and primary
 // forms, patterns, and the constructs with a body.
+use surface::item::{const_decl};
 use surface::lex::{int_of};
 use surface::parse::{Brace, Dots, Fail, Failed, Parser, Recovery, Span, comma_list};
 use surface::token::{Piece, Sym, Syntax, Tok};
@@ -18,9 +19,9 @@ pub fn block(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     let n = p.open(Kind::Block);
     p.expect_sym(Sym::LBrace);
     while !p.eat_sym(Sym::RBrace) {
-        // A declaration never starts inside a block: one there means the block's `}` was left out,
-        // reported once, and the declaration is read as such.
-        if p.is_eof() || p.at_decl() { p.expected("`}`") };
+        // No declaration but a `const` starts inside a block: one there means the block's `}` was
+        // left out, reported once, and the declaration is read as such.
+        if p.is_eof() || (p.at_decl() && !p.is_kw(Word::Const)) { p.expected("`}`") };
         // At the nesting limit the block fails once, not at each statement left.
         p.check_depth();
         // An install as a statement holds the rest of the block, one level in as a braced one does.
@@ -50,6 +51,10 @@ fn statement(p: &mut Parser, m: Mark) -> Option<Kind> with Alloc, Panic, Syntax,
     if p.is_kw(Word::Let) {
         let_stmt(p);
         return Some(Kind::StmtLet)
+    };
+    if p.is_kw(Word::Const) {
+        const_decl(p);
+        return Some(Kind::Const)
     };
     if p.is_kw(Word::With) {
         p.descend();
@@ -581,16 +586,33 @@ fn cap_arg(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     p.close(n)
 }
 
-// `{ f: e, g, … }`, `g` alone being `g: g`.
+// `{ f: e, g, …, ..base }`, `g` alone being `g: g`.
 fn field_inits(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     let was = p.read_as(Brace::Literal, Dots::Range);
     comma_list(p, Sym::LBrace, Sym::RBrace, |p| {
+        if p.is_sym(Sym::DotDot) { return struct_base(p) };
         let n = p.open(Kind::FieldInit);
         field_name(p, "a struct literal");
         if p.eat_sym(Sym::Colon) { expr(p) } else { end_of_field(p) };
         p.close(n)
     });
     p.reading = was
+}
+
+// `..e` of a literal's braces, which end after it.
+fn struct_base(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::StructBase);
+    p.bump();
+    if p.is_sym(Sym::RBrace) {
+        p.expected("the value that gives the other fields, `..base` (a bare `..` is a pattern's)")
+    };
+    expr(p);
+    p.close(n);
+    if !p.is_sym(Sym::Comma) { return };
+    if !p.is_sym_at(1, Sym::RBrace) {
+        p.fail_str("`..base` ends the literal: write the fields given before it")
+    };
+    p.note_str(p.span(), "`..base` ends the literal: no comma follows it")
 }
 
 // Requires what may follow a field written by its name alone.
@@ -801,7 +823,12 @@ fn word_expr(p: &mut Parser, w: Word) with Alloc, Panic, Syntax, Fail {
         Word::Destroy => form(p, Kind::ExprDestroy, |p| {
             p.bump_kw();
             if p.is_sym(Sym::LBracket) { cap_args(p) };
-            name(p)
+            if p.is_sym_at(1, Sym::Dot) { field_path(p) } else { name(p) };
+            if p.is_sym(Sym::LBracket) {
+                p.fail_str(
+                    "`destroy` ends a local or a field of one, never an element: assign over it, `v[i] = x`, which drops the old one, or take it out of its `Buf`, `v.remove(i)`",
+                )
+            }
         }),
         Word::Forget => form(p, Kind::ExprForget, name_rest),
         Word::Discard => form(p, Kind::ExprDiscard, name_rest),
@@ -823,6 +850,35 @@ fn word_expr(p: &mut Parser, w: Word) with Alloc, Panic, Syntax, Fail {
         }),
         _ => path_expr(p),
     }
+}
+
+// `x.f.0`: a local and a path of its fields.
+fn field_path(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    let m = p.mark();
+    form(p, Kind::ExprName, name);
+    let depth = p.depth();
+    while p.is_sym(Sym::Dot) {
+        p.descend();
+        let n = p.tree.open(m, Kind::ExprField);
+        p.bump();
+        match p.tok() {
+            Tok::Int(None) | Tok::Float(None) => p.bump(),
+            _ => name(p),
+        };
+        p.close(n)
+    };
+    p.ascend_to(depth)
+}
+
+// Whether the `with` at the cursor, after a closure's parameters, starts its body and not its row:
+// a handler with a binder, `::<…>`, capabilities or arguments, none of which an effect takes.
+fn with_is_body(p: &Parser) -> Bool with Panic {
+    if p.is_sym_at(2, Sym::Assign) { return true };
+    let at = 2;
+    while p.is_sym_at(at, Sym::ColonColon) && p.is_ident_at(at + 1) { at += 2 };
+    p.is_sym_at(at, Sym::ColonColon)
+        || p.is_sym_at(at, Sym::LBracket)
+        || p.is_sym_at(at, Sym::LParen)
 }
 
 // A keyword and its body.
@@ -1165,7 +1221,7 @@ fn closure_expr(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     };
     if !p.eat_sym(Sym::OrOr) { comma_list(p, Sym::Pipe, Sym::Pipe, closure_param) };
     let tail = if p.eat_sym(Sym::Arrow) { ty_in(p, Place::Closure) } else { Tail::Bare };
-    opt_row(p);
+    if !(p.is_kw(Word::With) && with_is_body(p)) { opt_row(p) };
     if p.is_sym(Sym::LBrace) {
         block_expr(p)
     } else {

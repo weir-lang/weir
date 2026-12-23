@@ -303,6 +303,55 @@ pub(in crate::lsp) fn shorthand_field(root: &Node, offset: u32) -> bool {
     })
 }
 
+/// Where a field is being named: the braces of a literal or a pattern (`P { a, | }`), of what
+/// the head names.
+pub(in crate::lsp) struct Braces<'s> {
+    /// The head's segments, `Self` among them.
+    pub head: Vec<&'s str>,
+    /// The fields the braces name already, the one being written aside.
+    pub named: Vec<&'s str>,
+}
+
+/// The braces of a struct literal, a `new` or a braced pattern in which the name starting at byte
+/// `at` of `root`, the tree of `src`, is a field's: right after their `{` or a `,` of theirs.
+pub(in crate::lsp) fn braces_at<'s>(root: &Node, src: &'s str, at: u32) -> Option<Braces<'s>> {
+    let path = path_to(root, at);
+    let (last, above) = path.split_last()?;
+    let braced = match last.kind {
+        K::FieldInit | K::PatField => above.last()?,
+        _ => last,
+    };
+    if !matches!(braced.kind, K::ExprStructLit | K::ExprNew | K::PatternAlt) {
+        return None;
+    }
+    let open = (braced.tokens()).find(|t| t.kind == TokenKind::Sym(Sym::LBrace))?;
+    let before = (braced.children.iter())
+        .take_while(|c| match c {
+            Child::Token(t) => t.hi <= at,
+            Child::Node(n) => n.hi <= at,
+        })
+        .filter_map(|c| match c {
+            Child::Token(t) if t.is_trivia() => None,
+            c => Some(c),
+        })
+        .last()?;
+    let starts = matches!(before, Child::Token(t)
+        if matches!(t.kind, TokenKind::Sym(Sym::LBrace | Sym::Comma)));
+    if at < open.hi || !starts {
+        return None;
+    }
+    let idents = (braced.tokens())
+        .take_while(|t| t.lo < open.lo)
+        .filter(|t| t.kind == TokenKind::Ident || t.text(src) == "Self");
+    let fields = braced
+        .child_nodes()
+        .filter(|n| matches!(n.kind, K::FieldInit | K::PatField) && n.lo != at);
+    Some(Braces {
+        head: idents.map(|t| t.text(src)).collect(),
+        named: fields.filter_map(|n| name(n, src)).collect(),
+    })
+}
+
 /// Whether `n` ends with its closing `}`: a position at its end is outside it.
 pub(super) fn closed(n: &Node) -> bool {
     let last = (n.children.iter().rev()).find(|c| match c {

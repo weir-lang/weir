@@ -674,11 +674,14 @@ pub fn glue(env: &Env, inst: &Instance) -> Vec<(String, ast::Handler)> {
             ast::ExprKind::StructLit {
                 path: vec![ident(OP, at)],
                 targs: None,
-                fields: vec![
-                    field("effect", ast::ExprKind::Str(inst.effect_name.clone())),
-                    field("name", ast::ExprKind::Str(op.name.clone())),
-                    field("index", ast::ExprKind::Int(i as u64, Some(IntTy::Usize))),
-                ],
+                init: ast::FieldInits {
+                    fields: vec![
+                        field("effect", ast::ExprKind::Str(inst.effect_name.clone())),
+                        field("name", ast::ExprKind::Str(op.name.clone())),
+                        field("index", ast::ExprKind::Int(i as u64, Some(IntTy::Usize))),
+                    ],
+                    base: None,
+                },
             },
             at,
         );

@@ -5,16 +5,18 @@
 // What a form holds is built in the order the names it makes are counted in (`__cmpN`, `len__k`),
 // which is not always the order written.
 use std::buf::{Buf};
+use std::string::{String};
 use ast::{Mutability};
+use elab::build::{constant};
 use elab::build_chain::{chain, hoisted, is_chain, membership};
 use elab::build_pattern::{binder, literal, named, pattern, piece};
 use elab::build_ty::{At, lanes, lift_len, limiting, mutability, opt_ty, path, regions, row, targs};
 use elab::build_ty::{ty};
 use elab::cx::{Cx};
-use elab::hir::{Arm, BinOp, Block, Call, Cap, Closure, Count, Domain, Expr, ExprId, FieldLoop, For};
-use elab::hir::{Form, Guard, Index, Init, Input, Lockstep, Match, Method, Moved, New, NewExpr, Par};
-use elab::hir::{Pat, PatId, Piece, RangeExpr, Stmt, StructLit, Type, TypeId, UnOp, With};
-use elab::name::{Fresh, Name, NONE};
+use elab::hir::{Arm, BinOp, Block, Call, Cap, Closure, Count, Domain, Expr, ExprId};
+use elab::hir::{Form, Guard, Index, Init, Inits, Input, Match, Method, Moved, New, NewExpr};
+use elab::hir::{Pat, PatId, Piece, Stmt, StructLit, Type, TypeId, UnOp, With};
+use elab::name::{Fresh, Name, NONE, WILD};
 use refuse::{Refuse};
 use surface::token::{Sym, Tok};
 use surface::tree::{Id, Kind};
@@ -28,11 +30,14 @@ struct Opened: forget copy {
 }
 
 pub fn block(cx: &mut Cx, a: &At, i: Id) -> Block with Alloc, Panic, Refuse {
+    let outer = cx.hir.block_consts.len();
+    name_consts(cx, a, i);
     let stmts: Buf<Stmt> = Buf::new();
     let opened: Buf<Opened> = Buf::new();
     let tail = None;
     for c in a.tree.nodes(i) {
         match a.tree.kind(c) {
+            Some(Kind::Const) => block_const(cx, a, c),
             Some(Kind::StmtLet) => stmts.push(let_stmt(cx, a, c)),
             Some(Kind::StmtWith) => opened.push(Opened { head: c, at: stmts.len() }),
             Some(Kind::StmtExpr) => {
@@ -49,7 +54,41 @@ pub fn block(cx: &mut Cx, a: &At, i: Id) -> Block with Alloc, Panic, Refuse {
         let e = with_head(cx, a, o.head, body);
         tail = Some(cx.hir.expr(e, a.tree.lo(o.head)))
     };
+    cx.hir.block_consts.truncate(outer);
     Block { stmts: put(&mut cx.hir.stmts, &stmts), tail }
+}
+
+// Brings the `const`s of block `i` into scope, each in the whole of it, as an item's name is.
+fn name_consts(cx: &mut Cx, a: &At, i: Id) with Alloc, Panic {
+    for c in a.tree.nodes(i) {
+        if !a.tree.is(c, Kind::Const) { continue };
+        let name = a.first(cx, c);
+        if name == WILD { continue };
+        let item = block_item(cx, name);
+        cx.hir.block_consts.push((name, item))
+    }
+}
+
+// The name of the next item that a `const` in a block, written `name`, is. No module's name starts
+// with a digit, so none's item is spelled so.
+fn block_item(cx: &mut Cx, name: Name) -> Name with Alloc, Panic {
+    let k = cx.hir.block_const_count;
+    cx.hir.block_const_count = k + 1;
+    let t = String::from_fmt(f"{cx.names.text(name)}__{k}b");
+    cx.names.of(t.as_bytes())
+}
+
+// The `const` at `i` among a block's statements: an item of the file; `_` is a check.
+fn block_const(cx: &mut Cx, a: &At, i: Id) with Alloc, Panic, Refuse {
+    let name = a.first(cx, i);
+    let item = if name == WILD {
+        let check = cx.names.of(b"check");
+        block_item(cx, check)
+    } else {
+        cx.hir.block_const(name)
+    };
+    let c = constant(cx, a, i);
+    cx.hir.lift(item, c.ty, c.init.expect("a block's `const` has a value"));
 }
 
 fn let_stmt(cx: &mut Cx, a: &At, i: Id) -> Stmt with Alloc, Panic, Refuse {
@@ -98,16 +137,22 @@ fn list(cx: &mut Cx, a: &At, i: Id) -> Span<ExprId> with Alloc, Panic, Refuse {
     put(&mut cx.hir.expr_lists, &out)
 }
 
-fn inits(cx: &mut Cx, a: &At, i: Id) -> Span<Init> with Alloc, Panic, Refuse {
+fn inits(cx: &mut Cx, a: &At, i: Id) -> Inits with Alloc, Panic, Refuse {
     let out: Buf<Init> = Buf::new();
     for c in a.tree.nodes(i) {
         if !a.tree.is(c, Kind::FieldInit) { continue };
         let name = a.first(cx, c);
-        // A name alone is the local's value.
-        let value = optional(cx, a, c) ?? cx.hir.expr(Expr::Name(name), a.tree.lo(c));
+        // A name alone is the value of that name.
+        let read = cx.hir.block_const(name);
+        let value = optional(cx, a, c) ?? cx.hir.expr(Expr::Name(read), a.tree.lo(c));
         out.push(Init { name, value })
     };
-    put(&mut cx.hir.inits, &out)
+    let base = if let Some(b) = a.tree.child(i, Kind::StructBase) {
+        Some(operand(cx, a, b, 0))
+    } else {
+        None
+    };
+    Inits { fields: put(&mut cx.hir.inits, &out), base }
 }
 
 fn caps(cx: &mut Cx, a: &At, i: Id) -> Option<Span<Cap>> with Alloc, Panic {
@@ -149,7 +194,10 @@ pub fn expr(cx: &mut Cx, a: &At, i: Id) -> ExprId with Alloc, Panic, Refuse {
         Kind::ExprUnit => Expr::Unit,
         Kind::ExprLit => literal(cx, a, a.opening(i)),
         Kind::ExprInterp => interpolated(cx, a, i),
-        Kind::ExprName => Expr::Name(a.first(cx, i)),
+        Kind::ExprName => {
+            let n = a.first(cx, i);
+            Expr::Name(cx.hir.block_const(n))
+        },
         Kind::ExprPath => Expr::Path(path(cx, a, i)),
         Kind::ExprTuple => Expr::Tuple(list(cx, a, i)),
         Kind::ExprCall => call(cx, a, i),
@@ -167,8 +215,8 @@ pub fn expr(cx: &mut Cx, a: &At, i: Id) -> ExprId with Alloc, Panic, Refuse {
         Kind::ExprStructLit => {
             let p = path(cx, a, i);
             let targs = targs(cx, a, i);
-            let fields = inits(cx, a, i);
-            Expr::Struct(StructLit { path: p, targs, fields })
+            let init = inits(cx, a, i);
+            Expr::Struct(StructLit { path: p, targs, init })
         },
         Kind::ExprNew => {
             let c = if let Some(c) = t.child(i, Kind::CapArg) { Some(cap(cx, a, c)) } else { None };
@@ -213,7 +261,7 @@ pub fn expr(cx: &mut Cx, a: &At, i: Id) -> ExprId with Alloc, Panic, Refuse {
         Kind::ExprRange => {
             let lo = operand(cx, a, i, 0);
             let hi = operand(cx, a, i, 1);
-            Expr::Range(RangeExpr { lo, hi, inclusive: a.symbol(i, Sym::DotDotEq) })
+            Expr::Range { lo, hi, inclusive: a.symbol(i, Sym::DotDotEq) }
         },
         Kind::ExprTry => Expr::Try(operand(cx, a, i, 0)),
         Kind::ExprCoalesce => {
@@ -265,7 +313,7 @@ pub fn expr(cx: &mut Cx, a: &At, i: Id) -> ExprId with Alloc, Panic, Refuse {
         Kind::ExprFieldLoop => {
             let var = a.first(cx, i);
             let domain = domain(cx, a, a.part(i, Kind::FieldDomain));
-            Expr::FieldLoop(FieldLoop { var, domain, body: body(cx, a, i) })
+            Expr::FieldLoop { var, domain, body: body(cx, a, i) }
         },
         Kind::ExprReflectField => {
             let x = operand(cx, a, i, 0);
@@ -297,7 +345,13 @@ pub fn expr(cx: &mut Cx, a: &At, i: Id) -> ExprId with Alloc, Panic, Refuse {
         },
         Kind::ExprDestroy => {
             let caps = caps(cx, a, i);
-            Expr::Destroy(caps, a.first(cx, i))
+            let x = if let Some(p) = t.child(i, Kind::ExprField) {
+                expr(cx, a, p)
+            } else {
+                let n = a.first(cx, i);
+                cx.hir.expr(Expr::Name(n), t.lo(i))
+            };
+            Expr::Destroy(caps, x)
         },
         Kind::ExprForget => Expr::Forget(a.first(cx, i)),
         Kind::ExprDiscard => Expr::Discard(a.first(cx, i)),
@@ -308,8 +362,8 @@ pub fn expr(cx: &mut Cx, a: &At, i: Id) -> ExprId with Alloc, Panic, Refuse {
         Kind::ExprCancel => Expr::Cancel(a.first(cx, i)),
         Kind::ExprPar => {
             let names = a.idents(cx, i);
-            let b = body(cx, a, i);
-            Expr::Par(Par { cap: names[0], var: names[1], n: operand(cx, a, i, 0), body: b })
+            let body = body(cx, a, i);
+            Expr::Par { cap: names[0], var: names[1], n: operand(cx, a, i, 0), body }
         },
         Kind::ExprReturn => Expr::Return(optional(cx, a, i)),
         Kind::ExprBreak => {
@@ -333,8 +387,8 @@ fn call(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {
     for c in a.tree.nodes(i) {
         if !a.tree.is(c, Kind::ExprPath) || a.tree.child(c, Kind::TArgs).is_none() { break };
         let w = a.tree.tok(a.opening(c)).expect("a path has a token").word();
-        let l = lanes(cx, a, c, w);
-        let of = cx.hir.ty(Type::Lanes(l));
+        let of = lanes(cx, a, c, w);
+        let of = cx.hir.ty(of);
         targs = Some(put(&mut cx.hir.type_lists, &[of]));
         break
     };
@@ -565,13 +619,13 @@ fn for_(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {
         None
     };
     if !inclusive && !a.symbol(i, Sym::DotDot) {
-        let p = if let Some(p) = p {
+        let pattern = if let Some(p) = p {
             p
         } else {
             let name = a.first(cx, i);
             binder(cx, name)
         };
-        return Expr::For(For { label, pattern: p, source: ends[0], body: b })
+        return Expr::For { label, pattern, source: ends[0], body: b }
     };
     let var = if let Some(p) = p {
         // The counter, which the body's first statement matches.
@@ -615,7 +669,7 @@ fn lockstep(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {
         }
     };
     let inputs = put(&mut cx.hir.inputs, &inputs);
-    Expr::Lockstep(Lockstep { label, inputs, body: body(cx, a, i) })
+    Expr::Lockstep { label, inputs, body: body(cx, a, i) }
 }
 
 fn branch(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {

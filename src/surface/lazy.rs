@@ -215,7 +215,7 @@ pub(crate) fn written(
         if t.is_trivia() {
             return;
         }
-        if let Some(k) = trigger(node, t.kind, t.text(src)) {
+        if let Some(k) = trigger(node, t, src) {
             out.triggers.insert(k);
         }
         if t.kind == TokenKind::Ident {
@@ -242,17 +242,21 @@ pub(crate) fn written(
     });
 }
 
-/// The key of a token that makes the lowerer call std (the lowering's `SUGAR`), by the node
-/// holding it and its text: a comparison but one Core W makes itself (`builtin_comparison`), a
-/// string literal pattern (tested by `==`), an index or an array, a range, a `for`, a
-/// closure-trait bound, a tuple's parenthesis (in an expression, a type or a pattern), an
-/// interpolated literal and an effect parameter's bound (`handler H<E: effect>`).
-pub(crate) fn trigger(node: &Node, token: TokenKind, text: &str) -> Option<&'static str> {
-    Some(match (node.kind, token) {
+/// The key of a token of text `src` that makes the lowerer call std (the lowering's `SUGAR`), by
+/// the node holding it: a comparison but one Core W makes itself (`builtin_comparison`), a
+/// string literal pattern (tested by `==`), a `const` a pattern may name as one, an index or an
+/// array, a range, a `for`, a closure-trait bound, a tuple's parenthesis (in an expression, a
+/// type or a pattern), an interpolated literal and an effect parameter's bound (`handler
+/// H<E: effect>`). A form that calls std by a name's meaning alone needs a key too; test one in a
+/// program that writes nothing else, since an `f"…"` loads enough std to hide a missing one.
+pub(crate) fn trigger(node: &Node, token: &Token, src: &str) -> Option<&'static str> {
+    let text = token.text(src);
+    Some(match (node.kind, token.kind) {
         (K::ExprBinary, TokenKind::Sym(Sym::EqEq | Sym::Ne)) if !builtin_comparison(node, true) => {
             "=="
         }
         (K::PatternAlt, TokenKind::Str | TokenKind::ByteStr) => "==",
+        (K::Const, TokenKind::Sym(Sym::Colon)) if text_const(node, src) => "==",
         (K::ExprBinary, TokenKind::Sym(Sym::Lt | Sym::Gt | Sym::Le | Sym::Ge))
             if !builtin_comparison(node, false) =>
         {
@@ -278,6 +282,20 @@ pub(crate) fn trigger(node: &Node, token: TokenKind, text: &str) -> Option<&'sta
         (K::TBound, TokenKind::Kw) if text == "effect" => "<effect>",
         _ => return None,
     })
+}
+
+/// Whether `const` `node` is of type `Str` or `&[u8]`, whose value as a pattern
+/// (`pattern/constant.rs`) is a string literal's.
+fn text_const(node: &Node, src: &str) -> bool {
+    let mut ty = String::new();
+    if let Some(t) = node.child_node(K::Ty) {
+        t.each_token(&mut |t| {
+            if !t.is_trivia() {
+                ty.push_str(t.text(src));
+            }
+        });
+    }
+    matches!(ty.trim_matches(['(', ')']), "Str" | "&[u8]")
 }
 
 /// Whether comparison `node` is one Core W makes itself, whatever the other operand's type

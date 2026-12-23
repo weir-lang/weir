@@ -383,6 +383,9 @@ impl<'p> W<'p> {
                 }
                 self.struct_lit(name, fields, span)?;
             }
+            ExprKind::Borrow(_, x) if x.is_static(&|n| self.ix.variant_of(n).is_some()) => {
+                return self.reject("borrow of a constant", span);
+            }
             ExprKind::Borrow(m, p) => {
                 self.ctor(if m.is_mut() { "borrowMut" } else { "borrow" }, span);
                 self.key("p").place(p)?;

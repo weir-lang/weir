@@ -558,6 +558,7 @@ fn every_builtin_has_a_home_or_a_form() {
     const FORMS: &[&str] = &[
         "add",
         "add_proved",
+        "array_empty",
         "array_get",
         "array_mut",
         "array_ref",

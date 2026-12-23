@@ -21,12 +21,14 @@ use crate::syntax::{
 /// What a peeked operand is: its shape behind at most one borrow (`borrow`: the borrow's
 /// mutability), which picks the built-in a method, index or range on it lowers to; `bytes`:
 /// a buffer's, slice's or array's elements are known `u8`, whose element reads and writes,
-/// ranges and byte methods are the byte built-ins over its view (R-Bytes).
+/// ranges and byte methods are the byte built-ins over its view (R-Bytes). `above`: the borrows
+/// around that one, `1` of a `&&[T]`, whose shape is `Other`.
 #[derive(Clone)]
 pub(super) struct View {
     pub(super) borrow: Option<bool>,
     pub(super) shape: Shape,
     pub(super) bytes: bool,
+    pub(super) above: usize,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -196,6 +198,12 @@ impl BodyLowerer<'_> {
             t.is_u8() || self.infer.literal_default(t).is_some_and(|d| d.is_u8())
         };
         let mut bytes = false;
+        let mut above = 0;
+        let mut under = inner;
+        while let ITy::Borrow(_, t, _) = under {
+            above += 1;
+            under = self.infer.shallow_resolve(t);
+        }
         let shape = match inner {
             ITy::Named(n, _, args) if n == BUF => {
                 bytes = args.first().is_some_and(u8_elems);
@@ -223,6 +231,7 @@ impl BodyLowerer<'_> {
             borrow,
             shape,
             bytes,
+            above,
         }
     }
 

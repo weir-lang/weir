@@ -76,6 +76,24 @@ impl BodyLowerer<'_> {
         }
     }
 
+    /// Whether evaluating `recv`, or what it borrows, runs no code and cannot trap: a `const`, a
+    /// local, a field of one or what either points to, an index or a `Gen`'s node aside.
+    fn is_quiet_place(&mut self, recv: &ast::Expr) -> bool {
+        let of = match &recv.kind {
+            ast::ExprKind::Borrow(_, e) => e,
+            _ => recv,
+        };
+        if let ast::ExprKind::Name(_) = of.kind {
+            return true;
+        }
+        let m = self.mark();
+        self.push_stmt();
+        let (e, _) = self.lower_place_or_expr(of);
+        let bound = !self.temps.pop().expect("the statement").is_empty();
+        self.rollback(m);
+        !bound && (super::const_path(&e) || super::arith::quiet(&e))
+    }
+
     /// The element type of an array of type `ty`, through at most one borrow.
     pub(super) fn array_elem(&self, ty: &ITy) -> Option<ITy> {
         let inner = match self.infer.shallow_resolve(ty) {
@@ -145,6 +163,7 @@ impl BodyLowerer<'_> {
         let mut caps = Vec::new();
         let mut core_args = Vec::new();
         let ret = match op {
+            ArrayOp::Empty => unreachable!("`lower_empty_array` makes one"),
             ArrayOp::Repeat => {
                 let exp_elem = match expected.map(|t| self.infer.shallow_resolve(t)) {
                     Some(ITy::Array(_, t)) => Some((**t).clone()),
@@ -261,10 +280,21 @@ impl BodyLowerer<'_> {
         expected: Option<&ITy>,
     ) -> (Expr, ITy) {
         let op = if mutable { ArrayOp::Mut } else { ArrayOp::Ref };
-        let i = idx.clone();
-        let call = self.with_array_arg(base, &view, mutable, |a| {
-            Self::array_ast(op, vec![a, i], span)
-        });
+        // The element outlives no block of its own, so what `base` makes is a temporary of the
+        // statement, as `&base`'s operand is.
+        let of = Self::buf_view(base, view, mutable);
+        let of = match is_place(base) {
+            true => of,
+            false => {
+                let (e, ty) = self.lower_expr(&of, None);
+                let e = match e.kind {
+                    ExprKind::Borrow(..) => e,
+                    _ => self.hoist_borrowed_temp(e, &ty, base.span),
+                };
+                self.lowered_ast(e)
+            }
+        };
+        let call = Self::array_ast(op, vec![of, idx.clone()], span);
         self.lower_expr(&call, expected)
     }
 
@@ -370,7 +400,7 @@ impl BodyLowerer<'_> {
         } else {
             let mut i = idx.clone();
             let bv = format!("__bv{k}");
-            if !copy && let Some(elem) = self.peek(base, |bl, t| bl.view_elem(t)) {
+            if !copy && let Some(elem) = self.elem_hint(base) {
                 self.let_types.insert(bv.clone(), elem);
             }
             let mut stmts = vec![bind(&bv, value.clone())];
@@ -507,98 +537,6 @@ impl BodyLowerer<'_> {
         }
     }
 
-    /// A read `v[i].f…` of a field of an element read in place (`lower_elem_in_place`: of an
-    /// array, a slice, or a `Buf` of non-`copy` elements) where the element borrow cannot be bound
-    /// before the statement (something of it was lowered already): the block
-    /// `{ let __bpK = &v[i]; (*__bpK).f… }`, so the field is read in place and the element is
-    /// never copied. `None` elsewhere: `lower_field_base` binds the borrow before the statement.
-    pub(super) fn lower_elem_field_read(
-        &mut self,
-        e: &ast::Expr,
-        span: Span,
-        expected: Option<&ITy>,
-    ) -> Option<(Expr, ITy)> {
-        let root = elem_root(e)?;
-        let ast::ExprKind::Index { base, .. } = &root.kind else {
-            return None;
-        };
-        if self.temps.last().is_some_and(|f| f.start == self.evals)
-            || !matches!(
-                self.view_of(base).shape,
-                Shape::Array { .. } | Shape::Slice | Shape::Buf { copy_elem: false }
-            )
-        {
-            return None;
-        }
-        self.next_b += 1;
-        let bp = format!("__bp{}", self.next_b);
-        let deref = mk(
-            ast::ExprKind::Unary(ast::UnOp::Deref, Box::new(Self::name_ast(&bp, span))),
-            root.span,
-        );
-        let bind = ast::Stmt::Let {
-            name: ast::Ident {
-                name: bp.clone(),
-                span,
-            },
-            ty: None,
-            init: borrow(false, root.clone()),
-            span,
-        };
-        let block = ast::Block {
-            stmts: vec![bind],
-            tail: Some(Box::new(replace_root(e, &deref))),
-            span,
-            end: span,
-        };
-        Some(self.lower_expr(&mk(ast::ExprKind::Block(block), span), expected))
-    }
-
-    /// `&a[i].f…` (`&mut`) on an array or a view `a` where the element borrow cannot be bound
-    /// before the statement (something of it was lowered already): the block
-    /// `{ let __bpK = &a[i]; &(*__bpK).f… }`, the field borrowed through the element borrow,
-    /// as `let l = &a[i]; &l.f` writes it (decision 9445). `None` elsewhere.
-    pub(super) fn lower_elem_field_borrow(
-        &mut self,
-        mutable: bool,
-        e: &ast::Expr,
-        span: Span,
-        expected: Option<&ITy>,
-    ) -> Option<(Expr, ITy)> {
-        let root = elem_root(e)?;
-        let ast::ExprKind::Index { base, .. } = &root.kind else {
-            return None;
-        };
-        let view = self.view_of(base);
-        if self.temps.last().is_some_and(|f| f.start == self.evals)
-            || !(view.is_view() || matches!(view.shape, Shape::Array { .. }))
-        {
-            return None;
-        }
-        self.next_b += 1;
-        let bp = format!("__bp{}", self.next_b);
-        let deref = mk(
-            ast::ExprKind::Unary(ast::UnOp::Deref, Box::new(Self::name_ast(&bp, span))),
-            root.span,
-        );
-        let bind = ast::Stmt::Let {
-            name: ast::Ident {
-                name: bp.clone(),
-                span,
-            },
-            ty: None,
-            init: borrow(mutable, root.clone()),
-            span,
-        };
-        let block = ast::Block {
-            stmts: vec![bind],
-            tail: Some(Box::new(borrow(mutable, replace_root(e, &deref)))),
-            span,
-            end: span,
-        };
-        Some(self.lower_expr(&mk(ast::ExprKind::Block(block), span), expected))
-    }
-
     /// `a.len()`, `a.as_slice()`, `a.as_mut_slice()`, `a.iter()` and `a.iter_mut()` on an array
     /// `recv` (through at most one borrow): its length `N`; its view `array_view(&a)`
     /// (`array_view_mut(&mut a)`); `std::slice::iter` of the view, an `Iterator` over copies of
@@ -623,22 +561,31 @@ impl BodyLowerer<'_> {
             return self.lower_view_fn_method(recv, mname, targs, args, span, expected);
         }
         let view = self.view_of(recv);
+        if view.above > 0 {
+            if self.trait_gives(recv, false, mname, span) {
+                return None;
+            }
+            let recv = super::route::through(recv, view.above);
+            return self.lower_array_method(&recv, mname, targs, args, span, expected);
+        }
+        // `v[lo..hi].iter_mut()`, `v[lo..hi].copy_from_slice(src)`: on the range borrowed `&mut`.
+        let ranged = match &recv.kind {
+            ast::ExprKind::Index {
+                base,
+                index: ast::IndexArg::Range { .. },
+            } => {
+                let of = self.view_of(base);
+                (of.is_view() || of.is_array()).then_some(of.bytes)
+            }
+            _ => None,
+        };
         if mname == "copy_from_slice" {
             // `s.copy_from_slice(src)` on a `Slice` borrow, an array or a range of either or of a
             // `Buf` (`a[lo..hi]`, borrowed `&mut`): `std::slice`'s, on the mutable view; the
             // proved form requires the lengths' fact, the checked one panics.
-            let (ranged, bytes) = match &recv.kind {
-                ast::ExprKind::Index {
-                    base,
-                    index: ast::IndexArg::Range { .. },
-                } => {
-                    let of = self.view_of(base);
-                    (of.is_view() || of.is_array(), of.bytes)
-                }
-                _ => (false, view.is_bytes()),
-            };
+            let bytes = ranged.unwrap_or(view.is_bytes());
             let s = match view.shape {
-                _ if ranged => borrow(true, recv.clone()),
+                _ if ranged.is_some() => borrow(true, recv.clone()),
                 Shape::Slice => Self::buf_view(recv, view, true),
                 Shape::Array { .. } => {
                     let v = Self::buf_view(recv, view, true);
@@ -667,6 +614,7 @@ impl BodyLowerer<'_> {
             // A `Buf`'s cursor is over its view `&mut v[..]`, whose element loan keeps the facts
             // about `v.len` (an `&mut v` handed to a method would forget them for good).
             let s = match view.shape {
+                _ if ranged.is_some() => borrow(true, recv.clone()),
                 Shape::Slice => Self::buf_view(recv, view, true),
                 Shape::Array { .. } => {
                     let v = Self::buf_view(recv, view, true);
@@ -712,7 +660,17 @@ impl BodyLowerer<'_> {
         let out = match mname {
             "len" => {
                 let len = Self::array_len_ast(&view, span)?;
-                self.lower_expr(&len, expected)
+                if self.is_quiet_place(recv) {
+                    return Some(self.lower_expr(&len, expected));
+                }
+                // The type answers; `recv` runs in its turn (`drops::order` lifts the `let`).
+                let of = Self::buf_view(recv, view, false);
+                let (of, ty) = self.lower_expr(&of, None);
+                let mut stmts = Vec::new();
+                self.bind_temp(of, ty, &mut stmts);
+                let (len, ty) = self.lower_expr(&len, expected);
+                let block = self.mk_block(stmts, Some(Box::new(len)), span, span);
+                self.typed(ExprKind::Block(block), span, ty)
             }
             "iter" => {
                 let v = Self::buf_view(recv, view, false);
@@ -748,44 +706,40 @@ impl BodyLowerer<'_> {
         let ITy::Slice(elem) = self.infer.shallow_resolve(want).clone() else {
             return None;
         };
-        // `&[]` at an `&[T]` is `&[z; 0]` viewed, `z` the literal `[]` at a `[T; 0]` repeats.
-        if let ast::ExprKind::ArrayList(es) = &inner.kind
-            && es.is_empty()
-        {
-            let elem = self.infer.resolve(&elem);
-            let Some(z) = Self::empty_elem(&elem, inner.span) else {
-                // An element type a later argument would settle has no name to show yet.
-                let of = match self.infer.has_unsolved(&elem) {
-                    true => "an element type not known here".to_string(),
-                    false => format!("`{elem}`"),
-                };
-                let msg = format!(
-                    "`&[]` views an empty array of integers, floats, `Bool`s, `char`s, `Str`s or tuples or arrays of them, and this one is of {of}: pass an empty view of a slice of it, `&xs[..0]`"
-                );
-                self.err(SRule::Type, span, msg);
-                return Some(self.error_node(span));
-            };
-            let len = Box::new(mk(ast::ExprKind::Int(0, None), inner.span));
-            let elem = Box::new(z);
-            let rep = mk(ast::ExprKind::ArrayRepeat { elem, len }, inner.span);
-            return self.lower_array_unsize(mutable, &rep, span, expected);
-        }
-        let view = self.view_of(inner);
-        if view.borrow.is_some() || !matches!(view.shape, Shape::Array { .. }) {
-            return None;
-        }
         let op = if mutable {
             ArrayOp::ViewMut
         } else {
             ArrayOp::View
         };
+        // `&[a, b]` and `&[x; 2]` at an `&[T]` view an array of the `T` expected.
+        let len = match &inner.kind {
+            ast::ExprKind::ArrayList(es) => Some(es.len() as u64),
+            ast::ExprKind::ArrayRepeat { len, .. } => match len.kind {
+                ast::ExprKind::Int(n, _) => Some(n),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(n) = len {
+            let array = ITy::Array(Len::Lit(n), elem);
+            let (e, t) = self.lower_expr(inner, Some(&array));
+            let m = Mutability::of(mutable);
+            let e = self.borrow_operand(m, e, &t, inner.span);
+            let lent = ITy::Borrow(m, Box::new(t), None);
+            let e = self.mk(ExprKind::Borrow(m, Box::new(e)), span, lent);
+            let arg = self.lowered_ast(e);
+            return Some(self.lower_expr(&Self::array_ast(op, vec![arg], span), expected));
+        }
+        let view = self.view_of(inner);
+        if view.borrow.is_some() || !matches!(view.shape, Shape::Array { .. }) {
+            return None;
+        }
         let call = Self::array_ast(op, vec![borrow(mutable, inner.clone())], span);
         Some(self.lower_expr(&call, expected))
     }
 
     /// `[a, b, …]` at an array type: the Core W literal, its elements of one type, evaluated
-    /// in order. `[]` reads the expected type only: at a `[T; 0]` it is `array_repeat(z, 0)`,
-    /// `z` a literal of `T` (`empty_elem`), which makes no element and performs nothing.
+    /// in order; `[]` is `array_empty<T>()`, of the element type the context gives.
     pub(super) fn lower_core_array_list(
         &mut self,
         elems: &[ast::Expr],
@@ -793,30 +747,27 @@ impl BodyLowerer<'_> {
         expected: Option<&ITy>,
     ) -> (Expr, ITy) {
         if elems.is_empty() {
-            let want = expected.map(|t| self.infer.resolve(t));
-            let msg = match &want {
-                Some(ITy::Array(n, t)) if n.value() == Some(0) => match Self::empty_elem(t, span) {
-                    Some(z) => {
-                        let n = mk(ast::ExprKind::Int(0, None), span);
-                        let call = Self::array_ast(ArrayOp::Repeat, vec![z, n], span);
-                        return self.lower_expr(&call, expected);
-                    }
-                    None => format!(
-                        "`[]` makes an empty array of integers, floats, `Bool`s, `char`s, `Str`s or \
-                         arrays or tuples of them, and `{t}` is none: for a `copy` element type write \
-                         `[x; 0]` with any `x` of it; there is no empty array of a type that is \
-                         not `copy`"
-                    ),
-                },
-                Some(ITy::Array(..)) => format!(
-                    "`[]` is an empty array, and a `{}` is expected",
-                    want.as_ref().expect("an array")
-                ),
-                _ => "an array literal has at least one element: `[x; 0]` makes an empty array"
-                    .to_string(),
+            let elem = match expected.map(|t| self.infer.shallow_resolve(t)) {
+                Some(ITy::Array(n, t)) if n.value().is_none_or(|n| n == 0) => (**t).clone(),
+                Some(want @ ITy::Array(..)) => {
+                    let want = self.infer.resolve(want);
+                    let msg = format!("`[]` is an empty array, and a `{want}` is expected");
+                    self.err(SRule::Type, span, msg);
+                    return self.error_node(span);
+                }
+                _ => self.infer.fresh_var(span, true),
             };
-            self.err(SRule::Type, span, msg);
-            return self.error_node(span);
+            let ty = ITy::Array(Len::Lit(0), Box::new(elem.clone()));
+            self.unify_expected(expected, &ty);
+            let call = ExprKind::Call {
+                callee: ArrayOp::Empty.name().to_string(),
+                targs: Vec::new(),
+                caps: Vec::new(),
+                args: Vec::new(),
+            };
+            let (e, ty) = self.typed(call, span, ty);
+            self.per.targs_itys.insert(e.id, vec![(elem, span)]);
+            return (e, ty);
         }
         let elem = match expected.map(|t| self.infer.shallow_resolve(t)) {
             Some(ITy::Array(_, t)) => (**t).clone(),
@@ -832,32 +783,5 @@ impl BodyLowerer<'_> {
         self.unify_expected(expected, &ty);
         let ty = self.infer.resolve(&ty);
         self.typed(ExprKind::ArrayLit(es), span, ty)
-    }
-
-    /// A literal of `ty` for `[]`'s `array_repeat(z, 0)`, which copies it no time: `0` of an
-    /// integer type, `0.0` of a float, `false`, `'\0'`, `""`, and `[z; m]` of an array of those.
-    fn empty_elem(ty: &ITy, span: Span) -> Option<ast::Expr> {
-        let kind = match ty {
-            ITy::Int => ast::ExprKind::Int(0, None),
-            ITy::Fixed(it) => ast::ExprKind::Int(0, Some(*it)),
-            ITy::Float(ft) => ast::ExprKind::Float("0.0".into(), Some(*ft)),
-            ITy::Bool => ast::ExprKind::Bool(false),
-            ITy::Char => ast::ExprKind::Char('\0'),
-            ITy::Str => ast::ExprKind::Str(String::new()),
-            ITy::Array(Len::Lit(m), t) => {
-                let n = mk(ast::ExprKind::Int(*m, None), span);
-                return Some(Self::array_ast(
-                    ArrayOp::Repeat,
-                    vec![Self::empty_elem(t, span)?, n],
-                    span,
-                ));
-            }
-            ITy::Named(n, _, ts) if crate::surface::lower::ty::TUPLES.contains(&n.as_str()) => {
-                let zs = ts.iter().map(|t| Self::empty_elem(t, span));
-                ast::ExprKind::Tuple(zs.collect::<Option<_>>()?)
-            }
-            _ => return None,
-        };
-        Some(mk(kind, span))
     }
 }

@@ -1018,7 +1018,7 @@ fn main() -> Int { let add = |x: Int| x; let h = keep(|x| x); add.call(1) +% (h.
     assert_eq!(code, 1, "{err}");
     assert_eq!(
         err,
-        "not_callable.weir:1:31: error[W-Type]: `f` is not callable: type parameter `P` has no `Fn` bound\nnot_callable.weir:2:30: error[W-Type]: `x` is not callable\n"
+        "not_callable.weir:1:31: error[S-Type]: `f` is not callable: type parameter `P` has no `Fn` bound\nnot_callable.weir:2:30: error[S-Type]: `x` is not callable: its type is `Int`\n"
     );
     let src = "effect run__P__E {
     fallible op __row() -> Unit;
@@ -3038,6 +3038,16 @@ fn raw_static_views_are_read_only() {
         assert_eq!(code, 3, "{op}: {err}{out}");
         assert!(
             out.contains("violation[raw]") && out.contains("static byte string"),
+            "{op}: {out}"
+        );
+        // A view of a constant's static is as read-only (W-Const clause 7).
+        let table = src
+            .replace("fn main", "const T: Array[2] u8 = [97, 98];\nfn main")
+            .replace("slice_ptr(b\"a\")", "slice_ptr(array_view(&T))");
+        let (code, out, err) = run("table.w", &table, &["run"]);
+        assert_eq!(code, 3, "{op}: {err}{out}");
+        assert!(
+            out.contains("violation[raw]") && out.contains("`const`"),
             "{op}: {out}"
         );
     }
@@ -9160,7 +9170,8 @@ fn an_inline_hinted_program_through_every_layer() {
 /// clause its declaration lowers to (surface.md §3): a function's and a generic's one `fn`, an
 /// inherent method's `T__m`, a provided method's `Tr__m`, a trait impl's method's clause of the
 /// impl's handler and every kind of handler clause, each form; nothing else is hinted.
-/// `weir elaborate` prints exactly `tests/cli/inline-hints.elab`.
+/// `weir elaborate` prints exactly `tests/cli/inline-hints.elab`, whose closure names (`Clo__N`)
+/// count std's items: a std item added regenerates it with that command.
 #[test]
 fn elaborate_carries_each_inline_hint_to_its_unit() {
     let path = "tests/surface/accept/A-inline-hints.weir";
@@ -10438,16 +10449,31 @@ fn take_apart_hint_names_the_pattern_that_takes_the_local_apart() {
         fn tuple_key(u: TupleKey) -> Int { eat(u.0) }\n";
     let (code, _, err) = run("apart.weir", src, &["check", "--format", "short"]);
     assert_eq!(code, 1);
-    let msg = "error[W-Move]: cannot move `Tok` out of a field; borrow it";
+    let msg = |f: &str| format!("error[W-Move]: cannot move `Tok` out of field `{f}`; borrow it");
     for line in [
-        format!("apart.weir:7:38: {msg}, or take the tuple apart: `let (_, v) = t;`\n"),
-        format!("apart.weir:8:29: {msg}, or take the struct apart: `let One {{ a }} = o;`\n"),
-        format!("apart.weir:9:29: {msg}, or take the struct apart: `let Two {{ a, .. }} = w;`\n"),
-        format!("apart.weir:10:31: {msg}, or take the struct apart: `let Pair(v, _) = p;`\n"),
-        format!("apart.weir:11:33: {msg}\n"),
-        format!("apart.weir:13:20: {msg}\n"),
+        format!(
+            "apart.weir:7:38: {}, or take the tuple apart: `let (_, v) = t;`\n",
+            msg("1")
+        ),
+        format!(
+            "apart.weir:8:29: {}, or take the struct apart: `let One {{ a }} = o;`\n",
+            msg("a")
+        ),
+        format!(
+            "apart.weir:9:29: {}, or take the struct apart: `let Two {{ a, .. }} = w;`\n",
+            msg("a")
+        ),
+        format!(
+            "apart.weir:10:31: {}, or take the struct apart: `let Pair(v, _) = p;`\n",
+            msg("0")
+        ),
+        format!("apart.weir:11:33: {}\n", msg("a")),
+        format!("apart.weir:13:20: {}\n", msg("a")),
         // A tuple struct by its fields, whatever its name: `TupleKey` is no tuple.
-        format!("apart.weir:18:40: {msg}, or take the struct apart: `let TupleKey(v) = u;`\n"),
+        format!(
+            "apart.weir:18:40: {}, or take the struct apart: `let TupleKey(v) = u;`\n",
+            msg("0")
+        ),
     ] {
         assert!(err.contains(&line), "missing {line:?} in:\n{err}");
     }
@@ -11918,22 +11944,6 @@ fn message_fixes_name_what_to_write() {
             ],
         ),
         (
-            "`.len()` on a `&&[u8]` binder",
-            "use std::buf::{Buf};\n\
-             fn main() -> usize with Alloc {\n    \
-                 let rows: Buf<&[u8]> = Buf::new();\n    \
-                 let n: usize = 0;\n    \
-                 for row in &rows { n +%= row.len() };\n    \
-                 destroy rows;\n    \
-                 n\n\
-             }\n",
-            vec![
-                ("which `&[u8]` does not implement".into(), 1),
-                ("\"title\":\"write `(*row).len(".into(), 1),
-                ("\"new_text\":\"(*\"".into(), 1),
-            ],
-        ),
-        (
             "`.len()` on a type parameter: the plain message",
             "fn f<T>(x: &T) -> usize { x.len() }\nfn main() -> usize { 0 }\n",
             vec![
@@ -12074,22 +12084,6 @@ fn message_fixes_name_what_to_write() {
              fn lo(b: B<Int>) -> Int { match b { B::Included(n) => n, _ => 0 } }\n\
              fn main() -> Int { lo(Included(1)) }\n",
             vec![("\"new_text\":\"B::Included\"".into(), 1)],
-        ),
-        (
-            "a view's built-in through one and two `Box` layers and through a field",
-            "struct S: forget { b: & &[u8] }\n\
-             fn f(s: &S) -> usize { s.b.len() }\n\
-             fn g(s: &[u8]) -> usize with Alloc { let bb = Box::new(Box::new(&s)); bb.len() }\n\
-             fn main() -> usize with Alloc {\n    \
-                 let s: &[u8] = b\"abc\";\n    \
-                 let b = Box::new(&s);\n    \
-                 b.len()\n\
-             }\n",
-            vec![
-                ("\"title\":\"write `(**b).len(".into(), 1),
-                ("\"title\":\"write `(***bb).len(".into(), 1),
-                ("\"title\":\"write `(*s.b).len(".into(), 1),
-            ],
         ),
         (
             "a near-name method taking another argument: no fix",
@@ -16355,14 +16349,40 @@ fn a_closure_row_names_its_impl_and_row_as_written() {
         all.contains("main.weir:9:11: error[R-Canon]: canonical handler `impl Fn1 for {closure}` is not within the trait bound of `std::fun::Fn1`: it needs `F::E: shared` of what an installation supplies (`shared`: using `F::E` borrows no state exclusively; the row's `F::E` is the installer's, which may be exclusive)\n"),
         "{all}"
     );
-    let src = include_str!("surface/reject/R-closure-row-param-static-call.weir");
-    let (code, out, err) = run("main.weir", src, &["check", "--format", "short"]);
-    let all = format!("{out}{err}");
-    assert_eq!(code, 1, "{all}");
-    assert_eq!(
-        errors_only(&all),
-        "main.weir:22:13: error[R-Canon]: no canonical handler of `Tick<T>` is declared for every instance\n"
+}
+
+/// `weir elaborate --reached` prints what `main` reaches, a program that checks and runs as the
+/// whole one does; without a `main` it is a usage error.
+#[test]
+fn elaborate_reached_prints_what_main_reaches() {
+    let src = "struct Unread {\n    n: Int,\n}\n\nfn idle(u: Unread) -> Int {\n    u.n\n}\n\nfn used(b: Bool) -> Option<Int> {\n    if b { Some(4) } else { None }\n}\n\nfn main() -> Int {\n    used(true) ?? 0\n}\n";
+    let (code, whole, err) = run("main.weir", src, &["elaborate"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        whole.contains("fn idle(") && whole.contains("struct Unread"),
+        "{whole}"
     );
+    let (code, out, err) = run("main.weir", src, &["elaborate", "--reached"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("fn used(") && !out.contains("fn idle(") && !out.contains("Unread"),
+        "{out}"
+    );
+    let (code, ran, err) = run("reached.w", &out, &["run"]);
+    assert_eq!(code, 0, "{ran}{err}\n{out}");
+    assert!(ran.contains("outcome: value 4"), "{ran}");
+    // The handlers of an effect `main` takes, which no item names: the root installs one.
+    let desc = "effect Desc { fn close(fd: i32) -> i32; }\nextern \"C\" fn c_close(fd: i32) -> i32 with {block} link \"close\";\nhandler DescLib: link for Desc { fn close(fd: i32) { c_close(fd) } }\nhandler DescSim: model for Desc { fn close(_fd: i32) { 7i32 } }\nfn main() -> i32 with Desc { close(3i32) }\n";
+    let (code, out, err) = run("main.weir", desc, &["elaborate", "--reached"]);
+    assert_eq!(code, 0, "{err}");
+    let (_, ran, err) = run("reached.w", &out, &["run"]);
+    assert!(ran.contains("outcome: value 7"), "{ran}{err}\n{out}");
+    let (code, _, err) = run(
+        "lib.weir",
+        "pub fn f() -> Int {\n    1\n}\n",
+        &["elaborate", "--reached"],
+    );
+    assert_eq!(code, 2, "{err}");
 }
 
 /// A `where X: bounds` whose `X` is no type parameter of its item says what `X` is instead: a
@@ -16863,11 +16883,7 @@ fn array_messages_speak_surface() {
     let cases = [
         (
             "R-array-empty-literal-sites.weir",
-            "R-array-empty-literal-sites.weir:17:36: error[S-Type]: `&[]` views an empty array of integers, floats, `Bool`s, `char`s, `Str`s or tuples or arrays of them, and this one is of an element type not known here: pass an empty view of a slice of it, `&xs[..0]`\n\
-             R-array-empty-literal-sites.weir:21:23: error[S-Type]: `[]` is an empty array, and a `[Int; 3]` is expected\n\
-             R-array-empty-literal-sites.weir:22:23: error[S-Type]: `[]` makes an empty array of integers, floats, `Bool`s, `char`s, `Str`s or arrays or tuples of them, and `Tag` is none: for a `copy` element type write `[x; 0]` with any `x` of it; there is no empty array of a type that is not `copy`\n\
-             R-array-empty-literal-sites.weir:23:22: error[S-Type]: `[]` makes an empty array of integers, floats, `Bool`s, `char`s, `Str`s or arrays or tuples of them, and `Op` is none: for a `copy` element type write `[x; 0]` with any `x` of it; there is no empty array of a type that is not `copy`\n\
-             R-array-empty-literal-sites.weir:24:21: error[S-Type]: `&[]` views an empty array of integers, floats, `Bool`s, `char`s, `Str`s or tuples or arrays of them, and this one is of `Tag`: pass an empty view of a slice of it, `&xs[..0]`\n",
+            "R-array-empty-literal-sites.weir:4:23: error[S-Type]: `[]` is an empty array, and a `[Int; 3]` is expected\n",
         ),
         (
             "R-array-pattern-length.weir",
@@ -18579,6 +18595,17 @@ fn doc_shows_variants_two_enums_share_a_name_of() {
     ] {
         assert!(out.contains(want), "{want} in {out}");
     }
+}
+
+/// `weir doc` lists a variant whose fields have names on one line, however long its declaration
+/// runs, and under it each field that has a doc comment.
+#[test]
+fn doc_lists_a_variants_documented_fields_under_it() {
+    let src = "//! Shapes.\n\n/// A shape.\npub enum Shape {\n    /// A box.\n    Rect {\n        /// Across.\n        w: Int,\n        h: Int = 2,\n    },\n    P(Int),\n}\n";
+    let (code, out, err) = run("lib.weir", src, &["doc"]);
+    assert_eq!(code, 0, "{err}");
+    let want = "- <a id=\"variant.Shape.Rect\"></a>`Rect { w: Int, h: Int = 2 }`: A box.\n  - <a id=\"field.Shape.Rect.w\"></a>`w: Int`: Across.\n- <a id=\"variant.Shape.P\"></a>`P(Int)`\n";
+    assert!(out.contains(want), "{want} in {out}");
 }
 
 /// An item imported by an alias is unbound by its own name, and the message says what the file

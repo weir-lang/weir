@@ -1,0 +1,68 @@
+// `std::codec`'s derives of a variant whose fields have names: one payload value, a struct of the
+// fields named as the variant, so JSON writes `{"Rect": {"w": 1, "h": "x"}}`, serde's form, reads
+// its keys in any order and past a key it does not know, and names a key it lacks; the binary
+// format writes the index and the fields, as of a variant without names.
+use std::string::{String};
+use std::codec::{Decode, DecodeError, DeriveDecode, DeriveEncode, Encode, from_bytes, from_json};
+use std::codec::{to_bytes, to_json};
+use std::debug::{Debug, DeriveDebug};
+
+enum Shape {
+    Rect { w: Int, h: String },
+    One { r: Int },
+    Pair(Int, Int),
+    Dot,
+}
+
+impl Encode for Shape = DeriveEncode;
+
+impl Decode for Shape = DeriveDecode;
+
+impl Debug for Shape = DeriveDebug;
+
+enum Bare {
+    Rect(Int, String),
+}
+
+impl Encode for Bare = DeriveEncode;
+
+// `s` in JSON, and whether both formats give it back.
+fn round(s: Shape) with Alloc {
+    let shown = String::from_fmt(f"{s:?}");
+    let j = to_json(&s);
+    event(String::from_utf8_lossy(&j[..]));
+    let a: Result<Shape, DecodeError> = from_json(&j[..]);
+    let b: Result<Shape, DecodeError> = from_bytes(to_bytes(&s).as_bytes());
+    for back in &[a, b] {
+        let back = match back {
+            Ok(x) => String::from_fmt(f"{x:?}"),
+            Err(_) => String::new(),
+        };
+        if back != shown { event("lost") }
+    }
+}
+
+fn read(j: &[u8]) with Alloc {
+    let r: Result<Shape, DecodeError> = from_json(j);
+    match r {
+        Ok(Rect { w: 4, h }) => event(h),
+        Ok(_) => event("another"),
+        Err(e) => event(if e.field == "h" { "no h" } else { "no variant" }),
+    }
+}
+
+fn main() -> Bool with Alloc {
+    round(Shape::One { r: 3 });
+    round(Shape::Dot);
+    read(b"{\"Rect\":{\"h\":\"any order\",\"z\":[1],\"w\":4}}");
+    read(b"{\"Rect\":{\"w\":4}}");
+    read(b"{\"Rect\":[4,\"x\"]}");
+    round(Shape::Rect { h: String::new(), w: 1 });
+    let s = Shape::Rect { w: 1, h: String::from_str("x") };
+    let named = to_bytes(&s);
+    let bare = to_bytes(&Bare::Rect(1, String::from_str("x")));
+    named.as_bytes() == bare.as_bytes()
+}
+
+//> outcome: value true
+//> trace: {"One":{"r":3}}, "Dot", any order, no h, no variant, {"Rect":{"w":1,"h":""}}

@@ -4756,8 +4756,10 @@ impl<'p> Checker<'p> {
                         ctx.nodes.note_lent_tie(&shape, &tie_notes[i]);
                         deps.extend(shape);
                     }
-                    // Elements `lo..hi` of it stand apart from the rest (R-Disjoint).
-                    let lent = path.range.as_ref().and_then(|(lo, hi)| {
+                    // Elements `lo..hi` of it stand apart from the rest (R-Disjoint). A shared
+                    // range of what has no origins, a static's (W-Const clause 7), has none.
+                    let free = mutability == Mutability::Shared && ao.is_empty() && deps.is_empty();
+                    let lent = path.range.as_ref().filter(|_| !free).and_then(|(lo, hi)| {
                         let parts = (ao.clone(), deps.clone());
                         // The node stands for the elements: the storage behind the result's
                         // declared borrow.

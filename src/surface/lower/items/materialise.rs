@@ -26,8 +26,8 @@ const SUGAR: &[(&str, &[&str])] = &[
     ("Clone", &["Clone", "CopyClone"]),
     // Passing a buffer borrow as a slice can involve no indexing syntax at all.
     ("Buf", &["as_slice", "as_mut_slice"]),
-    ("==", &["Eq", "eq"]),
-    ("<", &["Ord", "Order", "cmp", "Eq", "eq"]),
+    ("==", &["Eq", "eq", "eq_slices"]),
+    ("<", &["Ord", "Order", "cmp", "cmp_slices", "Eq", "eq"]),
     (
         "[",
         &[

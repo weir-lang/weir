@@ -2989,6 +2989,9 @@ impl<'p> Checker<'p> {
             {
                 return self.len_term(ctx, flow, &args[0]);
             }
+            ExprKind::Borrow(_, x) if let Some(n) = constant_len(x) => {
+                return Some(Affine::constant(n));
+            }
             ExprKind::Borrow(_, place) => self.slice_view(ctx, place),
             ExprKind::Call { .. } | ExprKind::Block(_) => return self.view_len(ctx, flow, e),
             _ => e,
@@ -3584,6 +3587,19 @@ fn show(e: &Expr) -> String {
         | ExprKind::Field(..)
         | ExprKind::Deref(..) => crate::print::expr(e),
         _ => OPERAND.into(),
+    }
+}
+
+/// The length of the array `e` makes, when `e` is one written out (`&[a, b]`'s operand).
+fn constant_len(e: &Expr) -> Option<i128> {
+    match &e.kind {
+        ExprKind::ArrayLit(es) => Some(es.len() as i128),
+        ExprKind::Call { callee, args, .. } => match (Builtin::from_name(callee)?, &args[..]) {
+            (Builtin::Array(ArrayOp::Empty), []) => Some(0),
+            (Builtin::Array(ArrayOp::Repeat), [_, n]) => n.kind.as_len()?.value().map(i128::from),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

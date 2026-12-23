@@ -5,27 +5,26 @@
 // what the item being lowered knows; it is made anew for each.
 //
 // Temporaries (docs/surface.md §5, `&e`). A value borrowed where only a place can be is bound by a
-// `let` before the statement holding it, if nothing of the statement that may run was lowered
-// before it. `Here::evals` counts what may run, `Frame::start` is that count when the statement
-// began or its last temporary was bound, so the test is one comparison.
+// `let` before the statement holding it, wherever it stands there; what is written before it is
+// bound ahead of it once the body is whole, where the program could tell (elab::order).
 use std::buf::{Buf};
 use std::map::{HashMap};
 use std::string::{String};
 use ast::{RegionCap};
-use builtin::{Arith, Array, Op};
+use builtin::{Op};
 use elab::cap::{filled};
 use elab::core::{BlockId, Cap, Callee, Core, HandlerId, Mark as CoreMark, Node, NodeId, Stmt};
-use elab::core::{Waiting, Written};
+use elab::core::{Written};
 use elab::hir::{Atom, ExprId, FileId, Hir, Path, TParam as TextParam, TypeId};
 use elab::infer::{Infer};
 use elab::lent::{Carries};
-use elab::name::{BUF_AS_MUT_SLICE, BUF_AS_SLICE, CALLER, CT, Fresh, HEAP, HOME, Name, Names, NONE};
-use elab::name::{Innermost, WILD};
+use elab::name::{CALLER, CT, FOREIGN, Fresh, HEAP, HOME, Innermost, Name, Names, NONE, WILD};
 use elab::prog::{Canon, CanonId, Item, Kin, Order, PRELUDE, Prog, TParam};
 use elab::rowtab::{RowTab};
 use elab::scope::{Resolved, Scopes};
-use elab::types::{CapParam, BOOL, DataId, EffectId, NEVER, Region, Ty, TyId, Types, UNIT};
+use elab::types::{BOOL, CapParam, ConstId, DataId, EffectId, NEVER, Region, Ty, TyId, Types, UNIT};
 use elab::view::{View};
+use elab::worth::{Value};
 use refuse::{Refuse, refuse, refuse_name};
 use table::{List, Span, put, put_from, rows};
 
@@ -123,12 +122,6 @@ pub struct Pending: forget copy {
     pub to: usize,
 }
 
-// A statement being lowered.
-pub struct Frame: forget copy {
-    start: u32,
-    pre: usize,
-}
-
 // A statement begun and not ended.
 #[on_abort = unended]
 pub struct Statement: linear {}
@@ -192,12 +185,13 @@ pub struct Here {
     pub moved: Buf<Name>,
     // `Cx::carries` of the types that name a type parameter: by its bounds here.
     pub carries: HashMap<TyId, Carries>,
-    frames: Buf<Frame>,
-    // The temporaries of the open statements, innermost last.
+    // The `const`s that patterns name, whose values alone are in what is lowered.
+    pub matched: Buf<ConstId>,
+    // The temporaries of the open statements, innermost last, and where each statement's begin.
     pre: Buf<Stmt>,
+    begun: Buf<usize>,
     // The statements of the open blocks, innermost last.
     pub stmts: Buf<Stmt>,
-    evals: u32,
     // How many names of each kind it has made.
     borrows: u32,
     places: u32,
@@ -241,10 +235,10 @@ impl Here {
             regions: Buf::new(),
             moved: Buf::new(),
             carries: HashMap::new(),
-            frames: Buf::new(),
+            matched: Buf::new(),
             pre: Buf::new(),
+            begun: Buf::new(),
             stmts: Buf::new(),
-            evals: 0,
             borrows: 0,
             places: 0,
             handlers: 0,
@@ -268,20 +262,21 @@ pub struct Cx {
     pub rowful: RowTab,
     // Of each type asked about that names no type parameter (`elab::lent`).
     pub carries: HashMap<TyId, Carries>,
+    // Of each `const` that a pattern names, or one of those does (`elab::worth`).
+    pub worth: HashMap<ConstId, Value>,
     pub here: Here,
 }
 
 // Everything a trial writes, as it was.
 struct Trial: forget copy {
     core: CoreMark,
-    evals: u32,
     borrows: u32,
     places: u32,
     handlers: u32,
     moved: usize,
     callbacks: usize,
     closings: usize,
-    frames: usize,
+    begun: usize,
     pre: usize,
     stmts: usize,
 }
@@ -298,6 +293,7 @@ impl Cx {
             core: Core::new(),
             rowful: RowTab::new(),
             carries: HashMap::new(),
+            worth: HashMap::new(),
             here: Here::new(),
         }
     }
@@ -350,9 +346,7 @@ impl Cx {
         if self.prog.is_lost(of) { self.later("what names an item refused") }
     }
 
-    // Adds a node; what may run is counted.
     pub fn mk(&mut self, n: Node, ty: TyId) -> NodeId with Alloc, Panic {
-        if self.runs(n) { self.here.evals += 1 };
         self.core.mk(n, ty)
     }
 
@@ -603,7 +597,7 @@ impl Cx {
     // The Core W name of a value written `name`: another where that is a built-in's, or a region's
     // that no value may take.
     pub fn local_name(&mut self, name: Name, owner: Bool) -> Name with Alloc, Panic {
-        let reserved = name == HOME || name == HEAP || name == CALLER || name == CT;
+        let reserved = [HOME, HEAP, CALLER, CT, FOREIGN].contains(&name);
         if !owner && (reserved || self.names.op(name).is_some()) {
             return self.names.suffixed(name, "__")
         };
@@ -626,23 +620,16 @@ impl Cx {
 
     // Starts a statement, whose temporaries go before it.
     pub fn begin(&mut self) -> Statement with Alloc {
-        self.here.frames.push(Frame { start: self.here.evals, pre: self.here.pre.len() });
+        self.here.begun.push(self.here.pre.len());
         Statement {}
     }
 
     // Ends it: its temporaries are added to the block being lowered.
     pub fn end(&mut self, s: Statement) with Alloc, Panic {
         discard s;
-        let f = self.here.frames.pop().expect("a statement is open");
-        for i in f.pre..self.here.pre.len() { self.here.stmts.push(self.here.pre[i]) };
-        self.here.pre.truncate(f.pre)
-    }
-
-    // Whether nothing that may run was lowered since the statement began or its last temporary
-    // was bound: what is lowered next may be bound before it.
-    pub fn unstarted(&self) -> Bool with Panic {
-        let i = self.here.frames.len();
-        i != 0 && self.here.frames[i - 1].start == self.here.evals
+        let from = self.here.begun.pop().expect("a statement is open");
+        for i in from..self.here.pre.len() { self.here.stmts.push(self.here.pre[i]) };
+        self.here.pre.truncate(from)
     }
 
     // The next number of a borrowed temporary.
@@ -651,39 +638,31 @@ impl Cx {
         self.here.borrows
     }
 
-    // Where the operand about to be lowered begins, for `hoist`.
-    pub fn before(&self) -> u32 {
-        self.here.evals
+    // How many temporaries the open statements have.
+    pub fn temporaries(&self) -> usize {
+        self.here.pre.len()
     }
 
-    // `n`, lowered last and begun at `before`, as a place: bound to a temporary before the
-    // statement when it is none and may be.
-    pub fn hoist(&mut self, before: u32, n: NodeId) -> NodeId with Alloc, Panic {
+    // `n` as a place: bound to a temporary before the statement when it is none.
+    pub fn hoist(&mut self, n: NodeId) -> NodeId with Alloc, Panic {
         if self.core.is_place(n) { return n };
         // Of a field of a temporary the whole temporary is bound: binding the projection would
         // drop the rest of it there. A `const` has nothing to drop.
         if let Node::Field(b, f) = self.core.get(n) {
-            if !self.const_path(n) {
-                let b = self.hoist(before, b);
+            if !self.is_const_path(n) {
+                let b = self.hoist(b);
                 return self.mk(Node::Field(b, f), self.ty(n))
             }
         };
-        let i = self.here.frames.len();
-        if i == 0 { return n };
-        let first = self.here.frames[i - 1].start >= before;
-        if !first && !self.runs_nothing(n) { return n };
-        self.temporary(n, first)
+        self.temporary(n)
     }
 
-    // `n` bound to a temporary before the statement; `first`: in evaluation order, so the next
-    // one may follow it.
-    pub fn temporary(&mut self, n: NodeId, first: Bool) -> NodeId with Alloc, Panic {
-        let i = self.here.frames.len() - 1;
+    // `n` bound to a temporary before the statement.
+    pub fn temporary(&mut self, n: NodeId) -> NodeId with Alloc, Panic {
+        if self.here.begun.is_empty() { Panic.panic("a temporary of no statement") };
         let name = self.borrow_name();
-        let v = self.mk(Node::Var(name), self.ty(n));
-        if first { self.here.frames[i].start = self.here.evals };
         self.here.pre.push(Stmt::Let(name, Written::No, n));
-        v
+        self.mk(Node::Var(name), self.ty(n))
     }
 
     // The next `__bN`.
@@ -692,47 +671,13 @@ impl Cx {
         self.names.fresh(Fresh::Borrow, k)
     }
 
-    fn const_path(&self, n: NodeId) -> Bool with Panic {
+    // Whether `n` is a `const` or a field path of one.
+    pub fn is_const_path(&self, n: NodeId) -> Bool with Panic {
         match self.core.get(n) {
             Node::Const(_) => true,
-            Node::Field(b, _) => self.const_path(b),
+            Node::Field(b, _) => self.is_const_path(b),
             _ => false,
         }
-    }
-
-    // Whether `n` is a value written out, which a temporary may hold from before the statement
-    // wherever it stands.
-    fn runs_nothing(&self, n: NodeId) -> Bool with Panic {
-        match self.core.get(n) {
-            Node::Unit
-            | Node::Bool(_)
-            | Node::Int(_, _)
-            | Node::Float(_, _)
-            | Node::Char(_) => true,
-            Node::Str(_) | Node::ByteStr(_) | Node::Variant(_, _) | Node::Const(_) => true,
-            Node::Field(_, _) => self.const_path(n),
-            Node::Array(es) => self.all_run_nothing(es),
-            Node::Struct(_, _, fs) => {
-                for f in rows(&self.core.inits, fs) {
-                    if !self.runs_nothing(f.value) { return false }
-                };
-                true
-            },
-            Node::Call(c) => {
-                let constant = match c.callee {
-                    Callee::Variant(_, _) => c.caps.len == 0,
-                    Callee::Op(o) => o is Op::Array(Array::Repeat) | Op::Arith(Arith::SubProved),
-                    _ => false,
-                };
-                constant && self.all_run_nothing(c.args)
-            },
-            _ => false,
-        }
-    }
-
-    fn all_run_nothing(&self, es: Span<NodeId>) -> Bool with Panic {
-        for &e in rows(&self.core.lists, es) { if !self.runs_nothing(e) { return false } };
-        true
     }
 
     // The next `__pN`, `__hN`.
@@ -798,14 +743,13 @@ impl Cx {
     fn trial(&self) -> Trial with Panic {
         Trial {
             core: self.core.mark(),
-            evals: self.here.evals,
             borrows: self.here.borrows,
             places: self.here.places,
             handlers: self.here.handlers,
             moved: self.here.moved.len(),
             callbacks: self.here.callbacks.len(),
             closings: self.here.closings.len(),
-            frames: self.here.frames.len(),
+            begun: self.here.begun.len(),
             pre: self.here.pre.len(),
             stmts: self.here.stmts.len(),
         }
@@ -813,7 +757,6 @@ impl Cx {
 
     fn undo(&mut self, t: Trial) with Free, Panic {
         self.core.cut(t.core);
-        self.here.evals = t.evals;
         self.here.borrows = t.borrows;
         self.here.places = t.places;
         self.here.handlers = t.handlers;
@@ -823,7 +766,7 @@ impl Cx {
             if let Some(c) = self.here.closings.pop() { self.rowful.retract(c.handler, c.data) };
             self.prog.retract()
         };
-        self.here.frames.truncate(t.frames);
+        self.here.begun.truncate(t.begun);
         self.here.pre.truncate(t.pre);
         self.here.stmts.truncate(t.stmts)
     }
@@ -838,30 +781,5 @@ impl Cx {
     pub fn bool_block(&mut self, b: Bool) -> BlockId with Alloc, Panic {
         let v = self.mk(Node::Bool(b), BOOL);
         self.block_from(self.here.stmts.len(), Some(v))
-    }
-
-    // Whether a node may run code, which a temporary bound before the statement would then follow.
-    // Making a view of an array or a buffer runs none of its own.
-    fn runs(&self, n: Node) -> Bool with Panic {
-        match n {
-            Node::Call(c) => match c.callee {
-                Callee::Op(o) => !(o is Op::Array(Array::View | Array::ViewMut)),
-                Callee::Fn(f) => {
-                    let core = self.prog.fn_of(f).core;
-                    core != BUF_AS_SLICE && core != BUF_AS_MUT_SLICE
-                },
-                // Building a value runs only its parts.
-                Callee::Variant(_, _) => false,
-                Callee::Local(_) => true,
-            },
-            Node::Perform(_, _, _) | Node::New(_) | Node::Dyn(_, _, _, _) | Node::Event(_) => true,
-            Node::Assign(_, _) | Node::With(_) | Node::WithCanon(_) | Node::Activate(_, _) => true,
-            Node::Destroy(_, _) | Node::Discard(_) | Node::Forget(_) | Node::Resume(_, _) => true,
-            Node::Cancel(_) | Node::Abort(_) | Node::Par(_) | Node::Return(_, _) => true,
-            Node::Break(_, _) | Node::Continue(_) | Node::FieldLoop(_, _, _) | Node::For(_) => true,
-            Node::ReflectLit(_, _, _) | Node::VariantLit(_) => true,
-            Node::Waits(Waiting::Alloc(_)) => true,
-            _ => false,
-        }
     }
 }

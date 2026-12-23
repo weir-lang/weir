@@ -25,7 +25,8 @@ pub(crate) fn sigil_name_end(b: &[u8], i: usize) -> Option<usize> {
         .then(|| word_end(b, i + 2))
 }
 
-/// What stands before the name of a raw identifier.
+/// What stands before the name of a raw identifier. Declared here, as whatever `pub(crate)` this
+/// file reads must be: tests/selfhost.rs compiles it alone over the library's public names.
 pub(crate) const RAW: &str = "r#";
 
 /// The name `written`, an identifier of Core W source, spells: without its `r#` when it is raw.

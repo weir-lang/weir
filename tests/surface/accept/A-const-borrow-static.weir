@@ -1,0 +1,80 @@
+// surface-only A-const-borrow-static ✅ a shared borrow of a `const` or of a constant written in place, whole, a field, an element, a range, a method's receiver or a pattern's part, lives as long as the program, so a function, a `match` arm, an `if` and a loop hand it on (core.md W-Const clause 7, surface.md §5, decision 16000)
+//~ OUTCOME value 72
+struct Row: forget copy {
+    n: Int,
+    tag: Option<Int>,
+    xs: [u8; 3],
+}
+
+impl Row {
+    const ZERO: Row = Row { n: 0, tag: None, xs: [0; 3] };
+
+    fn n_ref(&self) -> &Int {
+        &self.n
+    }
+}
+
+const TABLE: [Row; 2] = [
+    Row { n: 1, tag: Some(5), xs: [1, 2, 3] },
+    Row { n: 2, tag: None, xs: [4, 5, 6] },
+];
+const ONE: Row = Row { n: 7, tag: Some(8), xs: [7, 8, 9] };
+
+fn pick(i: Int) -> &[Row] {
+    match i {
+        0 => &TABLE,
+        1 => &TABLE[1..],
+        2 => &[],
+        _ => &[ONE, Row::ZERO, Row { n: -4, tag: Some(-1), xs: [0, 0, 1] }],
+    }
+}
+
+fn field() -> &[u8] {
+    &ONE.xs[1..]
+}
+
+fn payload() -> &Int {
+    match &ONE.tag {
+        Some(t) => t,
+        None => &-1,
+    }
+}
+
+fn receiver() -> &Int {
+    ONE.n_ref()
+}
+
+fn element() -> &Int {
+    TABLE[1].n_ref()
+}
+
+fn first() -> &Row {
+    let [a, _] = &TABLE;
+    a
+}
+
+fn either(b: Bool) -> &Option<Int> {
+    if b { &Some(3) } else { &None }
+}
+
+fn looped() -> &[Int] {
+    loop { break &[1, -2, 3, 4] }
+}
+
+fn or_one(o: Option<&Row>) -> &Row {
+    o.unwrap_or(&ONE)
+}
+
+fn main() -> Int {
+    let kept: &[Row] = &TABLE;
+    let lens = kept.len() +% pick(0).len() +% pick(1).len() +% pick(2).len() +% pick(3).len();
+    let sum = lens.wrap::<Int>();
+    for r in pick(3) { sum +%= r.n }
+    for b in field() { sum +%= Int::from(*b) }
+    sum +%= *payload() +% *receiver() +% *element() +% first().n;
+    if let Some(n) = either(true) { sum +%= *n }
+    if either(false) is None { sum +%= 11 }
+    let none = or_one(None);
+    let some = or_one(kept.get(0));
+    sum +% looped().len().wrap::<Int>() +% none.n +% some.n
+}

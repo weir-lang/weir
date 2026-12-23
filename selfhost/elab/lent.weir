@@ -4,7 +4,7 @@ use std::buf::{Buf};
 use std::cmp::{DeriveEq, Eq};
 use ast::{Count, Mutability};
 use elab::cx::{Cx};
-use elab::owned::{held, param};
+use elab::owned::{held, param, runs};
 use elab::place::{is_copy};
 use elab::types::{DataId, PARAMS, Region, Ty, TyId};
 
@@ -18,6 +18,8 @@ pub struct Carries: forget copy {
     pub shares: Bool,
     // An `&mut`, or storage a borrow may be put in (core.md W-Type clause 15).
     pub muts: Bool,
+    // A value whose drop does more than give a box back.
+    pub drops: Bool,
 }
 
 // `t`'s answer, found once: in the item, where it is that of a type parameter's bounds.
@@ -25,7 +27,7 @@ pub fn carries(cx: &mut Cx, t: TyId) -> Carries with Alloc, Panic {
     if let Some(&c) = cx.carries.get(&t) { return c };
     let own = cx.types.has(t, PARAMS);
     if own { if let Some(&c) = cx.here.carries.get(&t) { return c } };
-    let c = Carries { points: false, code: false, shares: false, muts: false };
+    let c = Carries { points: false, code: false, shares: false, muts: false, drops: false };
     let seen: Buf<DataId> = Buf::new();
     carried(cx, t, &mut seen, &mut c);
     // Without a borrow in it, it has no `&mut`.
@@ -33,6 +35,8 @@ pub fn carries(cx: &mut Cx, t: TyId) -> Carries with Alloc, Panic {
         let seen: Buf<(TyId, Asks)> = Buf::new();
         c.muts = has(cx, t, Asks::Mut, &mut seen)
     };
+    let seen: Buf<TyId> = Buf::new();
+    c.drops = runs(cx, t, &mut seen);
     if own { cx.here.carries.insert(t, c) } else { cx.carries.insert(t, c) };
     c
 }

@@ -6,6 +6,7 @@ use std::string::{String};
 use ast::{Mutability};
 use builtin::{Generational, Op};
 use elab::cap::{panic_cap};
+use elab::constant;
 use elab::core::{Call, Callee, Cap, Node, NodeId};
 use elab::cx::{Cx};
 use elab::hir;
@@ -168,7 +169,7 @@ pub fn place(cx: &mut Cx, e: ExprId, u: Use, want: Option<TyId>) -> NodeId with
 {
     let moved = cx.here.moved.len();
     let n = match cx.hir.get(e) {
-        Expr::Field(b, f) => field(cx, e, b, f, u, want),
+        Expr::Field(b, f) => field(cx, b, f, u, want),
         Expr::Unary(hir::UnOp::Deref, x) => deref(cx, x, u, want),
         Expr::Index(b, _) if u != Use::Read => match view::elem(cx, e, b, u) {
             Some(n) => n,
@@ -187,13 +188,12 @@ pub fn target(cx: &Cx, t: TyId) -> Option<TyId> with Panic {
 }
 
 fn deref(cx: &mut Cx, x: ExprId, u: Use, want: Option<TyId>) -> NodeId with Alloc, Panic, Refuse {
-    let before = cx.before();
     let through = view::through(cx, x, u);
     let n = place(cx, x, through, None);
     let n = if let Ty::Gen(_, t) = cx.form(n) {
         trapping(cx, Op::Gen(Generational::Get), &[n], t)
     } else {
-        let n = cx.hoist(before, n);
+        let n = cx.hoist(n);
         one_deref(cx, n)
     };
     cx.expect(want, n)
@@ -221,15 +221,14 @@ fn trapping(cx: &mut Cx, o: Op, args: &[NodeId], ty: TyId) -> NodeId with Alloc,
     cx.mk(Node::Call(Call { callee: Callee::Op(o), targs: NO_TYS, caps, args }), ty)
 }
 
-// `e` is `b.f`.
-fn field(cx: &mut Cx, e: ExprId, b: ExprId, f: Name, u: Use, want: Option<TyId>) -> NodeId with
+// `b.f`.
+fn field(cx: &mut Cx, b: ExprId, f: Name, u: Use, want: Option<TyId>) -> NodeId with
     Alloc,
     Panic,
     Refuse,
 {
     if let Some(n) = reflect::query(cx, b, f, want) { return n };
     if let Some(n) = state(cx, b, f) { return cx.expect(want, n) };
-    if let Some(n) = view::field(cx, e, want) { return n };
     let base = base(cx, b, u);
     let n = project(cx, base, f);
     cx.expect(want, n)
@@ -253,8 +252,7 @@ fn state(cx: &mut Cx, b: ExprId, f: Name) -> Option<NodeId> with Alloc, Panic {
 
 // The base of a field access: an element in place, a checked generation's node, else a place; a
 // reference that is no place is bound first.
-fn base(cx: &mut Cx, b: ExprId, u: Use) -> NodeId with Alloc, Panic, Refuse {
-    let before = cx.before();
+pub fn base(cx: &mut Cx, b: ExprId, u: Use) -> NodeId with Alloc, Panic, Refuse {
     if let Expr::Index(x, _) = cx.hir.get(b) {
         if let Some(n) = view::elem(cx, b, x, u) { return n }
     };
@@ -272,11 +270,11 @@ fn base(cx: &mut Cx, b: ExprId, u: Use) -> NodeId with Alloc, Panic, Refuse {
         return cx.mk(Node::Deref(n, caps), t)
     };
     if starred.is_some() {
-        let n = cx.hoist(before, n);
+        let n = cx.hoist(n);
         return one_deref(cx, n)
     };
     match cx.form(n) {
-        Ty::Borrow(_, _, _) => cx.hoist(before, n),
+        Ty::Borrow(_, _, _) => cx.hoist(n),
         _ => n,
     }
 }
@@ -332,10 +330,9 @@ pub fn borrow(cx: &mut Cx, m: Mutability, x: ExprId, want: Option<TyId>) -> Node
         Some(Ty::Borrow(_, u, _)) => Some(u),
         _ => None,
     };
-    let before = cx.before();
     let n = place(cx, x, Use::Borrow(m), inner);
     cx.here.elem = None;
-    let n = cx.hoist(before, n);
+    let n = constant::operand(cx, m, n);
     let n = one_borrow(cx, m, n);
     cx.expect(want, n)
 }
@@ -346,10 +343,10 @@ pub fn one_borrow(cx: &mut Cx, m: Mutability, n: NodeId) -> NodeId with Alloc, P
 }
 
 // `n` read through `k` borrows, each a place first.
-pub fn derefs(cx: &mut Cx, before: u32, n: NodeId, k: usize) -> NodeId with Alloc, Panic {
+pub fn derefs(cx: &mut Cx, n: NodeId, k: usize) -> NodeId with Alloc, Panic {
     let n = n;
     for _ in 0..k {
-        n = cx.hoist(before, n);
+        n = cx.hoist(n);
         n = one_deref(cx, n)
     };
     n
@@ -374,11 +371,10 @@ pub fn assign(cx: &mut Cx, o: Option<hir::BinOp>, p: ExprId, v: ExprId) -> NodeI
         return n
     };
     // The value of a field of an element is bound before the element is borrowed, which would
-    // otherwise be lent while the value is read; where something ran before it, nothing is bound.
-    let before = cx.before();
-    if view::elem_of(cx, p).is_some() && cx.unstarted() {
+    // otherwise be lent while the value is read.
+    if view::elem_of(cx, p).is_some() {
         let value = expr(cx, v, None);
-        let value = cx.temporary(value, true);
+        let value = cx.temporary(value);
         let to = place(cx, p, Use::Assign, None);
         return store(cx, to, value)
     };
@@ -391,7 +387,7 @@ pub fn assign(cx: &mut Cx, o: Option<hir::BinOp>, p: ExprId, v: ExprId) -> NodeI
             cx.unify(t, cx.ty(value));
             return trapping(cx, Op::Gen(Generational::Set), &[n, value], t)
         };
-        let n = cx.hoist(before, n);
+        let n = cx.hoist(n);
         let n = one_deref(cx, n);
         if cx.core.is_place(n) { cx.here.moved.truncate(moved) };
         n
@@ -409,14 +405,8 @@ fn assign_once(cx: &mut Cx, o: hir::BinOp, p: ExprId, v: ExprId) -> NodeId with
     Panic,
     Refuse,
 {
-    // Inside another expression it is a statement of its own.
-    if !cx.unstarted() {
-        let tail = Some(cx.hir.expr(Expr::Assign(Some(o), p, v), cx.hir.at(p)));
-        let b = cx.hir.expr(Expr::Block(hir::Block { stmts: Span::none(), tail }), cx.hir.at(p));
-        return expr(cx, b, None)
-    };
     let value = expr(cx, v, None);
-    let value = cx.temporary(value, true);
+    let value = cx.temporary(value);
     let to = place(cx, p, Use::Assign, None);
     let d = cx.open();
     let value = view::as_written(cx, value).expect("a temporary is a path");

@@ -1272,6 +1272,30 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
         Some(self.filled(Decl::Builtin, e, Vec::new()))
     }
 
+    /// The declaration whose fields the braces after `path` name, with its unit: a struct's, else
+    /// a variant's.
+    pub(in crate::lsp) fn braced(&self, path: &[&'u str]) -> Option<(usize, &'u Node)> {
+        if let Some(Ty::Named {
+            decl: Decl::Item(i, n),
+            ..
+        }) = self.path_type(path)
+            && n.kind == K::Struct
+        {
+            return Some((i, n));
+        }
+        let Ty::Named {
+            decl: Decl::Item(i, e),
+            ..
+        } = self.variant(path)?
+        else {
+            return None;
+        };
+        let src = self.units[i].src();
+        (e.child_nodes_of(K::Variant))
+            .find(|v| decl::name(v, src) == path.last().copied())
+            .map(|v| (i, v))
+    }
+
     /// The type the declarations give expression `n` of the buffer: a literal's, a struct
     /// literal's, a local's written or initializer's type, what a function, constructor or
     /// method is declared to return, a field's declared type, the `T` `?` takes of a
@@ -1308,7 +1332,7 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
                     .filter(|t| t.kind == TokenKind::Ident)
                     .map(|t| t.text(src))
                     .collect();
-                self.path_type(&path)
+                self.path_type(&path).or_else(|| self.variant(&path))
             }
             K::ExprName => self.name_type(decl::written(n, src), n.lo, deeper),
             K::ExprPath => self.variant(&idents(n, src)),

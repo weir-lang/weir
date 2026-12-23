@@ -302,11 +302,11 @@ impl BodyLowerer<'_> {
                         ast::ExprKind::StructLit {
                             path,
                             targs: st,
-                            fields,
+                            init,
                         } => self.lower_struct_lit(
                             path,
                             st.as_deref(),
-                            fields,
+                            init,
                             Some(owner_reg.clone()),
                             a1.span,
                             exp_elem.as_ref(),
@@ -498,7 +498,6 @@ impl BodyLowerer<'_> {
             Builtin::Swap => {
                 let mut first = None;
                 for a in args.iter().take(2) {
-                    let before = self.before();
                     let (mut e, t) = self.lower_place_or_expr(a);
                     if let ast::ExprKind::Borrow(true, elem) = &a.kind
                         && let ast::ExprKind::Index {
@@ -506,7 +505,7 @@ impl BodyLowerer<'_> {
                             ..
                         } = &elem.kind
                     {
-                        e = self.hoist_borrowed_temp(before, e, &t, a.span);
+                        e = self.hoist_borrowed_temp(e, &t, a.span);
                     }
                     match &first {
                         None => first = Some(t),
@@ -750,9 +749,8 @@ impl BodyLowerer<'_> {
             Builtin::Device(op) => {
                 for (a, p) in args.iter().zip(op.params()) {
                     let want = ITy::from_ty(&p.ty());
-                    let before = self.before();
                     let (e, t) = self.lower_expr(a, Some(&want));
-                    let (e, t) = self.weaken_arg(&want, &[], before, e, t);
+                    let (e, t) = self.weaken_arg(&want, &[], e, t);
                     self.infer.unify(&want, &t);
                     core_args.push(e);
                 }
@@ -1009,9 +1007,8 @@ impl BodyLowerer<'_> {
                 // and a byte array is viewed as the Core call takes it (`byte_view_arg`).
                 let view = ITy::byte_view(Mutability::Shared);
                 for a in args {
-                    let before = self.before();
                     let (e, t) = self.lower_expr(a, None);
-                    core_args.push(self.weaken_arg(&view, &[], before, e, t).0);
+                    core_args.push(self.weaken_arg(&view, &[], e, t).0);
                 }
                 ITy::Never
             }
@@ -1044,7 +1041,7 @@ impl BodyLowerer<'_> {
             // (surface.md §5), not names a program calls.
             Builtin::Array(_) => {
                 let msg = format!(
-                    "`{b}` is Core W: write `a[i]`, `&a[i]`, `&mut a[i]`, `[x; N]` or `a.as_slice()`"
+                    "`{b}` is Core W: write `a[i]`, `&a[i]`, `&mut a[i]`, `[x; N]`, `[]` or `a.as_slice()`"
                 );
                 self.err(SRule::Name, span, msg);
                 ITy::Error

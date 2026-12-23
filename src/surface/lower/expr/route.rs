@@ -129,6 +129,14 @@ fn borrow(mutable: bool, e: ast::Expr) -> ast::Expr {
     }
 }
 
+/// `*…*e`, `e` read through `n` borrows.
+pub(super) fn through(e: &ast::Expr, n: usize) -> ast::Expr {
+    (0..n).fold(e.clone(), |e, _| ast::Expr {
+        span: e.span,
+        kind: ast::ExprKind::Unary(ast::UnOp::Deref, Box::new(e)),
+    })
+}
+
 /// `b[..]`, the whole of `b`.
 fn whole(b: &ast::Expr, span: Span) -> ast::Expr {
     let index = ast::IndexArg::Range { lo: None, hi: None };
@@ -186,6 +194,14 @@ impl BodyLowerer<'_> {
             };
             // Peeking a receiver can type a whole chain. Do it only for a candidate, once.
             let view = receiver.get_or_insert_with(|| self.view_of(at));
+            if view.above > 0 && ranged.is_none() {
+                let above = view.above;
+                if self.trait_gives(recv, false, mname, span) {
+                    return None;
+                }
+                let recv = through(recv, above);
+                return self.lower_view_fn_method(&recv, mname, targs, args, span, expected);
+            }
             if route.kind == Kind::Bytes && !view.bytes {
                 continue;
             }
@@ -215,7 +231,13 @@ impl BodyLowerer<'_> {
     /// (a shared borrow of an unsized view kept): that method then wins over a routed function.
     /// A trait's function of that name with no receiver, or its const, is no method of `recv`,
     /// as Rust's method lookup skips associated functions.
-    fn trait_gives(&mut self, recv: &ast::Expr, ranged: bool, mname: &str, span: Span) -> bool {
+    pub(super) fn trait_gives(
+        &mut self,
+        recv: &ast::Expr,
+        ranged: bool,
+        mname: &str,
+        span: Span,
+    ) -> bool {
         let decls = &self.env.decls;
         let has_recv = |tr: &String| {
             (decls.trait_sig(tr)).is_some_and(|t| {

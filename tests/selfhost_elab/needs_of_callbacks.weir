@@ -1,0 +1,72 @@
+// What the closures of a generic function need of its callbacks (docs/surface.md §10 "Associated
+// rows"): a callback at two rows beside its own, through a generic type's method, through a second
+// generic function that is its own caller, and stored in a struct; and copies whose rows give one
+// effect twice, one of them given again to the next.
+use std::buf::{Buf};
+
+fn app<G: Fn(Int) -> Int>(g: G) -> Int with G::E {
+    g(1)
+}
+
+struct Held<F> {
+    f: F,
+    n: Int,
+}
+
+impl<F: Fn(Int) -> Int> Held<F> {
+    fn run(self) -> Int with F::E, Alloc {
+        let Held { f, n } = self;
+        app(|x| f(x) +% *Box::new(n))
+    }
+}
+
+fn two<F: Fn(Int) -> Int>(f: F) -> Int with F::E, Alloc, Panic {
+    let a = app(|x| f(*Box::new(x)));
+    let b = app(|x| {
+        if x < 0 { panic("less") };
+        f(x)
+    });
+    a +% b
+}
+
+fn down<F: Fn(Int) -> Int>(f: F, n: Int) -> Int with F::E, Alloc, Panic {
+    if n == 0 { return two(|x| f(x)) };
+    let here = app(|x| f(x) +% *Box::new(n));
+    here +% down(f, n -% 1)
+}
+
+fn pair<F: Fn(Int) -> Int + owned, H: Fn(Int) -> Int + owned>(f: F, h: H) -> Int with
+    F::E,
+    H::E,
+    Alloc,
+{
+    let own: Buf<Int> = Buf::new();
+    own.push(app(|x| f(x) +% h(x)));
+    own.len().wrap::<Int>() +% app(|x| h(x) +% *Box::new(x))
+}
+
+fn held<F: Fn(Int) -> Int>(f: F, n: Int) -> Int with F::E, Alloc {
+    let h = Held { f, n };
+    h.run()
+}
+
+fn nested<F: Fn(Int) -> Int + owned, H: Fn(Int) -> Int + owned>(f: F, h: H) -> Int with
+    F::E,
+    H::E,
+    Alloc,
+{
+    app(|x| f(x) +% *Box::new(x)) +% pair(f, h)
+}
+
+fn main() -> Int with Alloc, Panic {
+    let a = held(|x| *Box::new(x) *% 3, 4) +% held(|x| x, 5);
+    let b = two(|x| x *% 2) +% two(|x| *Box::new(x));
+    let c = down(
+        |x| {
+            event("down");
+            x
+        },
+        2,
+    );
+    a +% b +% c +% nested(|x| *Box::new(x), |x| x) +% nested(|x| *Box::new(x), |x| *Box::new(x))
+}

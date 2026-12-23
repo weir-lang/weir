@@ -137,11 +137,13 @@ pub const IMPORTABLE_LIMIT: usize = 100;
 /// name), none when neither the check nor the declarations give `e` a type; after `p::` the
 /// modules under `p` and the `pub` items of module `p`, or the variants and associated functions
 /// of type `p`; in a `use` before its first `::` the package's root modules, its dependencies'
-/// aliases and `std`; elsewhere the locals in scope, the buffer's items, its imports, the
-/// prelude, the built-in functions, the keywords and, once a name is begun, the `pub` items of
-/// the modules it does not import, each with the `use` it needs, at most `IMPORTABLE_LIMIT` of
-/// them; whether that cut any. After `#[` the attributes that may stand there (`attributes`),
-/// `#[builtin]` among them in a file of std (`std`). None inside a comment or a string.
+/// aliases and `std`; where the braces of a literal or a pattern name a field, the fields of the
+/// struct or variant they do not name yet; elsewhere the locals in scope, the buffer's items, its
+/// imports, the prelude, the built-in functions, the keywords and, once a name is begun, the
+/// `pub` items of the modules it does not import, each with the `use` it needs, at most
+/// `IMPORTABLE_LIMIT` of them; whether that cut any. After `#[` the attributes that may stand
+/// there (`attributes`), `#[builtin]` among them in a file of std (`std`). None inside a comment
+/// or a string.
 pub(super) fn complete_in<'a>(
     checked: Option<&Checked<'a>>,
     package: Option<&'a Package<'a>>,
@@ -192,6 +194,14 @@ pub(super) fn complete_in<'a>(
             let b = source.as_bytes();
             let end = (offset as usize).min(b.len());
             let start = ident_start(b, end);
+            if let Some(at) = decl::braces_at(root, source, start as u32)
+                && let head = units::unaliased(&uses, at.head)
+                && let Some((i, n)) = typer.braced(&head)
+            {
+                let mut out: Vec<_> = fields(&units[i], n).collect();
+                out.retain(|f| !at.named.contains(&f.label));
+                return (out, false);
+            }
             let mut out = names(program, &units, &uses, &scope);
             if start < end && !decl::declares_at(root, source, start as u32) {
                 cut = importable(&units, &uses, root, &source[start..end], &mut out);
@@ -656,8 +666,8 @@ const POSITIONS: [&str; 16] = [
     "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
 ];
 
-/// The fields of struct `n` that `unit`'s readers reach: by name, or a tuple struct's by
-/// position, each detailed by its type.
+/// The fields of struct or variant `n` that `unit`'s readers reach, a variant's all of them: by
+/// name, or a tuple struct's by position, each detailed by its type.
 fn fields<'u, 'a>(
     unit: &'u Unit<'a>,
     n: &'u Node,
@@ -673,7 +683,7 @@ fn fields<'u, 'a>(
             ))
         });
     (n.child_nodes_of(K::Param))
-        .filter(|f| unit.visible(f))
+        .filter(|f| n.kind == K::Variant || unit.visible(f))
         .filter_map(|f| member(f, unit.src()))
         .chain(positional)
 }

@@ -29,12 +29,14 @@ pub fn file(cx: &mut Cx, tree: &Tree, src: &[u8]) with Alloc, Panic, Refuse, Los
     let uses: Buf<Use> = Buf::new();
     let items: Buf<Item> = Buf::new();
     cx.hir.lifted.clear();
+    cx.hir.block_const_count = 0;
     for i in tree.nodes(tree.root()) {
         if tree.is(i, Kind::Use) {
             uses.push(use_line(cx, &a, i));
             continue
         };
         cx.hir.chained = 0;
+        cx.hir.block_consts.clear();
         let ok = with OneItem {
             items.push(item(cx, &a, i));
             true
@@ -341,8 +343,8 @@ fn positional(cx: &mut Cx, a: &At, i: Id) -> Span<Param> with Alloc, Panic, Refu
     put(&mut cx.hir.params, &out)
 }
 
-// The fields of struct `i`, named `name`. A default is a `const` of the field's type, named after
-// both, so that it does not number the file's others.
+// The braced fields of `i`, a struct `S` or a variant `E__0V` by `name`. A default is a `const` of
+// the field's type, named after both, so that it does not number the file's others.
 fn fields(cx: &mut Cx, a: &At, i: Id, name: Name) -> Span<Param> with Alloc, Panic, Refuse {
     let out: Buf<Param> = Buf::new();
     for c in a.tree.nodes(i) {
@@ -368,8 +370,16 @@ fn enumeration(cx: &mut Cx, a: &At, i: Id) -> Enum with Alloc, Panic, Refuse {
     let out: Buf<Variant> = Buf::new();
     for c in a.tree.nodes(i) {
         if !a.tree.is(c, Kind::Variant) { continue };
-        let name = a.first(cx, c);
-        out.push(Variant { name, fields: tys(cx, a, c), converts: a.has(c, Word::From) })
+        let v = a.first(cx, c);
+        let named = if a.tree.child(c, Kind::Param).is_some() {
+            let owner = String::from_fmt(f"{cx.names.text(name)}__0{cx.names.text(v)}");
+            let owner = cx.names.of(owner.as_bytes());
+            fields(cx, a, c, owner)
+        } else {
+            Span::none()
+        };
+        let positional = tys(cx, a, c);
+        out.push(Variant { name: v, positional, named, converts: a.has(c, Word::From) })
     };
     let variants = put(&mut cx.hir.variants, &out);
     Enum { name, public: a.has(i, Word::Pub), tparams, attrs: attrs(a, i), variants }
@@ -422,8 +432,8 @@ fn trait_(cx: &mut Cx, a: &At, i: Id) -> Trait with Alloc, Panic, Refuse {
     Trait { name, public: a.has(i, Word::Pub), tparams, types, row, consts, methods }
 }
 
-// A `const`, an associated one or a trait's, which may have no value.
-fn constant(cx: &mut Cx, a: &At, i: Id) -> Const with Alloc, Panic, Refuse {
+// A `const`: an item, an associated one, a block's, or a trait's, which may have no value.
+pub fn constant(cx: &mut Cx, a: &At, i: Id) -> Const with Alloc, Panic, Refuse {
     let name = a.first(cx, i);
     let of = opt_ty(cx, a, i);
     let init = None;

@@ -235,7 +235,9 @@ impl Env {
         else {
             let (known, what) = match b.form {
                 ast::BuiltinForm::Type => (
-                    super::builtin_type(name) || self.scope.is_prelude(name),
+                    super::builtin_type(name)
+                        || super::core_type_word(name)
+                        || self.scope.is_prelude(name),
                     "type",
                 ),
                 ast::BuiltinForm::Effect => (self.scope.is_prelude(name), "effect"),

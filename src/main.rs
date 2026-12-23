@@ -458,11 +458,17 @@ const COMMANDS: &[Help] = &[
     Help {
         name: "elaborate",
         about: "print the Core W a surface program elaborates to",
-        usage: "usage: weir elaborate [--format human|short|json] <file.w|file.weir>",
-        options: &[(
-            "--format human|short|json",
-            "the Core W text and the diagnostics with their source lines (default) or a line each, or the elaboration's diagnostics as JSON",
-        )],
+        usage: "usage: weir elaborate [--reached] [--format human|short|json] <file.w|file.weir>",
+        options: &[
+            (
+                "--reached",
+                "print only the items `main` reaches (default: every item of the program's own files, called or not, and the std items they reach)",
+            ),
+            (
+                "--format human|short|json",
+                "the Core W text and the diagnostics with their source lines (default) or a line each, or the elaboration's diagnostics as JSON",
+            ),
+        ],
     },
     Help {
         name: "query",
@@ -838,7 +844,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
         }
         "bind" => return bind_request(rest).map(|req| Invocation::Bind(req, layout)),
         "check" => Some(Command::Check { explain: None }),
-        "elaborate" => Some(Command::Elaborate),
+        "elaborate" => Some(Command::Elaborate { reached: false }),
         "run" => Some(Command::Run {
             gate: Gate::Checked,
             coins: CoinPath::default(),
@@ -906,6 +912,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                 *explain = Some(line.get());
             }
             (_, Some(Command::Kernel { coverage }), "--coverage") => *coverage = true,
+            (_, Some(Command::Elaborate { reached }), "--reached") => *reached = true,
             ("check", _, "--lib") => lib = true,
             ("interface", _, "--lib") => {
                 return Err(
@@ -1186,7 +1193,10 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
         (_, Some(Command::Check { .. })) if format == Format::Json => {
             return Err("`--format json` does not combine with `--explain`".into());
         }
-        (_, Some(Command::Elaborate)) if format == Format::Json => {
+        (_, Some(Command::Elaborate { reached: true })) if format == Format::Json => {
+            return Err("`--format json` does not combine with `--reached`".into());
+        }
+        (_, Some(Command::Elaborate { .. })) if format == Format::Json => {
             Command::Diagnostics(Scope::Elaboration)
         }
         ("query", _) => match query.as_slice() {

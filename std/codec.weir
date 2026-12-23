@@ -16,8 +16,8 @@
 //! are a `u64` length then the bytes, and a `Buf<T>` a `u64` length then the elements.
 //! `Option<T>` is a tag byte, 0 for `None` and 1 for `Some`, then the payload; `Result<T, E>`
 //! is an enum of two variants, `Ok` 0 and `Err` 1. A tuple, and a struct, is its fields in
-//! order; an enum is its variant's index as a `u32`, then the variant's fields. Names are not
-//! written: the binary format is read by the type that wrote it.
+//! order; an enum is its variant's index as a `u32`, then the variant's fields, with names or
+//! without. Names are not written: the binary format is read by the type that wrote it.
 //!
 //! Your own types implement both traits with `impl Encode for Point = DeriveEncode;` and
 //! `impl Decode for Point = DeriveDecode;`. A type with exactly one variant named as the type
@@ -3617,27 +3617,41 @@ fn is_struct<T: reflect>() -> Bool {
     k == 1 && named
 }
 
+// Whether a payload field so named was declared with a name: one without is its place, `0`.
+fn is_named(field: Str) -> Bool {
+    let b = field.as_bytes();
+    0 < b.len() && b[0] > b'9'
+}
+
 /// Derived encoding: a struct as `begin_struct`, each field after its `field(name)`, and
 /// `end_struct`; an enum as `begin_variant` with the variant's name and index, each payload
-/// field after an `element`, and `end_variant`. Every field type must be [`Encode`]. Install it
-/// in the type's module with `impl Encode for Point = DeriveEncode;`.
+/// field after an `element`, and `end_variant`. A variant whose fields have names holds one
+/// element, a struct of them named as the variant, so `Rect { w: 1, h: 2 }` is the JSON
+/// `{"Rect": {"w": 1, "h": 2}}`, as serde writes it, and in [`Binary`] its fields in order.
+/// Every field type must be [`Encode`]. Install it in the type's module with
+/// `impl Encode for Point = DeriveEncode;`.
 impl DeriveEncode<T: reflect(Encode)> Encode for T {
     fn encode(&self) with Encoder {
         let st = is_struct::<T>();
         comptime for v in variants::<T>() {
             if let [v](a) = self {
                 let n = 0usize;
-                comptime for f in v.fields() { n = n +% 1 };
-                if st {
-                    begin_struct(type_name::<T>(), n)
-                } else {
-                    begin_variant(type_name::<T>(), v.name, v.index, n)
-                };
+                let named = st;
                 comptime for f in v.fields() {
-                    if st { field(f.name) } else { element() };
+                    n = n +% 1;
+                    named = named || is_named(f.name)
+                };
+                if !st {
+                    begin_variant(type_name::<T>(), v.name, v.index, if named { 1 } else { n });
+                    if named { element() }
+                };
+                if named { begin_struct(v.name, n) };
+                comptime for f in v.fields() {
+                    if named { field(f.name) } else { element() };
                     a.[f].encode()
                 };
-                if st { end_struct() } else { end_variant(n) }
+                if named { end_struct() };
+                if !st { end_variant(if named { 1 } else { n }) }
             }
         }
     }
@@ -3650,25 +3664,28 @@ impl DeriveEncode<T: reflect(Encode)> Encode for T {
 impl DeriveDecode<T: reflect(Decode)> Decode for T {
     fn decode() -> T with Decoder, Alloc {
         let st = is_struct::<T>();
-        let outer = if st {
-            read_struct(type_name::<T>())
-        } else {
-            read_variant(type_name::<T>());
-            0
-        };
+        if !st { read_variant(type_name::<T>()) };
         comptime for v in variants::<T>() {
             let n = 0usize;
-            comptime for f in v.fields() { n = n +% 1 };
+            let named = st;
+            comptime for f in v.fields() {
+                n = n +% 1;
+                named = named || is_named(f.name)
+            };
+            if named { n = 1 };
             if st || is_variant(v.name, v.index, n) {
+                if !st && named { read_element() };
+                let outer = if named { read_struct(v.name) } else { 0 };
                 let x = [v] { [f]: {
-                    if st {
+                    if named {
                         let _ = read_field(f.name);
                     } else {
                         read_element()
                     };
                     f::decode()
                 } };
-                if st { read_struct_end(outer) } else { read_variant_end(n) };
+                if named { read_struct_end(outer) };
+                if !st { read_variant_end(n) };
                 return x;
             }
         };

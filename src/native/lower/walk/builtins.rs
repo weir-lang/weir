@@ -17,6 +17,12 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     ) -> ExprRes {
         match b {
             Builtin::Raw(op) => self.lower_raw_builtin(op, targs, caps, args, expected, span),
+            Builtin::Array(ArrayOp::Empty) => {
+                let ty = self.empty_array(targs, span)?;
+                let arr = self.cx.mir_ty(&ty, span)?;
+                let t = self.temp_local(arr, Rvalue::ZeroInit(arr));
+                Ok(Lowered::of(Some(Operand::local(t, arr)), ty))
+            }
             Builtin::Array(op) => self.lower_array_builtin(op, caps, args, expected, span),
             Builtin::Arena => self.lower_region_owner(b, RegionClass::Arena, caps, span),
             Builtin::TrackedArena => self.lower_region_owner(b, RegionClass::Tracked, caps, span),

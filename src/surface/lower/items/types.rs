@@ -37,26 +37,11 @@ pub(super) fn lower_struct_decl(env: &mut Env, d: &Decl<'_, ast::Struct>) -> Str
         env.lookup_in_file(d.file, oa)
             .unwrap_or_else(|| env.scope.mangle(d.file, &oa.name))
     });
-    let mut fields = Vec::new();
-    let mut defaults = Vec::new();
-    for f in &s.fields {
-        let fty = match &f.ty {
-            Some(t) => lower_ty(env, t, TyScope::new(&tps).in_field()),
-            None => Ty::Error,
-        };
-        // `f: τ = e`: its lifted `const`, an item of the struct's module (surface.md §3).
-        if let Some(c) = &f.default {
-            let core = (env.lookup_in_file(d.file, c))
-                .unwrap_or_else(|| env.scope.mangle(d.file, &c.name));
-            defaults.push((f.name.name.clone(), core));
-        }
-        env.nav.record_decl(
-            Target::Field(d.cname.clone(), f.name.name.clone()),
-            f.name.span,
-        );
-        fields.push(Param {
+    let tys = lower_fields(env, d.file, &d.cname, &s.fields, &tps);
+    let fields = (s.fields.iter().zip(tys))
+        .map(|(f, ty)| Param {
             name: f.name.name.clone(),
-            ty: fty,
+            ty,
             held: false,
             keep: false,
             group: None,
@@ -64,11 +49,8 @@ pub(super) fn lower_struct_decl(env: &mut Env, d: &Decl<'_, ast::Struct>) -> Str
             out: false,
             span: f.span,
             ty_span: f.ty.as_ref().map_or(f.span, |t| t.span),
-        });
-    }
-    if !defaults.is_empty() {
-        env.decls.set_field_defaults(d.cname.clone(), defaults);
-    }
+        })
+        .collect();
     if let Some(drop) = &s.drop {
         let mut taken: HashSet<String> = tps.iter().cloned().collect();
         if let Some(w) = &drop.within {
@@ -111,6 +93,38 @@ pub(super) fn lower_struct_decl(env: &mut Env, d: &Decl<'_, ast::Struct>) -> Str
     }
 }
 
+/// The types of the named fields `fields` of `owner`, a struct or a variant of `file` by its Core
+/// W name, each declared for navigation; their defaults go to `env.decls`.
+fn lower_fields(
+    env: &mut Env,
+    file: FileId,
+    owner: &str,
+    fields: &[ast::Param],
+    tps: &TpNames,
+) -> Vec<Ty> {
+    let mut defaults = Vec::new();
+    let tys = (fields.iter())
+        .map(|f| {
+            // `f: τ = e`: its lifted `const`, an item of the type's module (surface.md §3).
+            if let Some(c) = &f.default {
+                let core = (env.lookup_in_file(file, c))
+                    .unwrap_or_else(|| env.scope.mangle(file, &c.name));
+                defaults.push((f.name.name.clone(), core));
+            }
+            let target = Target::Field(owner.to_string(), f.name.name.clone());
+            env.nav.record_decl(target, f.name.span);
+            match &f.ty {
+                Some(t) => lower_ty(env, t, TyScope::new(tps).in_field()),
+                None => Ty::Error,
+            }
+        })
+        .collect();
+    if !defaults.is_empty() {
+        env.decls.set_field_defaults(owner.to_string(), defaults);
+    }
+    tys
+}
+
 /// An enum's declaration, homes unfilled (`env.homed` is not known yet).
 pub(super) fn lower_enum_decl(env: &mut Env, d: &Decl<'_, ast::Enum>) -> EnumDecl {
     let e = d.ast;
@@ -125,17 +139,28 @@ pub(super) fn lower_enum_decl(env: &mut Env, d: &Decl<'_, ast::Enum>) -> EnumDec
     let mut variants = Vec::new();
     let mut conversions: Vec<usize> = Vec::new();
     for (i, v) in e.variants.iter().enumerate() {
-        let fields: Vec<(Ty, Span)> = (v.fields.iter())
-            .map(|t| (lower_ty(env, t, TyScope::new(&tps).in_field()), t.span))
-            .collect();
+        let name = env.scope.variant_core_name(d.file, &d.cname, &v.name.name);
+        let mut names = Vec::new();
+        let fields: Vec<(Ty, Span)> = match &v.payload {
+            ast::Payload::Positional(tys) => (tys.iter())
+                .map(|t| (lower_ty(env, t, TyScope::new(&tps).in_field()), t.span))
+                .collect(),
+            ast::Payload::Named(fields) => {
+                names.extend(fields.iter().map(|f| f.name.name.clone()));
+                let tys = lower_fields(env, d.file, &name, fields, &tps);
+                (tys.into_iter())
+                    .zip(fields.iter().map(|f| f.span))
+                    .collect()
+            }
+        };
         if v.converts && conversion_wf(env, e, v, &fields, &tps, &conversions, &variants) {
             conversions.push(i);
         }
-        let name = env.scope.variant_core_name(d.file, &d.cname, &v.name.name);
         variants.push(VariantDecl {
             shown: shown_name(&name, &v.name.name),
             name,
             fields,
+            names,
             span: v.span,
         });
     }
@@ -175,9 +200,6 @@ fn conversion_wf(
     earlier: &[usize],
     lowered: &[VariantDecl],
 ) -> bool {
-    fn names_param(t: &ITy, tps: &[String]) -> bool {
-        matches!(t, ITy::Param(p) if tps.contains(p)) || t.any_child(|c| names_param(c, tps))
-    }
     let (en, vn) = (&e.name.name, &v.name.name);
     let [(field, _)] = fields else {
         let msg = format!(
@@ -188,7 +210,7 @@ fn conversion_wf(
         return false;
     };
     let field = ITy::from_ty(field);
-    if names_param(&field, tps) {
+    if field.names_param(&|p| tps.iter().any(|t| t == p)) {
         let msg = format!(
             "conversion variant `{en}::{vn}`'s field names a type parameter of `{en}`; `?` picks a conversion by the error's type alone, so the field type must be fixed by the declaration"
         );

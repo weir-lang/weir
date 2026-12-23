@@ -5,7 +5,7 @@
 
 use super::resolve::{CANON_BOUND_DEPTH, MISSING_CAP, perform_target};
 use super::types::{BUF, Inst};
-use super::{Before, BodyLowerer, PlaceUse, wrap};
+use super::{BodyLowerer, PlaceUse, wrap};
 use crate::surface::lower::caps::resolve_cap_param;
 use crate::surface::lower::closure::FN_TRAITS;
 use crate::surface::lower::env::{
@@ -34,11 +34,6 @@ pub(super) struct LoweredRecv {
     pub(super) ty: ITy,
     /// The `&` layers above the receiver's own type.
     pub(super) ref_depth: usize,
-    /// Where the receiver began: whether a temporary may be bound for it.
-    pub(super) before: Before,
-    /// The `*`s the author writes on the receiver as written to reach `expr`: one per `Box` or
-    /// `Rc` `method_on` dereferenced and per `&` above each.
-    pub(super) derefs_above: usize,
 }
 
 /// A closure-trait bound `F: FnK<Ā, R>` a callee places on a type variable: the trait's Core W
@@ -266,7 +261,6 @@ impl BodyLowerer<'_> {
         let Some(declared) = declared else {
             return self.lower_expr(a, param);
         };
-        let before = self.before();
         let lent = matches!(
             self.infer.shallow_resolve(declared),
             ITy::Borrow(Mutability::Shared, ..)
@@ -275,7 +269,7 @@ impl BodyLowerer<'_> {
             true => self.lend_arg(a, param),
             false => self.lower_expr(a, param),
         };
-        self.weaken_arg(declared, tparams, before, e, t)
+        self.weaken_arg(declared, tparams, e, t)
     }
 
     /// Argument `a` where a `&T` is declared, `param` as instantiated. With `T` a scalar or still
@@ -293,17 +287,11 @@ impl BodyLowerer<'_> {
         if scalar && is_literal(a) {
             return self.lower_borrow(false, a, a.span, param);
         }
-        let before = self.before();
         let (e, t) = self.lower_expr(a, param);
         if !text || !matches!(self.infer.shallow_resolve(&t), ITy::Str) {
             return (e, t);
         }
-        let e = self.hoist_borrowed_temp(before, e, &t, a.span);
-        if !self.is_local_place(&e) && *self.ity(e.id) != ITy::Error {
-            let msg = "this `Str` is lent, `&…`, as its parameter is a `&T`, and code the statement ran before it leaves no place to keep it: bind the arguments that run code with `let` before the statement, in order, `let s = …;`, and pass `s`";
-            self.err(SRule::Type, a.span, msg.to_string());
-            return self.error_node(a.span);
-        }
+        let e = self.borrow_operand(Mutability::Shared, e, &t, a.span);
         let ty = ITy::Borrow(Mutability::Shared, Box::new(t), None);
         self.typed(
             ExprKind::Borrow(Mutability::Shared, Box::new(e)),
@@ -331,8 +319,8 @@ impl BodyLowerer<'_> {
     }
 
     /// At an expected slice, turn a borrowed array or buffer into its view. Reborrow shared
-    /// before taking the view, using the operand's original evaluation position for temporaries.
-    fn unsize_arg(&mut self, declared: &ITy, before: Before, ae: Expr, at: ITy) -> (Expr, ITy) {
+    /// before taking the view.
+    fn unsize_arg(&mut self, declared: &ITy, ae: Expr, at: ITy) -> (Expr, ITy) {
         let ITy::Borrow(pm, p0, _) = self.infer.shallow_resolve(declared) else {
             return (ae, at);
         };
@@ -362,7 +350,7 @@ impl BodyLowerer<'_> {
                     } => *place,
                     ae => {
                         let ty = (**a0).clone();
-                        let tmp = self.hoist_borrowed_temp(before, ae, &at, span);
+                        let tmp = self.hoist_borrowed_temp(ae, &at, span);
                         self.mk(ExprKind::Deref(Box::new(tmp), Vec::new()), span, ty)
                     }
                 };
@@ -409,16 +397,15 @@ impl BodyLowerer<'_> {
     /// to the view.
     pub(super) fn byte_view_arg(&mut self, a: &ast::Expr, m: Mutability) -> Expr {
         let want = ITy::byte_view(m);
-        let before = self.before();
         let (e, t) = self.lower_expr(a, None);
-        let (e, t) = self.weaken_arg(&want, &[], before, e, t);
+        let (e, t) = self.weaken_arg(&want, &[], e, t);
         if matches!(self.infer.shallow_resolve(&t), ITy::Var(_)) {
             self.infer.unify(&want, &t);
         }
         e
     }
 
-    /// Argument `ae` of type `at`, begun at `before`, of a parameter the callee declares of type
+    /// Argument `ae` of type `at` of a parameter the callee declares of type
     /// `declared` (in its own terms, over its type parameters `tparams`): an array viewed where
     /// a view is declared (`unsize_arg`); reborrowed when the reference it is gives more than
     /// the parameter takes, `&*x` for an `&mut` where `&` is declared, one more `*` per `Box`
@@ -429,11 +416,10 @@ impl BodyLowerer<'_> {
         &mut self,
         declared: &ITy,
         tparams: &[TypeParam],
-        before: Before,
         ae: Expr,
         at: ITy,
     ) -> (Expr, ITy) {
-        let (ae, at) = self.unsize_arg(declared, before, ae, at);
+        let (ae, at) = self.unsize_arg(declared, ae, at);
         let ITy::Borrow(pm, p0, _) = self.infer.shallow_resolve(declared).clone() else {
             return (ae, at);
         };
@@ -455,19 +441,14 @@ impl BodyLowerer<'_> {
         }
         let span = ae.span;
         let (mut place, derefs) = match ae {
-            // A written `&b` (`&mut b`) of `P`'s mutability is not borrowed to be dereferenced
-            // again: `&**&b` is `&*b`.
+            // A written `&b` or `&mut b` is not borrowed to be dereferenced again: `&**&b` is
+            // `&*b`, and `&*&mut b` is `&b`.
             Expr {
                 kind: ExprKind::Borrow(m, inner),
                 ..
-            } if m == pm && self.is_local_place(&inner) => (*inner, &layers[1..]),
+            } if (m == pm || m.is_mut()) && self.is_local_place(&inner) => (*inner, &layers[1..]),
             ae => {
-                // A non-place §5 does not bind to a temporary cannot be dereferenced (W-Type):
-                // it is passed as it is, and W-Type's fix names the rewrite.
-                let place = self.hoist_borrowed_temp(before, ae, &at, span);
-                if !self.is_local_place(&place) {
-                    return (place, at);
-                }
+                let place = self.hoist_borrowed_temp(ae, &at, span);
                 (place, &layers[..])
             }
         };
@@ -505,8 +486,6 @@ impl BodyLowerer<'_> {
             expr: raw_recv_expr,
             ty: raw_recv_ty,
             ref_depth,
-            before,
-            derefs_above: _,
         } = lowered;
         let Some(rk) = recv_kind else {
             return raw_recv_expr;
@@ -529,7 +508,7 @@ impl BodyLowerer<'_> {
                 {
                     self.caps.mark_moved(&id.name);
                 }
-                self.deref_layers(before, raw_recv_expr, &raw_recv_ty, ref_depth, span)
+                self.deref_layers(raw_recv_expr, &raw_recv_ty, ref_depth, span)
                     .0
             }
             ast::RecvKind::Shared | ast::RecvKind::Mut => {
@@ -537,18 +516,17 @@ impl BodyLowerer<'_> {
                 if ref_depth == 0 {
                     // Auto-borrow `&x` or `&mut x`; a temporary receiver as `&e` borrows one.
                     let m = Mutability::of(want_mut);
-                    let recv = self.hoist_borrowed_temp(before, raw_recv_expr, &raw_recv_ty, span);
+                    let recv = self.borrow_operand(m, raw_recv_expr, &raw_recv_ty, span);
                     let b_ty = ITy::Borrow(m, Box::new(raw_recv_ty), None);
                     self.mk(ExprKind::Borrow(m, Box::new(recv)), span, b_ty)
                 } else {
                     let n = ref_depth - 1;
-                    let (recv, ty) =
-                        self.deref_layers(before, raw_recv_expr, &raw_recv_ty, n, span);
+                    let (recv, ty) = self.deref_layers(raw_recv_expr, &raw_recv_ty, n, span);
                     match ty {
                         // A `&self` method through a `&mut` receiver takes the reborrow `&*x`.
                         ITy::Borrow(Mutability::Mut, inner, origin) if !want_mut => {
                             let mut_ty = ITy::Borrow(Mutability::Mut, inner.clone(), origin);
-                            let recv = self.hoist_borrowed_temp(before, recv, &mut_ty, span);
+                            let recv = self.hoist_borrowed_temp(recv, &mut_ty, span);
                             let deref = self.mk(
                                 ExprKind::Deref(Box::new(recv), Vec::new()),
                                 span,
@@ -568,11 +546,10 @@ impl BodyLowerer<'_> {
         }
     }
 
-    /// `*…*expr`: `n` borrows of `expr`, of type `ty` and begun at `before`, dereferenced, a
-    /// non-place bound to a temporary first (`hoist_borrowed_temp`); and the result's type.
+    /// `*…*expr`: `n` borrows of `expr`, of type `ty`, dereferenced, a non-place bound to a
+    /// temporary first (`hoist_borrowed_temp`); and the result's type.
     pub(super) fn deref_layers(
         &mut self,
-        before: Before,
         mut expr: Expr,
         ty: &ITy,
         n: usize,
@@ -584,7 +561,7 @@ impl BodyLowerer<'_> {
                 break;
             };
             let inner = self.infer.shallow_resolve(inner).clone();
-            expr = self.hoist_borrowed_temp(before, expr, &cur_ty, span);
+            expr = self.hoist_borrowed_temp(expr, &cur_ty, span);
             cur_ty = inner;
             expr = self.mk(
                 ExprKind::Deref(Box::new(expr), Vec::new()),
@@ -901,8 +878,7 @@ impl BodyLowerer<'_> {
             return Some(self.error_node(span));
         }
         // A method the author wrote: one elaboration made (`for`'s `next`) spans its whole call.
-        let written = recv.as_ref().filter(|_| method.span != span);
-        let recv_at = written.map(|(x, lowered)| (*x, lowered.derefs_above + lowered.ref_depth));
+        let is_written = recv.is_some() && method.span != span;
         let recv =
             recv.map(|(x, lowered)| self.adapt_method_receiver(x, lowered, msig.recv, x.span));
         // Build trait type arguments `[self_ty, τ̄]`
@@ -1005,10 +981,10 @@ impl BodyLowerer<'_> {
                         // A receiver already reported (`{error}`) needs no second diagnostic.
                         if !matches!(want_args.first(), Some(ITy::Error)) {
                             let plain = err.msg.clone();
-                            if let Some((x, derefs)) = recv_at {
+                            if is_written {
                                 let tr = (tr_core.as_str(), tr_sig.surface_name.as_str());
-                                let call = (x, method, args.len());
-                                self.unimplemented_method(&mut err, tr, (self_ty, derefs), call);
+                                let call = (method, args.len());
+                                self.unimplemented_method(&mut err, tr, self_ty, call);
                             }
                             if let Some(lit) = untyped {
                                 self.untyped_literal(&mut err, &tr_core, &want_args[0], lit);
@@ -1093,16 +1069,15 @@ impl BodyLowerer<'_> {
     /// `S-Cap` at `x.m(a…)` naming only trait `tr` (Core W name, surface name)'s `m`, where
     /// `self_ty` is concrete and no canonical impl of `tr` has its head (one that does fails for
     /// its arguments, an untyped literal's or another argument's type): the message says the type
-    /// does not implement it, and the fix names what does reach an `m`: `derefs` dereferences of
-    /// `x` to a view's built-in (`(*row).len()` on a `&&[u8]`, `(**b)` through a `Box`; with none,
-    /// `method_on` took the built-in already), else an inherent method of `self_ty` taking the
-    /// call's arguments with `m` among the words of its name (`byte_len` on a `String`).
+    /// does not implement it, and the fix names what does reach an `m`: an inherent method of
+    /// `self_ty` taking the call's arguments with `m` among the words of its name (`byte_len` on
+    /// a `String`).
     fn unimplemented_method(
         &mut self,
         err: &mut SurfaceError,
         (tr_core, tr): (&str, &str),
-        (self_ty, derefs): (&ITy, usize),
-        (recv, method, args): (&ast::Expr, &ast::Ident, usize),
+        self_ty: &ITy,
+        (method, args): (&ast::Ident, usize),
     ) {
         let ty = self.infer.resolve(self_ty);
         let mut base = &ty;
@@ -1122,34 +1097,6 @@ impl BodyLowerer<'_> {
         );
         let fix = if let Some(applicable) = self.iter_bridge(&ty, tr_core, method.span) {
             iter_fix(method, args, applicable)
-        } else if self.builtin_method(&ty, m).is_some() {
-            let stars = "*".repeat(derefs);
-            let title = match written(recv) {
-                Some(x) => format!("write `({stars}{x}).{m}(…)`: the view's built-in `{m}`"),
-                None => {
-                    format!("write `({stars}…)` around the receiver: the view's built-in `{m}`")
-                }
-            };
-            EditFix {
-                title,
-                applicable: false,
-                edits: vec![
-                    (
-                        Span {
-                            hi: recv.span.lo,
-                            ..recv.span
-                        },
-                        format!("({stars}"),
-                    ),
-                    (
-                        Span {
-                            lo: recv.span.hi,
-                            ..recv.span
-                        },
-                        ")".to_string(),
-                    ),
-                ],
-            }
         } else {
             let Some(head) = ty_head(base) else { return };
             let decls = &self.env.decls;

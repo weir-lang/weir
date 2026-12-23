@@ -248,7 +248,15 @@ impl Checker<'_> {
         reserved: bool,
         origins: &mut BTreeSet<usize>,
     ) -> Option<usize> {
-        let own = (self.loan_place(ctx, flow, place)).map(|lp| {
+        // A shared borrow through a local's that has no origins, a static's (W-Const clause 7),
+        // is of no storage a write could reach: it has none either.
+        let of_static = |lp: &LoanPlace| {
+            !excl
+                && lp.of_static()
+                && (ctx.place_root_local(place)).is_some_and(|r| flow.origins(r).is_empty())
+        };
+        let place_lent = (self.loan_place(ctx, flow, place)).filter(|lp| !of_static(lp));
+        let own = place_lent.map(|lp| {
             let site = LoanSite::Borrow(excl, place);
             self.place_loan(ctx, flow, (e, site), lp, excl, reserved)
         });

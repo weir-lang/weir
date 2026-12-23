@@ -231,7 +231,8 @@ impl Doc<'_> {
         match self {
             Doc::Hard(_) => true,
             Doc::Group(_, h) => *h,
-            Doc::List(l) => l.hard,
+            // A comment ending the line of the closing delimiter is outside the list.
+            Doc::List(l) => l.hard || l.close.hard(),
             Doc::Indent(ds) | Doc::Cat(ds) => ds.iter().any(Doc::hard),
             Doc::Text(_)
             | Doc::Space
@@ -647,7 +648,7 @@ fn list_style(parent: K, open: &Token) -> Option<Style> {
     let (breaks, pad) = match (s, parent) {
         (Sym::LBrace, K::Effect | K::Trait | K::Impl | K::Handler) => (Breaks::Members, true),
         (Sym::LBrace, K::Struct | K::Enum | K::ExprMatch) => (Breaks::Always, true),
-        (Sym::LBrace, K::ExprStructLit | K::ExprNew) => (Breaks::Fit, true),
+        (Sym::LBrace, K::ExprStructLit | K::ExprNew | K::Variant) => (Breaks::Fit, true),
         (Sym::LBrace, K::PatternAlt) => (Breaks::Never, true),
         (
             Sym::LBrace,
@@ -1327,8 +1328,10 @@ impl<'a> Fmt<'a> {
                         items.push(Doc::Cat(vec![e, c]));
                     }
                 }
-                let head_hard =
-                    items[..n - 1].iter().any(Doc::hard) || trail.hard() || close_lead.hard();
+                let head_hard = open_d.hard()
+                    || items[..n - 1].iter().any(Doc::hard)
+                    || trail.hard()
+                    || close_lead.hard();
                 let hard = head_hard || items[n - 1].hard();
                 Doc::Cat(vec![
                     lead_open,
@@ -1383,7 +1386,9 @@ impl<'a> Fmt<'a> {
         last: bool,
         trailing: bool,
     ) -> (Doc<'a>, Doc<'a>) {
-        let added = comma.is_none() && last && trailing;
+        // Nothing follows a literal's `..base`, a comma included.
+        let base = matches!(els, [El::Node(n)] if n.kind == K::StructBase);
+        let added = comma.is_none() && last && trailing && !base;
         let moved = if added {
             self.take_trailing(els, parent)
         } else {
@@ -1438,7 +1443,7 @@ impl<'a> Fmt<'a> {
         let has_stmt = members
             .iter()
             .flatten()
-            .any(|e| matches!(e, El::Node(m) if matches!(m.kind, K::StmtLet | K::StmtWith | K::StmtExpr)));
+            .any(|e| matches!(e, El::Node(m) if matches!(m.kind, K::Const | K::StmtLet | K::StmtWith | K::StmtExpr)));
         let broken = always || has_stmt || members.len() > 1;
         let lead = if grouped { self.leading(open) } else { NIL };
         let open_d = self.tok(open);

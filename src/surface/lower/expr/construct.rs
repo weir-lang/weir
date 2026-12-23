@@ -6,20 +6,21 @@ use std::sync::Arc;
 
 use super::apply::FnBound;
 use super::resolve::{ALLOC, missing_cap};
-use super::{BodyLowerer, Local, region_core_name};
+use super::{BodyLowerer, Local, PlaceUse, const_path, region_core_name};
 use crate::prelude::HEAP;
 use crate::surface::SRule;
 use crate::surface::lower::caps::{CapEffect, CapEntry, CapScope};
 use crate::surface::lower::closure::{self, Capture, Closure, Mode, NOTE};
 use crate::surface::lower::env::rows::{RowImpl, norm};
-use crate::surface::lower::env::{Env, TraitImplInfo, first_index, subst_for};
+use crate::surface::lower::env::{Env, Made, TraitImplInfo, first_index, subst_for};
 use crate::surface::lower::ity::{ICapParam, IRegion, ISubst, ITy, member_ty};
 use crate::surface::lower::ty::{RowSite, TyScope, lower_row};
 use crate::surface::nav::Target;
 use crate::surface::read::ast;
 use crate::syntax::{
-    AMBIENT, Block, CapArg, CapArgKind, CapParam, DynHolds, Expr, ExprKind, FieldInit, Guard, HOME,
-    IntTy, Moved, Mutability, NewInit, Param, Span, Ty, TypeParam,
+    AMBIENT, Block, CapArg, CapArgKind, CapParam, Destr, DynHolds, Expr, ExprKind, FieldInit,
+    Guard, HOME, IntTy, MatchArm, MatchMode, Moved, Mutability, NewInit, Param, Span, Stmt,
+    StructDecl, Ty, TypeParam, VariantPat,
 };
 use crate::syntax::{CLOSURE_STRUCT, RootEffect};
 
@@ -148,17 +149,22 @@ impl BodyLowerer<'_> {
 
     /// A literal of struct `sname` at `at` outside its module, when it has a private field
     /// (surface.md §11): `S-Name` at each private field it names, else at its name, with the
-    /// struct's constructors.
-    fn check_literal_vis(&mut self, sname: &str, at: &ast::Ident, fields: &[ast::FieldInit]) {
+    /// struct's constructors. Whether it was reported.
+    fn check_literal_vis(
+        &mut self,
+        sname: &str,
+        at: &ast::Ident,
+        fields: &[ast::FieldInit],
+    ) -> bool {
         let Some(vis) = self.env.scope.hidden_fields(sname, at.span.file).cloned() else {
-            return;
+            return false;
         };
         let mut named = false;
         for fi in fields {
             named |= self.env.check_field_vis(sname, &fi.name.name, fi.name.span);
         }
         if named {
-            return;
+            return true;
         }
         let module = self.env.scope.module_display(vis.file);
         let list = (vis.private.iter())
@@ -180,6 +186,7 @@ impl BodyLowerer<'_> {
             msg.push_str(&format!("; call `{}::{c}`", vis.name));
         }
         self.err(SRule::Name, at.span, msg);
+        true
     }
 
     /// `N(a, …)`, `N` (written `path`) the struct `st`: of a tuple struct, the literal
@@ -239,18 +246,22 @@ impl BodyLowerer<'_> {
                 value: a.clone(),
             })
             .collect();
-        self.lower_struct_lit(path, targs, &fields, None, span, expected)
+        let init = ast::FieldInits { fields, base: None };
+        self.lower_struct_lit(path, targs, &init, None, span, expected)
     }
 
+    /// `S { f: e, …, ..base }`, `S` a struct, or `V { f: e, … }`, `V` a variant with named fields
+    /// (surface.md §5).
     pub(super) fn lower_struct_lit(
         &mut self,
         path: &[ast::Ident],
         targs: Option<&[ast::Ty]>,
-        fields: &[ast::FieldInit],
+        init: &ast::FieldInits,
         placed_region: Option<IRegion>,
         span: Span,
         expected: Option<&ITy>,
     ) -> (Expr, ITy) {
+        let fields = &init.fields;
         let self_struct = match path {
             [one] if one.name == "Self" => self.self_struct().map(|name| ast::Ident {
                 name,
@@ -258,19 +269,27 @@ impl BodyLowerer<'_> {
             }),
             _ => None,
         };
-        let Some(ident) = self_struct.or_else(|| self.env.resolve_item_path(path)) else {
+        let Some(ident) = self_struct.or_else(|| self.resolve_item_path(path)) else {
             return self.error_node(span);
         };
         let sname = ident.name.clone();
+        if self.env.decls.is_variant(&sname) {
+            let targs = (targs, placed_region);
+            return self.lower_named_variant(&ident, targs, init, span, expected);
+        }
         let Some(sd) = self.env.decls.struct_decl(&sname).cloned() else {
-            let msg = format!("unknown struct `{sname}`");
+            if path.iter().any(|s| self.env.report.ambiguous_at(s.span)) {
+                return self.error_node(span);
+            }
+            let hint = self.env.variant_hint(path);
+            let msg = format!("unknown struct or variant `{sname}`{hint}");
             match path {
                 [one] if self.env.has_import(one) => self.env.unresolved(one, msg),
                 _ => self.err(SRule::Name, ident.span, msg),
             }
             return self.error_node(span);
         };
-        self.check_literal_vis(&sname, &ident, fields);
+        let hidden = self.check_literal_vis(&sname, &ident, fields);
 
         let inst =
             self.instantiate_nominal(&sname, &sd.tparams, targs, placed_region, span, expected);
@@ -278,34 +297,14 @@ impl BodyLowerer<'_> {
         let field_ix = first_index(&sd.fields, |p| &p.name);
         for fi in fields {
             let fdecl = field_ix.get(fi.name.name.as_str()).map(|&i| &sd.fields[i]);
-            if fdecl.is_some() {
-                self.env.nav.record_use(
-                    fi.name.span,
-                    Target::Field(sname.clone(), fi.name.name.clone()),
-                );
-            }
-            let f_exp = fdecl.map(|p| {
-                self.infer
-                    .resolve(&member_ty(&p.ty, &inst.sub, inst.home.as_ref()))
-            });
-            let before = self.before();
-            let (val_expr, val_ty) = self.lower_expr(&fi.value, f_exp.as_ref());
-            // The field's type as the struct declares it, as a callee's parameter is read.
-            let (mut val_expr, val_ty) = match fdecl {
-                Some(p) => {
-                    let declared = ITy::from_ty(&p.ty);
-                    self.weaken_arg(&declared, &sd.tparams, before, val_expr, val_ty)
-                }
-                None => (val_expr, val_ty),
-            };
-            if let Some(fe) = &f_exp {
-                self.infer.unify(fe, &val_ty);
-            }
+            let of = (sname.as_str(), &sd.tparams[..]);
+            let (mut val_expr, val_ty) =
+                self.lower_field_value(of, &inst, fdecl.map(|p| &p.ty), fi);
             // An owned struct's owner field owns its home (core.md R-Home clause 15): a new
             // owner is bound first, so the home is a region the literal's types can name.
             let owner = fdecl.is_some_and(|p| matches!(p.ty, crate::syntax::Ty::Owner(..)));
             if owner && self.env.decls.owns_home(&sname) {
-                val_expr = self.hoist_borrowed_temp(before, val_expr, &val_ty, fi.value.span);
+                val_expr = self.hoist_borrowed_temp(val_expr, &val_ty, fi.value.span);
                 if let ExprKind::Var(x) = &val_expr.kind
                     && let ITy::Named(n, Some(_), targs) = &inst.ty
                 {
@@ -319,6 +318,13 @@ impl BodyLowerer<'_> {
                 span: fi.name.span,
                 value: val_expr,
             });
+        }
+        if let Some(base) = &init.base {
+            if hidden {
+                let ty = self.infer.resolve(&inst.ty);
+                return (self.error_node(span).0, ty);
+            }
+            return self.lower_update(&sd, inst, core_fields, base, span);
         }
         // Each defaulted field the literal does not give reads its default's `const`, after the
         // fields given (surface.md §3); a field given is never replaced.
@@ -338,17 +344,487 @@ impl BodyLowerer<'_> {
             }
         }
 
+        self.struct_value(sname, inst, core_fields, span)
+    }
+
+    /// The literal of struct `sname` at `inst`, its fields lowered.
+    fn struct_value(
+        &mut self,
+        sname: String,
+        inst: Nominal,
+        fields: Vec<FieldInit>,
+        span: Span,
+    ) -> (Expr, ITy) {
         let resolved_ty = self.infer.resolve(&inst.ty);
         let resolved_targs: Vec<(ITy, Span)> = (inst.targs.into_iter())
             .map(|(t, s)| (self.infer.resolve(&t), s))
             .collect();
-        let expr = self.mk(
-            ExprKind::StructLit(sname, Vec::new(), core_fields),
-            span,
-            resolved_ty.clone(),
-        );
+        let kind = ExprKind::StructLit(sname, Vec::new(), fields);
+        let expr = self.mk(kind, span, resolved_ty.clone());
         self.per.targs_itys.insert(expr.id, resolved_targs);
         (expr, resolved_ty)
+    }
+
+    /// The value a literal of `owner`, a struct or a variant with type parameters `tparams`,
+    /// gives field `fi`, declared of type `declared`; none where `owner` has no such field.
+    fn lower_field_value(
+        &mut self,
+        (owner, tparams): (&str, &[TypeParam]),
+        inst: &Nominal,
+        declared: Option<&Ty>,
+        fi: &ast::FieldInit,
+    ) -> (Expr, ITy) {
+        let Some(declared) = declared else {
+            return self.lower_expr(&fi.value, None);
+        };
+        let target = Target::Field(owner.to_string(), fi.name.name.clone());
+        self.env.nav.record_use(fi.name.span, target);
+        let wanted = member_ty(declared, &inst.sub, inst.home.as_ref());
+        let wanted = self.infer.resolve(&wanted);
+        let (value, ty) = self.lower_expr(&fi.value, Some(&wanted));
+        // The field's type as its owner declares it, as a callee's parameter is read.
+        let (value, ty) = self.weaken_arg(&ITy::from_ty(declared), tparams, value, ty);
+        self.infer.unify(&wanted, &ty);
+        (value, ty)
+    }
+
+    /// `let __uN = e;` pushed to `out`, `e` of type `ty` written at `of`, and `__uN`.
+    fn bind_operand(&mut self, e: Expr, ty: ITy, of: Span, out: &mut Vec<Stmt>) -> Expr {
+        self.next_b += 1;
+        let name = format!("__u{}", self.next_b);
+        self.made.push(Made::Temp {
+            name: name.clone(),
+            of,
+        });
+        out.push(Stmt::Let {
+            name: name.clone(),
+            ty: None,
+            ty_span: Span::default(),
+            init: e,
+            span: of,
+        });
+        self.mk(ExprKind::Var(name), of, ty)
+    }
+
+    /// Whether nothing tells where `e` is evaluated: a value written out that holds no struct,
+    /// whose drop an operand that ends the block after it would run.
+    fn stays(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::StructLit(..) => false,
+            ExprKind::ArrayLit(es) | ExprKind::Call { args: es, .. } => {
+                e.is_constant(&|n| self.env.decls.is_variant(n)) && es.iter().all(|e| self.stays(e))
+            }
+            _ => e.is_constant(&|n| self.env.decls.is_variant(n)),
+        }
+    }
+
+    /// `e` after `stmts`, in a block of its own when there are any.
+    fn after(&mut self, stmts: Vec<Stmt>, (e, ty): (Expr, ITy), span: Span) -> (Expr, ITy) {
+        if stmts.is_empty() {
+            return (e, ty);
+        }
+        let block = self.mk_block(stmts, Some(Box::new(e)), span, span);
+        self.typed(ExprKind::Block(block), span, ty)
+    }
+
+    /// `V { f: e, … }`, `V` the variant `v` names: `V(e, …)` in declared order, the operands bound
+    /// first, as written, where that is another order (surface.md §5).
+    fn lower_named_variant(
+        &mut self,
+        v: &ast::Ident,
+        (targs, placed_region): (Option<&[ast::Ty]>, Option<IRegion>),
+        init: &ast::FieldInits,
+        span: Span,
+        expected: Option<&ITy>,
+    ) -> (Expr, ITy) {
+        let vname = v.name.as_str();
+        let (en, at) = self.env.decls.variant(vname).expect("a variant").clone();
+        let ed = (self.env.decls.enum_decl(&en).expect("declared")).clone();
+        let vdecl = &ed.variants[at];
+        let shown = self.env.variant_shown(vname);
+        let refused = match (&vdecl.fields[..], &init.base) {
+            ([], _) => Some(format!(
+                "variant `{shown}` has no fields: its value is its name, `{shown}`"
+            )),
+            (fields, _) if vdecl.names.is_empty() => Some(format!(
+                "variant `{shown}` has fields by position: write `{shown}({})`",
+                vec!["…"; fields.len()].join(", ")
+            )),
+            (_, Some(_)) => Some(format!(
+                "`..base` gives a struct's other fields, and `{shown}` is a variant, which a value \
+                 of `{}` may not hold: `match` on it and give each field",
+                self.env.scope.declared_name(&en)
+            )),
+            _ => None,
+        };
+        if let Some(msg) = refused {
+            self.err(SRule::Type, span, msg);
+            for fi in &init.fields {
+                let _ = self.lower_expr(&fi.value, None);
+            }
+            return self.error_node(span);
+        }
+        let inst = self.instantiate_nominal(&en, &ed.tparams, targs, placed_region, span, expected);
+        // The fields given, as written, each with its place in the payload.
+        let mut given: Vec<(usize, Expr, ITy, Span)> = Vec::with_capacity(init.fields.len());
+        let mut failed = false;
+        for fi in &init.fields {
+            let name = &fi.name.name;
+            let i = vdecl.names.iter().position(|n| n == name);
+            let declared = i.map(|i| &vdecl.fields[i].0);
+            let (value, ty) = self.lower_field_value((vname, &ed.tparams), &inst, declared, fi);
+            let msg = match i {
+                None => format!("variant `{shown}` has no field `{name}`"),
+                Some(i) if given.iter().any(|g| g.0 == i) => {
+                    format!("field `{name}` is given twice")
+                }
+                Some(i) => {
+                    given.push((i, value, ty, fi.value.span));
+                    continue;
+                }
+            };
+            self.err(SRule::Name, fi.name.span, msg);
+            failed = true;
+        }
+        let ty = self.infer.resolve(&inst.ty);
+        let mut args: Vec<Option<Expr>> = Vec::new();
+        args.resize_with(vdecl.fields.len(), || None);
+        for (name, core) in self
+            .env
+            .decls
+            .field_defaults(vname)
+            .iter()
+            .flat_map(|d| d.iter())
+        {
+            let i = (vdecl.names.iter().position(|n| n == name)).expect("a declared field");
+            if given.iter().all(|g| g.0 != i) {
+                args[i] = Some(self.lower_const_use(core, v.span, None).0);
+            }
+        }
+        // A name declared twice is W-Name there: its second field, which no literal gives, is no
+        // error of its own here.
+        for (i, n) in vdecl.names.iter().enumerate() {
+            if vdecl.names[..i].contains(n) {
+                args[i] = Some(self.endless(span).0);
+            }
+        }
+        let missing: Vec<String> = (vdecl.names.iter().enumerate())
+            .filter(|(i, _)| args[*i].is_none() && given.iter().all(|g| g.0 != *i))
+            .map(|(_, n)| format!("`{n}`"))
+            .collect();
+        if !missing.is_empty() {
+            let msg = format!(
+                "this `{shown}` literal does not give field{} {}",
+                if missing.len() == 1 { "" } else { "s" },
+                missing.join(", ")
+            );
+            self.err(SRule::Type, span, msg);
+            failed = true;
+        }
+        if failed {
+            return (self.error_node(span).0, ty);
+        }
+        let moving = given.iter().filter(|(_, e, ..)| !self.stays(e));
+        let as_declared = moving.map(|g| g.0).is_sorted();
+        let mut stmts = Vec::new();
+        for (i, e, ty, of) in given {
+            args[i] = Some(if as_declared || self.stays(&e) {
+                e
+            } else {
+                self.bind_operand(e, ty, of, &mut stmts)
+            });
+        }
+        let call = ExprKind::Call {
+            callee: vname.to_string(),
+            targs: Vec::new(),
+            caps: Vec::new(),
+            args: args.into_iter().flatten().collect(),
+        };
+        let expr = self.mk(call, span, ty.clone());
+        let targs = (inst.targs.into_iter())
+            .map(|(t, s)| (self.infer.resolve(&t), s))
+            .collect();
+        self.per.targs_itys.insert(expr.id, targs);
+        self.after(stmts, (expr, ty), span)
+    }
+
+    /// `S { f: e, …, ..base }`, `given` its fields lowered at `inst`: every other field of `sd`
+    /// read from `base` where each is `copy`, else `base` taken apart as `let S { g, .. } = base;`
+    /// takes it (surface.md §5).
+    fn lower_update(
+        &mut self,
+        sd: &StructDecl,
+        inst: Nominal,
+        mut given: Vec<FieldInit>,
+        base: &ast::Expr,
+        span: Span,
+    ) -> (Expr, ITy) {
+        let shown = self.env.scope.declared_name(&sd.name).to_string();
+        let taken: Vec<&Param> = (sd.fields.iter())
+            .filter(|p| given.iter().all(|g| g.name != p.name))
+            .collect();
+        let refused = if self.env.decls.tuple_arity(&sd.name).is_some() {
+            Some(format!(
+                "tuple struct `{shown}` has no field to name beside `..base`: build it with `{shown}(…)`"
+            ))
+        } else if taken.is_empty() {
+            Some(format!(
+                "this `{shown}` literal gives every field, so `..base` gives none: drop it"
+            ))
+        } else {
+            None
+        };
+        let (at, at_ty) = {
+            // A value of `S`, whose home and type arguments are its own but where a field taken
+            // names them.
+            let home = inst
+                .home
+                .as_ref()
+                .map(|_| self.infer.fresh_reg(self.caps.ambient_region()));
+            let held: Vec<ITy> = taken.iter().map(|p| ITy::from_ty(&p.ty)).collect();
+            let targs = (sd.tparams.iter().zip(&inst.targs))
+                .map(|(tp, (t, _))| {
+                    if held.iter().any(|h| h.names_param(&|p| p == tp.name)) {
+                        t.clone()
+                    } else {
+                        self.infer.fresh_var(base.span, false)
+                    }
+                })
+                .collect();
+            let wanted = ITy::Named(sd.name.clone(), home, targs);
+            match &base.kind {
+                ast::ExprKind::Index { .. } | ast::ExprKind::Unary(ast::UnOp::Deref, _) => {
+                    self.lower_field_base(base, PlaceUse::Read)
+                }
+                _ => self.lower_place(base, PlaceUse::Read, Some(&wanted)),
+            }
+        };
+        let ty = self.infer.resolve(&inst.ty);
+        if let Some(msg) = refused {
+            self.err(SRule::Type, base.span, msg);
+            return (self.error_node(span).0, ty);
+        }
+        let found = self.infer.resolve(&at_ty);
+        let home = match &found {
+            ITy::Named(n, home, args) if *n == sd.name => {
+                for (a, (t, _)) in args.iter().zip(&inst.targs) {
+                    self.infer.unify(t, a);
+                }
+                home.clone()
+            }
+            ITy::Var(_) if self.infer.unify(&inst.ty, &found) => inst.home.clone(),
+            ITy::Error => return (self.error_node(span).0, ty),
+            // The fields given run, then `base`, which never gives the others.
+            ITy::Never => {
+                let mut stmts = Vec::new();
+                for g in &mut given {
+                    if !self.stays(&g.value) {
+                        self.bind_field(g, &mut stmts);
+                    }
+                }
+                let block = self.mk_block(stmts, Some(Box::new(at)), span, span);
+                return self.typed(ExprKind::Block(block), span, ITy::Never);
+            }
+            other => {
+                let default = self.infer.literal_default(other);
+                let other = default.as_ref().unwrap_or(other);
+                let mut held = other;
+                let mut stars = String::new();
+                while let ITy::Borrow(_, t, _) | ITy::Boxed(_, t) | ITy::Rc(_, _, t) = held {
+                    stars.push('*');
+                    held = t;
+                }
+                let msg = match (held, super::apply::written(base)) {
+                    (ITy::Named(n, ..), Some(e)) if *n == sd.name => format!(
+                        "`..` gives the other fields of a `{shown}`, and `{e}` is a `{other}`: write `..{stars}{e}`"
+                    ),
+                    (ITy::Named(n, ..), None) if *n == sd.name => format!(
+                        "`..` gives the other fields of a `{shown}`, and this is a `{other}`: write `{stars}` before it"
+                    ),
+                    _ => format!(
+                        "`..` gives the other fields of a `{shown}`, and this is a `{other}`"
+                    ),
+                };
+                self.err(SRule::Type, base.span, msg);
+                return (self.error_node(span).0, ty);
+            }
+        };
+        let mut tys = Vec::with_capacity(taken.len());
+        for p in &taken {
+            let of_base = member_ty(&p.ty, &inst.sub, home.as_ref());
+            let wanted = member_ty(&p.ty, &inst.sub, inst.home.as_ref());
+            self.infer.unify(&wanted, &of_base);
+            tys.push(self.infer.resolve(&of_base));
+        }
+        let mut stmts = Vec::new();
+        // Taken apart, `base` is consumed whole. Of a `linear` struct read in place nothing would
+        // consume it; behind a borrow or in a field it cannot be, and each field moved says so.
+        // A field of `self`, a handler's state or the value dropped, is a local of `finally` and
+        // of a `drop` block (R-With clause 12).
+        let state = matches!(&at.kind, ExprKind::Field(b, _)
+            if matches!(&b.kind, ExprKind::Var(x) if x == "self"));
+        let whole = state || !matches!(at.kind, ExprKind::Field(..) | ExprKind::Deref(..));
+        let copies = tys.iter().all(|t| self.ity_is_copy(t));
+        if sd.destr != Destr::Linear && (copies || !whole) {
+            let place = if self.is_local_place(&at) || const_path(&at) {
+                at
+            } else {
+                for g in &mut given {
+                    if !self.stays(&g.value) {
+                        self.bind_field(g, &mut stmts);
+                    }
+                }
+                self.held_place(at, &mut stmts)
+            };
+            for (p, t) in taken.iter().zip(tys) {
+                let from = self.place_again(&place);
+                let value = self.mk(
+                    ExprKind::Field(Box::new(from), p.name.clone()),
+                    base.span,
+                    t,
+                );
+                given.push(FieldInit {
+                    name: p.name.clone(),
+                    span: base.span,
+                    value,
+                });
+            }
+            let lit = self.struct_value(sd.name.clone(), inst, given, span);
+            return self.after(stmts, lit, span);
+        }
+        if !whole {
+            // The move that a `linear` base would need, alone: the checker refuses it there.
+            self.bind_operand(at, at_ty, base.span, &mut stmts);
+            let never = self.endless(span);
+            return self.after(stmts, never, span);
+        }
+        if let Some(msg) = self.glue_refuses(sd, &given, base) {
+            self.err(SRule::Match, base.span, msg);
+            return (self.error_node(span).0, ty);
+        }
+        for g in &mut given {
+            if !self.stays(&g.value) {
+                self.bind_field(g, &mut stmts);
+            }
+        }
+        let scrutinee = match &at.kind {
+            ExprKind::Var(x) => {
+                self.caps.mark_moved(x);
+                at
+            }
+            _ if state => at,
+            _ => self.bind_operand(at, at_ty, base.span, &mut stmts),
+        };
+        // `match base { S(__wM, __uN, …) => S { f: __uK, g: __uN, … } }`: `__wM` drops what the
+        // literal replaces where the arm ends, as a `_` over it does.
+        let mut binders = Vec::with_capacity(sd.fields.len());
+        let mut tys = taken.iter().zip(tys).peekable();
+        for p in &sd.fields {
+            let Some((_, t)) = tys.next_if(|(taken, _)| taken.name == p.name) else {
+                binders.push((self.fresh_w(), base.span));
+                continue;
+            };
+            self.next_b += 1;
+            let name = format!("__u{}", self.next_b);
+            binders.push((name.clone(), base.span));
+            given.push(FieldInit {
+                name: p.name.clone(),
+                span: base.span,
+                value: self.mk(ExprKind::Var(name), base.span, t),
+            });
+        }
+        let (body, ty) = self.struct_value(sd.name.clone(), inst, given, span);
+        let arm = MatchArm {
+            pats: vec![VariantPat {
+                variant: sd.name.clone(),
+                variant_span: base.span,
+                has_parens: true,
+                binders,
+            }],
+            body,
+            span,
+        };
+        let apart = ExprKind::Match {
+            mode: MatchMode::Value,
+            scrutinee: Box::new(scrutinee),
+            arms: vec![arm],
+        };
+        let out = self.typed(apart, span, ty);
+        self.after(stmts, out, span)
+    }
+
+    /// `loop {}` at `span`: a value of any type that is never made.
+    fn endless(&mut self, span: Span) -> (Expr, ITy) {
+        let body = self.mk_block(Vec::new(), None, span, span);
+        self.typed(ExprKind::Loop(None, body), span, ITy::Never)
+    }
+
+    /// Binds the value of `field` ahead of the literal it is in.
+    fn bind_field(&mut self, field: &mut FieldInit, stmts: &mut Vec<Stmt>) {
+        let of = field.value.span;
+        let ty = self.ity(field.value.id).clone();
+        let unit = self.mk(ExprKind::Unit, of, ITy::Unit);
+        let value = std::mem::replace(&mut field.value, unit);
+        field.value = self.bind_operand(value, ty, of, stmts);
+    }
+
+    /// Why `..base` may not take a struct `sd` that declares `drop` apart, beside the fields
+    /// `given`: outside its module, or where a field it replaces may own something, which the
+    /// pattern `S { g, .. }` would drop unseen (`matches::glue_kept`).
+    fn glue_refuses(
+        &self,
+        sd: &StructDecl,
+        given: &[FieldInit],
+        base: &ast::Expr,
+    ) -> Option<String> {
+        if !self.env.decls.has_drop_caps(&sd.name) {
+            return None;
+        }
+        let shown = self.env.scope.declared_name(&sd.name);
+        let home = self.env.scope.home_file(&sd.name)?;
+        if home != base.span.file {
+            let module = self.env.scope.module_display(home);
+            return Some(format!(
+                "`{shown}` declares `drop` in module `{module}`, which alone takes one apart, and `..` moves fields out of this one that are not `copy`: build the new value with what the module offers"
+            ));
+        }
+        let old = given
+            .iter()
+            .find(|g| !self.ity_is_copy(self.ity(g.value.id)))?;
+        Some(format!(
+            "`..` takes this `{shown}` apart, which runs no drop glue for it, and its old `{0}` would be dropped unseen: take it apart by a pattern that names each field that is not `copy` (`{0}: _{0}` drops it where the scope ends)",
+            old.name
+        ))
+    }
+
+    /// `e` as a place that is read more than once: the value it is rooted at is held in a local
+    /// first, its `let` pushed to `stmts`.
+    fn held_place(&mut self, mut e: Expr, stmts: &mut Vec<Stmt>) -> Expr {
+        if self.is_local_place(&e) {
+            return e;
+        }
+        e.kind = match e.kind {
+            ExprKind::Field(b, f) => ExprKind::Field(Box::new(self.held_place(*b, stmts)), f),
+            ExprKind::Deref(b, caps) => ExprKind::Deref(Box::new(self.held_place(*b, stmts)), caps),
+            kind => {
+                let (ty, of) = (self.ity(e.id).clone(), e.span);
+                return self.bind_operand(Expr { kind, ..e }, ty, of, stmts);
+            }
+        };
+        e
+    }
+
+    /// `e`, a place or a path of a `const`, once more.
+    fn place_again(&mut self, e: &Expr) -> Expr {
+        let kind = match &e.kind {
+            ExprKind::Field(b, f) => ExprKind::Field(Box::new(self.place_again(b)), f.clone()),
+            ExprKind::Deref(b, caps) => {
+                ExprKind::Deref(Box::new(self.place_again(b)), caps.clone())
+            }
+            kind => kind.clone(),
+        };
+        let ty = self.ity(e.id).clone();
+        self.mk(kind, e.span, ty)
     }
 
     pub(super) fn lower_new(
@@ -366,7 +842,7 @@ impl BodyLowerer<'_> {
         let (core_cap, cap_region, pending) = self.box_alloc(cap, exp_reg, span);
 
         let (lit_expr, lit_ty) = match init {
-            ast::NewInit::Struct(fields) => self.lower_struct_lit(
+            ast::NewInit::Named(fields) => self.lower_struct_lit(
                 path,
                 targs,
                 fields,
@@ -405,6 +881,11 @@ impl BodyLowerer<'_> {
             ExprKind::StructLit(sname, _, fields) => (sname, NewInit::Struct(fields)),
             ExprKind::Call { callee, args, .. } => (callee, NewInit::Variant(Some(args))),
             ExprKind::Var(v) => (v, NewInit::Variant(None)),
+            // Operands or a struct's `..base` evaluated first: the value is made, then moved in.
+            kind @ (ExprKind::Block(_) | ExprKind::Match { .. }) => {
+                let value = Expr { kind, ..lit_expr };
+                (String::new(), NewInit::Value(Box::new(value)))
+            }
             _ => return (lit_expr, ITy::Error),
         };
         let resolved_targs = self.per.targs_itys.remove(&lit_id).unwrap_or_default();
@@ -584,7 +1065,24 @@ impl BodyLowerer<'_> {
             return self.error_node(span);
         };
         let ed = (self.env.decls.enum_decl(&en_name).expect("declared")).clone();
-        let vdecl = ed.variants[v_idx].clone();
+        let vdecl = &ed.variants[v_idx];
+        if !vdecl.names.is_empty() {
+            let msg = format!(
+                "variant `{0}` names its fields, so its value is written with them: `{0} {{ {1} }}`",
+                self.env.variant_shown(vname),
+                vdecl
+                    .names
+                    .iter()
+                    .map(|n| format!("{n}: …"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            self.err(SRule::Type, span, msg);
+            for a in args {
+                let _ = self.lower_expr(a, None);
+            }
+            return self.error_node(span);
+        }
 
         let inst =
             self.instantiate_nominal(&en_name, &ed.tparams, targs, placed_region, span, expected);
@@ -684,6 +1182,44 @@ impl BodyLowerer<'_> {
     pub(super) fn drop_fn_closures(&mut self, keep: usize) {
         let dropped = (self.fn_closures.drain(keep..)).map(|p| (p.name, p.trait_core));
         self.env.decls.retract_closures(dropped);
+    }
+
+    /// Reports `|x| with H { … }` with `H` a handler: the `with` after a closure's parameters is
+    /// its row, whose names are effects, so the `with` that installs one is braced.
+    pub(super) fn installs_in_row(&mut self, row: &[ast::RowAtom], body: &ast::Expr) -> bool {
+        let ([atom], ast::ExprKind::Block(_)) = (row, &body.kind) else {
+            return false;
+        };
+        let (name, file) = (&atom.atom.name, atom.span.file);
+        let core = (self.env.scope.item_named(file, &name.name))
+            .map_or(name.name.as_str(), |e| &e.core_name);
+        if atom.name.is_some()
+            || !atom.atom.module.is_empty()
+            || !self.env.decls.has_handler(core)
+            || self.env.peek_effect_in(file, &name.name)
+        {
+            return false;
+        }
+        let msg = format!(
+            "`{}` is a handler, and the `with` after a closure's parameters is its row, which names effects: brace the body to install it, `{{ with {} {{ … }} }}`",
+            name.name, name.name
+        );
+        let start = Span {
+            hi: atom.with.lo,
+            ..atom.with
+        };
+        let end = Span {
+            lo: body.span.hi,
+            ..body.span
+        };
+        let mut e = crate::surface::SurfaceError::new(SRule::Name, name.span, msg);
+        e.fix = Some(Box::new(crate::surface::EditFix {
+            title: "brace the closure's body".to_string(),
+            applicable: true,
+            edits: vec![(start, "{ ".to_string()), (end, " }".to_string())],
+        }));
+        self.errors.push(e);
+        true
     }
 
     /// Reports a name a closure's parameter pattern binds that another of its `params` has too:
@@ -1014,6 +1550,7 @@ impl BodyLowerer<'_> {
         let loops = std::mem::take(&mut self.loops);
         let outer_ret = std::mem::replace(&mut self.ret_ty, ret_ty.clone());
         let outer_in_closure = std::mem::replace(&mut self.in_closure, true);
+        let state_hidden = std::mem::replace(&mut self.state_hidden, self.self_state);
         self.push_scope();
         let mut placeholders: HashMap<String, (String, String, ITy)> = HashMap::new();
         for (name, l) in visible {
@@ -1077,6 +1614,7 @@ impl BodyLowerer<'_> {
         self.pop_scope();
         self.ret_ty = outer_ret;
         self.in_closure = outer_in_closure;
+        self.state_hidden = state_hidden;
         self.loops = loops;
         self.clause_ctx = clause_ctx;
         self.fn_row = fn_row;
@@ -1086,13 +1624,13 @@ impl BodyLowerer<'_> {
         self.note_closure_errors(errors);
 
         let uses = closure::uses(&block, &|x| placeholders.contains_key(x), &|id| {
-            self.copied(self.ity(id))
+            let ty = self.ity(id);
+            match self.infer.shallow_resolve(ty) {
+                ITy::Borrow(Mutability::Mut, ..) => closure::Taken::Reborrowed,
+                _ if self.copied(ty) => closure::Taken::Copied,
+                _ => closure::Taken::Moved,
+            }
         });
-        for at in &uses.selfs {
-            let msg =
-                format!("a closure passed for an `{trait_name}` bound cannot name `self`; {NOTE}");
-            self.err(SRule::Type, *at, msg);
-        }
         let mut captures = Vec::new();
         for ph in &uses.order {
             let (name, core, ty) = placeholders[ph].clone();
@@ -1137,7 +1675,26 @@ impl BodyLowerer<'_> {
                 .map(|tp| tp.name.clone())
                 .collect();
         }
-        let tparams = closure::struct_tparams(&self.tparam_decls, &named);
+        // The parameters whose row the body performs: one calls their impl.
+        let performs = |p: &str| {
+            let row = self.env.rows.current().rows.get(p);
+            row.is_some_and(|r| row_caps.iter().any(|c| r.contains(&c.effect)))
+        };
+        let called: Vec<String> = TypeParam::types(&self.tparam_decls)
+            .filter(|tp| performs(&tp.name))
+            .map(|tp| tp.name.clone())
+            .collect();
+        // A bound kept names its trait's arguments: `F: Fn(T) -> U` names `T` and `U`.
+        let mut at = 0;
+        while let Some(p) = named.get(at).cloned() {
+            at += 1;
+            for tp in (self.tparam_decls.iter()).filter(|tp| tp.name == p && called.contains(&p)) {
+                for (t, _) in tp.bound.canon.iter().flat_map(|c| &c.args) {
+                    self.ity_params(&ITy::from_ty(t), &mut named, &mut open);
+                }
+            }
+        }
+        let tparams = closure::impl_tparams(&self.tparam_decls, &named, &called);
         self.next_c += 1;
         // Uppercase, as Core W parses a struct literal; no surface name holds `__`.
         let name = format!("{CLOSURE_STRUCT}{}_{}", self.item_id.0, self.next_c);

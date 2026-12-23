@@ -115,6 +115,24 @@ fn owns(cx: &mut Cx, t: TyId, seen: &mut Buf<TyId>) -> Bool with Alloc, Panic {
     }
 }
 
+// Whether destroying a value of type `t` does more than give a box back (core.md R-NeedsDrop).
+pub fn runs(cx: &mut Cx, t: TyId, seen: &mut Buf<TyId>) -> Bool with Alloc, Panic {
+    match cx.types.get(t) {
+        Ty::Param(_) => destr(cx, t, seen) != Destr::Forget,
+        Ty::Named(d, _, _) => {
+            if seen.contains(&t) { return false };
+            seen.push(t);
+            let r = cx.prog.data(d);
+            if r.drop.is_some() || r.destr == Destr::Linear { return true };
+            for &f in &held(cx, d, t) { if runs(cx, f, seen) { return true } };
+            false
+        },
+        Ty::Boxed(_, u) | Ty::Mutex(u) | Ty::Array(_, u) => runs(cx, u, seen),
+        Ty::Dyn(_, _, _, _) => false,
+        _ => owns(cx, t, seen),
+    }
+}
+
 // A closure's and a region's owner's are of what they were made with.
 fn lends(cx: &mut Cx, t: TyId, seen: &mut Buf<TyId>) -> Bool with Alloc, Panic {
     match cx.types.get(t) {

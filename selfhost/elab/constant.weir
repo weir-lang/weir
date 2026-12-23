@@ -1,0 +1,105 @@
+// Constants lent (core.md W-Const clause 7): the shared borrow of a value written out, of a frozen
+// type, is the borrow of the one copy the program keeps, so no temporary holds it.
+use std::buf::{Buf};
+use ast::{Destr, Mutability};
+use builtin::{Arith, Array, Float, Op};
+use elab::copies::{held_at};
+use elab::core::{ArithOp, Callee, Node, NodeId, Waiting};
+use elab::cx::{Cx};
+use elab::types::{Ty, TyId, U8};
+use table::{Span, rows};
+
+// Node `n` as the operand of a borrow: a constant lent shared as it is, any other value that is no
+// place in a temporary.
+pub fn operand(cx: &mut Cx, m: Mutability, n: NodeId) -> NodeId with Alloc, Panic {
+    if m == Mutability::Shared && is_static(cx, n) { n } else { cx.hoist(n) }
+}
+
+// Whether the borrow of `n` is a static's.
+fn is_static(cx: &mut Cx, n: NodeId) -> Bool with Alloc, Panic {
+    if !is_constant(cx, n) || !fits(cx, n, 1) { return false };
+    // An empty array holds nothing to write or drop, whatever its elements are.
+    if let Node::Call(c) = cx.core.get(n) {
+        if c.callee is Callee::Op(Op::Array(Array::Empty)) { return true }
+    };
+    let seen: Buf<TyId> = Buf::new();
+    is_frozen(cx, cx.ty(n), &mut seen)
+}
+
+// Whether `n` is written as a constant: a literal, a negative one, a `const` or a field of one, or
+// an array, a struct or a variant of constants. It runs no code.
+pub fn is_constant(cx: &Cx, n: NodeId) -> Bool with Panic {
+    match cx.core.get(n) {
+        Node::Unit | Node::Bool(_) | Node::Int(_, _) | Node::Float(_, _) | Node::Char(_) => true,
+        Node::Str(_) | Node::ByteStr(_) | Node::Variant(_, _) | Node::Const(_) => true,
+        Node::Field(_, _) => cx.is_const_path(n),
+        Node::Array(es) => all_constant(cx, es),
+        Node::Struct(_, _, fs) => {
+            for f in rows(&cx.core.inits, fs) { if !is_constant(cx, f.value) { return false } };
+            true
+        },
+        Node::Call(c) => {
+            let made = c.callee is Callee::Variant(_, _)
+                | Callee::Op(Op::Array(Array::Empty | Array::Repeat))
+                | Callee::Op(Op::Arith(Arith::SubProved) | Op::Float(Float::Neg));
+            made && c.caps.len == 0 && all_constant(cx, c.args)
+        },
+        // `-k`, whose form waits for its type.
+        Node::Waits(Waiting::Arith { op, a, .. }) => op is ArithOp::Neg && is_constant(cx, a),
+        _ => false,
+    }
+}
+
+fn all_constant(cx: &Cx, es: Span<NodeId>) -> Bool with Panic {
+    for &e in rows(&cx.core.lists, es) { if !is_constant(cx, e) { return false } };
+    true
+}
+
+// The most elements the repeats of one static make.
+const REPEATED: u64 = 1 << 16;
+
+// Whether constant `n`, written `times` times, is a static's: its repeats are of literal lengths,
+// make no more than `REPEATED` elements and repeat no `const`.
+fn fits(cx: &Cx, n: NodeId, times: u64) -> Bool with Panic {
+    match cx.core.get(n) {
+        Node::Const(_) | Node::Field(_, _) => times == 1,
+        Node::Array(es) => all_fit(cx, es, times),
+        Node::Struct(_, _, fs) => {
+            for f in rows(&cx.core.inits, fs) { if !fits(cx, f.value, times) { return false } };
+            true
+        },
+        Node::Call(c) if c.callee is Callee::Op(Op::Array(Array::Repeat)) => {
+            let Node::Int(k, _) = cx.core.get(cx.core.nth(c.args, 1)) else { return false };
+            let all = k.saturating_mul(times);
+            all <= REPEATED && fits(cx, cx.core.nth(c.args, 0), all.max(2))
+        },
+        Node::Call(c) => all_fit(cx, c.args, times),
+        _ => true,
+    }
+}
+
+fn all_fit(cx: &Cx, es: Span<NodeId>, times: u64) -> Bool with Panic {
+    for &e in rows(&cx.core.lists, es) { if !fits(cx, e, times) { return false } };
+    true
+}
+
+// Whether `t` is frozen (core.md W-Const clause 1) as far as it is known here: a literal still open
+// is a number, any other type not known yet is not. `seen`: the types it is asked within.
+fn is_frozen(cx: &mut Cx, t: TyId, seen: &mut Buf<TyId>) -> Bool with Alloc, Panic {
+    let t = cx.infer.resolve(&mut cx.types, t);
+    match cx.types.get(t) {
+        Ty::Unit | Ty::Int | Ty::Bool | Ty::Char | Ty::Str | Ty::Fixed(_) | Ty::Float(_) => true,
+        Ty::Var(_) => cx.infer.lit(&cx.types, t).is_some(),
+        Ty::Array(_, u) => is_frozen(cx, u, seen),
+        Ty::Borrow(Mutability::Shared, u, _) => cx.types.get(u) == Ty::Slice(U8),
+        Ty::Named(d, _, args) => {
+            if seen.contains(&t) { return true };
+            let row = cx.prog.data(d);
+            if row.destr != Destr::Forget || row.drop.is_some() { return false };
+            seen.push(t);
+            for &u in &held_at(cx, d, args) { if !is_frozen(cx, u, seen) { return false } };
+            true
+        },
+        _ => false,
+    }
+}

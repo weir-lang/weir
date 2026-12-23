@@ -327,6 +327,11 @@ impl ITy {
         plain(&self.erase_regions()).to_string()
     }
 
+    /// Whether `self` names a type parameter that `is` holds of, at any depth.
+    pub fn names_param(&self, is: &impl Fn(&str) -> bool) -> bool {
+        matches!(self, ITy::Param(p) if is(p)) || self.any_child(|c| c.names_param(is))
+    }
+
     /// Whether `f` holds of a type directly inside `self`: an argument, a pointee, a payload,
     /// a capability's effect argument, a parameter or a result.
     pub fn any_child(&self, mut f: impl FnMut(&ITy) -> bool) -> bool {

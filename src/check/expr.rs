@@ -455,7 +455,16 @@ impl<'p> Checker<'p> {
                         _ if self.passes(ctx, e, is_node) => self.err(Rule::Move, span, NODE_MOVE),
                         _ => {
                             let hint = self.take_apart_hint(ctx, e);
-                            let msg = format!("cannot move `{t}` out of a field; borrow it{hint}");
+                            let field = match &e.kind {
+                                // A tuple struct's `_0` is written `v.0`.
+                                ExprKind::Field(_, f) => {
+                                    let at = (f.strip_prefix('_'))
+                                        .filter(|n| n.starts_with(|c: char| c.is_ascii_digit()));
+                                    format!("field `{}`", at.unwrap_or(f))
+                                }
+                                _ => "a field".to_string(),
+                            };
+                            let msg = format!("cannot move `{t}` out of {field}; borrow it{hint}");
                             self.err(Rule::Move, span, msg)
                         }
                     }
@@ -477,9 +486,12 @@ impl<'p> Checker<'p> {
                 self.copy_reborrow(ctx, flow, (e, exp), &mut info);
                 info
             }
+            ExprKind::Borrow(m, x) if self.idx.is_static(x) => {
+                self.check_static_borrow(ctx, flow, (*m, x), exp, span)
+            }
             ExprKind::Borrow(m, place) => {
                 if !place.is_place() {
-                    self.err(Rule::Type, span, "only places can be borrowed");
+                    self.err(Rule::Type, span, self.unlent(place));
                 }
                 let arg = ctx.call_args.get(&e.id).copied().unwrap_or_default();
                 if !arg.out {
@@ -1297,7 +1309,7 @@ impl<'p> Checker<'p> {
         span: Span,
     ) -> ExprInfo {
         if es.is_empty() {
-            let msg = "an array literal has at least one element: write `array_repeat(x, 0)`";
+            let msg = "an array literal has at least one element: write `array_empty<T>()`";
             self.err(Rule::Type, span, msg);
             return ExprInfo::of(Ty::Error);
         }
@@ -3501,6 +3513,17 @@ impl<'p> Checker<'p> {
         self.finish_literal(ctx, flow, mark, acc, lit, targs, home, None, span)
     }
 
+    /// Why `&e` of `e`, no place, has nothing to borrow: a constant with no static says so
+    /// (W-Const clause 8).
+    fn unlent(&self, e: &Expr) -> &'static str {
+        match e.is_constant(&|n| self.idx.variant(n).is_some()) {
+            true => {
+                "only places can be borrowed, and constants: an `array_repeat` is one only of a literal length, with no `const` in its element, making at most 65536 elements; declare the array as a `const` and borrow that"
+            }
+            false => "only places can be borrowed",
+        }
+    }
+
     /// The borrow `&p` or `&mut p` of by-borrow `match` scrutinee `p`, a payload binder's or a
     /// variant view's (W-FieldLoop clause 6), owing what the borrow expression does: nothing
     /// borrows into a `Gen` node or a `shared` clause's cell (R-GenCheck clause 6, R-SharedState
@@ -3515,7 +3538,13 @@ impl<'p> Checker<'p> {
         scrutinee: &Expr,
     ) -> Scrutinee {
         if !scrutinee.is_place() {
-            self.err(Rule::Type, scrutinee.span, "only places can be borrowed");
+            let msg = match self.idx.is_static(scrutinee) {
+                true => {
+                    "`match &p` borrows a place, and a constant is none: bind its borrow first (`let r = &c; match &*r { … }`)"
+                }
+                false => "only places can be borrowed",
+            };
+            self.err(Rule::Type, scrutinee.span, msg);
         }
         self.init_read(ctx, flow, scrutinee, scrutinee.span);
         self.no_node_borrow(ctx, scrutinee, scrutinee.span);
@@ -3845,17 +3874,25 @@ impl<'p> Checker<'p> {
             return Vec::new();
         }
         let mut out = Vec::new();
-        let dropped = (p.binders.iter().zip(&v.fields)).filter(|((b, _), _)| b == "_");
-        for ((_, bspan), (ft, _)) in dropped {
+        let dropped =
+            (p.binders.iter().zip(&v.fields).enumerate()).filter(|(_, ((b, _), _))| b == "_");
+        for (i, ((_, bspan), (ft, _))) in dropped {
             let ft = subst(ft);
             if self.is_linear(&ft) {
                 self.err(
                     Rule::Linear,
                     *bspan,
-                    format!(
-                        "wildcard `_` drops linear {part} of type `{ft}` in `{}`",
-                        v.name
-                    ),
+                    // Written `_`, left to a `..`, or replaced beside a surface `..base`.
+                    match v.names.get(i) {
+                        Some(f) => format!(
+                            "linear {part} `{f}` of type `{ft}` in `{}` is dropped here",
+                            v.name
+                        ),
+                        None => format!(
+                            "linear {part} of type `{ft}` in `{}` is dropped here",
+                            v.name
+                        ),
+                    },
                 );
             } else if self.must_destroy(&ft) {
                 let instead = match strukt {
@@ -3891,6 +3928,7 @@ impl<'p> Checker<'p> {
                 name: s.name.clone(),
                 shown: s.shown.clone(),
                 fields,
+                names: s.fields.iter().map(|f| f.name.clone()).collect(),
                 span,
             }],
             span,

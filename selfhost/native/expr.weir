@@ -22,7 +22,7 @@ use native::drop::{release_held, discarded, emptied, destroy_local, new_box};
 use native::builtin::{builtin, trace};
 use native::reflect::{field_type, field_loop, view, build, binder_field, binder_text, binder_index, type_text};
 use native::reflect::{binder_variant};
-use native::constant::{constant, float};
+use native::constant::{constant, float, storage, written};
 
 pub enum To: forget copy {
     // In a register; in a fresh slot, by its address, when it is `Memory`.
@@ -205,7 +205,7 @@ fn bind_let(cx: &mut Cx, idx: &Index, v: VarId, t: Option<TyId>, e: Option<ExprI
         // A name for a closure, or another for a callback.
         let cell = Val::Slot(slot(8, 8));
         put(Do::Store(Rep::Ptr, load(Rep::Ptr, l.at, 8), cell, 8));
-        cx.bind(v, Local { ty: l.ty, at: cell, closure: l.closure });
+        cx.bind(v, Local { at: cell, ..l });
         return
     };
     // Another name for a callback, whose environment does not change.
@@ -342,7 +342,8 @@ pub fn expr(cx: &mut Cx, idx: &Index, e: ExprId, want: Option<TyId>, to: To) -> 
         Expr::New(c, v) => new_box(cx, idx, c, v, want, to),
         Expr::Array(es) => array(cx, idx, es, want, to),
         Expr::Borrow(a, p) => {
-            let p = place(cx, idx, p);
+            let of = if let Some(w) = want { cx.types.pointee(w) } else { None };
+            let p = written(cx, idx, p, of) ?? place(cx, idx, p);
             borrow(cx, idx, a, p, to)
         },
         Expr::Assign(p, v) => assign(cx, idx, p, v, to),
@@ -420,7 +421,7 @@ pub fn expr(cx: &mut Cx, idx: &Index, e: ExprId, want: Option<TyId>, to: To) -> 
 }
 
 // The type an unsuffixed integer literal takes where `want` is expected.
-fn literal_ty(cx: &Cx, want: Option<TyId>) -> TyId with Panic {
+pub fn literal_ty(cx: &Cx, want: Option<TyId>) -> TyId with Panic {
     match want {
         Some(t) => match cx.types.get(t) {
             Ty::Fixed(_) => t,
@@ -449,6 +450,7 @@ fn place_in(cx: &mut Cx, idx: &Index, e: ExprId, read: Bool) -> Out with
             Out { ty: l.ty, val: l.at }
         },
         Expr::State(i) => state(cx, idx, i),
+        Expr::Const(c) => storage(cx, idx, c),
         Expr::Deref(b) => {
             // Read, not moved: the box or borrow stays where it is.
             let p = if is_place(idx, b) {

@@ -30,6 +30,18 @@ pub fn tuple_field_index(name: &str) -> Option<&str> {
     (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(digits)
 }
 
+/// Whether `name` is a type word of Core W's alone: the surface writes `[T]` and `[u8]`, so a
+/// program may give the name to an item of its own, which Core W text renames; a type parameter
+/// or an associated type keeps its name there, so it is refused both (`decl_name`).
+pub(in crate::surface) fn core_type_word(name: &str) -> bool {
+    matches!(name, "Slice" | "Bytes")
+}
+
+/// Whether `name` is a type name built into the grammar, which no item may take.
+fn type_word(name: &str) -> bool {
+    TYPE_KEYWORDS.contains(&name) && !core_type_word(name)
+}
+
 /// The expression that `word` starts, wherever one may stand, as its reader would write it
 /// (`Parser::primary`); `None` for a word some position still reads as a name.
 fn expr_form(word: &str) -> Option<&'static str> {
@@ -396,7 +408,7 @@ impl<'s> Parser<'s> {
     }
 
     /// Whether a declaration (an item, or a member of an `impl` or trait) starts here: what no
-    /// statement or expression starts with, where recovery resynchronises.
+    /// statement or expression but a block's `const` starts with, where recovery resynchronises.
     fn at_decl_start(&self) -> bool {
         let (word, next) = if self.is_kw("pub") {
             (self.word_at(1), 2)
@@ -689,7 +701,11 @@ impl<'s> Parser<'s> {
         let reason = if name == "Self" {
             "a built-in type name"
         } else if let Some(reason) =
-            (reserved_decl_name(name, what == "handler")).filter(|_| what != "variant")
+            (reserved_decl_name(name, what == "handler")).filter(|_| match what {
+                "variant" => false,
+                "type parameter" | "associated type" => true,
+                _ => !core_type_word(name),
+            })
         {
             reason
         } else {

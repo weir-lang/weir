@@ -139,6 +139,17 @@ fn block(stmts: Vec<ast::Stmt>, tail: Option<ast::Expr>) -> ast::Block {
     }
 }
 
+/// The braces `{ name: value }` of a literal.
+fn field_init(name: &str, value: ast::Expr) -> ast::FieldInits {
+    ast::FieldInits {
+        fields: vec![ast::FieldInit {
+            name: id(name),
+            value,
+        }],
+        base: None,
+    }
+}
+
 fn let_(name: &str, t: Option<ast::Ty>, init: ast::Expr) -> ast::Stmt {
     ast::Stmt::Let {
         name: id(name),
@@ -351,10 +362,7 @@ fn reference_elaboration_1() {
                         expr(ast::ExprKind::StructLit {
                             path: vec![id("File")],
                             targs: None,
-                            fields: vec![ast::FieldInit {
-                                name: id("fd"),
-                                value: int(1),
-                            }],
+                            init: field_init("fd", int(1)),
                         }),
                     ),
                     let_(
@@ -414,13 +422,13 @@ fn reference_elaboration_2() {
             variants: vec![
                 ast::Variant {
                     name: id("BadDigit"),
-                    fields: vec![u8_ty.clone()],
+                    payload: ast::Payload::Positional(vec![u8_ty.clone()]),
                     converts: false,
                     span: sp(1, 2),
                 },
                 ast::Variant {
                     name: id("Overflow"),
-                    fields: Vec::new(),
+                    payload: ast::Payload::Positional(Vec::new()),
                     converts: false,
                     span: sp(1, 2),
                 },
@@ -555,10 +563,7 @@ fn reference_elaboration_2() {
                 Some(expr(ast::ExprKind::StructLit {
                     path: vec![id("Ast")],
                     targs: None,
-                    fields: vec![ast::FieldInit {
-                        name: id("val"),
-                        value: var("n"),
-                    }],
+                    init: field_init("val", var("n")),
                 })),
             ),
         }),
@@ -667,10 +672,7 @@ fn capability_resolution_and_regions() {
                                         expr(ast::ExprKind::StructLit {
                                             path: vec![id("Link")],
                                             targs: None,
-                                            fields: vec![ast::FieldInit {
-                                                name: id("data"),
-                                                value: var("r"),
-                                            }],
+                                            init: field_init("data", var("r")),
                                         }),
                                     ),
                                 ],
@@ -678,20 +680,20 @@ fn capability_resolution_and_regions() {
                                     cap: None,
                                     path: vec![id("Link")],
                                     targs: None,
-                                    init: ast::NewInit::Struct(vec![ast::FieldInit {
-                                        name: id("data"),
-                                        value: expr(ast::ExprKind::Field(
+                                    init: ast::NewInit::Named(field_init(
+                                        "data",
+                                        expr(ast::ExprKind::Field(
                                             Box::new(var("lnk")),
                                             id("data"),
                                         )),
-                                    }]),
+                                    )),
                                 })),
                             ),
                         }),
                     ),
                     ast::Stmt::Expr(expr(ast::ExprKind::Destroy {
                         caps: None,
-                        var: id("b"),
+                        place: Box::new(expr(ast::ExprKind::Name(id("b")))),
                     })),
                 ],
                 Some(int(0)),
@@ -2039,6 +2041,72 @@ fn a_form_takes_what_it_calls_with_no_name_written() {
         let kept = (prog.items()).any(|i| i.name() == Some(item));
         assert!(kept, "{src}: `{item}` is not kept");
     }
+}
+
+/// A pattern naming a `const` takes what the literal's does, for every type a pattern compares
+/// and every way one names a `const`, in a program that writes nothing else reaching std: a
+/// `Str`'s and a `&[u8]`'s test is `std::cmp`'s `==`.
+#[test]
+fn a_constant_pattern_takes_what_its_literal_does() {
+    let mut types = vec![
+        ("Int", "7", "-1"),
+        ("char", "'a'", "'b'"),
+        ("Bool", "true", "false"),
+        ("Str", "\"a\"", "\"b\""),
+        ("&[u8]", "b\"a\"", "b\"b\""),
+    ];
+    let ints = [
+        "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize",
+    ];
+    types.extend(ints.map(|t| (t, "7", "1")));
+    let forms = [
+        "fn f(x: T) -> Int { match x { C => 1, _ => 0 } }",
+        "fn f(x: T) -> Int { match x { C | D => 1, _ => 0 } }",
+        "fn f(x: T) -> Int { match x { y @ C => 1, _ => 0 } }",
+        "fn f(x: T) -> Int { match &x { C => 1, _ => 0 } }",
+        "fn f(x: T) -> Int { if x is C { 1 } else { 0 } }",
+        "fn f(x: T) -> Int { let C = x else { return 0 }; 1 }",
+        "fn f(x: T) -> Int { if let C = x { 1 } else { 0 } }",
+        "fn f(x: T) -> Int { while let C = x { return 1 } 0 }",
+        "fn f(x: T) -> Int { match Some(x) { Some(C) => 1, _ => 0 } }",
+        "fn f(x: T) -> Int { let o = Some(x); match &o { Some(C) => 1, _ => 0 } }",
+        "fn f(x: T) -> Int { let p = Pr { a: x, n: 1 }; match p { Pr { a: C, n } => n, _ => 0 } }",
+        "fn f(x: T) -> Int { let a = [x, x]; match &a { [C, _] => 1, _ => 0 } }",
+        "fn f(x: T) -> Int { match x { b::E => 1, _ => 0 } }",
+        "fn f(x: T) -> Int { match x { S::G => 1, _ => 0 } }",
+        "fn f(x: T) -> Int { const L: T = V; match x { L => 1, _ => 0 } }",
+    ];
+    for (ty, v, w) in types {
+        for form in forms {
+            let src = format!(
+                "use b;\nconst C: T = V;\nconst D: T = W;\nstruct Pr: copy {{ a: T, n: Int }}\n\
+                 struct S {{}}\nimpl S {{ const G: T = V; }}\n{form}\n\
+                 fn main() -> Int {{ f(V) }}\n"
+            );
+            let put = |s: &str| {
+                s.replace(": T", &format!(": {ty}"))
+                    .replace("V;", &format!("{v};"))
+                    .replace("W;", &format!("{w};"))
+                    .replace("f(V)", &format!("f({v})"))
+            };
+            let (src, module) = (put(&src), put("pub const E: T = V;\n"));
+            let loader = MapLoader::new(&[("b.weir", &module)]);
+            let an = crate::Analysis::new_surface("main.weir", &src, &loader);
+            if let Err(e) = an.program() {
+                panic!("{src}{e:?}");
+            }
+        }
+    }
+}
+
+/// A block's `const` has an item name no module's item has: `N` in a function beside module
+/// `b0`'s `N`, whose name is `N__b0`.
+#[test]
+fn a_block_const_is_named_apart_from_every_modules_items() {
+    let loader = MapLoader::new(&[("b0.weir", "pub const N: Int = 1;\n")]);
+    let src = "use b0;\nfn main() -> Int {\n    const N: Int = 2;\n    N +% b0::N\n}\n";
+    let an = crate::Analysis::new_surface("main.weir", src, &loader);
+    an.program().expect("elaborated");
 }
 
 /// A form Core W makes itself writes no sugar key (`lazy::trigger`), and the program

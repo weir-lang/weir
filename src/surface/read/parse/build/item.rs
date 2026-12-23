@@ -255,6 +255,11 @@ impl<'s> Builder<'s> {
                 from: LiftedFrom::Check,
             }
         });
+        self.const_item(n, name, lifted)
+    }
+
+    /// The `const` node `n` declares, named `name`.
+    pub(super) fn const_item(&self, n: &Node, name: Ident, lifted: Option<Lifted>) -> Const {
         let ty = Some(self.ty(n.child_node(SyntaxKind::Ty).unwrap()));
         let init_node = (n.child_nodes())
             .find(|c| !matches!(c.kind, SyntaxKind::Ty | SyntaxKind::ItemAttr))
@@ -298,7 +303,6 @@ impl<'s> Builder<'s> {
         let name = self.first_ident(n);
         let tparams = self.tparams_in(n);
         let attrs = self.attrs_in(n);
-        let mut seen = std::collections::HashSet::new();
         // `struct N(pub A, B);`: the fields `_0`, `_1`, … (surface.md §3), each named where its
         // type starts, so a field's uses reach its declaration.
         let positional = (n.child_nodes_of(SyntaxKind::TupleField).enumerate()).map(|(i, f)| {
@@ -317,25 +321,10 @@ impl<'s> Builder<'s> {
                 span: f.span(self.file),
             }
         });
-        let named = n.child_nodes_of(SyntaxKind::Param).map(|p| {
-            let mut f = self.param(p);
-            // Only defaults need a unique lifted name. Core W diagnoses duplicate fields.
-            let default = p.child_nodes().find(|c| c.kind != SyntaxKind::Ty);
-            if let Some(e) = default.filter(|_| seen.insert(f.name.name.clone())) {
-                let ty = p.child_node(SyntaxKind::Ty);
-                match ty.and_then(|t| self.names_tparam(t, &tparams)) {
-                    Some(tp) => self.refuse_default(&name, &f, &tp),
-                    None => {
-                        let e = self.expr(e);
-                        let default = self.field_default(&name, &f.name, f.ty.clone(), e);
-                        f.default = Some(default);
-                    }
-                }
-            }
-            f
-        });
         // A struct's fields are all positional or all named (`parse::struct_decl`).
-        let fields: Vec<Param> = positional.chain(named).collect();
+        let fields: Vec<Param> = positional
+            .chain(self.named_fields(n, &name.name, (&name.name, &tparams)))
+            .collect();
         let drop = n.child_node(SyntaxKind::DropGlue).map(|d| DropGlue {
             within: self.within_in(d),
             row: self.row_in(d),
@@ -367,6 +356,31 @@ impl<'s> Builder<'s> {
         }
     }
 
+    /// The braced fields under `n`, a struct or a variant, with their defaults, each lifted to a
+    /// `const` of `owner`; `of` is the type declared, by name, with its type parameters.
+    fn named_fields(&self, n: &Node, owner: &str, of: (&str, &[TParam])) -> Vec<Param> {
+        let (ty_name, tparams) = of;
+        let mut seen = std::collections::HashSet::new();
+        n.child_nodes_of(SyntaxKind::Param)
+            .map(|p| {
+                let mut f = self.param(p);
+                // Only defaults need a unique lifted name. Core W diagnoses duplicate fields.
+                let default = p.child_nodes().find(|c| c.kind != SyntaxKind::Ty);
+                if let Some(e) = default.filter(|_| seen.insert(f.name.name.clone())) {
+                    let ty = p.child_node(SyntaxKind::Ty);
+                    match ty.and_then(|t| self.names_tparam(t, tparams)) {
+                        Some(tp) => self.refuse_default(ty_name, &f, &tp),
+                        None => {
+                            let e = self.expr(e);
+                            f.default = Some(self.field_default(owner, &f.name, f.ty.clone(), e));
+                        }
+                    }
+                }
+                f
+            })
+            .collect()
+    }
+
     /// The first of `tparams` type `ty` names, by an identifier no `::` qualifies.
     fn names_tparam(&self, ty: &Node, tparams: &[TParam]) -> Option<String> {
         let mut prev: Option<&Token> = None;
@@ -385,10 +399,10 @@ impl<'s> Builder<'s> {
         found
     }
 
-    /// `S-Type` at field `f` of struct `s`, whose type names its type parameter `tp` and which
-    /// writes a default: a default is a `const`, one value of one type (surface.md §3).
-    fn refuse_default(&self, s: &Ident, f: &Param, tp: &str) {
-        let (sn, fname) = (&s.name, &f.name.name);
+    /// `S-Type` at field `f` of the struct or enum `sn`, whose type names its type parameter `tp`
+    /// and which writes a default: a default is a `const`, one value of one type (surface.md §3).
+    fn refuse_default(&self, sn: &str, f: &Param, tp: &str) {
+        let fname = &f.name.name;
         let msg = format!(
             "field `{fname}`'s type names `{sn}`'s type parameter `{tp}`, so it takes no default: \
              a default is a `const`, one value for every `{sn}`"
@@ -403,14 +417,21 @@ impl<'s> Builder<'s> {
         let attrs = self.attrs_in(n);
         let variants = n
             .child_nodes_of(SyntaxKind::Variant)
-            .map(|v| Variant {
-                name: self.first_ident(v),
-                fields: v
-                    .child_nodes_of(SyntaxKind::Ty)
-                    .map(|t| self.ty(t))
-                    .collect(),
-                converts: self.has_kw(v, "from"),
-                span: v.span(self.file),
+            .map(|v| {
+                let vname = self.first_ident(v);
+                let payload = if v.child_node(SyntaxKind::Param).is_some() {
+                    let owner = format!("{}__0{}", name.name, vname.name);
+                    Payload::Named(self.named_fields(v, &owner, (&name.name, &tparams)))
+                } else {
+                    let tys = v.child_nodes_of(SyntaxKind::Ty);
+                    Payload::Positional(tys.map(|t| self.ty(t)).collect())
+                };
+                Variant {
+                    name: vname,
+                    payload,
+                    converts: self.has_kw(v, "from"),
+                    span: v.span(self.file),
+                }
             })
             .collect();
         Enum {

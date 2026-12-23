@@ -6,6 +6,7 @@
 //! Pure: the tree names occurrences by their path from the scrutinee and decides what each
 //! test binds; `expr.rs` emits it.
 
+pub(super) mod constant;
 mod coverage;
 mod resolve;
 

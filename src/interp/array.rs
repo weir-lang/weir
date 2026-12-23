@@ -126,12 +126,14 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     pub(super) fn array_op(
         &mut self,
         op: ArrayOp,
+        targs: &[(Ty, Span)],
         caps: Vec<Id>,
         mut vals: Vec<Value<'p>>,
         env: Env<'p>,
     ) -> R<Mode<'p>> {
         let name = op.name();
         match op {
+            ArrayOp::Empty => Ok(Mode::Ret(self.empty_array(targs, &env)?)),
             // `n` copies of the `copy` value `x`; with none, `x` is dropped.
             ArrayOp::Repeat => {
                 let (Some(n), Some(x)) = (vals.pop(), vals.pop()) else {
@@ -208,6 +210,13 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 let raw = self.array_view_alloc(o);
                 // A store through the view writes the array where it is held (`stamp_write`).
                 let (home, zone) = self.resolve_in(q, self.through(Zone::OPEN, acc))?;
+                // Native code keeps a static in read-only memory.
+                if let Root::Cell(c) = home.root
+                    && self.is_static(c)
+                    && !self.raw[raw].read_only
+                {
+                    self.raw[raw].read_only = true;
+                }
                 let via = home.via;
                 self.set_home(o, home);
                 let mut place = Place::at(Root::RawSlice(raw, 0, n));
@@ -293,6 +302,77 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         self.held_access(s, Acc::Write)?;
         self.touch(&old)?;
         Ok(old)
+    }
+
+    /// `array_empty<T>()`: the array of no element, laid out as `T`s are.
+    fn empty_array(&mut self, targs: &[(Ty, Span)], env: &Env<'p>) -> R<Value<'p>> {
+        let Some((t, _)) = targs.first() else {
+            return ill("`array_empty` takes its element type");
+        };
+        let t = subst_ty_env(t, env);
+        self.array_obj(Vec::new(), (self.ty_layout(&t), Store::of(&t)))
+    }
+
+    /// The place `&x` of a constant `x` (`Index::is_static`) borrows: the one cell that holds
+    /// it, or the part of a `const`'s a field path names, made at its first use, which no scope
+    /// ends and nothing may write (W-Const clause 7; `M::stamp_write` reports a write). As native
+    /// code's read-only global, what it holds is no thread's.
+    pub(super) fn static_place(&mut self, x: &'p Expr, env: &Env<'p>) -> R<Place<'p>> {
+        if let ExprKind::Field(b, f) = &x.kind {
+            return Ok(self.static_place(b, env)?.with(PathStep::Field(f)));
+        }
+        let empty = match &x.kind {
+            ExprKind::Call { targs, .. } if x.is_empty_array() => Some(&targs[..]),
+            _ => None,
+        };
+        let key = match (&x.kind, empty) {
+            (ExprKind::Const(c, _), _) => Static::Const(c),
+            (_, Some([(t, _), ..])) => {
+                let t = subst_ty_env(t, env);
+                Static::Empty(self.ty_layout(&t), Store::of(&t))
+            }
+            _ => Static::Written(x.id),
+        };
+        let c = match self.static_cells.get(&key) {
+            Some(&c) => c,
+            None => {
+                let v = match empty {
+                    Some(targs) => self.empty_array(targs, env)?,
+                    None => {
+                        let Some(v) = self.idx.constant(x) else {
+                            return ill("a borrow of a constant without a value");
+                        };
+                        if !self.idx.is_frozen(&v.ty) {
+                            return ill("a borrow of a constant whose type is not frozen");
+                        }
+                        self.thaw(&v.ty, &v.value)?
+                    }
+                };
+                self.unthreaded(&v);
+                let c = self.new_cell(STATIC_CELL, v);
+                self.static_cells.insert(key, c);
+                c
+            }
+        };
+        Ok(Place::at(Root::Cell(c)))
+    }
+
+    /// Makes what frozen value `v` holds no thread's: an `affine` struct's `const` is each use's
+    /// own where it is copied, but one static serves every thread, read-only.
+    fn unthreaded(&mut self, v: &Value<'p>) {
+        if let Value::Obj(o) = *v {
+            self.objs[o].thread = None;
+            for i in 0..self.objs[o].fields.len() {
+                if let Some(f) = self.objs[o].fields[i].clone() {
+                    self.unthreaded(&f);
+                }
+            }
+        }
+    }
+
+    /// Whether cell `c` holds a static: its name's address, which no other cell's has.
+    pub(super) fn is_static(&self, c: Id) -> bool {
+        std::ptr::eq(self.cells[c].name, STATIC_CELL)
     }
 
     /// The raw allocation that is array `o`'s view, made at its first `array_view`: its slots
