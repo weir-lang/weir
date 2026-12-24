@@ -467,10 +467,17 @@ impl Checker<'_> {
             closure,
         };
         if excl && !reserved {
-            // A loop's earlier binder loans of this `match` are this loan's, as its node is.
+            // A loop's last pass took this loan too, the same node: what still holds that one
+            // holds an ended loan, unless this take goes through it, or is the value a store
+            // puts where alone the last one is held (`t.m = &mut z`). The instance's own of
+            // `bytes_storage`'s operand is taken again by the operand (`lend_to_region`).
             let mut keep = ctx.gone_through(&lp.through);
-            keep.insert(l);
-            keep.extend(ctx.binder_loans(e.id));
+            keep.extend(ctx.nodes.loans[&l].lent.map(|_| l));
+            if let Some((_, held)) = self.replacing.as_ref().filter(|(at, _)| *at == e.id)
+                && flow.origins.holders_of(l).all(|h| held.contains(&h))
+            {
+                keep.insert(l);
+            }
             let end = || match (&site, recv) {
                 (LoanSite::Copy(..), _) => LoanEnd::Use(print::expr(e)),
                 (_, Some(r)) => LoanEnd::Receiver {
@@ -905,8 +912,8 @@ impl Checker<'_> {
         };
         (ctx.nodes.loans.get_mut(&l).expect("a loan just taken")).lend_instead(&lp);
         if !reserved {
-            let mut keep = ctx.gone_through(&lp.through);
-            keep.insert(l);
+            // As in `place_loan`: the last pass's loan of this copy ends.
+            let keep = ctx.gone_through(&lp.through);
             let end = || LoanEnd::Use(print::expr(e));
             self.end_loans_as(ctx, flow, &lp, &keep, (end, e.span));
         }
@@ -1110,7 +1117,13 @@ impl Checker<'_> {
         span: Span,
     ) -> Option<usize> {
         let live = |x: &usize| ctx.locals[*x].kind == LocalKind::Loan;
-        let via: BTreeSet<usize> = flow.origins(e).iter().copied().filter(live).collect();
+        // The argument's own loans too: what it lends is read off its place (`&o.w`, `o` a
+        // borrow), which holds only those it was taken through.
+        let of = ctx.nodes.elements.get(&e).map(|r| &r.of);
+        let via: BTreeSet<usize> = (flow.origins(e).iter().chain(of.into_iter().flatten()))
+            .copied()
+            .filter(live)
+            .collect();
         // Without a loan to refine, only storage this code may write through an `&mut`
         // parameter needs one: a range of a shared parameter's referent lives as its node.
         let written = |pf: &ParamFoot| !pf.referents.is_disjoint(flow.origins(e));
@@ -1388,32 +1401,110 @@ impl Checker<'_> {
         // elements lie below the storage's fields, so a path into those misses them, but not
         // one into the element storage they hold. Elements held inline (an array field's,
         // `array_view(&h.arr)`) lie at the path of the loan the range refines, or that a range
-        // it is a range of refines, which a write into that path meets.
+        // it is a range of refines, and below it at the fields the range names (`&{h.arr[i]}`,
+        // `ElementRange::within`), which a write into that path meets; a call that chose the
+        // path (`fn all(&self) -> &[T]`, `result_loan`) may have lent any field's. A reborrow's
+        // place no path names (`&mut *s`, `target_of`) is that of the loans it goes through.
+        let reborrow = |v: usize, loan: &Loan| {
+            loan.path[..] == [Step::Any]
+                && !loan.via.is_empty()
+                && (ctx.nodes.loan_sites.iter())
+                    .any(|(at, &l)| l == v && matches!(at, LoanAt::Borrow(_)))
+        };
         let whole_or_elements = |p: &[Step]| known(p).is_empty() || known(p).contains(&Step::Elems);
-        let refined_at = |p: &[Step]| {
-            let mut work: Vec<usize> = loan.via.iter().copied().collect();
+        // The fields the ranges `els` lie at, where they agree.
+        let within = |els: &BTreeSet<usize>| -> Rc<[Step]> {
+            let mut at = (els.iter()).filter_map(|e| Some(&ctx.nodes.elements.get(e)?.within));
+            match at.next() {
+                Some(w) if at.all(|x| x == w) => w.clone(),
+                _ => [].into(),
+            }
+        };
+        // Whether the elements `els`, whose range refines the loans `via`, lie at path `p` of the
+        // storage `base`, where a loan it refines says where. One of that storage whole says
+        // anywhere (below the fields the range names): a value holding several borrows
+        // (`pick(&a, &b)`) keeps each as it was taken, though the call chose a path in one, but
+        // for a buffer, whose elements lie in no field of it.
+        // An `&mut` another of them is taken through (`&mut c` under `&r.t`) says nothing; an
+        // `&` may be one the call chose from too (`pick(r, &r.n)`), and the place under it
+        // stays frozen for as long.
+        let lent_from = |via: &BTreeSet<usize>| -> Vec<usize> {
+            let loan = |l: &usize| ctx.nodes.loans.get(l);
+            let through = |l: &usize| via.iter().filter_map(loan).any(|o| o.via.contains(l));
+            (via.iter().copied())
+                .filter(|l| !(loan(l).is_some_and(|x| x.excl) && through(l)))
+                .collect()
+        };
+        type Lent<'a> = (&'a BTreeSet<usize>, &'a BTreeSet<usize>);
+        let refined_at = |(els, via): Lent<'_>, base: &BTreeSet<usize>, p: &[Step]| {
+            let below =
+                |at: Rc<[Step]>, via| lent_from(via).into_iter().map(move |l| (l, at.clone()));
+            let mut work: Vec<(usize, Rc<[Step]>)> = below(within(els), via).collect();
             let mut seen = BTreeSet::new();
-            while let Some(v) = work.pop() {
-                let Some(v) = ctx.nodes.loans.get(&v).filter(|_| seen.insert(v)) else {
+            let mut said = None;
+            while let Some((v, at)) = work.pop() {
+                let fresh = |_: &&Loan| seen.insert((v, at.clone()));
+                let Some(l) = ctx.nodes.loans.get(&v).filter(fresh) else {
                     continue;
                 };
-                if elementwise(&v.base) {
-                    work.extend(v.via.iter().copied());
-                } else if !known(&v.path).is_empty()
-                    && v.base.intersection(&lp.base).any(|x| storage(&x))
-                    && paths_meet(&v.path, p)
-                {
-                    return true;
+                if elementwise(&l.base) || reborrow(v, l) {
+                    work.extend(below(within(&l.base), &l.via));
+                    continue;
                 }
+                let mut of = l.base.intersection(base).filter(storage).peekable();
+                if of.peek().is_none() {
+                    continue;
+                }
+                let buffers = l.path.is_empty()
+                    && at.is_empty()
+                    && of.all(|&x| self.is_buffer(ctx.locals[x].ty()));
+                let meets = match at.is_empty() || known(&l.path).len() < l.path.len() {
+                    true => paths_meet(&l.path, p),
+                    false => paths_meet(&[&l.path[..], &at].concat(), p),
+                };
+                if !buffers && meets {
+                    return Some(true);
+                }
+                said = Some(false);
             }
-            false
+            // Storage no loan lends (`et(w, 0)`, `w` a parameter): the range names its fields.
+            said.or_else(|| {
+                let mut at = (els.iter())
+                    .filter_map(|e| ctx.nodes.elements.get(e))
+                    .filter(|r| !r.within.is_empty() && !r.of.is_disjoint(base))
+                    .peekable();
+                at.peek()?;
+                Some(at.any(|r| paths_meet(&r.within, p)))
+            })
         };
         match (elementwise(&loan.base), elementwise(&lp.base)) {
             (true, true) => range_paths_meet(&loan.path, &lp.path),
-            (true, false) => whole_or_elements(&lp.path) || refined_at(&lp.path),
-            (false, true) => whole_or_elements(&loan.path),
+            (true, false) => {
+                whole_or_elements(&lp.path)
+                    || refined_at((&loan.base, &loan.via), &lp.base, &lp.path) == Some(true)
+            }
+            // A borrow of a field freezes the elements the field holds too (`&c.b`, `c.b[0] = 9`).
+            (false, true) => {
+                whole_or_elements(&loan.path)
+                    || refined_at((&lp.base, &lp.through), &loan.base, &loan.path).unwrap_or(true)
+            }
             (false, false) => paths_meet(&loan.path, &lp.path),
         }
+    }
+
+    /// Whether the elements lent out of storage of type `t`, or out of what a borrow `t` points
+    /// to, lie behind a raw pointer it holds itself, as a `Buf`'s do: in no field of it, each
+    /// other being a plain value.
+    fn is_buffer(&self, mut t: &Ty) -> bool {
+        while let Ty::Borrow(_, i, _) = t {
+            t = i;
+        }
+        let Ty::Named(n, ..) = t else { return false };
+        self.idx.struct_decl(n).is_some_and(|s| {
+            let ptr = |t: &Ty| matches!(t, Ty::Ptr(..));
+            s.fields.iter().any(|f| ptr(&f.ty))
+                && (s.fields.iter()).all(|f| ptr(&f.ty) || matches!(f.ty, plain_ty!()))
+        })
     }
 
     /// Whether place `p` lies past a handle (`Ref`, `Rc`, `Gen`) on its way from its root:
@@ -1591,14 +1682,19 @@ impl Checker<'_> {
 }
 
 /// An R-Loan diagnostic `report_ended_loan` made (`Checker::loan_reports`): its index in
-/// `diags`, the loan it reports ended (none for a literal's exit report, `EndedAtExit`), and
-/// that loan's place.
+/// `diags`, what it notes of a later use of the loan it reports ended (none for a literal's
+/// exit report, `EndedAtExit`), and that loan's place, its storage by name and declaration
+/// (`Ctx::declared`): a closure's code numbers its locals apart from the code around it.
 pub(super) struct LoanReport {
     pub(super) diag: usize,
-    loan: Option<usize>,
-    base: BTreeSet<usize>,
+    later: Option<String>,
+    base: BTreeSet<Declared>,
     path: Vec<Step>,
 }
+
+/// A local by its label (`*self` is not `self`) and where it is declared, the same in every
+/// context that has it.
+type Declared = (String, Option<Span>);
 
 impl Ctx {
     /// The loans whose node the pass that ran loop body `b` made, past the loop's first `n0`
@@ -1746,18 +1842,6 @@ impl Ctx {
                 u.reserved = false;
             }
         }
-    }
-
-    /// The loans the payload binders of the by-borrow `match` whose scrutinee is `e` take.
-    fn binder_loans(&self, e: ExprId) -> Vec<usize> {
-        let at = |n| LoanAt::Binder {
-            expr: e,
-            arm: n,
-            binder: n,
-        };
-        (self.nodes.loan_sites.range(at(0)..=at(usize::MAX)))
-            .map(|(_, &l)| l)
-            .collect()
     }
 
     /// The loans a result holding own loans `own` refines (`result_loan`): the one no other of

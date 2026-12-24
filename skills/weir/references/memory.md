@@ -176,12 +176,8 @@ handler Quota(mut left: Int) for Alloc in up -> Bool with up: Alloc {
         self.left = left - 1;
         up.alloc(layout)
     }
-    fn free(m) {
-        up.free(m)
-    }
-    fn resize(m, layout) {
-        up.resize(m, layout)
-    }
+    // `free` and `resize`, as `up` answers them.
+    ..up
 }
 
 fn main() with Alloc, Panic, Stdout {
@@ -217,5 +213,5 @@ fn a_refused_name_is_not_added() with Alloc, Panic {
 - Write a tree with `Box` and `Buf`, as above. `Ref<Node>` and `alloc_ref(scratch, Node { … })`, for nodes with several parents, put a region in every signature, and an `&Arena` beside `&mut self` is refused (R-Loan, R-Home).
 - A clone (`x.clone()`, `resize`) of a type parameter uses the plain `Alloc`, so a container in a named region takes a closure that makes the value, or does not clone.
 - Dropping a value that owns memory needs `Free` in the row; `Alloc` includes it. A method that drops a `T` has it too, and `T: drops {Free}`; one that also allocates has `Alloc` and `T: drops {Alloc}`. A bound may name only what the row holds.
-- A handler of `Alloc` writes all three of `alloc`, `free` and `resize`. To count, write through `mut live: &mut Int` and add `Panic` to its row: `for Alloc in up with up: Alloc, Panic`.
+- A handler of `Alloc` answers `alloc`, `free` and `resize`, by a clause each or by `..up` for the rest. To count, write through `mut live: &mut Int` and add `Panic` to its row: `for Alloc in up with up: Alloc, Panic`.
 - Code that must not touch the heap is `fn mix(…) within realtime`; `std::alloc::FixedBuffer(&mut bytes, 0)` serves it from an array.

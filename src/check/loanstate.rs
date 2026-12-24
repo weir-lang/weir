@@ -307,14 +307,10 @@ pub(super) enum LoanAt {
 }
 
 impl Loan {
-    /// The note a report gets of a later use, at `span`, of `loan`, its other borrow.
-    pub(super) fn used_later(&self, span: Span) -> Note {
+    /// What a report notes of a later use of the loan, its other borrow.
+    pub(super) fn used_later(&self) -> String {
         let kind = if self.excl { "mutable" } else { "shared" };
-        Note {
-            span,
-            msg: format!("the {kind} borrow {} is used later here", self.named()),
-            surface: None,
-        }
+        format!("the {kind} borrow {} is used later here", self.named())
     }
 
     /// The loan as a report names it after its kind ("the shared …"): its borrow as written,

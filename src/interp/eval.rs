@@ -540,12 +540,6 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             }
             ExprKind::Cancel(k) => {
                 let c = self.take_cont(&env, k)?;
-                // The checker gave the shielded suspension no A edge; only a halt keeps that.
-                let shielded = matches!(&self.conts[c].state,
-                    ContState::Fresh(fs) if fs.iter().any(|f| matches!(f, K::Shield)));
-                if shielded {
-                    return Err(Stop::Halt("cancel of a suspension inside `shield`".into()));
-                }
                 // A group's join is a `linear` clause's, readied from a table that may hand it
                 // out as `once` (R-Device clause 15).
                 if self.conts[c].joined {

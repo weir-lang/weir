@@ -365,7 +365,7 @@ impl Checker<'_> {
             .filter(|&x| ctx.locals[x].kind != LocalKind::Loan)
             .collect();
         let slot = (at, at.plus(1));
-        Some(ctx.element_node(flow, of, slot, Ty::Unit, args[k].span))
+        Some(ctx.element_node(flow, (of, [].into()), slot, Ty::Unit, args[k].span))
     }
 
     /// What an `&mut` call operand `a`, whose value holds `origins`, writes through: where its

@@ -560,7 +560,7 @@ atom_register ofx ofx_checkVar
 theorem ofx_borrowR_var (l : Nat) (x : String) : OF (Check.borrowR l (.var x) false) := by
   unfold Check.borrowR
   refine ofx_bind (ofx_inert inert_prog) fun p => ?_
-  simp only [Check.placeTyR, bind_assoc, pure_bind, Bool.false_eq_true, ↓reduceIte]
+  simp only [Check.placeTyR, Check.borrowsNode, bind_assoc, pure_bind, Bool.false_eq_true, ↓reduceIte]
   ofx_tac
 atom_register ofx ofx_borrowR_var
 

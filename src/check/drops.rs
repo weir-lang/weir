@@ -1275,7 +1275,7 @@ impl<'p> Checker<'p> {
         let mut info = self.check_expr_expected(ctx, flow, x, exp);
         let frame = ctx.guards.pop().expect("guard frame");
         if !frame.ran {
-            self.restore_diags(ctx, written, mark, held);
+            self.restore_diags(written, mark, held);
             if let Some(n) = &mut self.trial {
                 *n += written_failures;
             }
@@ -1290,10 +1290,11 @@ impl<'p> Checker<'p> {
             }
         }
         cleanup.clear_aborts();
-        let reentered = cleanup.susp_on.clone();
-        // A `cancel` unwinding `x` runs the guard, which may suspend on what it names.
+        // A `cancel` unwinding `x` runs the guard, which may suspend on what it names, and on
+        // what a callback it calls does.
+        cleanup.cleanup_on.union(cleanup.susp_on.clone());
+        cleanup.cleanup_calls.union(cleanup.calls.clone());
         info.eff.join(cleanup);
-        info.eff.cleanup_on.extend(reentered);
         info
     }
 

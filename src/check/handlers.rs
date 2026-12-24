@@ -381,6 +381,33 @@ fn cancel_nests(idx: &Index, h: &HandlerDecl) -> Option<Span> {
     (h.clauses.iter()).find_map(|cl| non_tail_cancels(&cl.body).first().copied())
 }
 
+/// Where `h` may cancel a continuation it holds, if its code also has a `resume` that could
+/// answer for the cancelled body: its first `cancel`, or its first `slot_submit` in a `once`
+/// clause, whose op the device may end by `-ECANCELED` (R-Device clause 7). A clause's
+/// `resume` answers for one where `answers_with_resume` says so, or, in tail position too, where
+/// `h` holds a `table`: the `with` may drive a body a device cancelled. Syntactic.
+fn resumes_cancelled(h: &HandlerDecl, table: bool) -> Option<Span> {
+    let submits = |e: &Expr| {
+        matches!(&e.kind, ExprKind::Call { callee, .. }
+            if Builtin::from_name(callee) == Some(Builtin::SlotSubmit))
+    };
+    let answers = (h.clauses.iter()).any(|c| match table {
+        true => writes_resume(&c.body),
+        false => answers_with_resume(c),
+    });
+    if !answers && !h.finally.as_ref().is_some_and(writes_resume) {
+        return None;
+    }
+    let mut code = (h.clauses.iter().map(|c| (&c.body, c.kind == Kind::Once)))
+        .chain(h.finally.iter().map(|b| (b, false)));
+    let at = code.find_map(|(b, once)| {
+        find_expr(b, |e| {
+            matches!(e.kind, ExprKind::Cancel(_)) || once && submits(e)
+        })
+    });
+    at.map(|e| e.span)
+}
+
 /// Whether a clause of `h` runs code of its own after a `resume` or `cancel` returns, at the
 /// end of the body it drove: one outside its tail position (R-Escape clause 9). Syntactic.
 fn runs_at_exit(h: &HandlerDecl) -> bool {
@@ -1031,7 +1058,18 @@ impl<'p> Checker<'p> {
         }
         let at = (&inst_reg, inst_reg.sig_renamed());
         self.cap_instance_check((&h.caps, &inst), &sub, at, span, &what);
-        let inst_reg = inst_reg.into_regions();
+        // A region parameter nothing fixed is the installer's ambient region (R-Home clause 8),
+        // whatever this code calls a region of its own.
+        let installer_amb = self.scope.root.unwrap_or(AMBIENT);
+        let mut inst_reg = inst_reg.into_regions();
+        let unfixed: Vec<String> = (rparams.into_iter())
+            .filter(|r| !inst_reg.contains_key(r))
+            .collect();
+        inst_reg.extend(
+            unfixed
+                .iter()
+                .map(|r| (r.clone(), installer_amb.to_string())),
+        );
         let ctor = ctor_args.eff.clone();
         // The constructor arguments may have ended what a capability argument depends on.
         self.recheck_caps(ctx, flow, caps, &inst);
@@ -1054,7 +1092,6 @@ impl<'p> Checker<'p> {
         let fields_portable = fpts.iter().all(|t| self.portable(t));
         // The signature its capability has here, read in the handler's context (its `_` is not
         // `main`'s `heap` or an initialiser's `ct`); the body instance reports its clauses' kinds.
-        let installer_amb = self.scope.root.unwrap_or(AMBIENT);
         let handler_scope = UnitScope {
             rparam_ids: inst_reg,
             ..UnitScope::default()
@@ -1127,9 +1164,10 @@ impl<'p> Checker<'p> {
         }
         // What it writes in this code's regions: those its fields and Δ_inst are instantiated
         // at (their storage and their allocators), and what its Δ_inst write; a region a clause
-        // creates is the clause's (R-Spawn).
+        // creates is the clause's (R-Spawn), and one nothing fixed it is handed at each perform,
+        // which charges it.
         let known: BTreeSet<Storage> = (regions.iter())
-            .filter(|(slot, _)| *slot != SELF_REGION)
+            .filter(|(slot, _)| *slot != SELF_REGION && !unfixed.contains(slot))
             .flat_map(|(_, r)| [Storage::Region(r.clone()), Storage::Allocator(r.clone())])
             .chain(inst.iter().flat_map(|c| c.puts.iter().cloned()))
             .collect();
@@ -1320,9 +1358,11 @@ impl<'p> Checker<'p> {
         // R-FrameAlloc clause 8: a clause that cancels outside its tail position holds its frame
         // while the cancelled body unwinds; cleanup that suspends on this instance runs a clause
         // again above it, and with no `Alloc` in Δ_inst that frame has nowhere to come from.
+        let cancelled = beff.aborts.contains(&my_level);
+        let suspends = beff.cleanup_on.contains(&info.uid);
         if let Some(at) = facts.cancel_nests
-            && beff.aborts.contains(&my_level)
-            && beff.cleanup_on.contains(&info.uid)
+            && cancelled
+            && suspends
         {
             self.err_noted(
                 Rule::FrameAlloc,
@@ -1342,6 +1382,45 @@ impl<'p> Checker<'p> {
             (Some(t), Answer::Fixed(_, at)) => self.fixed_answer((t, *at), handler, bty, body.span),
             _ => bty.clone(),
         };
+        // R-Clause clause 13: a cancelled body ends with no value, so where the handler may
+        // resume one, its cleanup's suspension or a task of its table, the answer is `()`.
+        let table = h.fields.iter().any(|f| matches!(f.ty, Ty::Slots(..)));
+        let answers = match with_ty {
+            Ty::Unit | Ty::Error => None,
+            _ => resumes_cancelled(h, table),
+        };
+        // What a callback parameter does as cleanup is the closure's its caller supplies: where
+        // the body's may not suspend here, neither may that one's (R-Envelope clause 5).
+        if cancelled && !suspends && (facts.cancel_nests.is_some() || answers.is_some()) {
+            for (g, i, _) in (beff.cleanup_handed.iter()).filter(|(_, _, u)| *u == info.uid) {
+                let quiet = BTreeSet::from([*i]);
+                ctx.pin_callbacks(
+                    [g],
+                    &Pin {
+                        quiet,
+                        ..Pin::default()
+                    },
+                );
+            }
+        }
+        if (cancelled && suspends || table)
+            && let Some(at) = answers
+        {
+            let held = match table {
+                true => "holds a table of continuations",
+                false => "may be resumed in this body's cleanup, which may suspend on it",
+            };
+            self.err_noted(
+                Rule::Type,
+                body.span,
+                format!("`{handler}` may cancel this body and {held}: a cancelled body ends with no value, so its answer type is `()`, not `{with_ty}`"),
+                vec![Note {
+                    span: at,
+                    msg: "this may cancel the body".into(),
+                    surface: None,
+                }],
+            );
+        }
         // The clauses see the body only as they assume it (R-Clause): its type, the one a clause
         // fixes or its own under the answer bound, and its effect past this `with`, which their
         // `resume` runs, under the resume envelope. The same lacks instantiate their facts here.
@@ -1479,10 +1558,7 @@ impl<'p> Checker<'p> {
                     ),
                     fixed(),
                 )],
-                nodes: BTreeSet::new(),
-                locked: false,
-                tasks: BTreeSet::new(),
-                task_local: false,
+                ..Pin::default()
             };
             ctx.pin_callbacks(&beff.calls, &pin);
         }
@@ -1689,6 +1765,10 @@ impl<'p> Checker<'p> {
         eff.join_here(fin);
         eff.join(exit_eff);
         eff.join_here(esc);
+        // Where a clause's value may be the `with`'s, a `fn` value names no one code (W-FnValue).
+        if matches!(hi.answer, Answer::Fixed(Ty::Fn(_), _)) {
+            body_info.closure = None;
+        }
         let mut out = ExprInfo {
             eff,
             ty: with_ty,

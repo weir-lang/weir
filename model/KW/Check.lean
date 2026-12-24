@@ -2106,6 +2106,9 @@ structure ParamFoot where
   index : Nat
   local_ : Nat
   referents : List Nat
+  /-- `referents` and what the `&mut`s there pointed to at entry: storage a write through the
+  parameter may land on. -/
+  written : List Nat := []
   foot : Footprint := .none
   moves : Bool := false
 
@@ -2400,6 +2403,12 @@ def CTy.autoCells : CTy → List (Option String)
   | .ref t | .refMut t => none :: t.autoCells
   | .box t | .rbox _ t => t.autoCells
   | _ => []
+
+/-- Whether a field step from a value of this type passes an `&` or a `Ref` target. -/
+def CTy.autoShared : CTy → Bool
+  | .rref .. | .ref _ => true
+  | .refMut t | .box t | .rbox _ t => t.autoShared
+  | _ => false
 
 /-- A pointer to other storage (`points_away`): a borrow, a `Ref` or a `Gen` handle. -/
 def CTy.pointsAway : CTy → Bool
@@ -2743,19 +2752,33 @@ def writePoints (p : Program) (c : Ctx) (wt : Option CTy) (x : Nat) : Bool :=
   | some t, none => hasMutBorrow p t
   | none, _ => true
 
+/-- `writePoints` where a stand-in is of the type it stands for (`Ctx.stoodTy`), not that of the
+borrow to it (`frontier_by`): a `*m` of shared borrows holds no writer. -/
+def writePointsIn (p : Program) (c : Ctx) (wt : Option CTy) (x : Nat) : Bool :=
+  match wt, c.stoodTy x with
+  | some t, some s => mayWriteInto p t s
+  | some t, none => hasMutBorrow p t
+  | none, _ => true
+
 /-- Whether a write through storage node `x` may reach past it, through an `&mut` it holds
-(`holds_mut`): by its type, but handler storage has no type of its own (`selfStorage`): `self`
+(`holds_mut`): by its type, a stand-in's the one it stands for, but handler storage has no type of
+its own (`selfStorage`): `self`
 holds its fields, glue's `self` is the struct it destroys (a field that is itself an `&mut` points
 at `*self`, hole 7690), and `*self` holds an `&mut` where a stand-in below it is one
 (`receiveSelf`). Without an `&mut` in the program no type reaches one (`holdsMut_free`). -/
 def holdsMut (p : Program) (c : Ctx) (f : Flow) (x : Nat) : Bool :=
-  let typed (n : Nat) : Bool := hasMutBorrow p (c.locals.getD n default).ty
+  let pointed (n : Nat) : Bool := hasMutBorrow p (c.locals.getD n default).ty
+  let typed (n : Nat) : Bool := if usesMut p then
+      match (c.locals.getD n default).kind, c.stoodTy n with
+      | .referent, some t => hasMutBorrow p t
+      | _, _ => pointed n
+    else pointed n
   if usesMut p && c.selfState == some x then
     match c.selfTy, c.clause with
     | some t, _ => hasMutBorrow p t
     | none, some cl => cl.fields.any fun fp => hasMutBorrow p (CTy.of fp.ty)
     | none, none => false
-  else typed x || (usesMut p && c.selfDeps == some x && (f.orig x).any typed)
+  else typed x || (usesMut p && c.selfDeps == some x && (f.orig x).any pointed)
 
 theorem holdsMut_free {p : Program} (h : usesMut p = false) (c : Ctx) (f : Flow) (x : Nat) :
     holdsMut p c f x = hasMutBorrow p (c.locals.getD x default).ty := by
@@ -2787,7 +2810,7 @@ where
   | _, [], seen => seen
   | n + 1, o :: work, seen =>
     let xs :=
-      frontierBy p (writePoints p c (c.storageTy o)) c f ((heldIn p c f o).filter (· != o))
+      frontierBy p (writePointsIn p c (c.stoodTy o)) c f ((heldIn p c f o).filter (· != o))
     let new := uniq (xs.filter (!seen.contains ·))
     go n (work ++ new.filter (holdsMut p c f)) (seen ++ new)
 
@@ -2830,7 +2853,7 @@ def valueWrites (p : Program) (c : Ctx) (f : Flow) (t : CTy) (os : List Nat) : L
       (frontierBy p (writePoints p c none) c f os).filter fun x =>
         !frozen.contains x || (c.stoodTy x).all fun u => hasMutBorrow p (.ref u)
     else if hasMutBorrow p t then
-      frontierBy p (writePoints p c (some t)) c f os
+      frontierBy p (writePointsIn p c (some t)) c f os
     else match t with
       | .ref _ => []
       | _ => (f.reach os).filter (holdsMut p c f)
@@ -3506,6 +3529,41 @@ may suspend on the instance (`e.cleanupOn`) while a clause's non-tail `cancel` u
 def frameAllocCancelBad (h : HandlerDecl) (e : Eff) (uid : Nat) (lv : Int) : Bool :=
   cancelNests h && e.aborts.any (·.1 == lv) && e.cleanupOn.contains uid
 
+mutual
+/-- `e`, a clause's body or tail of one, resumes in tail position a continuation other than the
+clause's own, `k` where no binder of the clause shadows it. -/
+def resumesOther (k : Option String) : Expr → Bool
+  | .resume _ x _ => k != some x
+  | .let_ _ x _ _ b => resumesOther (if k == some x then none else k) b
+  | .seq _ _ b => resumesOther k b
+  | .if_ _ _ a b => resumesOther k a || resumesOther k b
+  | .match_ _ _ _ ps bs => resumesOtherArms k (ps.map (·.binders.map (·.1))) bs
+  | _ => false
+def resumesOtherArms (k : Option String) : List (List String) → List Expr → Bool
+  | xs :: xss, b :: bs =>
+    resumesOther (if xs.any (k == some ·) then none else k) b || resumesOtherArms k xss bs
+  | [], b :: bs => resumesOther k b || resumesOtherArms k [] bs
+  | _, [] => false
+end
+
+/-- What a `resume` of clause `cl` gives may be taken for the answer of a cancelled body
+(`answers_with_resume`): one outside its tail position is, by the clause; one in it goes to the
+`cancel` the clause runs under, unless the clause ran one itself and resumes another
+continuation than its own. -/
+def answersWithResume (cl : Clause) : Bool :=
+  !(nonTailResumes true cl.body).isEmpty
+    || !(nonTailCancels false cl.body).isEmpty && resumesOther cl.cont cl.body
+
+/-- R-Clause clause 13 at a `with` of `h` (instance `uid`, level `lv`) of answer type `ans`: `h`
+may cancel the body and resume it (`resumes_cancelled`; a `slot_submit` is outside the fragment)
+where its cleanup suspended, which gives `()`. -/
+def cancelledAnswerBad (h : HandlerDecl) (e : Eff) (uid : Nat) (lv : Int) (ans : CTy) : Bool :=
+  let code := h.clauses.map (·.body) ++ h.finBody.toList
+  !(ans == .unit || ans == .err) && e.aborts.any (·.1 == lv) && e.cleanupOn.contains uid
+    && code.any (fun b => !(nonTailCancels false b).isEmpty)
+    && (h.clauses.any answersWithResume
+      || h.finBody.any fun b => !(nonTailResumes false b).isEmpty)
+
 structure St where
   prog : Program
   diverging : List String
@@ -4115,11 +4173,11 @@ def replacedNode (v : Nat) : M Nat := do
   return g
 
 /-- R-Footprint clause 4: a write that may change a shape in `targets` changes one behind each
-`&mut` parameter whose entry referents they include (`note_shape_write`). -/
+`&mut` parameter it could be written through at entry (`note_shape_write`). -/
 def noteShapeWrite (targets : List Nat) : M Unit := do
   if (← getCtx).foots.isEmpty then return
   let upd (pf : ParamFoot) : ParamFoot :=
-    if pf.referents.any targets.contains then { pf with moves := true } else pf
+    if pf.written.any targets.contains then { pf with moves := true } else pf
   modifyCtx fun c => { c with foots := c.foots.map upd }
 
 /-- A write that may change a variant of the storage `targets` (`retire_variants`): what borrows
@@ -4705,6 +4763,18 @@ def storageCells : Place → M (List (Option String))
     | some (.gen r _) => return some r :: rest
     | _ => return rest
   | _ => return []
+
+/-- Whether a shared borrow of a place is one of a pool node: it lies in the node, or behind an
+`&mut` the node holds, with no `&` or `Ref` past the node (`borrows_node`). -/
+def borrowsNode : Place → M Bool
+  | .field b _ => do
+    if ((← placeDeclTy b).map CTy.autoShared).getD false then return false else borrowsNode b
+  | .deref b => do
+    match ← placeDeclTy b with
+    | some (.rref ..) | some (.ref _) => return false
+    | _ => borrowsNode b
+  | .gen _ _ => return true
+  | _ => return false
 
 /-- What a value of `t` read out of a node of pool region `r` or a `Ref` target of region `r`
 reaches besides the handle it is read through (`stored_in`, R-Store clause 3): what every store
@@ -8107,9 +8177,11 @@ def resumeCheck (hi : HandlerIface) (h : String) (handled : Eff) (level : Int) (
       s!"the body of this `with` does not satisfy `{h}`'s resume envelope: {"; ".intercalate lacks}"
       [uniq fact]
 
-/-- R-FrameAlloc clause 8 at a `with` (`frameAllocCancelBad`). -/
-def frameAllocCancel (h : HandlerDecl) (e : Eff) (uid : Nat) (lv : Int) (line : Nat) : M Unit :=
-  if frameAllocCancelBad h e uid lv then err "R-FrameAlloc" line else pure ()
+/-- What a `with` whose handler may cancel its body asks of it: R-FrameAlloc clause 8
+(`frameAllocCancelBad`), and the answer type R-Clause clause 13 gives it (`cancelledAnswerBad`). -/
+def cancelCheck (h : HandlerDecl) (e : Eff) (uid : Nat) (lv : Int) (ans : CTy) (line : Nat) : M Unit := do
+  if frameAllocCancelBad h e uid lv then err "R-FrameAlloc" line
+  if cancelledAnswerBad h e uid lv ans then err "W-Type" line
 
 /-- What code given the capability of a `with` of `h` sees (`handler_sig`): the clauses' kinds
 (R-Conform), the clause row (Δ_inst's effects and their rows, and `Diverge` when the clauses
@@ -8357,8 +8429,10 @@ target that can hold a borrow would let a store put one there (R-Store, `handle_
 def borrowR (l : Nat) (q : Place) (excl : Bool) : M Info := do
   let p ← prog
   -- Nothing borrows into a `Gen` node, which `gen_free` may end under the borrow (W-Type); the
-  -- borrow is judged on, its loan taken (`no_node_borrow`, then `check_expr`'s `Borrow`).
-  if placeHasGen q then
+  -- borrow is judged on, its loan taken (`no_node_borrow`, then `check_expr`'s `Borrow`). A
+  -- shared one past an `&` a field holds lies outside the node.
+  let inNode ← if excl then pure (placeHasGen q) else borrowsNode q
+  if inNode then
     errMsg "W-Type" l "nothing borrows into a `Gen` node"
   let (t, fromSelf, viaRef) ← placeTyR q l
   let t ← if t == .struct "self" then do err "W-Type" l; pure CTy.err else pure t
@@ -8622,7 +8696,7 @@ place (`ownerPlace`) whose brand is the region; `v` is checked by `chk`, after w
 still be there (`ownerLive`: R-Owner), and the allocation runs its backings (`throughBacking`).
 `leak_ref` needs a `forget` value (R-Forget); an arena runs no destructor and frees no box, so
 `alloc_ref` into one needs a value no destruction must reach (R-RegionRef); a tracked arena
-releases what it stores (`releasedPayload`); a pool takes `gen_new` (R-RegionRef). Its value is
+releases what it stores (`releasedPayload`); a pool takes `gen_new` from both (R-RegionRef). Its value is
 a `Ref` to it holding `v`'s origins. -/
 def chkAllocRef (chk : Expr → M Info) (l : Nat) (leak : Bool) (q : Place) (e : Expr) : M Info := do
   let p ← prog
@@ -8635,6 +8709,9 @@ def chkAllocRef (chk : Expr → M Info) (l : Nat) (leak : Bool) (q : Place) (e :
   let be ← throughBacking at_ l
   -- An owner moved into storage no binder names forgets its brand (`stored_brands`, R-Owner).
   let ty := (CTy.rref r i.ty).storedBrands true
+  if let .pool .. := at_.ty then
+    errMsg "R-RegionRef" l "an arena or tracked owner is needed, not a pool"
+    return { ty, eff := i.eff.join be, origins := i.origins }
   if leak then
     if destr p i.ty != .forget then
       errMsg "R-Forget" l s!"`leak_ref` skips the destructor, so it requires a `forget` type"
@@ -8645,7 +8722,7 @@ def chkAllocRef (chk : Expr → M Info) (l : Nat) (leak : Bool) (q : Place) (e :
       errMsg "R-RegionRef" l s!"arena `{r}` runs no destructors and frees no boxes"
   | .tracked _ ts =>
     releasedPayload "R-RegionRef" r (if at_.local?.isSome then none else some ts) i.ty i.origins l
-  | _ => errMsg "R-RegionRef" l "`alloc_ref` takes an arena or tracked owner, not a pool"
+  | _ => pure ()
   return { ty, eff := i.eff.join be, origins := i.origins }
 
 /-- The `Panic` capability `pa` of a trapping built-in (`check_panic_cap`): none written (`""`)
@@ -9148,6 +9225,23 @@ def slotCovers (p : Program) (t : CTy) : List String → Bool
       | _, _ => false
     | _ => false
 
+/-- The local a store into `q` replaces whole, for what it holds (`sole_slot_holder`). -/
+def soleSlotHolder (p : Program) (q : Place) : M (Option Nat) := do
+  let some (x, fs) := fieldPath q | return none
+  let some id ← lookupLocal x | return none
+  let loc ← local_ id
+  return if !fs.isEmpty && loc.kind == .var && slotCovers p loc.ty fs then some id else none
+
+/-- A store over all a local (`sole`) holds a borrow in uses none it held: an ended one is
+replaced, not read (`check_assign`, R-Loan clause 28). -/
+def dropEnded (sole : Option Nat) : M Unit := do
+  let some id := sole | return
+  let c ← getCtx
+  modifyFlow fun f =>
+    if (f.orig id).any fun o => (c.endedLoan o).isSome then
+      f.setOrig id ((f.orig id).filter fun o => (c.endedLoan o).isNone)
+    else f
+
 /-- The arms' joined type and owner after arm `bi` (W-Type when they have no join). An arm whose
 path is dead at its end has no value: its type is `!` (`leave_block`), whatever its expression's
 (a `with` whose body diverges, typed by its clauses). -/
@@ -9529,8 +9623,8 @@ def chkKind : Nat → Expr → M Info
         if holdsVariant p pt then retireVariantsBy (← placeStorage q) (← placeWriter r) pt
         let (bt, _) ← placeTy r l
         -- `*r = v` writes through `&mut` only, and not through an `&T` before it nor past a
-        -- crossing (`shared_write`, `check_assign`, W-Type clause 15, K1); never through a box,
-        -- whose contents are replaced only field by field.
+        -- crossing (`shared_write`, `check_assign`, W-Type clause 15, K1). The check writes a
+        -- box's or a `Ref`'s payload whole too (W-Type clause 18); this does not yet.
         match bt with
         | .err => pure ()
         | .refMut _ => if ← derefFrozen r then err "W-Type" l
@@ -9547,6 +9641,8 @@ def chkKind : Nat → Expr → M Info
         noteWrite q .all
         -- A write through an `&T` on the path is read-only storage (`write_access`).
         sharedWrite q l
+        let sole ← soleSlotHolder p q
+        dropEnded sole
         let (pt, _) ← placeTy q l
         storeTy p r fld pt i.ty rhs.line
         if mustDestroy p pt then err "W-ExplicitDrop" l
@@ -9555,11 +9651,6 @@ def chkKind : Nat → Expr → M Info
         -- fields covering every part of a `var` local able to hold one replaces what it holds,
         -- the local itself dropped unless a loan the value holds lends its own storage
         -- (`sole_slot_holder`, R-Store clause 1).
-        let mut sole : Option Nat := none
-        if let some (x, fs@(_ :: _)) := fieldPath q then
-          if let some id ← lookupLocal x then
-            let loc ← local_ id
-            if loc.kind == .var && slotCovers p loc.ty fs then sole := some id
         match sole with
         | some id =>
           let c ← getCtx
@@ -9982,7 +10073,7 @@ def chkWith : Nat → Nat → String → String → List String → List Expr �
     -- the answer bound they assume; their resume envelope bounds what the body does past it.
     let withTy ← answerCheck hi hn bi.ty line
     resumeCheck hi hn handled myLevel line
-    frameAllocCancel h bi.eff uid myLevel line
+    cancelCheck h bi.eff uid myLevel withTy line
     -- What the clauses and `finally` do here: their facts, with the handled body for what
     -- `resume` runs and this `with`'s type for the answer.
     let hty := match hi.answer with
@@ -10538,10 +10629,12 @@ def paramMuts (p : Program) (fl : Flow) (params : List (Nat × Param)) : List (N
 
 /-- The `Ty::Borrow(Mut)` parameters among `params` (local, declaration), by index, with what
 each points to at entry (`param_foots`). -/
-def paramFoots (fl : Flow) (params : List (Nat × Param)) : List ParamFoot :=
+def paramFoots (p : Program) (c : Ctx) (fl : Flow) (params : List (Nat × Param)) : List ParamFoot :=
   params.zipIdx.filterMap fun ((id, prm), i) =>
     match CTy.of prm.ty with
-    | .refMut _ => some { index := i, local_ := id, referents := fl.orig id }
+    | .refMut _ =>
+      some { index := i, local_ := id, referents := fl.orig id
+             written := mutReach p c fl (fl.orig id) }
     | _ => none
 
 /-- A function instance: capability parameters are instances with a state; a parameter that
@@ -10569,7 +10662,7 @@ def chkFnInst (fuel : Nat) (f : FnDecl) (sigs : List CapSig) : M Summary := do
   if !muts.isEmpty then
     modifyCtx fun c => { c with muts := muts, bodyLets := blockLets f.body }
   -- What the body writes through each `&mut` parameter (R-Footprint, `param_foots`).
-  let foots := paramFoots fl (params.zip f.params)
+  let foots := paramFoots p (← getCtx) fl (params.zip f.params)
   if !foots.isEmpty then modifyCtx fun c => { c with foots := foots }
   let body ← chkBlock fuel f.body
   let res ← reach body.origins

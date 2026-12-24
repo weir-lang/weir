@@ -1002,7 +1002,8 @@ fn param_names(env: &Env, params: &[ast::Param]) -> Vec<(String, String)> {
                 ast::TyKind::Borrow { ty, .. } => owner(&ty.kind),
                 k => owner(k),
             });
-            (p.name.name.clone(), env.local_name(&p.name.name, is_owner))
+            let core = env.local_name(&p.name.name, is_owner, Some(p.name.span.file));
+            (p.name.name.clone(), core)
         })
         .collect()
 }

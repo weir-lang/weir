@@ -369,6 +369,9 @@ struct Checker<'p> {
     /// (`loans::receiver_spine`), with the call: an R-Loan report names that loan by the call,
     /// which borrows the receiver though the text has no `&` (`Receiver`).
     receivers: HashMap<ExprId, loanstate::Receiver>,
+    /// The `&mut` a store being checked takes for its value, with what alone may hold the value
+    /// it replaces (`replaced_holders`): in a loop, that one is the last pass's.
+    replacing: Option<(ExprId, BTreeSet<usize>)>,
     /// The expressions a `Group` may be (R-Held clause 11): an argument for an op parameter or
     /// handler field of type `Group`, `slot_group_close`'s group, a clause's result for an op
     /// that returns one, and the tails of a block, `if` or `unsafe` block among them.
@@ -1062,6 +1065,7 @@ impl<'p> Checker<'p> {
             held_spots: Vec::new(),
             closure_captures: HashSet::new(),
             receivers: HashMap::new(),
+            replacing: None,
             group_spots: HashSet::new(),
             glue_checked: crate::fxhash::FxSet::default(),
             ty_answers: std::cell::RefCell::default(),

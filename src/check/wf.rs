@@ -5,6 +5,15 @@
 use super::*;
 
 impl<'p> Checker<'p> {
+    /// W-Name at `span`: a `canon` or `reflect` (`bound`) bound of `tp` names no effect.
+    fn unknown_bound_trait(&mut self, tp: &TypeParam, bound: &str, effect: &str, span: Span) {
+        let msg = format!(
+            "`{bound}({effect})` on `{}` names unknown effect `{effect}`",
+            tp.name
+        );
+        self.err(Rule::Name, span, msg);
+    }
+
     pub(super) fn check_tparams_wf(
         &mut self,
         tparams: &'p [TypeParam],
@@ -36,6 +45,7 @@ impl<'p> Checker<'p> {
                     self.check_ty_wf(a, *s);
                 }
                 let Some(e) = self.idx.effect_decl(c.effect.as_str()) else {
+                    self.unknown_bound_trait(tp, "canon", &c.effect, c.span);
                     continue;
                 };
                 let (n, got) = (TypeParam::types(&e.tparams).count(), 1 + c.args.len());
@@ -45,6 +55,11 @@ impl<'p> Checker<'p> {
                         "`{t}: canon({e}…)` gives `{e}` {got} type arguments, `{t}` first, but `{e}` takes {n}"
                     );
                     self.err(Rule::TypeArity, c.span, msg);
+                }
+            }
+            for (n, s) in tp.bound.reflect.iter().flat_map(|r| &r.traits) {
+                if self.idx.effect_decl(n.as_str()).is_none() {
+                    self.unknown_bound_trait(tp, "reflect", n, *s);
                 }
             }
             if tp.bound.copy {

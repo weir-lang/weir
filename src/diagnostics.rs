@@ -1087,6 +1087,10 @@ fn shared_fix(
             (at, if spaced { "shared " } else { " shared " })
         }
     };
+    // std is not the program's to edit.
+    if edit.file.embedded().is_some() {
+        return None;
+    }
     let name = rename(sm, at, &h.name);
     let (class, title) = match effect {
         None => (

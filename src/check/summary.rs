@@ -240,6 +240,15 @@ pub(super) struct CallbackSummary {
     /// A task of an executor the body installs itself calls it: a closure supplied for it,
     /// which cannot name that executor, takes no edge (R-Held clause 8).
     pub(super) task_local: bool,
+    /// (its capability parameter, the function's), by index: a call hands it that one there. A
+    /// closure that suspends on its own as cleanup does on the instance supplied for the
+    /// function's (`Eff::cleanup_on`).
+    pub(super) cleanup_on: BTreeSet<(usize, usize)>,
+    /// Some call runs as cleanup on an abort: all the closure suspends on, it does as cleanup.
+    pub(super) in_cleanup: bool,
+    /// Its capability parameters, by index, a closure supplied for it may not suspend on as
+    /// cleanup (`Pin::quiet`).
+    pub(super) quiet: BTreeSet<usize>,
 }
 
 impl PartialEq for CallbackSummary {
@@ -253,6 +262,9 @@ impl PartialEq for CallbackSummary {
             aborts_held,
             tasks,
             task_local,
+            cleanup_on,
+            in_cleanup,
+            quiet,
         } = self;
         *env == o.env
             && *reenters == o.reenters
@@ -263,6 +275,9 @@ impl PartialEq for CallbackSummary {
             && *aborts_held == o.aborts_held
             && *tasks == o.tasks
             && *task_local == o.task_local
+            && *cleanup_on == o.cleanup_on
+            && *in_cleanup == o.in_cleanup
+            && *quiet == o.quiet
     }
 }
 
@@ -713,6 +728,9 @@ pub(super) fn optimistic(idx: &Index<'_>, params: &[Param], bounds: Vec<CapBound
                     aborts_held: Fact::new(),
                     tasks: BTreeSet::new(),
                     task_local: false,
+                    cleanup_on: BTreeSet::new(),
+                    in_cleanup: false,
+                    quiet: BTreeSet::new(),
                 }),
                 _ => None,
             })

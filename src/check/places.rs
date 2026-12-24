@@ -40,7 +40,7 @@ pub(super) enum StorageCell<'t> {
     /// A `Ref` target in a region, and the type of the value there.
     Target(&'t str, &'t Ty),
     Rc,
-    Referent,
+    Referent(Mutability),
 }
 
 impl<'t> StorageCell<'t> {
@@ -48,7 +48,7 @@ impl<'t> StorageCell<'t> {
     pub(super) fn region(self) -> Option<&'t str> {
         match self {
             StorageCell::Node(r) | StorageCell::Target(r, _) => Some(r),
-            StorageCell::Rc | StorageCell::Referent => None,
+            StorageCell::Rc | StorageCell::Referent(_) => None,
         }
     }
 }
@@ -358,7 +358,7 @@ impl<'p> Checker<'p> {
                         Ty::Gen(r, _) => (Some(StorageCell::Node(r.as_str())), None),
                         Ty::RRef(r, i) => (Some(StorageCell::Target(r.as_str(), i)), Some(&**i)),
                         Ty::Rc(_, _, i) => (Some(StorageCell::Rc), Some(&**i)),
-                        Ty::Borrow(_, i, _) => (Some(StorageCell::Referent), Some(&**i)),
+                        Ty::Borrow(m, i, _) => (Some(StorageCell::Referent(*m)), Some(&**i)),
                         Ty::Boxed(_, i) => (None, Some(&**i)),
                         _ => (None, None),
                     };
@@ -410,6 +410,27 @@ impl<'p> Checker<'p> {
         hit
     }
 
+    /// Whether a shared borrow of `place` is one of a `Gen` node: it lies in the node, or behind
+    /// an `&mut` or an `Rc` the node holds, whose target whoever takes the node's value may write
+    /// or release. Past an `&` or a `Ref` it lies in storage the node's end leaves as it is.
+    fn borrows_node(&self, ctx: &Ctx, place: &Expr) -> bool {
+        let mut outside = None;
+        let mut node = false;
+        self.visit_cells(ctx, place, |step, c| match c {
+            // A step's pointers come outermost first, so one in the node's own step leads to it.
+            StorageCell::Node(_) => {
+                node = outside.is_none_or(|s| s == step);
+                ControlFlow::Break(())
+            }
+            StorageCell::Referent(Mutability::Mut) | StorageCell::Rc => ControlFlow::Continue(()),
+            StorageCell::Referent(Mutability::Shared) | StorageCell::Target(..) => {
+                outside.get_or_insert(step);
+                ControlFlow::Continue(())
+            }
+        });
+        node
+    }
+
     /// Where a store into `place` lands when that is past a handle: the innermost pointer its
     /// innermost dereferencing step passes, unless that is a borrow's referent, local storage
     /// (R-Store clauses 1–3).
@@ -429,7 +450,7 @@ impl<'p> Checker<'p> {
                     Some(t.clone()),
                 )),
                 StorageCell::Rc => Some(Landing::Rc),
-                StorageCell::Referent => None,
+                StorageCell::Referent(_) => None,
             };
             found = Some((step, landing));
             ControlFlow::Continue(())
@@ -585,9 +606,15 @@ impl<'p> Checker<'p> {
     }
 
     /// W-Type: nothing borrows into a `Gen` node, which `gen_free` or a whole-node store may end
-    /// under the borrow; its fields are read and written in place (R-GenCheck clause 6).
-    pub(super) fn no_node_borrow(&mut self, ctx: &Ctx, place: &Expr, span: Span) {
-        if self.passes(ctx, place, is_node) {
+    /// under the borrow; its fields are read and written in place (R-GenCheck clause 6). A shared
+    /// borrow past an `&` a node holds (`&*(*[pa] g).r`) lies outside it (`borrows_node`); an
+    /// `&mut` a node holds is shared there (W-Type clause 15), so none is reborrowed through it.
+    pub(super) fn no_node_borrow(&mut self, ctx: &Ctx, m: Mutability, place: &Expr, span: Span) {
+        let node = match m {
+            Mutability::Shared => self.borrows_node(ctx, place),
+            Mutability::Mut => self.passes(ctx, place, is_node),
+        };
+        if node {
             let msg = "nothing borrows into a `Gen` node, which `gen_free` may end under the borrow: read or write its fields in place";
             self.err(Rule::Type, span, msg);
         }

@@ -194,7 +194,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             // The clause's blocks have ended with the placeholder `drive_cont` gave them.
             K::TailDrive { cont, v: dv, at } => {
                 self.point = Some(at);
-                self.resume_cont(cont, dv)?
+                self.drive_now(cont, dv)?
             }
             K::Call {
                 name,

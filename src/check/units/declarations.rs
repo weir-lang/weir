@@ -79,15 +79,18 @@ impl<'p> Checker<'p> {
     fn check_unique_names(&mut self) {
         let prog = self.idx.program();
         for h in &prog.handlers {
-            if let Some(r) = &h.attrs.region_from
-                && !h.caps.iter().any(|c| c.name == *r)
-            {
-                self.err(
-                    Rule::Name,
-                    h.span,
-                    format!("`region {r}` names no capability parameter of `{}`", h.name),
-                );
-            }
+            let Some(r) = &h.attrs.region_from else {
+                continue;
+            };
+            let msg = match h.caps.iter().find(|c| c.name == *r) {
+                None => format!("`region {r}` names no capability parameter of `{}`", h.name),
+                Some(c) if !self.idx.role(&c.effect).allocator() => format!(
+                    "`region {r}` names `{r}: {}`, which serves no region: only an `Alloc` or `Free` does",
+                    c.effect
+                ),
+                Some(_) => continue,
+            };
+            self.err(Rule::Name, h.span, msg);
         }
         let params = |ps: &'p [Param]| ps.iter().map(|p| (p.name.as_str(), p.span));
         let caps = |ps: &'p [CapParam]| ps.iter().map(|p| (p.name.as_str(), p.span));
@@ -549,6 +552,12 @@ impl<'p> Checker<'p> {
                 self.check_ty_wf(&p.ty, p.ty_span);
             }
             self.check_ty_wf(&x.ret, x.ret_span);
+            for a in x.row.iter().flatten() {
+                if !self.row_atom_declared(a) {
+                    let msg = format!("unknown effect `{a}` in the row of `{}`", x.name);
+                    self.err(Rule::Name, x.span, msg);
+                }
+            }
         }
         self.check_links();
         self.check_foreign();

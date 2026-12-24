@@ -1000,6 +1000,7 @@ impl BodyLowerer<'_> {
             return self.lower_expr(&mk(ast::ExprKind::Block(whole), span), expected);
         }
         if !view.is_view() && !array {
+            let borrowed = borrowed.or_else(|| self.held_borrow(place));
             if let Some(mutable) = borrowed
                 && self.indexable(place, mutable)
             {
@@ -1749,6 +1750,20 @@ impl BodyLowerer<'_> {
                 );
             ms.contains_key("len") && by_index
         })
+    }
+
+    /// Whether `place`, a name or a field path, holds a borrow of what `for x in &e` iterates
+    /// by `indexable` or `lends`, and whether that borrow is `&mut`: then `for x in place` is
+    /// the loop over what it borrows.
+    fn held_borrow(&mut self, place: &ast::Expr) -> Option<bool> {
+        if !stable_path(place) {
+            return None;
+        }
+        let mutable = self.peek(place, |s, t| match s.infer.resolve(t) {
+            ITy::Borrow(m, ..) => Some(m.is_mut()),
+            _ => None,
+        })?;
+        (self.indexable(place, mutable) || self.lends(place, mutable).is_ok()).then_some(mutable)
     }
 
     /// Whether `place`'s type, through every `&`, has an inherent `iter(&self)` (`iter_mut(&mut

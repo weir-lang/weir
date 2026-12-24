@@ -62,6 +62,15 @@ mut_register mut_derefFrozen
 theorem mut_sharedWrite {p : Program} {md : Md} (q l) : PS p md (sharedWrite q l) fun _ => True := by
   unfold sharedWrite; mut_tac
 
+theorem mut_soleSlotHolder {p : Program} {md : Md} (p' q) :
+    PS p md (soleSlotHolder p' q) fun _ => True := by
+  unfold soleSlotHolder; mut_tac
+mut_register mut_soleSlotHolder
+
+theorem mut_dropEnded {p : Program} {md : Md} (s) : PS p md (dropEnded s) fun _ => True := by
+  unfold dropEnded; mut_tac
+mut_register mut_dropEnded
+
 theorem mut_frozenCopy {p : Program} {md : Md} (q t l) : PS p md (frozenCopy q t l) fun _ => True := by
   unfold frozenCopy; mut_tac
 mut_register mut_frozenCopy
@@ -81,6 +90,13 @@ theorem mut_storageCells {p : Program} {md : Md} (q) : PS p md (storageCells q) 
   | gen pa g ih => rw [storageCells]; mut_tac
   | _ => rw [storageCells]; mut_tac
 mut_register mut_storageCells
+theorem mut_borrowsNode {p : Program} {md : Md} (q) : PS p md (borrowsNode q) fun _ => True := by
+  induction q with
+  | deref r ih => rw [borrowsNode]; mut_tac
+  | field r f ih => rw [borrowsNode]; mut_tac
+  | gen pa g ih => rw [borrowsNode]; mut_tac
+  | _ => rw [borrowsNode]; mut_tac
+mut_register mut_borrowsNode
 
 theorem mut_cellTarget {p : Program} {md : Md} (q) : PS p md (cellTarget q) fun _ => True := by
   induction q with

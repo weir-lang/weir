@@ -1,8 +1,10 @@
-// corpus.md §5.R.1 R-exec-held-loop-two-sites-mut ❌ R-Spawn: R-exec-held-loop-later-write with two hand-overs in one iteration, the second moving in `r = &mut x`, which a later iteration reads
+// corpus.md §5.R.1 R-exec-held-loop-two-sites-mut ❌ R-Spawn, R-Loan: R-exec-held-loop-later-write with two hand-overs in one iteration, the second moving in `r = &mut x`, which a later iteration reads
 // Decision 3180 (mutation pass): a loop carries each hand-over site's run, and the copy `move(r)` puts in the second task's frame, into later iterations; the second run depends on that copy, the loop's second carried entry, so a later iteration's `&mut x` and read of `x` run beside a task writing it. Unchecked, `readable` lets `finally`'s workers run the second task while the body reads `x` (data-race monitor).
-//~ ERROR R-Spawn @53
-//~ ERROR R-Spawn @54
-//~ ERROR R-Spawn @58
+// The hand-over in the loop's next pass takes `x` `&mut` again, which ends the loan the last pass's task holds (R-Loan clause 28).
+//~ ERROR R-Spawn @55
+//~ ERROR R-Spawn @56
+//~ ERROR R-Spawn @60
+//~ ERROR R-Loan @65
 //~ UNCHECKED violation data-race
 effect Exec {
     tail op waker() -> Waker;

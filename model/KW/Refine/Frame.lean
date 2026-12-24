@@ -288,6 +288,10 @@ theorem fr_derefFrozen (r) : Fr (derefFrozen r) := by unfold derefFrozen; fr_tac
 fr_register fr_derefFrozen
 theorem fr_sharedWrite (q l) : Fr (sharedWrite q l) := by unfold sharedWrite; fr_tac
 fr_register fr_sharedWrite
+theorem fr_soleSlotHolder (p q) : Fr (soleSlotHolder p q) := by unfold soleSlotHolder; fr_tac
+fr_register fr_soleSlotHolder
+theorem fr_dropEnded (s) : Fr (dropEnded s) := by unfold dropEnded; fr_tac
+fr_register fr_dropEnded
 theorem fr_frozenCopy (q t l) : Fr (frozenCopy q t l) := by unfold frozenCopy; fr_tac
 fr_register fr_frozenCopy
 theorem fr_nodeCopy (t l) : Fr (nodeCopy t l) := by unfold nodeCopy; fr_tac
@@ -313,6 +317,13 @@ theorem fr_storageCells (q) : Fr (storageCells q) := by
   | gen pa g ih => rw [storageCells]; fr_tac
   | _ => rw [storageCells] <;> first | (intro _ h; cases h; done) | (intro _ _ h; cases h; done) | fr_tac
 fr_register fr_storageCells
+theorem fr_borrowsNode (q) : Fr (borrowsNode q) := by
+  induction q with
+  | deref r ih => rw [borrowsNode]; fr_tac
+  | field r f ih => rw [borrowsNode]; fr_tac
+  | gen pa g ih => rw [borrowsNode]; fr_tac
+  | _ => rw [borrowsNode] <;> first | (intro _ h; cases h; done) | (intro _ _ h; cases h; done) | fr_tac
+fr_register fr_borrowsNode
 theorem fr_storedInAll (t) (rs : List String) : Fr (storedInAll t rs) := by
   induction rs with
   | nil => rw [storedInAll]; fr_tac
@@ -714,9 +725,9 @@ theorem fr_answerLacks (t) : Fr (answerLacks t) := by unfold answerLacks; fr_tac
 fr_register fr_answerLacks
 theorem fr_resumeCheck (hi h e lv l) : Fr (resumeCheck hi h e lv l) := by unfold resumeCheck; fr_tac
 fr_register fr_resumeCheck
-theorem fr_frameAllocCancel (h e u lv l) : Fr (frameAllocCancel h e u lv l) := by
-  unfold frameAllocCancel; fr_tac
-fr_register fr_frameAllocCancel
+theorem fr_cancelCheck (h e u lv a l) : Fr (cancelCheck h e u lv a l) := by
+  unfold cancelCheck; fr_tac
+fr_register fr_cancelCheck
 theorem fr_handlerSig (h ed i) : Fr (handlerSig h ed i) := by unfold handlerSig; fr_tac
 fr_register fr_handlerSig
 theorem fr_queuePlace (q l) : Fr (queuePlace q l) := by unfold queuePlace; fr_tac

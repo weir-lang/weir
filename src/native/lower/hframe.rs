@@ -27,8 +27,11 @@ pub(super) enum HField<'a> {
     TCancel,
     /// The body is resumed cancelled.
     Cancel,
-    /// The suspension was inside `shield`.
+    /// The suspension just made was inside `shield`, for an executor that would cancel it.
     Shield,
+    /// How many shielded drives this thread was in when it last stepped the body, in a program
+    /// that has one (`LowerCtx::shielded_drives`): a suspension made in more is shielded.
+    Depth,
     /// The step frame of the body this installation drives: its own body's, which a
     /// task-making handler's drive tells apart from a task's continuation.
     Body,
@@ -57,6 +60,7 @@ impl HField<'_> {
             | HField::TCancel
             | HField::Cancel
             | HField::Shield
+            | HField::Depth
             | HField::Res(_)
             | HField::Exit
             | HField::Ans => true,
@@ -260,7 +264,8 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
     }
 
     /// The fields a suspending handler's `with` frame adds: the pending request, the tail-drive
-    /// flags (a tail `cancel` sets both), the cancel flag, whether the suspension is shielded, and one resume slot per op result.
+    /// flags (a tail `cancel` sets both), the cancel flag, whether the suspension is shielded,
+    /// the shielded drives around the body and one resume slot per op result.
     pub(super) fn suspend_fields(
         &mut self,
         decl: &HandlerDecl,
@@ -272,6 +277,9 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
         hf.push(HField::TCancel, MirTy::Bool);
         hf.push(HField::Cancel, MirTy::Bool);
         hf.push(HField::Shield, MirTy::Bool);
+        if !self.shielded_drives.is_empty() {
+            hf.push(HField::Depth, MirTy::Int);
+        }
         // A task-making handler resumes its table's continuations, of `Slots[T, _]`'s `T`.
         let tables: Vec<(&Ty, Span)> = (decl.fields.iter())
             .filter_map(|f| match &f.ty {
@@ -314,16 +322,12 @@ pub(super) fn makes_tasks(h: &HandlerDecl) -> bool {
     h.fields.iter().any(|f| matches!(f.ty, Ty::Slots(..)))
 }
 
-/// Whether clause `cl` submits a device op, whose completion comes back through `slot_take`.
-fn submits_device_op(cl: &Clause) -> bool {
+/// Whether clause `cl` submits a device op, whose completion comes back through `slot_take`: its
+/// perform site asks the runtime whether the op was cancelled, and reads its value there unless
+/// it is `Unit`'s, from the completion or from what a `resume` in `cl` handed over.
+pub(super) fn submits_device_op(cl: &Clause) -> bool {
     crate::check::any_expr(&cl.body, |e| {
         matches!(&e.kind, ExprKind::Call { callee, .. }
             if matches!(Builtin::from_name(callee), Some(Builtin::SlotSubmit)))
     })
-}
-
-/// Whether the perform site of clause `cl`'s op (result `op_ret`) reads its value from the
-/// runtime: the completion `slot_take` handed over, or what a `resume` in `cl` handed there.
-pub(super) fn takes_from_runtime(cl: &Clause, op_ret: &Ty) -> bool {
-    *op_ret != Ty::Unit && submits_device_op(cl)
 }

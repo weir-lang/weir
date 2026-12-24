@@ -53,6 +53,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             hand_cont: None,
             held_capture: None,
             in_clause: false,
+            in_shield: false,
             drive_site: None,
             par_branch: false,
             refl: Vec::new(),

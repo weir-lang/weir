@@ -27,6 +27,13 @@ pub struct Report {
     /// Where each `error_node` a body lowering made stands, which a reported error must account
     /// for (`account_error_nodes`).
     error_nodes: Vec<Span>,
+    /// Each field step whose base has no such field, with its report: the check makes it
+    /// (W-Name, W-Type) of a program that lowers, and it leads what follows from it in one that
+    /// does not.
+    no_fields: Vec<SurfaceError>,
+    /// Whether the declarations reported an error (`declared`): a struct may then lack a field
+    /// its text has, which nothing here says.
+    bad_decls: bool,
 }
 
 /// How far each list of a `Report` reached: what a trial lowering rolls back to.
@@ -36,6 +43,7 @@ pub struct Mark {
     unresolved: usize,
     ambiguous: usize,
     error_nodes: usize,
+    no_fields: usize,
 }
 
 /// The reports `keep_since` lifted off, which `restore` puts back after a rollback.
@@ -83,6 +91,7 @@ impl Report {
             unresolved: self.unresolved.len(),
             ambiguous: self.ambiguous.len(),
             error_nodes: self.error_nodes.len(),
+            no_fields: self.no_fields.len(),
         }
     }
 
@@ -104,6 +113,7 @@ impl Report {
     pub fn rollback(&mut self, m: Mark) {
         self.errors.truncate(m.errors);
         self.error_nodes.truncate(m.error_nodes);
+        self.no_fields.truncate(m.no_fields);
         self.ambiguous.truncate(m.ambiguous);
         self.unresolved.truncate(m.unresolved);
     }
@@ -199,10 +209,31 @@ impl Report {
         self.error_nodes.push(span);
     }
 
-    /// `lower_program`'s check once every body is lowered: each `error_node` stands where an
-    /// error was reported, so one with no error standing (a lowering that undid its report but
-    /// kept what it implied) is reported here, never elaborated as `()` in a program that checks.
+    /// Every declaration is lowered, and the bodies follow.
+    pub fn declared(&mut self) {
+        self.bad_decls = self.has_errors();
+    }
+
+    /// The field step at `span` names a field its base has not, as `msg` says.
+    pub fn no_field(&mut self, span: Span, msg: String) {
+        (self.no_fields).push(SurfaceError::new(SRule::Name, span, msg));
+    }
+
+    /// `lower_program`'s check once every body is lowered. A program that does not lower is
+    /// never checked, so the fields it names that are not there (`no_field`) are reported now,
+    /// first, unless a declaration was at fault. Each `error_node` stands where an error was reported, so one with no error
+    /// standing (a lowering that undid its report but kept what it implied) is reported here,
+    /// never elaborated as `()` in a program that checks.
     pub fn account_error_nodes(&mut self) {
+        if !self.bad_decls && (self.has_errors() || !self.error_nodes.is_empty()) {
+            let mut lead: Vec<SurfaceError> = Vec::new();
+            for e in std::mem::take(&mut self.no_fields) {
+                if !lead.iter().chain(&self.errors).any(|x| x.span == e.span) {
+                    lead.push(e);
+                }
+            }
+            self.errors.splice(..0, lead);
+        }
         if self.errors.is_empty()
             && let Some(&span) = self.error_nodes.first()
         {

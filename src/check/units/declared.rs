@@ -68,6 +68,14 @@ fn split_list(s: &str) -> Vec<&str> {
     }
 }
 
+/// The capability parameters of the type of callback parameter `p`.
+pub(in crate::check) fn fn_caps(p: Option<&Param>) -> &[CapParam] {
+    match p.map(|p| &p.ty) {
+        Some(Ty::Fn(t)) => &t.caps,
+        _ => &[],
+    }
+}
+
 /// `{a, b}` without its braces.
 fn braced(s: &str) -> Result<&str, String> {
     (s.strip_prefix('{').and_then(|s| s.strip_suffix('}')))
@@ -311,6 +319,13 @@ impl<'p> Checker<'p> {
                 aborts_held: Fact::new(),
                 tasks: BTreeSet::new(),
                 task_local: false,
+                cleanup_on: BTreeSet::new(),
+                in_cleanup: false,
+                quiet: BTreeSet::new(),
+            };
+            let own = Names {
+                caps: fn_caps(n.params.get(i)),
+                params: n.params,
             };
             for part in parts {
                 if let Some(cs) = part.strip_prefix("handed to ") {
@@ -329,6 +344,15 @@ impl<'p> Checker<'p> {
                     cb.tasks = n.caps(cs)?;
                 } else if part == ifacetext::TASK_LOCAL {
                     cb.task_local = true;
+                } else if let Some(on) = part.strip_prefix(ifacetext::CLEANUP_ON) {
+                    for x in split_list(on) {
+                        let (k, j) = x.split_once(" as ").ok_or("no capability of its own")?;
+                        cb.cleanup_on.insert((own.cap(j)?, n.cap(k)?));
+                    }
+                } else if part == ifacetext::IN_CLEANUP {
+                    cb.in_cleanup = true;
+                } else if let Some(cs) = part.strip_prefix(ifacetext::QUIET) {
+                    cb.quiet = own.caps(cs)?;
                 } else {
                     return Err(format!("`{part}` is no callback fact"));
                 }
@@ -464,6 +488,9 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
             aborts_held,
             tasks,
             task_local,
+            cleanup_on,
+            in_cleanup,
+            quiet,
         } = c;
         d.env.subset(*env)
             && reenters.is_subset(&d.reenters)
@@ -473,6 +500,9 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
             && fact(aborts_held, &d.aborts_held)
             && tasks.is_subset(&d.tasks)
             && (!task_local || d.task_local)
+            && cleanup_on.is_subset(&d.cleanup_on)
+            && (!in_cleanup || d.in_cleanup)
+            && quiet.is_subset(&d.quiet)
     };
     let callbacks = (callbacks.iter().zip(&y.callbacks)).all(|(c, d)| match (c, d) {
         (Some(c), Some(d)) => callback(c, d),
@@ -738,6 +768,9 @@ mod tests {
                 aborts_held,
                 tasks,
                 task_local,
+                cleanup_on,
+                in_cleanup,
+                quiet,
             } = cb;
             let joined: Fact = (pinned.iter())
                 .flat_map(|(_, _, f)| f.iter().cloned())
@@ -754,6 +787,9 @@ mod tests {
                 aborts_held: always(&aborts_held),
                 tasks,
                 task_local,
+                cleanup_on,
+                in_cleanup,
+                quiet,
             }
         };
         InstSummary {

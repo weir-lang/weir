@@ -5,7 +5,7 @@
 use table::{rows};
 use token::{IntTy};
 use ast::{Kind};
-use native::types::{TyId, Ty, INT, USIZE, BOOL, UNIT, BYTES, NEVER};
+use native::types::{TyId, Ty, INT, U32, USIZE, BOOL, UNIT, BYTES, NEVER};
 use native::index::{Index, Call, Expr, Callee, Root};
 use builtin::{Op, Device, Sys, Disk};
 use native::insts::{Cap};
@@ -72,6 +72,18 @@ fn answer(cx: &mut Cx, idx: &Index, d: Device) -> TyId with Alloc, Panic {
     prelude_ty(cx, idx, b"Result", &[ok, INT])
 }
 
+// The type of the op `o`'s operand `i` where that is an integer of a width, which a bare literal
+// takes.
+fn width(cx: &mut Cx, o: Callee, i: usize) -> Option<TyId> with Alloc, Panic {
+    let Callee::Op(Op::Device(d)) = o else { return None };
+    match (d, i) {
+        (Device::Listen | Device::Connect, 0) => Some(U32),
+        (Device::Listen | Device::Connect, 1) => Some(cx.types.of(Ty::Fixed(IntTy::U16))),
+        (Device::ReadAt | Device::WriteAt | Device::List, 2) => Some(USIZE),
+        _ => None,
+    }
+}
+
 // What the op that is operand `i` of `c` answers, and the operands the runtime takes: the op's
 // number, the descriptor lent, two buffers and two integers.
 fn operation(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Option<(TyId, [Val; 8])> with
@@ -94,8 +106,9 @@ fn operation(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Option<(TyId, [Val;
     let all = [Val::Bits(number), Val::Null, Val::Null, z, Val::Null, z, z, z];
     let (b, n) = (2usize, 6usize);
     let ip = z;
-    for e in rows(&idx.args, op.args) {
-        let o = expr(cx, idx, *e, None, To::Value);
+    for e in rows(&idx.args, op.args), i in 0.. {
+        let want = width(cx, op.callee, i);
+        let o = expr(cx, idx, *e, want, To::Value);
         if o.ty == NEVER || !live() { return None };
         match cx.types.get(o.ty) {
             // The one borrow that is no view is the descriptor's.

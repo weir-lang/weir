@@ -13,7 +13,8 @@ fn said(case: &str) -> String {
 }
 
 /// A log written by a task of `Evented`: `ToStderr` crosses its threads, `Filter` does not, and
-/// no help edits std, whose text is not the program's (decision 16115).
+/// no help edits std, whose text is not the program's (decision 16115), nor asks for `Net local`,
+/// which `Evented` does not meet.
 #[test]
 fn no_help_edits_std() {
     let src = |inner: &str| {
@@ -30,7 +31,9 @@ fn no_help_edits_std() {
     let (code, said) = check("with Filter(Level::Info, \"\");\n    ");
     assert!(code == 1 && said.contains("error[R-Bound]"), "{said}");
     assert!(
-        said.contains("write `Net local`") && !said.contains("<std>/log.weir"),
+        said.contains("declare it portable in the row")
+            && !said.contains("Net local")
+            && !said.contains("<std>/log.weir"),
         "{said}"
     );
 }

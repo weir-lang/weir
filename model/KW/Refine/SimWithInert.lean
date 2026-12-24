@@ -24,8 +24,8 @@ in_register inert_answerCheck
 theorem inert_resumeCheck (hi h e lv l) : Inert (Check.resumeCheck hi h e lv l) := by
   unfold Check.resumeCheck; in_tac
 in_register inert_resumeCheck
-theorem inert_frameAllocCancel (h e u lv l) : Inert (Check.frameAllocCancel h e u lv l) := by
-  unfold Check.frameAllocCancel; in_tac
-in_register inert_frameAllocCancel
+theorem inert_cancelCheck (h e u lv a l) : Inert (Check.cancelCheck h e u lv a l) := by
+  unfold Check.cancelCheck; in_tac
+in_register inert_cancelCheck
 
 end KW.Refine

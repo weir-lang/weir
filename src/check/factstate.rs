@@ -634,119 +634,202 @@ fn kept_against_zero(h: &Terms, b: &Terms) -> Terms {
     out.collect()
 }
 
-/// The head's bounds between two terms that the back edge entails and `kept_against_zero` does
-/// not imply (`Facts::widen`), in term order, but none of a term with more than `RELATED_CAP`
-/// of them either way. A bound the head holds through `0` the back edge entails through `0`
+/// The head `h`'s bounds between two terms that the back edge `b` entails and
+/// `kept_against_zero` does not imply (`Facts::widen`), or one path's that the other entails
+/// (`Facts::join_terms`). A bound the head holds through `0` the back edge entails through `0`
 /// exactly when `α(u) ≤ β(v)`, `α(u)` how far the back edge's `u − 0` exceeds the head's and
 /// `β(v)` how far its `0 − v` falls below, and it is not implied when `α(u) > 0` or `β(v) < 0`;
 /// so per term these partners are a range of the terms sorted by `β` (or `α`), counted by
 /// binary search, and only kept bounds are checked one by one. A term whose facts `b` holds as
-/// `h` does (`same`) has `α` and `β` 0 where finite, so it lies in no such range and counts at
-/// most its own kept bounds: only those are checked, and only the others' ranges are sorted.
-fn kept_relations(h: &Terms, b: &Terms) -> Vec<(Term, Term, i128)> {
-    let same = |t: &Term, n: &TermFacts| b.get(t) == Some(n);
-    let changed: Vec<Term> = (h.iter())
-        .filter(|(t, n)| !same(t, n))
-        .map(|(&t, _)| t)
-        .collect();
-    let up_k = |t: Term| {
-        Some(up(h, t))
-            .filter(|&c| up(b, t) <= c)
-            .unwrap_or(UNBOUNDED)
-    };
-    let down_k = |t: Term| {
-        Some(down(h, t))
-            .filter(|&c| down(b, t) <= c)
-            .unwrap_or(UNBOUNDED)
-    };
-    let entailed = |u: Term, v: Term| {
-        let c = get(h, u, v);
-        (c != UNBOUNDED && get(b, u, v) <= c && c < sum(up_k(u), down_k(v))).then_some(c)
-    };
-    let alpha = |t: Term| {
-        let (x, y) = (up(h, t), up(b, t));
+/// `h` does has `α` and `β` 0 where finite, so it lies in no such range and counts at most its
+/// own kept bounds: only those are checked, and only the others' ranges are sorted.
+struct Relations<'a> {
+    h: &'a Terms,
+    b: &'a Terms,
+    /// The terms of `h` whose facts `b` does not hold as `h` does, in term order.
+    changed: Vec<Term>,
+    /// `α` and `β` of each changed term that has one, sorted.
+    alphas: Vec<(i128, Term)>,
+    betas: Vec<(i128, Term)>,
+}
+
+impl<'a> Relations<'a> {
+    fn new(h: &'a Terms, b: &'a Terms) -> Relations<'a> {
+        let changed = (h.iter()).filter(|&(t, n)| b.get(t) != Some(n));
+        let mut r = Relations {
+            h,
+            b,
+            changed: changed.map(|(&t, _)| t).collect(),
+            alphas: Vec::new(),
+            betas: Vec::new(),
+        };
+        let sorted = |f: &dyn Fn(Term) -> Option<i128>| {
+            let mut s: Vec<(i128, Term)> = (r.changed.iter())
+                .filter_map(|&t| Some((f(t)?, t)))
+                .collect();
+            s.sort_unstable();
+            s
+        };
+        (r.alphas, r.betas) = (sorted(&|t| r.alpha(t)), sorted(&|t| r.beta(t)));
+        r
+    }
+
+    fn alpha(&self, t: Term) -> Option<i128> {
+        let (x, y) = (up(self.h, t), up(self.b, t));
         (x != UNBOUNDED && y != UNBOUNDED).then(|| y - x)
-    };
-    let beta = |t: Term| {
-        let (x, y) = (down(h, t), down(b, t));
+    }
+
+    fn beta(&self, t: Term) -> Option<i128> {
+        let (x, y) = (down(self.h, t), down(self.b, t));
         (x != UNBOUNDED && y != UNBOUNDED).then(|| x - y)
-    };
-    let through_zero = |u: Term, v: Term| matches!((alpha(u), beta(v)), (Some(a), Some(z)) if a <= z && (a > 0 || z < 0));
-    let sorted = |f: &dyn Fn(Term) -> Option<i128>| {
-        let mut s: Vec<(i128, Term)> = changed.iter().filter_map(|&t| Some((f(t)?, t))).collect();
-        s.sort_unstable();
-        s
-    };
-    let (alphas, betas) = (sorted(&alpha), sorted(&beta));
-    // Indices of `betas` with `through_zero(u, v)` for `α(u) = a`, of `alphas` for `β(v) = z`.
-    let outs = |a: i128| {
-        let lo = betas.partition_point(|e| e.0 < a);
-        lo..if a > 0 {
-            betas.len()
+    }
+
+    fn through_zero(&self, u: Term, v: Term) -> bool {
+        matches!((self.alpha(u), self.beta(v)), (Some(a), Some(z)) if a <= z && (a > 0 || z < 0))
+    }
+
+    /// The bound `u − v ≤ c` among them, if there is one.
+    fn entailed(&self, u: Term, v: Term) -> Option<i128> {
+        let (h, b) = (self.h, self.b);
+        let c = get(h, u, v);
+        let up_k = if up(b, u) <= up(h, u) {
+            up(h, u)
         } else {
-            betas.partition_point(|e| e.0 < 0)
+            UNBOUNDED
+        };
+        let down_k = if down(b, v) <= down(h, v) {
+            down(h, v)
+        } else {
+            UNBOUNDED
+        };
+        (c != UNBOUNDED && get(b, u, v) <= c && c < sum(up_k, down_k)).then_some(c)
+    }
+
+    /// The indices of `betas` with `through_zero(u, v)`.
+    fn outs(&self, u: Term) -> std::ops::Range<usize> {
+        let Some(a) = self.alpha(u) else {
+            return 0..0;
+        };
+        let lo = self.betas.partition_point(|e| e.0 < a);
+        lo..if a > 0 {
+            self.betas.len()
+        } else {
+            self.betas.partition_point(|e| e.0 < 0)
         }
-    };
-    let ins = |z: i128| match z < 0 {
-        true => 0..alphas.partition_point(|e| e.0 <= z),
-        false => alphas.partition_point(|e| e.0 <= 0)..alphas.partition_point(|e| e.0 <= z),
-    };
-    let kept_ones = |t: Term, out: bool| {
+    }
+
+    /// The indices of `alphas` with `through_zero(u, v)`.
+    fn ins(&self, v: Term) -> std::ops::Range<usize> {
+        let upto = |k: i128| self.alphas.partition_point(|e| e.0 <= k);
+        match self.beta(v) {
+            None => 0..0,
+            Some(z) if z < 0 => 0..upto(z),
+            Some(z) => upto(0)..upto(z),
+        }
+    }
+
+    /// The terms either path keeps a bound of `t` to (`out`), or from, in term order.
+    fn kept_ones(&self, t: Term, out: bool) -> Vec<Term> {
         let mut s: Vec<Term> =
-            (partners(h, t, Some(out)).chain(partners(b, t, Some(out)))).collect();
+            (partners(self.h, t, Some(out)).chain(partners(self.b, t, Some(out)))).collect();
         s.sort_unstable();
         s.dedup();
         s
-    };
-    let count = |t: Term, out: bool| {
-        let range = match out {
-            true => alpha(t).map_or(0, |a| outs(a).len()),
-            false => beta(t).map_or(0, |z| ins(z).len()),
-        };
-        let (mut add, mut sub) = (0, usize::from(through_zero(t, t)));
-        for u in kept_ones(t, out) {
+    }
+
+    /// How many of them are `t − u` (`out`), or `u − t`.
+    fn count(&self, t: Term, out: bool) -> usize {
+        let range = if out { self.outs(t) } else { self.ins(t) };
+        let (mut add, mut sub) = (0, usize::from(self.through_zero(t, t)));
+        for u in self.kept_ones(t, out) {
             let (x, y) = if out { (t, u) } else { (u, t) };
-            sub += usize::from(through_zero(x, y));
-            add += usize::from(entailed(x, y).is_some());
+            sub += usize::from(self.through_zero(x, y));
+            add += usize::from(self.entailed(x, y).is_some());
+        }
+        range.len() + add - sub
+    }
+
+    /// How many of `t`'s, counted as `count` does, `back`, the relations of `b` that `h` entails,
+    /// has too, so with the same constant: those through `0` where `α = β`, not 0.
+    fn shared(&self, back: &Relations, t: Term, out: bool) -> usize {
+        let (at, s) = match out {
+            true => (self.alpha(t), &self.betas),
+            false => (self.beta(t), &self.alphas),
+        };
+        let equal = |u: Term, v: Term| self.through_zero(u, v) && back.through_zero(u, v);
+        let range = at.filter(|&k| k != 0).map_or(0, |k| {
+            s.partition_point(|e| e.0 <= k) - s.partition_point(|e| e.0 < k)
+        });
+        let (mut add, mut sub) = (0, usize::from(equal(t, t)));
+        for u in self.kept_ones(t, out) {
+            let (x, y) = if out { (t, u) } else { (u, t) };
+            sub += usize::from(equal(x, y));
+            add += usize::from(self.entailed(x, y).is_some() && back.entailed(x, y).is_some());
         }
         range + add - sub
-    };
-    // An unchanged term's count is at most its kept bounds either way.
-    let demoted: Vec<Term> = (h.iter())
-        .filter(|(t, n)| has(&changed, **t) || n.rel.len() > RELATED_CAP)
-        .map(|(&t, _)| t)
-        .filter(|&t| count(t, true) > RELATED_CAP || count(t, false) > RELATED_CAP)
-        .collect();
-    let mut kept = Vec::new();
-    for &u in h.keys().filter(|&&u| !has(&demoted, u)) {
-        if !has(&changed, u) {
-            // Its kept bounds are `kept_ones`: `b` has the same, in term order.
-            for v in partners(h, u, Some(true)) {
-                if !has(&demoted, v)
-                    && let Some(c) = entailed(u, v)
+    }
+
+    /// The terms of `h` with more than `RELATED_CAP` bounds either way by `count`, in term
+    /// order. An unchanged term's count is at most its kept bounds either way.
+    fn over(&self, count: impl Fn(Term, bool) -> usize) -> Vec<Term> {
+        (self.h.iter())
+            .filter(|(t, n)| has(&self.changed, **t) || n.rel.len() > RELATED_CAP)
+            .map(|(&t, _)| t)
+            .filter(|&t| count(t, true) > RELATED_CAP || count(t, false) > RELATED_CAP)
+            .collect()
+    }
+
+    /// Them all, but none of a term of `demoted`, in term order.
+    fn list(&self, demoted: &[Term]) -> Vec<(Term, Term, i128)> {
+        let h = self.h;
+        let mut kept = Vec::new();
+        for &u in h.keys().filter(|&&u| !has(demoted, u)) {
+            if !has(&self.changed, u) {
+                // Its kept bounds are `kept_ones`: `b` has the same, in term order.
+                for v in partners(h, u, Some(true)) {
+                    if !has(demoted, v)
+                        && let Some(c) = self.entailed(u, v)
+                    {
+                        kept.push((u, v, c));
+                    }
+                }
+                continue;
+            }
+            let own = self.kept_ones(u, true);
+            for &(_, v) in &self.betas[self.outs(u)] {
+                if v != u && !has(&own, v) && !has(demoted, v) {
+                    kept.push((u, v, sum(up(h, u), down(h, v))));
+                }
+            }
+            for v in own {
+                if !has(demoted, v)
+                    && let Some(c) = self.entailed(u, v)
                 {
                     kept.push((u, v, c));
                 }
             }
-            continue;
         }
-        let own = kept_ones(u, true);
-        let range = alpha(u).map_or(0..0, outs);
-        for &(_, v) in &betas[range] {
-            if v != u && !has(&own, v) && !has(&demoted, v) {
-                kept.push((u, v, sum(up(h, u), down(h, v))));
-            }
-        }
-        for v in own {
-            if !has(&demoted, v)
-                && let Some(c) = entailed(u, v)
-            {
-                kept.push((u, v, c));
-            }
-        }
+        kept.sort_unstable();
+        kept
     }
-    kept.sort_unstable();
-    kept
+}
+
+/// A loop head's bounds between two terms that the back edge entails, in term order, but none of
+/// a term with more than `RELATED_CAP` of them either way.
+fn kept_relations(h: &Terms, b: &Terms) -> Vec<(Term, Term, i128)> {
+    let r = Relations::new(h, b);
+    r.list(&r.over(|t, out| r.count(t, out)))
+}
+
+/// Each path's bounds between two terms that the other entails, in term order, but none of a term
+/// that has more than `RELATED_CAP` either way in the two together, one both give counted once.
+fn joined_relations(x: &Terms, y: &Terms) -> [Vec<(Term, Term, i128)>; 2] {
+    let (r, s) = (Relations::new(x, y), Relations::new(y, x));
+    let together = |t: Term, out: bool| r.count(t, out) + s.count(t, out) - r.shared(&s, t, out);
+    let mut demoted = r.over(together);
+    demoted.extend(s.over(together));
+    demoted.sort_unstable();
+    [r.list(&demoted), s.list(&demoted)]
 }
 
 /// The terms whose facts `x` and `y` do not hold alike (an entry in one alone, or two entries
@@ -1316,7 +1399,7 @@ impl Facts {
 
     /// What holds on both paths: the bounds and disequalities of each that the other entails,
     /// which on closed facts is the weaker of each bound. The one operation behind every join,
-    /// and, one way, behind a loop head's widening (`kept_terms`).
+    /// and, one way, behind a loop head's widening (`widen_terms`).
     pub(super) fn join(a: &Facts, b: &Facts) -> Facts {
         let unstable = Facts::unstable_of(a, b);
         let out = match (a.infeasible, b.infeasible) {
@@ -1376,28 +1459,39 @@ impl Facts {
 
     /// The join of two feasible paths' tables.
     fn join_terms(x: &Rc<Terms>, y: &Rc<Terms>) -> Facts {
+        if Rc::ptr_eq(x, y) {
+            return Facts {
+                terms: Rc::clone(x),
+                ..Facts::default()
+            };
+        }
         let mut crowded = Vec::new();
-        let mut out = Facts::kept_terms(x, y, &mut crowded);
-        if !Rc::ptr_eq(x, y) {
-            for (&t, n) in kept_against_zero(y, x).iter() {
-                if n.up != UNBOUNDED {
-                    out.close_le(t, Term::Zero, n.up, &mut crowded);
-                }
-                if n.down != UNBOUNDED {
-                    out.close_le(Term::Zero, t, n.down, &mut crowded);
-                }
-                for &k in &n.ne {
-                    out.record_ne(t, k);
-                }
-                // Both paths entail it: kept as `kept_terms` keeps the other path's, whatever the
-                // joined bounds come to imply.
-                for &(u, c) in &n.dne {
-                    set_dne(Rc::make_mut(&mut out.terms), t, u, c);
-                }
+        let [first, second] = joined_relations(x, y);
+        let mut out = Facts {
+            terms: Rc::new(kept_against_zero(x, y)),
+            ..Facts::default()
+        };
+        for (u, v, c) in first {
+            out.close_le(u, v, c, &mut crowded);
+        }
+        for (&t, n) in kept_against_zero(y, x).iter() {
+            if n.up != UNBOUNDED {
+                out.close_le(t, Term::Zero, n.up, &mut crowded);
             }
-            for (u, v, c) in kept_relations(y, x) {
-                out.close_le(u, v, c, &mut crowded);
+            if n.down != UNBOUNDED {
+                out.close_le(Term::Zero, t, n.down, &mut crowded);
             }
+            for &k in &n.ne {
+                out.record_ne(t, k);
+            }
+            // Both paths entail it: kept as `kept_against_zero` keeps the other path's, whatever
+            // the joined bounds come to imply.
+            for &(u, c) in &n.dne {
+                set_dne(Rc::make_mut(&mut out.terms), t, u, c);
+            }
+        }
+        for (u, v, c) in second {
+            out.close_le(u, v, c, &mut crowded);
         }
         // Each uncapped path is tightened, and their join keeps the weaker of each bound, which
         // no disequality both entail sits on: it needs no tightening (past a cap it proves less).
@@ -1405,35 +1499,29 @@ impl Facts {
         out
     }
 
-    /// The facts of `h` that `b` entails, but none of a term with more than `RELATED_CAP`
-    /// bounds either way, closed; `crowded` gains the terms the cap, applied once by the
-    /// caller, must look at, so the result is the same in any order.
-    fn kept_terms(h: &Rc<Terms>, b: &Rc<Terms>, crowded: &mut Vec<Term>) -> Facts {
+    /// A loop head's widening of two feasible paths' tables: the facts of `h` that `b` entails,
+    /// but none of a term with more than `RELATED_CAP` bounds either way, closed, tightened, then
+    /// capped once, so the result is the same in any order. A kept bound the back edge does not
+    /// entail is dropped, and the bound through `0` left in its place may be one a kept
+    /// disequality sits on.
+    fn widen_terms(h: &Rc<Terms>, b: &Rc<Terms>) -> Facts {
+        let mut crowded = Vec::new();
         let mut out = Facts::default();
         if Rc::ptr_eq(h, b) {
             out.terms = Rc::clone(h);
         } else {
             out.terms = Rc::new(kept_against_zero(h, b));
             for (x, y, c) in kept_relations(h, b) {
-                out.close_le(x, y, c, crowded);
+                out.close_le(x, y, c, &mut crowded);
             }
         }
-        out
-    }
-
-    /// A loop head's widening of two feasible paths' tables: `kept_terms`, tightened, capped. A
-    /// kept bound the back edge does not entail is dropped, and the bound through `0` left in its
-    /// place may be one a kept disequality sits on.
-    fn widen_terms(h: &Rc<Terms>, b: &Rc<Terms>) -> Facts {
-        let mut crowded = Vec::new();
-        let mut out = Facts::kept_terms(h, b, &mut crowded);
         out.tighten_all(&mut crowded);
         out.cap(crowded);
         out
     }
 
     /// The loop head's facts after a back edge `back`: those of `head` that `back` still
-    /// entails, but none of a term with more than `RELATED_CAP` bounds either way (`kept_terms`).
+    /// entails, but none of a term with more than `RELATED_CAP` bounds either way (`widen_terms`).
     /// Bounds only weaken, so a loop reaches its fixpoint.
     pub(super) fn widen(head: &Facts, back: &Facts) -> Facts {
         // Contradictory facts differ in what they list, so keep the head's: else no fixpoint.
@@ -1710,10 +1798,12 @@ impl Subject {
     }
 }
 
-/// The elements `lo..hi` of the storage nodes `of` an `Element` node stands for.
+/// The elements `lo..hi` of the storage nodes `of` an `Element` node stands for, or of the
+/// storage at the fields `within` of each.
 #[derive(Clone, Debug)]
 pub(super) struct ElementRange {
     pub(super) of: BTreeSet<usize>,
+    pub(super) within: Rc<[path::Step]>,
     pub(super) lo: Affine,
     pub(super) hi: Affine,
 }

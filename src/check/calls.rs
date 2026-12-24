@@ -2458,8 +2458,11 @@ impl<'p> Checker<'p> {
                         && !named.contains(id)
                         && !matches!(ctx.locals[*id].ty(), Ty::Owner(..)) => {}
                 Binding::Local(id) => {
-                    if flow.get(*id) || self.local_is_copy(&ctx.locals[*id]) {
-                        let nid = cap.take(ctx, *id, true, &mut iflow, format_args!("`{n}`"));
+                    let owned = flow.get(*id) || self.local_is_copy(&ctx.locals[*id]);
+                    // One the body names holds no value here: its use there says why, as
+                    // uninitialised storage's (R-Init) or a moved value's (W-Move).
+                    if owned || (!by_value && named.contains(id)) {
+                        let nid = cap.take(ctx, *id, owned, &mut iflow, format_args!("`{n}`"));
                         captured.push((n.clone(), Binding::Local(nid)));
                     }
                 }
@@ -2977,9 +2980,7 @@ impl<'p> Checker<'p> {
             let outer = Pin {
                 why: pin.why.clone(),
                 nodes: nodes.collect(),
-                locked: pin.locked,
-                tasks: pin.tasks.clone(),
-                task_local: pin.task_local,
+                ..pin.clone()
             };
             pins.insert(g.clone(), outer);
         }
@@ -3594,11 +3595,25 @@ impl<'p> Checker<'p> {
         }
         // A closure passed here may run during this call: its edges are taken here.
         let mut here = call_eff(&got, None, Reach::default(), ctx.shield);
+        let callback = ctx.callback_of(callee).map(str::to_string);
+        // No type says what an unseen body does as cleanup: it may suspend on all it is handed.
+        // A function's callback parameter is its caller's to answer for, who supplies the
+        // closure; a clause's has no such caller, and a `dyn` box's body is seen by none.
+        match &callback {
+            _ if closure.is_some() => {}
+            Some(g) if ctx.clause.is_none() => {
+                for (i, c) in got.iter().enumerate() {
+                    let on = c.entered().filter(|u| here.susp_on.contains(u));
+                    here.cleanup_handed
+                        .extend(on.map(|u| (g.clone(), i, u)).collect::<Vec<_>>());
+                }
+            }
+            _ => here.cleanup_on = here.susp_on.clone(),
+        }
         for c in a.closures.iter().flatten() {
             here.join_here(c.eff.clone());
         }
         here.calls.extend(ctx.callback_args(args));
-        let callback = ctx.callback_of(callee).map(str::to_string);
         // A callback's or `dyn` box's body is typed by this signature, as instantiated here.
         let declared: Vec<Ty> = pts.iter().map(|t| t.map_regions(&cb_region)).collect();
         match (&closure, callback) {
@@ -3982,9 +3997,10 @@ impl<'p> Checker<'p> {
         };
         let holds_mut = self.has_mut_borrow(payload);
         let lends = |b: &usize| top.contains(b) || holds_mut && lent.contains(b);
-        // The stand-ins are this run's own; a loan of one may be older, kept across a loop's
-        // passes.
-        let taken = (ctx.nodes.loans.iter()).filter(|(_, l)| l.base.iter().any(lends));
+        // Of this run alone: a body run again takes its loans again under the ids of its first
+        // run, whose locals, ended since, still name them. One of the payload itself that an
+        // older holder keeps is met by the payload's own node (`top`).
+        let taken = (ctx.nodes.loans.range(first..)).filter(|(_, l)| l.base.iter().any(lends));
         let nodes: BTreeSet<usize> = (top.iter().copied())
             .chain(taken.map(|(&l, _)| l))
             .collect();
@@ -4979,14 +4995,15 @@ impl<'p> Checker<'p> {
                     // Elements `lo..hi` of it stand apart from the rest (R-Disjoint). A shared
                     // range of what has no origins, a static's (W-Const clause 7), has none.
                     let free = mutability == Mutability::Shared && ao.is_empty() && deps.is_empty();
-                    let lent = path.range.as_ref().filter(|_| !free).and_then(|(lo, hi)| {
+                    let ranged = !free && path.range.is_some();
+                    let lent = ranged.then_some(path).and_then(|path| {
                         let parts = (ao.clone(), deps.clone());
                         // The node stands for the elements: the storage behind the result's
                         // declared borrow.
                         let ty = (ret_sub.declared_borrow())
                             .map_or_else(|| ret_sub.clone(), |(_, t, _)| t.clone());
                         let call = (&f, args, inert);
-                        self.lend_elements(ctx, flow, call, (lo, hi), parts, ty, span)
+                        self.lend_elements(ctx, flow, call, path, parts, ty, span)
                     });
                     match lent {
                         Some(e) => {
@@ -5595,10 +5612,8 @@ impl<'p> Checker<'p> {
                     .map(|(at, m, why)| (*at, m.clone(), supplied(why, &got)))
                     .filter(|(_, _, why)| !why.is_empty())
                     .collect(),
-                nodes: BTreeSet::new(),
                 locked: sum.locked,
-                tasks: BTreeSet::new(),
-                task_local: false,
+                ..Pin::default()
             };
             // The callee calls it in tasks of the executors supplied for `tasks`, or of one it
             // installs itself (R-Held clause 8): the closure takes edges only to that executor
@@ -5732,6 +5747,7 @@ impl<'p> Checker<'p> {
                 here.join_here(c.eff.clone());
                 calls.extend(c.eff.calls.iter().cloned());
             }
+            self.callback_cleanup(ctx, (&what, p, sum), (c.as_deref(), a), &got, &mut here);
             // Code on the path of an abort out of the closure may move the task: what each of
             // its aborts carries must move with it, and a callback of this code it passes on or
             // calls carries the hold to this code's caller (R-Migrate clause 10).
@@ -5782,6 +5798,81 @@ impl<'p> Checker<'p> {
             ret = ret.branded(r);
         }
         (ExprInfo::new(ret, eff).with_origins(origins)).with_lent(lent_loan)
+    }
+
+    /// What the callback `a` supplies for parameter `p` of `callee` does as cleanup, which only
+    /// its code says (R-Envelope clause 5; `c`, its literal): what it suspends on as cleanup of
+    /// its own capability parameters it does on the instances of `got` the callee hands it
+    /// there, what it suspends on at all where the callee calls it as cleanup, and none of its
+    /// own the callee keeps quiet (`CallbackSummary::quiet`). A callback of this code passed on,
+    /// or that the literal calls, is this code's caller's to answer for in turn.
+    fn callback_cleanup(
+        &mut self,
+        ctx: &mut Ctx,
+        (callee, p, sum): (&str, &Param, &CallbackSummary),
+        (c, a): (Option<&ClosureSig>, &Expr),
+        got: &[CapInfo],
+        here: &mut Eff,
+    ) {
+        // Each of the callee's callback's capability parameters the code answers for: itself,
+        // or through a callback of this code handed it as its own `i`th.
+        let mut handed: Vec<(usize, Option<(String, usize)>)> = Vec::new();
+        for g in ctx.callback_args(std::slice::from_ref(a)) {
+            let n = declared::fn_caps(Some(p)).len();
+            handed.extend((0..n).map(|j| (j, Some((g.clone(), j)))));
+            if sum.in_cleanup {
+                here.cleanup_calls.insert(g);
+            }
+        }
+        if let Some(c) = c {
+            for (j, u) in c.cap_param_uids.iter().enumerate() {
+                if c.eff.cleanup_on.contains(u) {
+                    handed.push((j, None));
+                }
+                let on = c.eff.cleanup_handed.iter().filter(|(_, _, x)| x == u);
+                handed.extend(on.map(|(g, i, _)| (j, Some((g.clone(), *i)))));
+            }
+            if sum.in_cleanup {
+                here.cleanup_on.union(c.eff.susp_on.clone());
+                here.cleanup_calls.union(c.eff.calls.clone());
+            }
+        }
+        for (j, by) in handed {
+            let on = (sum.cleanup_on.iter().filter(|(i, _)| *i == j))
+                .filter_map(|(_, k)| got.get(*k))
+                .flat_map(CapInfo::entered);
+            match &by {
+                Some((g, i)) if ctx.clause.is_none() => {
+                    let on: Vec<_> = on.map(|u| (g.clone(), *i, u)).collect();
+                    here.cleanup_handed.extend(on);
+                }
+                _ => here.cleanup_on.extend(on),
+            }
+            if !sum.quiet.contains(&j) {
+                continue;
+            }
+            match by {
+                Some((g, i)) if ctx.clause.is_none() => {
+                    let quiet = BTreeSet::from([i]);
+                    ctx.pin_callbacks(
+                        [&g],
+                        &Pin {
+                            quiet,
+                            ..Pin::default()
+                        },
+                    );
+                }
+                // A clause's callback has no caller to check it: it may.
+                _ => {
+                    let x = declared::fn_caps(Some(p)).get(j).map_or("", |c| &c.name);
+                    self.err(
+                        Rule::Envelope,
+                        a.span,
+                        format!("the callback passed for `{}` may suspend on its capability `{x}` as cleanup, and {callee} hands it one whose handler may cancel it there and takes no `Alloc` for a clause run its cleanup needs, or answers a type other than `()`", p.name),
+                    );
+                }
+            }
+        }
     }
 
     /// R-Bound: each capability `got` supplies for a capability parameter of `f`, which
@@ -6008,6 +6099,15 @@ impl<'p> Checker<'p> {
                     if d.root.is_none() {
                         // This call is a hop of any chain that comes down through it.
                         d.root = root.map(|mut r| {
+                            // A bound narrowed to exclude migrating handlers refuses this call
+                            // too where it supplies one.
+                            r.admits = r.admits.filter(|a| {
+                                !got.iter().any(|c| {
+                                    c.handler.is_some()
+                                        && c.sig.migrates
+                                        && c.sig.effect == a.param.effect
+                                })
+                            });
                             let hop = Note {
                                 span: at_span,
                                 msg: format!("{callee} needs {req} here"),
@@ -6925,6 +7025,19 @@ impl<'p> Checker<'p> {
                 let at = KeptAt { who: &what, span };
                 self.keep_code(ctx, code, (&info, op), &at, &mut eff);
             }
+            // A clause this site cannot see may call one declared to take no A edge as cleanup
+            // (R-Envelope clauses 5, 11), where all it suspends on is.
+            if let Ty::Fn(f) = &p.ty
+                && (f.limit.as_ref()).is_some_and(|b| !self.idx.resolve_bound(b).edges.a)
+            {
+                taken
+                    .cleanup_calls
+                    .extend(ctx.callback_args(std::slice::from_ref(a)));
+                if let Some(c) = c {
+                    taken.cleanup_on.union(c.eff.susp_on.clone());
+                    taken.cleanup_calls.union(c.eff.calls.clone());
+                }
+            }
             let Some(c) = c else { continue };
             if p.held {
                 // A task takes edges only to the handler it is handed to, which stop at its
@@ -7206,10 +7319,7 @@ impl<'p> Checker<'p> {
             }
             let pin = Pin {
                 why: vec![(span, why, info.moves(Via::PinsArgs(op.to_string())))],
-                nodes: BTreeSet::new(),
-                locked: false,
-                tasks: BTreeSet::new(),
-                task_local: false,
+                ..Pin::default()
             };
             ctx.pin_callbacks(&inline.calls, &pin);
         }

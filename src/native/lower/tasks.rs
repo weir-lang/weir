@@ -28,6 +28,8 @@ pub(super) struct DriveCtx<'p> {
 /// What one drive of a body ended with, as a `with` body call would return it, and whether a
 /// prelude executor cancelled the suspension (the run halts once the cancel has unwound).
 pub(super) struct DriveOut {
+    /// The instance whose clauses the drive runs (`LowerCtx::in_shield`).
+    pub(super) inst: Inst,
     pub(super) dst: LocalId,
     pub(super) code: LocalId,
     pub(super) unw: LocalId,

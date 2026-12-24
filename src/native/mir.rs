@@ -1644,6 +1644,8 @@ rt_fns! {
     /// `with` body's frame and the group word's offset; the slot keeps the continuation's group.
     SlotMark = "weir_rt_slot_mark" (Ptr, Ptr, Ptr, Ptr, I64) -> Void;
     SlotCancelled = "weir_rt_slot_cancelled" () -> I8;
+    /// Adds to the shielded drives this thread is in, and answers how many it is in.
+    ShieldDepth = "weir_rt_shield_depth" (I64) -> I64;
     /// A `resume` (0) or `cancel` (1) of a continuation whose header `slot` is negative: the
     /// completion it holds goes to its perform site, or the cancel halts.
     SlotDrive = "weir_rt_slot_drive" (Ptr, I8) -> Void;

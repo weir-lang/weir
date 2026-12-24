@@ -387,12 +387,15 @@ impl<'p> Index<'p> {
         let mut out = Vec::with_capacity(decl.effect_args.len());
         out.push(this.clone());
         for (a, _) in decl.effect_args.iter().skip(1) {
-            let t = a.subst_ty(&sub);
-            // A parameter neither `Self` nor a bound determines leaves the arguments open.
-            if TypeParam::types(&decl.tparams).any(|tp| super::expansive::mentions(&t, &tp.name)) {
+            // A parameter neither `Self` nor a bound determines leaves the arguments open; what
+            // one is bound to may name a parameter of its own name, the use's.
+            let open = |tp: &TypeParam| {
+                super::expansive::mentions(a, &tp.name) && !sub.iter().any(|(n, _)| *n == tp.name)
+            };
+            if TypeParam::types(&decl.tparams).any(open) {
                 return None;
             }
-            out.push(t);
+            out.push(a.subst_ty(&sub));
         }
         Some(out)
     }

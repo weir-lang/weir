@@ -27,6 +27,12 @@ pub(super) const ABORTS_HELD: &str = "its aborts carried across a move: ";
 /// `task_local`; R-Held clause 8).
 pub(super) const TASKS: &str = "called in tasks of ";
 pub(super) const TASK_LOCAL: &str = "called in a task of its own executor";
+/// How a callback line says which capabilities it is handed as which of its own
+/// (`CallbackSummary::cleanup_on`), that it runs as cleanup (`in_cleanup`), and on which of its
+/// own a closure supplied may not suspend as cleanup (`quiet`; R-Envelope clause 5).
+pub(super) const CLEANUP_ON: &str = "its cleanup may suspend on ";
+pub(super) const IN_CLEANUP: &str = "called as cleanup";
+pub(super) const QUIET: &str = "its cleanup may not suspend on ";
 
 /// One item's interface: its header line, whether the item is `pub`, and its indented lines.
 #[derive(Clone, Debug, PartialEq, Eq)]

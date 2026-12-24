@@ -997,6 +997,7 @@ impl BodyLowerer<'_> {
                             }
                             self.errors.push(err);
                         }
+                        self.env.report.error_node(span);
                         MISSING_CAP.to_string()
                     }
                 }

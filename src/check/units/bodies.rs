@@ -221,6 +221,12 @@ impl<'p> Checker<'p> {
                         index,
                         local,
                         referents: flow.origins(local).clone(),
+                        written: self.mut_reach(
+                            &ctx,
+                            &flow,
+                            flow.origins(local).clone(),
+                            Grain::Nodes,
+                        ),
                         foot: Footprint::NONE.clone(),
                         moves: false,
                     }
@@ -423,6 +429,12 @@ impl<'p> Checker<'p> {
                     .map_or_else(Fact::new, |why| param_fact(&why, &cap_uids)),
                 tasks: pin.tasks.iter().filter_map(index).collect(),
                 task_local: pin.task_local,
+                cleanup_on: (eff.cleanup_handed.iter())
+                    .filter(|(g, ..)| *g == p.name)
+                    .filter_map(|(_, i, u)| Some((*i, index(u)?)))
+                    .collect(),
+                in_cleanup: eff.cleanup_calls.contains(&p.name),
+                quiet: pin.quiet,
             }));
         }
         let cap_reenters = (eff.reenter_caps.iter())

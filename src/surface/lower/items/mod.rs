@@ -932,6 +932,8 @@ fn lower_set(
         prog.canons.push(d.rebased(c, id));
     }
 
+    env.report.declared();
+
     // Passes 5 to 7: the bodies of the items the program reaches (`demand`), each pass's in its
     // list's order: handlers and trait impls first, so that a handler's inferred answer is known
     // to the `with`s after it, then drop glue, functions, effect-generic handlers' functions,

@@ -57,6 +57,9 @@ record!(CallbackSummary {
     aborts_held,
     tasks,
     task_local,
+    cleanup_on,
+    in_cleanup,
+    quiet,
 });
 
 record!(Edges { a, s });

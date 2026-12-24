@@ -240,7 +240,7 @@ fn ty_uses<'p>(t: &'p Ty, span: Span, out: &mut Vec<Use<'p>>) {
             args: args.iter().collect(),
             span,
         }),
-        Ty::Fn(f) => f.caps.iter().for_each(|c| {
+        Ty::Fn(f) | Ty::Dyn(_, _, _, f) => f.caps.iter().for_each(|c| {
             out.push(Use {
                 target: &c.effect,
                 args: c.effect_args.iter().map(|(t, _)| t).collect(),
@@ -279,6 +279,8 @@ fn param_uses<'p>(ps: &'p [Param], out: &mut Vec<Use<'p>>) {
 }
 
 fn block_uses<'p>(idx: &Decls<'p>, b: &'p Block, out: &mut Vec<Use<'p>>) {
+    // A variant's constructor names its enum's instance.
+    let enum_of = |n: &str| idx.variant(n).map(|(en, _)| en.name.as_str());
     walk_nodes(b, &mut |n| match n {
         Node::Let(_, _, Some((t, s)), _) => ty_uses(t, s, out),
         Node::Let(..) => {}
@@ -287,13 +289,14 @@ fn block_uses<'p>(idx: &Decls<'p>, b: &'p Block, out: &mut Vec<Use<'p>>) {
                 init: NewInit::Value(_),
                 ..
             } => {}
-            ExprKind::StructLit(n, targs, _) | ExprKind::New { name: n, targs, .. } => {
-                targ_uses(Some(n), targs, e.span, out)
+            ExprKind::StructLit(n, targs, _) => targ_uses(Some(n), targs, e.span, out),
+            ExprKind::New { name: n, targs, .. } => {
+                targ_uses(enum_of(n).or(Some(n)), targs, e.span, out)
             }
             ExprKind::Call { callee, targs, .. } => {
                 let target = match idx.fn_decl(callee) {
                     Some(f) => Some(f.name.as_str()),
-                    None => idx.variant(callee).map(|(en, _)| en.name.as_str()),
+                    None => enum_of(callee),
                 };
                 targ_uses(target, targs, e.span, out)
             }

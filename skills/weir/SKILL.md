@@ -42,7 +42,8 @@ Where the compiler and this page disagree, believe the compiler.
 
 - **A struct with `&mut self` methods owns what it works on**: `tokens: Buf<Token>`, not a `&[Token]` or a `&[u8]` beside fields that grow. Each call on such a borrow is R-Loan or R-Escape.
 - **Text** is taken apart by a function, `lex(text) -> Buf<Token>`, whose tokens may hold `text: &[u8]`. What the methods of the parser answer holds places and numbers: a tree is an `enum` of `Box` and `Buf`.
-- **Names** met again and again are numbered by a map local to that function, `HashMap<&[u8], usize>`; later code holds a `Buf` by number.
+- **Names** met again and again are numbered by a map local to that function, `HashMap<&[u8], usize>`, or an `Interner` where later code asks for the name again.
+- **What was seen** is a `HashSet`, which keeps the order of insertion: no `Buf` and `contains`.
 - **Links** in a list or a graph are `Option<usize>` into one `Buf` that owns the nodes. `Panic` is right for that indexing in private code.
 - **Errors** own nothing: an enum with positions.
 - **What a handler or a task produced** leaves through a local declared outside its `with`: a `&mut` in the handler, an `Atomic`, `Mutex` or `Join` for a task. `with Pool` and `with MemFs` answer `Unit`.
@@ -202,7 +203,7 @@ fn main() with Alloc, Stdout {
 //> trace:
 ```
 
-`with H(…);` lasts to the end of its block.
+`with H(…);` lasts to the end of its block. A clause's value is the operation's answer. A handler that changes one operation and leaves the others to the one outside ends in `..name`: `handler Loud() for Store with outer: Store, Stdout { fn put(key, v) { println(key); outer.put(key, v) } ..outer }`.
 
 `r?` returns the `Err` where the function's result is a `Result`, and throws it anywhere else, a `catch` closure included. There write the type: `let r: Result<Int, Error> = catch(|| …);`.
 
@@ -304,6 +305,7 @@ In a test:
 | Need | Item |
 |---|---|
 | collections | `std::buf::Buf`, `std::map::HashMap`, `std::btree::BTreeMap` (ordered), `std::set::HashSet`, `std::deque::Deque`, `std::heap::BinaryHeap`; `std::cmp::{min, max, Reverse}` |
+| rows named by a number; each distinct value numbered once | `std::id::{Table, IdMap, BitSet, Interner}` |
 | flags; stdin | `std::args::Parser`; `std::io::{read_line, read_to_end}` |
 | a file too large to hold | `std::fs::LineBlocks` |
 | time | `std::time::{Clock, Duration, Instant, sleep}` |

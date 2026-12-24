@@ -4552,7 +4552,7 @@ fn owned_cause_found_along_what_is_reached() {
         (
             "main.weir",
             sorted.to_string(),
-            "main.weir:12:9: error[R-Loan]: argument 1 holds the shared loan `Buf::get_ref(&self.items, _)`, ended by `sorted.sort()`: while a borrow is live, nothing else borrows its place `&mut` or writes it; a value of type parameter `T` counts as holding a borrow unless its bound says `owned` (`copy` admits `&U`): declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)\n",
+            "main.weir:12:9: error[R-Loan]: argument 1 holds the shared loan `&self.items`, ended by `sorted.sort()`: while a borrow is live, nothing else borrows its place `&mut` or writes it; a value of type parameter `T` counts as holding a borrow unless its bound says `owned` (`copy` admits `&U`): declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)\n",
         ),
         (
             "main.w",
@@ -7662,7 +7662,8 @@ fn kept_answer_enters_no_backing_at_the_exit() {
 /// took `migrates` from its effect's default is offered that atom with `any` first
 /// (`fixes-pub-migrate`); an installed `strict` handler and a parameter's `migrates` are both
 /// named (`fixes-mixed-strict`); a token that is no `Throw` gets the `shared` fix
-/// alone (`fixes-handler-only`); a `pub fn`'s declaration keeps its written opt-ins
+/// alone (`fixes-handler-only`); narrowing a parameter's `migrates` is not offered where the
+/// call supplies a handler that migrates (`fixes-net-migrates`); a `pub fn`'s declaration keeps its written opt-ins
 /// (`fixes-pub-declare-optin`, decision 6192).
 #[test]
 fn migrate_fixes_are_the_fixtures() {
@@ -7671,6 +7672,7 @@ fn migrate_fixes_are_the_fixtures() {
         "fixes-pub-migrate.weir",
         "fixes-mixed-strict.w",
         "fixes-handler-only.weir",
+        "fixes-net-migrates.weir",
         "fixes-pub-declare-optin.w",
     ] {
         let path = format!("tests/cli/{file}");

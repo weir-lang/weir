@@ -1396,8 +1396,8 @@ theorem unit_paramMuts_nil {p : Program} (hw : FragW4R p) {fl : Flow} :
       Bool.false_eq_true, ite_false] at ih ⊢
     exact ih
 
-theorem unit_paramFoots_nil {fl : Flow} (ids : List Nat) (ps : List Param)
-    (h : ∀ q ∈ ps, W4.tyW4 q.ty = true) : Check.paramFoots fl (ids.zip ps) = [] := by
+theorem unit_paramFoots_nil {p : Program} {c : Check.Ctx} {fl : Flow} (ids : List Nat) (ps : List Param)
+    (h : ∀ q ∈ ps, W4.tyW4 q.ty = true) : Check.paramFoots p c fl (ids.zip ps) = [] := by
   have hl : ∀ x ∈ ids.zip ps, W4.tyW4 x.2.ty = true := fun x hx => h _ (List.of_mem_zip hx).2
   unfold Check.paramFoots
   generalize ids.zip ps = l at hl
@@ -1477,6 +1477,7 @@ theorem unit_fn_qs {p : Program} {C : W2.Cert} {K : List (Check.Inst × Summary)
   qs_bindc; apply qs_modifyCtx; intro _ _
   simp only [hs.prog, unit_paramMuts_nil hw _ _ hpq, unit_paramFoots_nil _ _ hpq,
     List.isEmpty_nil, Bool.not_true, Bool.false_eq_true, ite_false]
+  qs_bindc; apply qs_getCtx; intro _ _
   refine unit_qs_gen fun s4 e4 => ?_
   have h4 : PInv s3 [scope0] fd.params ids s4 := by
     subst e4; exact h4₀.grow (unitGrow_referents _ _) rfl

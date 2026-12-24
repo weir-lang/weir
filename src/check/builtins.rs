@@ -145,14 +145,12 @@ impl<'p> Checker<'p> {
                 let hint = |_: &mut Self, i, _: &[ExprInfo]| (!fd(i)).then_some(Ty::Int);
                 let ops = self.check_operands(ctx, flow, (name, args), hint, span);
                 for (i, (x, a)) in ops.infos.iter().zip(args).enumerate() {
-                    if !fd(i) {
-                        self.expect_ty(&Ty::Int, &x.ty, a.span);
-                    } else if !matches!(&x.ty, Ty::Borrow(_, inner, _) if **inner == Ty::Fd)
-                        && !has_error(&x.ty)
-                    {
-                        let msg = format!("`{name}` takes `&Fd`, found `{}`", x.ty);
-                        self.err(Rule::Type, a.span, msg);
-                    }
+                    let want = if fd(i) {
+                        Ty::Borrow(Mutability::Shared, Box::new(Ty::Fd), None)
+                    } else {
+                        Ty::Int
+                    };
+                    self.expect_ty(&want, &x.ty, a.span);
                 }
                 eff.join(ops.eff);
                 ExprInfo::new(Ty::Int, eff)
@@ -328,7 +326,12 @@ impl<'p> Checker<'p> {
                 }
                 eff.join(self.through_backing(ctx, flow, &at, Role::Alloc, span));
                 let ty = Ty::RRef(r.clone(), Box::new(t.clone()));
-                if name == Builtin::LeakRef {
+                if cls == RegionClass::Pool {
+                    let msg = format!(
+                        "`{name}` takes an `Arena` or `Tracked` owner, not pool `{owner}` (use `gen_new`)"
+                    );
+                    self.err(Rule::RegionRef, span, msg);
+                } else if name == Builtin::LeakRef {
                     if self.destr(&t) != Destr::Forget {
                         self.err(
                             Rule::Forget,
@@ -336,34 +339,16 @@ impl<'p> Checker<'p> {
                             format!("`leak_ref` skips the destructor, so it requires a `forget` type; `{t}` is not"),
                         );
                     }
-                    return ExprInfo::new(ty, eff).with_origins(origins);
-                }
-                match cls {
-                    RegionClass::Arena => {
-                        if self.must_destroy(&t) {
-                            self.err(
-                                Rule::RegionRef,
-                                span,
-                                format!("arena `{r}` runs no destructors and frees no boxes, and `{t}` must be destroyed (use `tracked_arena`, or `leak_ref` for a `forget` type)"),
-                            );
-                        }
-                    }
-                    RegionClass::Tracked => {
-                        let (os, gets) = (&origins, &value_gets);
-                        let declared = at.declared.as_deref();
-                        self.check_released_payload(
-                            ctx, flow, cls, r, declared, &t, os, gets, span,
-                        );
-                    }
-                    RegionClass::Pool => {
-                        self.err(
-                            Rule::RegionRef,
-                            span,
-                            format!(
-                                "`{name}` takes an `Arena` or `Tracked` owner, not pool `{owner}` (use `gen_new`)"
-                            ),
-                        );
-                    }
+                } else if cls == RegionClass::Tracked {
+                    let (os, gets) = (&origins, &value_gets);
+                    let declared = at.declared.as_deref();
+                    self.check_released_payload(ctx, flow, cls, r, declared, &t, os, gets, span);
+                } else if self.must_destroy(&t) {
+                    self.err(
+                        Rule::RegionRef,
+                        span,
+                        format!("arena `{r}` runs no destructors and frees no boxes, and `{t}` must be destroyed (use `tracked_arena`, or `leak_ref` for a `forget` type)"),
+                    );
                 }
                 ExprInfo::new(ty, eff).with_origins(origins)
             }
@@ -1325,7 +1310,12 @@ impl<'p> Checker<'p> {
         eff: &mut Eff,
         span: Span,
     ) -> Vec<ExprInfo> {
-        let ops = self.check_operands(ctx, flow, (op.name(), oargs), |_, _, _| None, span);
+        // An unsuffixed literal takes the type its parameter has (R-IntLit clause 2).
+        let hint = |_: &mut Self, i: usize, _: &[ExprInfo]| {
+            let want = op.params().get(i)?.ty();
+            matches!(want, Ty::Fixed(_)).then_some(want)
+        };
+        let ops = self.check_operands(ctx, flow, (op.name(), oargs), hint, span);
         for (i, ((p, a), x)) in op.params().iter().zip(oargs).zip(&ops.infos).enumerate() {
             let want = p.ty();
             self.expect_ty(&want, &x.ty, a.span);
@@ -1584,6 +1574,8 @@ impl<'p> Checker<'p> {
         let ni = self.check_expr(ctx, flow, n);
         let ty = match &ni.ty {
             Ty::Int | Ty::Fixed(_) | Ty::Error => ni.ty.clone(),
+            // No branch runs, so the index is of any integer type.
+            Ty::Never => Ty::Int,
             t => {
                 let msg = format!("a `par` width is an integer, found `{t}`");
                 self.err(Rule::Type, n.span, msg);
@@ -1888,9 +1880,10 @@ impl<'p> Checker<'p> {
     }
 
     /// A built-in typed by its signature (`Spec::sig`): each operand checked by `check_operands`
-    /// against the type the signature gives it; `T` is the first `T` operand's type, which must
-    /// be of the signature's class and which the later ones take. The writes of the capability
-    /// node `held` run once the operands have (`check_panic_arith`).
+    /// against the type the signature gives it; `T` is the type of the first `T` operand that
+    /// returns, which must be of the signature's class and which the later ones take; the result
+    /// is `!` where none does. The writes of the capability node `held` run once the operands
+    /// have (`check_panic_arith`).
     pub(super) fn check_by_sig(
         &mut self,
         ctx: &mut Ctx,
@@ -1927,11 +1920,14 @@ impl<'p> Checker<'p> {
         let exp = exp.filter(|t| sig.admits(t));
         let hint = |_: &mut Self, i: usize, done: &[ExprInfo]| match sig.params[i] {
             SigTy::Bool => Some(Ty::Bool),
-            p => match (sig.params.iter().zip(done)).find(|(p, _)| **p == SigTy::T) {
-                Some((_, t)) if sig.admits(&t.ty) && p.amount() => Some(lane_ty(&t.ty)),
-                Some((_, t)) if sig.admits(&t.ty) => Some(t.ty.clone()),
-                _ => exp.cloned(),
-            },
+            p => {
+                let mut ts = sig.params.iter().zip(done).filter(|(p, _)| **p == SigTy::T);
+                match ts.find(|(_, t)| t.ty != Ty::Never) {
+                    Some((_, t)) if sig.admits(&t.ty) && p.amount() => Some(lane_ty(&t.ty)),
+                    Some((_, t)) if sig.admits(&t.ty) => Some(t.ty.clone()),
+                    _ => exp.cloned(),
+                }
+            }
         };
         let ops = self.check_operands(ctx, flow, (name, args), hint, span);
         if let Some(h) = held {
@@ -1953,6 +1949,8 @@ impl<'p> Checker<'p> {
                     amount = Some(x.ty.clone());
                 }
                 (_, Some(t)) => self.expect_ty(t, &x.ty, a.span),
+                (_, None) if x.ty == Ty::Never => {}
+                (p, None) if p.amount() && sig.admits(&x.ty) => amount = Some(x.ty.clone()),
                 (_, None) if sig.admits(&x.ty) => t = Some(x.ty.clone()),
                 (_, None) => {
                     if !has_error(&x.ty) {
@@ -1963,7 +1961,10 @@ impl<'p> Checker<'p> {
                 }
             }
         }
-        let ty = match (sig.ret, t.expect("a signature has a `T` operand")) {
+        let Some(t) = t else {
+            return (ExprInfo::new(Ty::Never, ops.eff), amount);
+        };
+        let ty = match (sig.ret, t) {
             (SigTy::OptionT, t) => option_of(t),
             (SigTy::Bool, Ty::Simd(n, lane)) => Ty::Mask(n, lane),
             (SigTy::Bool, _) => Ty::Bool,

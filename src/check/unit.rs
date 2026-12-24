@@ -18,8 +18,9 @@ pub(super) enum InsideSite<'a> {
 }
 
 impl<'p> Checker<'p> {
-    /// W-Name: each bound bound expression `b` names is a `bound` item, and each effect its
-    /// `names` components name is declared. Whether all are.
+    /// W-Name: each limit the bound expression `b` names is a `limit` item, and each effect its
+    /// `names` components name is declared. Whether all are: a name that resolves to nothing
+    /// would limit nothing.
     pub(super) fn check_bound_names(&mut self, b: &BoundExpr, span: Span) -> bool {
         let mut ok = true;
         for n in b.bound_names() {
@@ -39,6 +40,11 @@ impl<'p> Checker<'p> {
             }
         }
         ok
+    }
+
+    /// Whether `atom` of a written row is a ground atom or a declared effect (W-Name clause 8).
+    pub(super) fn row_atom_declared(&self, atom: &str) -> bool {
+        GroundAtom::from_name(atom).is_some() || self.idx.effect_decl(atom).is_some()
     }
 
     pub(super) fn handler_instance(&self, h: &'p HandlerDecl) -> usize {
@@ -503,13 +509,14 @@ impl<'p> Checker<'p> {
                     Some(_) => {}
                 }
             }
-            // A row wildcard's `names except` list, as a bound expression's (W-Name).
-            let excepted = (p.bound.row.iter().flatten()).flat_map(|a| match a {
+            // Its atoms, and a row wildcard's `names except` list, as a bound expression's
+            // (W-Name).
+            let named = (p.bound.row.iter().flatten()).flat_map(|a| match a {
                 BoundRowAtom::Rest { except, .. } => except.as_deref().unwrap_or_default(),
-                BoundRowAtom::Name(_) => &[],
+                BoundRowAtom::Name(n) => std::slice::from_ref(n),
             });
-            for e in excepted {
-                if !self.idx.effect_decl(e.as_str()).is_some() {
+            for e in named {
+                if !self.row_atom_declared(e) {
                     let msg = format!("bound row names unknown effect `{e}`");
                     self.err(Rule::Name, at, msg);
                 }

@@ -1,5 +1,7 @@
 //! Expressions: variables, struct literals, assignment and origin stores.
 
+use std::borrow::Cow;
+
 use super::places::{Landing, NODE_MOVE, RegionStore, derefs, is_node};
 use super::*;
 
@@ -497,7 +499,7 @@ impl<'p> Checker<'p> {
                 if !arg.out {
                     self.init_read(ctx, flow, place, span);
                 }
-                self.no_node_borrow(ctx, place, span);
+                self.no_node_borrow(ctx, *m, place, span);
                 if !ctx.builtin_operands.contains(&e.id) {
                     self.cell_borrow(ctx, place, span);
                 }
@@ -681,7 +683,9 @@ impl<'p> Checker<'p> {
                 let info = self.check_block_typed(ctx, flow, b, exp);
                 let inner = std::mem::replace(&mut ctx.destroyed_tparams, outer);
                 ctx.destroyed_tparams.extend(inner.iter().cloned());
-                self.within_check((ctx, flow), bound, (&info.eff, &inner), span);
+                if self.check_bound_names(bound, span) {
+                    self.within_check((ctx, flow), bound, (&info.eff, &inner), span);
+                }
                 info
             }
             ExprKind::Shield(b) => {
@@ -873,6 +877,8 @@ impl<'p> Checker<'p> {
                         continue;
                     }
                     match ctx.lookup(n) {
+                        // Its use in the body is W-Move already.
+                        Some(Binding::Local(id)) if self.dead(ctx, flow, *id) => {}
                         Some(Binding::Local(id)) => captured.extend([*id]),
                         // A capability it uses: calling it uses the instance (R-Escape).
                         Some(Binding::Cap(c)) => captured.extend(c.node),
@@ -2125,15 +2131,22 @@ impl<'p> Checker<'p> {
             let hi_id = bound(self, ctx, flow, "<for hi>", hi, &ih.ty);
             (il, ih, lo_id, hi_id)
         };
-        let ty = match (&il.ty, &ih.ty) {
-            (Ty::Error, _) | (_, Ty::Error) => Ty::Error,
-            (t, _) if int(t) => {
+        // A lower bound that never returns leaves the variable's type to the upper one, and two
+        // leave it any integer type, the body never running.
+        let (first, at) = match il.ty {
+            Ty::Never => (&ih.ty, hi.span),
+            _ => (&il.ty, lo.span),
+        };
+        let ty = match first {
+            _ if il.ty == Ty::Error || ih.ty == Ty::Error => Ty::Error,
+            Ty::Never => Ty::Int,
+            t if int(t) => {
                 self.expect_ty(t, &ih.ty, hi.span);
                 t.clone()
             }
-            (t, _) => {
+            t => {
                 let msg = format!("a `for` bound is an integer, found `{t}`");
-                self.err(Rule::Type, lo.span, msg);
+                self.err(Rule::Type, at, msg);
                 Ty::Error
             }
         };
@@ -2270,7 +2283,11 @@ impl<'p> Checker<'p> {
     ) -> ExprInfo {
         // A literal stored into a field or through a borrow takes the place's width.
         let place_exp = self.pure_place(ctx, place).map(|p| p.ty.into_owned());
+        let takes = matches!(rhs.kind, ExprKind::Borrow(Mutability::Mut, _));
+        let replaced = takes.then(|| self.replaced_holders(ctx, flow, place));
+        self.replacing = replaced.flatten().map(|hs| (rhs.id, hs));
         let info = self.check_expr_expected(ctx, flow, rhs, place_exp.as_ref());
+        self.replacing = None;
         // A store into a `Gen` node checks the handle once the value is evaluated: the value
         // is pending until then, and the store's own operand at that panic site (R-Edge 11).
         let node = self.passes(ctx, place, is_node);
@@ -2310,6 +2327,10 @@ impl<'p> Checker<'p> {
                     self.err(Rule::Name, span, format!("`{x}` is not a local"));
                     return ExprInfo::new(Ty::Unit, eff);
                 };
+                // A closure refills no capture the enclosing code moved out (W-Move).
+                if ctx.locals[id].captured && !self.use_local(ctx, flow, id, false, span) {
+                    return ExprInfo::new(Ty::Unit, eff);
+                }
                 let ty = ctx.locals[id].ty().clone();
                 if !self.field_escape(&rt, &ty, span) {
                     self.expect_ty(&ty, &rt, rhs.span);
@@ -2392,6 +2413,18 @@ impl<'p> Checker<'p> {
                     let v = ExprInfo::of(rt.clone()).with_origins(origins.clone());
                     self.site_owns = Some((v, "the value stored into a `Gen` node".into()));
                 }
+                // A store over all a local holds a borrow in uses none it held: an ended one is
+                // replaced, not read (R-Loan clause 28).
+                if let Some(id) = self.sole_slot_holder(ctx, place)
+                    && flow
+                        .origins(id)
+                        .iter()
+                        .any(|&o| ctx.ended_loan(o).is_some())
+                {
+                    let mut held = flow.origins(id).clone();
+                    held.retain(|&o| ctx.ended_loan(o).is_none());
+                    flow.set_origins(&ctx.locals, id, held);
+                }
                 let (pt, pe, _) = self.place_ty(ctx, flow, place);
                 self.site_owns = None;
                 self.place_region_writes(ctx, flow, &pe.gets, span);
@@ -2462,14 +2495,24 @@ impl<'p> Checker<'p> {
                     let written = (!raw).then_some(&pt);
                     self.retire_variants_by(ctx, flow, &t, writer.as_slice(), written);
                 }
-                // `*p = v` replaces a whole referent: only through `&mut` (`&T` is
-                // `shared_write`'s, in `write_access`). `p` is walked again after the store: a
-                // use that the store's retired variants may have ended (R-ShapeStable).
+                // `*p = v` replaces a whole referent or payload, through a borrow (`&T` is
+                // `shared_write`'s, in `write_access`), a `Box` or a handle, whose payload is
+                // written in place through any copy (W-Type clause 18). `p` is walked again after
+                // the store: a use that the store's retired variants may have ended
+                // (R-ShapeStable).
                 if let ExprKind::Deref(..) = place.kind {
                     let (bt, _, root) = self.place_walk(ctx, flow, base, &mut BTreeSet::new());
                     if root == Root::State {
                         self.err(Rule::Type, span, "cannot assign through `self`");
-                    } else if !matches!(bt, Ty::Borrow(..) | Ty::Gen(..) | Ty::Error) {
+                    } else if !matches!(
+                        bt,
+                        Ty::Borrow(..)
+                            | Ty::Gen(..)
+                            | Ty::Boxed(..)
+                            | Ty::RRef(..)
+                            | Ty::Rc(..)
+                            | Ty::Error
+                    ) {
                         self.err(Rule::Type, span, format!("cannot assign through `{bt}`"));
                     }
                 }
@@ -2829,22 +2872,95 @@ impl<'p> Checker<'p> {
         if fields.is_empty() || l.captured || !matches!(l.kind, LocalKind::Var(_)) {
             return None;
         }
-        let mut ty = l.ty().clone();
-        for f in fields.into_iter().rev() {
-            let Ty::Named(s, home, args) = &ty else {
-                return None;
+        (self.sole_slot(l.ty(), fields.into_iter().rev())).then_some(id)
+    }
+
+    /// Whether every field of a `ty` beside the path `fields` holds no borrow and needs no
+    /// destruction.
+    fn sole_slot<'f>(&self, ty: &Ty, fields: impl Iterator<Item = &'f str>) -> bool {
+        let mut ty = Cow::Borrowed(ty);
+        for f in fields {
+            let Ty::Named(s, home, args) = &*ty else {
+                return false;
             };
             let home = home.as_deref();
-            for g in (self.idx.struct_decl(s)?.fields.iter()).filter(|g| g.name != f) {
-                let t = self.idx.field_ty_at(s, home, args, &g.name)?;
-                if self.carries_borrow(&t) || self.must_destroy(&t) {
-                    return None;
+            let Some(decl) = self.idx.struct_decl(s) else {
+                return false;
+            };
+            for g in decl.fields.iter().filter(|g| g.name != f) {
+                match self.idx.field_ty_at(s, home, args, &g.name) {
+                    Some(t) if !self.carries_borrow(&t) && !self.must_destroy(&t) => {}
+                    _ => return false,
                 }
             }
-            ty = self.idx.field_ty_at(s, home, args, f)?;
+            let Some(t) = self.idx.field_ty_at(s, home, args, f) else {
+                return false;
+            };
+            ty = Cow::Owned(t);
         }
-        Some(id)
+        true
     }
+
+    /// What holds the value a store into `place` replaces, and no other borrow: the local the
+    /// place is a path of (`sole_slot_holder`), or a local `&mut` it goes through (`*pr`,
+    /// `(*q).m`), which a store's value is added to as well, with the one storage that points
+    /// to, by the types, where no field beside the path to the place holds a borrow. Where the
+    /// store may land in a third (`store_reach`), that one comes to hold the value too, so none.
+    fn replaced_holders(&self, ctx: &Ctx, flow: &Flow, place: &Expr) -> Option<BTreeSet<usize>> {
+        if let Some(id) = self.sole_slot_holder(ctx, place) {
+            return Some(BTreeSet::from([id]));
+        }
+        let mut below = Vec::new();
+        let mut p = place;
+        while let ExprKind::Field(b, f) = &p.kind {
+            below.push(f.as_str());
+            p = b;
+        }
+        if let ExprKind::Deref(b, _) = &p.kind {
+            p = b;
+        }
+        let root = ctx.var_local(p).filter(|&r| !ctx.locals[r].captured)?;
+        let ptr = ctx.locals[root].ty();
+        if !matches!(ptr, Ty::Borrow(Mutability::Mut, ..)) {
+            return None;
+        }
+        let into = |x: usize| (ctx.stood_ty(x)).is_none_or(|t| self.idx.may_write_into(ptr, t));
+        let held = flow.origins(root);
+        let mut lent = (held.iter())
+            .filter_map(|o| ctx.nodes.loans.get(o))
+            .flat_map(|l| l.base.iter().map(move |&x| (x, &l.path)))
+            .filter(|&(x, _)| into(x));
+        let (at, path) = match lent.next() {
+            Some((x, path)) if lent.all(|(y, p)| (y, p) == (x, path)) => (x, &path[..]),
+            Some(_) => return None,
+            None => {
+                let mut nodes = (held.iter().copied())
+                    .filter(|&o| ctx.locals[o].kind != LocalKind::Loan && into(o));
+                let x = nodes.next().filter(|_| nodes.next().is_none())?;
+                (x, &[][..])
+            }
+        };
+        let fields: Option<Vec<&str>> = (path.iter())
+            .map(|s| match s {
+                Step::Field(f) => Some(&**f),
+                _ => None,
+            })
+            .chain(below.into_iter().rev().map(Some))
+            .collect();
+        let holders = BTreeSet::from([root, at]);
+        // A loan, an old value's node and a variant's are no storage a store lands in.
+        let holds = |x: &usize| match ctx.locals[*x].kind {
+            LocalKind::Loan | LocalKind::Generation | LocalKind::Replaced | LocalKind::Variant => {
+                false
+            }
+            _ => ctx.stood_ty(*x).is_none_or(|t| self.carries_borrow(t)),
+        };
+        let lands = |hs| self.store_reach(ctx, flow, hs);
+        (self.sole_slot(ctx.stood_ty(at)?, fields?.into_iter())
+            && (lands(&BTreeSet::from([root])).iter()).all(|x| holders.contains(x) || !holds(x)))
+        .then_some(holders)
+    }
+
     /// The type of a place expression, without moving its root; whether it is rooted at a
     /// handler's `self`. Handler state used whole is W-Type, typed `Ty::Error`.
     pub(super) fn place_ty(&mut self, ctx: &mut Ctx, flow: &mut Flow, e: &Expr) -> (Ty, Eff, bool) {
@@ -3571,7 +3687,7 @@ impl<'p> Checker<'p> {
             self.err(Rule::Type, scrutinee.span, msg);
         }
         self.init_read(ctx, flow, scrutinee, scrutinee.span);
-        self.no_node_borrow(ctx, scrutinee, scrutinee.span);
+        self.no_node_borrow(ctx, m, scrutinee, scrutinee.span);
         self.cell_borrow(ctx, scrutinee, scrutinee.span);
         let (ty, eff, from_self) = self.place_ty(ctx, flow, scrutinee);
         // A place of type `!` is not read through `check_expr`: its path dies here.
@@ -4569,23 +4685,40 @@ impl Ctx {
     /// An `Element` node a pass made stands for a range of the storage it lends from and holds
     /// no value (R-Disjoint clause 1), so it ends with the iteration only as a name: on the back
     /// edge, what is declared before the loop and depends on one depends on what the node
-    /// depends on (the storage and its shape node) instead, its range forgotten.
+    /// depends on (the storage and its shape node) instead, its range forgotten. So does the
+    /// shared loan a range took (`element_loan`): what depends on it depends on the shared loans
+    /// it refines, each of storage the range lies in, which every write that would end it ends.
+    /// Not one refining an `&mut`'s loan, which a write through that `&mut` leaves, nor one
+    /// refining none.
     fn widen_iteration_elements(&self, back: &mut Flow, n0: usize) {
         let element = |x: usize| x >= n0 && self.locals[x].kind == LocalKind::Element;
         if back.dead || !(n0..self.locals.len()).any(element) {
             return;
         }
+        let shared = |x: usize| (self.nodes.loans.get(&x)).filter(|l| !l.excl);
+        let refined = |x: usize| {
+            shared(x)
+                .filter(|l| x >= n0 && !l.base.is_empty() && l.base.iter().all(|&b| element(b)))
+                .map(|l| &l.via)
+                .filter(|via| !via.is_empty() && via.iter().all(|&v| shared(v).is_some()))
+        };
         for h in 0..n0 {
-            if !back.origins(h).iter().any(|&x| element(x)) {
+            if !(back.origins(h).iter()).any(|&x| element(x) || refined(x).is_some()) {
                 continue;
             }
             let (mut out, mut seen) = (BTreeSet::new(), BTreeSet::new());
             let mut work: Vec<usize> = back.origins(h).iter().copied().collect();
             while let Some(x) = work.pop() {
-                if !element(x) {
+                if element(x) {
+                    if seen.insert(x) {
+                        work.extend(back.origins(x).iter().copied());
+                    }
+                } else if let Some(via) = refined(x) {
+                    if seen.insert(x) {
+                        work.extend(back.origins(x).iter().chain(via).copied());
+                    }
+                } else {
                     out.insert(x);
-                } else if seen.insert(x) {
-                    work.extend(back.origins(x).iter().copied());
                 }
             }
             back.set_origins(&self.locals, h, out);

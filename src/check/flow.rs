@@ -1011,6 +1011,10 @@ impl Origins {
     pub(super) fn held_loans(&self) -> impl Iterator<Item = usize> + '_ {
         self.loans.keys().copied()
     }
+    /// The locals whose origins name loan `l`.
+    pub(super) fn holders_of(&self, l: usize) -> impl Iterator<Item = usize> + '_ {
+        self.loans.get(&l).into_iter().flatten().copied()
+    }
     /// Every holder of node `from` but those in `keep` holds the nodes `to` instead.
     fn rename<'a>(
         &mut self,
@@ -1892,8 +1896,12 @@ impl NodeFacts {
             // facts here say of the bounds: ghost terms are fixed, so it holds wherever it runs.
             elements: (elements.iter())
                 .filter_map(|(e, r)| {
-                    let of = r.of.iter().filter_map(early).collect();
-                    Some((early(e)?, super::factstate::ElementRange { of, ..*r }))
+                    let r = super::factstate::ElementRange {
+                        of: r.of.iter().filter_map(early).collect(),
+                        within: r.within.clone(),
+                        ..*r
+                    };
+                    Some((early(e)?, r))
                 })
                 .collect(),
             // Loans keep their places inside (R-Loan): a write in the body ends the captured ones.
@@ -2373,13 +2381,13 @@ impl Ctx {
         })
     }
 
-    /// A new `Element` node for elements `lo..hi` of storage `of`, its bounds ghost terms
-    /// fixed here, as a call lends it (`lend_elements`) or writes one slot of it (R-Footprint
-    /// clause 1, `slot_range`).
+    /// A new `Element` node for elements `lo..hi` of the storage at the fields `within` of
+    /// `of`, its bounds ghost terms fixed here, as a call lends it (`lend_elements`) or writes
+    /// one slot of it (R-Footprint clause 1, `slot_range`).
     pub(super) fn element_node(
         &mut self,
         flow: &mut Flow,
-        of: BTreeSet<usize>,
+        (of, within): (BTreeSet<usize>, Rc<[Step]>),
         (lo, hi): (Affine, Affine),
         ty: Ty,
         span: Span,
@@ -2400,7 +2408,8 @@ impl Ctx {
         };
         let info = LocalInfo::new(&name, LocalKind::Element, ty, self.level, span);
         self.locals.push(info);
-        self.nodes.elements.insert(id, ElementRange { of, lo, hi });
+        let range = ElementRange { of, within, lo, hi };
+        self.nodes.elements.insert(id, range);
         id
     }
 
@@ -2423,10 +2432,10 @@ impl Ctx {
             || (self.clause.as_ref()).is_some_and(|c| c.clause_param_refs.values().any(|&r| r == x))
     }
     /// R-Footprint clause 4: a write that may change a shape in `targets` (`retire_variants`)
-    /// changes one behind each `&mut` parameter whose entry referent they include.
+    /// changes one behind each `&mut` parameter it could be written through at entry.
     pub(super) fn note_shape_write(&mut self, targets: &BTreeSet<usize>) {
         for pf in &mut self.param_foots {
-            if !pf.referents.is_disjoint(targets) {
+            if !pf.written.is_disjoint(targets) {
                 pf.moves = true;
             }
         }
@@ -3226,6 +3235,10 @@ pub(super) struct Pin {
     /// A task of an executor this code installs itself calls it: the closure supplied, which
     /// cannot name that executor, takes no edge (R-Held clause 8).
     pub(super) task_local: bool,
+    /// Its own capability parameters, by index, that some call hands an instance which may
+    /// cancel it there and has no place for a clause its cleanup runs (R-FrameAlloc clause 8,
+    /// R-Clause clause 13): the closure supplied does not suspend on one as cleanup.
+    pub(super) quiet: BTreeSet<usize>,
 }
 
 impl Pin {
@@ -3239,6 +3252,7 @@ impl Pin {
         self.locked |= o.locked;
         self.tasks.extend(o.tasks.iter().copied());
         self.task_local |= o.task_local;
+        self.quiet.extend(o.quiet.iter().copied());
     }
 }
 

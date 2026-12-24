@@ -1073,7 +1073,7 @@ impl<'a> BodyLowerer<'a> {
         let core = if !owner && self.local(name).is_some() {
             self.binder_core(name)
         } else {
-            self.env.local_name(name, owner)
+            self.env.local_name(name, owner, at.map(|s| s.file))
         };
         self.bind_local_as(name, at, ty, core.clone());
         core
@@ -1084,7 +1084,7 @@ impl<'a> BodyLowerer<'a> {
     /// of the body it starts names a slot outside it.
     pub fn bind_param(&mut self, name: &str, at: Option<Span>, ty: ITy) -> String {
         let owner = self.names_region(&ty);
-        let core = self.env.local_name(name, owner);
+        let core = self.env.local_name(name, owner, at.map(|s| s.file));
         self.bind_local_as(name, at, ty, core.clone());
         core
     }
@@ -2455,9 +2455,20 @@ impl<'a> BodyLowerer<'a> {
                 ITy::Error
             }
             ExprKind::Var(x) if x == "self" && self.self_ty.is_none() => {
-                self.state_field_ty(&field.name, field.span)
+                let ft = self.state_field_ty(&field.name, field.span);
+                if matches!(ft, ITy::Error) {
+                    let msg = format!("the handler has no field `{}`", field.name);
+                    self.env.report.no_field(span, msg);
+                }
+                ft
             }
-            _ => self.project_field_ty(&base_ty, &field.name, field.span),
+            _ => {
+                let ft = self.project_field_ty(&base_ty, &field.name, field.span);
+                if matches!(ft, ITy::Error) {
+                    self.note_no_field(&base_ty, field, span);
+                }
+                ft
+            }
         };
         self.unify_expected(expected, &ft);
         self.typed(
@@ -2465,6 +2476,33 @@ impl<'a> BodyLowerer<'a> {
             span,
             ft,
         )
+    }
+
+    /// Notes that a value of type `base` has no field `field`, read at `span` (`no_field`),
+    /// unless its type is unknown, whose own error says why.
+    fn note_no_field(&mut self, base: &ITy, field: &ast::Ident, span: Span) {
+        let mut t = self.infer.shallow_resolve(base);
+        while let ITy::Borrow(_, inner, _)
+        | ITy::Rc(_, _, inner)
+        | ITy::RRef(_, inner)
+        | ITy::Boxed(_, inner) = t
+        {
+            t = self.infer.shallow_resolve(inner);
+        }
+        if matches!(t, ITy::Error | ITy::Var(..)) {
+            return;
+        }
+        let msg = match t {
+            ITy::Named(n, ..) if self.env.decls.is_struct(n) => {
+                let shown = self.env.scope.declared_name(n);
+                format!("`{shown}` has no field `{}`", field.name)
+            }
+            _ => match self.infer.zonk(t) {
+                Ok(t) => format!("`{t}` has no fields"),
+                Err(_) => format!("this value has no field `{}`", field.name),
+            },
+        };
+        self.env.report.no_field(span, msg);
     }
 
     /// The base of a field access under `use_`: an element `v[i]` in place

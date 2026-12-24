@@ -3815,7 +3815,8 @@ int64_t weir_rt_slot_next(WeirSlots *t) {
 
 // The completion the device perform site resumed last on this thread reads: put here by the drive
 // of a continuation holding one (`weir_rt_slot_drive`), or by a clause's own `resume`
-// (`weir_rt_slot_hand`).
+// (`weir_rt_slot_hand`). `cancelled` is set only from that drive to the perform site's read
+// (`weir_rt_slot_cancelled`), since a site resumed with no completion asks too.
 static _Thread_local WeirCompletion taken;
 
 // Completions held by their continuations (R-Device clause 7, the interpreter's `K::Complete`):
@@ -5963,14 +5964,19 @@ static int64_t device_full(const WeirPending *p) {
 // the entry until `slot_take`, counts it in `reaped`, and wakes the registry. A cancel requested on
 // an op not enabled cancels it; else `finish` with `x` fails a faultable op with errno `x`
 // (FINISH_FAIL) or moves `1 + x mod (m - 1)` of the `m > 1` bytes a byte op would move
-// (FINISH_SHORT). Under the runtime lock.
+// (FINISH_SHORT). On an enabled `Reactor` op the next `--coins` answer picks the request or the
+// completion, the interpreter's `device-cancel` choice, so by default the completion wins. Under
+// the runtime lock.
 static void inflight_complete(WeirSlotsRt *rt, int64_t i, int finish, int64_t x) {
     WeirSlot *s = slot_at(rt, i);
     __atomic_sub_fetch(&rt->inflight, 1, __ATOMIC_SEQ_CST);
     int64_t full;
-    if (s->once && s->cancel && !device_enabled(&s->pend)) {
-        // A cancelled op that is not enabled is not run; its continuation is cancelled. A close
-        // still closes its descriptor (the interpreter's `device_io` on cancel).
+    // A wake that answered `true` is never undone by a cancel (R-Device clause 6).
+    if (s->once && s->cancel && !s->woken &&
+        (!device_enabled(&s->pend) ||
+         (!__atomic_load_n(&s->loopback, __ATOMIC_RELAXED) && coin_answer()))) {
+        // A cancelled op is not run; its continuation is cancelled. A close still closes its
+        // descriptor (the interpreter's `device_io` on cancel).
         if (s->pend.op == WEIR_DEV_CLOSE) close_desc(s->pend.x);
         s->done = (WeirCompletion){0, 0, 1};
     } else if (finish == FINISH_FAIL && dev_faultable(s->pend.op)) {
@@ -6662,9 +6668,20 @@ void weir_rt_slot_completion(WeirResult *out) {
 }
 
 // Whether the completion this thread's last drive handed over is a cancel: its continuation is
-// cancelled rather than resumed with a value (the interpreter's `K::Complete` with no value).
+// cancelled rather than resumed with a value (the interpreter's `K::Complete` with no value). The
+// answer is given once: the next perform site this thread resumes may hold no completion.
 uint8_t weir_rt_slot_cancelled(void) {
-    return taken.cancelled != 0;
+    uint8_t c = taken.cancelled != 0;
+    taken.cancelled = 0;
+    return c;
+}
+
+// The drives inside `shield` blocks this thread is stepping a body in, `by` more from here on: a
+// suspension on a handler outside one of them is shielded (`HField::Depth`).
+int64_t weir_rt_shield_depth(int64_t by) {
+    static _Thread_local int64_t depth;
+    depth += by;
+    return depth;
 }
 
 // A clause that submits device ops resumes its own continuation with `v` (tag, value): its perform
@@ -6684,11 +6701,18 @@ void weir_rt_slot_hand_bool(uint8_t b) {
     taken = (WeirCompletion){0, b, 0};
 }
 
+// Whether a cancel request on `rt` wins over the completion of a `sys_run_in` op that waited and is
+// now enabled, on the simulator: the next `--coins` answer, asked only when one was made (the
+// interpreter's `device-cancel` choice). Under the runtime lock.
+static int run_in_cancel_wins(WeirSlotsRt *rt) {
+    return __atomic_load_n(&rt->cancel_all, __ATOMIC_SEQ_CST) && coin_answer();
+}
+
 // A positive TIMEOUT run on the calling thread on the simulator (`sys_run`, `sys_run_in` on `rt`):
 // the interpreter's `Sleep` (decision 5394), due once no thread but sleepers can run and no
 // earlier deadline is pending (`sleep_fire`), which a serialised thread waits for having handed
 // its run token over; off a `par` no other thread can run, so it is due at once. Once due it moves
-// the clock to its deadline. 0 when a cancel request on `rt` ended it first.
+// the clock to its deadline. 0 when a cancel request on `rt` ended it first, or won over it.
 static int sleep_until(const WeirPending *p, WeirSlotsRt *rt) {
     if (p->op != WEIR_DEV_TIMEOUT || p->x <= 0) return 1;
     WeirSleep z = {sim_deadline(p->x), rt, !par_mode};
@@ -6698,6 +6722,7 @@ static int sleep_until(const WeirPending *p, WeirSlotsRt *rt) {
     } else {
         while (timer_fire(z.until)) {}
     }
+    if (z.due && rt && run_in_cancel_wins(rt)) return 0;
     if (z.due) sim_clock_to(z.until);
     return z.due;
 }
@@ -6829,9 +6854,10 @@ uint8_t weir_rt_sys_try(int64_t op, void *a, void *b, int64_t len, void *b2, int
 // `sys_run_in` (R-Sys clause 7): `sys_run` as an entry of table `t` for the call's duration. 1 when
 // the op ran, its result (tag, value) in `out` unless it returns Unit (`out` NULL); 0 when a
 // cancel request on `t` won, `out` untouched. On a table `slot_cancel_all` has run on it answers 0
-// at once. A completion ready when the request arrives wins (on the simulated device, as on the
-// real one: the op is tried once more after the request), one of the interpreter's paths. A
-// simulated sleep waits its turn (`sleep_until`), and a sleep that falls due wins as well.
+// at once. A completion ready when the request arrives wins on the real device: the op is tried
+// once more after the request. On the simulated one the `--coins` path picks
+// (`run_in_cancel_wins`), the completion by default. A simulated sleep waits its turn
+// (`sleep_until`), and one that falls due is such a completion.
 //
 // Real backend: a thread with no worker runs the op as a blocking call that also polls the
 // table's cancel eventfd (`weir_dev_run_in`), made at the first call and written by
@@ -6923,7 +6949,7 @@ uint8_t weir_rt_sys_run_in(WeirSlots *t, int64_t op, void *a, void *b, int64_t l
         if (!par_mode) weir_rt_deadlock();
         WeirRunIn in = {&p, NULL, rt};
         block_on(WAIT_RUN_IN, &in, 0);
-        run = device_enabled(&p);
+        run = device_enabled(&p) && !run_in_cancel_wins(rt);
     }
     if (run) run = sleep_until(&p, rt);
     WeirCompletion c = {0, 0, 0};

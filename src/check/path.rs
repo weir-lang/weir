@@ -185,6 +185,9 @@ pub(super) struct ParamFoot {
     pub(super) local: usize,
     /// What the argument pointed to at entry.
     pub(super) referents: BTreeSet<usize>,
+    /// `referents` and what the `&mut`s there pointed to at entry, transitively: storage a
+    /// write through the parameter may land on.
+    pub(super) written: BTreeSet<usize>,
     pub(super) foot: Footprint,
     /// The body may change a shape in what the argument pointed to at entry: it retired that
     /// storage's variant node (R-ShapeStable clauses 4 and 5).

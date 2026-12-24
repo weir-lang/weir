@@ -97,15 +97,15 @@ fn scheduler_choice(c: Choice) -> bool {
     )
 }
 
-/// A choice native never makes: the device's (it completes the first in the device's order, the
-/// completion wins over a cancel request, nothing faults, every byte op transfers its full count,
-/// and a `sys_try` of an enabled op completes), and a pause of a world's task (systems.md §21.17).
+/// A choice native never makes: the device's (it completes the first in the device's order,
+/// nothing faults, every byte op transfers its full count, and a `sys_try` of an enabled op
+/// completes), and a pause of a world's task (systems.md §21.17). A cancel request against an
+/// enabled op is one it makes: the simulated device reads the `--coins` answer.
 fn device_choice(c: Choice) -> bool {
     matches!(
         c,
         Choice::Device
             | Choice::DeviceOldest
-            | Choice::DeviceCancel
             | Choice::DeviceFault
             | Choice::Short
             | Choice::WouldBlock
@@ -3671,6 +3671,19 @@ fn sys_run_in_cancel_real_backends() {
         );
     }
     run_real_backends(&bin, None, &[], 10, "outcome: value 2\n");
+}
+
+/// R-Device clause 7 of an op that answers `Unit`: a cancelled `op_timeout` of three seconds
+/// unwinds its performer on each real backend, whose kernel grants the request at once, and
+/// leaves the cancel to that performer alone (`A-io-cancel-timeout`: the guard's 10, then the
+/// other task's 100). The simulated device's two answers are the corpus differential's.
+#[test]
+fn cancelled_timeout_unwinds_real_backends() {
+    let src = include_str!("corpus/accept/A-io-cancel-timeout.w");
+    let want = "outcome: value 110\ntrace: resumed, guard, parked\n";
+    for opts in [O0, O2] {
+        run_real_backends(&Bin::build(src, opts), None, &[], 5, want);
+    }
 }
 
 /// Decision 3994: a blocking `sys_run_in(op_connect)` that a cancel ends closes the socket it made

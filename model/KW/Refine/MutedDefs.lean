@@ -1797,9 +1797,9 @@ theorem mut_chkDestroy (blk : Expr → Check.M Info)
 theorem mut_resumeCheck (hi h e lv l) : PS p md (resumeCheck hi h e lv l) fun _ => True := by
   unfold resumeCheck; mut_tac
 mut_register mut_resumeCheck
-theorem mut_frameAllocCancel (h e u lv l) : PS p md (frameAllocCancel h e u lv l) fun _ => True := by
-  unfold frameAllocCancel; mut_tac
-mut_register mut_frameAllocCancel
+theorem mut_cancelCheck (h e u lv a l) : PS p md (cancelCheck h e u lv a l) fun _ => True := by
+  unfold cancelCheck; mut_tac
+mut_register mut_cancelCheck
 theorem mut_handlerSig (h ed i) : PS p md (handlerSig h ed i) fun _ => True := by unfold handlerSig; mut_tac
 mut_register mut_handlerSig
 theorem mut_sigWhy (h i) : PS p md (sigWhy h i) fun _ => True := by unfold sigWhy; mut_tac

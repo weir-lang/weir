@@ -435,6 +435,11 @@ fn eff_piece(tc: &TestCase) -> Eff {
         backs: uid_set(),
         susp_on: uid_set(),
         cleanup_on: uid_set(),
+        cleanup_handed: (tc.draw(gs::vecs(cb()).max_size(2)).into_iter())
+            .zip(uids())
+            .map(|(g, u)| (g, 0, u))
+            .collect(),
+        cleanup_calls: tc.draw(gs::btree_sets(cb())).into_iter().collect(),
         reenter_caps: uids().into_iter().zip(uids()).collect(),
         takes: (uids().into_iter())
             .map(|cap| Take {
@@ -523,6 +528,13 @@ struct Sited {
     diverge: bool,
 }
 
+/// An `Eff`'s `cleanup_on`, `cleanup_handed` and `cleanup_calls`.
+type Cleanup = (
+    VecSet<usize>,
+    VecSet<(String, usize, usize)>,
+    VecSet<String>,
+);
+
 /// The order-independent part of an `Eff`: everything but where each part first arose.
 #[derive(Debug, PartialEq, Eq)]
 struct EffKey {
@@ -535,6 +547,7 @@ struct EffKey {
     caps: VecSet<usize>,
     calls: VecSet<String>,
     reenter: VecSet<(String, usize)>,
+    cleanup: Cleanup,
     enters: VecSet<usize>,
     reenter_caps: VecSet<(usize, usize)>,
     takes: VecSet<Take>,
@@ -560,6 +573,11 @@ fn eff_key(e: &Eff) -> EffKey {
         caps: e.caps.clone(),
         calls: e.calls.clone(),
         reenter: e.reenter.clone(),
+        cleanup: (
+            e.cleanup_on.clone(),
+            e.cleanup_handed.clone(),
+            e.cleanup_calls.clone(),
+        ),
         enters: e.enters.clone(),
         reenter_caps: e.reenter_caps.clone(),
         takes: e.takes.clone(),
@@ -615,6 +633,9 @@ fn eff_le(a: &Eff, b: &Eff) -> bool {
         && ka.caps.is_subset(&kb.caps)
         && ka.calls.is_subset(&kb.calls)
         && ka.reenter.is_subset(&kb.reenter)
+        && ka.cleanup.0.is_subset(&kb.cleanup.0)
+        && ka.cleanup.1.is_subset(&kb.cleanup.1)
+        && ka.cleanup.2.is_subset(&kb.cleanup.2)
         && ka.enters.is_subset(&kb.enters)
         && ka.reenter_caps.is_subset(&kb.reenter_caps)
         && ka.takes.is_subset(&kb.takes)
@@ -675,8 +696,8 @@ fn eff_join_here_joins_parts_and_keeps_own_sites(tc: TestCase) {
         (j.aborts, j.raises, j.susp, j.flags, j.atoms, j.gets, j.caps)
     );
     assert_eq!(
-        (k.calls, k.reenter, k.enters, k.reenter_caps),
-        (j.calls, j.reenter, j.enters, j.reenter_caps)
+        (k.calls, k.reenter, k.cleanup, k.enters, k.reenter_caps),
+        (j.calls, j.reenter, j.cleanup, j.enters, j.reenter_caps)
     );
     assert_eq!((k.takes, k.kept), (j.takes, j.kept));
     assert_eq!((k.held, k.loans), (j.held, j.loans));

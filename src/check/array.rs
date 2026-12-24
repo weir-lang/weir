@@ -92,6 +92,9 @@ impl<'p> Checker<'p> {
         let mut ops = self.check_operands(ctx, flow, (name, args), hint, span);
         let info = ops.infos.swap_remove(0);
         let len = args[1].kind.as_len();
+        if len.is_some() {
+            self.expect_ty(&Ty::Fixed(IntTy::Usize), &ops.infos[0].ty, args[1].span);
+        }
         // No value: its errors are reported at the `const` (R-Comptime clause 2).
         if matches!(len, Some(Len::Const(_, None))) {
             return ExprInfo::new(Ty::Error, ops.eff);

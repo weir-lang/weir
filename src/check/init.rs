@@ -238,6 +238,18 @@ impl Checker<'_> {
         span: Span,
     ) {
         for &(_, id) in locals {
+            // As an assignment in the closure is (`init_write`).
+            if ctx.uninit_captures.contains(&id) {
+                let msg = format!(
+                    "the `&out` argument initialises `{}`, storage the closure captures; initialise it outside the closure",
+                    ctx.locals[id].label()
+                );
+                self.err(Rule::Init, span, msg);
+                continue;
+            }
+            if ctx.locals[id].captured && !self.use_local(ctx, flow, id, false, span) {
+                continue;
+            }
             let owed = match self.holds_owed(ctx, flow, id) {
                 Some(_) => Some("whose value needs destruction"),
                 None => (self.may_release(ctx, flow, id))

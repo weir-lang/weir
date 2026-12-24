@@ -111,7 +111,7 @@ theorem wa_traceA {m l : Nat} {c hn : String} {caps : List String} {a : Expr} {a
               intro withTy s14 hans hs14
               apply wpi_bind (inert_resumeCheck _ _ _ _ _)
               intro _ s15r _ hs15r
-              apply wpi_bind (inert_frameAllocCancel _ _ _ _ _)
+              apply wpi_bind (inert_cancelCheck _ _ _ _ _ _)
               intro _ s15 _ hs15f
               have hs15 := hs15r.trans hs15f
               wp_leq; intro hty hhty

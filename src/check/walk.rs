@@ -377,6 +377,24 @@ pub(super) fn non_tail_cancels(b: &Block) -> Vec<Span> {
     non_tail_drives(b, |k| matches!(k, ExprKind::Cancel(_)))
 }
 
+/// Whether what a `resume` of clause `cl` gives may be taken for the answer of a body that was
+/// cancelled (R-Clause clause 13): one outside its tail position is, by the clause. One in it
+/// answers to what drives the clause, which is the `cancel` unwinding the body, unless the
+/// clause has itself run one to its end and resumes another continuation than its own `k`.
+pub(super) fn answers_with_resume(cl: &Clause) -> bool {
+    let cancels = || any_expr(&cl.body, |e| matches!(e.kind, ExprKind::Cancel(_)));
+    !non_tail_resumes(&cl.body).is_empty()
+        || cancels() && {
+            let mut other = false;
+            walk_scoped(&cl.body, &mut |e, scope| {
+                if let ExprKind::Resume(k, _) = &e.kind {
+                    other |= cl.cont.as_ref() != Some(k) || binder(scope, k).is_some();
+                }
+            });
+            other
+        }
+}
+
 /// Whether `b`, a clause body, resumes or cancels outside its tail position (R-FrameAlloc
 /// clauses 6, 8): a drive whose loop may run the handler's clauses again above its frame.
 pub fn drives_outside_tail(b: &Block) -> bool {

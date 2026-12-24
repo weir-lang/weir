@@ -117,18 +117,20 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
 
     /// Steps the body of `d`'s `with` (frame `frame`, with frame `h`) until it returns or a
     /// clause answers: each suspension on `h` runs its clause, whose tail `resume` loops; any
-    /// other suspension suspends this function. With `conts`, `frame` is a continuation of a
-    /// task-making handler: a task's frame steps through its header and is freed once done
-    /// (`emit_cont_dispatch`). With `nests` (a clause's drive outside its tail position), each
-    /// clause run takes a frame chunk of the handler's first Δ_inst `Alloc` (R-FrameAlloc
-    /// clauses 6 and 8).
+    /// other suspension suspends this function. `at` is the `resume` or `cancel` that drives,
+    /// none for the `with`: with one, `frame` may be a continuation of a task-making handler (a
+    /// task's frame steps through its header and is freed once done, `emit_cont_dispatch`), and
+    /// the steps and the clauses run between them are shielded if a `shield` encloses it
+    /// (`LowerCtx::shielded_drives`, `HandlerInst::in_shield`). With `nests` (a clause's drive
+    /// outside its tail position), each clause run takes a frame chunk of the handler's first
+    /// Δ_inst `Alloc` (R-FrameAlloc clauses 6 and 8).
     pub(super) fn emit_drive(
         &mut self,
         d: &DriveCtx<'p>,
         h: LocalId,
         frame: Operand,
         (cancel_first, nests): (bool, bool),
-        conts: bool,
+        at: Option<ExprId>,
     ) -> Res<DriveOut> {
         self.emit_drive_from(
             d,
@@ -136,7 +138,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             frame,
             Operand::Bool(cancel_first),
             (cancel_first, nests),
-            conts,
+            at,
         )
     }
 
@@ -149,8 +151,13 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         frame: Operand,
         first: Operand,
         (cancel_first, nests): (bool, bool),
-        conts: bool,
+        at: Option<ExprId>,
     ) -> Res<DriveOut> {
+        let shields = at.is_some_and(|e| self.in_shield || self.cx.shielded_drives.contains(&e));
+        let inst = match shields {
+            true => self.cx.in_shield(&d.inst),
+            false => d.inst.clone(),
+        };
         let dst = self.new_local(d.ans_mty);
         let code = self.new_local(MirTy::Int);
         let unw = self.new_local(MirTy::Ptr);
@@ -163,7 +170,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         } else {
             None
         };
-        let plain = !(conts && d.tasks);
+        let plain = !(at.is_some() && d.tasks);
         // The frame the body's last suspension started at and its direct step: a resume
         // continues there, not by stepping every frame down to it (`mir::Direct`).
         let null = || Rvalue::Use(Operand::NullPtr);
@@ -177,6 +184,12 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         let loop_bb = self.new_block();
         self.terminate(Terminator::Goto(loop_bb));
         self.cur = Some(loop_bb);
+        if !self.cx.shielded_drives.is_empty() {
+            let by = Operand::Int(shields.into());
+            let n = self.rt_value(MirTy::Int, RtFn::ShieldDepth, vec![by]);
+            let p = self.frame_field_place(h, d.frame, HField::Depth)?;
+            self.assign(p, Rvalue::Use(n));
+        }
         let step = |via: Option<Operand>| MirStmt::StepCall {
             susp,
             dst: Place::local(dst, d.ans_mty),
@@ -221,11 +234,17 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         let done_bb = self.new_block();
         self.branch(Operand::local(susp, MirTy::Bool), s_bb, done_bb);
         self.cur = Some(done_bb);
+        if shields {
+            self.rt_value(MirTy::Int, RtFn::ShieldDepth, vec![Operand::Int(-1)]);
+        }
         if let Some((tf, is_body)) = task {
             self.emit_task_end(d, h, tf, is_body, unw)?;
         }
         self.terminate(Terminator::Goto(out_bb));
         self.cur = Some(s_bb);
+        if shields {
+            self.rt_value(MirTy::Int, RtFn::ShieldDepth, vec![Operand::Int(-1)]);
+        }
         if inner.is_some() {
             self.set_running(d, h, Operand::NullPtr)?;
         }
@@ -312,7 +331,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 self.terminate(Terminator::Goto(loop_bb));
                 self.cur = Some(run);
             }
-            let sym = (self.cx).instantiate_clause(d.hdecl, &d.inst, cl, &d.ans_ty, cl.span)?;
+            let sym = (self.cx).instantiate_clause(d.hdecl, &inst, cl, &d.ans_ty, cl.span)?;
             // Under a non-tail `cancel`, a clause of a handler with no `Alloc` in Δ_inst never
             // runs again: R-FrameAlloc clause 8 rejects a `with` whose cleanup could re-enter it.
             if cancel_first && self.in_clause && !self.cx.frame_srcs.contains_key(&sym) {
@@ -382,6 +401,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             self.set_running(d, h, Operand::local(was, MirTy::Ptr))?;
         }
         Ok(DriveOut {
+            inst,
             dst,
             code,
             unw,
@@ -454,7 +474,9 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         self.cur = Some(raised);
         let has_ans = d.inst.ans.is_some();
         let ans = (&d.ans_ty, &d.ans_mty);
-        self.emit_raise_catch(d.hdecl, &d.inst, d.frame, h, ans, has_ans, out.dst, out.unw)?;
+        self.emit_raise_catch(
+            d.hdecl, &out.inst, d.frame, h, ans, has_ans, out.dst, out.unw,
+        )?;
         self.terminate(Terminator::Goto(after));
         self.cur = Some(after);
         if let Some(halt) = out.halt {
@@ -498,7 +520,18 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         let req = self.frame_field_place(hs, frame, HField::Req)?;
         self.assign(req, Rvalue::Use(Operand::Int(n)));
         let sh = self.frame_field_place(hs, frame, HField::Shield)?;
-        self.assign(sh, Rvalue::Use(Operand::Bool(shielded)));
+        // A handler between here and `with` may drive this body inside a `shield` of its clause.
+        let driven = if shielded || self.cx.shielded_drives.is_empty() {
+            self.assign(sh, Rvalue::Use(Operand::Bool(shielded)));
+            None
+        } else {
+            let base = self.frame_field_place(hs, frame, HField::Depth)?;
+            let n = self.rt_value(MirTy::Int, RtFn::ShieldDepth, vec![Operand::Int(0)]);
+            let more = Rvalue::Binary(BinOp::Lt, Operand::Place(base), n);
+            let more = Operand::local(self.temp_local(MirTy::Bool, more), MirTy::Bool);
+            self.assign(sh, Rvalue::Use(more.clone()));
+            Some(more)
+        };
         let sources = self.cx.sources;
         self.note_cost(|| crate::native::cost::Note::Suspends {
             what: format!(
@@ -517,20 +550,48 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         let resume = self.new_block();
         self.terminate(Terminator::Suspend { resume });
         self.cur = Some(resume);
-        let c = self.cancel_flag();
-        self.unwind_if_cancelled(Operand::local(c, MirTy::Bool), h, frame, |_| {})?;
+        let c = Operand::local(self.cancel_flag(), MirTy::Bool);
+        if shielded || driven.is_some() {
+            // Only this site knows whether its continuation may be cancelled: the frame of the
+            // `with` is shared by every task it runs.
+            let halt_bb = self.new_block();
+            let go = self.new_block();
+            match driven {
+                None => self.branch_cold(c.clone(), halt_bb, go),
+                Some(driven) => {
+                    let cancelled = self.new_block();
+                    self.branch_cold(c.clone(), cancelled, go);
+                    self.cur = Some(cancelled);
+                    self.branch(driven, halt_bb, go);
+                }
+            }
+            self.cur = Some(halt_bb);
+            self.terminate(Terminator::Halt(Operand::Str(
+                "cancel of a suspension inside `shield`".into(),
+            )));
+            self.cur = Some(go);
+        }
+        if !shielded {
+            self.unwind_if_cancelled(c, h, frame, |_| {})?;
+        }
         if *op_ret == Ty::Never {
             self.emit_unreachable();
             return Ok(None);
         }
         let rm = self.cx.mir_ty(op_ret, span)?;
         let dst = self.new_local(rm);
-        if takes_from_runtime(cl, op_ret) {
+        if submits_device_op(cl) {
             // A device op's completion waits in the runtime: the drive of the continuation
             // holding it hands it to this resume (`drive_held`), or the clause's own `resume`
             // does (`weir_rt_slot_hand`). A cancelled op has none: its continuation is
             // cancelled, so unwind as a cancel.
             let is_cancel = self.rt_value(MirTy::Bool, RtFn::SlotCancelled, Vec::new());
+            if *op_ret == Ty::Unit {
+                // `op_timeout`'s completion is no value, and the continuation may also come back
+                // from a plain `resume` or a `slot_park`, which hand nothing over.
+                self.unwind_if_cancelled(is_cancel, h, frame, |_| {})?;
+                return Ok(Some(Operand::Unit));
+            }
             if rm == MirTy::Bool {
                 // A `Bool` completion (`op_park_timeout`'s) is one truth, not a `Result`'s two
                 // words: the runtime answers it as an `i8`.
@@ -681,7 +742,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             let z = self.temp_local(d.ans_mty, Rvalue::ZeroInit(d.ans_mty));
             return Ok((Some(Operand::local(z, d.ans_mty)), d.ans_ty.clone()));
         }
-        let out = self.emit_drive(&d, h, kop, (false, self.in_clause), true)?;
+        let out = self.emit_drive(&d, h, kop, (false, self.in_clause), Some(id))?;
         if d.exits {
             self.exit_as_unwind(&d, h, &out)?;
         }
@@ -729,15 +790,6 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         let (d, h) = self.drive_here("cancel", span)?;
         let (kop, _) = self.cont_operand(k, span)?;
         self.drive_held(&d, &kop, true);
-        let sh = self.frame_field_place(h, d.frame, HField::Shield)?;
-        let halt_bb = self.new_block();
-        let go = self.new_block();
-        self.branch_cold(Operand::Place(sh), halt_bb, go);
-        self.cur = Some(halt_bb);
-        self.terminate(Terminator::Halt(Operand::Str(
-            "cancel of a suspension inside `shield`".into(),
-        )));
-        self.cur = Some(go);
         // In tail position the clause needs no frame past the `cancel`: its delimiter's drive
         // unwinds the body (R-FrameAlloc clause 7), as a tail `resume` resumes it.
         if self.tail_drives.contains(&e.id) {
@@ -747,7 +799,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             }
             return Ok((Some(Operand::Unit), Ty::Unit));
         }
-        let out = self.emit_drive(&d, h, kop, (true, self.in_clause), true)?;
+        let out = self.emit_drive(&d, h, kop, (true, self.in_clause), Some(e.id))?;
         self.emit_drive_catch(&d, h, &out, false)?;
         self.check_unw(out.unw)?;
         Ok((Some(Operand::Unit), Ty::Unit))

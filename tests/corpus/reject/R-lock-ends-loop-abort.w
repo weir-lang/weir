@@ -1,5 +1,5 @@
 // corpus.md §5.V R-lock-ends-loop-abort ❌ R-Escape: in a loop, a callback keeps a borrow taken through the `&mut` its payload holds and aborts past the lock and the loop (decision 16240)
-// A loop's second pass takes the loan again under the id of its first, older than the callback's stand-ins: it ends with the lock by what it lends, not by its age (W-ClosureBorrow clause 9). KeepsAdversary's round9, `mut.fld.for.raise`.
+// A loop's second pass takes the loan again under the id of its first; what `p` holds is still the payload, which ends with the lock (W-ClosureBorrow clause 9). KeepsAdversary's round9, `mut.fld.for.raise`.
 //~ ERROR R-Escape @13
 //~ UNCHECKED violation frozen-referent
 // --- shared setup ---

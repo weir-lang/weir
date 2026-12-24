@@ -200,6 +200,8 @@ impl<'p> Checker<'p> {
             backs: _,
             susp_on: _,
             cleanup_on: _,
+            cleanup_handed: _,
+            cleanup_calls: _,
             reenter_caps: _,
             // Its capability parameters' edges are its call's (R-Call). A record's two
             // capabilities are both parameters, which `reenters_params` refuses below: the box

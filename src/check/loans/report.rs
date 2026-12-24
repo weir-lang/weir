@@ -25,22 +25,27 @@ impl Checker<'_> {
         };
         let loan = &ctx.nodes.loans[&l];
         let key = ctx.loan_key(l);
+        let base = ctx.declared(&loan.base);
         let report = |diag| LoanReport {
             diag,
-            loan: Some(l),
-            base: loan.base.clone(),
+            later: Some(loan.used_later()),
+            base: base.clone(),
             path: loan.path.clone(),
         };
         if self.trial.is_none()
             && self.mute == 0
-            && let Some((i, later)) = self.reported_loan(key, &loan.base, &loan.path)
+            && let Some((i, later)) = self.reported_loan(key, &base, &loan.path)
         {
             let mut blame = Blame::new();
             blame.extend(self.under.iter().cloned());
             let d = &mut self.diags[i];
             d.blame.push(blame);
             if later {
-                d.notes.push(Loan::used_later(loan, span));
+                d.notes.push(Note {
+                    span,
+                    msg: loan.used_later(),
+                    surface: None,
+                });
             }
             // One report for every use: it names a cause only where each use has that one.
             d.merge_owned(owned.as_ref());
@@ -82,7 +87,7 @@ impl Checker<'_> {
         if let Some(i) = self.err_blamed(Rule::Loan, span, msg, notes, Blame::new()) {
             self.loan_reports.entry(key).or_insert(LoanReport {
                 diag: i,
-                loan: None,
+                later: None,
                 base: BTreeSet::new(),
                 path: Vec::new(),
             });
@@ -96,7 +101,7 @@ impl Checker<'_> {
     fn reported_loan(
         &self,
         key: (Span, Span),
-        base: &BTreeSet<usize>,
+        base: &BTreeSet<Declared>,
         path: &[Step],
     ) -> Option<(usize, bool)> {
         if let Some(r) = self.loan_reports.get(&key) {
@@ -123,7 +128,6 @@ impl Checker<'_> {
     /// merges into an equal one reported since.
     pub(in crate::check) fn restore_diags(
         &mut self,
-        ctx: &Ctx,
         ds: Vec<Diag>,
         mark: usize,
         mut held: Vec<((Span, Span), LoanReport)>,
@@ -136,14 +140,17 @@ impl Checker<'_> {
                 own.push(h);
             }
             let earlier = (own.iter())
-                .find_map(|(key, r)| Some((self.reported_loan(*key, &r.base, &r.path)?, r.loan)));
+                .find_map(|(key, r)| Some((self.reported_loan(*key, &r.base, &r.path)?, &r.later)));
             let cause = (d.owned.as_deref()).map(|o| (o.name.clone(), o.decl));
             let i = match earlier {
-                Some(((i, later), l)) => {
+                Some(((i, later), note)) => {
                     let target = &mut self.diags[i];
-                    if let (true, Some(l)) = (later, l) {
-                        let note = Loan::used_later(&ctx.nodes.loans[&l], d.span);
-                        target.notes.push(note);
+                    if let (true, Some(msg)) = (later, note) {
+                        target.notes.push(Note {
+                            span: d.span,
+                            msg: msg.clone(),
+                            surface: None,
+                        });
                     }
                     target.blame.extend(d.blame);
                     target.merge_owned(cause.as_ref());
@@ -171,6 +178,13 @@ impl Checker<'_> {
 }
 
 impl Ctx {
+    /// Each of the locals `ids` as every context names it.
+    fn declared(&self, ids: &BTreeSet<usize>) -> BTreeSet<Declared> {
+        (ids.iter())
+            .map(|&x| (self.locals[x].label(), self.locals[x].decl))
+            .collect()
+    }
+
     /// The rule and wording for a dependency lost at node `o`: an ended loan is R-Loan's,
     /// anything else R-Escape's.
     pub(in crate::check) fn lost_rule(&self, o: usize) -> (Rule, String) {
@@ -218,7 +232,7 @@ impl Ctx {
         };
         let what = &loan.what;
         let named = loan.named();
-        let (msg, mut taken, ended) = match end {
+        let (msg, mut taken, mut ended) = match end {
             LoanEnd::Write(cause) => {
                 let kind = if loan.excl { "exclusive" } else { "shared" };
                 let msg = format!(
@@ -342,6 +356,10 @@ impl Ctx {
                 r.call_text(what),
                 r.recv_text(what)
             );
+        }
+        // Its own site ended it: the loop's next pass takes the loan again.
+        if at == loan.taken_at() {
+            ended.push_str(", on the loop's next pass");
         }
         let mut notes = vec![
             Note {

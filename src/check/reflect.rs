@@ -1012,6 +1012,10 @@ impl<'p> Checker<'p> {
                 canon_decl: Some(c),
                 ..UnitScope::default()
             };
+            // A declaration binds no region but its parameters (W-Name clause 2).
+            for (t, s) in c.effect_args.iter().chain(&c.targs) {
+                self.resolve_written(None, places::Site::Code { glue: false }, t, *s);
+            }
             self.check_canon_determined(c);
             self.check_canon_decl(c);
         }
@@ -1631,6 +1635,10 @@ impl<'p> Checker<'p> {
         targs: &[Ty],
         served: &str,
     ) -> Vec<(usize, Vec<CapInfo>, String)> {
+        // A declaration giving `H` another number of arguments is W-TypeArity where it is written.
+        if targs.len() != TypeParam::types(&h.tparams).count() {
+            return Vec::new();
+        }
         let caps = self.idx.canon_caps(h, targs);
         let mut inst = self.canon_inst(&caps);
         for c in &mut inst {

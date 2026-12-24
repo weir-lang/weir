@@ -1791,20 +1791,31 @@ impl Env {
         go(self, e, &[])
     }
 
-    /// The Core W name of a value local or parameter `name`: a built-in's or prelude function's
-    /// name takes `__` (which no surface identifier contains) so the local does not shadow the
-    /// calls elaboration writes, and so does a reserved region's, which no Core W value is
-    /// spelled (W-Name clause 6); a region `owner` (or a borrow of one) keeps it, as its region
-    /// is named after it.
-    pub fn local_name(&self, name: &str, owner: bool) -> String {
+    /// The Core W name of a value local or parameter `name`, bound in `file` where a source
+    /// binds it: a built-in's or prelude function's name takes `__` (which no surface identifier
+    /// contains) so the local does not shadow the calls elaboration writes, and so does a
+    /// reserved region's, which no Core W value is spelled (W-Name clause 6), and the name of a
+    /// root `const` or variant `file` does not see (`hidden_root_value`); a region `owner` (or a
+    /// borrow of one) keeps it, as its region is named after it.
+    pub fn local_name(&self, name: &str, owner: bool, file: Option<FileId>) -> String {
         let reserved = crate::syntax::Builtin::from_name(name).is_some()
             || (self.scope.is_prelude(name) && self.decls.has_fn(name))
-            || [HOME, HEAP, CALLER, CT, FOREIGN_REGION].contains(&name);
+            || [HOME, HEAP, CALLER, CT, FOREIGN_REGION].contains(&name)
+            || file.is_some_and(|f| self.hidden_root_value(name, f));
         if reserved && !owner {
             format!("{name}__")
         } else {
             name.to_string()
         }
+    }
+
+    /// Whether `name` is a `const`'s or a variant's of the root module, whose items keep their
+    /// names in Core W, and names no such item in `file`: a Core W value spelled like either is
+    /// W-Name, and a bare use of it would read the item (W-Name clauses 4 and 6).
+    fn hidden_root_value(&self, name: &str, file: FileId) -> bool {
+        self.scope.root_item_unseen(file, name)
+            && (self.decls.has_const(name) || self.decls.is_variant(name))
+            && (self.scope.item_named(file, name)).is_none_or(|e| e.core_name != name)
     }
 }
 

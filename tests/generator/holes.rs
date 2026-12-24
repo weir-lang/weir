@@ -293,6 +293,10 @@ holes! { |o, d|
     resume_answer_store 30 [Store, HandOut, Escape] (o);
     clause_portable_callback 30 [Escape, HandOut, Spawn] (o);
     abort_value 30 [Escape, HandOut] (o, d);
+    cancelled_answer 30 [Type] (o);
+    element_of_result 30 [Loan] (o);
+    field_elements_written 30 [Loan] (o);
+    closure_fact_lent 30 [EntryFact] (o);
     handout_mut_field 30 [HandOut] (o);
     handler_state_box 30 [Store, Escape] (o);
     param_referent_dies 74 [Store, Escape] (o);
@@ -4491,6 +4495,219 @@ impl<S: Source> Gen<S> {
             }
         }
         self.bind_int(out, "x", format!("*{q}"));
+    }
+
+    /// A handler whose `finally`, or whose clause in tail position, cancels its body and resumes
+    /// the suspension of the body's cleanup, which ends with no value (R-Clause clause 13;
+    /// R-cancelled-answer-guard, -finally, -callee, -callback, -tail). The neighbours answer
+    /// `()`, or have cleanup that waits on nothing.
+    fn cancelled_answer(&mut self, out: &mut Vec<String>) {
+        let (e, h, hn) = (self.fresh("Ca"), self.fresh("CaH"), self.fresh("h"));
+        let unit = self.chance(0.3);
+        let quiet = self.chance(0.2);
+        let (ty, v, end) = match unit {
+            true => ("Unit", "()", "()"),
+            false => ("Int", "5", "1"),
+        };
+        self.items.push(format!(
+            "effect {e} {{ once op a() -> Unit; linear op b() -> Unit; }}"
+        ));
+        let last = match quiet {
+            true => "()".to_string(),
+            false => format!("let j = pop(self.q); let z: {ty} = resume j(())"),
+        };
+        // A clause's own `cancel` outside its tail takes a frame for the clause its cleanup runs
+        // (R-FrameAlloc clause 8).
+        let alloc = match self.chance(0.4) {
+            true => self.cap(CapK::Alloc),
+            false => None,
+        };
+        let (pre, a, fin) = match (&alloc, quiet) {
+            (None, _) => (
+                String::new(),
+                format!("push(self.p, k); {v}"),
+                format!("let k = pop(self.p); cancel k; {last}; "),
+            ),
+            (Some(_), true) => (
+                "[al: Alloc]".into(),
+                format!("cancel k; {v}"),
+                String::new(),
+            ),
+            (Some(_), false) => (
+                "[al: Alloc]".into(),
+                "cancel k; let j = pop(self.q); resume j(())".into(),
+                String::new(),
+            ),
+        };
+        let given = alloc.map_or_else(String::new, |al| format!("[{al}]"));
+        self.items.push(format!(
+            "handler {h}{pre}(mut p: Queue[Unit, once], mut q: Queue[Unit, linear]) for {e} {{\n    once a() cont k {{ {a} }}\n    linear b() cont k {{ push(self.q, k); {v} }}\n    finally {{ {fin}drop_empty(self.p); drop_empty(self.q) }}\n}}"
+        ));
+        let guard = |c: &str| match quiet {
+            true => "event(\"cut\")".to_string(),
+            false => format!("{c}.b()"),
+        };
+        let body = match self.rng.below(4) {
+            0 => format!("{hn}.a() on_abort {{ {} }}", guard(&hn)),
+            1 => {
+                let (f, g, gn) = (self.fresh("Cf"), self.fresh("CfG"), self.fresh("g"));
+                self.items.push(format!("effect {f} {{ }}"));
+                let (cap, given) = match quiet {
+                    true => (String::new(), String::new()),
+                    false => (format!("[e: {e}]"), format!("[{hn}]")),
+                };
+                self.items.push(format!(
+                    "handler {g}{cap} for {f} {{ finally {{ {} }} }}",
+                    guard("e")
+                ));
+                format!("with {gn} = {g}{given} {{ {hn}.a() }}")
+            }
+            2 => {
+                let f = self.fresh("ca");
+                self.items.push(format!(
+                    "fn {f}[e: {e}]() -> Unit {{ e.a() on_abort {{ {} }} }}",
+                    guard("e")
+                ));
+                format!("{f}[{hn}]()")
+            }
+            _ => {
+                let f = self.fresh("ca");
+                self.items.push(format!(
+                    "fn {f}[e: {e}](f: fn[x: {e} any]() -> Unit) -> Unit {{ f[e]() }}"
+                ));
+                format!(
+                    "{f}[{hn}](fn[x: {e} any] || -> Unit {{ x.a() on_abort {{ {} }} }})",
+                    guard("x")
+                )
+            }
+        };
+        let with = format!("with {hn} = {h}{given}(queue(), queue()) {{ {body}; {end} }}");
+        match unit {
+            true => out.push(format!("{with};")),
+            false => self.bind_int(out, "x", with),
+        }
+    }
+
+    /// A slice of the elements a field holds elsewhere, kept in a loop, ends where one of them
+    /// is written through a call that writes nothing itself (R-Loan clause 28;
+    /// R-loan-field-elements-written). The neighbours write another field, or none.
+    fn field_elements_written(&mut self, out: &mut Vec<String>) {
+        let (b, s, mk) = (self.fresh("Fb"), self.fresh("Fs"), self.fresh("FbN"));
+        let (view, at, at_mut) = (self.fresh("FbV"), self.fresh("FbE"), self.fresh("FbM"));
+        let (x, g, c) = (self.fresh("x"), self.fresh("g"), self.fresh("c"));
+        let (q, i, p) = (self.fresh("q"), self.fresh("i"), self.fresh("p"));
+        self.items.push(format!(
+            "struct {b}: forget {{ p: Ptr[home] Int }}\nstruct {s}: forget {{ l: {b}, u: Int }}\n\
+             fn {mk}(v: &mut Slice Int) -> {b}[_] {{ unsafe {{ {b} {{ p: slice_ptr(v) }} }} }}\n\
+             fn {view}(b: &{b}[_]) -> &{{b[0..2]}} Slice Int {{ unsafe {{ ptr_slice((*b).p, 2usize) }} }}\n\
+             fn {at}(v: &Slice Int, i: usize) -> &{{v[i]}} Int requires i < v.len {{ unsafe {{ ptr_ref(ptr_offset(slice_ptr(v), i)) }} }}\n\
+             fn {at_mut}(b: &mut {b}[_], i: usize) -> &mut {{b[i]}} Int requires i < 2 {{ unsafe {{ ptr_mut(ptr_offset((*b).p, i)) }} }}"
+        ));
+        out.push(format!("let {x} = [1, 2]; let {g} = [5, 6];"));
+        out.push(format!(
+            "let {c} = {s} {{ l: {mk}(array_view_mut(&mut {x})), u: 0 }};"
+        ));
+        out.push(format!(
+            "let {q} = array_view(&{g}); for {i} in 0..2 {{ {q} = {view}(&{c}.l) }};"
+        ));
+        let write = match self.rng.below(5) {
+            0 => String::new(),
+            1 => format!("{c}.u = 9;"),
+            _ => format!("let {p} = {at_mut}(&mut {c}.l, 0usize); *{p} = 9;"),
+        };
+        self.bind_int(
+            out,
+            "x",
+            format!("if 0usize < {q}.len {{ {write} let e = {at}({q}, 0usize); *e }} else {{ 0 }}"),
+        );
+    }
+
+    /// An element of the slice a call lent out of an array field stays borrowed while the field,
+    /// or what holds it, is written (R-Loan clause 28; R-loan-element-of-result), as one that may
+    /// lie in either of two (R-loan-element-of-either). The neighbours write a field the slice,
+    /// taken of a field written out, does not lie in, or nothing.
+    fn element_of_result(&mut self, out: &mut Vec<String>) {
+        let (s, all, at) = (self.fresh("Er"), self.fresh("ErA"), self.fresh("ErE"));
+        let (c, v, p) = (self.fresh("c"), self.fresh("v"), self.fresh("p"));
+        self.items.push(format!(
+            "struct {s}: forget {{ t: Array[2] Int, u: Int }}\nfn {all}(c: &{s}) -> &Slice Int {{ array_view(&(*c).t) }}\nfn {at}(v: &Slice Int, i: usize) -> &{{v[i]}} Int requires i < v.len {{ unsafe {{ ptr_ref(ptr_offset(slice_ptr(v), i)) }} }}"
+        ));
+        let own = self.chance(0.3);
+        let view = match own {
+            true => format!("array_view(&{c}.t)"),
+            false if self.chance(0.4) => {
+                let (pick, d) = (self.fresh("ErP"), self.fresh("d"));
+                self.items.push(format!(
+                    "fn {pick}(a: &{s}, b: &{s}) -> &Slice Int {{ if a.u < 1 {{ {all}(a) }} else {{ {all}(b) }} }}"
+                ));
+                out.push(format!("let {d} = {s} {{ t: [5, 6], u: 0 }};"));
+                match self.rng.below(3) {
+                    0 => format!("{pick}(&{c}, &{d})"),
+                    1 => format!("{pick}(&{d}, &{c})"),
+                    _ => format!(
+                        "{{ let r = &{d}; if {d}.u < 1 {{ r = &{c} }} else {{ () }}; {all}(r) }}"
+                    ),
+                }
+            }
+            false => format!("{all}(&{c})"),
+        };
+        let write = match (own, self.rng.below(3)) {
+            (true, _) => format!("{c}.u = 9;"),
+            (false, 0) => format!("{c}.t = [3, 4];"),
+            (false, 1) => format!("{c} = {s} {{ t: [3, 4], u: 1 }};"),
+            (false, _) => String::new(),
+        };
+        out.push(format!("let {c} = {s} {{ t: [1, 2], u: 0 }};"));
+        out.push(format!("let {v} = {view};"));
+        self.bind_int(
+            out,
+            "x",
+            format!(
+                "if 0usize < {v}.len {{ let {p} = {at}({v}, 0usize); {write} *{p} }} else {{ 0 }}"
+            ),
+        );
+    }
+
+    /// A closure handed on tests a local lent `&mut` where it is made, writes it through the
+    /// borrow, then relies on the test (R-OverflowFact clause 10; R-closure-fact-lent-nested).
+    /// The neighbours test a copy of their own, or write nothing.
+    fn closure_fact_lent(&mut self, out: &mut Vec<String>) {
+        let (f, need) = (self.fresh("Fl"), self.fresh("FlN"));
+        let (i, r) = (self.fresh("i"), self.fresh("r"));
+        self.items.push(format!(
+            "fn {need}(n: Int) -> Int requires n < 4 {{ n }}\nfn {f}(f: fn() -> Int) -> Int {{ f() }}"
+        ));
+        let (first, read) = match self.chance(0.3) {
+            true => (format!("let c = {i}; "), "c".to_string()),
+            false => (String::new(), i.clone()),
+        };
+        let write = match self.chance(0.2) {
+            true => String::new(),
+            false => format!("*{r} = 9; "),
+        };
+        let mut lit = format!(
+            "|| -> Int {{ {first}if {read} < 4 {{ {write}{need}({read}) }} else {{ 0 }} }}"
+        );
+        if self.chance(0.3) {
+            lit = format!("|| -> Int {{ {f}({lit}) }}");
+        }
+        let run = match self.rng.below(3) {
+            0 => format!("{f}({lit})"),
+            1 => {
+                let (e, h, hn) = (self.fresh("FlE"), self.fresh("FlH"), self.fresh("h"));
+                self.items.push(format!(
+                    "effect {e} {{ tail op run(f: fn() -> Int) -> Int; }}\nhandler {h} for {e} {{ tail run(f: fn() -> Int) {{ f() }} }}"
+                ));
+                format!("with {hn} = {h} {{ {hn}.run({lit}) }}")
+            }
+            _ => {
+                let g = self.fresh("g");
+                format!("{{ let {g} = {lit}; {f}({g}) }}")
+            }
+        };
+        out.push(format!("let {i} = 0;"));
+        out.push(format!("let {r} = &mut {i};"));
+        self.bind_int(out, "x", run);
     }
 
     /// A value a clause hands or stores out of itself borrows a clause local that one arm of an

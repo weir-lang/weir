@@ -128,6 +128,13 @@ pub(super) struct Eff {
     /// `on_abort` guard, a crossed `finally`) may run: a `cancel` that unwinds through it
     /// re-enters the cancelling clause's instance (R-FrameAlloc clause 8).
     pub(super) cleanup_on: VecSet<usize>,
+    /// (callback, capability parameter of its type, uid): the callback is handed the instance
+    /// there and may suspend on it, as cleanup too, which only the closure its caller supplies
+    /// says (`CallbackSummary::cleanup_on`).
+    pub(super) cleanup_handed: VecSet<(String, usize, usize)>,
+    /// Callback parameters called as cleanup on an abort: what the closure supplied for one may
+    /// suspend on, a `cancel` re-enters (`CallbackSummary::in_cleanup`).
+    pub(super) cleanup_calls: VecSet<String>,
     /// (entered, receiving), by uid: a closure that may enter the first was handed to an op of
     /// the second; for capability parameters only the caller knows Δ_inst (R-NoReentry).
     pub(super) reenter_caps: VecSet<(usize, usize)>,
@@ -329,6 +336,8 @@ impl Eff {
             backs: _,
             susp_on,
             cleanup_on,
+            cleanup_handed,
+            cleanup_calls,
             reenter_caps,
             takes,
             kept,
@@ -421,6 +430,13 @@ impl Eff {
         e.enters = insts(enters);
         e.susp_on = insts(susp_on);
         e.cleanup_on = insts(cleanup_on);
+        e.cleanup_handed = (cleanup_handed.iter())
+            .flat_map(|(g, i, u)| {
+                let us = insts(&VecSet::from([*u]));
+                us.into_iter().map(|u| (g.clone(), *i, u))
+            })
+            .collect();
+        e.cleanup_calls = cleanup_calls.clone();
         if *diverge {
             let f = (r.fact)(&self.diverge_why());
             if !f.is_empty() {
@@ -547,6 +563,8 @@ impl Eff {
             backs,
             susp_on,
             cleanup_on,
+            cleanup_handed,
+            cleanup_calls,
             reenter_caps,
             takes,
             kept,
@@ -580,6 +598,8 @@ impl Eff {
             && backs.is_empty()
             && susp_on.is_empty()
             && cleanup_on.is_empty()
+            && cleanup_handed.is_empty()
+            && cleanup_calls.is_empty()
             && reenter_caps.is_empty()
             && takes.is_empty()
             && kept.is_empty()
@@ -623,6 +643,8 @@ impl Eff {
             backs,
             susp_on,
             cleanup_on,
+            cleanup_handed,
+            cleanup_calls,
             reenter_caps,
             takes,
             kept,
@@ -660,6 +682,8 @@ impl Eff {
         self.backs.union(backs);
         self.susp_on.union(susp_on);
         self.cleanup_on.union(cleanup_on);
+        self.cleanup_handed.union(cleanup_handed);
+        self.cleanup_calls.union(cleanup_calls);
         self.reenter_caps.union(reenter_caps);
         self.takes.union(takes);
         self.kept.union(kept);

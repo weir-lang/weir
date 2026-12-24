@@ -321,6 +321,18 @@ impl<'p> Checker<'p> {
         ty: Option<&Ty>,
         origins: &BTreeSet<usize>,
     ) -> BTreeSet<usize> {
+        self.frontier_by(ctx, flow, ty, origins, Ctx::storage_ty)
+    }
+
+    /// `frontier` with a node's type read by `node_ty`.
+    fn frontier_by(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        ty: Option<&Ty>,
+        origins: &BTreeSet<usize>,
+        node_ty: fn(&Ctx, usize) -> Option<&Ty>,
+    ) -> BTreeSet<usize> {
         let behind: BTreeSet<usize> = (origins.iter().copied())
             .flat_map(|y| flow.reach(flow.origins(y)))
             .collect();
@@ -350,7 +362,7 @@ impl<'p> Checker<'p> {
             .collect();
         // An element range a call lent is storage of the elements' type (`lend_elements`).
         let typed = |x: usize| {
-            (ctx.storage_ty(x)).or_else(|| {
+            node_ty(ctx, x).or_else(|| {
                 (ctx.is_element(x))
                     .then(|| ctx.locals[x].ty())
                     .filter(|t| **t != Ty::Unit)
@@ -443,7 +455,12 @@ impl<'p> Checker<'p> {
     /// `&mut` points at `*self`, hole 7690), and `*self` holds an `&mut` where a stand-in below
     /// it is one (`receive_self`).
     pub(super) fn holds_mut(&self, ctx: &Ctx, flow: &Flow, x: usize) -> bool {
-        let typed = |n: usize| self.local_has_mut_borrow(&ctx.locals[n]);
+        let pointed = |n: usize| self.local_has_mut_borrow(&ctx.locals[n]);
+        // A stand-in is what one borrow position points to: its own value, not the borrow.
+        let typed = |n: usize| match (ctx.locals[n].kind, ctx.stood_ty(n)) {
+            (LocalKind::Referent, Some(t)) => self.has_mut_borrow(t),
+            _ => pointed(n),
+        };
         if ctx.self_state == Some(x) {
             return match (&ctx.self_ty, &ctx.clause) {
                 (Some(t), _) => self.has_mut_borrow(t),
@@ -451,7 +468,7 @@ impl<'p> Checker<'p> {
                 (None, None) => false,
             };
         }
-        typed(x) || (ctx.self_deps == Some(x) && flow.origins(x).iter().any(|&n| typed(n)))
+        typed(x) || (ctx.self_deps == Some(x) && flow.origins(x).iter().any(|&n| pointed(n)))
     }
 
     /// `seen` and the storage behind the `&mut`s its nodes hold, followed on through the `&mut`s
@@ -479,7 +496,9 @@ impl<'p> Checker<'p> {
             if held.contains(&o) {
                 held.to_mut().remove(&o);
             }
-            for x in self.frontier(ctx, flow, ctx.storage_ty(o), &held) {
+            // A stand-in is written through by its own type, not that of the borrow to it: a
+            // `*m` of shared borrows holds no writer (A-loan-shared-behind-param).
+            for x in self.frontier_by(ctx, flow, ctx.stood_ty(o), &held, Ctx::stood_ty) {
                 if seen.insert(x) && mutable(x) {
                     work.push(x);
                 }
@@ -589,7 +608,9 @@ impl<'p> Checker<'p> {
                 to.retain(|&x| !frozen.contains(&x) || cell(x));
                 to
             }
-            None if self.has_mut_borrow(ty) => self.frontier(ctx, flow, Some(ty), origins),
+            None if self.has_mut_borrow(ty) => {
+                self.frontier_by(ctx, flow, Some(ty), origins, Ctx::stood_ty)
+            }
             // A value that reaches no `&mut` but through frozen storage writes nothing: the
             // `&mut`s a shared borrow's referent holds are not written through it.
             None if matches!(ty, Ty::Borrow(Mutability::Shared, ..)) => BTreeSet::new(),

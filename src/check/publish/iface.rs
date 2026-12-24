@@ -554,6 +554,20 @@ impl<'p> Checker<'p> {
             if cb.task_local {
                 l.push_str(&format!("; {TASK_LOCAL}"));
             }
+            // Its own capability parameters, by the names its type writes.
+            let theirs = declared::fn_caps(params.get(i));
+            let own = |j: &usize| nth(theirs.get(*j).map(|c| c.name.as_str()), *j);
+            if !cb.cleanup_on.is_empty() {
+                let on = (cb.cleanup_on.iter()).map(|(j, k)| format!("{} as {}", name(k), own(j)));
+                l.push_str(&format!("; {CLEANUP_ON}{}", list(on)));
+            }
+            if cb.in_cleanup {
+                l.push_str(&format!("; {IN_CLEANUP}"));
+            }
+            if !cb.quiet.is_empty() {
+                let on = list(cb.quiet.iter().map(own));
+                l.push_str(&format!("; {QUIET}{on}"));
+            }
             push(Part::Callback, l);
         }
         if !s.borrows_caps.is_empty() {

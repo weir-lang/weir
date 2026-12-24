@@ -269,6 +269,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             args: inst_args,
             site: suspends.then(|| body_fn_sym.clone()),
             shielded,
+            in_shield: false,
             isa,
         });
         let user_cid = CapId::User(inst.clone());
@@ -407,7 +408,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 args: full_body_args,
                 linked: false,
             });
-            let out = self.emit_drive(&d, frame_ptr, bfp, (false, false), false)?;
+            let out = self.emit_drive(&d, frame_ptr, bfp, (false, false), None)?;
             self.emit_drive_catch(&d, frame_ptr, &out, true)?;
             let after_catch_bb = self.new_block();
             self.terminate(Terminator::Goto(after_catch_bb));
@@ -693,6 +694,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             sub.enter_clause(lid, (*sname, *hdecl, *ans), self.drive_site.clone());
             sub.tail_drives = self.tail_drives.clone();
             sub.in_clause = self.in_clause;
+            sub.in_shield = self.in_shield;
         }
         if let Some((orig_lid, sdecl, stargs, home)) = &self.drop_self {
             let lid = sub.add_param(MirTy::Ptr);

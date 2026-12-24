@@ -3150,7 +3150,7 @@ impl<'p> Checker<'p> {
     }
 
     /// The `Element` node for elements `lo..hi` of storage `of` that a call of `f` with `args`
-    /// lends through a declared result origin `{v[lo..hi]}`, depending on `deps` (the storage
+    /// lends through a declared result origin `{v.f[lo..hi]}`, depending on `deps` (the storage
     /// and its shape). Its bounds become ghost terms, fixed at the call. `None` when a bound is
     /// no value of the fact fragment here: then the call lends the whole storage.
     #[allow(clippy::too_many_arguments)]
@@ -3159,20 +3159,45 @@ impl<'p> Checker<'p> {
         ctx: &mut Ctx,
         flow: &mut Flow,
         (f, args, inert): (&Callee, &[Expr], bool),
-        (lo, hi): (&FactTerm, &FactTerm),
+        origin: &OriginPath,
         (of, deps): (BTreeSet<usize>, BTreeSet<usize>),
         ty: Ty,
         span: Span,
     ) -> Option<usize> {
+        let (lo, hi) = origin.range.as_ref()?;
         let params: Vec<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
         // Only a constant bound stands where an argument may write (`call_term`).
         let from = if inert { 0 } else { args.len() };
         let lo = self.call_term(ctx, flow, &params, lo, args, from)?;
         let hi = self.call_term(ctx, flow, &params, hi, args, from)?;
-        let id = ctx.element_node(flow, of, (lo, hi), ty, span);
+        let within = self.fields_within(f, origin);
+        let id = ctx.element_node(flow, (of, within), (lo, hi), ty, span);
         flow.set(id, true);
         flow.set_origins(&ctx.locals, id, deps);
         Some(id)
+    }
+
+    /// The fields `origin` names below what an argument of `f` lends, where each is held in
+    /// that storage: none past a borrow or a handle, whose target is storage of its own.
+    fn fields_within(&self, f: &Callee, origin: &OriginPath) -> Rc<[path::Step]> {
+        let [param, fields @ ..] = &origin.path[..] else {
+            return [].into();
+        };
+        let mut at = (f.params.iter().find(|p| p.name == *param)).map(|p| match &p.ty {
+            Ty::Borrow(_, t, _) => (**t).clone(),
+            t => t.clone(),
+        });
+        let held = fields.iter().map(|x| {
+            let Some(Ty::Named(n, _, args)) = &at else {
+                return None;
+            };
+            at = self.idx.field_ty(n, args, x);
+            let inline = at.as_ref().is_some_and(|t| {
+                matches!(t, Ty::Named(..) | Ty::Array(..) | Ty::Ptr(..)) && !self.carries_borrow(t)
+            });
+            inline.then(|| path::Step::field(x))
+        });
+        held.collect::<Option<_>>().unwrap_or_else(|| [].into())
     }
 
     /// Whether element nodes with ancestor chains `a` and `b` (`element_ancestors`) may share

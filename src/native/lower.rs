@@ -69,7 +69,7 @@ use closures::{ClosureTemplate, TemplateKey, Visible};
 use drops::GlueDecl;
 use dynbox::{DynCaps, DynKey};
 use exits::{Exit, Leaving, LoopRef, Site};
-use hframe::{HField, makes_tasks, tags_unwinds, takes_from_runtime};
+use hframe::{HField, makes_tasks, submits_device_op, tags_unwinds};
 use layout::{
     DropQuery, box_payload, cap_param_regions, collect_region_pairs, is_slice_view, mangle_inst,
     mangle_ty,
@@ -254,6 +254,9 @@ struct HandlerInst {
     /// The suspending capabilities of `caps` supplied inside a `shield` (their index): its
     /// clauses and `finally` run at the `with`, inside that `shield` (`bind_frame_caps`).
     shielded: Vec<usize>,
+    /// Its clause runs in a drive a `shield` encloses, so each of its own drives is one too:
+    /// what its clause is an instance of there, never a capability's (`LowerCtx::in_shield`).
+    in_shield: bool,
     /// The CPU features its installation proved beyond its handler's own (`Feature::bit`s): the
     /// level of a `Widest` arm, which makes each arm its own instance; else none.
     isa: u8,
@@ -593,6 +596,7 @@ pub fn lower<'a>(
         variant_at: RefCell::default(),
         copied: reads.copied,
         refilled: reads.refilled,
+        shielded_drives: shielded_drives(idx.program()),
         dyn_tables: dynbox::DynTables::default(),
         with_names: HashMap::new(),
         with_jumps: HashMap::new(),
@@ -1130,6 +1134,26 @@ fn written_reads(prog: &Program) -> WrittenReads {
     out
 }
 
+/// Every `resume` and `cancel` of `prog` written inside a `shield` block: what the body it drives
+/// suspends on outside the handler is inside that block too (core.md `shield` clause 3).
+fn shielded_drives(prog: &Program) -> HashSet<crate::syntax::ExprId> {
+    let mut out = HashSet::new();
+    let bodies = (prog.handlers.iter())
+        .flat_map(|h| (h.clauses.iter().map(|c| &c.body)).chain(h.finally.as_ref()));
+    for b in bodies {
+        crate::check::walk_block(b, &mut |e| {
+            if let ExprKind::Shield(b) = &e.kind {
+                crate::check::walk_block(b, &mut |e| {
+                    if matches!(e.kind, ExprKind::Resume(..) | ExprKind::Cancel(_)) {
+                        out.insert(e.id);
+                    }
+                });
+            }
+        });
+    }
+    out
+}
+
 /// An indirect call's argument and result types: the signature a closure function it may reach
 /// has (types are monomorphic).
 type CallSig = (Vec<MirTy>, MirTy);
@@ -1254,6 +1278,8 @@ struct LowerCtx<'a, 'p> {
     /// Those whose variable the unit assigns (`written_reads`): what one moves out may not stay
     /// in the variable's slot (`moved_pool_cell`).
     refilled: HashSet<crate::syntax::ExprId>,
+    /// The drives a `shield` encloses (`shielded_drives`).
+    shielded_drives: HashSet<crate::syntax::ExprId>,
     /// `dyn` literals, their call dispatchers, instances and releases (`dynbox`).
     dyn_tables: dynbox::DynTables<'p>,
     /// Per `with` body (by address), the names its code may resolve against a binding outside
@@ -1412,6 +1438,17 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
     fn template_scope(&mut self, key: UnitKey) -> String {
         let n = self.template_scopes.len();
         format!("scope.{}", self.template_scopes.entry(key).or_insert(n))
+    }
+
+    /// `inst` as its clause runs in a drive a `shield` encloses: whatever it suspends on, all of
+    /// it outside the `with`, is outside that `shield`.
+    fn in_shield(&self, inst: &Inst) -> Inst {
+        let shielded = (0..inst.caps.len()).filter(|&i| self.cap_suspends(&inst.caps[i]));
+        self.intern(HandlerInst {
+            shielded: shielded.collect(),
+            in_shield: true,
+            ..HandlerInst::clone(inst)
+        })
     }
 
     /// The one `Inst` of `inst`.
@@ -2034,6 +2071,7 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
         let self_lid = fb.add_param(MirTy::Ptr);
         fb.enter_clause(self_lid, (frame_sname, decl, inst.ans), inst.site.clone());
         fb.in_clause = true;
+        fb.in_shield = inst.in_shield;
 
         fb.bind_frame_caps(self_lid, frame_sname, decl, &inst.caps, &inst.shielded)?;
 
@@ -2065,7 +2103,7 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
                     .op_subst_for(&decl.effect, &eff_args, &cl.op)
                     .ok_or_else(|| format!("unknown op `{}.{}`", decl.effect, cl.op))?;
                 let lid = fb.add_param(MirTy::Ptr);
-                if takes_from_runtime(cl, &op_ret) {
+                if op_ret != Ty::Unit && submits_device_op(cl) {
                     fb.hand_cont = Some(k.to_string());
                 }
                 fb.bind_var(k, lid, Ty::Cont(Box::new(op_ret), cl.kind), None, None);
@@ -2389,6 +2427,7 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
                 args: Vec::new(),
                 site: None,
                 shielded: Vec::new(),
+                in_shield: false,
                 isa: 0,
             }),
         ))
@@ -2822,11 +2861,13 @@ struct Lowered {
 }
 
 impl Lowered {
-    /// A value that is no region owner and no closure literal.
+    /// A value that is no region owner and no closure literal; where there is none, control
+    /// does not get past the expression, whose type is then every type's (W-Type), so an arm
+    /// that is one leaves the type to the others.
     fn of(op: Option<Operand>, ty: Ty) -> Self {
         Lowered {
+            ty: if op.is_some() { ty } else { Ty::Never },
             op,
-            ty,
             region_id: None,
             closure: None,
         }
@@ -3006,7 +3047,7 @@ struct FnBuilder<'c, 'a, 'p> {
     /// and the type it takes: its `resume` is the clause's value.
     in_place: Option<(&'p str, Ty)>,
     /// The `cont` binder of a clause whose perform site reads its value from the runtime
-    /// (`takes_from_runtime`): a `resume` of it hands the value there (`weir_rt_slot_hand`).
+    /// (`submits_device_op`): a `resume` of it hands the value there (`weir_rt_slot_hand`).
     hand_cont: Option<String>,
     /// While the argument of a `held` op parameter is lowered, the body of the closure literal
     /// its value is (`held_literal`): that literal captures its `copy` variables by value
@@ -3014,6 +3055,8 @@ struct FnBuilder<'c, 'a, 'p> {
     held_capture: Option<crate::syntax::BlockId>,
     /// Lowering a clause body (not `finally`), whose own frame is live across a non-tail drive.
     in_clause: bool,
+    /// Lowering a clause body as run in a drive a `shield` encloses (`HandlerInst::in_shield`).
+    in_shield: bool,
     /// The suspending handler installation whose clauses or `finally` this code is in.
     drive_site: Option<String>,
     /// This is a `par` branch's function: a `slot_next` that must wait yields to the next branch.

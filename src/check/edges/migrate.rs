@@ -883,10 +883,7 @@ impl<'p> Checker<'p> {
             } else {
                 let pin = Pin {
                     why: vec![(s.at, msg, s.why.1.clone())],
-                    nodes: BTreeSet::new(),
-                    locked: false,
-                    tasks: BTreeSet::new(),
-                    task_local: false,
+                    ..Pin::default()
                 };
                 ctx.pin_callbacks(&s.calls, &pin);
             }
