@@ -15,7 +15,15 @@
 # The steps run at once (decisions 10610-10613): every test binary runs, from the landing tree with
 # cargo's environment, though another failed first; a landing killed while the playground check and
 # a test binary run stops both. The cpus (decision 12350): scripts/land_sched.py's replay of a real
-# landing's binaries meets its bound.
+# landing's binaries meets its bound. What passed is kept (decision 16345): a landing refused by one
+# binary, mended in the file it alone reads, runs that one and keeps the others and model-diff,
+# saying from which tree; the same failing merge landed again runs the one that failed; the next
+# landing in a row keeps too; the merge that commits what the blessing moved keeps every binary; a
+# src/ or tests/corpus/ change keeps nothing; and scripts/land_reads.py refuses a suite that reads
+# a path its table does not list it for. Generated text joins the merge (scripts/land_generated.py):
+# a merge whose counts or case list are stale lands with them computed, and so does one that
+# conflicts in them alone, while a conflict in their hand-written part, or an interface item no
+# merged commit has, refuses.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 # The test binaries of r11904's first landing (spikes/r11904-mutants/logs/land-batch1-steps.log,
@@ -69,7 +77,7 @@ case $1 in
     build) mkdir -p target/release && printf '#!/bin/sh\n' >target/release/weir && chmod +x target/release/weir ;;
     fmt) ! grep -rqs BADFMT src ;;
     test)
-        if [ -n "${WEIR_BLESS:-}" ]; then find tests/corpus -name '*.w' | sort >docs/corpus.md; exit 0; fi
+        if [ -n "${WEIR_BLESS:-}" ]; then { grep -v '^\*\*' docs/corpus.md; find tests/corpus -name '*.w' | sort | sed 's/.*/**&** ✅/'; } >docs/corpus.md.new; mv docs/corpus.md.new docs/corpus.md; exit 0; fi
         case " $* " in
             *" --no-run "*) for b in "$LAND_TEST_BINS"/*; do printf '{"reason":"compiler-artifact","target":{"kind":["test"],"name":"%s"},"executable":"%s"}\n' "${b##*/}" "$b"; done; exit 0 ;;
             *" --config "*)
@@ -87,6 +95,7 @@ printf '#!/bin/sh\necho "host: x86_64-land-test"\n' >"$work/bin/rustc"
 # and fails on BINFAIL; b, on BINDELAY, ends two seconds later than a, saying so.
 cat >"$work/bins/a" <<'EOF'
 #!/usr/bin/env bash
+echo "${0##*/}" >>"$LAND_TEST_RAN"
 [ -n "${LAND_TEST_CARGO_ENV:-}" ] && [ -e justfile ] || { echo "not run as cargo runs it"; exit 1; }
 if [ "${0##*/}" = a ]; then
     if grep -rqs SLOW tests; then echo $$ >"$LAND_TEST_SLOW"; sleep 60; fi
@@ -100,12 +109,12 @@ cp "$work/bins/a" "$work/bins/b"
 chmod +x "$work/bin/cargo" "$work/bin/rustc" "$work/bins/a" "$work/bins/b"
 # `WEIR` set here: the landing must run the matrices on its own build, so the stub fails if it sees it.
 export PATH="$work/bin:$PATH" LAND_TEST_SLOW="$work/slow.pid" LAND_TEST_MATRICES="$work/matrices" LAND_TEST_MUTATION="$work/mutation" LAND_TEST_MODEL="$work/model" LAND_TEST_MMD="$work/mmd" LAND_TEST_PLAY="$work/play" LAND_TEST_REPO="$repo" WEIR=/nonexistent
-export LAND_TEST_BINS="$work/bins" LAND_TEST_PLAYPID="$work/play.pid" LAND_TEST_B_DONE="$work/b.done"
+export LAND_TEST_BINS="$work/bins" LAND_TEST_PLAYPID="$work/play.pid" LAND_TEST_B_DONE="$work/b.done" LAND_TEST_RAN="$work/ran" LAND_TEST_MDIFF="$work/mdiff"
 
 cd "$repo"
 git init -q -b master
 git config user.email land@test && git config user.name land-test
-mkdir -p scripts src tests/corpus/accept docs
+mkdir -p scripts src/stdlib std selfhost wgrep tests/corpus/accept tests/cli tests/surface/accept docs
 cp "$here/justfile" justfile
 # The stubs override the real recipes; `matrices` records its arguments and fails on a matrix `hole`.
 # A landing calls none of the mutation recipes: each leaves its name in $LAND_TEST_MUTATION.
@@ -113,7 +122,7 @@ cat >>justfile <<'EOF'
 
 set allow-duplicate-recipes
 model-diff:
-    @true
+    @echo run >>"$LAND_TEST_MDIFF"
 weir-mutants *args:
     @echo weir-mutants >>"$LAND_TEST_MUTATION"
 mutants-owed *args:
@@ -135,18 +144,28 @@ model-matrices-diff *names:
     ! grep -rqs MMDSTALE model
 EOF
 echo 'raise SystemExit(0)' >scripts/harness.py
-cp "$here/scripts/land_dispatch.sh" "$here/scripts/land_sched.py" scripts/
+cat >scripts/guarantees.py <<'EOF'
+import pathlib, re
+n = len(list(pathlib.Path("tests/corpus/accept").glob("*.w")))
+page = pathlib.Path("README.md")
+page.write_text(re.sub("-->.*?<!--", f"-->{n}<!--", page.read_text()))
+EOF
+cp "$here/scripts/land_dispatch.sh" "$here/scripts/land_sched.py" "$here/scripts/land_reads.py" "$here/scripts/land_generated.py" scripts/
 printf '%s\n' /target >.gitignore
 echo 'fn f() {}' >src/lib.rs
+echo facts >src/stdlib/checked.txt
+: >tests/cli/inline-hints.elab
+echo '// a' >tests/a.rs; echo '// b' >tests/b.rs
 echo 'case a' >tests/corpus/accept/a.w
-echo tests/corpus/accept/a.w >docs/corpus.md
+printf '# by hand\n**tests/corpus/accept/a.w** ✅\n' >docs/corpus.md
+echo '<!-- n:accept -->1<!-- /n --> cases' >README.md
 git add -A && git commit -qm base
 # The last commit a mutation pass covered, as `mutants-owed` reads it.
 git update-ref refs/weir/mutated HEAD
 branch() { git checkout -q -b "$1" master; sh -c "$2"; git add -A; git commit -qm "$1"; git checkout -q master; }
 branch bad-case 'echo BADCASE >>tests/corpus/accept/a.w'
 branch bad-fmt 'echo BADFMT >>src/lib.rs'
-branch stale-bless 'echo "case b" >tests/corpus/accept/b.w'
+branch stale-bless 'echo stale >tests/cli/inline-hints.elab'
 branch conflict 'echo branch >docs/notes'
 branch slow 'echo SLOW >>tests/corpus/accept/a.w'
 branch good 'echo "fn h() {}" >>src/lib.rs'
@@ -158,7 +177,7 @@ branch bad-proof 'mkdir -p model && echo BADPROOF >model/P.lean'
 branch proof 'mkdir -p model && echo "theorem t : True := trivial" >model/T.lean'
 branch mmd-stale 'mkdir -p model && echo MMDSTALE >model/matrix-disagreements.txt'
 branch moving 'echo MOVEME >>tests/corpus/accept/a.w'
-branch concurrent 'echo BINFAIL >tests/fail.rs; echo BINDELAY >tests/delay.rs'
+branch concurrent 'echo BINFAIL >tests/a.rs; echo BINDELAY >tests/b.rs'
 branch two 'echo PLAYWAIT >src/two.rs; echo SLOW >tests/two.rs'
 
 land() { local c=0; just land "$1" >"$work/out" 2>&1 || c=$?; echo "$c"; }
@@ -176,8 +195,11 @@ expect_refused() {
 expect_refused bad-case 1 'FAILED: cargo test --profile gate --no-fail-fast'
 expect_refused bad-fmt 1 'FAILED: cargo fmt --check'
 expect_refused bad-play 1 'FAILED: cargo check --release --manifest-path playground/Cargo.toml --target wasm32-unknown-unknown (exit 1; log'
-expect_refused stale-bless 1 'docs/corpus.md'
+expect_refused stale-bless 1 'tests/cli/inline-hints.elab'
 grep -q 'moved files' "$work/out" || fail "stale-bless: no line names the blessing"
+git branch -q empty master
+expect_refused empty 1 'nothing to land'
+[ "$(grep -c '^land: ' "$work/out")" = 1 ] || fail "empty: a branch adding nothing was gated"
 echo 'fn dirty() {}' >src/lib.rs
 c=$(land good)
 [ "$c" = 1 ] && grep -q 'uncommitted changes' "$work/out" || fail "a dirty checkout was not refused"
@@ -264,5 +286,80 @@ wait "$jpid" && fail "two: a killed landing exited 0" || true
 grep -q 'land: interrupted; the checkout stays at' "$work/out" || fail "two: no interruption report"
 for f in "$LAND_TEST_PLAYPID" "$LAND_TEST_SLOW"; do ! kill -0 "$(cat "$f")" 2>/dev/null || fail "two: the killed step of $f still runs"; done
 [ "$(git rev-parse HEAD)" = "$start" ] && [ -z "$(git status --porcelain)" ] || fail "two: the checkout moved or is not clean"
+
+# Kept verdicts (decision 16345). `ran` empties the list of the binaries run and prints it.
+ran() { sort "$LAND_TEST_RAN" 2>/dev/null | tr '\n' ' '; rm -f "$LAND_TEST_RAN"; }
+kept() { sed -n "s/^land: $1 kept from \([0-9a-f]*\)\$/\1/p" "$work/out"; }
+rm -f "$LAND_TEST_RAN" "$LAND_TEST_MDIFF"
+branch src-moves 'echo "fn m() {}" >>src/lib.rs'
+c=$(land src-moves)
+[ "$c" = 0 ] && [ "$(ran)" = "a b " ] || fail "src-moves: exit $c, or a merge changing src/ did not run every binary"
+! grep -q 'kept from' "$work/out" || fail "src-moves: a merge changing src/ kept a verdict"
+[ -s "$LAND_TEST_MDIFF" ] || fail "src-moves: model-diff did not run"
+rm -f "$LAND_TEST_MDIFF"
+branch half 'echo BINFAIL >tests/a.rs; echo "// b, moved" >tests/b.rs'
+expect_refused half 1 'failed: '
+[ "$(ran)" = "a b " ] || fail "half: a changed binary did not run"
+[ ! -e "$LAND_TEST_MDIFF" ] && [ "$(kept 'MODEL_DIFF_PIN=1 just model-diff')" = "$(git rev-parse --short=12 'HEAD^{tree}')" ] || fail "half: model-diff was not kept from the last landing's tree"
+gated=$(git -C "$repo-landing" rev-parse --short=12 'HEAD^{tree}')
+expect_refused half 1 'failed: '
+[ "$(ran)" = "a " ] || fail "half again: the binary that failed, and it alone, was to run"
+[ "$(kept b)" = "$gated" ] || fail "half again: b is not kept from $gated"
+git checkout -q half && echo '// a, mended' >tests/a.rs && git commit -qam mend && git checkout -q master
+c=$(land half)
+[ "$c" = 0 ] && [ "$(tail -n1 "$work/out")" = "land: ok" ] || fail "half mended: exit $c"
+[ "$(ran)" = "a " ] && [ "$(kept b)" = "$gated" ] || fail "half mended: b, which reads nothing of the mend, was to be kept from $gated and a run"
+branch next 'echo "// b, again" >tests/b.rs'
+c=$(land next)
+[ "$c" = 0 ] && [ "$(ran)" = "b " ] && [ -n "$(kept a)" ] || fail "next: the landing after one kept did not keep a and run b (exit $c)"
+branch corpus 'echo "case c" >tests/corpus/accept/c.w; echo stale >tests/cli/inline-hints.elab'
+expect_refused corpus 1 'tests/cli/inline-hints.elab'
+[ "$(ran)" = "a b " ] || fail "corpus: a merge changing the corpus kept a binary"
+git checkout -q corpus && : >tests/cli/inline-hints.elab && git commit -qam rebless && git checkout -q master
+c=$(land corpus)
+[ "$c" = 0 ] && [ -z "$(ran)" ] && [ -n "$(kept a)" ] && [ -n "$(kept b)" ] || fail "corpus blessed: the tree the last landing gated, its moved file committed, ran a binary again (exit $c)"
+[ -n "$(kept 'MODEL_DIFF_PIN=1 just model-diff')" ] || fail "corpus blessed: model-diff ran again"
+# Generated text joins the merge.
+generated() { grep -qF "**tests/corpus/accept/$1.w** ✅" docs/corpus.md && grep -q -- "-->$2<!--" README.md && [ -z "$(git status --porcelain)" ] && [ "$(git log -1 --format=%P | wc -w)" = 2 ]; }
+generated c 2 || fail "corpus: the merge does not hold its case list and its count"
+new_case() { echo "echo 'case $1' >tests/corpus/accept/$1.w; echo '**tests/corpus/accept/$1.w** ✅' >>docs/corpus.md; echo '<!-- n:accept -->$2<!-- /n --> cases${3:-}' >README.md"; }
+branch case-d "$(new_case d 3)"
+branch case-e "$(new_case e 3); echo '<!-- n:accept -->4<!-- /n --> cases' >README.md"
+branch case-f "$(new_case f 3 ', by hand')"
+branch case-g "$(new_case g 3 ', by another hand')"
+for b in d:3 e:4 f:5; do
+    c=$(land "case-${b%:*}")
+    [ "$c" = 0 ] && generated "${b%:*}" "${b#*:}" || fail "case-$b: a merge that differs from the last in generated text alone (exit $c)"
+done
+expect_refused case-g 1 'does not merge cleanly'
+# An interface: an item as either merged commit has it is no news; a third text is.
+iface=$work/iface && git init -q -b master "$iface" && mkdir "$iface/std"
+items() { printf '# head\n\npub fn a%s() -> ()\n\npub fn b() -> ()\n%b' "$1" "$2" >"$iface/std/m.iface"; }
+in_iface() { git -C "$iface" -c user.name=t -c user.email=t@t "$@" >/dev/null 2>&1; }
+settled() { python3 "$here/scripts/land_generated.py" settle "$iface"; }
+items '[Fs: Fs]' ''; in_iface add -A; in_iface commit -m base
+in_iface checkout -b left; items '[Fs: Fs]' '  may diverge\n'; in_iface commit -am left
+c='\npub fn c() -> ()\n'
+in_iface checkout master; items '[Net: Net]' "$c"; in_iface commit -am right
+! in_iface merge left || fail "iface: the two were to conflict"
+python3 "$here/scripts/land_generated.py" resolve "$iface" >"$work/out" 2>&1 && in_iface commit -m merge || fail "iface: a conflict in an interface is not settled"
+items '[Net: Net]' "  may diverge\n$c"
+[ "$(settled)" = std/m.iface ] && in_iface commit --amend --no-edit || fail "iface: items as the merged commits have them were refused"
+items '[Net: Net]' "  may panic\n$c"
+[ -z "$(settled)" ] || fail "iface: an item neither merged commit has joined the merge"
+printf '# head\n\npub fn b() -> ()\n  may diverge\n\npub fn c() -> ()\n' >"$iface/std/m.iface"
+[ -z "$(settled)" ] || fail "iface: an item both merged commits have was dropped unseen"
+in_iface checkout std; mkdir -p "$iface/tests/cli"; hints=$iface/tests/cli/inline-hints.elab
+echo 'f(E__Clo__7_1)' >"$hints"; in_iface add -A; in_iface commit --amend --no-edit
+echo 'f(E__Clo__9_1)' >"$hints"; [ "$(settled)" = tests/cli/inline-hints.elab ] || fail "hints: a closure's new number refuses"
+echo 'g(E__Clo__9_1)' >"$hints"; [ -z "$(settled)" ] || fail "hints: a call that moved joined the merge"
+# The table is every reader's: a suite that starts to read a path of it fails the check.
+mkdir -p "$work/reads/tests/native"
+printf 'fn f() { read("tests/std/a.weir") }\n' >"$work/reads/tests/new.rs"
+python3 "$here/scripts/land_reads.py" check "$work/reads" >"$work/out" 2>&1 || fail "land_reads: a suite reading no path of the table is refused"
+for reader in 'const S: &str = include_str!("native/a.w");' 'fn f() { read("tests/native/a.w") }' 'fn f() { list("tests/native") }' 'fn f() { repository_files(root) }'; do
+    printf '%s\n' "$reader" >"$work/reads/tests/new.rs"; : >"$work/reads/tests/native/a.weir"
+    ! python3 "$here/scripts/land_reads.py" check "$work/reads" >"$work/out" 2>&1 && grep -q 'tests/native/: tests/new.rs' "$work/out" || fail "land_reads: a new reader of tests/native is let by: $reader"
+done
 [ ! -e "$LAND_TEST_MUTATION" ] || fail "a landing ran $(tr '\n' ' ' <"$LAND_TEST_MUTATION")"
 echo "land_test: ok"

@@ -4,6 +4,7 @@
 // nodes it has open.
 //
 //   weir test selfhost/surface/keep.weir
+use std::alloc::{FailAfter};
 use std::buf::{Buf};
 use std::string::{String};
 use std::test::{assert, assert_eq};
@@ -27,21 +28,6 @@ handler Keep(out: &mut Buf<Fault>) for Syntax with Alloc {
 fn read(src: &[u8], out: &mut Buf<Fault>) -> Tree with Alloc, Panic {
     with Keep(out);
     parse(src)
-}
-
-// Grants `left` allocations and refuses the next, which ends its `with` with `None`.
-handler Quota(mut left: usize) for Alloc in up -> Option<usize> with up: Alloc {
-    fallible fn alloc(l: Layout) {
-        if self.left == 0 { abort(None) };
-        self.left -%= 1;
-        up.alloc(l)
-    }
-    fn free(p: Mem) {
-        up.free(p)
-    }
-    fn resize(p: &mut Mem, l: Layout) {
-        up.resize(p, l)
-    }
 }
 
 #[test]
@@ -71,7 +57,7 @@ fn a_refused_allocation_ends_the_parse() with Alloc, Panic {
     let done = false;
     while !done {
         let faults: Buf<Fault> = Buf::new();
-        let rows = with Quota(left) { Some(read(src, &mut faults).len()) };
+        let rows = with FailAfter(left) { Some(read(src, &mut faults).len()) };
         done = rows.is_some();
         assert(faults.len() <= 1, "an error is kept once");
         if done { assert_eq(faults.len(), 1) };

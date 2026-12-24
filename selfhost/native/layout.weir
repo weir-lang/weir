@@ -50,10 +50,6 @@ pub struct Part: forget copy {
     pub ty: TyId,
 }
 
-pub fn up(n: u64, align: u64) -> u64 with Panic {
-    (n + align - 1) / align * align
-}
-
 fn scalar(size: u64, rep: Rep) -> Layout {
     Layout { size, align: size, rep, owns: false }
 }
@@ -141,7 +137,7 @@ impl Layouts {
                 let e = self.of(idx, ts, u, unit);
                 let align = if e.align < 8 { 8 } else { e.align };
                 Layout {
-                    size: up(guarded(e) + e.size, align),
+                    size: (guarded(e) + e.size).next_multiple_of(align),
                     align,
                     rep: Rep::Memory,
                     owns: e.owns,
@@ -209,7 +205,7 @@ impl Layouts {
             for i in 0..count {
                 let ft = ts.subst(idx.fields_of(d, v)[i].ty, env);
                 let l = self.of(idx, ts, ft, unit);
-                at = up(at, l.align);
+                at = at.next_multiple_of(l.align);
                 within.push(at);
                 at += l.size;
                 align = if align < l.align { l.align } else { align };
@@ -239,7 +235,7 @@ impl Layouts {
             Stored(_) => 2,
             Implied | Null(_) => 0,
         };
-        let payload = up(tag_bytes, align);
+        let payload = tag_bytes.next_multiple_of(align);
         let at = self.offsets.len();
         for w in &within { self.offsets.push(payload + *w) };
         self.placed.insert(t, Placed { tag, at });
@@ -247,7 +243,7 @@ impl Layouts {
         let least = if payload + bytes == 0 { 1 } else { payload + bytes };
         let raised = if natural < decl.align { decl.align } else { natural };
         Layout {
-            size: up(up(least, natural), raised),
+            size: least.next_multiple_of(natural).next_multiple_of(raised),
             align: raised,
             rep: Rep::Memory,
             owns,
@@ -276,7 +272,7 @@ impl Layouts {
 
 // Where what a mutex guards is, past its word.
 pub fn guarded(e: Layout) -> u64 with Panic {
-    up(8, e.align)
+    8u64.next_multiple_of(e.align)
 }
 
 fn lane_bits(e: Layout) -> u32 with Panic {

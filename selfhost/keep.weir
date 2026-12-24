@@ -4,6 +4,7 @@
 // allocation in turn, those of the clause included, and each refusal ends the parse.
 //
 //   weir test selfhost/keep.weir
+use std::alloc::{FailAfter};
 use std::buf::{Buf};
 use std::string::{String};
 use std::test::{assert, assert_eq};
@@ -41,25 +42,6 @@ pub fn parses(src: &[u8], met: &mut usize, out: &mut Buf<Rejection>) -> Bool wit
     true
 }
 
-// Grants `left` allocations and refuses the next, which ends its `with` with `false`
-// (tests/std/alloc_fail_sweep.weir).
-handler Quota(mut left: Int) for Alloc in up with up: Alloc {
-    fallible fn alloc(l: Layout) {
-        if self.left == 0 {
-            abort(false)
-        } else {
-            self.left -%= 1;
-            up.alloc(l)
-        }
-    }
-    fn free(p: Mem) {
-        up.free(p)
-    }
-    fn resize(p: &mut Mem, l: Layout) {
-        up.resize(p, l)
-    }
-}
-
 #[test]
 fn keeps_what_it_rejects() with Alloc, Panic {
     let met = 0usize;
@@ -78,15 +60,11 @@ fn keeps_what_it_rejects() with Alloc, Panic {
 #[test]
 fn a_refused_allocation_ends_the_parse() with Alloc, Panic {
     let src = b"fn main( {";
-    let (k, in_clause) = (0, 0usize);
+    let (k, in_clause) = (0usize, 0usize);
     loop {
         let met = 0usize;
         let out: Buf<Rejection> = Buf::new();
-        let done = with Quota(k) {
-            parses(src, &mut met, &mut out);
-            true
-        };
-        if done {
+        if with FailAfter(k) { Some(parses(src, &mut met, &mut out)) }.is_some() {
             assert_eq(met, 1);
             assert_eq(out.len(), 1);
             assert_eq(out[0].msg.as_bytes(), b"expected identifier, found `{`");

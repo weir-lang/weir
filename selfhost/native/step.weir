@@ -19,7 +19,6 @@ use native::mir::{Mir, Build, Code, Fun, FunId, Inst, Rep, Reg, Val, Slot, Label
 use native::mir::{Bin, Test, Delim, STATE, SLOT, LINK, STEP, ASK, EXIT, SIZE, GROUP, HEADER};
 use native::mir::{SHIELDED, RESUME, CANCEL, CHUNK, CHUNK_ALIGN, ask_of, bytes, each_def, each_use};
 use native::mir::{ends, is_ask, load, mapped, offset, past, test, written};
-use native::layout::{up};
 use refuse::{Refuse, refuse};
 
 // How a function's own frame is first stepped, whatever its first word holds.
@@ -234,8 +233,7 @@ fn cut(m: &Mir, w: &mut Work, f: usize) with Alloc, Panic {
 
 fn moved(to: &mut Buf<Inst>, from: &mut Buf<Inst>, at: usize) -> Run with Alloc, Panic {
     let r = Run { at: to.len(), len: from.len() - at };
-    to.extend_from_slice(&from[at..]);
-    from.truncate(at);
+    to.append_from_checked(from, at);
     r
 }
 
@@ -426,7 +424,7 @@ fn recurses(w: &Work, f: usize, g: usize, marked: Bool) -> Bool with Panic {
 
 // Where a frame holds the result and the parameters of `f`, whose caller stores them.
 fn result_at(r: Rep) -> u64 with Panic {
-    up(8, align_of(r))
+    8u64.next_multiple_of(align_of(r))
 }
 
 fn param_at(w: &Work, f: usize, i: usize) -> u64 with Panic {
@@ -441,9 +439,9 @@ fn param_at(w: &Work, f: usize, i: usize) -> u64 with Panic {
     };
     for k in 0..i {
         let r = w.reps[g.params.at + k];
-        at = up(at, align_of(r)) + bytes(r)
+        at = at.next_multiple_of(align_of(r)) + bytes(r)
     }
-    up(at, align_of(w.reps[g.params.at + i]))
+    at.next_multiple_of(align_of(w.reps[g.params.at + i]))
 }
 
 fn align_of(r: Rep) -> u64 {
@@ -543,7 +541,7 @@ fn plan(m: &Mir, w: &mut Work, f: usize) -> Plan with Alloc, Panic {
 
 // Room in the frame for `size` bytes.
 fn placed(p: &mut Plan, size: u64, align: u64) -> u64 with Panic {
-    let at = up(p.end, align);
+    let at = p.end.next_multiple_of(align);
     p.end = at + size;
     if p.align < align { p.align = align };
     at
@@ -721,12 +719,12 @@ fn size_of(w: &mut Work, f: usize) -> (u64, u64) with Alloc, Panic {
             room = if room < n { n } else { room };
             most = if most < a { a } else { most }
         }
-        let at = up(end, most);
+        let at = end.next_multiple_of(most);
         w.pieces[u].area = at;
         end = at + room;
         align = if align < most { most } else { align }
     };
-    let size = up(end, align);
+    let size = end.next_multiple_of(align);
     let p = w.plans[f].as_mut().expect("a function with a frame is planned");
     p.size = Some(size);
     p.align = align;

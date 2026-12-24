@@ -213,11 +213,13 @@ fn checked_std_facts() {
     }
     assert_eq!(read(prog, &expected), Some(run_facts(&report.literals)));
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/stdlib/checked.txt");
-    if std::env::var_os("WEIR_BLESS").is_some() {
-        std::fs::write(&path, &expected).unwrap();
+    let current = std::fs::read_to_string(&path).as_deref().ok() == Some(&expected);
+    // Every build embeds the file: one written as it was would be built again.
+    if !current && std::env::var_os("WEIR_BLESS").is_some() {
+        return std::fs::write(&path, &expected).unwrap();
     }
     assert!(
-        std::fs::read_to_string(path).as_deref().ok() == Some(&expected),
+        current,
         "regenerate std facts: WEIR_BLESS=1 cargo test --release --lib checked_std_facts"
     );
 }

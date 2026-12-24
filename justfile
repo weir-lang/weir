@@ -204,11 +204,17 @@ check:
 # and no step's tests share theirs: each test binary, matrix run and `model-matrices-diff`
 # holds cpus of its own, as scripts/land_sched.py plans (decision 12350); the
 # builds and the model's steps share the cpus no step holds.
+# What passed is recorded with the git tree it passed on, the blessing's moves in it, and a later
+# landing whose tree differs from that one only in what scripts/land_reads.py says few suites read
+# keeps it, a line each (`land: <step> kept from <tree>`): a landing refused by one suite, mended
+# there, runs that suite again and not the rest (decision 16345). Generated text (counts, case
+# lists, checked facts) is computed on the merge and joins it (scripts/land_generated.py, 16346).
 land branch: _host-room
     #!/usr/bin/env bash
     set -uo pipefail
     # An edit given a relative path from another worktree lands here (rule 19); merge only a clean tree.
     git diff --quiet && git diff --cached --quiet || { echo "land: the checkout has uncommitted changes (an edit meant for another worktree? rule 19); commit or move them first" >&2; git status --short --untracked-files=no >&2; exit 1; }
+    ! git merge-base --is-ancestor "{{branch}}" HEAD 2>/dev/null || { echo "land: nothing to land: the checkout holds every commit of {{branch}}" >&2; exit 1; }
     # Gating in a scratch worktree, not `merge --no-commit` here: a kill at any point leaves the
     # checkout at its commit and clean, the half-gated merge only in the landing tree (decision 7600).
     common=$(cd "$(git rev-parse --git-common-dir)" && pwd)
@@ -235,9 +241,11 @@ land branch: _host-room
         # so the next landing can start once this one has exited.
         for _ in $(seq 100); do pgrep -g "$(IFS=,; echo "${g[*]}")" >/dev/null || break; sleep 0.1; done
         for p in "${g[@]}"; do kill -KILL -- "-$p" 2>/dev/null; done
-        echo "land: interrupted; the checkout stays at ${start:0:8}, {{branch}} is not merged into it" >&2
+        echo "land: interrupted; the checkout stays at ${start:0:8}, {{branch}} is not merged into it" >&8
         exit 143
     }
+    # The trap can run inside a command whose stderr is redirected; its line goes to this one.
+    exec 8>&2
     trap interrupted TERM INT
     echo "{{branch}} $start" >"$state"
     # The landing tree: made once (its target/ and model/.lake then serve every landing), reset here.
@@ -251,8 +259,39 @@ land branch: _host-room
     rm -rf "$logs" && mkdir -p "$logs/cpu"
     msg="Merge branch '{{branch}}'"
     case $cur in master|main|"") ;; *) msg="$msg into $cur" ;; esac
-    git -C "$tree" merge -q --no-ff -m "$msg" "{{branch}}" >"$logs/merge.log" 2>&1 || { git -C "$tree" merge --abort 2>/dev/null; rm -f "$state"; echo "land: {{branch}} does not merge cleanly here; merge master into the branch in its own worktree, gate it there, then land" >&2; exit 1; }
-    m=$(git -C "$tree" rev-parse HEAD)
+    # A conflict in generated text alone is settled, and the merge gets that text as computed: the
+    # counts here, before the lint reads them, the rest from the blessing (scripts/land_generated.py).
+    git -C "$tree" merge -q --no-ff -m "$msg" "{{branch}}" >"$logs/merge.log" 2>&1 || {
+        python3 "{{justfile_directory()}}/scripts/land_generated.py" resolve "$tree" >>"$logs/merge.log" 2>&1 && git -C "$tree" commit -q --no-verify -m "$msg" >>"$logs/merge.log" 2>&1
+    } || { git -C "$tree" merge --abort 2>/dev/null; rm -f "$state"; echo "land: {{branch}} does not merge cleanly here; merge master into the branch in its own worktree, gate it there, then land" >&2; exit 1; }
+    # `settle`: what the generated files moved by becomes part of the merge, `m`.
+    settle() {
+        local wrote
+        wrote=$(python3 "{{justfile_directory()}}/scripts/land_generated.py" settle "$tree") || return
+        if [ -n "$wrote" ]; then
+            git -C "$tree" commit -q --amend --no-edit --no-verify || return
+            echo "land: the merge holds what was generated on it:" $wrote
+        fi
+        m=$(git -C "$tree" rev-parse HEAD)
+    }
+    # What it finds besides stale counts is the lint's to report.
+    [ ! -f "$tree/scripts/guarantees.py" ] || (cd "$tree" && python3 scripts/guarantees.py --write >"$logs/counts.log" 2>&1)
+    settle
+    # What an earlier landing's verdicts are kept by (scripts/land_reads.py): the tree a step reads,
+    # the merge's before the blessing and `gated` after it, moved files and all.
+    verdicts="$common/weir-land-verdicts" merged=$(git -C "$tree" rev-parse 'HEAD^{tree}') gated=""
+    reads() { local c=$1; shift; python3 "{{justfile_directory()}}/scripts/land_reads.py" "$c" "$@"; }
+    vkey=$(reads key "{{justfile_directory()}}")
+    declare -A kept=()
+    # `keeps <tree> <id>…`: `kept[<id>]` is the tree that step passed on, for those a tree so near keeps.
+    keeps() {
+        local t=$1 id from; shift
+        while read -r id from; do kept[$id]=$from; done < <(for id; do printf '%s\t%s\n' "$id" "${what[$id]:-}"; done | reads keep "$tree" "$verdicts" "$vkey" "$t")
+    }
+    # `skip <id>`: whether step <id> is kept, which ends it as passed and says so.
+    skip() { [ -n "${kept[$1]:-}" ] || return 1; rc[$1]=0; echo "land: ${what[$1]:-${1#t:}} kept from ${kept[$1]:0:12}"; }
+    # `verdict <tree> <id>`: records how step <id> ended.
+    verdict() { reads put "$verdicts" "$vkey" "$1" "$2" "${what[$2]:-}" "${rc[$2]}"; }
     # Which steps run, from what the merge changes. Each is numbered here, in the order its log
     # (target/land/<n>.log) and its failure are listed whatever order the steps end in.
     changed() { ! git -C "$tree" diff --quiet HEAD^1 HEAD -- "$@"; }
@@ -263,7 +302,8 @@ land branch: _host-room
     plan fmt "cargo fmt --check"
     plan lint "just harness lint"
     plan build "cargo build --release"
-    plan bless "the blessing (weir interface --bless std/*.weir; WEIR_BLESS=1 cargo test --test spec)"
+    plan reads "python3 scripts/land_reads.py check"
+    plan bless "the blessing (just rebless)"
     # The wasm playground crate constructs the CLI's types (src/cli.rs) and is built by no other
     # step (decision 10057: master c4483be04 broke it); its own target dir, playground/target.
     ! changed src std Cargo.toml Cargo.lock playground || plan play "cargo check --release --manifest-path playground/Cargo.toml --target wasm32-unknown-unknown"
@@ -296,8 +336,8 @@ land branch: _host-room
     # landing tree plans with the old one's; the binaries' share is planned before they are built.
     costs=$common/weir-land-costs
     costs_read "$costs"
-    tcost=0
-    for k in "${!cost[@]}"; do [ "${k#t:}" = "$k" ] || tcost=$((tcost + cost[$k])); done
+    suites_cost() { local k; tcost=0; for k in "${!cost[@]}"; do [ "${k#t:}" = "$k" ] || [ -n "${kept[$k]:-}" ] || tcost=$((tcost + cost[$k])); done; }
+    suites_cost
 
     # `start <id> <cpus>`: step <id>, or test binary `t:<name>`, in the landing tree on those cpus,
     # in its own process group, its output in target/land/<n>.log (a binary's in <n>/<name>.log).
@@ -308,7 +348,9 @@ land branch: _host-room
             fmt) set -- cargo fmt --check ;;
             lint) set -- python3 scripts/harness.py lint ;;
             build) set -- env RUSTC_WRAPPER= cargo build -q --release ;;
-            bless) set -- bash -c 'for f in std/*.weir; do target/release/weir interface --bless "$f" >/dev/null || exit 1; done; WEIR_BLESS=1 RUSTC_WRAPPER= cargo test -q --release --test spec' ;;
+            reads) set -- python3 scripts/land_reads.py check ;;
+            # The model's pin is `mdiff`'s, beside it.
+            bless) set -- env XDG_CACHE_HOME="$tree/target/test-cache" just rebless --but-model ;;
             play) set -- env RUSTC_WRAPPER= cargo check -q --release --manifest-path playground/Cargo.toml --target wasm32-unknown-unknown ;;
             model) set -- just model ;;
             mdiff) set -- env MODEL_DIFF_PIN=1 just model-diff ;;
@@ -341,7 +383,7 @@ land branch: _host-room
     }
 
     # The seconds-long checks first; a failure there stops before the build.
-    for id in fmt lint; do start "$id" "$all"; reap; judged; done
+    for id in fmt lint reads; do start "$id" "$all"; reap; judged; done
     if [ ${#fail[@]} = 0 ]; then
         start build "$(loose)"
         until [ -n "${rc[build]+x}" ]; do reap; done
@@ -354,15 +396,25 @@ land branch: _host-room
             runner "$logs/runner"
         fi
         start bless "$(loose)"
-        if [ -n "${num[model]:-}" ]; then start model "$(loose)"; else start mdiff "$(loose)"; fi
+        keeps "$merged" ${num[model]:+model} mdiff ${num[mmd]:+mmd}
+        # Each as the one before it ends, or at once where that one is kept.
+        after_mdiff() { [ -z "${num[mmd]:-}" ] || skip mmd || queue+=(mmd); }
+        after_model() { if skip mdiff; then after_mdiff; else start mdiff "$(loose)"; fi; }
+        if [ -n "${num[model]:-}" ] && ! skip model; then start model "$(loose)"; else after_model; fi
         while gating; do
             reap
+            # The re-pin's verdict waits for what it moved, below.
+            case $ended in ""|bless|tests|mdiff) ;; model|mmd) verdict "$merged" "$ended" ;; *) verdict "$gated" "$ended" ;; esac
             case $ended in
                 "") ;;
                 tests)
                     # Every binary cargo would have run, run as cargo would have, each on cpus of
                     # its own; the doc tests ran in the step itself.
                     queue_bins "$tree"
+                    for id in "${queue[@]}"; do
+                        [ "${id#t:}" != "$id" ] && skip "$id" | tee -a "$tlog" | grep . || continue
+                        tleft=$((tleft - 1)) queue=($(for q in "${queue[@]}"; do [ "$q" = "$id" ] || echo "$q"; done))
+                    done
                     [ "$tleft" != 0 ] || tested
                     ;;
                 t:*)
@@ -372,22 +424,32 @@ land branch: _host-room
                 *) judged ;;
             esac
             case $ended in
-                model) start mdiff "$(loose)" ;;
+                model) after_model ;;
                 bless)
-                    # What the blessing moved, read before a step that writes in the tree starts.
+                    # What the blessing moved, read before a step that writes in the tree starts:
+                    # the generated files join the merge, the rest refuses it. `gated` is the tree
+                    # every later step reads, moved files in it, the model's pin aside: once the
+                    # branch commits what moved, its merge is this tree.
+                    settle
                     moved=$(git -C "$tree" status --short)
-                    [ -z "${num[play]:-}" ] || start play "$(loose)"
+                    gated=$(export GIT_INDEX_FILE="$logs/index"; cd "$tree" && git read-tree HEAD && git add -A -- . ':!model' && git write-tree)
+                    keeps "$gated" ${num[play]:+play} ${num[mats]:+mats} $(reads ids "$verdicts" | grep '^t:')
+                    suites_cost
+                    [ -z "${num[play]:-}" ] || skip play || start play "$(loose)"
                     [ -z "${num[tests]:-}" ] || start tests "$(loose)"
-                    queue+=(${num[mats]:+mats})
+                    [ -z "${num[mats]:-}" ] || skip mats || queue+=(mats)
                     ;;
-                mdiff) queue+=(${num[mmd]:+mmd}) ;;
+                mdiff) after_mdiff ;;
             esac
             # Once the blessing and model-diff have both ended: what they moved, the blessing's
             # as read when it ended, the pin's in model/, where no other step writes.
             if [ -z "${checked:-}" ] && [ -n "${rc[bless]+x}" ] && [ -n "${rc[mdiff]+x}" ]; then
                 checked=1
                 moved=$(git -C "$tree" status --short | while IFS= read -r l; do case ${l:3} in model/*) echo "$l" ;; *) ! grep -qxF -- "$l" <<<"$moved" || echo "$l" ;; esac; done)
-                [ -z "$moved" ] || failed $((num[mdiff] * 10 + 5)) "the blessing or the model's pin moved files (a branch blessed against an older master; merge master and bless in its worktree): $(echo $moved)"
+                [ -z "$moved" ] || failed $((num[mdiff] * 10 + 5)) "the blessing or the model's pin moved files (a branch blessed against an older master; merge master and \`just rebless\` in its worktree): $(echo $moved)"
+                # A pin that moved is no pass, though the re-pin exits 0.
+                ! grep -q ' model/' <<<"$moved" || rc[mdiff]=1
+                [ -n "${kept[mdiff]:-}" ] || verdict "$merged" mdiff
             fi
             dispatch
         done
@@ -828,6 +890,58 @@ model-diff:
 # certified, 1 not, 2 on a setup failure. A relative path is the caller's.
 certify file:
     @cd "{{invocation_directory()}}" && "{{justfile_directory()}}/model/certify.sh" "{{file}}"
+
+# Regenerates what a change moves and no hand writes, each by its own bless: the `.iface` files of
+# std, selfhost/ and wgrep/ (the binary rebuilt until none moves: it embeds std's),
+# src/stdlib/checked.txt, docs/corpus.md and docs/rule-examples.md, the `weir build --cost-report`,
+# `weir doc` and inline-hint goldens of tests/cli/, model/inside.txt and the numbers of
+# docs/guarantees.md. `just land`'s blessing is this recipe with `--but-model` (its model step
+# writes the pin beside it) and fails where a file moves; run it on a branch merged with master,
+# then commit. `LAZY_STD_USES` (src/surface/lazy.rs) is written by hand: the last line says when
+# it is stale.
+rebless but-model="": _host-room
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export RUSTC_WRAPPER= CARGO_INCREMENTAL=0 WEIR_BLESS=1
+    suite() { cargo test -q --profile gate "$@" >"$log" 2>&1 || { cat "$log" >&2; exit 1; }; }
+    # `ifaces <pattern> [<entry>…]`: every tracked interface of the pattern, in as few loads as
+    # reach them: a load blesses each module it reaches, an entry's nearly all (204 of selfhost/'s
+    # 208 in one check, where one a module took ten minutes).
+    ifaces() {
+        local f line; declare -A seen=()
+        moved=0
+        while IFS= read -r f; do
+            [ -z "${seen[$f]:-}" ] || continue
+            target/release/weir interface --bless "${f%.*}.weir" >"$log" 2>&1 || { cat "$log" >&2; exit 1; }
+            while IFS= read -r line; do
+                case $line in "wrote "*) line=${line#wrote } moved=1 ;; *" is current") line=${line% is current} ;; *) continue ;; esac
+                seen[$line]=1
+            done <"$log"
+        done < <([ $# = 1 ] || printf '%s\n' "${@:2}"; git ls-files -- "$1")
+    }
+    log=$(mktemp) && trap 'rm -f "$log"' EXIT
+    for round in 1 2 3 4 5; do
+        cargo build -q --release
+        ifaces 'std/*.iface'
+        [ "$moved" = 1 ] || break
+        [ "$round" != 5 ] || { echo "rebless: std's interfaces still move after $round rounds" >&2; exit 1; }
+    done
+    suite --no-run --lib --test spec --test cli
+    facts=$(git hash-object src/stdlib/checked.txt)
+    suite --lib checked_std_facts
+    [ "$facts" = "$(git hash-object src/stdlib/checked.txt)" ] || cargo build -q --release
+    ifaces 'selfhost/*.iface' selfhost/weirc.weir
+    ifaces 'wgrep/*.iface' wgrep/main.weir
+    target/release/weir elaborate tests/surface/accept/A-inline-hints.weir >"$log"
+    cmp -s "$log" tests/cli/inline-hints.elab || cat "$log" >tests/cli/inline-hints.elab
+    suite --test spec
+    suite --test cli -- cost_report_goldens doc_writes_a_packages_reference
+    if [ -z "{{but-model}}" ]; then
+        env -u WEIR_BLESS MODEL_DIFF_PIN=1 just model-diff >"$log" 2>&1 || { cat "$log" >&2; exit 1; }
+        python3 scripts/guarantees.py --write
+        git status --short --untracked-files=no
+        env -u WEIR_BLESS cargo test -q --profile gate --lib -- lazy_lines sugar_names >"$log" 2>&1 || { cat "$log" >&2; echo "rebless: LAZY_STD_USES (src/surface/lazy.rs) or a sugar name is stale: edit it by hand" >&2; exit 1; }
+    fi
 
 # Kernel model vs `weir` over generated programs inside the fragment (seeds start..start+n);
 # fails as `model-diff` does, and when no program is inside the fragment.

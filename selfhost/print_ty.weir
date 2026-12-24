@@ -1,48 +1,89 @@
 // Types, capability parameters, bounds, facts and literals as Core W writes them: a port of the
 // `fmt::Display` impls of src/syntax/ast.rs and src/bound.rs (`Ty`, `FnTy`, `BoundExpr`,
 // `FactTerm`, `OriginPath`, `Ground`, …), of the parameter and bound printers of src/print.rs
-// (`cap_param_into`, `bound`, `type_param`, `param`, …). Each appends to `out`.
+// (`cap_param_into`, `bound`, `type_param`, `param`, …), each to `Fmt`.
 use std::buf::{Buf};
-use std::bytes::{put_uint};
-use std::string::{String};
+use std::string::{Display, Fmt, String, put_str};
 use ast::{Kind, Destr, RegionClass, Count, Mutability, Len, Lane, Ty, FnTy, TypeParam, Param};
 use ast::{CapParam, BoundDecl, BoundRowAtom, Inside, BoundAttr, BoundOptIn, CapArg, BoundExpr};
 use ast::{BoundTerm, BoundNames, GroundSpec, Edges, FactOp, Require, FactTerm, OriginPath};
-use ast::{OriginRange, Ensure, Held, ParamSort, RegionCap};
+use ast::{OriginRange, Ensure, Held, ParamSort, RegionCap, CanonBound, OpKind};
 use parse::{is_reserved, is_type_keyword};
 
-// Appends the name `n`, raw (`r#n`) when no position reads the bare word as a name
-// (src/syntax/raw.rs `Name`). A position that takes other words too has a function of its own.
-pub fn put(out: &mut Buf<u8>, n: &String) with Alloc {
-    let w = n.as_bytes();
-    if is_reserved(w) { out.extend_from_str("r#") };
-    out.extend_from_slice(w)
+// A part of the tree with one text. `Display` for these types would have to be written beside them,
+// in ast.weir; `In(&x)` puts one in a hole.
+pub trait Written {
+    fn write(&self) with Fmt;
 }
 
-// `put` where the position also takes the word `other`.
-pub fn put_beside(out: &mut Buf<u8>, n: &String, other: &[u8]) with Alloc {
-    if n.as_bytes() == other { out.extend_from_str("r#") };
-    put(out, n)
+pub struct In<T>(pub &T): copy;
+
+impl<T: Written> Display for In<T> {
+    fn fmt(&self) with Fmt {
+        self.0.write()
+    }
 }
 
-// `put` where a bound expression or a row names a limit or an effect: the words that start a
+// A name, raw (`r#n`) when no position reads the bare word as a name (src/syntax/raw.rs `Name`).
+// A position that takes other words too has a type of its own.
+pub struct Name(pub &String): copy;
+
+impl Display for Name {
+    fn fmt(&self) with Fmt {
+        if is_reserved(self.0.as_bytes()) { put_str("r#") };
+        self.0.fmt()
+    }
+}
+
+impl<T: Written> Written for Box<T> {
+    fn write(&self) with Fmt {
+        (**self).write()
+    }
+}
+
+impl Written for String {
+    fn write(&self) with Fmt {
+        Name(self).fmt()
+    }
+}
+
+// A name where the position also takes the word of the second field.
+pub struct Beside(pub &String, pub Str): copy;
+
+impl Display for Beside {
+    fn fmt(&self) with Fmt {
+        if self.0.eq_str(self.1) { put_str("r#") };
+        Name(self.0).fmt()
+    }
+}
+
+// A name where a bound expression or a row names a limit or an effect: the words that start a
 // component of one are no name.
-pub fn put_bound(out: &mut Buf<u8>, n: &String) with Alloc {
-    let w = n.as_bytes();
-    if w == b"names" || w == b"ground" || w == b"edges" { out.extend_from_str("r#") };
-    put(out, n)
+pub struct BoundName(pub &String): copy;
+
+impl Display for BoundName {
+    fn fmt(&self) with Fmt {
+        if self.0.as_bytes() is b"names" | b"ground" | b"edges" { put_str("r#") };
+        Name(self.0).fmt()
+    }
 }
 
-// `put` at the start of a type, before `next`, the symbol that follows as part of it, or 0.
-fn put_type(out: &mut Buf<u8>, n: &String, next: u8) with Alloc {
-    let w = n.as_bytes();
-    let built_in = is_type_keyword(w)
-        || w == b"fn"
-        || w == b"Group"
-        || w == b"for" && next == b'<'
-        || (w == b"Atomic" || w == b"Array") && next == b'[';
-    if built_in { out.extend_from_str("r#") };
-    put(out, n)
+// A name at the start of a type, before the second field, the symbol that follows as part of it,
+// or 0.
+struct TypeName(&String, u8): copy;
+
+impl Display for TypeName {
+    fn fmt(&self) with Fmt {
+        let TypeName(n, next) = *self;
+        let w = n.as_bytes();
+        let built_in = is_type_keyword(w)
+            || w == b"fn"
+            || w == b"Group"
+            || w == b"for" && next == b'<'
+            || (w == b"Atomic" || w == b"Array") && next == b'[';
+        if built_in { put_str("r#") };
+        Name(n).fmt()
+    }
 }
 
 // Whether `t` is a type the program names `name`, no built-in one.
@@ -53,25 +94,20 @@ fn is_named(t: &Ty, name: &[u8]) -> Bool {
     }
 }
 
-// `, ` before every item of a list but the first.
-pub fn comma(out: &mut Buf<u8>, i: usize) with Alloc {
-    if 0 < i { out.extend_from_str(", ") }
-}
-
-// `a, b, c`.
-pub fn names(out: &mut Buf<u8>, ns: &Buf<String>) with Alloc {
-    for i in 0.., n in ns {
-        comma(out, i);
-        put(out, n);
+// The items of a list with `, ` between two.
+pub fn list<T: Written>(xs: &Buf<T>) with Fmt {
+    for i in 0.., x in xs {
+        if 0 < i { put_str(", ") };
+        x.write()
     }
 }
 
-// `a.b.c`.
-fn dotted(out: &mut Buf<u8>, ns: &Buf<String>) with Alloc {
-    for i in 0.., n in ns {
-        if 0 < i { out.push(b'.') };
-        put(out, n);
-    }
+// A list between two brackets, as `<T, U>`; nothing when it is empty.
+pub fn listed<T: Written>(open: Str, xs: &Buf<T>, close: Str) with Fmt {
+    if xs.is_empty() { return };
+    put_str(open);
+    list(xs);
+    put_str(close)
 }
 
 pub fn kind_name(k: Kind) -> Str {
@@ -151,208 +187,131 @@ fn fact_op_symbol(op: FactOp) -> Str {
 // The spelling of each ground atom, in `GroundAtom` order (bit `k` of `GroundSpec::atoms`).
 const GROUND_NAMES: [Str; 7] = ["heap", "block", "io", "halt", "thread", "diverge", "foreign"];
 
-// `{heap, block}`: the atoms of the set `atoms` (`impl Display for Ground`).
-fn ground(out: &mut Buf<u8>, atoms: u8) with Alloc {
-    out.push(b'{');
-    let n = 0usize;
-    for k in 0.., name in &GROUND_NAMES {
-        if usize::from(atoms) >> k & 1 == 1 {
-            comma(out, n);
-            out.extend_from_str(*name);
-            n +%= 1;
+// ` ground [except ]{heap, block}`, with no space first (`impl Display for Ground`).
+fn ground_spec(g: &GroundSpec) with Fmt {
+    put_str(if g.except { "ground except {" } else { "ground {" });
+    let first = true;
+    for k in 0.., &name in &GROUND_NAMES {
+        if usize::from(g.atoms) >> k & 1 == 1 {
+            if !first { put_str(", ") };
+            put_str(name);
+            first = false
         }
+    };
+    put_str("}")
+}
+
+fn edges(e: Edges) -> Str {
+    match (e.a, e.s) {
+        (true, true) => "{A, S}",
+        (true, false) => "{A}",
+        (false, true) => "{S}",
+        (false, false) => "{}",
     }
-    out.push(b'}')
 }
 
-// ` ground [except ]{…}`, its leading separator `sep` first.
-fn ground_spec(out: &mut Buf<u8>, sep: Str, g: GroundSpec) with Alloc {
-    out.extend_from_str(sep);
-    out.extend_from_str("ground ");
-    if g.except { out.extend_from_str("except ") };
-    ground(out, g.atoms)
-}
-
-fn edges(out: &mut Buf<u8>, e: Edges) with Alloc {
-    out.extend_from_str(
-        if e.a { if e.s { "{A, S}" } else { "{A}" } } else if e.s { "{S}" } else { "{}" },
-    )
-}
-
-fn len(out: &mut Buf<u8>, n: &Len) with Alloc {
+fn len(n: &Len) with Fmt {
     match n {
-        Len::Lit(k) => put_uint(out, *k),
-        Len::Const(c) => put(out, c),
+        Len::Lit(k) => k.fmt(),
+        Len::Const(c) => Name(c).fmt(),
     }
 }
 
-// `T, U`.
-fn tys(out: &mut Buf<u8>, ts: &Buf<Ty>) with Alloc {
-    for i in 0.., t in ts {
-        comma(out, i);
-        ty(out, t);
-    }
-}
-
-// `<T, U>`, or nothing when `ts` is empty (`type_args`).
-pub fn type_args(out: &mut Buf<u8>, ts: &Buf<Ty>) with Alloc {
-    if 0 < ts.len() {
-        out.push(b'<');
-        tys(out, ts);
-        out.push(b'>');
-    }
+// `<T, U>`, or nothing when there is none (`type_args`).
+pub fn type_args(ts: &Buf<Ty>) with Fmt {
+    listed("<", ts, ">")
 }
 
 // `head[r] t`: a region-parameterised type constructor and its operand.
-fn region_ty(out: &mut Buf<u8>, head: Str, r: &String, t: &Ty) with Alloc {
-    out.extend_from_str(head);
-    out.push(b'[');
-    put(out, r);
-    out.extend_from_str("] ");
-    ty(out, t)
-}
-
-// `head[t, k]`.
-fn kinded_ty(out: &mut Buf<u8>, head: Str, t: &Ty, k: Kind) with Alloc {
-    out.extend_from_str(head);
-    out.push(b'[');
-    ty(out, t);
-    out.extend_from_str(", ");
-    out.extend_from_str(kind_name(k));
-    out.push(b']')
-}
-
-// `head[t]`.
-fn wrapped_ty(out: &mut Buf<u8>, head: Str, t: &Ty) with Alloc {
-    out.extend_from_str(head);
-    out.push(b'[');
-    ty(out, t);
-    out.push(b']')
+fn region_ty(head: Str, r: &String, t: &Ty) with Fmt {
+    f"{head}[{Name(r)}] {In(t)}".fmt()
 }
 
 // `head[n] lane`.
-fn lanes_ty(out: &mut Buf<u8>, head: Str, n: &Len, l: Lane) with Alloc {
-    out.extend_from_str(head);
-    out.push(b'[');
-    len(out, n);
-    out.extend_from_str("] ");
-    out.extend_from_str(lane_name(l))
+fn lanes_ty(head: Str, n: &Len, l: Lane) with Fmt {
+    f"{head}[".fmt();
+    len(n);
+    f"] {lane_name(l)}".fmt()
 }
 
 // A type (`impl Display for Ty`).
-pub fn ty(out: &mut Buf<u8>, t: &Ty) with Alloc {
-    match t {
-        Ty::Unit => out.extend_from_str("Unit"),
-        Ty::Int => out.extend_from_str("Int"),
-        Ty::Fixed(it) => out.extend_from_str(it.name()),
-        Ty::Float(ft) => out.extend_from_str(ft.name()),
-        Ty::Bool => out.extend_from_str("Bool"),
-        Ty::Char => out.extend_from_str("char"),
-        Ty::Str => out.extend_from_str("Str"),
-        Ty::Never => out.extend_from_str("!"),
-        Ty::Param(n) => put_type(out, n, 0),
-        Ty::Named(n, h, args) => {
-            put_type(out, n, if 0 < args.len() { b'<' } else if h.is_some() { b'[' } else { 0 });
-            type_args(out, args);
-            if let Some(h) = h {
-                out.push(b'[');
-                put(out, h);
-                out.push(b']');
-            }
-        },
-        Ty::Boxed(r, t) => region_ty(out, "Box", r, t),
-        Ty::Borrow(m, t, origs) => {
-            out.extend_from_str(mut_prefix(*m));
-            if let Some(os) = origs {
-                out.push(b'{');
-                for i in 0.., o in os {
-                    comma(out, i);
-                    origin_path(out, o);
-                }
-                out.extend_from_str("} ");
-            } else if let Mutability::Shared = m {
-                // `&mut` is the exclusive borrow, no shared one of a type `mut`.
-                if is_named(t, b"mut") { out.extend_from_str("r#") }
-            };
-            ty(out, t)
-        },
-        Ty::RRef(r, t) => region_ty(out, "Ref", r, t),
-        Ty::Ptr(r, t) => region_ty(out, "Ptr", r, t),
-        Ty::Mem(r) => {
-            out.extend_from_str("Mem[");
-            put(out, r);
-            out.push(b']');
-        },
-        Ty::Slice(t) => {
-            out.extend_from_str("Slice ");
-            ty(out, t)
-        },
-        Ty::Gen(r, t) => region_ty(out, "Gen", r, t),
-        Ty::Rc(c, r, t) => region_ty(
-            out,
-            match c {
-                Count::Plain => "Rc",
-                Count::Atomic => "Arc",
+impl Written for Ty {
+    fn write(&self) with Fmt {
+        match self {
+            Ty::Unit => put_str("Unit"),
+            Ty::Int => put_str("Int"),
+            Ty::Fixed(it) => put_str(it.name()),
+            Ty::Float(ft) => put_str(ft.name()),
+            Ty::Bool => put_str("Bool"),
+            Ty::Char => put_str("char"),
+            Ty::Str => put_str("Str"),
+            Ty::Never => put_str("!"),
+            Ty::Param(n) => TypeName(n, 0).fmt(),
+            Ty::Named(n, h, args) => {
+                let next = if 0 < args.len() { b'<' } else if h.is_some() { b'[' } else { 0 };
+                TypeName(n, next).fmt();
+                type_args(args);
+                if let Some(h) = h { f"[{Name(h)}]".fmt() }
             },
-            r,
-            t,
-        ),
-        Ty::Cont(t, k) => kinded_ty(out, "Cont", t, *k),
-        Ty::Queue(t, k) => kinded_ty(out, "Queue", t, *k),
-        Ty::NewQueue => out.extend_from_str("Queue[?, ?]"),
-        Ty::Waker => out.extend_from_str("Waker"),
-        Ty::Fd => out.extend_from_str("Fd"),
-        Ty::Group => out.extend_from_str("Group"),
-        Ty::Atomic(t) => wrapped_ty(out, "Atomic", t),
-        Ty::Simd(n, l) => lanes_ty(out, "Simd", n, *l),
-        Ty::Mask(n, l) => lanes_ty(out, "Mask", n, *l),
-        Ty::Array(n, t) => {
-            out.extend_from_str("Array[");
-            len(out, n);
-            out.extend_from_str("] ");
-            ty(out, t)
-        },
-        Ty::Mutex(t) => wrapped_ty(out, "Mutex", t),
-        Ty::Slots(t, k) => kinded_ty(out, "Slots", t, *k),
-        Ty::NewSlots => out.extend_from_str("Slots[?, ?]"),
-        Ty::Owner(c, r, ts) => owner(out, *c, r, ts),
-        Ty::Fn(ft) => fn_ty(out, ft),
-        Ty::Dyn(r, m, holds, ft) => {
-            out.extend_from_str("Box[");
-            put(out, r);
-            out.extend_from_str(match m {
-                Mutability::Shared => "] dyn ",
-                Mutability::Mut => "] dyn mut ",
-            });
-            if *holds { out.extend_from_str("& ") };
-            fn_ty(out, ft)
-        },
+            Ty::Boxed(r, t) => region_ty("Box", r, t),
+            Ty::Borrow(m, t, origs) => {
+                put_str(mut_prefix(*m));
+                if let Some(os) = origs {
+                    put_str("{");
+                    list(os);
+                    put_str("} ")
+                } else if let Mutability::Shared = m {
+                    // `&mut` is the exclusive borrow, no shared one of a type `mut`.
+                    if is_named(t, b"mut") { put_str("r#") }
+                };
+                t.write()
+            },
+            Ty::RRef(r, t) => region_ty("Ref", r, t),
+            Ty::Ptr(r, t) => region_ty("Ptr", r, t),
+            Ty::Mem(r) => f"Mem[{Name(r)}]".fmt(),
+            Ty::Slice(t) => f"Slice {In(t)}".fmt(),
+            Ty::Gen(r, t) => region_ty("Gen", r, t),
+            Ty::Rc(Count::Plain, r, t) => region_ty("Rc", r, t),
+            Ty::Rc(Count::Atomic, r, t) => region_ty("Arc", r, t),
+            Ty::Cont(t, k) => f"Cont[{In(t)}, {kind_name(*k)}]".fmt(),
+            Ty::Queue(t, k) => f"Queue[{In(t)}, {kind_name(*k)}]".fmt(),
+            Ty::NewQueue => put_str("Queue[?, ?]"),
+            Ty::Waker => put_str("Waker"),
+            Ty::Fd => put_str("Fd"),
+            Ty::Group => put_str("Group"),
+            Ty::Atomic(t) => f"Atomic[{In(t)}]".fmt(),
+            Ty::Simd(n, l) => lanes_ty("Simd", n, *l),
+            Ty::Mask(n, l) => lanes_ty("Mask", n, *l),
+            Ty::Array(n, t) => {
+                put_str("Array[");
+                len(n);
+                f"] {In(t)}".fmt()
+            },
+            Ty::Mutex(t) => f"Mutex[{In(t)}]".fmt(),
+            Ty::Slots(t, k) => f"Slots[{In(t)}, {kind_name(*k)}]".fmt(),
+            Ty::NewSlots => put_str("Slots[?, ?]"),
+            Ty::Owner(c, r, ts) => owner(*c, r, ts),
+            Ty::Fn(ft) => fn_ty(ft),
+            Ty::Dyn(r, m, holds, ft) => {
+                let dyns = match m {
+                    Mutability::Shared => "dyn",
+                    Mutability::Mut => "dyn mut",
+                };
+                f"Box[{Name(r)}] {dyns} {if *holds { "& " } else { "" }}".fmt();
+                fn_ty(ft)
+            },
+        }
     }
 }
 
 // `Arena[r]`, `Pool`, `Tracked[r; T]`, …: an owner type.
-fn owner(out: &mut Buf<u8>, c: RegionClass, r: &Option<String>, ts: &Buf<Ty>) with Alloc {
-    out.extend_from_str(region_class_name(c));
-    let Some(r) = r else {
-        if 0 < ts.len() {
-            out.push(b'[');
-            tys(out, ts);
-            out.push(b']');
-        };
-        return
-    };
-    out.push(b'[');
-    put(out, r);
-    if let RegionClass::Arena = c {
-        out.push(b']');
-        return
-    };
-    out.push(b';');
-    if 0 < ts.len() {
-        out.push(b' ');
-        tys(out, ts);
-    };
-    out.push(b']')
+fn owner(c: RegionClass, r: &Option<String>, ts: &Buf<Ty>) with Fmt {
+    put_str(region_class_name(c));
+    let Some(r) = r else { return listed("[", ts, "]") };
+    if let RegionClass::Arena = c { return f"[{Name(r)}]".fmt() };
+    f"[{Name(r)};".fmt();
+    listed(" ", ts, "");
+    put_str("]")
 }
 
 // Whether the `fn` type `t`'s text ends in (`ends_in_fn`) would take what a `fn` type writes after
@@ -374,143 +333,125 @@ fn takes_after(t: &Ty, limit: Bool, port: Bool) -> Bool {
     }
 }
 
+// `r: region, …`.
+pub fn region_params(rs: &Buf<String>) with Fmt {
+    for i in 0.., r in rs { f"{if 0 < i { ", " } else { "" }}{Name(r)}: region".fmt() }
+}
+
 // A function type (`impl Display for FnTy`); its result in parentheses where the `fn` type it
 // ends in would take this one's limit or `portable` (`takes_after`).
-pub fn fn_ty(out: &mut Buf<u8>, f: &FnTy) with Alloc {
+pub fn fn_ty(f: &FnTy) with Fmt {
     if 0 < f.rparams.len() {
-        out.extend_from_str("for<");
-        for i in 0.., r in &f.rparams {
-            comma(out, i);
-            put(out, r);
-            out.extend_from_str(": region");
-        }
-        out.extend_from_str("> ");
+        put_str("for<");
+        region_params(&f.rparams);
+        put_str("> ")
     };
-    out.extend_from_str("fn");
-    cap_params(out, &f.caps);
-    out.push(b'(');
-    tys(out, &f.params);
-    out.extend_from_str(") -> ");
+    put_str("fn");
+    cap_params(&f.caps);
+    put_str("(");
+    list(&f.params);
+    put_str(") -> ");
     let parens = takes_after(&f.ret, f.limit.is_some(), f.portable);
-    if parens { out.push(b'(') };
-    ty(out, &f.ret);
-    if parens { out.push(b')') };
+    in_parens(&f.ret, parens);
     if let Some(e) = &f.limit {
-        out.extend_from_str(" within ");
-        bound_expr(out, e);
+        put_str(" within ");
+        bound_expr(e)
     };
-    if f.portable { out.extend_from_str(" portable") }
+    if f.portable { put_str(" portable") }
+}
+
+// A type, in parentheses where `parens`.
+pub fn in_parens(t: &Ty, parens: Bool) with Fmt {
+    if parens { f"({In(t)})".fmt() } else { t.write() }
 }
 
 // `realtime + names except {Log} edges {A}` (`impl Display for BoundExpr`).
-pub fn bound_expr(out: &mut Buf<u8>, b: &BoundExpr) with Alloc {
+pub fn bound_expr(b: &BoundExpr) with Fmt {
     for i in 0.., t in &b.terms {
-        if 0 < i { out.extend_from_str(" + ") };
-        bound_term(out, t);
+        if 0 < i { put_str(" + ") };
+        t.write()
     }
 }
 
-fn bound_term(out: &mut Buf<u8>, t: &BoundTerm) with Alloc {
-    let BoundTerm::Parts(ns, g, e) = t else {
-        if let BoundTerm::Named(n) = t { put_bound(out, n) };
-        return
-    };
-    let sep = "";
-    if let Some(ns) = ns {
-        match ns {
-            BoundNames::Any => out.extend_from_str("names any"),
-            BoundNames::Only(es) => {
-                out.extend_from_str("names only {");
-                names(out, es);
-                out.push(b'}');
-            },
-            BoundNames::Except(es) => {
-                out.extend_from_str("names except {");
-                names(out, es);
-                out.push(b'}');
-            },
+// `head`, some names and `}`.
+fn named(head: Str, ns: &Buf<String>) with Fmt {
+    put_str(head);
+    list(ns);
+    put_str("}")
+}
+
+impl Written for BoundTerm {
+    fn write(&self) with Fmt {
+        let BoundTerm::Parts(ns, g, e) = self else {
+            if let BoundTerm::Named(n) = self { BoundName(n).fmt() };
+            return
         };
-        sep = " ";
-    };
-    if let Some(g) = g {
-        ground_spec(out, sep, *g);
-        sep = " ";
-    };
-    if let Some(e) = e {
-        out.extend_from_str(sep);
-        out.extend_from_str("edges ");
-        edges(out, *e);
+        let sep = "";
+        if let Some(ns) = ns {
+            match ns {
+                BoundNames::Any => put_str("names any"),
+                BoundNames::Only(es) => named("names only {", es),
+                BoundNames::Except(es) => named("names except {", es),
+            };
+            sep = " "
+        };
+        if let Some(g) = g {
+            put_str(sep);
+            ground_spec(g);
+            sep = " "
+        };
+        if let Some(e) = e { f"{sep}edges {edges(*e)}".fmt() }
     }
 }
 
 // An atom of a bound's `row { … }` (`impl Display for BoundRowAtom`).
-fn row_atom(out: &mut Buf<u8>, a: &BoundRowAtom) with Alloc {
-    match a {
-        BoundRowAtom::Name(n) => put_bound(out, n),
-        BoundRowAtom::Rest(except, g) => {
-            match except {
-                None => out.extend_from_str("names any"),
-                Some(es) => {
-                    out.extend_from_str("names except {");
-                    names(out, es);
-                    out.push(b'}');
-                },
-            };
-            if let Some(g) = g { ground_spec(out, " ", *g) }
-        },
-    }
-}
-
-pub fn cap_arg(out: &mut Buf<u8>, c: &CapArg) with Alloc {
-    match c {
-        CapArg::Name(n) => put(out, n),
-        CapArg::Region(r, rc) => {
-            put(out, r);
-            out.extend_from_str(match rc {
-                RegionCap::Alloc => ".alloc",
-                RegionCap::Free => ".free",
-            });
-        },
-    }
-}
-
-// `[c, …]`; nothing when empty unless `always` (where `[]` and no list differ).
-pub fn cap_args(out: &mut Buf<u8>, cs: &Buf<CapArg>, always: Bool) with Alloc {
-    if always || 0 < cs.len() {
-        out.push(b'[');
-        for i in 0.., c in cs {
-            comma(out, i);
-            cap_arg(out, c);
+impl Written for BoundRowAtom {
+    fn write(&self) with Fmt {
+        match self {
+            BoundRowAtom::Name(n) => BoundName(n).fmt(),
+            BoundRowAtom::Rest(except, g) => {
+                match except {
+                    None => put_str("names any"),
+                    Some(es) => named("names except {", es),
+                };
+                if let Some(g) = g {
+                    put_str(" ");
+                    ground_spec(g)
+                }
+            },
         }
-        out.push(b']');
     }
+}
+
+impl Written for CapArg {
+    fn write(&self) with Fmt {
+        match self {
+            CapArg::Name(n) => Name(n).fmt(),
+            CapArg::Region(r, RegionCap::Alloc) => f"{Name(r)}.alloc".fmt(),
+            CapArg::Region(r, RegionCap::Free) => f"{Name(r)}.free".fmt(),
+        }
+    }
+}
+
+// `[c, …]`, or nothing when there is none.
+pub fn cap_args(cs: &Buf<CapArg>) with Fmt {
+    listed("[", cs, "]")
 }
 
 // `c: E<…>[r] {op: k} attrs row {…}`, a capability parameter as written (`cap_param_into`).
-pub fn cap_param(out: &mut Buf<u8>, c: &CapParam) with Alloc {
-    if c.reserve { out.extend_from_str("reserve ") };
-    put(out, &c.name);
-    out.extend_from_str(": ");
-    put(out, &c.effect);
-    type_args(out, &c.effect_args);
-    if let Some(r) = &c.region {
-        out.push(b'[');
-        put(out, r);
-        out.push(b']');
-    };
-    bound(out, &c.bound)
+impl Written for CapParam {
+    fn write(&self) with Fmt {
+        if self.reserve { put_str("reserve ") };
+        f"{Name(&self.name)}: {Name(&self.effect)}".fmt();
+        type_args(&self.effect_args);
+        if let Some(r) = &self.region { f"[{Name(r)}]".fmt() };
+        bound(&self.bound)
+    }
 }
 
-// `[c: E, …]`, or nothing when `cs` is empty.
-pub fn cap_params(out: &mut Buf<u8>, cs: &Buf<CapParam>) with Alloc {
-    if 0 < cs.len() {
-        out.push(b'[');
-        for i in 0.., c in cs {
-            comma(out, i);
-            cap_param(out, c);
-        }
-        out.push(b']');
-    }
+// `[c: E, …]`, or nothing when there is none.
+pub fn cap_params(cs: &Buf<CapParam>) with Fmt {
+    listed("[", cs, "]")
 }
 
 // Whether nothing of `b` is written (`BoundDecl::is_empty`).
@@ -521,285 +462,241 @@ fn bound_is_empty(b: &BoundDecl) -> Bool {
 
 // ` {op: k} attrs row {…} inside(…)`, a declared bound with its leading space; nothing when
 // nothing is written.
-pub fn bound(out: &mut Buf<u8>, b: &BoundDecl) with Alloc {
+fn bound(b: &BoundDecl) with Fmt {
     if bound_is_empty(b) { return };
-    out.push(b' ');
+    put_str(" ");
     let sep = "";
     if 0 < b.kinds.len() {
-        out.push(b'{');
-        for i in 0.., k in &b.kinds {
-            comma(out, i);
-            put(out, &k.op);
-            out.extend_from_str(": ");
-            out.extend_from_str(kind_name(k.kind));
-        }
-        out.push(b'}');
-        sep = " ";
+        put_str("{");
+        list(&b.kinds);
+        put_str("}");
+        sep = " "
     };
-    for i in 0..b.attrs.len() {
-        out.extend_from_str(sep);
-        out.extend_from_str(bound_attr_keyword(b.attrs.get(i)));
-        sep = " ";
+    for &a in &b.attrs {
+        f"{sep}{bound_attr_keyword(a)}".fmt();
+        sep = " "
     };
-    for i in 0..b.opt_in.len() {
-        out.extend_from_str(sep);
-        out.extend_from_str(opt_in_keyword(b.opt_in.get(i)));
-        sep = " ";
+    for &o in &b.opt_in {
+        f"{sep}{opt_in_keyword(o)}".fmt();
+        sep = " "
     };
     if let Some(row) = &b.row {
-        out.extend_from_str(sep);
-        out.extend_from_str("row {");
-        for i in 0.., a in row {
-            comma(out, i);
-            row_atom(out, a);
-        }
-        out.push(b'}');
-        sep = " ";
+        f"{sep}row {{".fmt();
+        list(row);
+        put_str("}");
+        sep = " "
     };
     if 0 < b.inside.len() {
-        out.extend_from_str(sep);
-        out.extend_from_str("inside(");
-        for i in 0.., x in &b.inside {
-            comma(out, i);
-            match x {
-                Inside::Name(n) => put_beside(out, n, b"captures"),
-                Inside::Captures => out.extend_from_str("captures"),
-            }
-        }
-        out.push(b')');
+        f"{sep}inside(".fmt();
+        list(&b.inside);
+        put_str(")")
     }
 }
 
-// `<T: bounds, …>`, or nothing when `tps` is empty.
-pub fn type_params(out: &mut Buf<u8>, tps: &Buf<TypeParam>) with Alloc {
-    if 0 < tps.len() {
-        out.push(b'<');
-        for i in 0.., tp in tps {
-            comma(out, i);
-            type_param(out, tp);
+impl Written for Inside {
+    fn write(&self) with Fmt {
+        match self {
+            Inside::Name(n) => Beside(n, "captures").fmt(),
+            Inside::Captures => put_str("captures"),
         }
-        out.push(b'>');
     }
 }
 
-// ` ` before every bound word but the first.
-fn space(out: &mut Buf<u8>, first: &mut Bool) with Alloc {
-    if !*first { out.push(b' ') };
-    *first = false;
+// `<T: bounds, …>`, or nothing when there is none.
+pub fn type_params(tps: &Buf<TypeParam>) with Fmt {
+    listed("<", tps, ">")
 }
 
-fn type_param(out: &mut Buf<u8>, tp: &TypeParam) with Alloc {
-    put(out, &tp.name);
-    let b = &tp.bound;
-    if let ParamSort::Region = b.sort {
-        out.extend_from_str(": region");
-        return
-    };
-    let flags = b.copy || b.portable || b.fix || b.owned || b.destr.is_some();
-    let lists = b.drops.is_some() || b.reflect.is_some() || 0 < b.canon.len();
-    if flags || lists {
-        out.extend_from_str(": ");
-        let first = true;
+// `K: kind`, a bound's op.
+impl Written for OpKind {
+    fn write(&self) with Fmt {
+        f"{Name(&self.op)}: {kind_name(self.kind)}".fmt()
+    }
+}
+
+impl Written for CanonBound {
+    fn write(&self) with Fmt {
+        Name(&self.effect).fmt();
+        type_args(&self.args)
+    }
+}
+
+impl Written for TypeParam {
+    fn write(&self) with Fmt {
+        Name(&self.name).fmt();
+        let b = &self.bound;
+        if let ParamSort::Region = b.sort { return put_str(": region") };
+        // `: ` before the first word of the bound, ` ` before each other.
+        let sep = ": ";
         if let Some(d) = b.destr {
-            space(out, &mut first);
-            out.extend_from_str(destr_name(d));
+            f"{sep}{destr_name(d)}".fmt();
+            sep = " "
         };
-        if b.copy {
-            space(out, &mut first);
-            out.extend_from_str("copy");
-        };
-        if b.portable {
-            space(out, &mut first);
-            out.extend_from_str("portable");
-        };
-        if b.fix {
-            space(out, &mut first);
-            out.extend_from_str("fix");
-        };
-        if b.owned {
-            space(out, &mut first);
-            out.extend_from_str("owned");
+        for (has, word) in [
+            (b.copy, "copy"),
+            (b.portable, "portable"),
+            (b.fix, "fix"),
+            (b.owned, "owned"),
+        ] {
+            if has {
+                f"{sep}{word}".fmt();
+                sep = " "
+            }
         };
         if let Some(ds) = &b.drops {
-            space(out, &mut first);
-            out.extend_from_str("drops {");
-            names(out, ds);
-            out.push(b'}');
+            put_str(sep);
+            named("drops {", ds);
+            sep = " "
         };
         if let Some(r) = &b.reflect {
-            space(out, &mut first);
-            out.extend_from_str("reflect");
-            if r.structs_only { out.extend_from_str(" struct") };
+            f"{sep}reflect{if r.structs_only { " struct" } else { "" }}".fmt();
             if 0 < r.traits.len() {
-                out.push(b'(');
-                names(out, &r.traits);
-                out.push(b')');
+                put_str("(");
+                list(&r.traits);
+                put_str(")")
             };
+            sep = " "
         };
         if 0 < b.canon.len() {
-            space(out, &mut first);
-            out.extend_from_str("canon(");
-            for i in 0.., c in &b.canon {
-                comma(out, i);
-                put(out, &c.effect);
-                type_args(out, &c.args);
-            }
-            out.push(b')');
+            f"{sep}canon(".fmt();
+            list(&b.canon);
+            put_str(")")
         };
-    };
-    if let Some(d) = &tp.default {
-        out.extend_from_str(" = ");
-        ty(out, d);
+        if let Some(d) = &self.default { f" = {In(d)}".fmt() }
     }
 }
 
-// A parameter's type as written: `&out T` included (`param_ty`).
-fn param_ty(out: &mut Buf<u8>, p: &Param) with Alloc {
-    if let Ty::Borrow(Mutability::Mut, t, None) = &p.ty {
-        if p.out {
-            out.extend_from_str("&out ");
-            return ty(out, t)
-        };
-    };
-    ty(out, &p.ty)
-}
-
-// `x: held keep T`.
-pub fn param(out: &mut Buf<u8>, p: &Param) with Alloc {
-    put(out, &p.name);
-    param_rest(out, p)
-}
-
-// A handler field, `mut x: T`.
-fn field(out: &mut Buf<u8>, p: &Param) with Alloc {
-    if p.mutable { out.extend_from_str("mut ") };
-    put_beside(out, &p.name, b"mut");
-    param_rest(out, p)
-}
-
-// A `fn` item's parameter, where `&out T` is an out-parameter and no borrow of a type `out`.
-fn fn_param(out: &mut Buf<u8>, p: &Param) with Alloc {
-    if let Ty::Borrow(Mutability::Shared, t, None) = &p.ty {
-        if is_named(t, b"out") {
-            put(out, &p.name);
-            out.extend_from_str(": &r#");
-            return ty(out, t)
-        }
-    };
-    param(out, p)
+// `x: held keep T`, its type as written: `&out T` included (`param_ty`).
+impl Written for Param {
+    fn write(&self) with Fmt {
+        Name(&self.name).fmt();
+        param_rest(self)
+    }
 }
 
 // What follows a parameter's name.
-fn param_rest(out: &mut Buf<u8>, p: &Param) with Alloc {
-    out.extend_from_str(": ");
+fn param_rest(p: &Param) with Fmt {
+    put_str(": ");
     match &p.held {
         Held::No => (),
-        Held::Task => out.extend_from_str("held "),
-        Held::Group(g) => {
-            out.extend_from_str("held(");
-            put(out, g);
-            out.extend_from_str(") ")
-        },
+        Held::Task => put_str("held "),
+        Held::Group(g) => f"held({Name(g)}) ".fmt(),
     };
-    if p.keep { out.extend_from_str("keep ") };
-    param_ty(out, p)
-}
-
-// `x: T, …` without delimiters.
-pub fn param_list(out: &mut Buf<u8>, ps: &Buf<Param>) with Alloc {
-    for i in 0.., p in ps {
-        comma(out, i);
-        param(out, p);
+    if p.keep { put_str("keep ") };
+    match &p.ty {
+        Ty::Borrow(Mutability::Mut, t, None) if p.out => f"&out {In(t)}".fmt(),
+        t => t.write(),
     }
 }
 
-// `(x: T, …)`, a `fn` item's.
-pub fn fn_params(out: &mut Buf<u8>, ps: &Buf<Param>) with Alloc {
-    out.push(b'(');
-    for i in 0.., p in ps {
-        comma(out, i);
-        fn_param(out, p)
-    };
-    out.push(b')')
+// A handler field, `mut x: T`.
+fn field(p: &Param) with Fmt {
+    f"{if p.mutable { "mut " } else { "" }}{Beside(&p.name, "mut")}".fmt();
+    param_rest(p)
 }
 
 // `(x: T, …)`, a handler's fields.
-pub fn fields(out: &mut Buf<u8>, ps: &Buf<Param>) with Alloc {
-    out.push(b'(');
+pub fn fields(ps: &Buf<Param>) with Fmt {
     for i in 0.., p in ps {
-        comma(out, i);
-        field(out, p)
+        put_str(if i == 0 { "(" } else { ", " });
+        field(p)
     };
-    out.push(b')')
+    put_str(")")
 }
 
 // `(x: T, …)`.
-pub fn params(out: &mut Buf<u8>, ps: &Buf<Param>) with Alloc {
-    out.push(b'(');
-    param_list(out, ps);
-    out.push(b')')
+pub fn params(ps: &Buf<Param>) with Fmt {
+    put_str("(");
+    list(ps);
+    put_str(")")
+}
+
+// `(x: T, …)`, a `fn` item's.
+pub fn fn_params(ps: &Buf<Param>) with Fmt {
+    put_str("(");
+    for i in 0.., p in ps {
+        if 0 < i { put_str(", ") };
+        fn_param(p)
+    };
+    put_str(")")
+}
+
+// A `fn` item's parameter, where `&out T` is an out-parameter and no borrow of a type `out`.
+fn fn_param(p: &Param) with Fmt {
+    match &p.ty {
+        Ty::Borrow(Mutability::Shared, t, None) if is_named(t, b"out") => {
+            f"{Name(&p.name)}: &r#{In(t)}".fmt()
+        },
+        _ => p.write(),
+    }
 }
 
 // The sign before a fact term's part: `-` before the first, ` + ` or ` - ` before another.
-fn part_sign(out: &mut Buf<u8>, first: Bool, negative: Bool) with Alloc {
-    if first {
-        if negative { out.push(b'-') }
-    } else {
-        out.extend_from_str(if negative { " - " } else { " + " })
+fn part_sign(first: Bool, negative: Bool) -> Str {
+    match (first, negative) {
+        (true, true) => "-",
+        (true, false) => "",
+        (false, true) => " - ",
+        (false, false) => " + ",
     }
+}
+
+// `a.b.c`.
+fn dotted(ns: &Buf<String>) with Fmt {
+    for i in 0.., n in ns { f"{if 0 < i { "." } else { "" }}{Name(n)}".fmt() }
 }
 
 // The path, each `const`, then the integer unless it is a zero after another part (`impl Display
 // for FactTerm`).
-fn fact_term(out: &mut Buf<u8>, t: &FactTerm) with Alloc {
-    dotted(out, &t.path);
+fn fact_term(t: &FactTerm) with Fmt {
+    dotted(&t.path);
     let first = t.path.is_empty();
     for c in &t.consts {
-        part_sign(out, first, c.negative);
-        put(out, &c.name);
+        f"{part_sign(first, c.negative)}{Name(&c.name)}".fmt();
         first = false
     };
-    if first || t.offset != 0 {
-        part_sign(out, first, t.negative);
-        put_uint(out, t.offset)
-    }
+    if first || t.offset != 0 { f"{part_sign(first, t.negative)}{t.offset}".fmt() }
 }
 
 // `v.f`, `v[i]` or `v[lo..hi]` (`impl Display for OriginPath`).
-fn origin_path(out: &mut Buf<u8>, o: &OriginPath) with Alloc {
-    dotted(out, &o.path);
-    let Some(r) = &o.range else { return };
-    out.push(b'[');
-    match r {
-        OriginRange::At(i) => fact_term(out, i),
-        OriginRange::Span(lo, hi) => {
-            fact_term(out, lo);
-            out.extend_from_str("..");
-            fact_term(out, hi)
-        },
-    };
-    out.push(b']')
+impl Written for OriginPath {
+    fn write(&self) with Fmt {
+        dotted(&self.path);
+        match &self.range {
+            None => (),
+            Some(OriginRange::At(i)) => {
+                put_str("[");
+                fact_term(i);
+                put_str("]")
+            },
+            Some(OriginRange::Span(lo, hi)) => {
+                put_str("[");
+                fact_term(lo);
+                put_str("..");
+                fact_term(hi);
+                put_str("]")
+            },
+        }
+    }
 }
 
 // `lhs op rhs`, an entry fact or an invariant (`require`).
-pub fn require(out: &mut Buf<u8>, r: &Require) with Alloc {
-    fact_term(out, &r.lhs);
-    out.push(b' ');
-    out.extend_from_str(fact_op_symbol(r.op));
-    out.push(b' ');
-    fact_term(out, &r.rhs)
+impl Written for Require {
+    fn write(&self) with Fmt {
+        fact_term(&self.lhs);
+        f" {fact_op_symbol(self.op)} ".fmt();
+        fact_term(&self.rhs)
+    }
 }
 
 // ` ensures V(x) => fact, …`, or nothing when there is no fact.
-pub fn ensures(out: &mut Buf<u8>, es: &Buf<Ensure>) with Alloc {
-    for i in 0.., e in es {
-        out.extend_from_str(if i == 0 { " ensures " } else { ", " });
-        if let Some(g) = &e.guard {
-            put(out, &g.variant);
-            out.push(b'(');
-            put(out, &g.binder);
-            out.extend_from_str(") => ")
-        };
-        require(out, &e.fact)
+pub fn ensures(es: &Buf<Ensure>) with Fmt {
+    listed(" ensures ", es, "")
+}
+
+impl Written for Ensure {
+    fn write(&self) with Fmt {
+        if let Some(g) = &self.guard { f"{Name(&g.variant)}({Name(&g.binder)}) => ".fmt() };
+        self.fact.write()
     }
 }

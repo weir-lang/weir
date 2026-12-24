@@ -1047,21 +1047,21 @@ The side files a past fold read are kept in `spikes/r<N>-records/` (r8900's, r92
 #### just land
 
 No mutation pass, no fixed mutation set and no fuzzer runs in a landing: they are [`just background`](#just-background)'s, on master, and never block or fail a landing; a landing leaves `refs/weir/mutated` where it was.
-Refuses a checkout with uncommitted changes (rule 19) and a second landing while one holds `.git/weir-land.lock`.
+Refuses a checkout with uncommitted changes (rule 19), a branch that adds nothing to it (`land: nothing to land`) and a second landing while one holds `.git/weir-land.lock`.
 The merge is made and gated in the landing tree, a detached worktree beside the repository (`<repository>-landing`, made on first use with the checkout's `model/.lake` copied in, then reset at every landing;
 only the recipe writes it;
 its `target/` serves every landing, and each step's log is `target/land/<n>.log` there);
 a branch that does not merge cleanly is refused.
 Its steps, each in its own process group, numbered (logs, failures) in this order whatever order they end in:
 
-- `cargo fmt --check` and `python3 scripts/harness.py lint`, one after the other (a failure of either stops here, before the build);
+- `cargo fmt --check`, `python3 scripts/harness.py lint` and `python3 scripts/land_reads.py check` (below), one after the other (a failure of one stops here, before the build);
 - release build (a failure stops here);
-- re-bless every std interface, corpus.md and rule-examples.md (`WEIR_BLESS=1 cargo test --test spec`);
+- `just rebless --but-model`, the blessing (below);
 - when it touches `src/`, `std/`, `Cargo.toml`, `Cargo.lock` or `playground/`, `cargo check --release --manifest-path playground/Cargo.toml --target wasm32-unknown-unknown` (the wasm crate builds the CLI's types and no other step compiles it; decision 10057);
 - when the merge touches `model/`, `just model` (every proof, `--wfail`, no `sorry`: rule 29, since two proof branches each built alone merge unbuilt and `model-diff` builds only `kw`;
   Lake's content-addressed cache reuses every module a branch's own build made);
 - `MODEL_DIFF_PIN=1 just model-diff` (re-pins `model/inside.txt`, fails on a disagreement);
-- fail when the blessing or the pin moved or added a file (the branch merges master and blesses in its own worktree, where the moved interface is reviewed: the landing never commits a blessing);
+- fail when the blessing or the pin moved or added a file a person judges (the branch merges master and runs `just rebless` in its own worktree, where the moved golden or interface is reviewed; generated text, below, joins the merge instead);
 - when the merge touches `model/` or `scripts/matrices.py` (one moving the checker alone leaves it to `just background`, decision 16341), `just model-matrices-diff` (`kw` against weir over every route matrix's programs inside Kernel W, decision 8160: a row of `model/matrix-disagreements.txt` no longer reported, a new disagreement or an `unclassified` row fails the landing;
   498 s wall on 10 hyperthreads with weir and `kw` built, 232,401 programs, 16,543 inside, at `1f87909d5` with decisions 8168 and 8169),
   and when it touches only matrix directories, `just model-matrices-diff <names>` over the matrices whose directory it adds or changes;
@@ -1083,6 +1083,20 @@ the costliest queued job starts once half its width is free, and behind one that
 a test binary runs as many workers as its width (`WEIR_TEST_JOBS`, `RUST_TEST_THREADS`) and takes the cpus freed later up to that many, its processes re-pinned, before any queued job starts;
 the builds and the model's steps run on the cpus no step holds.
 A landing runs the checkout's recipe and scripts, not the merged tree's: a change to `land`, `scripts/land_sched.py` or `scripts/land_dispatch.sh` takes effect at the landing after its own.
+
+Generated text never refuses a landing (decision 16346): the marked counts of the public pages and the block of docs/guarantees.md, the case lines of docs/corpus.md, `src/stdlib/checked.txt`, and an interface file each of whose `pub` items reads as in one of the two merged commits.
+`scripts/land_generated.py` settles a conflict there, unless a hand-written part conflicts too; the landing computes the text on the merge, the counts before the lint and the rest in the blessing, and amends the merge with it, `land: the merge holds what was generated on it: <files>`.
+Goldens, `model/inside.txt` and an interface item with a text neither merged commit has still refuse.
+
+A landing keeps what passed before (decision 16345). `.git/weir-land-verdicts` holds, for each step and test binary, the git tree it last passed on, the files the blessing moved included, a failure forgetting it;
+a verdict is kept, `land: <step> kept from <tree>`, where the tree now gated differs from that one only in paths the table of `scripts/land_reads.py` lists (`tests/cli/`, `tests/native/`, …) or in a `tests/<suite>.rs`, none read by that step or binary.
+So a landing refused by one binary, mended in what that one reads, runs it again and keeps the rest, and a branch that commits what the blessing moved runs no binary twice.
+Any other path keeps nothing: `Cargo.*`, `src/`, `std/`, `model/`, `tests/common/`, `tests/corpus/`, `tests/std/`, `tests/surface/`, a script, the recipe; neither does another compiler or an edited recipe in the checkout.
+The format, the lint, the release build, the blessing, the build of the test binaries and `--test spec` always run.
+`land_reads.py check` fails when a suite, a module of it, or `src/` names a path of the table its row does not list it for: a new reader adds itself to the row.
+
+`just rebless` regenerates what a change moves and no hand writes: the `.iface` files of std, selfhost/ and wgrep/, `src/stdlib/checked.txt`, docs/corpus.md and docs/rule-examples.md, tests/cli/'s cost-report, `weir doc` and inline-hint goldens, `model/inside.txt` and the numbers of docs/guarantees.md.
+It lists the files that moved and fails, naming it, when `LAZY_STD_USES` (src/surface/lazy.rs), which is written by hand, is stale; `--but-model` leaves out the pin, the numbers and those two.
 
 Any failure exits 1 with the checkout untouched (its commit, clean), one `land: FAILED: <step> (exit N; log <path>)` line per failed step, last, in the steps' order;
 every step runs to its end.

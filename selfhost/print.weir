@@ -3,20 +3,20 @@
 // `weir elaborate file.w` prints. The items are here; types, bounds and literals are in
 // print_ty.weir, blocks and expressions in print_expr.weir.
 use std::buf::{Buf};
-use std::bytes::{put_uint};
 use std::map::{HashMap};
 use lex::{next_ident, encode_str};
-use std::string::{String};
+use std::string::{Display, Fmt, String, ToBuf, append_fmt, put_str};
 use ast::{Program, Item, EffectDecl, OpDecl, LimitItem, CanonDecl, StructDecl, EnumDecl, FnDecl};
 use ast::{ConstDecl, ExternDecl, HandlerDecl, Clause, Use, InlineHint, ends_in_fn, Abi, Destr};
 use ast::{Dispatch, Foreign, Policy, Recv, Evaluable, UseItem};
-use print_ty::{put, comma, names, ty, type_args, type_params, cap_params, params, require};
-use print_ty::{ensures, bound_expr, kind_name, destr_name, put_beside, put_bound, fn_params, fields};
+use print_ty::{In, Name, Beside, BoundName, list, listed, type_args, type_params};
+use print_ty::{cap_params, params, ensures, bound_expr, kind_name, destr_name, in_parens};
+use print_ty::{fn_params, fields};
 use print_expr::{block, expr_at, separate_comparisons, Prec, Binders, Around};
 
 // Appends `prog` as `weir elaborate` prints it (`print::program`): its `use` lines, then its items
 // in source order but each effect after its parents, each item's names as its file binds them.
-pub fn program(out: &mut Buf<u8>, prog: &Program) with Alloc, Panic {
+pub fn program(out: &mut Buf<u8>, prog: &Program) with Alloc {alloc: tail}, Panic {
     let binders: Buf<String> = Buf::new();
     with Around(&mut binders);
     let order = collect_items(prog);
@@ -27,7 +27,7 @@ pub fn program(out: &mut Buf<u8>, prog: &Program) with Alloc, Panic {
     // Two aliases can name one item; the Rust printer's reverse map keeps the last.
     let bound: HashMap<String, String> = HashMap::new();
     for u in &prog.uses {
-        use_line(out, u);
+        with ToBuf(out) { use_line(u) };
         for it in &u.items {
             bound.insert(it.core.clone(), binding(it));
         }
@@ -56,31 +56,28 @@ fn binding(it: &UseItem) -> String with Alloc {
 }
 
 // `use a::b::{x, y as z};`.
-fn use_line(out: &mut Buf<u8>, u: &Use) with Alloc, Panic {
-    out.extend_from_str("use ");
-    path(out, &u.path);
-    out.extend_from_str("::{");
+fn use_line(u: &Use) with Fmt, Panic {
+    put_str("use ");
+    path(&u.path);
+    put_str("::{");
     for i in 0.., it in &u.items {
-        comma(out, i);
+        if 0 < i { put_str(", ") };
         let last = it.path.len() - 1;
         if it.path.get_ref_checked(last) == &it.name {
-            path(out, &it.path[..last]);
-            if 0 < last { out.extend_from_str("::") }
+            path(&it.path[..last]);
+            if 0 < last { put_str("::") }
         } else {
-            path(out, &it.path);
-            out.extend_from_str(" as ")
+            path(&it.path);
+            put_str(" as ")
         };
-        out.extend_from_slice(binding(it).as_bytes())
+        f"{if it.raw { "r#" } else { "" }}{it.name}".fmt()
     };
-    out.extend_from_str("};\n")
+    put_str("};\n")
 }
 
 // `a::b::c`.
-fn path(out: &mut Buf<u8>, ps: &[String]) with Alloc {
-    for i in 0.., p in ps {
-        if 0 < i { out.extend_from_str("::") };
-        put(out, p);
-    }
+fn path(ps: &[String]) with Fmt {
+    for i in 0.., p in ps { f"{if 0 < i { "::" } else { "" }}{Name(p)}".fmt() }
 }
 
 // The name of item `i` of `prog` when it is an effect.
@@ -161,227 +158,168 @@ fn print_items(out: &mut Buf<u8>, prog: &Program, order: &Buf<usize>) with Alloc
 fn item(out: &mut Buf<u8>, i: &Item) with Alloc, Panic, Binders {
     let start = out.len();
     match i {
-        Item::Effect(e) => effect(out, e),
-        Item::Limit(b) => limit_item(out, b),
+        Item::Effect(e) => with ToBuf(out) { effect(e) },
+        Item::Limit(b) => with ToBuf(out) { limit_item(b) },
         Item::Struct(s) => struct_decl(out, s),
-        Item::Enum(e) => enum_decl(out, e),
+        Item::Enum(e) => with ToBuf(out) { enum_decl(e) },
         Item::Fn(f) => fn_decl(out, f),
         Item::Extern(x) => extern_decl(out, x),
         Item::Handler(h) => handler(out, h),
         Item::Const(c) => const_decl(out, c),
-        Item::Canon(c) => canon_decl(out, c),
+        Item::Canon(c) => with ToBuf(out) { canon_decl(c) },
     };
     separate_comparisons(out, start)
 }
 
 // A member of an item body on a line of its own.
-fn member_line(out: &mut Buf<u8>) with Alloc {
-    out.extend_from_str("\n    ")
-}
+const MEMBER: Str = "\n    ";
 
 // The `}` of an item body, on its own line when the body has members.
-fn close_brace(out: &mut Buf<u8>, members: Bool) with Alloc {
-    out.extend_from_str(if members { "\n}" } else { "}" })
+fn closing(members: Bool) -> Str {
+    if members { "\n}" } else { "}" }
 }
 
-fn limit_item(out: &mut Buf<u8>, b: &LimitItem) with Alloc {
-    out.extend_from_str("limit ");
-    put_bound(out, &b.name);
-    out.extend_from_str(" = ");
-    bound_expr(out, &b.expr);
-    out.push(b';')
+fn limit_item(b: &LimitItem) with Fmt {
+    f"limit {BoundName(&b.name)} = ".fmt();
+    bound_expr(&b.expr);
+    put_str(";")
 }
 
 // `effect E<…> : P + Q { op… }`.
-fn effect(out: &mut Buf<u8>, e: &EffectDecl) with Alloc {
-    out.extend_from_str("effect ");
-    put(out, &e.name);
-    type_params(out, &e.tparams);
+fn effect(e: &EffectDecl) with Fmt {
+    f"effect {Name(&e.name)}".fmt();
+    type_params(&e.tparams);
     for i in 0.., parent in &e.parents {
-        out.extend_from_str(if i == 0 { " : " } else { " + " });
-        put(out, parent);
+        f"{if i == 0 { " : " } else { " + " }}{Name(parent)}".fmt()
     };
-    out.extend_from_str(" {");
-    for o in &e.ops {
-        member_line(out);
-        op(out, o);
-    };
-    close_brace(out, 0 < e.ops.len())
+    put_str(" {");
+    for o in &e.ops { op(o) };
+    put_str(closing(0 < e.ops.len()))
 }
 
-fn op(out: &mut Buf<u8>, o: &OpDecl) with Alloc {
-    out.extend_from_str(kind_name(o.kind));
-    out.extend_from_str(" op ");
-    put(out, &o.name);
-    params(out, &o.params);
-    out.extend_from_str(" -> ");
-    ty(out, &o.ret);
+fn op(o: &OpDecl) with Fmt {
+    f"{MEMBER}{kind_name(o.kind)} op {Name(&o.name)}".fmt();
+    params(&o.params);
+    f" -> {In(&o.ret)}".fmt();
     if let Some(row) = &o.row {
-        out.extend_from_str(" row {");
-        names(out, row);
-        out.push(b'}');
+        put_str(" row {");
+        list(row);
+        put_str("}")
     };
-    if o.terminates { out.extend_from_str(" terminates") };
-    ensures(out, &o.ensures);
-    out.push(b';')
+    if o.terminates { put_str(" terminates") };
+    ensures(&o.ensures);
+    put_str(";")
 }
 
-fn canon_decl(out: &mut Buf<u8>, c: &CanonDecl) with Alloc {
-    out.extend_from_str("canon");
-    type_params(out, &c.tparams);
-    out.push(b' ');
-    put(out, &c.effect);
-    type_args(out, &c.effect_args);
-    out.extend_from_str(" = ");
-    put(out, &c.handler);
-    type_args(out, &c.targs);
-    out.push(b';')
-}
-
-// A struct's or enum's ` fix affine copy` attributes, those it has, and its ` align(n)`.
-fn shape_attrs(out: &mut Buf<u8>, fix: Bool, affine: Bool, copy: Bool, align: Option<u64>) with
-    Alloc,
-{
-    if fix { out.extend_from_str(" fix") };
-    if affine { out.extend_from_str(" affine") };
-    if copy { out.extend_from_str(" copy") };
-    if let Some(n) = align {
-        out.extend_from_str(" align(");
-        put_uint(out, n);
-        out.push(b')');
-    }
-}
-
-fn struct_decl(out: &mut Buf<u8>, s: &StructDecl) with Alloc, Panic, Binders {
-    if let Some(g) = &s.on_abort {
-        out.extend_from_str("#[on_abort = ");
-        put(out, g);
-        out.extend_from_str("]\n");
-    };
-    out.extend_from_str("struct ");
-    put(out, &s.name);
-    shown(out, &s.shown);
-    type_params(out, &s.tparams);
-    out.extend_from_str(": ");
-    out.extend_from_str(destr_name(s.destr));
-    shape_attrs(out, s.fix, s.affine, s.copy, s.align);
-    if let Some(ps) = &s.unsafe_portable {
-        out.extend_from_str(" unsafe portable");
-        if !ps.is_empty() {
-            out.push(b'(');
-            names(out, ps);
-            out.push(b')');
-        }
-    };
-    if 0 < s.invariant.len() {
-        out.extend_from_str(" invariant ");
-        for i in 0.., r in &s.invariant {
-            comma(out, i);
-            require(out, r);
-        }
-    };
-    out.extend_from_str(" {");
-    for f in &s.fields {
-        member_line(out);
-        print_ty::param(out, f);
-        out.push(b',');
-    };
-    close_brace(out, 0 < s.fields.len());
-    if let Some(d) = &s.drop {
-        out.extend_from_str(" drop");
-        cap_params(out, &d.caps);
-        out.push(b' ');
-        block(out, &d.body, 0);
-    }
+fn canon_decl(c: &CanonDecl) with Fmt {
+    put_str("canon");
+    type_params(&c.tparams);
+    f" {Name(&c.effect)}".fmt();
+    type_args(&c.effect_args);
+    f" = {Name(&c.handler)}".fmt();
+    type_args(&c.targs);
+    put_str(";")
 }
 
 // ` as N`: the name the program wrote, when elaboration renamed the item.
-fn shown(out: &mut Buf<u8>, n: &Option<String>) with Alloc {
-    if let Some(n) = n {
-        out.extend_from_str(" as ");
-        put(out, n)
+struct Shown(&Option<String>): copy;
+
+impl Display for Shown {
+    fn fmt(&self) with Fmt {
+        if let Some(n) = self.0 { f" as {Name(n)}".fmt() }
     }
 }
 
-fn enum_decl(out: &mut Buf<u8>, e: &EnumDecl) with Alloc {
-    out.extend_from_str("enum ");
-    put(out, &e.name);
-    shown(out, &e.shown);
-    type_params(out, &e.tparams);
-    out.extend_from_str(": ");
-    out.extend_from_str(destr_name(e.destr));
-    shape_attrs(out, e.fix, e.affine, e.copy, e.align);
-    out.extend_from_str(" {");
-    for v in &e.variants {
-        member_line(out);
-        put(out, &v.name);
-        shown(out, &v.shown);
-        if 0 < v.fields.len() {
-            out.push(b'(');
-            for i in 0.., t in &v.fields {
-                if 0 < i { out.extend_from_str(", ") };
-                if i < v.names.len() {
-                    put(out, &v.names[i]);
-                    out.extend_from_str(": ")
-                };
-                ty(out, t)
-            };
-            out.push(b')');
+// A struct's or enum's ` fix affine copy` attributes, those it has, and its ` align(n)`.
+fn shape_attrs(fix: Bool, affine: Bool, copy: Bool, align: Option<u64>) with Fmt {
+    if fix { put_str(" fix") };
+    if affine { put_str(" affine") };
+    if copy { put_str(" copy") };
+    if let Some(n) = align { f" align({n})".fmt() }
+}
+
+fn struct_decl(out: &mut Buf<u8>, s: &StructDecl) with Alloc, Panic, Binders {
+    with ToBuf(out) { struct_head(s) };
+    if let Some(d) = &s.drop {
+        with ToBuf(out) {
+            put_str(" drop");
+            cap_params(&d.caps);
+            put_str(" ")
         };
-        out.push(b',');
+        block(out, &d.body, 0)
+    }
+}
+
+// A struct but for its `drop`.
+fn struct_head(s: &StructDecl) with Fmt {
+    if let Some(g) = &s.on_abort { f"#[on_abort = {Name(g)}]\n".fmt() };
+    f"struct {Name(&s.name)}{Shown(&s.shown)}".fmt();
+    type_params(&s.tparams);
+    f": {destr_name(s.destr)}".fmt();
+    shape_attrs(s.fix, s.affine, s.copy, s.align);
+    if let Some(ps) = &s.unsafe_portable {
+        put_str(" unsafe portable");
+        listed("(", ps, ")")
     };
-    close_brace(out, 0 < e.variants.len())
+    listed(" invariant ", &s.invariant, "");
+    put_str(" {");
+    for f in &s.fields { f"{MEMBER}{In(f)},".fmt() };
+    put_str(closing(0 < s.fields.len()))
+}
+
+fn enum_decl(e: &EnumDecl) with Fmt {
+    f"enum {Name(&e.name)}{Shown(&e.shown)}".fmt();
+    type_params(&e.tparams);
+    f": {destr_name(e.destr)}".fmt();
+    shape_attrs(e.fix, e.affine, e.copy, e.align);
+    put_str(" {");
+    for v in &e.variants {
+        f"{MEMBER}{Name(&v.name)}{Shown(&v.shown)}".fmt();
+        for i in 0.., t in &v.fields {
+            put_str(if i == 0 { "(" } else { ", " });
+            if i < v.names.len() { f"{Name(&v.names[i])}: ".fmt() };
+            t.write()
+        };
+        put_str(if v.fields.is_empty() { "," } else { ")," })
+    };
+    put_str(closing(0 < e.variants.len()))
 }
 
 // An inline hint's attribute on its own line, then `indent` (`print::inline_hint`).
-fn inline_hint(out: &mut Buf<u8>, hint: Option<InlineHint>, indent: Str) with Alloc {
-    if let Some(h) = hint {
-        out.extend_from_str("#[");
-        out.extend_from_str(h.name());
-        out.extend_from_str("]\n");
-        out.extend_from_str(indent)
-    }
+fn inline_hint(hint: Option<InlineHint>, indent: Str) with Fmt {
+    if let Some(h) = hint { f"#[{h.name()}]\n{indent}".fmt() }
 }
 
 fn fn_decl(out: &mut Buf<u8>, f: &FnDecl) with Alloc, Panic, Binders {
-    if f.test { out.extend_from_str("#[test]\n") };
-    inline_hint(out, f.inline, "");
-    if f.public { out.extend_from_str("pub ") };
-    if let Evaluable::Declared = f.evaluable { out.extend_from_str("const ") };
-    out.extend_from_str("fn ");
-    put(out, &f.name);
-    type_params(out, &f.tparams);
-    cap_params(out, &f.caps);
-    fn_params(out, &f.params);
-    out.extend_from_str(" -> ");
-    // A return type ending in a `fn` type is parenthesised under a limit (`print::ret_with_limit`).
-    let parens = f.limit.is_some() && ends_in_fn(&f.ret);
-    if parens { out.push(b'(') };
-    ty(out, &f.ret);
-    if parens { out.push(b')') };
-    if let Some(b) = &f.limit {
-        out.extend_from_str(" within ");
-        bound_expr(out, b);
-    };
-    if 0 < f.requires.len() {
-        out.extend_from_str(" requires ");
-        for i in 0.., r in &f.requires {
-            comma(out, i);
-            require(out, r);
-        }
-    };
-    ensures(out, &f.ensures);
-    out.push(b' ');
+    with ToBuf(out) { fn_head(f) };
     block(out, &f.body, 0)
 }
 
+fn fn_head(f: &FnDecl) with Fmt {
+    if f.test { put_str("#[test]\n") };
+    inline_hint(f.inline, "");
+    if f.public { put_str("pub ") };
+    if let Evaluable::Declared = f.evaluable { put_str("const ") };
+    f"fn {Name(&f.name)}".fmt();
+    type_params(&f.tparams);
+    cap_params(&f.caps);
+    fn_params(&f.params);
+    put_str(" -> ");
+    // A return type ending in a `fn` type is parenthesised under a limit (`print::ret_with_limit`).
+    in_parens(&f.ret, f.limit.is_some() && ends_in_fn(&f.ret));
+    if let Some(b) = &f.limit {
+        put_str(" within ");
+        bound_expr(b)
+    };
+    listed(" requires ", &f.requires, "");
+    ensures(&f.ensures);
+    put_str(" ")
+}
+
 fn const_decl(out: &mut Buf<u8>, c: &ConstDecl) with Alloc, Panic, Binders {
-    out.extend_from_str(if c.public { "pub const " } else { "const " });
     // `const fn` starts a function.
-    put_beside(out, &c.name, b"fn");
-    out.extend_from_str(": ");
-    ty(out, &c.ty);
-    out.extend_from_str(" = ");
+    let public = if c.public { "pub " } else { "" };
+    append_fmt(out, f"{public}const {Beside(&c.name, "fn")}: {In(&c.ty)} = ");
     // An initialiser is a body with only a tail; one an edit gave statements prints as a block
     // expression.
     if 0 < c.body.stmts.len() {
@@ -393,19 +331,7 @@ fn const_decl(out: &mut Buf<u8>, c: &ConstDecl) with Alloc, Panic, Binders {
 }
 
 fn extern_decl(out: &mut Buf<u8>, x: &ExternDecl) with Alloc, Panic, Binders {
-    out.extend_from_str(match x.abi {
-        Abi::C => "extern \"C\" fn ",
-        Abi::CUnwind => "extern \"C-unwind\" fn ",
-    });
-    put(out, &x.name);
-    params(out, &x.params);
-    out.extend_from_str(" -> ");
-    ty(out, &x.ret);
-    if let Some(row) = &x.row {
-        out.extend_from_str(" with {");
-        names(out, row);
-        out.push(b'}');
-    };
+    with ToBuf(out) { extern_head(x) };
     if let Some(sym) = &x.link {
         out.extend_from_str(" link \"");
         encode_str(out, sym.as_bytes());
@@ -420,67 +346,70 @@ fn extern_decl(out: &mut Buf<u8>, x: &ExternDecl) with Alloc, Panic, Binders {
     }
 }
 
+fn extern_head(x: &ExternDecl) with Fmt {
+    let abi = match x.abi {
+        Abi::C => "C",
+        Abi::CUnwind => "C-unwind",
+    };
+    f"extern \"{abi}\" fn {Name(&x.name)}".fmt();
+    params(&x.params);
+    f" -> {In(&x.ret)}".fmt();
+    if let Some(row) = &x.row {
+        put_str(" with {");
+        list(row);
+        put_str("}")
+    }
+}
+
 fn handler(out: &mut Buf<u8>, h: &HandlerDecl) with Alloc, Panic, Binders {
-    out.extend_from_str("handler ");
-    put(out, &h.name);
-    type_params(out, &h.tparams);
-    cap_params(out, &h.caps);
-    if 0 < h.fields.len() { fields(out, &h.fields) };
-    out.extend_from_str(" for ");
-    put(out, &h.effect);
-    type_args(out, &h.effect_args);
+    with ToBuf(out) { handler_head(h) };
+    for c in &h.clauses {
+        out.extend_from_str(MEMBER);
+        clause(out, c);
+    };
+    if let Some(b) = &h.finally {
+        append_fmt(out, f"{MEMBER}finally");
+        if let Some(c) = &h.finally_cap { append_fmt(out, f"[{Name(c)}]") };
+        out.push(b' ');
+        block(out, b, 1);
+    };
+    out.extend_from_str(closing(0 < h.clauses.len() || h.finally.is_some()))
+}
+
+fn handler_head(h: &HandlerDecl) with Fmt {
+    f"handler {Name(&h.name)}".fmt();
+    type_params(&h.tparams);
+    cap_params(&h.caps);
+    if 0 < h.fields.len() { fields(&h.fields) };
+    f" for {Name(&h.effect)}".fmt();
+    type_args(&h.effect_args);
     let a = &h.attrs;
-    if let Recv::Shared = a.recv { out.extend_from_str(" shared") };
-    if let Policy::Strict = a.policy { out.extend_from_str(" strict") };
-    if let Dispatch::Cross = a.dispatch { out.extend_from_str(" cross") };
-    if a.fix { out.extend_from_str(" fix") };
+    if let Recv::Shared = a.recv { put_str(" shared") };
+    if let Policy::Strict = a.policy { put_str(" strict") };
+    if let Dispatch::Cross = a.dispatch { put_str(" cross") };
+    if a.fix { put_str(" fix") };
     // The parser has no `linear` handler attribute; printing one makes the gap visible.
     match a.destr {
         Destr::Forget => (),
-        d => {
-            out.push(b' ');
-            out.extend_from_str(destr_name(d));
-        },
+        d => f" {destr_name(d)}".fmt(),
     };
-    if let Some(c) = &a.region_from {
-        out.extend_from_str(" region ");
-        put(out, c);
-    };
+    if let Some(c) = &a.region_from { f" region {Name(c)}".fmt() };
     if let Some(f) = h.foreign {
-        out.extend_from_str(match f {
+        put_str(match f {
             Foreign::Link => " link",
             Foreign::Model => " model",
         })
     };
-    out.extend_from_str(" {");
-    for c in &h.clauses {
-        member_line(out);
-        clause(out, c);
-    };
-    if let Some(b) = &h.finally {
-        member_line(out);
-        out.extend_from_str("finally");
-        if let Some(c) = &h.finally_cap {
-            out.push(b'[');
-            put(out, c);
-            out.push(b']');
-        };
-        out.push(b' ');
-        block(out, b, 1);
-    };
-    close_brace(out, 0 < h.clauses.len() || h.finally.is_some())
+    put_str(" {")
 }
 
 fn clause(out: &mut Buf<u8>, c: &Clause) with Alloc, Panic, Binders {
-    inline_hint(out, c.inline, "    ");
-    out.extend_from_str(kind_name(c.kind));
-    out.push(b' ');
-    put(out, &c.op);
-    params(out, &c.params);
-    if let Some(k) = &c.cont {
-        out.extend_from_str(" cont ");
-        put(out, k);
+    with ToBuf(out) {
+        inline_hint(c.inline, "    ");
+        f"{kind_name(c.kind)} {Name(&c.op)}".fmt();
+        params(&c.params);
+        if let Some(k) = &c.cont { f" cont {Name(k)}".fmt() };
+        put_str(" ")
     };
-    out.push(b' ');
     block(out, &c.body, 1)
 }
