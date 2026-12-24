@@ -90,6 +90,7 @@ It grows with the language. When a review rewrites code that checked into a bett
 | a loop pushing each `Ok` item into a `Buf` and returning the first `Err` | `it.try_collect()?` over an iterator of `Result`s: a `Result<Buf<T>, E>`, which pulls no further than the first `Err` | 24 |
 | `perf report` on a build without `-g`, which names only functions | `weir build -O -g`, then `perf record` and `perf annotate`, which shows each instruction under its Weir line | 25 |
 | `const EXAMPLES: Unit = examples();` that nothing reads, to check a puzzle's examples as the program compiles | `const _: Unit = examples();`, which is never reported unused | 26 |
+| `once fn size_errno(f) cont k { let r = size_errno(f) on_abort { cancel k }; resume k(r) }`, one a clause for every operation a handler only passes on | `fn size_errno(f) { size_errno(f) }`: a clause's value answers its operation; `..Fs`, the handler's last item, for all of them | 7 |
 | `[v] { [f]: f::blank() }` over a trait nothing implements, `[f]: loop { }` or `[f]: Panic.panic(…)`, to build a variant with no fields from its binder | `[v] {}`, over a concrete enum none of whose variants has a payload field | 26 |
 | `match d { Up => 0, Right => 1, Down => 2, Left => 3 }`, an arm a variant, for Rust's `d as usize` | `impl Ordinal for Dir = DeriveOrdinal;` (`std::cmp`) and `d.ordinal()` | 26 |
 | a `Pool` installed per fork-join, or a `Join` per task only to wait for it | `with Scope(open()) { fork(\|\| …); … }` under the executor in scope, its tasks borrowing what is bound outside the `with`; a helper that forks into its caller's scope has `Fork inside(x)` in its row | 27 |
@@ -498,6 +499,52 @@ fn main() -> Int {
 //> outcome: value 1
 //> trace: negative
 ```
+
+A handler that changes some operations of an effect and leaves the rest to the one outside it writes a clause for the first and `..c` for the others (`c` its row's capability, reference.md §6.5); `cont k` is for a clause that keeps its caller waiting past its own end, resumes it elsewhere or never.
+
+```weir
+effect Store {
+    once fn read(k: Int) -> Result<Int, Int>;
+    once fn write(k: Int, v: Int) -> Result<Unit, Int>;
+    once fn sync() -> Result<Unit, Int>;
+}
+
+handler Memory(mut v: Int): shared for Store {
+    fn read(_k) {
+        Ok(self.v)
+    }
+    fn write(_k, v) {
+        self.v = v;
+        Ok(())
+    }
+    fn sync() {
+        Ok(())
+    }
+}
+
+// The write that finds `left` at 0 fails; everything else is the outer `Store`'s.
+handler FailWrite(mut left: Int): shared for Store with Store {
+    fn write(k, v) {
+        self.left -%= 1;
+        if self.left < 0 { return Err(28) };
+        write(k, v)
+    }
+    ..Store
+}
+
+fn main() -> Int {
+    with Memory(0);
+    with FailWrite(1);
+    let first = write(1, 5).is_ok();
+    let second = write(1, 6).is_ok();
+    if first && !second && sync().is_ok() { read(1).unwrap_or(0) } else { -1 }
+}
+
+//> outcome: value 5
+//> trace:
+```
+
+A sandbox, which must decide about every operation, writes every clause, so that an operation added to the effect later is an error there. A test that cuts the power or fails at each file operation in turn uses `std::sim::every_cut` and `failing`, not a handler of its own.
 
 A `tail` clause performs its op itself and passes the answer on: a call of a function whose row names an effect, even one whose ops are all `tail` (`Journal.key()`), fails R-Conform in the clause ("edges {S} escape").
 

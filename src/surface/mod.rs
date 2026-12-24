@@ -79,6 +79,7 @@ named_enum! {
         Unsafe => "S-Unsafe",
         Builtin => "S-Builtin",
         EffectGeneric => "S-EffectGeneric",
+        Forward => "S-Forward",
         Inline => "S-Inline",
         UnusedVar => "S-UnusedVar",
         UnusedImport => "S-UnusedImport",
@@ -129,6 +130,7 @@ impl SRule {
             | SRule::Unsafe
             | SRule::Builtin
             | SRule::EffectGeneric
+            | SRule::Forward
             | SRule::Inline => true,
         }
     }
@@ -770,6 +772,8 @@ pub struct NameRecords {
     /// Per function, the fix that adds `Panic` to its row (`S-Cap`'s), which an R-OverflowFact
     /// in its body offers.
     pub panic_rows: BTreeMap<ItemId, EditFix>,
+    /// Per handler with no `Alloc`, the fix that adds it to its row.
+    pub alloc_rows: BTreeMap<ItemId, EditFix>,
 }
 
 /// The Core W name of every item and inherent method of a surface program, by its path: the
@@ -854,6 +858,11 @@ impl Names {
     /// The fix that adds `Panic` to the row of the function lowered as `item`, if it has none.
     pub fn panic_row_fix(&self, item: ItemId) -> Option<&EditFix> {
         self.records.panic_rows.get(&item)
+    }
+
+    /// The fix that adds `Alloc` to the row of the handler lowered as `item`, if it has none.
+    pub fn alloc_row_fix(&self, item: ItemId) -> Option<&EditFix> {
+        self.records.alloc_rows.get(&item)
     }
 
     /// The `default` effect `core` declares, the bound a bare atom of it takes (§3).
@@ -1153,6 +1162,11 @@ fn generated_names(sources: &SourceMap, made: &[lower::Made]) -> Vec<Generated> 
                     inline,
                 });
             }
+            lower::Made::Caller { name, op } => out.push(Generated::Local {
+                name: name.clone(),
+                alone: format!("the caller of `{op}`"),
+                inline: format!("the caller of {op}"),
+            }),
             lower::Made::TryExit { at, none } => out.push(Generated::TryExit {
                 at: *at,
                 returns: if *none { "`None`" } else { "its `Err`" }.to_string(),

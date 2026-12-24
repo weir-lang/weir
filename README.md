@@ -300,7 +300,7 @@ trace: retry, fatal:the balance is wrong: a deposit was lost or applied twice
 
 Those two faults are the smallest set that produces the bug: the server's reply is lost, the client retries, and the retry arrives in pieces, down the one code path that forgot the duplicate check. `weir run --coins 7,13` replays the failing history exactly, and so does the native binary (`WEIR_RT='--report --coins 7,13' ./search`). With the check restored, `Search(2)` passes all 1,060 histories. A seed sweep cannot give that bound: built natively, the first seed to hit this bug is 439. 
 
-The disk is searched the same way. `std::sim::disk_world` crashes the machine between file operations and loses, tears or keeps each write that no `sync` made durable. For `examples/kvstore`, a key-value store that commits a record before the record is durable, the search finds the crash that corrupts it in 15 paths. 
+The disk is searched the same way. `std::sim::disk_world` crashes the machine between file operations and loses, tears or keeps each write that no `sync` made durable. For `examples/kvstore`, a key-value store that commits a record before the record is durable, the search finds the crash that corrupts it in 17 paths. 
 
 Tutorial lessons 25 and 26 walk through both, and [docs/systems.md](docs/systems.md) §21 has the design. `examples/http` is an HTTP/1.1 server written the same way; its numbers are below.
 

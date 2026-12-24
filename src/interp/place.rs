@@ -852,7 +852,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Slot::Whole(o) => self.objs[o].inner,
             Slot::Raw(a, k) => match self.raw[a].elems {
                 Some(o) => field(o, k),
-                None => self.raw[a].stamps.get(&k).copied().unwrap_or(0),
+                None => self.raw[a].stamps.get(k),
             },
             Slot::Inst(i, j) => self.insts[i].stamps.get(j).copied().unwrap_or(0),
             Slot::RawSlice(..) | Slot::Len(_) => 0,
@@ -925,7 +925,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 return Ok(());
             }
             Slot::Raw(a, k) => {
-                self.raw[a].stamps.insert(k, t);
+                self.raw[a].stamps.set(k, t);
                 return Ok(());
             }
             Slot::Field(o, i) => (o, i),
@@ -1761,7 +1761,15 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             if let Some(p) = self.na.stale_place(i) {
                 let foot = self.na_foot(p);
                 self.na.set_foot(i, foot);
-                for s in self.na.missing(i) {
+                let (raw, objs) = (&self.raw, &self.objs);
+                let objects = |s: Slot| match s {
+                    Slot::Raw(a, _) => raw[a].objects,
+                    Slot::Field(o, _) => {
+                        (objs[o].fields.iter().flatten()).any(|v| v.object().is_some())
+                    }
+                    _ => true,
+                };
+                for s in self.na.missing(i, objects) {
                     let objs = self.na_share(s);
                     self.na.fill(s, objs);
                 }

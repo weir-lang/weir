@@ -771,8 +771,17 @@ fn world_programs_explore_one_outcome() {
 /// answer is returned, never with a settled step run again (`search_durable_disk.weir`). A
 /// workflow shipping with its count of tries at the charge never halts and ships with one count,
 /// that of the run whose charge was journaled, which every replay answers: 3 when the charge's
-/// record kept its two refusals (`search_durable_refusals.weir`).
-const SEARCHED_WORLDS: [Searched; 15] = [
+/// record kept its two refusals (`search_durable_refusals.weir`). A crash at a `close` with
+/// something to bring to the disk leaves each state a crash at a write does, a bit each
+/// (`search_close_crash.weir`, decision 16198), and never one a `close` answered `Ok` for.
+const SEARCHED_WORLDS: [Searched; 16] = [
+    Searched {
+        path: "tests/std/search_close_crash.weir",
+        paths: 22,
+        want: &[
+            "value 1", "value 64", "value 4", "value 2", "value 8", "value 16",
+        ],
+    },
     Searched {
         path: "tests/std/search_schedule.weir",
         paths: 6,
@@ -800,14 +809,14 @@ const SEARCHED_WORLDS: [Searched; 15] = [
     },
     Searched {
         path: "tests/std/search_disk_crash.weir",
-        paths: 20,
+        paths: 26,
         want: &[
             "value 9", "value 2", "value 6", "value 4", "value 0", "value 1",
         ],
     },
     Searched {
         path: "tests/std/search_failed_sync.weir",
-        paths: 30,
+        paths: 34,
         want: &[
             "value 94", "value 89", "value 44", "value 40", "value 90", "value 0", "value 92",
         ],
@@ -839,17 +848,17 @@ const SEARCHED_WORLDS: [Searched; 15] = [
     },
     Searched {
         path: "tests/std/search_durable_retry.weir",
-        paths: 177,
+        paths: 181,
         want: &["value 2999"],
     },
     Searched {
         path: "tests/std/search_durable_refusals.weir",
-        paths: 177,
+        paths: 181,
         want: &["value 3", "value 1", "value 2"],
     },
     Searched {
         path: "tests/std/search_durable_disk.weir",
-        paths: 366,
+        paths: 376,
         want: &[
             "value 2999",
             "halt \"durable: the journal could not be synced\"",
@@ -943,18 +952,18 @@ fn storage_bugs_found_by_search() {
             "tests/std/search_fsync_retry.weir",
             "tries < 3",
             "tries < 1",
-            67,
-            &["value 2", "value -1", "value -2"],
-            59,
+            73,
+            &["value 2", "value -2", "value -1"],
+            65,
             &["value 2", "value -1"],
         ),
         (
             "tests/std/search_dir_sync.weir",
             "Ok(1) => d.rename(tmp, cur),",
             dir_sync,
-            6,
+            9,
             &["value 2", "value -2"],
-            8,
+            10,
             &["value 2"],
         ),
         (

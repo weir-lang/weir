@@ -2508,14 +2508,15 @@ The four runs give 8087 (every clause returned or resumed), -1 (`get` aborted), 
 
 ```ebnf
 handler = "handler" Name [ tparams ] [ "(" ( [ "mut" ] name ":" ty ),* ")" ] [ ":" hattr+ ]
-          "for" qname [ targs ] [ "in" name ] [ "->" ty ] [ "within" bexpr ] [ row ] "{" clause* [ finally ] "}" ;
+          "for" qname [ targs ] [ "in" name ] [ "->" ty ] [ "within" bexpr ] [ row ] "{" clause* [ finally ] [ forward ] "}" ;
 hattr   = "shared" | "strict" | "cross" | "fix" | "destruct" | "link" | "model" ;
 clause  = [ hint ] [ kind ] "fn" name "(" ( name [ ":" ty ] ),* ")" [ "cont" name ] block
         | [ hint ] "fn" "_" tparams "(" name ":" "Op" "," name ":" ty ")" "->" ty block ;    (* §6.8 *)
 finally = "finally" [ "[" name "]" ] block ;
+forward = ".." qname ;    (* §6.5 *)
 ```
 
-A handler implements every operation of one effect, a clause each. Its parenthesised fields are its *state*: set by the arguments of the `with` that installs it, read as `self.f`, written only when declared `mut`, and alive as long as the `with` block. A clause's parameter types are the operation's and may be left out. The handler's own row lists the effects its clauses perform; they are taken where the handler is installed. `-> T` declares the type of the value the handler's `with` blocks have, which is what a `raise` clause or an `abort(v)` produces. `for Alloc in c` declares an allocator that serves the region of another (§7). `link` and `model` make a handler a foreign effect's (§5): the one calling its C library and the one the interpreter installs in its place, at most one of each per effect, a model only beside a `link` handler. Since the root installs them, neither has fields or type parameters, their rows name only root effects (`with Alloc in heap`), their effect's operations are `tail` or `terminal`, and the model writes the `link` handler's other attributes (rule W-Root); a model keeps what it simulates behind the values its operations return.
+A handler implements every operation of one effect, a clause each, or names with a last item `..c` where the operations it writes no clause for go (§6.5). Its parenthesised fields are its *state*: set by the arguments of the `with` that installs it, read as `self.f`, written only when declared `mut`, and alive as long as the `with` block. A clause's parameter types are the operation's and may be left out. The handler's own row lists the effects its clauses perform; they are taken where the handler is installed. `-> T` declares the type of the value the handler's `with` blocks have, which is what a `raise` clause or an `abort(v)` produces. `for Alloc in c` declares an allocator that serves the region of another (§7). `link` and `model` make a handler a foreign effect's (§5): the one calling its C library and the one the interpreter installs in its place, at most one of each per effect, a model only beside a `link` handler. Since the root installs them, neither has fields or type parameters, their rows name only root effects (`with Alloc in heap`), their effect's operations are `tail` or `terminal`, and the model writes the `link` handler's other attributes (rule W-Root); a model keeps what it simulates behind the values its operations return.
 
 ```weir
 effect Counter {
@@ -2576,7 +2577,53 @@ As a statement, `with H;` installs the handler from here through the end of this
 
 ### 6.5 Clause forms: `cont`, `resume`, `cancel`, `abort`, `finally`
 
-A `linear` or `once` clause names the continuation of the code that performed the operation, `cont k`. `resume k(v)` runs that code on, with `v` as the operation's result, and returns when the `with` body ends or suspends again; `k` is consumed, so it is resumed at most once. `cancel k` (a `once` continuation only) unwinds the suspended code instead, running its destructors and `on_abort` guards. A clause may also store `k` in the handler's state (a `Queue<T, once>`, or a `Slots` table) and resume it later, which is how schedulers and executors are written. `abort(v)` in a `fallible` clause ends the `with` block with `v`. `finally { … }` runs once when the `with` body is over, however it ended, and is where a handler resumes what it parked. The handler's fields end there: each one that owns something and that `finally` has not moved out is destroyed at its end, in declaration order, or where the `with` ends when the handler writes no `finally`, so a handler may own a `Buf` or a `HashMap` with nothing more to write than `with Free` in its row (`error[R-DropRow]` at the field without it). A `linear` field must be consumed in `finally`.
+A clause's value answers its operation: `fn size_errno(f) { Ok(0) }`. So does an early `return v`, and the error a `?` gives back. Of a `once` or `linear` operation the caller waits while the clause runs, so the clause may itself perform operations that wait; when a `once` clause aborts, its caller is unwound first, and a `linear` clause may not abort (`error[R-Bound]` where the `with` gives it a capability that does).
+
+**Passing the rest on**: `..c`, a handler's last item, hands every operation it writes no clause for to the capability `c` of its row, named by its own name or its effect's.
+
+```weir
+effect Store {
+    once fn read(k: Int) -> Result<Int, Int>;
+    once fn write(k: Int, v: Int) -> Result<Unit, Int>;
+    linear fn close(k: Int);
+}
+
+handler Shelf: shared for Store {
+    fn read(k) {
+        Ok(k *% 10)
+    }
+    fn write(_k, _v) {
+        event("written");
+        Ok(())
+    }
+    fn close(_k) {
+        event("closed")
+    }
+}
+
+// A `Store` that refuses writes: the rest go to the `Store` it is installed in.
+handler ReadOnly: shared for Store with Store {
+    fn write(_k, _v) {
+        Err(30)
+    }
+    ..Store
+}
+
+fn main() -> Int {
+    with Shelf;
+    with ReadOnly;
+    let refused = write(1, 2).is_err();
+    close(1);
+    if refused { read(4).unwrap_or(0) } else { -1 }
+}
+
+//> outcome: value 40
+//> trace: closed
+```
+
+An operation added to the effect later is passed on too, so a handler that must decide about each one (a sandbox) writes every clause. An operation with a callback or `held` parameter, or a result borrowed from its handler's state, cannot be passed on (`error[S-Forward]`), and `for Alloc in up with up: Alloc { ..up }` serves an outer allocator's region.
+
+**`cont k`** is for a clause that resumes later, elsewhere or never: it names the continuation of the code that performed a `linear` or `once` operation. `resume k(v)` runs that code on, with `v` as the operation's result, and returns when the `with` body ends or suspends again; `k` is consumed, so it is resumed at most once. `cancel k` (a `once` continuation only) unwinds the suspended code instead, running its destructors and `on_abort` guards. A clause may also store `k` in the handler's state (a `Queue<T, once>`, or a `Slots` table) and resume it later, which is how schedulers and executors are written. `abort(v)` in a `fallible` clause ends the `with` block with `v`. `finally { … }` runs once when the `with` body is over, however it ended, and is where a handler resumes what it parked. The handler's fields end there: each one that owns something and that `finally` has not moved out is destroyed at its end, in declaration order, or where the `with` ends when the handler writes no `finally`, so a handler may own a `Buf` or a `HashMap` with nothing more to write than `with Free` in its row (`error[R-DropRow]` at the field without it). A `linear` field must be consumed in `finally`.
 
 ```weir
 use std::sched::{drop_empty, pop, push, queue};
@@ -3121,7 +3168,8 @@ A warning (`warning[S-…]`) reports code that does nothing and changes nothing 
 | `S-Unsafe` | `unsafe` appears in a module its package's `weir.pkg` does not permit | surface.md §11 |
 | `S-Test` | `#[test]` is on something that is not a private, parameterless, `Unit` function | surface.md §3 |
 | `S-Inline` | an inline hint is on something native code compiles no call of its own for (a struct, a trait method with no body), on an `extern`, whose body stands for foreign code a build may link in its place, so a hint could mean something in one build and nothing in another, is written twice, or has another argument than `always` or `never` (§5.10) | surface.md §3 |
-| `S-EffectGeneric` | an effect-generic handler has state, `finally`, `-> T` or a clause other than one `_`, or `with H::<X>` names no effect or one with an operation the clause cannot handle (§6.8) | surface.md §3 |
+| `S-Forward` | a handler's `..c` passes on an operation that cannot be (a callback or `held` parameter, a result borrowed from its handler's state), or nothing at all | surface.md §3 |
+| `S-EffectGeneric` | an effect-generic handler has state, `finally`, a `..E`, `-> T` or a clause other than one `_`, or `with H::<X>` names no effect or one with an operation the clause cannot handle (§6.8) | surface.md §3 |
 | `S-UnusedVar` | a warning: a binder nothing reads, or code only assigns (`let x = 1;` never read); write `_x` when that is meant | surface.md §12 |
 | `S-UnusedImport` | a warning: a `use` binds a name its file never names | surface.md §12 |
 | `S-UnusedMut` | a warning: a handler field declared `mut` that no clause or `finally` writes or borrows `&mut` | surface.md §12 |
@@ -3260,7 +3308,7 @@ fn main() -> Int with Panic {
 | `std::scan` | vector scanning kernels over byte views, 64 bytes at a time: `Block` (`load`, `load_tail`; `eq`, `lt`, `le`, `non_ascii`, `classify`, `has`, `in_set`, each a `u64` mask of the block's bytes), `blocks` (the cursor over a view's blocks, tail included), `ByteClass` (simdjson's two-table classifier; `ByteClass::of` a set of bytes), `Escapes` and `Quotes` (which bytes backslashes escape and which lie inside strings, carried from block to block), `prefix_xor`, `bits` (a mask's set positions, which a `Buf<u32>`'s `extend_bits` appends as offsets), the searches `find`, `find2`, `find3`, `find_lt`, `skip_while`, `count`, `find_all` (the cursor over a byte's offsets, which keeps each block's mask from pull to pull: `std::bytes::lines`), and `digits8` (eight ASCII digits by SWAR) |
 | `std::sched` | the built-ins an executor is written with (§10): `Slots` tables (`slot_new`, `slot_park`, `slot_next`, `slot_submit`, …), tasks (`task`, `task_in`), queues of continuations (`queue`, `push`, `pop`) and `migrate`; `std::task`'s `Pool` is the worked example |
 | `std::set` | `HashSet<K>`, a hash set over `HashMap`'s table, in any region: `insert` (an equal key held stays), `contains`, `get`, `remove`, `take`, and by a key's `KeyView` `contains_view`, `get_view`, `remove_view`, `take_view`; `retain`, `extend`, `from_iter`, `iter` (`&K`), `drain`, `into_iter`; the lazy `union`, `intersection`, `difference`, `symmetric_difference` over borrowed keys; `is_subset`, `is_superset`, `is_disjoint`, `clone`, `==`; `Default` (empty); `Debug` as `{a, b}` in iteration order |
-| `std::sim` | deterministic simulation for tests: `SimClock`, `SimWallClock(start)` (a wall clock following the `Clock` in scope), `SimRandom`, `SimStdin`, `world`, `net_world`, `disk_world` (`disk_root`, `disk_faults`, `lose_unsynced`), `node`, `crash_point` and its effect `Crash`, `Network`, `Nodes`, `Disk`, `Draws` (`Seed`, `Search`, `Scope`; `Debug`) with the `Draw` handlers `Sampled` and `Searched` and the draw kinds `ORDER`, `DELAY`, `FAULT`, `SHORT`, `PAUSE`, `EVERY` |
+| `std::sim` | deterministic simulation for tests: `SimClock`, `SimWallClock(start)` (a wall clock following the `Clock` in scope), `SimRandom`, `SimStdin`, `world`, `net_world`, `disk_world` (`disk_root`, `disk_faults`, `lose_unsynced`), and with no world, over any `Fs`, `every_cut(make, run, check)` (the power cut at every file operation of `run` in turn, with every outcome the disk admits), `power_cut(n, how, body)` and `failing(n, errno, body)` (one operation), `node`, `crash_point` and its effect `Crash`, `Network`, `Nodes`, `Disk`, `Draws` (`Seed`, `Search`, `Scope`; `Debug`) with the `Draw` handlers `Sampled` and `Searched` and the draw kinds `ORDER`, `DELAY`, `FAULT`, `SHORT`, `PAUSE`, `EVERY` |
 | `std::simd` | `Simd<T, N>` and `Mask<T, N>` and their methods, the vector built-ins (systems.md §18) |
 | `std::slice` | the functions behind `s[i]`, `&s[lo..hi]` and `for x in s` on slices; `is_empty`; `iter` (double-ended), `iter_mut` (the `LendMut` cursor); and the algorithms over a view, which `s.m(…)` calls on a slice, an array or a `Buf`: `sort`, `sort_by`, `sort_by_key` (stable, in place, no allocation), `sort_unstable`, `sort_unstable_by`, `sort_unstable_by_key` (introsort), `select_nth_unstable` (and `_by`, `_by_key`), `binary_search` (and `_by`, `_by_key`), `partition_point`, `contains`, `starts_with`, `ends_with`, `reverse`, `swap`, `fill`, `rotate_left`, `rotate_right`, `first`, `last` (and `_mut`), `split_first`, `split_last`, `split_at`, `split_at_mut`, `chunks`, `chunks_exact`, `windows`, `is_sorted` (and `_by`, `_by_key`), `concat` and `join` of buffers; a function needing an in-bounds argument has a `_checked` twin the method form calls under `Panic` |
 | `std::str` | the methods of `Str`: `is_empty`; `chars` and `char_indices`, and their iterators `Chars` and `CharIndices`; `floor_char_boundary`, `ceil_char_boundary` (Rust 1.91's); `starts_with`, `ends_with`, `find`, `rfind`, `contains`, `strip_prefix`, `strip_suffix`, `split`, `splitn` (an `Iterator` of `&[u8]` pieces, `Split`, which live as long as the literal), `split_once`, `rsplit_once`, `lines` (`Lines`), `trim`, `trim_start`, `trim_end` (Unicode white space), `eq_ignore_ascii_case`, and, answering a `String` in any region, `repeat`, `replace`, `to_lowercase`, `to_uppercase`; the same over any UTF-8 bytes as `split_text`, `lines_text`, `trim_text`; a match of a UTF-8 needle starts and ends on character boundaries; `as_view`, the literal as a `std::string::Utf8View`, whose splits and trims answer views; `len`, `byte` and `as_bytes` are built-ins |

@@ -170,6 +170,10 @@ pub fn check_template(env: &mut Env, h: &ast::Handler) -> bool {
     if let Some(f) = &h.finally {
         err(env, f.span, no("`finally`", state_why));
     }
+    if let Some(f) = &h.forward {
+        let why = "its clause `_` handles every op, and `forward(args)` passes one on";
+        err(env, f.span, no(&format!("`..{}`", f.cap), why));
+    }
     if let Some(t) = &h.answer {
         let why = "the answer of each op is the clause's result `R`";
         err(env, t.span, no("answer type `-> T`", why));
@@ -499,6 +503,7 @@ pub fn register(
             finally_cap: None,
             span: at,
             clause_kinds: kinds,
+            forwarded: Default::default(),
             answer: HandlerAnswer::Open,
         };
     // A forwarding handler has no state, so it is `shared` whatever the template is: a bare
@@ -608,8 +613,7 @@ fn fresh_item_name(env: &mut Env, base: String) -> String {
 /// The surface handlers instance `inst` lowers to, forwarding handlers first: each op's
 /// `H__X__o`, whose clause `forward(args)` performs the op on the instance's capability of `X`,
 /// and `H__X`, whose clause for op `o` installs `H__X__o` and calls the generic function with
-/// `o`'s `Op` and arguments. Each clause is written at its op's kind: a `tail` one is its body,
-/// a `linear` one resumes with it, a `once` one resumes with it and cancels on an abort.
+/// `o`'s `Op` and arguments. Each clause is written at its op's kind and answers with its value.
 pub fn glue(env: &Env, inst: &Instance) -> Vec<(String, ast::Handler)> {
     let at = inst.at;
     let ops: Vec<OpDecl> = env
@@ -715,8 +719,7 @@ pub fn glue(env: &Env, inst: &Instance) -> Vec<(String, ast::Handler)> {
 /// The parameter of a forwarding clause: the op's arguments as one value.
 const ARGS: &str = "__gargs";
 
-/// A clause for op `op` of kind `kind` answering `value`: `tail` returns it, `linear` resumes
-/// with it, `once` binds it, cancelling the continuation on an abort, then resumes with it.
+/// A clause for op `op` of kind `kind` answering `value` (surface.md §3 "Answering clauses").
 fn clause(
     kind: Kind,
     op: &str,
@@ -724,31 +727,6 @@ fn clause(
     value: ast::Expr,
     at: Span,
 ) -> ast::Clause {
-    let k = ident("__gk", at);
-    let resume = |v| expr(ast::ExprKind::Resume(k.clone(), Box::new(v)), at);
-    let (cont, body) = match kind {
-        Kind::Linear => (Some(k.clone()), block(Vec::new(), resume(value), at)),
-        Kind::Once => {
-            let cancel = ast::Stmt::Expr(expr(ast::ExprKind::Cancel(k.clone()), at));
-            let guard = ast::Guard::Block(ast::Block {
-                stmts: vec![cancel],
-                tail: None,
-                span: at,
-                end: at,
-            });
-            let r = ast::Stmt::Let {
-                name: ident("__gr", at),
-                ty: None,
-                init: expr(ast::ExprKind::OnAbort(Box::new(value), guard), at),
-                span: at,
-            };
-            (
-                Some(k.clone()),
-                block(vec![r], resume(name("__gr", at)), at),
-            )
-        }
-        _ => (None, block(Vec::new(), value, at)),
-    };
     ast::Clause {
         kind: Some((kind, at)),
         // The clause calls the generic clause's function, which holds its hint (`each_fn`).
@@ -757,8 +735,8 @@ fn clause(
         tparams: Vec::new(),
         params,
         ret: None,
-        cont,
-        body,
+        cont: None,
+        body: block(Vec::new(), value, at),
         span: at,
     }
 }
@@ -779,25 +757,26 @@ fn handler(name: &str, clauses: Vec<ast::Clause>, at: Span) -> ast::Handler {
         attr_at: ast::AttrAt::After(at),
         clauses,
         finally: None,
+        forward: None,
     }
 }
 
-fn ident(name: &str, at: Span) -> ast::Ident {
+pub(super) fn ident(name: &str, at: Span) -> ast::Ident {
     ast::Ident {
         name: name.to_string(),
         span: at,
     }
 }
 
-fn expr(kind: ast::ExprKind, at: Span) -> ast::Expr {
+pub(super) fn expr(kind: ast::ExprKind, at: Span) -> ast::Expr {
     ast::Expr { kind, span: at }
 }
 
-fn name(n: &str, at: Span) -> ast::Expr {
+pub(super) fn name(n: &str, at: Span) -> ast::Expr {
     expr(ast::ExprKind::Name(ident(n, at)), at)
 }
 
-fn block(stmts: Vec<ast::Stmt>, tail: ast::Expr, at: Span) -> ast::Block {
+pub(super) fn block(stmts: Vec<ast::Stmt>, tail: ast::Expr, at: Span) -> ast::Block {
     ast::Block {
         stmts,
         tail: Some(Box::new(tail)),
@@ -806,7 +785,7 @@ fn block(stmts: Vec<ast::Stmt>, tail: ast::Expr, at: Span) -> ast::Block {
     }
 }
 
-fn param(n: &str, at: Span) -> ast::Param {
+pub(super) fn param(n: &str, at: Span) -> ast::Param {
     ast::Param {
         name: ident(n, at),
         ty: None,

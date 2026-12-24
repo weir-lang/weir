@@ -263,14 +263,23 @@ pub(super) fn lower_handler_sig(env: &mut Env, d: &Decl<'_, ast::Handler>) -> Ha
     let finally_cap = (h.finally.as_ref())
         .and_then(|fin| fin.cap.as_ref())
         .map(|c| choose_cap_name(&c.name, &mut caps.iter().map(|c| c.name.clone()).collect()));
+    let given = effect_args.iter().map(|(t, _)| t.clone()).collect();
+    let site = forward::Site {
+        effect: &effect,
+        args: &env.decls.effect_args(&effect, given),
+        caps: &caps,
+    };
+    let forwarded = forward::forwards(env, h, &site);
     let ops = env.decls.effect(&effect).map_or(&[][..], |ed| &ed.ops[..]);
     let op_ix = first_index(ops, |o| &o.name);
+    let passed = (forwarded.ops.iter()).map(|n| (n.clone(), ops[op_ix[n.as_str()]].kind));
     let clause_kinds = (h.clauses.iter())
         .map(|cl| {
             let declared = op_ix.get(cl.op.name.as_str()).map(|&i| &ops[i]);
             let dflt = declared.map_or(Kind::Tail, |o| o.kind);
             (cl.op.name.clone(), cl.kind.map_or(dflt, |(k, _)| k))
         })
+        .chain(passed)
         .collect();
     HandlerSig {
         name: d.cname.clone(),
@@ -284,6 +293,7 @@ pub(super) fn lower_handler_sig(env: &mut Env, d: &Decl<'_, ast::Handler>) -> Ha
         finally_cap,
         span: d.span,
         clause_kinds,
+        forwarded,
         answer,
     }
 }

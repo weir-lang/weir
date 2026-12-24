@@ -35,6 +35,8 @@ pub struct Records {
     shown: Vec<(String, String)>,
     /// Per function, the `S-Cap` fix that adds `Panic` to its row, which R-OverflowFact offers.
     panic_rows: Layered<ItemId, EditFix>,
+    /// Per handler with no `Alloc`, the fix that adds it to its row, which R-FrameAlloc offers.
+    alloc_rows: Layered<ItemId, EditFix>,
 }
 
 impl Records {
@@ -50,6 +52,7 @@ impl Records {
             copy_notes: self.copy_notes.freeze(),
             shown: self.shown,
             panic_rows: self.panic_rows.freeze(),
+            alloc_rows: self.alloc_rows.freeze(),
         }
     }
 }
@@ -113,6 +116,11 @@ impl Records {
 
     pub fn generated_item(&mut self, g: GeneratedItem) {
         self.generated_items.push(g);
+    }
+
+    /// `fix` adds `Alloc` to the row of the handler `item` lowered.
+    pub fn alloc_row(&mut self, item: ItemId, fix: EditFix) {
+        self.alloc_rows.insert(item, fix);
     }
 
     /// Where an attribute is inserted in surface `handler` item `core`.
@@ -232,6 +240,9 @@ impl Records {
                 .map(|(item, note)| (*item, note.clone()))
                 .collect(),
             panic_rows: (self.panic_rows.iter())
+                .map(|(item, fix)| (*item, fix.clone()))
+                .collect(),
+            alloc_rows: (self.alloc_rows.iter())
                 .map(|(item, fix)| (*item, fix.clone()))
                 .collect(),
         }

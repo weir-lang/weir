@@ -560,8 +560,10 @@ impl<'p> Na<'p> {
     }
 
     /// The slots of live activation `i`'s stretch whose shares no footprint has computed yet,
-    /// which `fill` gives now; they count as computed from here.
-    pub(super) fn missing(&mut self, i: usize) -> Vec<Slot> {
+    /// which `fill` gives now; they count as computed from here. None where the slots of the
+    /// allocation one names hold no object (`objects`): each share is empty, as a view of
+    /// scalars' is, and a call handing one on costs nothing per slot.
+    pub(super) fn missing(&mut self, i: usize, objects: impl Fn(Slot) -> bool) -> Vec<Slot> {
         let Some(s) = self.acts[i].foot.stretch else {
             return Vec::new();
         };
@@ -569,6 +571,9 @@ impl<'p> Na<'p> {
             return Vec::new();
         };
         let gaps = c.take(s.lo, s.hi);
+        if !objects(slot_of(s.key, s.lo)) {
+            return Vec::new();
+        }
         (gaps.into_iter())
             .flat_map(|(lo, hi)| lo..hi)
             .map(|j| slot_of(s.key, j))

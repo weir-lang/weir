@@ -1,0 +1,199 @@
+// `std::sim::{every_cut, power_cut, failing}`: a store that appends checksummed bytes recovers at
+// every operation the power can go at and every outcome the disk admits there, and the same store
+// without its `sync` loses what it said was stored, whether it closes its file or not; a failure at
+// each operation in turn reaches the program as an error.
+use std::error::{ErrorKind};
+use std::fs::{Fs, Dir, Writer};
+use std::memfs::{MemFs, root};
+use std::sim::{every_cut, failing, power_cut};
+use std::test::{assert, assert_eq};
+
+// A record: a byte and its complement.
+fn append(dir: &Dir, b: u8, sync: Bool) -> Result<Unit, ErrorKind> with Fs {
+    let whole = records(dir)?;
+    let log = dir.open_rw(b"log")?;
+    let r = write(&log, b, whole, sync);
+    log.close()?;
+    r
+}
+
+fn write(log: &Writer, b: u8, whole: usize, sync: Bool) -> Result<Unit, ErrorKind> with Fs {
+    log.write_at(&[b, !b], whole *% 2)?;
+    if sync { log.sync()? };
+    Ok(())
+}
+
+// How many whole records the log starts with.
+fn records(dir: &Dir) -> Result<usize, ErrorKind> with Fs {
+    let log = dir.open(b"log")?;
+    let b = [0u8; 16];
+    let n = log.read_at(&mut b, 0)?;
+    if b.len() < n { return Err(InputOutputError) };
+    let whole = 0usize;
+    let rest: &[u8] = &b[..n];
+    while let [x, y, tail @ ..] = rest {
+        if *x != !*y { break };
+        whole +%= 1;
+        rest = tail
+    }
+    Ok(whole)
+}
+
+fn seed(dir: &Dir) with Fs, Panic {
+    dir.write_all(b"log", b"").expect("make");
+    append(dir, b'a', true).expect("seed");
+}
+
+#[test]
+fn a_synced_store_recovers_at_every_cut() with Alloc portable, Loopback, Panic {
+    with MemFs(slots());
+    let stored = atomic(1usize);
+    every_cut(
+        |dir| {
+            seed(dir);
+            stored.store(1usize, SeqCst)
+        },
+        |dir| {
+            // A cut at a `close` is an error, and the next operation the end.
+            if append(dir, b'b', true).is_ok() { stored.store(2usize, SeqCst) }
+            if append(dir, b'c', true).is_ok() { stored.store(3usize, SeqCst) }
+        },
+        |dir, _done| {
+            let found = records(dir).expect("opens");
+            assert(stored.load(SeqCst) <= found, "what was stored is there");
+            // And the next record goes after the last whole one.
+            append(dir, b'd', true).expect("append d");
+            assert_eq(records(dir).expect("opens"), found +% 1)
+        },
+    )
+}
+
+// How many of the cuts of `replace` leave `s` with neither the old bytes nor the new, or the old
+// ones once it said the new were durable.
+fn blamed(early: Bool, dir_sync: Bool) -> Int with Alloc portable, Loopback, Panic {
+    let acked = atomic(false);
+    let wrong = atomic(0);
+    with MemFs(slots()) {
+        every_cut(
+            |dir| {
+                acked.store(false, SeqCst);
+                dir.write_all(b"s", b"old!").expect("make")
+            },
+            |dir| {
+                let _ = replace(dir, &acked, early, dir_sync);
+            },
+            |dir, _done| {
+                let b = [0u8; 8];
+                let n = match dir.open(b"s") {
+                    Ok(f) => f.read_at(&mut b, 0).unwrap_or(0),
+                    Err(_) => 0,
+                };
+                let whole = (&b[..]).starts_with(b"new!") && n == 4;
+                let old = (&b[..]).starts_with(b"old!") && n == 4;
+                if !whole && (!old || acked.load(SeqCst)) {
+                    wrong.fetch_add(1, SeqCst);
+                }
+            },
+        )
+    };
+    wrong.load(SeqCst)
+}
+
+fn replace(
+    dir: &Dir,
+    acked: &Atomic<Bool>,
+    early: Bool,
+    dir_sync: Bool,
+) -> Result<Unit, ErrorKind> with Fs any portable cross {
+    let f = dir.create(b"t")?;
+    let _ = f.write_at(b"new!", 0);
+    let r = if early {
+        match f.sync() {
+            Ok(_) => dir.rename(b"t", b"s"),
+            Err(e) => Err(e),
+        }
+    } else {
+        match dir.rename(b"t", b"s") {
+            Ok(_) => f.sync(),
+            Err(e) => Err(e),
+        }
+    };
+    f.close()?;
+    r?;
+    if dir_sync { dir.sync()? };
+    acked.store(true, SeqCst);
+    Ok(())
+}
+
+#[test]
+fn a_file_is_replaced_whole() with Alloc portable, Loopback, Panic {
+    assert_eq(blamed(true, true), 0)
+}
+
+// Which only a cut that keeps the name and loses the bytes shows.
+#[test]
+fn a_rename_before_the_sync_is_caught() with Alloc portable, Loopback, Panic {
+    assert(blamed(false, true) > 0, "never blamed")
+}
+
+#[test]
+fn a_directory_never_synced_is_caught() with Alloc portable, Loopback, Panic {
+    assert(blamed(true, false) > 0, "never blamed")
+}
+
+// A write that no `sync` followed, cut at the `close` that would bring it to the disk: each of
+// what the disk may hold.
+#[test]
+fn a_close_can_be_cut() with Alloc portable, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("root");
+    let seen = [0usize; 5];
+    for how in 0..5 {
+        dir.write_all(b"f", b"....").expect("make");
+        dir.sync().expect("durable");
+        // open, write, then the close.
+        let cut = power_cut(2, how, || {
+            if let Ok(f) = dir.open_rw(b"f") {
+                assert_eq(f.write_at(b"abcdefgh", 0), Ok(8usize));
+                assert_eq(f.close(), Err(InputOutputError))
+            }
+        });
+        assert(cut is Off { ways: 5 }, "five outcomes");
+        let b = [0u8; 16];
+        let n = dir.open(b"f").expect("open").read_at(&mut b, 0).expect("read");
+        let got: &[u8] = &b[..n];
+        assert_eq(got, match how {
+            0 => b"....",
+            1 => b"abcdefgh",
+            2 => b"abcd",
+            3 => b"....efgh",
+            _ => b"abcd\0\0\0\0",
+        });
+        seen[how.wrap::<usize>()] = n
+    }
+    assert_eq(seen[0] + seen[1] + seen[2] + seen[3] + seen[4], 32)
+}
+
+#[test]
+fn every_failure_is_an_error() with Alloc portable, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("root");
+    seed(&dir);
+    let n = 0;
+    loop {
+        let (r, came) = failing(n, 28, || append(&dir, b'x', true));
+        if !came { break };
+        // open, read, close, open, write, sync, close: a reader's `close` is its drop, whose
+        // error nothing hears.
+        assert_eq(r, if n == 2 { Ok(()) } else { Err(StorageFull) });
+        n +%= 1
+    }
+    assert_eq(n, 7)
+}
+
+fn main() {
+    event("see the tests")
+}
+
+//> outcome: value ()
+//> trace: see the tests

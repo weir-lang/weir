@@ -1785,10 +1785,10 @@ fn a_struct_named_group_is_the_programs_own() {
 
 /// The storage demo (`examples/kvstore`, tutorial lesson 26, systems.md §21.14): `weir explore
 /// --stop-on-failure` finds the store whose index commits a log record before the record is
-/// durable, at path 15 under `Search(2)`, explained as the crash before the log's `sync`, which
+/// durable, at path 17 under `Search(2)`, explained as the crash before the log's `sync`, which
 /// took the record back, and `weir run --coins` replays it; the store that syncs its log first
-/// passes all 764 histories of the same budget; and that store without the directory sync that
-/// makes its rename durable loses an acknowledged put, found at path 15, the crash taking back
+/// passes all 1010 histories of the same budget; and that store without the directory sync that
+/// makes its rename durable loses an acknowledged put, found at path 17, the crash taking back
 /// the log's creation and the rename that committed.
 #[test]
 fn simdisk_demo_explore_finds_and_replays_the_lost_record() {
@@ -1798,18 +1798,18 @@ fn simdisk_demo_explore_finds_and_replays_the_lost_record() {
     let mut lines = out.lines();
     assert_eq!(
         lines.next(),
-        Some("paths: 15 (stopped at failure), inconclusive: 0")
+        Some("paths: 17 (stopped at failure), inconclusive: 0")
     );
     let coins = (lines.next())
         .and_then(|l| l.strip_prefix("coin: "))
         .expect("a coin line");
-    assert_eq!(coins, "13");
+    assert_eq!(coins, "15");
     let found: Vec<&str> = lines.collect();
     assert_eq!(
         found,
         [
             "rare arms: 1",
-            "  #13 crash: the machine crashed before sync at store.weir:74:5 in store::put ← work (search.weir:43:19) ← boot (search.weir:62:18) ← session (search.weir:74:18) ← closure (search.weir:84:9)",
+            "  #15 crash: the machine crashed before sync at store.weir:74:5 in store::put ← work (search.weir:43:19) ← boot (search.weir:62:18) ← session (search.weir:74:18) ← closure (search.weir:84:9)",
             "    lost: 2 bytes written at 0 to disk0/log",
             "outcome: halt \"the store is corrupt: its index commits a record its log lost\" at 87:18",
             "trace: boot, boot, fatal:the store is corrupt: its index commits a record its log lost",
@@ -1834,7 +1834,7 @@ fn simdisk_demo_explore_finds_and_replays_the_lost_record() {
     assert_eq!(code, 0, "{out}{err}");
     assert_eq!(
         out,
-        "paths: 764 (all), inconclusive: 0\noutcome: every path ends in an outcome\n  value 3: 415 paths\n  value -1: 349 paths\n"
+        "paths: 1010 (all), inconclusive: 0\noutcome: every path ends in an outcome\n  value 3: 597 paths\n  value -1: 413 paths\n"
     );
     let dir_sync = "    dir.sync()\n";
     assert!(store.contains(dir_sync), "store.weir: no directory sync");
@@ -1846,12 +1846,12 @@ fn simdisk_demo_explore_finds_and_replays_the_lost_record() {
     );
     assert_eq!(code, 9, "{out}{err}");
     let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines[0], "paths: 15 (stopped at failure), inconclusive: 0");
+    assert_eq!(lines[0], "paths: 17 (stopped at failure), inconclusive: 0");
     assert_eq!(
         lines[2..8],
         [
             "rare arms: 1",
-            "  #13 crash: the machine crashed before write_at at store.weir:72:5 in store::put ← work (search.weir:43:19) ← boot (search.weir:62:18) ← session (search.weir:74:18) ← closure (search.weir:84:9)",
+            "  #15 crash: the machine crashed before write_at at store.weir:72:5 in store::put ← work (search.weir:43:19) ← boot (search.weir:62:18) ← session (search.weir:74:18) ← closure (search.weir:84:9)",
             "    lost: the creation of disk0/log",
             "    lost: the creation of disk0/index.tmp",
             "    lost: the rename of disk0/index.tmp to disk0/index",
@@ -2293,7 +2293,7 @@ fn crash_explanation_names_what_it_took_back() {
     let lines: Vec<&str> = out.lines().collect();
     let want = [
         "rare arms: 1",
-        "  #4 crash: the machine crashed before size at names.weir:19:27 in first ← boot (names.weir:33:13) ← closure (names.weir:46:84)",
+        "  #5 crash: the machine crashed before size at names.weir:19:27 in first ← boot (names.weir:33:13) ← closure (names.weir:46:84)",
         "    lost: the creation of disk0/tmp",
         "    lost: the rename of disk0/tmp to disk0/data",
         "    lost: 3 bytes written at 0 to disk0/log",

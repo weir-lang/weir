@@ -8,7 +8,9 @@ use crate::check::{Diag, Rule, Unguarded};
 use crate::json::Json;
 use crate::surface::read::ast::AttrAt;
 use crate::surface::{EditFix, Names, SRule, SurfaceError, Tag, Verdict};
-use crate::syntax::{FileId, HandlerDecl, ItemId, Lockstep, Program, SourceMap, Span, Ty, rename};
+use crate::syntax::{
+    ANSWERED, FileId, HandlerDecl, ItemId, Lockstep, Program, SourceMap, Span, Ty, rename,
+};
 use crate::{Analysis, Failure};
 
 mod render;
@@ -788,6 +790,17 @@ fn check(sm: &SourceMap, prog: &Program, names: Option<&Names>, d: &Diag) -> Dia
             ..edit_fix(sm, f)
         });
     }
+    // R-FrameAlloc clause 8: the handler whose clause's frame may nest takes the `Alloc` it comes
+    // from. The note is in the clause that holds it. Each `with` of the handler then supplies one.
+    if d.rule == Rule::FrameAlloc
+        && let [n] = &d.notes[..]
+        && let Some(f) = names.and_then(|names| names.alloc_row_fix(n.span.item))
+    {
+        out.fixes.push(Fix {
+            class: FixClass::Suggestion,
+            ..edit_fix(sm, f)
+        });
+    }
     if d.rule == Rule::Loan && d.shared_clears() {
         let h = (prog.handlers.iter()).find(|h| h.span.item == d.span.item);
         out.fixes
@@ -1174,8 +1187,9 @@ fn guards(
     (rule, span): (Rule, Span),
     u: &Unguarded,
 ) -> Vec<Fix> {
-    // Pending values (`<…>`), referents and fields have no name a guard could consume.
-    if !u.var {
+    // Pending values (`<…>`), referents and fields have no name a guard could consume, nor has
+    // the caller an answering clause holds (surface.md §3).
+    if !u.var || surface && u.name.starts_with(ANSWERED) {
         return Vec::new();
     }
     // A pattern binder's elaborated name (`t__p1`) reads as the author wrote it (`t`).

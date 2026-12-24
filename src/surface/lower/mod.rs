@@ -9,6 +9,7 @@ mod caps;
 mod closure;
 mod env;
 mod expr;
+mod forward;
 mod generic;
 mod infer;
 mod items;

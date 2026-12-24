@@ -1277,8 +1277,10 @@ impl Dir {
     /// before anything is written. The new file is named `.` then 16 hexadecimal digits of a
     /// hash of the file name, `.`, a count of 4 digits and `.tmp`, the same length for any
     /// name, so a name of 255 bytes still fits; one already taken (another writer's, or one a
-    /// crash left) is skipped for the next count, at most [`ATOMIC_TRIES`] of them, then
-    /// `AlreadyExists`. A path with no file name (``, `/`, `a/..`) is `InvalidInput`; one too
+    /// killed run left) is skipped for the next count, [`ATOMIC_TRIES`] of them in all, then
+    /// `AlreadyExists`. Once `path` holds `data`, each one skipped that was last written more than
+    /// a day before it is removed: no writer still at work is that old, so the files killed runs
+    /// leave do not pile up. A path with no file name (``, `/`, `a/..`) is `InvalidInput`; one too
     /// long for the temporary name, `InvalidFilename`. The file is made with the default
     /// permissions, not the old file's: std reads modes but sets none (systems.md §27.11). As
     /// every rename does, it breaks a hard link.
@@ -1365,12 +1367,37 @@ impl Dir {
             let _ = self.remove(t);
             return Err(e)
         };
+        if 0 < n { self.sweep(path, &mut tmp, count, len, n) };
         if dir.len() == 0 { self.sync() } else { self.open_dir(dir)?.sync() }
+    }
+
+    // Removes the first `n` temporary names, the count of each at `tmp[count..]` in
+    // `tmp[..len]`, that were written over a day before `path` was, just now. One that cannot be
+    // read or removed stays: `path` is written whatever becomes of them.
+    fn sweep(&self, path: &[u8], tmp: &mut [u8; PATH_MAX], count: usize, len: usize, n: u64) with
+        Fs,
+    {
+        if tmp.len() < len { return };
+        let Ok(m) = self.symlink_metadata(path) else { return };
+        let Some(now) = m.mtime else { return };
+        for i in 0..n {
+            put_hex(tmp, count, i, 4);
+            let t = &tmp[..len];
+            let Ok(m) = self.symlink_metadata(t) else { continue };
+            let Some(then) = m.mtime else { continue };
+            if then.secs < now.secs -% DAY {
+                let _ = self.remove(t);
+            }
+        }
     }
 }
 
-/// The temporary names [`Dir::write_atomic`] tries before it answers `AlreadyExists`.
-pub const ATOMIC_TRIES: u64 = 64;
+/// The temporary names [`Dir::write_atomic`] tries before it answers `AlreadyExists`: every
+/// count of 4 hexadecimal digits.
+pub const ATOMIC_TRIES: u64 = 65536;
+
+// Seconds.
+const DAY: Int = 86400;
 
 // The longest path `create_dir_all` takes and `write_atomic` makes for its temporary file:
 // Linux's `PATH_MAX`.

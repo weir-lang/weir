@@ -783,7 +783,10 @@ impl<'s> Parser<'s> {
         self.members(|p| {
             p.doc_member(Self::recover_stmt, |p| {
                 p.member_attrs(false)?;
-                if p.is_kw("finally") {
+                if p.is_sym(Sym::DotDot) {
+                    p.forward()?;
+                    Ok(SyntaxKind::Forward)
+                } else if p.is_kw("finally") {
                     p.finally_decl()?;
                     Ok(SyntaxKind::Finally)
                 } else {
@@ -804,8 +807,21 @@ impl<'s> Parser<'s> {
         if self.is_kw("finally") {
             return self.err_here("a handler has at most one `finally` block");
         }
+        if !self.is_sym(Sym::RBrace) && !self.is_sym(Sym::DotDot) {
+            return self.expected("`}` or `..` (`finally` comes after every clause)");
+        }
+        Ok(())
+    }
+
+    /// `..c`, which ends its handler (surface.md §3 "Forwarding").
+    fn forward(&mut self) -> PResult<()> {
+        self.bump();
+        if self.peek().kind != TokenKind::Ident {
+            return self.expected("the capability the other operations go to, `..Fs`");
+        }
+        self.qual_name()?;
         if !self.is_sym(Sym::RBrace) {
-            return self.expected("`}` (`finally` comes after every clause)");
+            return self.expected("`}` (`..` comes last in a handler)");
         }
         Ok(())
     }

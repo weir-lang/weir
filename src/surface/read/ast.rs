@@ -580,6 +580,16 @@ pub struct Handler {
     pub attr_at: AttrAt,
     pub clauses: Vec<Clause>,
     pub finally: Option<Finally>,
+    pub forward: Option<Box<Forward>>,
+}
+
+/// `..c`: each op the handler writes no clause for is performed on capability `c` of its row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Forward {
+    /// Its name, or its effect's, a path.
+    pub cap: QualName,
+    /// `..c` whole.
+    pub span: Span,
 }
 
 /// The point a handler attribute is inserted at.

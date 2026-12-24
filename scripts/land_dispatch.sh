@@ -58,7 +58,11 @@ mkdir "$d" && pwd >"$d/cwd" && env -0 -u WEIR_LAND_CAPTURE >"$d/env" && printf '
 EOF
     chmod +x "$1"
 }
-# `queue_bins <tree>`: every binary the capture under $cap/run holds, queued as `t:<name>`.
+# The test binaries a landing leaves to `just background`'s `check` on master (decision 16340):
+# sweeps that set a landing's length, a third of its CPU-seconds, and refused none on record.
+later=" steps por incremental_sweep std_base std_demand steer fmt_widths "
+# `queue_bins <tree>`: every binary the capture under $cap/run holds but those of `later`, queued
+# as `t:<name>`.
 queue_bins() {
     local x l d
     declare -A label=()
@@ -67,6 +71,7 @@ queue_bins() {
     for d in "$cap"/run/*; do
         [ -e "$d/argv" ] || continue
         x=$(head -zn1 "$d/argv" | tr -d '\0') && l=${label[$x]:-${x##*/}}
+        case $later in *" $l "*) continue ;; esac
         capdir[t:$l]=$d
         queue+=("t:$l")
         tleft=$((tleft + 1))

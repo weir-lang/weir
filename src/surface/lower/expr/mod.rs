@@ -35,9 +35,9 @@ use super::ity::{ICapParam, ITy, subst_ty_to_ity};
 use super::ty::{TpNames, TyScope, lower_bound_expr, lower_ty};
 use super::unused::{BinderId, Bits};
 use crate::syntax::{
-    ArrayOp, Block, BlockId, Builtin, CapArg, CapArgKind, CapParam, Destr, Expr, ExprId, ExprKind,
-    GenOp, Guard, IntTy, ItemId, ItemNodes, MAX_NESTING, Mutability, Param, SELF_PARAM, Span, Stmt,
-    Ty, TypeParam,
+    ANSWERED, ArrayOp, Block, BlockId, Builtin, CapArg, CapArgKind, CapParam, ChildMut, Destr,
+    Expr, ExprId, ExprKind, GenOp, Guard, IntTy, ItemId, ItemNodes, Kind, MAX_NESTING, Mutability,
+    Param, SELF_PARAM, Span, Stmt, Ty, TypeParam,
 };
 use arith::{Deferred, compound_op};
 use construct::PendingAlloc;
@@ -255,6 +255,50 @@ pub fn listed_twice<'n>(names: impl Iterator<Item = &'n str>) -> Vec<&'n str> {
         }
     }
     twice
+}
+
+/// Makes each `return` of the body under `n` a `break` of loop `label`, the same expression, so
+/// that a `?`'s stays an error exit. A closure's own are its own. `looped`: whether a loop of
+/// the body is around `n`.
+fn returns_to_break(n: ChildMut<'_>, label: &str, looped: bool, exits: &mut Exits) {
+    match n {
+        ChildMut::Expr(e) => {
+            match &mut e.kind {
+                ExprKind::Return(v) => {
+                    let v = v.take();
+                    let at = (v.as_ref()).map_or((None, e.span), |v| (Some(v.id), v.span));
+                    exits.early.push(at);
+                    e.kind = ExprKind::Break(Some(label.to_string()), v);
+                }
+                ExprKind::Break(None, _) if !looped => exits.stray.push(("break", e.span)),
+                ExprKind::Continue(None) if !looped => exits.stray.push(("continue", e.span)),
+                _ => {}
+            }
+            let is_loop = matches!(
+                e.kind,
+                ExprKind::Loop(..) | ExprKind::For { .. } | ExprKind::FieldLoop { .. }
+            );
+            if !matches!(e.kind, ExprKind::Closure { .. }) {
+                ChildMut::Expr(e).children(|c| {
+                    let looped = looped || is_loop && matches!(c, ChildMut::Block(_));
+                    returns_to_break(c, label, looped, exits);
+                });
+            }
+        }
+        ChildMut::Block(b) => {
+            ChildMut::Block(b).children(|c| returns_to_break(c, label, looped, exits));
+        }
+    }
+}
+
+/// The exits of an answering clause's body (`returns_to_break`).
+#[derive(Default)]
+struct Exits {
+    /// The value of each `return`, or the `return` that has none.
+    early: Vec<(Option<ExprId>, Span)>,
+    /// Each `break` and `continue` outside every loop, which a loop put around the body would
+    /// take.
+    stray: Vec<(&'static str, Span)>,
 }
 
 #[derive(Clone)]
@@ -639,6 +683,78 @@ impl<'a> BodyLowerer<'a> {
         }
         self.finish_block(&mut body);
         body
+    }
+
+    /// Makes `body`, a clause's of op `op`, answer the op, of type `ret`, with its value
+    /// (surface.md §3 "Answering clauses"), and returns the continuation the clause of `kind`
+    /// binds: `{ let __r = { body } on_abort { cancel __k }; resume __k(__r) }`, a `linear`
+    /// clause's with no guard. A `return v` of it leaves a loop around the body with `v`. The
+    /// continuation is named for its op, so that a message tells whose caller it is.
+    pub fn answer_op(&mut self, body: &mut Block, ret: &Ty, kind: Kind, op: &str) -> String {
+        const R: &str = "__r";
+        const ANSWER: &str = "__answer";
+        let k = format!("{ANSWERED}{op}");
+        let (span, end) = (body.span, body.end);
+        let ret = ITy::from_ty(ret);
+        let empty = self.mk_block(Vec::new(), None, span, end);
+        let mut inner = std::mem::replace(body, empty);
+        let mut exits = Exits::default();
+        returns_to_break(ChildMut::Block(&mut inner), ANSWER, false, &mut exits);
+        let Exits { early, stray } = exits;
+        // With no `return` there is no loop, and the checker reports them (W-Exit).
+        for (what, at) in stray.iter().filter(|_| !early.is_empty()) {
+            let msg = format!(
+                "`{what}` is outside any `loop` in this clause; `return v` answers `{op}` early"
+            );
+            self.err(SRule::Name, *at, msg);
+        }
+        for (v, at) in &early {
+            let found = v.map_or(ITy::Unit, |v| self.expr_itys[v.local as usize].clone());
+            if !self.infer.unify(&ret, &found) {
+                self.answers_other(op, &ret, &found, *at);
+            }
+        }
+        // A block, where the drop pass destroys the parameters the body leaves (`answering`).
+        let mut value = self.mk(ExprKind::Block(inner), span, ret.clone());
+        if !early.is_empty() {
+            let label = Some(ANSWER.to_string());
+            let exit = self.mk(
+                ExprKind::Break(label.clone(), Some(Box::new(value))),
+                span,
+                ITy::Never,
+            );
+            let once = self.mk_block(Vec::new(), Some(Box::new(exit)), span, end);
+            value = self.mk(ExprKind::Loop(label, once), span, ret.clone());
+        }
+        if kind == Kind::Once {
+            let cancel = self.mk(ExprKind::Cancel(k.clone()), span, ITy::Unit);
+            let guard = self.mk_block(vec![Stmt::Expr(cancel)], None, span, end);
+            let guarded = ExprKind::OnAbort(Box::new(value), Guard::Block(guard));
+            value = self.mk(guarded, span, ret.clone());
+        }
+        let answer = self.answer().cloned().unwrap_or(ITy::Unit);
+        let r = self.mk(ExprKind::Var(R.to_string()), span, ret);
+        let resume = self.mk(ExprKind::Resume(k.clone(), Box::new(r)), span, answer);
+        body.stmts.push(Stmt::Let {
+            name: R.to_string(),
+            ty: None,
+            ty_span: Span::default(),
+            init: value,
+            span,
+        });
+        body.tail = Some(Box::new(resume));
+        self.made.push(Made::Caller {
+            name: k.clone(),
+            op: op.to_string(),
+        });
+        k
+    }
+
+    /// Reports that a clause answers op `op`, of type `ret`, with a value of type `found`.
+    pub fn answers_other(&mut self, op: &str, ret: &ITy, found: &ITy, at: Span) {
+        let found = self.infer.resolve(found);
+        let msg = format!("this clause answers `{op}` with `{found}`; the op returns `{ret}`");
+        self.err(SRule::Type, at, msg);
     }
 
     /// A type the body's lowering solves, for a body whose result type it infers.

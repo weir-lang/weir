@@ -6366,18 +6366,18 @@ trace: boot
 `weir run` takes the first answer of every draw: no fault and no crash, three puts. `weir explore --stop-on-failure` searches the crashes and what each leaves, the paths with the fewest rare arms first:
 
 ```text explore --stop-on-failure
-paths: 15 (stopped at failure), inconclusive: 0
-coin: 13
+paths: 17 (stopped at failure), inconclusive: 0
+coin: 15
 rare arms: 1
-  #13 crash: the machine crashed before sync at store.weir:74:5 in store::put ← work (main.weir:39:19) ← boot (main.weir:58:18) ← session (main.weir:70:18) ← closure (main.weir:80:9)
+  #15 crash: the machine crashed before sync at store.weir:74:5 in store::put ← work (main.weir:39:19) ← boot (main.weir:58:18) ← session (main.weir:70:18) ← closure (main.weir:80:9)
     lost: 2 bytes written at 0 to disk0/log
 outcome: halt "the store is corrupt: its index commits a record its log lost" at 83:18
 trace: boot, boot, fatal:the store is corrupt: its index commits a record its log lost
 ```
 
-One rare arm: the machine crashed before `put`'s `log.sync()`, after the commit made the index durable. The crash lost the log's unsynced record (the common arm, which the line under it names: `disk0` is the world's directory), so the next boot read an index counting a record its log does not hold. The commit must come after the record is durable: with `commit` moved after `log.sync()`, `Search(2)` runs all 764 histories, and every one keeps every acknowledged put (415 end with three puts, 349 with a put the disk failed, the program's `-1`). The directory sync in `commit` is needed too: without it, the rename that commits is a name change no sync made durable, a crash takes it back, and the search finds an acknowledged put lost, again with one rare arm, on path 15; its explanation lists what the crash took back: the creations of `log` and `index.tmp`, and the rename of `index.tmp` to `index`. `weir run --coins <path> --explain-path`, and the native binary run with `WEIR_RT='--report --coins <path>'`, replay a found path exactly, as in lesson 25.
+One rare arm: the machine crashed before `put`'s `log.sync()`, after the commit made the index durable. The crash lost the log's unsynced record (the common arm, which the line under it names: `disk0` is the world's directory), so the next boot read an index counting a record its log does not hold. The commit must come after the record is durable: with `commit` moved after `log.sync()`, `Search(2)` runs all 1010 histories, and every one keeps every acknowledged put (597 end with three puts, 413 with a put the disk failed, the program's `-1`). The directory sync in `commit` is needed too: without it, the rename that commits is a name change no sync made durable, a crash takes it back, and the search finds an acknowledged put lost, again with one rare arm, on path 17; its explanation lists what the crash took back: the creations of `log` and `index.tmp`, and the rename of `index.tmp` to `index`. `weir run --coins <path> --explain-path`, and the native binary run with `WEIR_RT='--report --coins <path>'`, replay a found path exactly, as in lesson 25.
 
-A seed sweep finds it by chance. `examples/kvstore/sweep.weir` runs the same workload under 25 seeds, each one history in which every op fails, comes up short or crashes the machine once in a hundred: three of them break the store, the first at seed 4. Built natively, 2000 seeds run in under a tenth of a second and break it 55 times. Which seeds break, and how many, moves whenever the model's draws change; the search needed no seed range, reports a failure with the fewest rare arms, and its explanation names the crash and what it took back.
+A seed sweep finds it by chance. `examples/kvstore/sweep.weir` runs the same workload under 50 seeds, each one history in which every op fails, comes up short or crashes the machine once in a hundred: one of them breaks the store, seed 40. Built natively, 2000 seeds run in under a tenth of a second and break it 57 times. Which seeds break, and how many, moves whenever the model's draws change; the search needed no seed range, reports a failure with the fewest rare arms, and its explanation names the crash and what it took back.
 
 The store never names the simulation, so the same `store.weir` runs on the real file system: `examples/kvstore/threads.weir` boots it under `std::fs::Blocking` in the directory it runs in, `io_uring.weir` under `Evented` (io_uring or epoll). A first run makes the three puts, a second recovers them; `weir build -O examples/kvstore/threads.weir -o kv && WEIR_RT=--report ./kv` prints `outcome: value 3` both times.
 
@@ -6728,9 +6728,9 @@ fn main() -> Int with Alloc, Loopback, Panic {
 ```
 
 ```text explore
-paths: 177 (all), inconclusive: 0
+paths: 181 (all), inconclusive: 0
 outcome: every path ends in an outcome
-  value 1001: 177 paths
+  value 1001: 181 paths
 ```
 
 `examples/durable/threads.weir` runs the same `checkout` on real files: `weir build examples/durable/threads.weir -o checkout`, then `./checkout crash` (the process dies as the order ships) and `./checkout` (it ships, and the card is charged once). Kill it with `kill -9` anywhere instead and the same holds for every operation whose record reached the disk.

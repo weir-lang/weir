@@ -2,8 +2,8 @@
 //! dense matrix with its caps.
 
 use super::super::factstate::{Affine, Atom, Facts, RELATED_CAP, Term};
-use hegel::TestCase;
 use hegel::generators as gs;
+use hegel::{HealthCheck, TestCase};
 
 const BOX: std::ops::RangeInclusive<i128> = -3..=3;
 
@@ -1494,8 +1494,9 @@ impl Rng {
 }
 
 /// Facts that relate far more terms than the caps allow stay true of a run that satisfies
-/// everything assumed: a capped term forgets, it never invents.
-#[hegel::test(test_cases = 40)]
+/// everything assumed: a capped term forgets, it never invents. A case is one drawn seed and
+/// the work on 160 terms it starts, which the health check times as the drawing of an input.
+#[hegel::test(test_cases = 40, suppress_health_check = [HealthCheck::TooSlow])]
 fn capped_facts_stay_true(tc: TestCase) {
     const N: usize = 160;
     let mut rng = Rng(tc.draw(gs::integers::<u64>().min_value(1)));

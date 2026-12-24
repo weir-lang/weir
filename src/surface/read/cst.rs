@@ -60,6 +60,8 @@ pub enum SyntaxKind {
     HandlerServes,
     Clause,
     Finally,
+    /// `..c`, a handler's last item: the ops it writes no clause for go to capability `c`.
+    Forward,
     Trait,
     TraitMethod,
     Impl,

@@ -56,6 +56,9 @@ pub(super) struct RawAlloc<'p> {
     /// written, each by a step, not its length, so making, resizing or releasing a megabyte
     /// does no work per slot (the fuel and memory it is charged go by `len`).
     pub(super) slots: BTreeMap<usize, Value<'p>>,
+    /// Whether a slot has held an object: where none has, a footprint over the slots holds
+    /// nothing in place (`Na::missing`).
+    pub(super) objects: bool,
     pub(super) freed: bool,
     pub(super) moved: bool,
     /// Static byte strings may be read through a pointer, never written.
@@ -75,8 +78,8 @@ pub(super) struct RawAlloc<'p> {
     /// its `len` the array's, `elem` and `align` its element's; `slots` stays empty, and it is
     /// in no region's `raws`, nor freed or resized, as the array's storage is its own.
     pub(super) elems: Option<Id>,
-    /// The write stamp of each slot written (frozen-referent, `M::stamp_write`).
-    pub(super) stamps: BTreeMap<usize, u64>,
+    /// The write stamps of its slots (frozen-referent, `M::stamp_write`).
+    pub(super) stamps: Stamps,
     /// The latest write stamp of any of its slots or of what one holds in place, which a use of
     /// a view of it checks first (`M::view_stamp`).
     pub(super) top: u64,
@@ -90,8 +93,29 @@ impl<'p> RawAlloc<'p> {
     /// Sets slot `k` to `v` (uninitialised for `None`), returning what it held.
     pub(super) fn set(&mut self, k: usize, v: Option<Value<'p>>) -> Option<Value<'p>> {
         match v {
-            Some(v) => self.slots.insert(k, v),
+            Some(v) => {
+                self.objects |= v.object().is_some();
+                self.slots.insert(k, v)
+            }
             None => self.slots.remove(&k),
+        }
+    }
+    /// The initialised slots of `lo .. hi` were written at `t`, the newest stamp: at once where
+    /// the allocation's initialised slots have no gap, as a `Buf`'s, else slot by slot.
+    pub(super) fn stamp_run(&mut self, lo: usize, hi: usize, t: u64) {
+        let ends = self
+            .slots
+            .first_key_value()
+            .zip(self.slots.last_key_value());
+        let Some(((&first, _), (&last, _))) = ends else {
+            return;
+        };
+        if last - first == self.slots.len() - 1 {
+            self.stamps.set_run(lo.max(first), hi.min(last + 1), t);
+        } else {
+            for (&k, _) in self.slots.range(lo..hi) {
+                self.stamps.set(k, t);
+            }
         }
     }
     /// The dead allocation, as a raw violation names it.
@@ -110,6 +134,7 @@ impl<'p> RawAlloc<'p> {
             region,
             len,
             slots: BTreeMap::new(),
+            objects: false,
             freed: false,
             moved: false,
             read_only: false,
@@ -119,7 +144,7 @@ impl<'p> RawAlloc<'p> {
             block: None,
             align: 1,
             elems: None,
-            stamps: BTreeMap::new(),
+            stamps: Stamps::default(),
             top: 0,
         }
     }
@@ -130,6 +155,7 @@ impl<'p> RawAlloc<'p> {
             region,
             len,
             slots: Default::default(),
+            objects: false,
             freed: false,
             moved: false,
             read_only: false,
@@ -154,6 +180,7 @@ impl<'p> RawAlloc<'p> {
             region,
             len,
             slots: Default::default(),
+            objects: false,
             freed: false,
             moved: false,
             read_only: false,
@@ -165,6 +192,53 @@ impl<'p> RawAlloc<'p> {
             elems: Some(o),
             stamps: Default::default(),
             top: 0,
+        }
+    }
+}
+
+/// The write stamps of a raw allocation's slots, 0 for one never written. A write of many slots
+/// at one stamp (`RawAlloc::stamp_run`) is one run, whatever its length: a device read of a few
+/// bytes into a large buffer costs those bytes.
+#[derive(Clone, Default)]
+pub(super) struct Stamps {
+    /// The latest stamp of each slot written alone.
+    each: BTreeMap<usize, u64>,
+    /// Disjoint runs by first slot: each one's end and stamp.
+    runs: BTreeMap<usize, (usize, u64)>,
+}
+
+impl Stamps {
+    /// Slot `k` was written at `t`, the newest stamp.
+    pub(super) fn set(&mut self, k: usize, t: u64) {
+        self.each.insert(k, t);
+    }
+
+    /// Slots `lo .. hi` were written at `t`, the newest stamp: older runs keep what they cover
+    /// outside it.
+    fn set_run(&mut self, lo: usize, hi: usize, t: u64) {
+        if hi <= lo {
+            return;
+        }
+        while let Some((&a, &(b, old))) = self.runs.range(..hi).next_back()
+            && lo < b
+        {
+            self.runs.remove(&a);
+            if hi < b {
+                self.runs.insert(hi, (b, old));
+            }
+            if a < lo {
+                self.runs.insert(a, (lo, old));
+            }
+        }
+        self.runs.insert(lo, (hi, t));
+    }
+
+    /// Slot `k`'s stamp: its own write's or its run's, whichever is newer.
+    pub(super) fn get(&self, k: usize) -> u64 {
+        let own = self.each.get(&k).copied().unwrap_or(0);
+        match self.runs.range(..=k).next_back() {
+            Some((_, &(hi, t))) if k < hi => own.max(t),
+            _ => own,
         }
     }
 }
@@ -556,7 +630,73 @@ impl Region {
 
 #[cfg(test)]
 mod tests {
-    use super::{OwnerStore, PoolTable};
+    use super::{OwnerStore, PoolTable, RawAlloc, Stamps};
+    use crate::interp::Value;
+
+    /// Runs of one stamp give every slot what stamping each slot gives, whatever the order and
+    /// overlap of the runs, the writes between them and the slots emptied after, over buffers
+    /// with a gap in what is initialised and without one.
+    #[test]
+    fn a_run_stamps_each_slot_as_a_write_of_it_does() {
+        const N: usize = 12;
+        let mut seed = 1u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut runs = 0;
+        for _ in 0..2000 {
+            let mut raw = RawAlloc::typed(0, N, N);
+            let mut model = [0u64; N];
+            let first = below(3);
+            for k in first..first + below(N - 2) {
+                raw.set(k, Some(Value::Unit));
+            }
+            for t in 1..20 {
+                let k = below(N);
+                match below(4) {
+                    0 => {
+                        raw.set(k, None);
+                    }
+                    1 => {
+                        raw.set(k, Some(Value::Unit));
+                        raw.stamps.set(k, t);
+                        model[k] = t;
+                    }
+                    _ => {
+                        let hi = k + below(N - k + 1);
+                        raw.stamp_run(k, hi, t);
+                        for (j, m) in model.iter_mut().enumerate().take(hi).skip(k) {
+                            if raw.slot(j).is_some() {
+                                *m = t;
+                            }
+                        }
+                    }
+                }
+                runs = runs.max(raw.stamps.runs.len());
+                let got: Vec<u64> = (0..N).map(|k| raw.stamps.get(k)).collect();
+                assert_eq!(got, model);
+            }
+        }
+        assert!(runs > 2, "no run was cut by a later one");
+    }
+
+    /// A run of slots over a dense buffer is one record, whatever its length.
+    #[test]
+    fn a_run_over_a_dense_buffer_is_one_record() {
+        let mut raw = RawAlloc::typed(0, 1000, 1000);
+        for k in 0..900 {
+            raw.set(k, Some(Value::Unit));
+        }
+        raw.stamp_run(10, 1000, 1);
+        raw.stamp_run(20, 1000, 2);
+        let Stamps { each, runs } = &raw.stamps;
+        assert!(each.is_empty());
+        let runs: Vec<_> = runs.iter().map(|(&lo, &(hi, t))| (lo, hi, t)).collect();
+        assert_eq!(runs, [(10, 20, 1), (20, 900, 2)]);
+    }
 
     /// A chunk dedicated to one allocation aligned past the cap is the newest while the owner
     /// has no other, else goes just older than the bump chunk, which keeps serving; the release

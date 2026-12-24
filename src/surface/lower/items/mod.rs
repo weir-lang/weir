@@ -26,6 +26,7 @@ use super::env::{
     ty_head,
 };
 use super::expr::{BodyContext, BodyLowerer, BodyOf, BodySpec};
+use super::forward;
 use super::generic;
 use super::infer::InferTable;
 use super::ity::{ITy, subst_ty_to_ity};

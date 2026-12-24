@@ -967,6 +967,7 @@ fn insert_impl_handler(
             finally_cap: None,
             span,
             clause_kinds,
+            forwarded: Default::default(),
             answer: HandlerAnswer::Open,
         }),
     );

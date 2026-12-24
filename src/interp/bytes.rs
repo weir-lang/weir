@@ -211,10 +211,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     return Ok(());
                 };
                 self.stamp_write(&Place::at(Root::Raw(a, first)))?;
-                let (t, raw) = (self.stamp, &mut self.raw[a]);
-                for (&k, _) in raw.slots.range(first + 1..off + len) {
-                    raw.stamps.insert(k, t);
-                }
+                let t = self.stamp;
+                self.raw[a].stamp_run(first + 1, off + len, t);
                 Ok(())
             }
         }

@@ -409,16 +409,18 @@ pub(super) fn materialise<'a>(
         let eager = |k: Kind| matches!(k, Kind::Fallible | Kind::Raise | Kind::Linear | Kind::Once);
         let effect = h.effect.name.name.as_str();
         h.answer.is_none()
-            && h.clauses.iter().any(|c| match c.kind {
-                Some((k, _)) => eager(k),
-                None => match std_effects.get(effect) {
-                    Some(e) => (e.ops.iter())
-                        .filter(|o| o.name.name == c.op.name)
-                        .any(|o| o.kind.is_some_and(|(k, _)| eager(k))),
-                    None => (env.decls.effect(effect))
-                        .is_none_or(|e| e.ops.iter().any(|o| o.name == c.op.name && eager(o.kind))),
-                },
-            })
+            && (h.forward.is_some()
+                || h.clauses.iter().any(|c| match c.kind {
+                    Some((k, _)) => eager(k),
+                    None => match std_effects.get(effect) {
+                        Some(e) => (e.ops.iter())
+                            .filter(|o| o.name.name == c.op.name)
+                            .any(|o| o.kind.is_some_and(|(k, _)| eager(k))),
+                        None => (env.decls.effect(effect)).is_none_or(|e| {
+                            e.ops.iter().any(|o| o.name == c.op.name && eager(o.kind))
+                        }),
+                    },
+                }))
     };
     let mut roots = Vec::new();
     let mut taken: Vec<Option<Vec<ItemUnits>>> = Vec::new();

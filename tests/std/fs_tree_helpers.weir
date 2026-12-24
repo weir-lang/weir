@@ -66,6 +66,37 @@ fn first_temp(name: &[u8]) -> String with Alloc {
     String::from_fmt(f".{h.finish():016x}.0000.tmp")
 }
 
+// The first temporary, `.0000.tmp`, last written 131,072 s before the clock's 10^9, and any
+// other 65,536 s: more than a day and less.
+handler Aged: shared strict cross for Fs with Fs portable, Alloc portable {
+    fn symlink_metadata_errno(dir, path, b) {
+        let r = symlink_metadata_errno(dir, path, b);
+        // Byte 2 of the seconds, 0x9a.
+        if path.ends_with(b".0000.tmp") {
+            let _ = b.set(82, 0x98);
+        } else if path.ends_with(b".tmp") {
+            let _ = b.set(82, 0x99);
+        }
+        r
+    }
+    ..Fs
+}
+
+// What killed runs left is removed once no writer can still be at work on it.
+#[test]
+fn write_atomic_removes_old_temporaries() with Alloc portable, Loopback, Panic, Free {
+    with MemFs(slots());
+    with Aged;
+    let dir = root().expect("root");
+    let t = first_temp(b"y");
+    assert_ok(dir.write_all(t.as_bytes(), b"old"));
+    let u = String::from_utf8_lossy(t.as_bytes().strip_suffix(b"0.tmp").expect("name"));
+    u.push_str("1.tmp");
+    assert_ok(dir.write_all(u.as_bytes(), b"young"));
+    assert_ok(dir.write_atomic(b"y", b"new"));
+    assert_eq(listing(&dir, b".").as_bytes(), String::from_fmt(f"{u} y").as_bytes())
+}
+
 fn atomic(dir: &Dir) with Fs, Alloc portable, Panic, Free {
     dir.create_dir_all(b"a/b").expect("dirs");
     assert_ok(dir.write_atomic(b"a/b/x.txt", b"one"));
@@ -83,6 +114,19 @@ fn atomic(dir: &Dir) with Fs, Alloc portable, Panic, Free {
     assert_eq(got.as_bytes(), b"new");
     let stale: Buf<u8> = dir.read_all(t.as_bytes()).expect("read stale");
     assert_eq(stale.as_bytes(), b"stale");
+    // More killed runs than a program would wait for do not stop the next.
+    for i in 1..66 {
+        let h = Hasher::new();
+        h.write_bytes(b"y");
+        let t = String::from_fmt(f".{h.finish():016x}.{i:04x}.tmp");
+        dir.write_all(t.as_bytes(), b"stale").expect("stale");
+    }
+    assert_ok(dir.write_atomic(b"y", b"newer"));
+    let got: Buf<u8> = dir.read_all(b"y").expect("read y");
+    assert_eq(got.as_bytes(), b"newer");
+    // Each is as young as the file, so it may be a writer's still at work, and stays.
+    let all: Buf<Buf<u8>> = dir.names().expect("names");
+    assert_eq(all.len(), 68);
     // No file name, a missing directory, a directory leaving this one.
     assert_eq(dir.write_atomic(b"", b"x"), Err(InvalidInput));
     assert_eq(dir.write_atomic(b"a/..", b"x"), Err(InvalidInput));

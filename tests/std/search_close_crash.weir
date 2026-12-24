@@ -1,0 +1,52 @@
+// `disk_world` crashes at a `close` that has something to bring to the disk (systems.md §21.14): a
+// program that writes and closes, with no `sync`, is tried with its file empty (lost), whole,
+// half there and with a hole, as one that syncs is, and what a `close` answered `Ok` for is
+// durable, the crash at it answering `EIO`. The answer is a bit for each file met at a boot, and 0
+// where an acknowledged file was not whole.
+use std::memfs::{MemTree, root};
+use std::sim::{Disk, Draws, disk_world};
+
+// What `f` holds: 1 nothing, 2 `abcd`, 4 all, 8 a hole then `efgh`, 16 `abcd` then a hole.
+fn found(b: &[u8]) -> Int {
+    match b {
+        b"" => 1,
+        b"abcd" => 2,
+        b"abcdefgh" => 4,
+        b"\0\0\0\0efgh" => 8,
+        b"abcd\0\0\0\0" => 16,
+        _ => 32,
+    }
+}
+
+// One boot: what it finds of `f`, then writes it anew and closes it.
+fn boot(acked: &Atomic<Bool>) -> Int with MemTree any portable {
+    let Ok(dir) = root() else { return 0 };
+    let b = [0u8; 16];
+    let was = match dir.open(b"f") {
+        Ok(f) => match f.read_at(&mut b, 0) {
+            Ok(n) => if n <= b.len() { found(&b[..n]) } else { 0 },
+            Err(_) => 0,
+        },
+        Err(_) => 1,
+    };
+    if acked.load(SeqCst) { return if was == 4 { 64 } else { -1 } }
+    if was != 1 { return was }
+    let Ok(f) = dir.create(b"f") else { return 0 };
+    let Ok(_) = dir.sync() else {
+        let _ = f.close();
+        return 0
+    };
+    let _ = f.write_at(b"abcdefgh", 0);
+    if f.close().is_ok() { acked.store(true, SeqCst) }
+    // The next operation, where a boot that crashed in the close stops.
+    let _ = dir.sync();
+    was
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let acked = atomic(false);
+    disk_world(Draws::Search(2), Disk { fail: 0, short: 0, full: 0, crash: 1 }, || boot(&acked))
+}
+
+//> outcome: value 1
+//> trace:

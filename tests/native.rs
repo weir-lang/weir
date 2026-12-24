@@ -8832,7 +8832,7 @@ fn simdisk_demo_runs_natively_and_replays_the_explored_failure() {
         ("search.weir", "", ""),
         ("threads.weir", "", ""),
         ("io_uring.weir", "", ""),
-        ("sweep.weir", "let seeds = 25;", "let seeds = 2000;"),
+        ("sweep.weir", "let seeds = 50;", "let seeds = 2000;"),
     ] {
         let src = std::fs::read_to_string(root.join(file)).expect("demo file");
         assert!(src.contains(from), "{file}: no `{from}`");
@@ -8884,7 +8884,7 @@ fn simdisk_demo_runs_natively_and_replays_the_explored_failure() {
         }
     }
     let sweep = run(&build("sweep.weir"), Device::Sim, dir.path(), &[]);
-    assert_eq!(sweep.lines().next(), Some("outcome: value 55"), "{sweep}");
+    assert_eq!(sweep.lines().next(), Some("outcome: value 57"), "{sweep}");
     let src = std::fs::read_to_string(dir.join("search.weir")).expect("search.weir");
     let an = file_analysis(&dir.join("search.weir"), &src);
     let idx = typed(&an);

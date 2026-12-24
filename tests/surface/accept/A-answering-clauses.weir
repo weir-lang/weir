@@ -1,0 +1,70 @@
+// surface-only A-answering-clauses ✅ a clause without `cont` answers its operation with its body's value whatever the op's kind (surface.md §3 "Answering clauses"): the caller waits while a `once` or `linear` clause runs, `return` and `?` answer early, an abort of the clause unwinds the caller, its cleanup run first, and a stricter `tail` clause runs at the perform site
+//~ OUTCOME value 1582
+//~ TRACE wait, a, closed, wait, wait, end, closed, wait, closed, thrown
+use std::result::{catch};
+
+effect Dev {
+    fn step(n: Int) -> Result<Int, Int>;
+}
+
+effect File {
+    once fn read(n: Int) -> Result<Int, Int>;
+    once fn size() -> Int;
+    linear fn close(n: Int) -> Int;
+}
+
+handler Bench: shared for Dev {
+    fn step(n) {
+        if n < 5 { Ok(n *% 10) } else { Err(n) }
+    }
+}
+
+// `once` in Core W, `tail` here where nothing waits.
+handler Disk(limit: Int): shared for File with Dev, Throw<Int>, Alloc {
+    fn read(n) {
+        event("wait");
+        if n > self.limit { throw(n) };
+        if n == 3 { return Err(0) };
+        let got = step(n)?;
+        event("a");
+        Ok(got +% 1)
+    }
+    tail fn size() {
+        1000
+    }
+    fn close(n) {
+        event("closed");
+        n
+    }
+}
+
+struct Open {
+    n: Int,
+} drop with File {
+    let _ = close(self.n);
+}
+
+fn use_(n: Int) -> Int with File {
+    let f = Open { n };
+    match read(n) {
+        Ok(v) => v +% f.n,
+        Err(e) => {
+            event("end");
+            e *% 10
+        },
+    }
+}
+
+fn main() -> Int with Alloc {
+    with Bench;
+    let r = catch::<Int, Int>(|| {
+        with Disk(8);
+        use_(1) +% read(3).unwrap_or(500) +% size() +% use_(7)
+    });
+    let t = catch::<Int, Int>(|| {
+        with Disk(8);
+        use_(9)
+    });
+    if t.is_err() { event("thrown") }
+    r.unwrap_or(-1)
+}

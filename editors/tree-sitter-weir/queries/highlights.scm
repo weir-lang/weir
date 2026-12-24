@@ -53,6 +53,8 @@
 
 (row_atom effect: (identifier) @type)
 (row_atom effect: (scoped_identifier name: (identifier) @type))
+(forward_clause capability: (identifier) @type)
+(forward_clause capability: (scoped_identifier name: (identifier) @type))
 (effect_list (identifier) @type)
 (effect_list (scoped_identifier name: (identifier) @type))
 (handler_item effect: (identifier) @type)

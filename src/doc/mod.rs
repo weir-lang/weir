@@ -554,6 +554,13 @@ impl Builder<'_> {
             K::Enum => e.members = self.members(n, K::Variant, Kind::Variant, &name, false),
             K::Handler => {
                 e.members = self.members(n, K::Clause, Kind::Clause, &name, false);
+                if let Some(f) = n.child_node(K::Forward) {
+                    let mut rest =
+                        self.entry(f, Kind::Clause, "..", format!("clause.{name}.rest"), false);
+                    let says = "every other operation, passed on to it.";
+                    rest.doc.get_or_insert_with(|| says.to_string());
+                    e.members.push(rest);
+                }
                 e.sig = Some(self.sig(n, None, None, &[]));
             }
             _ => {}

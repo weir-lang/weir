@@ -17,9 +17,9 @@ use std::rc::Rc;
 use super::{ExprTypes, SRule, SurfaceError};
 use crate::check::{Index, Role};
 use crate::syntax::{
-    Block, BlockId, Builtin, CapArg, CapArgKind, CapParam, Child, ChildMut, Expr, ExprId, ExprKind,
-    FieldClause, FileId, FnDecl, Guard, HOME, HandlerDecl, ItemId, ItemNodes, Kind, MatchArm,
-    MatchMode, Moved, Mutability, Param, Prefix, Program, Span, Stmt, Ty, TypeParam,
+    ANSWERED, Block, BlockId, Builtin, CapArg, CapArgKind, CapParam, Child, ChildMut, Expr, ExprId,
+    ExprKind, FieldClause, FileId, FnDecl, Guard, HOME, HandlerDecl, ItemId, ItemNodes, Kind,
+    MatchArm, MatchMode, Moved, Mutability, Param, Prefix, Program, Span, Stmt, Ty, TypeParam,
     needs_homed_let_annotation,
 };
 
@@ -81,13 +81,23 @@ pub fn elaborate(
     let handlers = prog.handlers.iter().enumerate().skip(done.handlers);
     for (i, h) in handlers.filter(|(_, h)| user(h.span)) {
         for (j, cl) in h.clauses.iter().enumerate() {
-            let body = pass.body(&h.tparams, &h.caps, &cl.body, |elab| {
+            let answers = (cl.cont.as_ref()).is_some_and(|k| k.starts_with(ANSWERED));
+            let mut body = pass.body(&h.tparams, &h.caps, &cl.body, |elab| {
                 elab.push_cap_params(&h.caps, Target::Boundary);
-                elab.push_param_scope(&cl.params);
+                if answers {
+                    // Its parameters end with its value, before the caller goes on with it.
+                    elab.push_param_scope(&[]);
+                    elab.answering = answering(&cl.body).map(|b| (b.id, &cl.params[..]));
+                } else {
+                    elab.push_param_scope(&cl.params);
+                }
                 if let Some(k) = &cl.cont {
                     elab.declare_cont(k, &h.effect, &cl.op, cl.kind);
                 }
             });
+            if answers {
+                lone_answer(&mut body);
+            }
             bodies.push((BodyAt::Clause(i, j), body));
         }
         let finally = match &h.finally {
@@ -434,6 +444,9 @@ struct BodyElab<'a, 'p> {
     in_scope: HashMap<String, Vec<usize>>,
     /// The body's `&out` parameters, whose referents start uninitialised (`Flow::unset`).
     entry_unset: BTreeMap<usize, BTreeSet<String>>,
+    /// The block whose value answers the op of the clause elaborated, not yet entered, and the
+    /// clause's parameters, which are its slots (surface.md §3 "Answering clauses").
+    answering: Option<(BlockId, &'a [Param])>,
     /// Every implicit slot (`SlotInfo::implicit`), ascending.
     implicit_slots: Vec<usize>,
     /// The fields of `self` drop glue stores to whole, whose types are implicit, each with where
@@ -500,6 +513,7 @@ impl<'a, 'p> BodyElab<'a, 'p> {
             scopes: Vec::new(),
             in_scope: HashMap::new(),
             entry_unset: BTreeMap::new(),
+            answering: None,
             implicit_slots: Vec::new(),
             refills: BTreeMap::new(),
             deferred: Vec::new(),
@@ -800,6 +814,12 @@ impl<'a, 'p> BodyElab<'a, 'p> {
 
     fn elaborate_block(&mut self, b: &mut Block, flow: &mut Flow, t: &mut Trace) {
         self.scopes.push(Scope::default());
+        if let Some((_, params)) = self.answering.take_if(|(at, _)| *at == b.id) {
+            for p in params {
+                let id = self.declare_slot(&p.name, p.ty.clone());
+                flow.set(id, true);
+            }
+        }
         self.elaborate_block_in_current_scope(b, flow, t);
         self.pop_scope();
     }
@@ -1404,6 +1424,17 @@ impl<'a, 'p> BodyElab<'a, 'p> {
                 flow.set(id, true);
                 self.elaborate_block_in_current_scope(body, flow, t);
                 self.pop_scope();
+            }
+
+            // The guard an answering clause's body has (surface.md §3), where no abort crosses
+            // it: written, its `cancel` would hold the clause's frame to an unwinding that never
+            // comes (R-FrameAlloc).
+            ExprKind::OnAbort(inner, Guard::Block(gb))
+                if answered(gb) && !self.may_abort(inner) =>
+            {
+                let inner = take_expr(inner);
+                *e = inner;
+                self.visit_expr(e, flow, t);
             }
 
             ExprKind::OnAbort(inner, guard) => {
@@ -2020,6 +2051,57 @@ fn binds_any(n: Child<'_>, names: &[String]) -> bool {
     let mut found = false;
     n.children(|c| found = found || binds_any(c, names));
     found
+}
+
+/// The clause's own code in `body`, an answering clause's as `BodyLowerer::answer_op` writes it:
+/// the block whose value answers the op, in the loop its `return`s leave where it has any.
+fn answering(body: &Block) -> Option<&Block> {
+    let [Stmt::Let { init, .. }] = &body.stmts[..] else {
+        return None;
+    };
+    let mut e = init;
+    if let ExprKind::OnAbort(inner, Guard::Block(g)) = &e.kind
+        && answered(g)
+    {
+        e = inner;
+    }
+    if let ExprKind::Loop(_, b) = &e.kind
+        && let Some(tail) = &b.tail
+        && let ExprKind::Break(_, Some(v)) = &tail.kind
+    {
+        e = v;
+    }
+    match &e.kind {
+        ExprKind::Block(b) => Some(b),
+        _ => None,
+    }
+}
+
+/// Writes an elaborated answering clause's block that is one expression as that expression, as a
+/// hand would.
+fn lone_answer(body: &mut Block) {
+    let [Stmt::Let { init, .. }] = &mut body.stmts[..] else {
+        return;
+    };
+    let mut e = init;
+    if matches!(&e.kind, ExprKind::OnAbort(_, Guard::Block(g)) if answered(g))
+        && let ExprKind::OnAbort(inner, _) = &mut e.kind
+    {
+        e = inner;
+    }
+    if let ExprKind::Block(b) = &mut e.kind
+        && b.stmts.is_empty()
+        && let Some(tail) = b.tail.take()
+    {
+        *e = *tail;
+    }
+}
+
+/// Whether `guard` is the `cancel` an answering clause guards its body with
+/// (`BodyLowerer::answer_op`).
+fn answered(guard: &Block) -> bool {
+    matches!(&guard.stmts[..], [Stmt::Expr(e)]
+        if matches!(&e.kind, ExprKind::Cancel(k) if k.starts_with(ANSWERED)))
 }
 
 /// Moves `e` out, leaving a placeholder the caller overwrites.

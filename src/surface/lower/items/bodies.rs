@@ -263,14 +263,24 @@ pub(super) fn lower_handler_item(
         .expect("a handler's lowerer has its answer")
         .clone();
 
+    let forwards: Vec<ast::Clause> = (h.forward.iter())
+        .flat_map(|f| {
+            let passed = &setup.hsig.forwarded;
+            (passed.ops.iter().filter_map(|n| setup.op(n)))
+                .map(|op| forward::clause(f, &passed.cap, op))
+        })
+        .collect();
     let mut clauses = Vec::new();
-    for cl in &h.clauses {
+    for cl in h.clauses.iter().chain(&forwards) {
         let mark = bl.report_mark();
         let op = setup.op(&cl.op.name);
         let kind = setup.kind(&cl.op.name);
         let op_ret = setup.ret(op);
+        // A clause without `cont` answers its op with its value (surface.md §3).
+        let answers = cl.cont.is_none() && matches!(kind, Kind::Linear | Kind::Once);
         let clause_ret = match kind {
             Kind::Tail | Kind::Fallible => ITy::from_ty(&op_ret),
+            _ if answers => ITy::from_ty(&op_ret),
             Kind::Raise | Kind::Linear | Kind::Once => answer.clone(),
             Kind::Terminal => ITy::Never,
         };
@@ -290,14 +300,25 @@ pub(super) fn lower_handler_item(
             });
         };
         let mismatch = |bl: &mut BodyLowerer<'_>, found: ITy| {
-            if let Some(t) = &declared
+            if answers {
+                let at = cl.body.tail.as_ref().map_or(cl.span, |t| t.span);
+                bl.answers_other(&cl.op.name, &clause_ret, &found, at);
+            } else if let Some(t) = &declared
                 && matches!(kind, Kind::Raise | Kind::Linear | Kind::Once)
             {
                 let msg = format!("this clause answers `{found}`; the handler declares `-> {t}`");
                 bl.err(SRule::Type, cl.span, msg);
             }
         };
-        let body_block = bl.lower_body(spec, bind, &cl.body, mismatch);
+        let mut body_block = bl.lower_body(spec, bind, &cl.body, mismatch);
+        if answers {
+            let k = bl.answer_op(&mut body_block, &op_ret, kind, &cl.op.name);
+            cont = Some(k);
+        }
+        if let Some(f) = h.forward.as_ref().filter(|f| f.span == cl.span) {
+            let note = format!(" (`..{}` forwards `{}`)", f.cap, cl.op.name);
+            bl.note_since(mark, &note);
+        }
         if glue {
             let note = format!(" (`{core_name}`'s clause for op `{}`)", cl.op.name);
             bl.note_since(mark, &note);
@@ -332,6 +353,10 @@ pub(super) fn lower_handler_item(
     let inferred = bl.close(out);
     if !glue {
         env.records.handler_attr(core_name.to_string(), h.attr_at);
+        let allocates = setup.hsig.caps.iter().any(|c| c.effect == "Alloc");
+        if let Some(fix) = (!allocates).then(|| forward::row_fix(h, "Alloc")).flatten() {
+            env.records.alloc_row(item_id, fix);
+        }
     }
 
     if let Some(ans) = inferred

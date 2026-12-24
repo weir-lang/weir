@@ -707,7 +707,16 @@ module.exports = grammar({
       field('type', $._type),
     ),
 
-    handler_body: $ => seq('{', repeat($.clause), optional($.finally_clause), '}'),
+    handler_body: $ => seq(
+      '{',
+      repeat($.clause),
+      optional($.finally_clause),
+      optional($.forward_clause),
+      '}',
+    ),
+
+    // `..Fs`: the operations with no clause go to the capability named.
+    forward_clause: $ => seq('..', field('capability', $._path)),
 
     // `[kind] fn op(x, y: T) [cont k] { … }`, or the generic clause `fn _<A, R>(op: Op, args: A) -> R`.
     clause: $ => seq(

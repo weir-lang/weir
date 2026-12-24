@@ -303,6 +303,21 @@ fn rename_names<'a>(sm: &SourceMap, at: Span, text: &'a str) -> Cow<'a, str> {
             rest = &rest[after + args.len() + 2..];
             continue;
         }
+        // The caller an answering clause holds, which an abort of the clause would leave: no
+        // value the program names, and the op's kind is why.
+        const HELD: &str = "linear value `";
+        if surface
+            && let Some(op) = word.strip_prefix(ANSWERED)
+            && let Some((_, past)) = rest[after..].split_once("` is live and unguarded")
+            && out.ends_with(HELD)
+        {
+            out.truncate(out.len() - HELD.len());
+            out.push('`');
+            out.push_str(op);
+            out.push_str("` is `linear`: its caller always has an answer");
+            rest = past;
+            continue;
+        }
         // A generated local is named by what it stands for: alone in quotes, the phrase
         // replaces the quoted name; inside quoted code, its text there.
         let made = (generated.iter())
@@ -384,6 +399,8 @@ fn generated_kind(word: &str) -> Option<(&'static str, &'static str)> {
         ("the index of the `for` loop", "_")
     } else if word == "__for" {
         ("the item of a `for` loop", "_")
+    } else if numbered("__f") {
+        ("the argument passed on", "_")
     } else if numbered("__arg") {
         ("the closure's argument", "_")
     } else if numbered("__old") {

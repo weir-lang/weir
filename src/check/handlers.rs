@@ -1331,7 +1331,7 @@ impl<'p> Checker<'p> {
                 vec![Note {
                     span: at,
                     msg: "this `cancel` keeps the clause's frame live across the unwinding".into(),
-                    surface: None,
+                    surface: Some("the code waiting on this operation is unwound here, while the clause's frame stays live".into()),
                 }],
             );
         }

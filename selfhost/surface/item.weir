@@ -318,7 +318,13 @@ fn member(p: &mut Parser, of: Members) -> Kind with Alloc, Panic, Syntax, Fail {
     };
     match of {
         Members::Effect => op(p),
-        Members::Handler => if p.is_kw(Word::Finally) { finally_block(p) } else { clause(p) },
+        Members::Handler => if p.is_sym(Sym::DotDot) {
+            forward(p)
+        } else if p.is_kw(Word::Finally) {
+            finally_block(p)
+        } else {
+            clause(p)
+        },
         Members::Trait => trait_member(p),
         Members::Impl => {
             if !builtin { return impl_member(p, Owner::Type) };
@@ -779,8 +785,19 @@ fn finally_block(p: &mut Parser) -> Kind with Alloc, Panic, Syntax, Fail {
     };
     block(p);
     if p.is_kw(Word::Finally) { p.fail_str("a handler has at most one `finally` block") };
-    if !p.is_sym(Sym::RBrace) { p.expected("`}` (`finally` comes after every clause)") };
+    if !p.is_sym(Sym::RBrace) && !p.is_sym(Sym::DotDot) {
+        p.expected("`}` or `..` (`finally` comes after every clause)")
+    };
     Kind::Finally
+}
+
+// `..c`, which ends its handler.
+fn forward(p: &mut Parser) -> Kind with Alloc, Panic, Syntax, Fail {
+    p.bump();
+    if !p.is_ident() { p.expected("the capability the other operations go to, `..Fs`") };
+    qual_name(p);
+    if !p.is_sym(Sym::RBrace) { p.expected("`}` (`..` comes last in a handler)") };
+    Kind::Forward
 }
 
 // `[kind] fn op(params) [cont k] { … }`, or the generic clause of an effect-generic handler,

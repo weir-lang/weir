@@ -121,9 +121,19 @@ pub struct HandlerSig {
     pub foreign: Option<Foreign>,
     pub finally_cap: Option<String>,
     pub span: Span,
-    /// Clause kinds declared on the handler (op_name -> kind).
+    /// The kinds of the handler's clauses, those its `..c` stands for included (op_name -> kind).
     pub clause_kinds: HashMap<String, Kind>,
+    /// What its `..c` forwards.
+    pub forwarded: Forwarded,
     pub answer: HandlerAnswer,
+}
+
+/// The ops a handler's `..c` writes a clause for, in the effect's order, and the name its
+/// clauses know `c` by (surface.md §3 "Forwarding"); none for a handler with no `..`.
+#[derive(Clone, Debug, Default)]
+pub struct Forwarded {
+    pub cap: String,
+    pub ops: Vec<String>,
 }
 
 /// A handler's answer type, the type of its `with`s.
@@ -472,6 +482,8 @@ pub enum Made {
     },
     /// A temporary `name` holding the value of the expression at `of`.
     Temp { name: String, of: Span },
+    /// The continuation `name` a clause without `cont` holds: the code that performed `op`.
+    Caller { name: String, op: String },
     /// The `formatted` or `formatted_then` call of the hole at `hole` of the `f"…"` literal at
     /// `literal`: the hole is argument 1 and the text after it argument 2 when `first`, else the
     /// text before it argument 1 and the hole argument 2.
@@ -673,6 +685,7 @@ impl Env {
                     finally_cap: h.finally_cap.clone(),
                     span: h.span,
                     clause_kinds,
+                    forwarded: Forwarded::default(),
                     answer: HandlerAnswer::Open,
                 }),
             );

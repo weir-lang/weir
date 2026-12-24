@@ -31,6 +31,10 @@ pub const TYPE_KEYWORDS: &[&str] = &[
 /// The Core W parameter a surface method's `self` receiver elaborates to; interfaces print it as `self`.
 pub const SELF_PARAM: &str = "__self";
 
+/// What starts the name of the continuation an answering clause's lowering gives it (surface.md
+/// §3 "Answering clauses"); the op's name follows.
+pub const ANSWERED: &str = "__k_";
+
 /// `what` after its indefinite article, as a message names one of a kind (`an effect`).
 pub(crate) fn articled(what: &str) -> String {
     let article = match what.starts_with(['a', 'e', 'i', 'o', 'u']) {

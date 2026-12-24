@@ -224,6 +224,13 @@ impl<'a, 'p> BodyElab<'a, 'p> {
         out
     }
 
+    /// Whether `e` may abort past itself.
+    pub(super) fn may_abort(&self, e: &Expr) -> bool {
+        let mut out = Vec::new();
+        self.outer_targets(Child::Expr(e), &mut Vec::new(), &mut out);
+        !out.is_empty()
+    }
+
     /// Where the aborts of a closure body written here land: the capabilities it uses that are
     /// bound outside it (`inner` names those bound inside), resolved in the current scope.
     pub(super) fn outer_targets<'e>(

@@ -603,6 +603,13 @@ impl<'s> Builder<'s> {
                 span: f.span(self.file),
             }
         });
+        let forward = n.child_node(SyntaxKind::Forward).map(|f| {
+            self.hint(f, Some("`..`, which is no call: an inline hint goes before a function, a method or a handler clause, each compiled as a call of its own"));
+            Box::new(Forward {
+                cap: self.first_qual_name(f),
+                span: f.span(self.file),
+            })
+        });
         Handler {
             name,
             tparams,
@@ -630,6 +637,7 @@ impl<'s> Builder<'s> {
             },
             clauses,
             finally,
+            forward,
         }
     }
 

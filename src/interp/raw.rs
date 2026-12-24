@@ -932,10 +932,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         slots.split_off(&len);
         old.freed = true;
         old.moved = true;
-        let align = old.align;
+        let (align, objects) = (old.align, old.objects);
         self.mem -= std::mem::take(&mut old.charged);
         let raw = &mut self.raw[new];
         raw.slots = slots;
+        raw.objects = objects;
         raw.storage = st;
         raw.align = align;
         Ok(new)

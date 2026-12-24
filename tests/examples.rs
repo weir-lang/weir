@@ -14,7 +14,8 @@
 //! A case-per-worker harness (`common::run_cases`, as tests/corpus.rs): one case per program
 //! and check, `<path> (footer)` and `(conform)` for each example (a docs/core-examples.md
 //! program is `docs/core-examples.md:<line>`), `docs/tutorial.md:<line> (outputs)` for each
-//! tutorial program, and each check over the whole by its name (`readme_programs_are_checked`);
+//! tutorial program, `wgrep/<module>.weir (native tests)` for each module of `wgrep/` with tests,
+//! and each check over the whole by its name (`readme_programs_are_checked`);
 //! `--list`, `--exact` and `--fail-fast` as libtest's.
 
 mod common;
@@ -774,18 +775,12 @@ fn pkg_example_runs_and_its_readme_ceiling_error_is_exact() {
 
 /// The package `wgrep/` is accepted as the program it builds (`weir check wgrep/main.weir`, which
 /// holds `main` to the `app` ceiling as `weir test` does not), and passes every `#[test]` of its
-/// modules under `weir test`, interpreted and built natively (`--native`): `weir test <dir>` runs
-/// those of every module of the package.
+/// modules under `weir test`: `weir test <dir>` runs those of every module of the package.
+/// `passes_natively` runs them built.
 fn wgrep_tests_pass() {
     use common::OutputWithin;
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let tests: usize = (common::case_files_ext(root, "wgrep", "weir").iter())
-        .map(|f| {
-            (std::fs::read_to_string(f).expect("read a module"))
-                .matches("#[test]")
-                .count()
-        })
-        .sum();
+    let tests: usize = sources(&["wgrep"]).iter().map(tests_in).sum();
     assert!(tests > 0, "wgrep/ holds no `#[test]`");
     let checked = std::process::Command::new(env!("CARGO_BIN_EXE_weir"))
         .current_dir(root)
@@ -798,21 +793,45 @@ fn wgrep_tests_pass() {
         String::from_utf8_lossy(&checked.stdout),
         String::from_utf8_lossy(&checked.stderr)
     );
+    all_pass(&["test", "wgrep"], tests).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// How many `#[test]`s the module holds.
+fn tests_in((_, src): &Source) -> usize {
+    src.matches("#[test]").count()
+}
+
+/// Every `#[test]` of `wgrep/`'s module `m` passes built natively. Each is a build of the whole
+/// program, most of the package's test time, so each module is a case of its own with a
+/// `TOOL_LIMIT` of its own.
+fn passes_natively(m: &Source) -> Result<(), String> {
+    let name = m.0.trim_end_matches(".weir").replace('/', "::");
+    let filter = format!("{name}::");
+    all_pass(
+        &["test", "--native", "--filter", &filter, "wgrep"],
+        tests_in(m),
+    )
+}
+
+/// `weir <args>`, a `weir test`, runs `tests` tests, which all pass.
+fn all_pass(args: &[&str], tests: usize) -> Result<(), String> {
+    use common::OutputWithin;
+    // A filtered run goes on with how many it left out.
     let want = format!("{tests} tests: {tests} passed, 0 failed");
-    for runner in [&["test", "wgrep"][..], &["test", "--native", "wgrep"]] {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_weir"))
-            .current_dir(root)
-            .args(runner)
-            .output_within(common::TOOL_LIMIT)
-            .expect("run weir test");
-        let got = String::from_utf8_lossy(&out.stdout).into_owned()
-            + &String::from_utf8_lossy(&out.stderr);
-        assert!(
-            out.status.success() && got.lines().any(|l| l == want),
-            "weir {}: expected `{want}`, got\n{got}",
-            runner.join(" ")
-        );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_weir"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(args)
+        .output_within(common::TOOL_LIMIT)
+        .map_err(|e| format!("weir {}: {e}", args.join(" ")))?;
+    let got =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    if out.status.success() && got.lines().any(|l| l.starts_with(&want)) {
+        return Ok(());
     }
+    Err(format!(
+        "weir {}: expected `{want}`, got\n{got}",
+        args.join(" ")
+    ))
 }
 
 /// What `weir check` warns of in `an` (design decision 91), each as it prints it.
@@ -1019,6 +1038,8 @@ enum Check<'p> {
     Outputs(&'p Program),
     Warnings(&'p Source, Quiet),
     DocWarnings(&'p DocProgram<'p>),
+    /// A module of `wgrep/` whose tests pass built natively.
+    NativeTests(&'p Source),
 }
 
 struct Case<'p> {
@@ -1068,6 +1089,8 @@ struct Inputs<'f> {
     tutorial: &'f [Program],
     modules: Vec<Source>,
     programs: Vec<Source>,
+    /// The modules of `wgrep/` that hold a `#[test]`.
+    tested: Vec<Source>,
     docs: Vec<DocProgram<'f>>,
 }
 
@@ -1075,6 +1098,10 @@ struct Inputs<'f> {
 fn cases<'p>(i: &'p Inputs<'p>) -> Vec<Case<'p>> {
     let case = |name: String, check| Case { name, check };
     let mut cases = Vec::new();
+    for m in &i.tested {
+        let name = format!("{} (native tests)", m.0);
+        cases.push(case(name, Check::NativeTests(m)));
+    }
     for e in i.examples.iter().chain(&i.md) {
         cases.push(case(format!("{} (conform)", e.0), Check::Conform(e)));
     }
@@ -1113,6 +1140,7 @@ fn verdict(check: &Check) -> Result<(), String> {
         Check::Outputs(p) => shows_its_outputs(p),
         Check::Warnings(s, q) => warns_of_nothing(s, *q),
         Check::DocWarnings(d) => doc_warns_of_nothing(d),
+        Check::NativeTests(m) => passes_natively(m),
     }
 }
 
@@ -1149,6 +1177,9 @@ fn main() -> ExitCode {
             "selfhost/surface",
             "wgrep/main.weir",
         ]),
+        tested: (sources(&["wgrep"]).into_iter())
+            .filter(|m| tests_in(m) > 0)
+            .collect(),
         docs,
     };
     let mut cases = cases(&inputs);

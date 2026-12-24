@@ -428,6 +428,71 @@ error[R-Forget]: `discard` consumes only a linear value
   = `Box<P> in a` is not linear: use `destroy`, or `forget` for a `forget` type
 ```
 
+## R-FrameAlloc
+
+From tests/surface/reject/R-answer-frame-alloc.weir.
+
+```weir
+use std::result::{catch};
+
+effect File {
+    once fn read(n: Int) -> Int;
+    linear fn close(n: Int) -> Int;
+}
+
+struct Open {
+    n: Int,
+} drop with File {
+    let _ = close(self.n);
+}
+
+handler Disk: shared for File with Throw<Int> {
+    fn read(n) {
+        if n > 1 { throw(n) };
+        n
+    }
+    fn close(n) { n }
+}
+
+fn use_(n: Int) -> Int with File {
+    let f = Open { n };
+    read(f.n)
+}
+
+fn main() -> Int {
+    let r = catch::<Int, Int>(|| {
+        with Disk;
+        use_(2)
+    });
+    r.unwrap_or(3)
+}
+```
+
+```text
+error[R-FrameAlloc]: this body's cleanup may suspend on `Disk` while a clause's `cancel` unwinds it,
+                     nesting a second clause frame
+  --> example.weir:29:9
+   |
+29 |         with Disk;
+   |         ^^^^^^^^^^
+30 |         use_(2)
+31 |     });
+   |     ^
+   = `Disk` takes an `Alloc` capability for it
+note: the code waiting on this operation is unwound here, while the clause's frame stays live
+  --> example.weir:15:16
+   |
+15 |     fn read(n) {
+   |                ^
+...
+18 |     }
+   |     ^
+help: add `Alloc` to the row of `Disk`
+   |
+14 | handler Disk: shared for File with Throw<Int>, Alloc {
+   |                                              +++++++
+```
+
 ## R-HandOut
 
 From tests/surface/reject/R-handout-trait-handler-field-precision.weir.
@@ -1249,6 +1314,61 @@ error[S-EffectGeneric]: effect-generic handler `Trace` is no `link` handler
   = the root supplies a foreign effect one handler of that effect
 ```
 
+## S-Forward
+
+From tests/surface/reject/S-forward-refused-op.weir.
+
+```weir
+effect Shop {
+    fn plain() -> Int;
+    fn name() -> &{self} Str;
+    fn each(f: fn(Int) -> Int) -> Int;
+    fn work(f: held fn());
+    raise fn stop(why: &[u8]) -> !;
+}
+
+handler Front: shared for Shop with Shop {
+    fn plain() { 1 }
+    ..Shop
+}
+
+fn main() {}
+```
+
+```text
+error[S-Forward]: `..Shop` cannot forward `name`
+  --> example.weir:11:5
+   |
+11 |     ..Shop
+   |     ^^^^^^
+   = its result borrows the state of the handler that answers it, and a clause lends only its own
+     handler's (core.md R-HandOut): write its clause, `fn name() { … }`
+
+error[S-Forward]: `..Shop` cannot forward `each`
+  --> example.weir:11:5
+   |
+11 |     ..Shop
+   |     ^^^^^^
+   = its parameter `f` is a callback, which a clause may call and not hand on (core.md R-NoReentry):
+     write its clause, `fn each(f) { … }`
+
+error[S-Forward]: `..Shop` cannot forward `work`
+  --> example.weir:11:5
+   |
+11 |     ..Shop
+   |     ^^^^^^
+   = its parameter `f` is a `held` task, which a clause starts in a `Group` of its handler's own
+     (core.md R-Held): write its clause, `fn work(f) { … }`
+
+error[S-Forward]: `..Shop` cannot forward `stop`
+  --> example.weir:11:5
+   |
+11 |     ..Shop
+   |     ^^^^^^
+   = its parameter `why` borrows from the caller, which a `raise` unwinds before the clause runs
+     (core.md R-Escape): write its clause, `fn stop(why) { … }`
+```
+
 ## S-Inline
 
 From tests/surface/reject/S-inline-const.weir.
@@ -1543,25 +1663,6 @@ error[W-Const]: `B` has type `Box<P>`, which is not frozen
   = a `const` is `Unit`, `Bool`, `char`, an integer, a float, `Str`, a `&[u8]` view of static bytes,
     or an array, or a `forget` struct or enum without a home, whose elements and fields are frozen;
     build the value where it is used, in a function `fn b()` returning `Box<P>`, or in a local
-```
-
-## W-Cont
-
-From tests/surface/reject/R-cont-binder-missing.weir.
-
-```weir
-// A `once` clause must bind its continuation (`cont k`).
-effect Park { once fn park(); }
-handler H for Park { once fn park() { () } }
-fn main() { with p = H { p.park() } }
-```
-
-```text
-error[W-Cont]: a `once` clause needs a continuation binder (`cont k`)
- --> example.weir:3:22
-  |
-3 | handler H for Park { once fn park() { () } }
-  |                      ^^^^^^^^^^^^^^^^^^^^^
 ```
 
 ## W-Exit
