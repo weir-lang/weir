@@ -1,0 +1,112 @@
+// The effects the root answers for, by the names the prelude gives them (docs/core.md W-Root).
+use std::string::{String};
+use ast::{GroundAtom};
+use check::cx::{Cx};
+use check::decl::{Item};
+use check::types::{EffectId};
+use elab::name::{Name};
+use table::{rows};
+
+// What the root says of an effect it handles.
+pub struct Root: forget copy {
+    name: Str,
+    // Whether only the root may handle it: its capability is an authority (clause 1).
+    pub only: Bool,
+    // Whether an op of it may leave the code that performs it.
+    pub leaves: Bool,
+}
+
+const fn supplied(name: Str) -> Root {
+    Root { name, only: false, leaves: false }
+}
+
+const fn only(name: Str) -> Root {
+    Root { name, only: true, leaves: false }
+}
+
+const fn leaves(name: Str) -> Root {
+    Root { name, only: false, leaves: true }
+}
+
+const ROOT: [Root; 21] = [
+    supplied("Panic"),
+    supplied("Fatal"),
+    supplied("Process"),
+    leaves("Throw"),
+    supplied("Signal"),
+    supplied("Stderr"),
+    supplied("Stdout"),
+    supplied("Stdin"),
+    supplied("Terminal"),
+    supplied("Alloc"),
+    supplied("Free"),
+    only("Reactor"),
+    only("Sys"),
+    only("Loopback"),
+    only("Threads"),
+    only("Lock"),
+    supplied("Env"),
+    leaves("Exit"),
+    only("Cpu"),
+    // No handler of a program's may prove a feature, or name the instruction set it is compiled for
+    // (clauses 1 and 9).
+    only("Isa"),
+    only("Bmi2"),
+];
+
+// The effects among them whose handler is the prelude's: the root hands them to nobody.
+const PRELUDES: [Str; 2] = ["Isa", "Bmi2"];
+
+// The root's handler of effect `n`, if it has one.
+pub fn root(cx: &Cx, n: Name) -> Option<Root> with Panic {
+    let text = cx.names.text(n);
+    for &p in &PRELUDES { if p.as_bytes() == text { return None } };
+    for &r in &ROOT { if r.name.as_bytes() == text { return Some(r) } };
+    None
+}
+
+// Whether a program may handle `e`: an effect whose capability serves as none of those whose
+// handlers are the root's or the prelude's (W-Cap clause 7).
+pub fn is_handled(cx: &Cx, e: EffectId) -> Bool with Panic {
+    for &i in rows(&cx.prog.effect_ids, cx.prog.effect(e).includes) {
+        let text = cx.names.text(cx.prog.effect(i).name);
+        for &r in &ROOT { if r.only && r.name.as_bytes() == text { return false } }
+    };
+    true
+}
+
+// The effects whose handlers prove that the CPU has a feature.
+const FEATURES: [Str; 4] = ["Sse42", "Avx2", "Bmi2", "Avx512"];
+
+// Whether `h` names a handler of the prelude's that asks the CPU for a feature, and halts without.
+pub fn is_feature(cx: &mut Cx, h: &String) -> Bool with Alloc, Panic {
+    let n = cx.names.of(h.as_bytes());
+    let Some(Item::Handler(h)) = cx.item(n) else { return false };
+    let h = cx.prog.handler(h);
+    let Some(at) = h.effect else { return false };
+    if !h.site.given { return false };
+    let text = cx.names.text(cx.prog.effect(at.effect).name);
+    for &f in &FEATURES { if f.as_bytes() == text { return true } };
+    false
+}
+
+// The ground atoms, which name no effect (W-Name clause 8).
+const GROUND: [(Str, GroundAtom); 7] = [
+    ("heap", GroundAtom::Heap),
+    ("block", GroundAtom::Block),
+    ("io", GroundAtom::Io),
+    ("halt", GroundAtom::Halt),
+    ("thread", GroundAtom::Thread),
+    ("diverge", GroundAtom::Diverge),
+    ("foreign", GroundAtom::Foreign),
+];
+
+pub fn ground(cx: &Cx, n: Name) -> Option<GroundAtom> with Panic {
+    let text = cx.names.text(n);
+    for &(g, a) in &GROUND { if g.as_bytes() == text { return Some(a) } };
+    None
+}
+
+pub fn is_ground(cx: &Cx, n: Name) -> Bool with Panic {
+    ground(cx, n).is_some()
+}

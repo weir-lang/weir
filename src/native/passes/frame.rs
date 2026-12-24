@@ -947,25 +947,25 @@ pub fn lay_out_frames(
             }
         }
         let notes = chained[i];
-        let direct = (linked[i] && !f.roles.has(FnRoles::TASK) && layouts.pass(f.ret) != Pass::Mem)
-            .then(|| {
-                let mut push = |t: MirTy| {
-                    fields.push(t);
-                    fields.len() - 1
-                };
-                let (parent, parent_step) = (push(MirTy::Ptr), push(MirTy::Ptr));
-                let mut result = Vec::new();
-                if f.shape == FnShape::WithBody {
-                    result.push(push(MirTy::Int));
-                }
-                result.push(push(MirTy::Ptr));
-                result.push(push(f.ret));
-                Direct {
-                    parent,
-                    parent_step,
-                    result,
-                }
-            });
+        let in_registers = layouts.pass(f.ret) != Pass::Mem && !layouts.page_aligned(f.ret);
+        let direct = (linked[i] && !f.roles.has(FnRoles::TASK) && in_registers).then(|| {
+            let mut push = |t: MirTy| {
+                fields.push(t);
+                fields.len() - 1
+            };
+            let (parent, parent_step) = (push(MirTy::Ptr), push(MirTy::Ptr));
+            let mut result = Vec::new();
+            if f.shape == FnShape::WithBody {
+                result.push(push(MirTy::Int));
+            }
+            result.push(push(MirTy::Ptr));
+            result.push(push(f.ret));
+            Direct {
+                parent,
+                parent_step,
+                result,
+            }
+        });
         // A drive's body and a task are started unlinked (`unlinked_start`), and a frame only
         // the runtime starts has no linked start.
         let stateless = resumes.len() == 1

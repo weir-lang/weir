@@ -33,14 +33,26 @@ impl BodyLowerer<'_> {
         self.infer.unify(&elem_ty, &val_ty);
         let cap = self.resolve_panic_cap(span);
         let out_ty = self.infer.resolve(&elem_ty);
-        self.unify_expected(expected, &out_ty);
         let call = ExprKind::Call {
             callee: Builtin::Gen(GenOp::Set).name().to_string(),
             targs: Vec::new(),
             caps: cap.into_iter().collect(),
             args: vec![g_expr, val_expr],
         };
-        self.typed(call, span, out_ty)
+        // The old value is discarded as a statement's is: an assignment is `()`.
+        let call = self.typed(call, span, out_ty).0;
+        let old = self.lowered_ast(call);
+        let whole = ast::Block {
+            stmts: vec![ast::Stmt::Expr(old)],
+            tail: None,
+            span,
+            end: span,
+        };
+        let whole = ast::Expr {
+            kind: ast::ExprKind::Block(whole),
+            span,
+        };
+        self.lower_expr(&whole, expected)
     }
 
     /// The region the owner operand `e` names (core.md R-Home clause 15): an owner local's or a

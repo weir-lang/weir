@@ -39,7 +39,8 @@ theorem wp_callClause_cont {Q : Mode → State → Prop} {i : Nat} {inst : Inst}
     {caps : List Nat} {cl : Clause} {args : List Value} {kn : String} {c : Nat}
     (hi : s.insts[i]? = some inst) (hk : inst.kind = .user h caps)
     (hl : h.shared = false → inst.loan = false) (hlen : cl.params.length = args.length)
-    (hnb : ∀ v ∈ args, ∀ o, v ≠ .box o) (hcont : cl.cont = some kn)
+    (hnb : (∀ v ∈ args, ∀ o, v ≠ .box o) ∧ ∀ v ∈ args, holdsBox v = false)
+    (hcont : cl.cont = some kn)
     (hq : Q (.eval cl.body ((kn, .cell (s.cells ++ newCells (cl.params.zip args)).length) ::
         (bindLoop (cl.params.zip args) s.cells.length (instEnv i h caps) []).1))
       { s with insts := upd s.insts i (enterInst (!h.shared)),
@@ -66,7 +67,7 @@ theorem wp_callClause_cont {Q : Mode → State → Prop} {i : Nat} {inst : Inst}
     refine wp_handlerEnv (inst := { inst with loan := true, entries := inst.entries + 1 }) hi' hk ?_
     rw [wp_bind]
     refine wp_bindParams _ _ _ hlen ?_
-    rw [wp_bind, noteParamOwners_eq hnb, wp_pure]
+    rw [wp_bind, noteParamOwners_eq hnb.1 hnb.2, wp_pure]
     rw [hcont]
     simp only [Option.isNone_some, Bool.false_eq_true, ↓reduceIte]
     rw [wp_bind]
@@ -86,7 +87,7 @@ theorem wp_callClause_cont {Q : Mode → State → Prop} {i : Nat} {inst : Inst}
     refine wp_handlerEnv (inst := { inst with entries := inst.entries + 1 }) hi' hk ?_
     rw [wp_bind]
     refine wp_bindParams _ _ _ hlen ?_
-    rw [wp_bind, noteParamOwners_eq hnb, wp_pure]
+    rw [wp_bind, noteParamOwners_eq hnb.1 hnb.2, wp_pure]
     rw [hcont]
     simp only [Option.isNone_some, Bool.false_eq_true, ↓reduceIte]
     rw [wp_bind]
@@ -739,10 +740,11 @@ theorem wp_suspend {s s0 : State} {i : Nat} {op : String} {inst : Inst} {h : Han
   unfold newCont
   rw [wp_modifyGet]
   dsimp only
-  have hnbox : ∀ v ∈ vs, ∀ o, v ≠ .box o := fun v hv o => by
-    obtain ⟨j, hj⟩ := List.mem_iff_getElem?.mp hv
-    obtain ⟨tj, -, hty⟩ := hvs j v hj
-    exact vty_ne_box hty o
+  have hnbox : (∀ v ∈ vs, ∀ o, v ≠ .box o) ∧ ∀ v ∈ vs, holdsBox v = false := by
+    constructor <;> intro v hv <;> obtain ⟨j, hj⟩ := List.mem_iff_getElem?.mp hv <;>
+      obtain ⟨tj, -, hty⟩ := hvs j v hj
+    · exact vty_ne_box hty
+    · exact holdsBox_of_vty hty
   refine wp_callClause_cont (inst := inst) hi hkind hl hplen hnbox hcont ?_
   have htk' : (pre ++ Frame.withBody i :: post).take (pre.length + 1) = F := by
     rw [List.take_append]; simp [F, List.take_of_length_le]

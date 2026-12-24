@@ -16,7 +16,9 @@ variable {p : Program} {C : Cert} {g : Ghost}
 
 theorem dropOK_objs {σ σ' : Store} {v : Value} (ho : σ'.objs = σ.objs) (h : DropOK p σ v) :
     DropOK p σ' v := by
-  cases v <;> simp only [DropOK] at h ⊢ <;> first | trivial | exact h | (rw [ho]; exact h)
+  refine ⟨?_, h.2⟩
+  replace h := h.1
+  cases v <;> simp only [DropOwnOK] at h ⊢ <;> first | trivial | exact h | (rw [ho]; exact h)
 
 theorem cellSafe_kill {cells : List Cell} {objs : List Obj} {insts : List Inst}
     {pairs : Ghost} {conts : List Cont} {writes : List Loc} {acts acts' : List Act}
@@ -90,8 +92,9 @@ theorem wp_endCells {s : State} {Q : Unit → State → Prop} (cs : List Nat) (h
       exact hQ
     | some v =>
       simp only
-      rw [wp_bind, droppedAt_eq fun o ho => by rw [ho] at hv; exact hdrop _ hv]
-      refine wp_dropped (g := g) p _ _ hp (hdrop v hv) ?_
+      rw [wp_bind, droppedAt_eq (fun o ho => by rw [ho] at hv; exact (hdrop _ hv).1)
+        (hdrop v hv).2]
+      refine wp_droppedOwn (g := g) p _ _ hp (hdrop v hv).1 ?_
       unfold naEndCell
       rw [wp_bind, wp_modify, wp_pure, naEndCell_eq]
       exact hQ
@@ -485,7 +488,8 @@ theorem wp_perform_root {s : State} {Q : Mode → State → Prop} {i : Nat} {ins
 
 theorem wp_thenDo_fn {s : State} {Q : Mode → State → Prop} (fd : FnDecl) (ids : List Nat)
     (vs : List Value) (env : Env) (hc : fd.caps.length = ids.length)
-    (hp : fd.params.length = vs.length) (hnb : ∀ v ∈ vs, ∀ o, v ≠ .box o)
+    (hp : fd.params.length = vs.length)
+    (hnb : (∀ v ∈ vs, ∀ o, v ≠ .box o) ∧ ∀ v ∈ vs, holdsBox v = false)
     (h : let cenv := (fd.caps.zip ids).foldl (fun e (q, c) => (q.name, Bind.cap c) :: e) []
       let r := bindLoop (fd.params.zip vs) s.cells.length cenv []
       WP (naEnter fd.name fd.params r.2) { s with cells := s.cells ++ newCells (fd.params.zip vs) }
@@ -496,7 +500,7 @@ theorem wp_thenDo_fn {s : State} {Q : Mode → State → Prop} (fd : FnDecl) (id
   simp only [hne, Bool.false_eq_true, ite_false]
   rw [wp_bind]
   refine wp_bindParams _ _ _ hp ?_
-  rw [wp_bind, noteParamOwners_eq hnb, wp_pure, wp_bind]
+  rw [wp_bind, noteParamOwners_eq hnb.1 hnb.2, wp_pure, wp_bind]
   exact wp_mono h fun _ s' hq => by rw [wp_bind]; exact wp_push _ (by rw [wp_pure]; exact hq)
 
 theorem wp_args {s : State} {Q : Mode → State → Prop} (es : List Expr) (env : Env) (t : Then)

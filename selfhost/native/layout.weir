@@ -18,6 +18,8 @@ pub struct Layout: forget copy {
     pub rep: Rep,
     // Whether it holds an arena by value, released where nothing receives it (R-Owner clause 10).
     pub owns: Bool,
+    // Whether it holds a pool by value.
+    pub pools: Bool = false,
 }
 
 // How a value says which variant it is.
@@ -82,10 +84,7 @@ pub fn int_bits(t: IntTy) -> (u32, Bool) {
 // What a refusal calls a construct whose values the slice does not lay out.
 fn beyond(b: Beyond) -> Str {
     match b {
-        Suspension => "a continuation or its table",
-        Task => "a task group",
-        Beyond::Pool => "a pool or its handles",
-        Beyond::Length => "an array whose length is computed",
+        Beyond::Lent => "a borrow of one of several pools",
     }
 }
 
@@ -119,10 +118,17 @@ impl Layouts {
                 owns: false,
             },
             Ty::Str | Ty::Borrow(_, _) | Ty::Boxed(_, _) | Ty::Ptr(_, _) => scalar(8, Rep::Ptr),
-            Ty::InRegion(_, _) | Ty::Fn(_, _) | Ty::Counted(_, _, _) => scalar(8, Rep::Ptr),
-            Ty::Dyn(_, _) => scalar(8, Rep::Ptr),
+            Ty::InRegion(_, _) | Ty::Counted(_, _, _) => scalar(8, Rep::Ptr),
+            // Its environment, with room for the function `weir build` stores beside that.
+            Ty::Fn(_, _) => Layout { size: 16, align: 8, rep: Rep::Ptr, owns: false },
+            Ty::Dyn(_, _) | Ty::Cont(_) => scalar(8, Rep::Ptr),
             Ty::Sig(_, _, _, _) | Ty::Needs(_, _, _) => Panic.panic("a signature is no value's"),
-            Ty::Mem(_) => Layout { size: 16, align: 8, rep: Rep::Memory, owns: false },
+            // A block and its size; the first and last of a queue; a slot and its generation.
+            Ty::Mem(_) | Ty::Queue(_) | Ty::Waker | Ty::Group => {
+                Layout { size: 16, align: 8, rep: Rep::Memory, owns: false }
+            },
+            // rt.c's `WeirSlots`.
+            Ty::Slots(_) => Layout { size: 24, align: 8, rep: Rep::Memory, owns: false },
             // rt.c's `WeirArena`.
             Ty::Arena | Ty::Tracked(_) => Layout {
                 size: 48,
@@ -139,8 +145,18 @@ impl Layouts {
                     align,
                     rep: Rep::Memory,
                     owns: e.owns,
+                    pools: e.pools,
                 }
             },
+            // rt.c's `WeirPool`.
+            Ty::Pool(_, _) => Layout {
+                size: 40,
+                align: 8,
+                rep: Rep::Memory,
+                owns: false,
+                pools: true,
+            },
+            Ty::Gen(_, _) => scalar(8, Rep::I64),
             Ty::Array(n, u) => {
                 let e = self.of(idx, ts, u, unit);
                 Layout { size: n * e.size, rep: Rep::Memory, ..e }
@@ -148,7 +164,9 @@ impl Layouts {
             Ty::Simd(n, u) => {
                 let e = self.of(idx, ts, u, unit);
                 let size = u64::from(n) * e.size;
-                Layout { size, align: size, rep: Rep::Lanes(n, lane_bits(e)), owns: false }
+                let w = lane_bits(e);
+                let rep = if e.rep is Rep::F32 | Rep::F64 { Reals(n, w) } else { Lanes(n, w) };
+                Layout { size, align: size, rep, owns: false }
             },
             Ty::Mask(n, u) => {
                 let e = self.of(idx, ts, u, unit);
@@ -159,6 +177,7 @@ impl Layouts {
             Ty::Slice(_) => refuse("a `Slice` that is not behind a borrow", unit),
             Ty::Param(_) => Panic.panic("a parameter no instance bound"),
             Ty::Beyond(b) => refuse(beyond(b), unit),
+            Ty::Sized(_, _, _) => Panic.panic("lengths are found before what they are of"),
         };
         self.known.insert(t, l);
         l
@@ -183,7 +202,7 @@ impl Layouts {
         let within: Buf<u64> = Buf::new();
         let (bytes, align) = (0u64, 1u64);
         let empty: Option<u32> = None;
-        let (pointer, owns) = (false, false);
+        let (pointer, owns, pools) = (false, false, false);
         for v in 0..n {
             let at = 0u64;
             let count = idx.fields_of(d, v).len();
@@ -195,7 +214,8 @@ impl Layouts {
                 at += l.size;
                 align = if align < l.align { l.align } else { align };
                 if count == 1 && never_null(ts, ft) { pointer = true };
-                if l.owns { owns = true }
+                if l.owns { owns = true };
+                if l.pools { pools = true }
             }
             if count == 0 && empty.is_none() { empty = Some(v) };
             bytes = if bytes < at { at } else { bytes }
@@ -226,7 +246,13 @@ impl Layouts {
         let natural = if align < tag_bytes { tag_bytes } else { align };
         let least = if payload + bytes == 0 { 1 } else { payload + bytes };
         let raised = if natural < decl.align { decl.align } else { natural };
-        Layout { size: up(up(least, natural), raised), align: raised, rep: Rep::Memory, owns }
+        Layout {
+            size: up(up(least, natural), raised),
+            align: raised,
+            rep: Rep::Memory,
+            owns,
+            pools,
+        }
     }
 
     // How a value of data type `t`, laid out before, holds its variant.

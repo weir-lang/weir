@@ -1,0 +1,271 @@
+// `comptime` loops and matches, and reflected literals (docs/core.md W-FieldLoop, R-Reflect).
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{FieldLoopExpr, LoopDomain, ReflectLitExpr, ReflectQuery, VariantMatch};
+use check::control::{bounded, joined, reached};
+use check::cx::{BinderId, Code, Cx, Domain};
+use check::decl::{CanonBound, Shape, Sort, TParam};
+use check::descend;
+use check::expr::{block_as, expr, line_of};
+use check::flow;
+use check::place;
+use check::report::{Report, Rule};
+use check::same::{alike};
+use check::types::{ERROR, NEVER, NO_TYS, ParamId, STR, Ty, TyId, UNIT, USIZE};
+use check::written::{written};
+use elab::name::{Name};
+use refuse::{Refuse};
+use table::{put, rows};
+
+// What a binder about to be bound ranges over (W-FieldLoop clause 1).
+enum Range: forget copy {
+    // The variants of this type.
+    Variants(TyId),
+    // The fields of this one.
+    Fields(TyId),
+    // The payload fields of this binder's variant, of this type.
+    Payload(BinderId, TyId),
+}
+
+impl Range {
+    fn of(self) -> TyId {
+        match self {
+            Variants(t) | Fields(t) => t,
+            Payload(_, t) => t,
+        }
+    }
+}
+
+// `None` for a domain nothing may range over, which is reported.
+fn range(cx: &mut Cx, d: &LoopDomain) -> Option<Range> with Alloc, Panic, Report {
+    match d {
+        LoopDomain::Variants(t) => {
+            let t = written(cx, t);
+            if is_reflected(cx, t, false) { Some(Range::Variants(t)) } else { None }
+        },
+        LoopDomain::Fields(t) => {
+            let t = written(cx, t);
+            if is_reflected(cx, t, true) { Some(Range::Fields(t)) } else { None }
+        },
+        LoopDomain::VariantFields(v) => {
+            let (b, t) = variant(cx, v)?;
+            Some(Range::Payload(b, t))
+        },
+    }
+}
+
+// The variant binder named `v` and the type whose variants it ranges over; reported where `v` is
+// none (W-FieldLoop clause 1).
+fn variant(cx: &mut Cx, v: &String) -> Option<(BinderId, TyId)> with Alloc, Panic, Report {
+    let v = cx.names.of(v.as_bytes());
+    if let Some((b, Domain::Variants(t))) = cx.binder(v) { return Some((b, t)) };
+    cx.wrong(Rule::FieldLoop);
+    None
+}
+
+// Whether code may read the variants of `t`, or with `whole` the fields; reported where it may not.
+fn is_reflected(cx: &Cx, t: TyId, whole: Bool) -> Bool with Alloc, Panic, Report {
+    if t == ERROR { return false };
+    let Some(rule) = hidden(cx, t, whole) else { return true };
+    cx.wrong(rule);
+    false
+}
+
+// What keeps `t` from being read so: no bound promises it, or it hides an obligation that code over
+// abstract fields cannot meet (R-Reflect clauses 1 and 2).
+fn hidden(cx: &Cx, t: TyId, whole: Bool) -> Option<Rule> with Alloc, Panic {
+    match cx.ty(t) {
+        Ty::Param(p) => {
+            if let Some(r) = cx.prog.tparam(p).reflect {
+                if !whole || r.structs_only { return None }
+            }
+        },
+        Ty::Named(d, _, _) => {
+            let row = cx.prog.data(d);
+            if !whole || row.shape is Shape::Struct(_) {
+                if row.invariant.len != 0 { return Some(Rule::Reflect) };
+                let held: Buf<TyId> = Buf::new();
+                cx.prog.held(&cx.types, d, &mut held);
+                for &t in &held {
+                    if cx.ty(t) is Ty::Ptr(_, _) | Ty::Owner(_, _, _) { return Some(Rule::Reflect) }
+                };
+                return None
+            }
+        },
+        _ => (),
+    };
+    Some(Rule::FieldLoop)
+}
+
+// Brings binder `n` over `r` into scope. Whether it may: a field's type that hides another of its
+// name, for which a type written outside the body would be taken, is reported (W-Name clause 5).
+fn binds(cx: &mut Cx, n: &String, r: Range) -> Bool with Alloc, Panic, Report {
+    let n = cx.names.of(n.as_bytes());
+    if !(r is Range::Variants(_)) && cx.tparam(n).is_some() {
+        cx.wrong(Rule::Name);
+        return false
+    };
+    let d = match r {
+        Range::Variants(t) => Domain::Variants(t),
+        Range::Fields(t) => Domain::Fields(t, field_type(cx, n, t)),
+        Range::Payload(b, t) => Domain::Payload(b, field_type(cx, n, t)),
+    };
+    cx.binders.push((n, d));
+    true
+}
+
+// The type of the field that binder `n` over `of` stands for: a parameter of its own, of `of`'s
+// kind, with the traits and the drop row its owner's bound has (W-FieldLoop clause 2).
+fn field_type(cx: &mut Cx, n: Name, of: TyId) -> ParamId with Alloc, Panic {
+    let destr = cx.destr(of);
+    let owner = if let Ty::Param(p) = cx.ty(of) { Some(cx.prog.tparam(p)) } else { None };
+    let canon: Buf<CanonBound> = Buf::new();
+    if let Some(r) = owner.and_then(|p| p.reflect) {
+        for &effect in rows(&cx.prog.effect_ids, r.traits) {
+            canon.push(CanonBound { effect, args: NO_TYS })
+        }
+    };
+    let canon = put(&mut cx.prog.canon_bounds, &canon);
+    let row = TParam {
+        name: n,
+        sort: Sort::Type,
+        destr: Some(destr),
+        copy: false,
+        portable: false,
+        fix: false,
+        owned: false,
+        drops: owner.and_then(|p| p.drops),
+        reflect: None,
+        canon,
+        default: None,
+        line: cx.at,
+    };
+    let at = put(&mut cx.prog.tparams, &[row]);
+    cx.tparams(at);
+    ParamId(at.at)
+}
+
+// `comptime for b in … { … }`.
+pub fn field_loop(cx: &mut Cx, l: &FieldLoopExpr) -> TyId with Alloc, Panic, Report, Refuse {
+    let Some(r) = range(cx, &l.domain) else { return ERROR };
+    let open = cx.open();
+    if binds(cx, &l.var, r) { bounded(cx, &None, None, &l.body) };
+    cx.close(open);
+    UNIT
+}
+
+// `b.name`, `b.index`, `type_name<T>()`.
+pub fn query(cx: &mut Cx, q: &ReflectQuery) -> TyId with Alloc, Panic, Report {
+    // Only a name in scope as a binder is read as a query (parse_expr.weir).
+    match q {
+        ReflectQuery::Name(_) => STR,
+        ReflectQuery::Index(_) => USIZE,
+        ReflectQuery::TypeName(t) => {
+            written(cx, t);
+            STR
+        },
+    }
+}
+
+// `match &x { [v](p) => …, _ => … }`.
+pub fn view(cx: &mut Cx, m: &VariantMatch, want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
+    let at = replace(&mut cx.at, if m.line == 0 { cx.at } else { m.line });
+    let v = variant(cx, &m.variant);
+    cx.at = at;
+    let of = lent(cx, m);
+    if let Some((_, t)) = v {
+        if !cx.types.has_error(of) && of != NEVER && !alike(&mut cx.types, of, t) {
+            wrong(Rule::FieldLoop, line_of(cx, &m.scrutinee))
+        }
+    };
+    let start = flow::fork(cx);
+    let t = viewed(cx, m, of, want);
+    let end = flow::swap(cx, start);
+    let u = if let Some(e) = &m.otherwise { expr(cx, e, want) } else { UNIT };
+    flow::joins(cx, end);
+    joined(cx, t, u, cx.at)
+}
+
+// `comptime match &x { [v](p) => … }`.
+pub fn whole(cx: &mut Cx, m: &VariantMatch, want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
+    let of = lent(cx, m);
+    if !is_reflected(cx, of, false) { return ERROR };
+    let open = cx.open();
+    binds(cx, &m.variant, Range::Variants(of));
+    let t = viewed(cx, m, of, want);
+    cx.close(open);
+    t
+}
+
+fn lent(cx: &mut Cx, m: &VariantMatch) -> TyId with Alloc, Panic, Report, Refuse {
+    let of = place::lent(cx, m.mutability, &m.scrutinee);
+    if of == NEVER { cx.here.dead = true };
+    of
+}
+
+// The type of `m`'s first arm, its binder a borrow of the scrutinee, a value of type `of`.
+fn viewed(cx: &mut Cx, m: &VariantMatch, of: TyId, want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
+    let open = cx.open();
+    if let Some(p) = &m.binder {
+        let p = cx.names.of(p.as_bytes());
+        let t = cx.types.borrow(m.mutability, of);
+        let part = if m.mutability is Mutability::Shared {
+            descend::place(cx, &m.scrutinee)
+        } else {
+            None
+        };
+        let l = cx.local(p, t, Code::None);
+        descend::view(cx, l, part);
+        let v = cx.names.of(m.variant.as_bytes());
+        if let Some((v, _)) = cx.binder(v) { cx.views.push((l, v)) }
+    };
+    let t = expr(cx, &m.then, want);
+    cx.close(open);
+    reached(cx, t)
+}
+
+// `T { [f]: e }`, `[v] { [f]: e }`.
+pub fn build(cx: &mut Cx, l: &ReflectLitExpr) -> TyId with Alloc, Panic, Report, Refuse {
+    let Some(r) = range(cx, &l.domain) else { return ERROR };
+    let start = flow::fork(cx);
+    let outside = cx.scope();
+    let open = cx.open();
+    if binds(cx, &l.field, r) {
+        let f = cx.names.of(l.field.as_bytes());
+        if let Some(p) = cx.tparam(f) {
+            let want = cx.types.of(Ty::Param(p));
+            block_as(cx, &l.value, want);
+        }
+    };
+    cx.close(open);
+    if let Some(head) = &mut start { flow::again(cx, head, outside, cx.at) };
+    // It may have no field.
+    flow::joins(cx, start);
+    r.of()
+}
+
+// `[v] {}`: only a type whose declaration gives no variant a payload has one (W-FieldLoop clause 5).
+pub fn fieldless(cx: &mut Cx, name: &String) -> TyId with Alloc, Panic, Report {
+    let Some((_, t)) = variant(cx, name) else { return ERROR };
+    if let Ty::Named(d, _, _) = cx.ty(t) {
+        let held: Buf<TyId> = Buf::new();
+        cx.prog.held(&cx.types, d, &mut held);
+        if held.is_empty() { return t }
+    };
+    cx.wrong(Rule::FieldLoop)
+}

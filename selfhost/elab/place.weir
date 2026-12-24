@@ -7,6 +7,7 @@ use ast::{Mutability};
 use builtin::{Generational, Op};
 use elab::cap::{panic_cap};
 use elab::constant;
+use elab::call::{weaken};
 use elab::core::{Call, Callee, Cap, Node, NodeId};
 use elab::cx::{Cx};
 use elab::hir;
@@ -376,6 +377,7 @@ pub fn assign(cx: &mut Cx, o: Option<hir::BinOp>, p: ExprId, v: ExprId) -> NodeI
         let value = expr(cx, v, None);
         let value = cx.temporary(value);
         let to = place(cx, p, Use::Assign, None);
+        let value = weaken(cx, cx.ty(to), Span::none(), value);
         return store(cx, to, value)
     };
     let to = if let Expr::Unary(hir::UnOp::Deref, g) = cx.hir.get(p) {
@@ -385,7 +387,12 @@ pub fn assign(cx: &mut Cx, o: Option<hir::BinOp>, p: ExprId, v: ExprId) -> NodeI
         if let Ty::Gen(_, t) = cx.form(n) {
             let value = expr(cx, v, Some(t));
             cx.unify(t, cx.ty(value));
-            return trapping(cx, Op::Gen(Generational::Set), &[n, value], t)
+            // The value replaced is discarded as a statement's is.
+            let old = trapping(cx, Op::Gen(Generational::Set), &[n, value], t);
+            let old = cx.hir.expr(Expr::Lowered(old.0), 0);
+            let stmts = put(&mut cx.hir.stmts, &[hir::Stmt::Expr(old)]);
+            let whole = cx.hir.expr(Expr::Block(hir::Block { stmts, tail: None }), 0);
+            return expr(cx, whole, None)
         };
         let n = cx.hoist(n);
         let n = one_deref(cx, n);
@@ -395,6 +402,7 @@ pub fn assign(cx: &mut Cx, o: Option<hir::BinOp>, p: ExprId, v: ExprId) -> NodeI
         place(cx, p, Use::Assign, None)
     };
     let value = expr(cx, v, Some(cx.ty(to)));
+    let value = weaken(cx, cx.ty(to), Span::none(), value);
     store(cx, to, value)
 }
 

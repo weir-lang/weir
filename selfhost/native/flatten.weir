@@ -8,22 +8,25 @@
 // A name costs one hash wherever it stands. An item is a row by its number, and a binder in scope
 // is `seen`'s row `scope` gives for it, which remembers the one it shadows.
 use std::buf::{Buf};
-use std::map::{HashMap};
 use std::cmp::{Order};
-use ast::{Program, Item as Tree, FnDecl, StructDecl, EnumDecl, EffectDecl, HandlerDecl, CanonDecl};
+use ast::{BoundDecl, Program, Item as Tree, FnDecl, StructDecl, EnumDecl, EffectDecl, HandlerDecl, CanonDecl};
 use ast::{ConstDecl, DropDecl, TypeParam, ParamSort, CapParam as TreeCap, CapArg};
 use ast::{Call as TreeCall, Closure as TreeClosure, MatchArm, MatchMode, VariantMatch, LoopDomain};
 use ast::{Mutability, Len, BinOp, Param, Lane, NewExpr, NewInit, FieldInit, Guard, ReflectQuery};
-use ast::{PerformExpr, WithExpr, ForExpr, ExternDecl, DynExpr};
-use table::{List, Span, put, put_from, rows};
-use native::types::{TyId, Ty, Stored, Types, DataId, Region, Access, Beyond, Env};
+use ast::{PerformExpr, WithExpr, ForExpr, ExternDecl, DynExpr, ParExpr, Kind, Held, OriginPath};
+use table::{List, Span, put, put_from, rows, end, since};
+use native::types::{TyId, Ty, Stored, Types, DataId, Region, Access, Beyond, Env, NEVER, UNIT};
 use native::index::{Index, Name, FnId, EffectId, HandlerId, ConstId, ExprId, VarId, CapVar, LoopId};
+use native::index::{Foreign, ForeignId};
+use native::types::{Elements, LANES};
+use native::cpu::{proved};
 use native::index::{Item, Generics, Root, EffectAt, CapParam, Block, Stmt, Body, Fn, Field};
 use native::index::{Variant, Sort, Data, Effect, OpDecl, Handler, Clause, Canon, Const, Glue};
 use native::index::{Expr, Call, Callee, CapUse, Init, Make, If, Match, Arm, Scrutinee, Perform};
 use native::index::{With, Installed, For, Closure, Binder, Domain, FieldLoop, View, Build};
-use native::index::{Cmp, Wrapping, Need};
-use builtin::{Op, Raw};
+use native::index::{Cmp, Wrapping, Need, Par, Ran, Moved, Then};
+use native::resumed::{Resumed, judge};
+use builtin::{Generational, Op, Raw};
 
 // What a name in scope is. A value, a capability and a type parameter never share one.
 enum Bound: forget copy {
@@ -77,8 +80,6 @@ struct Work {
 struct Flat {
     idx: Index,
     types: Types,
-    // The `const`s a length may name (`length_of`).
-    lengths: HashMap<Name, u64>,
     seen: Buf<Seen>,
     // Each name's innermost row of `seen`, plus one.
     scope: Buf<u32>,
@@ -89,8 +90,15 @@ struct Flat {
     work: Work,
     // The fields `self` has in a handler's code.
     state: Option<Span<Field>>,
+    // Whether the items are the prelude's, and what the clause's `return`s answer.
+    in_prelude: Bool,
+    answers: Buf<ExprId>,
     // The region `_` names: the unit's, but in the types an arena stores its own.
     ambient: Region,
+    // How many region parameters are in scope, and those the parameters that are or borrow a pool
+    // name.
+    regions: u32,
+    owners: Buf<(VarId, Region)>,
     // How many type parameters, and `comptime` binders, are in scope.
     params: u32,
     binders: u32,
@@ -99,8 +107,6 @@ struct Flat {
     caps: u32,
     loops: u32,
 }
-
-const LANES: Str = "a vector has at most 64 lanes";
 
 fn count(n: usize) -> u32 with Panic {
     u32::try_from(n).expect("a table's rows fit 32 bits")
@@ -124,7 +130,6 @@ pub fn flatten(prelude: &Program, prog: &Program) -> (Index, Types) with Alloc, 
     let f = Flat {
         idx: Index::new(),
         types: Types::new(),
-        lengths: HashMap::new(),
         seen: Buf::new(),
         scope: Buf::new(),
         caps_in: Buf::new(),
@@ -139,7 +144,11 @@ pub fn flatten(prelude: &Program, prog: &Program) -> (Index, Types) with Alloc, 
             arms: Buf::new(),
         },
         state: None,
+        in_prelude: true,
+        answers: Buf::new(),
         ambient: Region::Ambient,
+        regions: 0,
+        owners: Buf::new(),
         params: 0,
         binders: 0,
         vars: 0,
@@ -147,15 +156,15 @@ pub fn flatten(prelude: &Program, prog: &Program) -> (Index, Types) with Alloc, 
         loops: 0,
     };
     builtin::each(|o| f.idx.define(o.name().as_bytes(), Item::Op(o)));
-    let at = Next { fns: 0, datas: 0, effects: 0, handlers: 0, consts: 0 };
+    let at = Next { fns: 0, datas: 0, effects: 0, handlers: 0, consts: 0, foreigns: 0 };
     f.declare(prelude, &mut at);
     f.declare(prog, &mut at);
-    f.measure(prog);
     f.effects_of_items(prelude);
     f.effects_of_items(prog);
     f.types_of_items(prelude);
     f.types_of_items(prog);
     f.code_of_items(prelude);
+    f.in_prelude = false;
     f.code_of_items(prog);
     let Flat { idx, types, .. } = f;
     (idx, types)
@@ -168,6 +177,7 @@ struct Next: forget copy {
     effects: u32,
     handlers: u32,
     consts: u32,
+    foreigns: u32,
 }
 
 fn root(n: &[u8]) -> Option<Root> {
@@ -196,38 +206,28 @@ fn root(n: &[u8]) -> Option<Root> {
     }
 }
 
-// The length `e` is: a literal, a `const` whose length `known` has, or wrapping arithmetic on
-// lengths.
-fn length_of(idx: &Index, known: &HashMap<Name, u64>, e: &ast::Expr) -> Option<u64> {
-    match e {
-        ast::Expr::Int(n) => u64::try_from(*n),
-        ast::Expr::IntLit(n, _) => Some(*n),
-        ast::Expr::Var(n) | ast::Expr::Const(n) => {
-            let n = idx.known(n.as_bytes())?;
-            known.get(&n).copied()
-        },
-        ast::Expr::Binary(o, a, b) => {
-            let a = length_of(idx, known, a)?;
-            let b = length_of(idx, known, b)?;
-            match o {
-                WrapAdd => Some(a +% b),
-                WrapSub => Some(a -% b),
-                WrapMul => Some(a *% b),
-                _ => None,
-            }
-        },
-        ast::Expr::Block(b) => {
-            if !b.stmts.is_empty() { return None };
-            length_of(idx, known, &**b.tail.as_ref()?)
-        },
+// The brand of the pool that a value of type `t` is or borrows, `None` where it is written with
+// none.
+fn pool_brand(t: &ast::Ty) -> Option<Option<&{t} [u8]>> {
+    match t {
+        ast::Ty::Borrow(_, u, _) => pool_brand(u),
+        ast::Ty::Owner(ast::RegionClass::Pool, None, _) => Some(None),
+        ast::Ty::Owner(ast::RegionClass::Pool, Some(r), _) => Some(Some(r.as_bytes())),
         _ => None,
     }
 }
 
-// Whether `d` is C's, which its `link` names; any other runs its body as a function does, since
-// no unwind crosses it that its type does not say (R-FFI-Unwind).
-fn is_linked(d: &ExternDecl) -> Bool {
-    d.link.is_some() || d.body.is_none()
+// Whether the origin `o` is parameter `p` or a part of it.
+fn starts_at(o: &OriginPath, p: &std::string::String) -> Bool {
+    if let Some(n) = o.path.iter().next() { n.as_bytes() == p.as_bytes() } else { false }
+}
+
+// The origins a borrow's type writes.
+fn origins(t: &ast::Ty) -> Option<&{t} Buf<OriginPath>> {
+    match t {
+        ast::Ty::Borrow(_, _, Some(os)) => Some(os),
+        _ => None,
+    }
 }
 
 // Items.
@@ -263,8 +263,11 @@ impl Flat {
                     at.consts += 1
                 },
                 Tree::Extern(d) => {
-                    if is_linked(d) {
-                        self.idx.define(d.name.as_bytes(), Item::Extern)
+                    // One of a body alone runs it as a function does, since no unwind crosses it
+                    // that its type does not say (R-FFI-Unwind).
+                    if d.link.is_some() {
+                        self.idx.define(d.name.as_bytes(), Item::Extern(ForeignId(at.foreigns)));
+                        at.foreigns += 1
                     } else {
                         self.idx.define(d.name.as_bytes(), Item::Fn(FnId(at.fns)));
                         at.fns += 1
@@ -272,24 +275,6 @@ impl Flat {
                 },
                 Tree::Limit(d) => self.idx.define(d.name.as_bytes(), Item::Limit),
                 Tree::Canon(_) => (),
-            }
-        }
-    }
-
-    // Finds what lengths `p`'s `const`s are, each from those it names, in whatever order.
-    fn measure(&mut self, p: &Program) with Alloc, Panic {
-        let more = true;
-        while more {
-            more = false;
-            for i in &p.items {
-                let Tree::Const(d) = i else { continue };
-                let n = self.idx.name(d.name.as_bytes());
-                if !d.body.stmts.is_empty() || self.lengths.get(&n).is_some() { continue };
-                let Some(e) = &d.body.tail else { continue };
-                if let Some(k) = length_of(&self.idx, &self.lengths, e) {
-                    self.lengths.insert(n, k);
-                    more = true
-                }
             }
         }
     }
@@ -323,7 +308,7 @@ impl Flat {
             self.start();
             match i {
                 Tree::Fn(d) => self.function(d),
-                Tree::Extern(d) => self.simulated(d),
+                Tree::Extern(d) => self.external(d),
                 Tree::Handler(d) => self.handler(d),
                 Tree::Canon(d) => self.canon(d),
                 Tree::Const(d) => self.constant(d),
@@ -334,14 +319,16 @@ impl Flat {
     }
 
     // Leaves the last item: nothing is in scope.
-    fn start(&mut self) with Panic {
+    fn start(&mut self) with Panic, Free {
         self.close(0);
         self.state = None;
         self.params = 0;
+        self.regions = 0;
         self.renumber()
     }
 
-    fn renumber(&mut self) {
+    fn renumber(&mut self) with Free {
+        self.owners.clear();
         self.vars = 0;
         self.caps = 0;
         self.loops = 0
@@ -363,6 +350,7 @@ impl Flat {
             }
         };
         self.params = g.types;
+        self.regions = g.regions;
         g
     }
 
@@ -397,6 +385,7 @@ impl Flat {
             // `glue` writes it, once every effect has its row.
             drop: None,
             consumer,
+            copy: d.copy,
         })
     }
 
@@ -439,6 +428,7 @@ impl Flat {
             align: d.align ?? 1,
             drop: None,
             consumer: None,
+            copy: d.copy,
         })
     }
 
@@ -478,7 +468,11 @@ impl Flat {
         for o in &d.ops {
             let params = self.param_types(&o.params);
             let ret = self.ty(&o.ret);
-            ops.push(OpDecl { name: self.idx.name(o.name.as_bytes()), kind: o.kind, params, ret });
+            let held = end(&self.idx.helds);
+            for p in &o.params { self.idx.helds.push(!(p.held is Held::No)) };
+            let held = since(&self.idx.helds, held);
+            let name = self.idx.name(o.name.as_bytes());
+            ops.push(OpDecl { name, kind: o.kind, params, held, ret });
             let Some(ns) = &o.row else { continue };
             for n in ns {
                 let Some(Item::Effect(e)) = self.idx.item(n.as_bytes()) else { continue };
@@ -509,6 +503,70 @@ impl Flat {
             self.work.tys.push(t)
         };
         put_from(&mut self.idx.tys, &mut self.work.tys, mark)
+    }
+
+    // `bind_params` of a function or a closure, each unbranded pool's region one more region
+    // parameter of it, which the types of all its parameters may name (R-Home clause 6). A
+    // closure's `_` is the unit's it is written in, so a pool branded with it has its own too.
+    fn bind_owners(&mut self, ps: &Buf<Param>, closure: Bool) -> Span<TyId> with Alloc, Panic {
+        let own: Buf<Option<Region>> = Buf::new();
+        for p in ps {
+            let r = match pool_brand(&p.ty) {
+                Some(Some(b)) if !closure || b != b"_" => Some(self.region(b)),
+                Some(_) => {
+                    let r = Region::Param(self.regions);
+                    self.regions += 1;
+                    self.bind(p.name.as_bytes(), Bound::Region(r));
+                    Some(r)
+                },
+                None => None,
+            };
+            own.push(r)
+        };
+        let mark = self.work.tys.len();
+        for p in ps, &own in &own {
+            let t = self.pool_ty(&p.ty, own ?? Region::Elsewhere);
+            self.work.tys.push(t);
+            let v = self.bind_var(p.name.as_bytes());
+            if let Some(r) = own { self.owners.push((v, r)) }
+        };
+        put_from(&mut self.idx.tys, &mut self.work.tys, mark)
+    }
+
+    // The type `t`, where the pool it is or borrows is in region `r`.
+    fn pool_ty(&mut self, t: &ast::Ty, r: Region) -> TyId with Alloc, Panic {
+        match t {
+            ast::Ty::Borrow(m, u, _) if pool_brand(u).is_some() => {
+                let u = self.pool_ty(u, r);
+                self.types.of(Ty::Borrow(access(*m), u))
+            },
+            ast::Ty::Owner(ast::RegionClass::Pool, _, ts) => {
+                self.idx.pooled = true;
+                let ts = self.tys(ts);
+                self.types.of(Ty::Pool(r, Stored::Written(ts)))
+            },
+            _ => self.ty(t),
+        }
+    }
+
+    // The result type `t` of a function or a closure of parameters `ps`. A pool it borrows is one
+    // of theirs: its origin's, or the only one there is.
+    fn answer(&mut self, t: &ast::Ty, ps: &Buf<Param>) -> TyId with Alloc, Panic {
+        let ast::Ty::Borrow(m, _, _) = t else { return self.ty(t) };
+        if !(pool_brand(t) is Some(None)) { return self.ty(t) };
+        let known: Option<Region> = None;
+        let several = false;
+        for p in ps {
+            if pool_brand(&p.ty).is_none() { continue };
+            if let Some(os) = origins(t) {
+                if !os.iter().any(|o| starts_at(o, &p.name)) { continue }
+            };
+            several = known.is_some();
+            known = Some(self.region(p.name.as_bytes()))
+        };
+        if let (Some(r), false) = (known, several) { return self.pool_ty(t, r) };
+        let lent = self.types.of(Ty::Beyond(Beyond::Lent));
+        self.types.of(Ty::Borrow(access(*m), lent))
     }
 
     // Binds parameters `ps` to the next locals: their types.
@@ -554,10 +612,21 @@ impl Flat {
                 Some(r) => self.region(r.as_bytes()),
                 None => Region::Ambient,
             };
-            out.push(CapParam { effect, region });
+            let suspends = self.suspends(effect.effect, &c.bound);
+            out.push(CapParam { effect, region, suspends });
             self.bind_cap(c.name.as_bytes());
         };
         put(&mut self.idx.cap_params, &out)
+    }
+
+    // Whether an op of effect `e` may suspend within bound `b`.
+    fn suspends(&self, e: EffectId, b: &BoundDecl) -> Bool with Panic {
+        for o in rows(&self.idx.op_decls, self.idx.effect(e).ops) {
+            let kind = o.kind;
+            for k in &b.kinds { if self.idx.text(o.name) == k.op.as_bytes() { kind = k.kind } };
+            if kind is Kind::Linear | Kind::Once { return true }
+        };
+        false
     }
 
     fn body(&mut self, b: &ast::Block) -> Body with Alloc, Panic {
@@ -565,30 +634,50 @@ impl Flat {
         Body { block, vars: self.vars, caps: self.caps, loops: self.loops }
     }
 
-    fn function(&mut self, d: &FnDecl) with Alloc, Panic {
-        let generics = self.generics(&d.tparams);
-        let caps = self.cap_params(&d.caps);
-        let params = self.bind_params(&d.params);
-        let ret = self.ty(&d.ret);
-        let body = self.body(&d.body);
-        let name = self.idx.name(d.name.as_bytes());
-        self.idx.fns.push(Fn { name, inline: d.inline, generics, caps, params, ret, body })
+    // What is written from here on, until `ran`.
+    fn from_here(&self) -> Ran with Panic {
+        let i = &self.idx;
+        Ran { calls: end(&i.calls), withs: end(&i.withs) }
     }
 
-    fn simulated(&mut self, d: &ExternDecl) with Alloc, Panic {
-        if is_linked(d) { return };
-        let Some(b) = &d.body else { return };
+    fn ran(&self, from: Ran) -> Ran with Panic {
+        let i = &self.idx;
+        Ran { calls: since(&i.calls, from.calls), withs: since(&i.withs, from.withs) }
+    }
+
+    fn function(&mut self, d: &FnDecl) with Alloc, Panic {
+        let from = self.from_here();
+        let generics = self.generics(&d.tparams);
+        let caps = self.cap_params(&d.caps);
+        let params = self.bind_owners(&d.params, false);
+        generics.regions = self.regions;
+        let ret = self.answer(&d.ret, &d.params);
+        let body = self.body(&d.body);
+        let name = self.idx.name(d.name.as_bytes());
+        let ran = self.ran(from);
+        self.idx.fns.push(Fn { name, inline: d.inline, generics, caps, params, ret, body, ran })
+    }
+
+    fn external(&mut self, d: &ExternDecl) with Alloc, Panic {
+        let from = self.from_here();
         let params = self.bind_params(&d.params);
         let ret = self.ty(&d.ret);
+        if let Some(s) = &d.link {
+            let symbol = self.idx.name(s);
+            return self.idx.foreigns.push(Foreign { symbol, params, ret })
+        };
+        let Some(b) = &d.body else { Panic.panic("an `extern` has a body or a `link`") };
         let body = self.body(b);
         let name = self.idx.name(d.name.as_bytes());
         let generics = Generics { types: 0, regions: 0 };
         let caps = Span::none();
-        self.idx.fns.push(Fn { name, inline: None, generics, caps, params, ret, body })
+        let ran = self.ran(from);
+        self.idx.fns.push(Fn { name, inline: None, generics, caps, params, ret, body, ran })
     }
 
     // A clause and `finally` each number their own binders after the handler's capabilities.
     fn handler(&mut self, d: &HandlerDecl) with Alloc, Panic {
+        let from = self.from_here();
         let generics = self.generics(&d.tparams);
         let caps = self.cap_params(&d.caps);
         let effect = self.effect_at(d.effect.as_bytes(), &d.effect_args);
@@ -603,6 +692,7 @@ impl Flat {
         self.state = Some(fields);
         let outside = self.seen.len();
         let clauses: Buf<Clause> = Buf::new();
+        let resumed: Buf<Resumed> = Buf::new();
         for i in 0..usize::from(self.idx.effect(effect.effect).ops.len) {
             let op = rows(&self.idx.op_decls, self.idx.effect(effect.effect).ops)[i].name;
             for c in &d.clauses {
@@ -610,14 +700,46 @@ impl Flat {
                 self.renumber();
                 self.caps = caps.len;
                 let params = self.bind_params(&c.params);
-                if let Some(k) = &c.cont {
-                    self.bind_var(k.as_bytes());
+                let cont = match &c.cont {
+                    Some(k) => Some(self.bind_var(k.as_bytes())),
+                    None => None,
                 };
+                let from = self.idx.exprs.len();
+                self.answers.clear();
                 let body = self.body(&c.body);
                 self.close(outside);
-                clauses.push(Clause { kind: c.kind, inline: c.inline, params, body });
+                resumed.push(judge(&mut self.idx, body.block, cont, &self.answers, from));
+                let takes = c.kind is Kind::Linear | Kind::Once;
+                clauses.push(Clause { kind: c.kind, takes, inline: c.inline, params, body });
                 break
             }
+        };
+        let tables = false;
+        for f in rows(&self.idx.fields, fields) {
+            if self.types.get(f.ty) is Ty::Slots(_) { tables = true }
+        };
+        let frames: Option<CapVar> = None;
+        for p in rows(&self.idx.cap_params, caps), i in 0u32.. {
+            if frames.is_none() && self.idx.effect(p.effect.effect).root == Some(Root::Alloc) {
+                frames = Some(CapVar(i))
+            }
+        };
+        let nests = resumed.iter().any(|r| r.nests);
+        let executor = self.in_prelude && clauses.iter().any(|c| c.kind is Kind::Once);
+        let drives = tables;
+        for i in 0..clauses.len() {
+            if !(clauses[i].kind is Kind::Linear | Kind::Once) { continue };
+            if tables || executor || (nests && frames.is_some()) || !resumed[i].in_place {
+                drives = true;
+                continue
+            };
+            // Its `resume k(v)`s are what it answers.
+            for k in resumed[i].from..resumed[i].to {
+                if let Expr::Resume(_, v, _) = self.idx.exprs[k] {
+                    self.idx.exprs[k] = self.idx.expr(v)
+                }
+            };
+            clauses[i].kind = Kind::Tail
         };
         let clauses = put(&mut self.idx.clauses, &clauses);
         let finally = match &d.finally {
@@ -635,6 +757,7 @@ impl Flat {
             None => None,
         };
         let name = self.idx.name(d.name.as_bytes());
+        let ran = self.ran(from);
         self.idx.handlers.push(Handler {
             name,
             generics,
@@ -644,6 +767,12 @@ impl Flat {
             serves,
             clauses,
             finally,
+            drives,
+            executor,
+            frames,
+            ran,
+            linked: d.foreign is Some(ast::Foreign::Link),
+            proves: if self.in_prelude { proved(d.name.as_bytes()) } else { None },
         })
     }
 
@@ -816,8 +945,10 @@ impl Flat {
             b"foreign" => Region::Elsewhere,
             _ => match self.lookup(r) {
                 Some(Bound::Region(r)) => r,
-                // A local's name is its arena's, the only owner of the slice.
-                Some(Bound::Var(_)) => Region::Arena,
+                Some(Bound::Var(v)) => {
+                    for &(w, r) in &self.owners { if w == v { return r } };
+                    Region::Local(v.0)
+                },
                 Some(Bound::Cap(c)) => Region::Cap(c.0),
                 _ => Region::Elsewhere,
             },
@@ -842,12 +973,21 @@ impl Flat {
         }
     }
 
-    fn length(&mut self, n: &Len) -> Option<u64> with Alloc, Panic {
+    // `n` elements of type `u`, held as `k` says: how many a `const` is, is found once the program
+    // is flat (`native::length`).
+    fn elements(&mut self, k: Elements, n: &Len, u: TyId) -> Ty with Panic, Alloc {
         match n {
-            Len::Lit(n) => Some(*n),
+            Len::Lit(n) => match k {
+                Elements::Array => Ty::Array(*n, u),
+                Elements::Simd => Ty::Simd(u32::try_from(*n).expect(LANES), u),
+                Elements::Mask => Ty::Mask(u32::try_from(*n).expect(LANES), u),
+            },
             Len::Const(c) => {
-                let c = self.idx.name(c.as_bytes());
-                self.lengths.get(&c).copied()
+                let Some(Item::Const(c)) = self.idx.item(c.as_bytes()) else {
+                    Panic.panic("a length names a `const`")
+                };
+                self.idx.lengths.push(c);
+                Ty::Sized(k, c.0, u)
             },
         }
     }
@@ -889,24 +1029,15 @@ impl Flat {
             ast::Ty::Fd => Ty::Fd,
             ast::Ty::Array(n, u) => {
                 let u = self.ty(u);
-                match self.length(n) {
-                    Some(n) => Ty::Array(n, u),
-                    None => Ty::Beyond(Beyond::Length),
-                }
+                self.elements(Elements::Array, n, u)
             },
             ast::Ty::Simd(n, l) => {
                 let u = self.lane(*l);
-                match self.length(n) {
-                    Some(n) => Ty::Simd(u32::try_from(n).expect(LANES), u),
-                    None => Ty::Beyond(Beyond::Length),
-                }
+                self.elements(Elements::Simd, n, u)
             },
             ast::Ty::Mask(n, l) => {
                 let u = self.lane(*l);
-                match self.length(n) {
-                    Some(n) => Ty::Mask(u32::try_from(n).expect(LANES), u),
-                    None => Ty::Beyond(Beyond::Length),
-                }
+                self.elements(Elements::Mask, n, u)
             },
             ast::Ty::Fn(f) => {
                 let outside = self.seen.len();
@@ -922,8 +1053,16 @@ impl Flat {
                 let ts = self.tys(ts);
                 Ty::Tracked(Stored::Written(ts))
             },
-            ast::Ty::Owner(ast::RegionClass::Pool, _, _) => Ty::Beyond(Beyond::Pool),
-            ast::Ty::Gen(_, _) => Ty::Beyond(Beyond::Pool),
+            ast::Ty::Owner(ast::RegionClass::Pool, r, ts) => {
+                self.idx.pooled = true;
+                let own = match r {
+                    Some(r) => self.region(r.as_bytes()),
+                    None => Region::Elsewhere,
+                };
+                let ts = self.tys(ts);
+                Ty::Pool(own, Stored::Written(ts))
+            },
+            ast::Ty::Gen(r, u) => Ty::Gen(self.region(r.as_bytes()), self.ty(u)),
             ast::Ty::Rc(k, r, u) => Ty::Counted(*k, self.region(r.as_bytes()), self.ty(u)),
             ast::Ty::Atomic(u) => Ty::Atomic(self.ty(u)),
             ast::Ty::Mutex(u) => Ty::Mutex(self.ty(u)),
@@ -937,12 +1076,13 @@ impl Flat {
                 self.close(outside);
                 Ty::Dyn(home, self.types.of(Ty::Sig(access(*m), caps, ps, ret)))
             },
-            ast::Ty::Group => Ty::Beyond(Beyond::Task),
-            ast::Ty::Cont(_, _)
-            | ast::Ty::Queue(_, _)
-            | ast::Ty::NewQueue
-            | ast::Ty::Waker => Ty::Beyond(Beyond::Suspension),
-            ast::Ty::Slots(_, _) | ast::Ty::NewSlots => Ty::Beyond(Beyond::Suspension),
+            ast::Ty::Group => Ty::Group,
+            ast::Ty::Waker => Ty::Waker,
+            ast::Ty::Cont(u, _) => Ty::Cont(self.ty(u)),
+            ast::Ty::Queue(u, _) => Ty::Queue(self.ty(u)),
+            ast::Ty::NewQueue => Ty::Queue(NEVER),
+            ast::Ty::Slots(u, _) => Ty::Slots(self.ty(u)),
+            ast::Ty::NewSlots => Ty::Slots(NEVER),
         };
         self.types.of(k)
     }
@@ -1112,20 +1252,24 @@ impl Flat {
     fn call(&mut self, c: &TreeCall) -> Expr with Alloc, Panic {
         let n = self.idx.name(c.callee.as_bytes());
         let callee = match self.idx.named(n) {
-            Some(Item::Op(o)) => Callee::Op(o),
+            Some(Item::Op(o)) => {
+                if o is Op::Pool { self.idx.pooled = true };
+                Callee::Op(o)
+            },
             item => match self.lookup(c.callee.as_bytes()) {
                 Some(Bound::Var(v)) => Callee::Local(self.local(v)),
                 _ => match item {
                     Some(Item::Fn(f)) => Callee::Fn(f),
                     Some(Item::Variant(d, v)) => return self.payload(d, v, &c.targs, &c.args),
-                    Some(Item::Extern) => return Expr::Beyond("a call of a linked `extern`"),
+                    Some(Item::Extern(f)) => Callee::Foreign(f),
                     _ => Panic.panic("a call of no function"),
                 },
             },
         };
         let types = self.targs(&c.targs, 1);
         let caps = match callee {
-            Callee::Op(Op::Raw(Raw::DestroyRaw) | Op::Unbox | Op::Counted(_)) => {
+            Callee::Op(Op::Unbox | Op::Counted(_)) => self.drop_uses(&c.caps),
+            Callee::Op(Op::Raw(Raw::DestroyRaw) | Op::Gen(Generational::Set)) => {
                 self.drop_uses(&c.caps)
             },
             _ => self.cap_uses(&c.caps),
@@ -1217,13 +1361,13 @@ impl Flat {
         Alloc,
         Panic,
     {
-        if arms.is_empty() { return Expr::Beyond("a `match` with no arm") };
         let on = self.expr(on);
         let mode = match m {
             MatchMode::Value => Scrutinee::Value,
             MatchMode::Borrow(m) => Scrutinee::Borrow(access(m)),
         };
         let mark = self.work.arms.len();
+        // One with no arm, of a value there is none of, names no type.
         let data = DataId(0);
         for a in arms {
             let (d, a) = self.arm(a);
@@ -1310,10 +1454,113 @@ impl Flat {
     }
 
     fn closure(&mut self, c: &TreeClosure, boxed: Bool) -> Expr with Alloc, Panic {
-        if !c.moves.is_empty() { return Expr::Beyond("a closure that moves values into a task") };
         let outside = self.seen.len();
         let sealed = if boxed { outside } else { self.sealed() };
+        let (var, cap, region) = (VarId(self.vars), CapVar(self.caps), self.regions);
+        self.open_closure(sealed);
+        for r in &c.rparams {
+            // What it is at a call is the region of the capability given there, else what the
+            // arguments say.
+            let is: Option<Region> = None;
+            for p in &c.caps, at in cap.0.. {
+                if let Some(q) = &p.region {
+                    if is.is_none() && q.as_bytes() == r.as_bytes() { is = Some(Region::Cap(at)) }
+                }
+            };
+            if is.is_none() { self.regions += 1 };
+            let is = is ?? Region::Param(self.regions - 1);
+            self.bind(r.as_bytes(), Bound::Region(is))
+        };
+        let caps = self.cap_params(&c.caps);
+        let params = self.bind_owners(&c.params, true);
+        let regions = self.regions - region;
+        let ret = self.answer(&c.ret, &c.params);
+        let body = self.block(&c.body);
+        let moves: Buf<Moved> = Buf::new();
+        for m in &c.moves {
+            let var = self.var(m.name.as_bytes());
+            let guard = match &m.guard {
+                Some(g) => Some(self.guard(g)),
+                None => None,
+            };
+            moves.push(Moved { var, guard })
+        };
+        self.close(outside);
+        self.regions = region;
+        let o = self.closures.pop().expect("a closure is open");
+        // It is lowered apart from the copy of the `comptime` body it is in.
+        if o.reflects { return Expr::Beyond("a closure that reads a `comptime` binder") };
+        let vars = put(&mut self.idx.vars, &o.named);
+        let given = put(&mut self.idx.cap_vars, &o.given);
+        let moves = put(&mut self.idx.moves, &moves);
+        let row = Closure {
+            params,
+            var,
+            caps,
+            cap,
+            ret,
+            region,
+            regions,
+            body,
+            vars,
+            given,
+            moves,
+        };
+        Expr::Closure(one(&mut self.idx.closures, row))
+    }
+
+    // What an unwind runs to consume a value on its way.
+    fn guard(&mut self, g: &Guard) -> Block with Alloc, Panic {
+        match g {
+            Guard::Block(b) => self.block(b),
+            Guard::Canonical(x) => {
+                let v = self.var(x.as_bytes());
+                let none: Buf<CapArg> = Buf::new();
+                let uses = self.drop_uses(&none);
+                let c = one(&mut self.idx.exprs, Expr::Consume(v, uses));
+                Block { stmts: Span::none(), tail: Some(ExprId(c.at)) }
+            },
+        }
+    }
+
+    // `par[th] i in 0..n { b }`, whose branches are a closure's.
+    fn par(&mut self, p: &ParExpr) -> Expr with Alloc, Panic {
+        let threads = match self.lookup(p.cap.as_bytes()) {
+            Some(Bound::Cap(c)) => CapUse::Bound(self.capability(c)),
+            _ => Panic.panic("a `par` on no capability"),
+        };
+        let count = self.expr(&p.n);
+        let ty = self.types.of(Ty::Int);
+        let outside = self.seen.len();
+        self.open_closure(self.sealed());
         let (var, cap) = (VarId(self.vars), CapVar(self.caps));
+        self.bind_var(p.var.as_bytes());
+        let body = self.block(&p.body);
+        self.close(outside);
+        let o = self.closures.pop().expect("a branch is open");
+        let vars = put(&mut self.idx.vars, &o.named);
+        let given = put(&mut self.idx.cap_vars, &o.given);
+        let params = one(&mut self.idx.tys, ty);
+        let caps = Span::none();
+        let row = Closure {
+            params,
+            var,
+            caps,
+            cap,
+            ret: UNIT,
+            region: self.regions,
+            regions: 0,
+            body,
+            vars,
+            given,
+            moves: Span::none(),
+        };
+        let body = one(&mut self.idx.closures, row);
+        Expr::Par(one(&mut self.idx.pars, Par { threads, count, body }))
+    }
+
+    // Starts a closure whose destructions may use the capabilities from row `sealed` of `seen` on.
+    fn open_closure(&mut self, sealed: usize) with Alloc {
         self.closures.push(Open {
             vars: self.vars,
             caps: self.caps,
@@ -1322,31 +1569,7 @@ impl Flat {
             given: Buf::new(),
             reflects: false,
             sealed,
-        });
-        for r in &c.rparams {
-            // What it is at a call is the region of the capability given there.
-            let is = Region::Elsewhere;
-            for p in &c.caps, at in cap.0.. {
-                if let Some(q) = &p.region {
-                    if is == Region::Elsewhere && q.as_bytes() == r.as_bytes() {
-                        is = Region::Cap(at)
-                    }
-                }
-            };
-            self.bind(r.as_bytes(), Bound::Region(is))
-        };
-        let caps = self.cap_params(&c.caps);
-        let params = self.bind_params(&c.params);
-        let ret = self.ty(&c.ret);
-        let body = self.block(&c.body);
-        self.close(outside);
-        let o = self.closures.pop().expect("a closure is open");
-        // It is lowered apart from the copy of the `comptime` body it is in.
-        if o.reflects { return Expr::Beyond("a closure that reads a `comptime` binder") };
-        let vars = put(&mut self.idx.vars, &o.named);
-        let given = put(&mut self.idx.cap_vars, &o.given);
-        let row = Closure { params, var, caps, cap, ret, body, vars, given };
-        Expr::Closure(one(&mut self.idx.closures, row))
+        })
     }
 
     fn domain(&mut self, d: &LoopDomain) -> Domain with Alloc, Panic {
@@ -1435,6 +1658,7 @@ impl Flat {
 
     fn expr(&mut self, e: &ast::Expr) -> ExprId with Alloc, Panic {
         let x = match e {
+            ast::Expr::At(_, e) => return self.expr(e),
             ast::Expr::Unit => Expr::Unit,
             ast::Expr::Bool(b) => Expr::Bool(*b),
             ast::Expr::Char(c) => Expr::Char(u32::from(*c)),
@@ -1456,7 +1680,8 @@ impl Flat {
                 if caps.is_empty() {
                     Expr::Deref(self.expr(b))
                 } else {
-                    Expr::Beyond("a pool's node in place")
+                    let g = self.expr(b);
+                    Expr::Node(self.drop_uses(caps), g)
                 }
             },
             ast::Expr::Assign(p, v) => {
@@ -1494,24 +1719,17 @@ impl Flat {
                 Expr::Loop(id, one(&mut self.idx.blocks, b))
             },
             ast::Expr::For(f) => self.counted(f),
-            // A shield changes only suspensions, which are refused; a limit only what is accepted.
-            ast::Expr::Block(b) | ast::Expr::Unsafe(b) | ast::Expr::Shield(b) => self.boxed(b),
+            // A limit changes only what is accepted.
+            ast::Expr::Block(b) | ast::Expr::Unsafe(b) => self.boxed(b),
             ast::Expr::Within(w) => self.boxed(&w.body),
-            ast::Expr::OnAbort(g) => match &g.guard {
-                Guard::Block(b) => {
-                    let e = self.expr(&g.body);
-                    let b = self.block(b);
-                    Expr::Guard(e, one(&mut self.idx.blocks, b))
-                },
-                Guard::Canonical(x) => {
-                    let e = self.expr(&g.body);
-                    let v = self.var(x.as_bytes());
-                    let none: Buf<CapArg> = Buf::new();
-                    let uses = self.drop_uses(&none);
-                    let c = one(&mut self.idx.exprs, Expr::Consume(v, uses));
-                    let b = Block { stmts: Span { at: 0, len: 0 }, tail: Some(ExprId(c.at)) };
-                    Expr::Guard(e, one(&mut self.idx.blocks, b))
-                },
+            ast::Expr::Shield(b) => {
+                let b = self.block(b);
+                Expr::Shield(one(&mut self.idx.blocks, b))
+            },
+            ast::Expr::OnAbort(g) => {
+                let e = self.expr(&g.body);
+                let b = self.guard(&g.guard);
+                Expr::Guard(e, one(&mut self.idx.blocks, b))
             },
             ast::Expr::Closure(c) => self.closure(c, false),
             ast::Expr::Dyn(d) => self.boxed_closure(d),
@@ -1522,7 +1740,11 @@ impl Flat {
             ast::Expr::Abort(v) => Expr::Abort(self.expr(v)),
             ast::Expr::Match(m, on, arms) => self.take_apart(*m, on, arms),
             ast::Expr::Return(v) => match v {
-                Some(v) => Expr::Return(Some(self.expr(v))),
+                Some(v) => {
+                    let v = self.expr(v);
+                    if self.closures.is_empty() { self.answers.push(v) };
+                    Expr::Return(Some(v))
+                },
                 None => Expr::Return(None),
             },
             ast::Expr::Break(l, v) => {
@@ -1546,8 +1768,12 @@ impl Flat {
             ast::Expr::VariantMatch(m) | ast::Expr::ReflectMatch(m) => self.view(m),
             ast::Expr::ReflectLit(l) => self.reflected(l),
             ast::Expr::VariantLit(v) => Expr::BinderVariant(self.binder(v.as_bytes())),
-            ast::Expr::Resume(_, _) | ast::Expr::Cancel(_) => Expr::Beyond("a continuation"),
-            ast::Expr::Par(_) => Expr::Beyond("a `par`"),
+            ast::Expr::Resume(k, v) => {
+                let v = self.expr(v);
+                Expr::Resume(self.var(k.as_bytes()), v, Then::Goes)
+            },
+            ast::Expr::Cancel(k) => Expr::Cancel(self.var(k.as_bytes()), Then::Goes),
+            ast::Expr::Par(p) => self.par(p),
             ast::Expr::Hole(_, _) => Expr::Beyond("a hole"),
             ast::Expr::Uninit => Expr::Beyond("an `uninit` that is no `let`'s"),
         };

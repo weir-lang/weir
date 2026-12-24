@@ -1,0 +1,702 @@
+// Which locals still hold a value on the path the code is on: moves and what is owed at a scope's end
+// (docs/core.md W-Move, W-ExplicitDrop, R-Linear, R-Init). A path is one bit a local, copied where
+// paths part and joined where they meet.
+//
+// The faults are kept until the unit ends (`settle`): one of a unit with a form that was not judged
+// may be that form's, so none is reported.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{DeriveEq, Eq};
+use check::bits::{Bits};
+use check::cx::{Code, Cx, LocalId, Self_};
+use check::decl::{Param, count};
+use check::held;
+use check::kind::{parts};
+use check::loan;
+use check::origin;
+use check::origin::{NONE, NodeId, ValId};
+use check::par;
+use check::report::{Report, Rule};
+use check::types::{Ty, TyId};
+use check::value::{Truths};
+use elab::name;
+use elab::name::{Name};
+use table::{Span, rows};
+
+// Storage declared before it holds a value, and those of its fields that are set.
+struct Unset {
+    local: LocalId,
+    set: Bits,
+    // Whether it is what `local`, an `&out` parameter, points to.
+    out: Bool,
+}
+
+impl Clone for Unset = DeriveClone;
+
+// What a path holds of a local.
+pub enum At {
+    // Moved out or ended.
+    Gone,
+    Whole,
+    // Storage not whole, and its fields that are set.
+    Set(Bits),
+    // Nothing is known of it.
+    Vague,
+}
+
+impl Clone for At = DeriveClone;
+impl Eq for At = DeriveEq;
+
+impl At {
+    // Whether it is storage of which nothing is set.
+    fn is_bare(&self) -> Bool {
+        if let At::Set(s) = self { s.is_empty() } else { false }
+    }
+}
+
+// The state of one path, its locals by number.
+pub struct Flow {
+    // Those that hold their value.
+    owned: Bits,
+    // Those nothing is reported of: a path into here did what is not known to them.
+    vague: Bits,
+    unset: Buf<Unset>,
+    // The node of the unit's graph it left from (check::origin).
+    node: NodeId,
+    pub truths: Truths,
+}
+
+impl Clone for Flow = DeriveClone;
+
+// A loop's state: at its head, and where it was left by `break`.
+pub struct Round {
+    head: Option<Flow>,
+    // Where the loop is.
+    line: u32,
+    // How many names are in scope around it, and how many operands wait.
+    pub outside: usize,
+    pending: usize,
+    // How many instances are.
+    insts: usize,
+    left: Option<Flow>,
+    // What is known where a turn ends, on every path back to the head.
+    back: Option<Truths>,
+}
+
+impl Clone for Round = DeriveClone;
+
+impl Flow {
+    pub fn new() -> Flow with Alloc {
+        Flow {
+            owned: Bits::new(),
+            vague: Bits::new(),
+            unset: Buf::new(),
+            node: NodeId(0),
+            truths: Truths::new(),
+        }
+    }
+
+    // The same path, where this is known.
+    pub fn knowing(self, truths: Truths) -> Flow with Free {
+        let out = self;
+        out.truths = truths;
+        out
+    }
+
+    pub fn holds(&self, l: LocalId) -> Bool {
+        self.owned.has(l.0)
+    }
+
+    // Whether nothing is known of `l`.
+    pub fn is_vague(&self, l: LocalId) -> Bool {
+        self.vague.has(l.0)
+    }
+
+    pub fn at(&self, l: LocalId) -> At with Alloc, Panic {
+        if self.is_vague(l) { At::Vague } else { self.known(l) }
+    }
+
+    // The same, whatever is not known of it.
+    pub fn known(&self, l: LocalId) -> At with Alloc, Panic {
+        if let Some(i) = self.unset_at(l) {
+            At::Set(self.unset[i].set.clone())
+        } else if self.holds(l) {
+            At::Whole
+        } else {
+            At::Gone
+        }
+    }
+
+    // The storage that is not whole.
+    pub fn parts(&self) -> Buf<LocalId> with Alloc {
+        let out: Buf<LocalId> = Buf::new();
+        for u in &self.unset { out.push(u.local) };
+        out
+    }
+
+    // More of storage `l` is set: all of it, or the fields `more`.
+    pub fn fills(&mut self, l: LocalId, more: &At) with Alloc, Panic {
+        let Some(i) = self.unset_at(l) else { return };
+        match more {
+            Whole => {
+                self.unset.swap_remove_checked(i);
+                self.owned.adds(l.0)
+            },
+            Set(s) => self.unset[i].set.joins(s),
+            Gone | Vague => (),
+        }
+    }
+
+    // The value of `l`, or what of it is set, is gone.
+    pub fn ends(&mut self, l: LocalId) with Alloc, Panic {
+        self.owned.drops(l.0);
+        if let Some(i) = self.unset_at(l) {
+            self.unset.swap_remove_checked(i);
+        }
+    }
+
+    // Whether the value of `l` was moved out or ended.
+    pub fn is_gone(&self, l: LocalId) -> Bool {
+        !self.is_vague(l) && !self.holds(l) && self.unset_at(l).is_none()
+    }
+
+    // Whether what some `&out` parameter points to is not whole.
+    fn lacks_out(&self) -> Bool {
+        for u in &self.unset { if u.out && !self.is_vague(u.local) { return true } };
+        false
+    }
+
+    fn unset_at(&self, l: LocalId) -> Option<usize> {
+        self.unset.position(|u| u.local == l)
+    }
+}
+
+// Local `l` holds a value from here on.
+pub fn holds(cx: &mut Cx, l: LocalId) with Alloc, Panic {
+    cx.here.flow.owned.adds(l.0);
+    if let Some(i) = cx.here.flow.unset_at(l) {
+        cx.here.flow.unset.swap_remove_checked(i);
+    }
+}
+
+// Local `l` is declared and holds nothing yet.
+pub fn declared(cx: &mut Cx, l: LocalId) with Alloc, Panic {
+    cx.here.flow.owned.drops(l.0);
+    cx.here.flow.unset.push(Unset { local: l, set: Bits::new(), out: false })
+}
+
+// What `&out` parameter `l` points to holds nothing yet.
+pub fn declared_out(cx: &mut Cx, l: LocalId) with Alloc {
+    cx.here.outs.push(l);
+    cx.here.flow.unset.push(Unset { local: l, set: Bits::new(), out: true })
+}
+
+// Whether `l` is an `&out` parameter whose referent is not whole.
+pub fn is_out(cx: &Cx, l: LocalId) -> Bool with Panic {
+    let at = cx.here.flow.unset_at(l) ?? return false;
+    cx.here.flow.unset[at].out
+}
+
+// The type of the storage `u` is.
+fn storage(cx: &Cx, l: LocalId, out: Bool) -> TyId with Panic {
+    let t = cx.local_of(l).ty;
+    if out { cx.types.stripped(t) } else { t }
+}
+
+// The rule that an abort breaks by ending `l` as path `p` has it: R-Edge in R-Linear's place.
+pub fn left_by(cx: &mut Cx, p: &Flow, l: LocalId) -> Option<Rule> with Alloc, Panic {
+    if p.is_vague(l) || cx.local_of(l).depth < cx.here.depth { return None };
+    if let Some(i) = p.unset_at(l) {
+        let u = &p.unset[i];
+        // What an `&out` parameter points to is not the code's to end.
+        let t = storage(cx, l, u.out);
+        return if fields_owe(cx, t, &u.set) { Some(Rule::Init) } else { None }
+    };
+    if !p.holds(l) { return None };
+    let r = owed(cx, l)?;
+    Some(if r is Rule::Linear { Rule::Edge } else { r })
+}
+
+// The rule broken where paths that hold `a` and `b` of `l` meet (R-Edge clause 6).
+pub fn differs(cx: &mut Cx, l: LocalId, a: &At, b: &At) -> Option<Rule> with Alloc, Panic {
+    if *a == *b || *a is At::Vague || *b is At::Vague { return None };
+    if !(*a is At::Set(_) || *b is At::Set(_)) { return owed(cx, l) };
+    let t = storage(cx, l, is_out(cx, l));
+    if (a.is_bare() || b.is_bare()) && !owes(cx, t) { return None };
+    Some(Rule::Init)
+}
+
+// Whether `l`, which is not whole, holds a field that is owed.
+pub fn is_partly_owed(cx: &mut Cx, l: LocalId) -> Bool with Alloc, Panic {
+    let at = cx.here.flow.unset_at(l) ?? return false;
+    let (set, out) = {
+        let u = &cx.here.flow.unset[at];
+        (u.set.clone(), u.out)
+    };
+    let t = storage(cx, l, out);
+    fields_owe(cx, t, &set)
+}
+
+// The fields `ps` of the `self` the code ends are its own, each moved out like a local.
+pub fn owns_fields(cx: &mut Cx, ps: Span<Param>) with Alloc, Panic {
+    for i in 0..ps.count() {
+        let p = rows(&cx.prog.params, ps)[i];
+        if cx.is_copy(p.ty) { continue };
+        let l = cx.unnamed(p.ty, Code::None);
+        cx.here.fields.push((p.name, l))
+    }
+}
+
+// The local that field `f` of `self` is, where the code ends `self`.
+pub fn field_of(cx: &Cx, f: Name) -> Option<LocalId> {
+    for &(n, l) in &cx.here.fields { if n == f { return Some(l) } };
+    None
+}
+
+// Whether `l` is storage that is not whole.
+pub fn is_unset(cx: &Cx, l: LocalId) -> Bool {
+    cx.here.flow.unset_at(l).is_some()
+}
+
+// Field `i` of the `n` of `l`, which is not whole, is set.
+pub fn sets(cx: &mut Cx, l: LocalId, i: usize, n: usize) with Alloc, Panic {
+    let Some(at) = cx.here.flow.unset_at(l) else { return };
+    let set = &mut cx.here.flow.unset[at].set;
+    set.adds(count(i));
+    if set.all(count(n)) { holds(cx, l) }
+}
+
+// Whether field `i` of `l`, which is not whole, is set.
+pub fn is_set(cx: &Cx, l: LocalId, i: usize) -> Bool with Panic {
+    let Some(at) = cx.here.flow.unset_at(l) else { return true };
+    cx.here.flow.unset[at].set.has(count(i))
+}
+
+// Nothing more is reported of `l`.
+pub fn forgets(cx: &mut Cx, l: LocalId) with Alloc, Panic {
+    cx.here.flow.vague.adds(l.0)
+}
+
+// Keeps a fault of the path, at `line`.
+pub fn fault(cx: &mut Cx, rule: Rule, line: u32) with Alloc {
+    if !cx.here.dead { cx.here.late.push((rule, line)) }
+}
+
+// Something of `l` is named, by the `dyn` literal around too.
+pub fn captures(cx: &mut Cx, l: LocalId) with Alloc, Panic {
+    let depth = cx.local_of(l).depth;
+    if let Some(b) = &mut cx.here.boxing {
+        if depth < b.depth && !b.names.contains(&l) { b.names.push(l) }
+    }
+}
+
+// Something of `l` is named: it was not moved out.
+pub fn reaches(cx: &mut Cx, l: LocalId) with Alloc, Panic {
+    captures(cx, l);
+    if let Some(ls) = &mut cx.here.named { if !ls.contains(&l) { ls.push(l) } };
+    if cx.here.flow.is_vague(l) || cx.here.flow.holds(l) || is_unset(cx, l) { return };
+    origin::misses(cx, l);
+    fault(cx, Rule::Move, cx.at)
+}
+
+// The code writes a part of `l`, or calls it where that writes it.
+pub fn writes(cx: &mut Cx, l: LocalId) with Panic {
+    let depth = cx.local_of(l).depth;
+    if let Some(b) = &mut cx.here.boxing { b.writes |= depth < b.depth }
+}
+
+// A use of `l`, which must hold its value: a moved one is W-Move, one not yet set R-Init.
+pub fn uses(cx: &mut Cx, l: LocalId) with Alloc, Panic {
+    origin::names(cx, l);
+    reaches(cx, l);
+    if is_unset(cx, l) && !cx.here.flow.is_vague(l) { fault(cx, Rule::Init, cx.at) }
+}
+
+// Moves the value of `l`, whose type is not `copy`; one of a `fix` type is never moved.
+pub fn takes(cx: &mut Cx, l: LocalId) with Alloc, Panic {
+    origin::names(cx, l);
+    let held = empties(cx, l);
+    if !cx.here.flow.holds(l) { origin::moved(cx, l) };
+    if held && cx.is_fix(cx.local_of(l).ty) { fault(cx, Rule::NoMove, cx.at) }
+}
+
+// Ends the value of `l`, a copy of it where its type is `copy`; whether it holds one that this code
+// may end. A closure holds what it captures by reference (W-Move), and the branches of a `par` share
+// what is around them (R-Par clause 5).
+pub fn consumes(cx: &mut Cx, l: LocalId) -> Bool with Alloc, Panic {
+    let held = empties(cx, l);
+    if !cx.here.flow.holds(l) { origin::gone(cx, l) };
+    held
+}
+
+fn empties(cx: &mut Cx, l: LocalId) -> Bool with Alloc, Panic {
+    reaches(cx, l);
+    if is_unset(cx, l) && !cx.here.flow.is_vague(l) { fault(cx, Rule::Init, cx.at) };
+    let held = cx.here.flow.holds(l);
+    if cx.local_of(l).depth < cx.here.depth {
+        fault(cx, Rule::Move, cx.at);
+        cx.here.taken.push(l);
+        return false
+    };
+    // Whether an abstract answer is a copy is its bound's to say (R-Clause clause 7).
+    let t = cx.local_of(l).ty;
+    let task = held::owed(cx, l);
+    let moves = task || !cx.is_copy(t) && !(cx.ty(t) is Ty::Answer);
+    // A task's parameter the one branch of a `par` may take (R-Held clause 1).
+    if moves && par::is_shared(cx, l) && !(task && cx.here.body.forked.is_none()) {
+        if !task && !cx.types.has_error(t) { fault(cx, Rule::Par, cx.at) };
+        return false
+    };
+    if moves {
+        // Whatever it held, it holds nothing from here on.
+        if cx.here.flow.is_vague(l) {
+            cx.here.flow.ends(l);
+            cx.here.flow.vague.drops(l.0)
+        };
+        cx.here.flow.owned.drops(l.0)
+    };
+    held
+}
+
+// A value is stored over the whole of `l`: one it still holds is dropped (W-ExplicitDrop clause 2).
+pub fn replaces(cx: &mut Cx, l: LocalId) with Alloc, Panic {
+    let held = cx.here.flow.holds(l) && !cx.here.flow.is_vague(l);
+    if held { dropped_over(cx, cx.local_of(l).ty) };
+    if !is_out(cx, l) { holds(cx, l) }
+}
+
+// A call sets the whole of `l`: what it holds before, or a field of it, is dropped (R-Init clause 5).
+pub fn set_by_call(cx: &mut Cx, l: LocalId) with Alloc, Panic {
+    if is_partly_owed(cx, l) { fault(cx, Rule::ExplicitDrop, cx.at) };
+    replaces(cx, l)
+}
+
+// The path goes on from where a clause answered for the code since `p`: which of its moves were made
+// by then is not known.
+pub fn resumes(cx: &mut Cx, p: Option<Flow>) with Alloc, Panic {
+    swap(cx, p);
+    let ls = cx.locals_in(0, cx.scope());
+    for &(_, l) in &cx.here.fields { ls.push(l) };
+    for &l in &ls { forgets(cx, l) }
+}
+
+// An abort may cut the path before or after the code sets a local that is not whole here: what it
+// finds there is not judged.
+pub fn cuts(cx: &mut Cx) with Alloc, Panic {
+    for &l in &cx.here.flow.parts() { forgets(cx, l) }
+}
+
+// Judges nothing more of the code than what is reported at once: `p` is the path around it, and
+// what was kept since there were `late` faults is let go where that path had ended.
+pub fn restores(cx: &mut Cx, p: Option<Flow>, late: usize) with Alloc, Panic {
+    if p.is_none() { cx.here.late.truncate(late) };
+    swap(cx, p);
+}
+
+// A closure of this code is run: what its literals moved of their captures is gone.
+pub fn emptied(cx: &mut Cx) with Panic {
+    for i in 0..cx.here.taken.len() { cx.here.flow.owned.drops(cx.here.taken[i].0) }
+}
+
+// A value of type `t` is stored over.
+pub fn dropped_over(cx: &mut Cx, t: TyId) with Alloc, Panic {
+    if owes(cx, t) { fault(cx, Rule::ExplicitDrop, cx.at) }
+}
+
+// The rule that leaving `l` with its value breaks. What drop glue leaves of `self` ends after it, but
+// for what is `linear`.
+fn owed(cx: &mut Cx, l: LocalId) -> Option<Rule> with Alloc, Panic {
+    let r = cx.local_of(l);
+    if held::owed(cx, l) { return Some(Rule::Held) };
+    if r.depth < cx.here.depth || !owes(cx, r.ty) { return None };
+    let rule = owed_rule(cx, r.ty);
+    let glue = r.name == name::NONE && cx.here.self_ is Self_::Dropped(_);
+    if glue && !(rule is Rule::Linear) { None } else { Some(rule) }
+}
+
+// Whether a value of type `t` must be ended by the code that holds it.
+pub fn owes(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    !cx.types.has_error(t) && !(cx.ty(t) is Ty::Answer) && (cx.is_linear(t) || cx.must_destroy(t))
+}
+
+// The rule that dropping a value of type `t`, one that is owed, breaks.
+pub fn owed_rule(cx: &mut Cx, t: TyId) -> Rule with Alloc, Panic {
+    if cx.is_linear(t) { Rule::Linear } else { Rule::ExplicitDrop }
+}
+
+// A value of type `t`, made at `line`, that nothing receives.
+pub fn dropped(cx: &mut Cx, t: TyId, line: u32) with Alloc, Panic {
+    if owes(cx, t) {
+        let rule = owed_rule(cx, t);
+        fault(cx, rule, line)
+    }
+}
+
+// Nothing takes local `l`, which holds its value, at `line`.
+fn lost(cx: &mut Cx, l: LocalId, line: u32) with Alloc, Panic {
+    if let Some(r) = owed(cx, l) { fault(cx, r, line) }
+}
+
+// The path leaves the scope of every local declared since `from` were in scope. One still owed is
+// reported where it is bound, one partly set at `end`.
+pub fn leaves(cx: &mut Cx, from: usize, end: u32) with Alloc, Panic {
+    if cx.here.dead { return };
+    let ls = cx.locals_in(from, cx.scope());
+    for &l in &ls {
+        let r = cx.local_of(l);
+        if r.depth < cx.here.depth { continue };
+        if !cx.here.flow.is_vague(l) {
+            if is_unset(cx, l) {
+                if !is_out(cx, l) && is_partly_owed(cx, l) { fault(cx, Rule::Init, end) }
+            } else if cx.here.flow.holds(l) {
+                lost(cx, l, r.line)
+            }
+        };
+        // It is gone, on whatever path this one joins.
+        cx.here.flow.ends(l)
+    }
+}
+
+// The path leaves the operands evaluated since `from` were to nothing that takes them.
+fn abandons(cx: &mut Cx, from: usize) with Alloc, Panic {
+    for i in from..cx.here.body.pending.len() { dropped(cx, cx.here.body.pending[i], cx.at) }
+}
+
+// The path leaves the unit by a `return`, or out of a closure.
+pub fn returns(cx: &mut Cx) with Alloc, Panic {
+    if cx.here.dead { return };
+    abandons(cx, 0);
+    if cx.here.depth == 0 { left(cx) };
+    // What is around a closure outlives it.
+    let insts = if cx.here.depth == 0 { 0 } else { origin::installed(cx) };
+    origin::leaves(cx, 0, insts, origin::top(cx, origin::START));
+    leaves(cx, 0, cx.at)
+}
+
+// Keeps what the path leaves of `self`, and whether it sets what it was given to set.
+fn left(cx: &mut Cx) with Alloc, Panic {
+    for i in 0..cx.here.fields.len() {
+        let l = cx.here.fields[i].1;
+        if !cx.here.flow.holds(l) || cx.here.flow.is_vague(l) { continue };
+        if let Some(r) = owed(cx, l) { cx.here.left.0 = Some(r) }
+    };
+    cx.here.left.1 |= cx.here.flow.lacks_out()
+}
+
+// The unit's body, which starts at `line` and ends at `end`, is over.
+pub fn ends(cx: &mut Cx, line: u32, end: u32) with Alloc, Panic {
+    if !cx.here.dead {
+        left(cx);
+        leaves(cx, 0, end)
+    };
+    cx.here.dead = false;
+    let (field, out) = cx.here.left;
+    if let Some(r) = field { fault(cx, r, line) };
+    if out { fault(cx, Rule::Init, end) }
+}
+
+// Whether a field of `t`, among those in `set`, must be ended.
+fn fields_owe(cx: &mut Cx, t: TyId, set: &Bits) -> Bool with Alloc, Panic {
+    let Ty::Named(d, home, args) = cx.ty(t) else { return false };
+    let ts: Buf<TyId> = Buf::new();
+    parts(&cx.prog, &mut cx.types, d, home, args, &mut ts);
+    for &f in &ts, i in 0u32.. { if set.has(i) && owes(cx, f) { return true } };
+    false
+}
+
+// A copy of the path the code is on, none once it ended.
+pub fn fork(cx: &mut Cx) -> Option<Flow> with Alloc, Panic {
+    if cx.here.dead {
+        origin::apart(cx);
+        return None
+    };
+    let node = origin::at(cx);
+    origin::follows(cx, node);
+    let f = cx.here.flow.clone();
+    f.node = node;
+    Some(f)
+}
+
+// Puts the code on path `p`; the one it was on.
+pub fn swap(cx: &mut Cx, p: Option<Flow>) -> Option<Flow> with Alloc, Panic {
+    let node = origin::at(cx);
+    match &p {
+        Some(f) => origin::follows(cx, f.node),
+        None => origin::apart(cx),
+    };
+    let dead = replace(&mut cx.here.dead, p.is_none());
+    let next = if let Some(f) = p { f } else { Flow::new() };
+    let was = replace(&mut cx.here.flow, next);
+    was.node = node;
+    if dead { None } else { Some(was) }
+}
+
+// Joins path `p` into the one the code is on, at `cx.at`. What only one of them still owes is
+// reported: no flag says at run time which came (W-ExplicitDrop, R-Linear, R-Init clause 3).
+pub fn joins(cx: &mut Cx, p: Option<Flow>) with Alloc, Panic {
+    let Some(p) = p else { return };
+    let node = origin::at(cx);
+    origin::follows(cx, p.node);
+    if !cx.here.dead { origin::links(cx, node, origin::at(cx)) };
+    if cx.here.dead {
+        cx.here.flow = p;
+        cx.here.dead = false;
+        return
+    };
+    let q = &p;
+    cx.here.flow.truths.meet(&q.truths);
+    joins_unset(cx, q);
+    for &l in &cx.here.flow.owned.differing(&q.owned) {
+        let l = LocalId(l);
+        cx.here.flow.owned.drops(l.0);
+        if !(cx.here.flow.is_vague(l) || q.is_vague(l)) { lost(cx, l, cx.at) }
+    };
+    cx.here.flow.vague.joins(&q.vague)
+}
+
+fn joins_unset(cx: &mut Cx, q: &Flow) with Alloc, Panic {
+    let next: Buf<Unset> = Buf::new();
+    for u in &cx.here.flow.unset {
+        let set = match q.unset_at(u.local) {
+            Some(j) => u.set.both(&q.unset[j].set),
+            None => Bits::new(),
+        };
+        next.push(Unset { local: u.local, set, out: u.out })
+    };
+    for u in &q.unset {
+        if cx.here.flow.unset_at(u.local).is_none() {
+            next.push(Unset { local: u.local, set: Bits::new(), out: u.out })
+        }
+    };
+    let was = replace(&mut cx.here.flow.unset, next);
+    for i in 0..cx.here.flow.unset.len() {
+        let (l, out) = (cx.here.flow.unset[i].local, cx.here.flow.unset[i].out);
+        if cx.here.flow.is_vague(l) || q.is_vague(l) { continue };
+        let partly = match parted(set_in(&was, l), set_in(&q.unset, l)) {
+            Same => continue,
+            Bare => false,
+            Partly => true,
+        };
+        let t = storage(cx, l, out);
+        if partly || owes(cx, t) { fault(cx, Rule::Init, cx.at) }
+    }
+}
+
+fn set_in(us: &Buf<Unset>, l: LocalId) -> Option<&{us} Bits> {
+    for u in us { if u.local == l { return Some(&u.set) } };
+    None
+}
+
+// How two paths differ on storage of which `a` and `b` are set, `None` where it is whole or gone.
+enum Parted: forget copy {
+    Same,
+    // One of them set nothing of it, and the other has all of it or none.
+    Bare,
+    Partly,
+}
+
+fn parted(a: Option<&Bits>, b: Option<&Bits>) -> Parted {
+    let same = match (a, b) {
+        (Some(a), Some(b)) => *a == *b,
+        (None, None) => true,
+        _ => false,
+    };
+    if same { return Same };
+    for s in [a, b] { if let Some(s) = s { if !s.is_empty() { return Partly } } };
+    Bare
+}
+
+// Enters a loop's body.
+pub fn enters(cx: &mut Cx) with Alloc, Panic {
+    // The head is a node of its own, which every turn goes back to.
+    if !cx.here.dead { origin::follows(cx, origin::at(cx)) };
+    let head = fork(cx);
+    let outside = cx.scope();
+    let pending = cx.here.body.pending.len();
+    let insts = origin::installed(cx);
+    let r = Round { head, line: cx.at, outside, pending, insts, left: None, back: None };
+    cx.here.body.rounds.push(r)
+}
+
+// The path leaves the `i`th loop, counted from the outermost, by `break`.
+pub fn breaks(cx: &mut Cx, i: usize, v: ValId) with Alloc, Panic {
+    let outside = cx.here.body.rounds[i].outside;
+    let pending = cx.here.body.rounds[i].pending;
+    abandons(cx, pending);
+    let insts = cx.here.body.rounds[i].insts;
+    origin::leaves(cx, outside, insts, v);
+    leaves(cx, outside, cx.at);
+    let next = fork(cx);
+    let left = replace(&mut cx.here.body.rounds[i].left, None);
+    let on = swap(cx, left);
+    joins(cx, next);
+    let left = swap(cx, on);
+    cx.here.body.rounds[i].left = left;
+    cx.here.dead = true
+}
+
+// The path goes back to the head of the `i`th loop: what was declared outside must be held there as
+// it was at the entry (W-Exit clause 8).
+pub fn repeats(cx: &mut Cx, i: usize, line: u32) with Alloc, Panic {
+    if cx.here.dead { return };
+    let outside = cx.here.body.rounds[i].outside;
+    let pending = cx.here.body.rounds[i].pending;
+    abandons(cx, pending);
+    let insts = cx.here.body.rounds[i].insts;
+    origin::leaves(cx, outside, insts, NONE);
+    leaves(cx, outside, line);
+    let known = cx.here.flow.truths.clone();
+    if let Some(t) = &cx.here.body.rounds[i].back { known.meet(t) };
+    cx.here.body.rounds[i].back = Some(known);
+    let at = cx.here.body.rounds[i].line;
+    let Some(head) = replace(&mut cx.here.body.rounds[i].head, None) else { return };
+    origin::links(cx, origin::at(cx), head.node);
+    again(cx, &mut head, outside, at);
+    cx.here.body.rounds[i].head = Some(head)
+}
+
+// The path goes back to where it was `head`, with `outside` names in scope: another turn finds each
+// of them as this one did, else it is reported at `line`, and gone from `head` too.
+pub fn again(cx: &mut Cx, head: &mut Flow, outside: usize, line: u32) with Alloc, Panic {
+    if cx.here.dead { return };
+    let ls = cx.locals_in(0, outside);
+    for &(_, l) in &cx.here.fields { ls.push(l) };
+    for &l in &ls {
+        if cx.here.flow.is_vague(l) { continue };
+        // Storage the body leaves otherwise than it found it (R-Init clause 3).
+        let how = parted(set_in(&head.unset, l), set_in(&cx.here.flow.unset, l));
+        if !(how is Same) {
+            let out = is_out(cx, l);
+            let t = storage(cx, l, out);
+            if how is Partly || owes(cx, t) { fault(cx, Rule::Init, line) };
+            continue
+        };
+        match (head.holds(l), cx.here.flow.holds(l)) {
+            (true, false) => if head.unset_at(l).is_none() {
+                fault(cx, Rule::Move, line);
+                head.owned.drops(l.0)
+            },
+            (false, true) => lost(cx, l, line),
+            _ => (),
+        }
+    }
+}
+
+// Leaves the innermost loop, whose body ended, by its `break`s; the path at its head, and what is
+// known where a turn ends.
+pub fn exits(cx: &mut Cx) -> (Option<Flow>, Option<Truths>) with Alloc, Panic {
+    let Round { head, left, back, .. } = cx.here.body.rounds.pop().expect("a loop is entered");
+    swap(cx, left);
+    (head, back)
+}
+
+// Reports the faults kept for the unit, unless a form of it was not judged.
+pub fn settle(cx: &mut Cx) with Alloc, Panic, Report {
+    let late = replace(&mut cx.here.late, Buf::new());
+    if cx.here.gaps != 0 { return };
+    let edged = replace(&mut cx.here.edged, Buf::new());
+    cx.edged.extend_from_slice(&edged);
+    while let Some(j) = cx.here.joins.pop() { cx.joins.push(j) };
+    loan::judge(cx);
+    for &(rule, line) in &late { wrong(rule, line) }
+}

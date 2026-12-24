@@ -436,6 +436,16 @@ fn eff_piece(tc: &TestCase) -> Eff {
         susp_on: uid_set(),
         cleanup_on: uid_set(),
         reenter_caps: uids().into_iter().zip(uids()).collect(),
+        takes: (uids().into_iter())
+            .map(|cap| Take {
+                cap,
+                op: "o".to_string(),
+                susp: cap % 2 == 0,
+            })
+            .collect(),
+        kept: (uids().into_iter().zip(uids()))
+            .map(|(x, u)| (Taker::Cap(x, "o".to_string()), u, "o".to_string()))
+            .collect(),
         sched: tc.draw(gs::booleans()),
         held: uid_set(),
         loans: Loans {
@@ -527,6 +537,8 @@ struct EffKey {
     reenter: VecSet<(String, usize)>,
     enters: VecSet<usize>,
     reenter_caps: VecSet<(usize, usize)>,
+    takes: VecSet<Take>,
+    kept: VecSet<Kept>,
     held: VecSet<usize>,
     resumes: VecSet<usize>,
     loans: Loans,
@@ -550,6 +562,8 @@ fn eff_key(e: &Eff) -> EffKey {
         reenter: e.reenter.clone(),
         enters: e.enters.clone(),
         reenter_caps: e.reenter_caps.clone(),
+        takes: e.takes.clone(),
+        kept: e.kept.clone(),
         held: e.held.clone(),
         resumes: e.resumes.clone(),
         loans: e.loans.clone(),
@@ -603,6 +617,8 @@ fn eff_le(a: &Eff, b: &Eff) -> bool {
         && ka.reenter.is_subset(&kb.reenter)
         && ka.enters.is_subset(&kb.enters)
         && ka.reenter_caps.is_subset(&kb.reenter_caps)
+        && ka.takes.is_subset(&kb.takes)
+        && ka.kept.is_subset(&kb.kept)
         && ka.held.is_subset(&kb.held)
         && ka.loans.caps.is_subset(&kb.loans.caps)
         && ka.loans.calls.is_subset(&kb.loans.calls)
@@ -662,6 +678,7 @@ fn eff_join_here_joins_parts_and_keeps_own_sites(tc: TestCase) {
         (k.calls, k.reenter, k.enters, k.reenter_caps),
         (j.calls, j.reenter, j.enters, j.reenter_caps)
     );
+    assert_eq!((k.takes, k.kept), (j.takes, j.kept));
     assert_eq!((k.held, k.loans), (j.held, j.loans));
     assert_eq!(sites_of(&here), sites_of(&a));
 }
@@ -894,22 +911,22 @@ type DiagSet = BTreeSet<(Rule, Span, String)>;
 /// and what the merge reported.
 fn merge_all(prog: &Program, flows: [&FlowSpec; 3], right_nested: bool) -> (Flow, DiagSet) {
     let mut c = Checker::new(Index::new(prog), None, None);
-    let ctx = flow_ctx();
+    let mut ctx = flow_ctx();
     let [a, b, d] = flows.map(flow);
     let span = at(42);
     let out = if right_nested {
-        let bd = c.merge(&ctx, b, d, span);
-        c.merge(&ctx, a, bd, span)
+        let bd = c.merge(&mut ctx, b, d, span);
+        c.merge(&mut ctx, a, bd, span)
     } else {
-        let ab = c.merge(&ctx, a, b, span);
-        c.merge(&ctx, ab, d, span)
+        let ab = c.merge(&mut ctx, a, b, span);
+        c.merge(&mut ctx, ab, d, span)
     };
     (out, diag_set(&c))
 }
 
 fn merge2(prog: &Program, a: &FlowSpec, b: &FlowSpec) -> (Flow, DiagSet) {
     let mut c = Checker::new(Index::new(prog), None, None);
-    let out = c.merge(&flow_ctx(), flow(a), flow(b), at(42));
+    let out = c.merge(&mut flow_ctx(), flow(a), flow(b), at(42));
     (out, diag_set(&c))
 }
 
@@ -1056,6 +1073,8 @@ fn head_flow(s: &HeadSpec) -> (Ctx, Flow) {
         span: at(1),
         lent: None,
         holder: false,
+        repoint: None,
+        may: BTreeMap::new(),
         recv: None,
     };
     let mut ctx = Ctx::default();

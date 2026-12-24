@@ -228,12 +228,58 @@ def VTy (p : Program) (σ : Store) : Value → Ty → Prop
   | _, _ => False
 
 /-- Dropping `v` fires no monitor (`dropped`): it needs no destruction or was consumed. -/
-def DropOK (p : Program) (σ : Store) : Value → Prop
+def DropOwnOK (p : Program) (σ : Store) : Value → Prop
   | .obj o | .fobj o _ => ∃ ob, σ.objs[o]? = some ob ∧
       (ob.destroyed = true ∨ ob.leaked = true ∨ md p (.struct ob.ty) = false)
   | .cont _ | .queue _ | .box _ | .gen .. => False
   | .enum ty _ _ => enumLinear p ty = false ∧ enumNeedsDrop p ty = false
   | _ => True
+
+/-- `DropOwnOK`, of a value holding no owner a drop would release (`releaseHeld`). -/
+def DropOK (p : Program) (σ : Store) (v : Value) : Prop := DropOwnOK p σ v ∧ holdsBox v = false
+
+theorem holdsBoxPs_of_pay : ∀ {ps : List (Option Value)} {ts : List Ty}, PayVTy ps ts →
+    holdsBoxPs ps = false
+  | [], _, _ => by simp [holdsBoxPs]
+  | none :: _, ts, h => by cases ts <;> simp [PayVTy] at h
+  | some v :: ps, [], h => by simp [PayVTy] at h
+  | some v :: ps, t :: ts, h => by
+    obtain ⟨hv, hps⟩ := h
+    have := holdsBoxPs_of_pay hps
+    cases v <;> cases t <;> simp_all [ScalarVTy, holdsBoxPs, holdsBox]
+
+mutual
+theorem holdsBox_of_data {p : Program} {σ : Store} : ∀ {v : Value} {t : Ty}, DataVTy p σ v t →
+    holdsBox v = false ∧ ∀ o, v ≠ .box o
+  | .fobj o fs, t, h => by
+    cases t <;> simp only [DataVTy] at h
+    obtain ⟨_, _, _, _, _, _, hf⟩ := h
+    exact ⟨by simpa [holdsBox] using holdsBoxPs_of_fields hf, by simp⟩
+  | .enum ty vn pl, t, h => by
+    cases t <;> simp only [DataVTy] at h
+    obtain ⟨_, _, _, _, _, _, _, _, hf⟩ := h
+    exact ⟨by simpa [holdsBox] using holdsBoxPs_of_pay hf, by simp⟩
+  | .box o, t, h => by cases t <;> simp [DataVTy] at h
+  | .unit, _, _ | .int _, _, _ | .bool _, _, _ | .str _, _, _ | .obj _, _, _ | .ref .., _, _
+  | .cont _, _, _ | .queue _, _, _ | .gen .., _, _ => ⟨by simp [holdsBox], by simp⟩
+theorem holdsBoxPs_of_fields {p : Program} {σ : Store} : ∀ {fs : List (Option Value)}
+    {ts : List Ty}, FieldsVTy p σ fs ts → holdsBoxPs fs = false
+  | [], _, _ => by simp [holdsBoxPs]
+  | none :: _, ts, h => by cases ts <;> simp [FieldsVTy] at h
+  | some v :: _, [], h => by simp [FieldsVTy] at h
+  | some v :: fs, t :: ts, h => by
+    simp only [FieldsVTy] at h
+    obtain ⟨hv, hn⟩ := holdsBox_of_data h.1
+    have := holdsBoxPs_of_fields h.2
+    cases v <;> simp_all [holdsBoxPs]
+end
+
+/-- A typed value holds no box: no fragment proved has one. -/
+theorem holdsBox_of_vty {p : Program} {σ : Store} {v : Value} {t : Ty} (h : VTy p σ v t) :
+    holdsBox v = false := by
+  cases v <;> cases t <;> simp only [VTy] at h <;> try simp [holdsBox]
+  · obtain ⟨_, _, _, _, _, _, hf⟩ := h; exact holdsBoxPs_of_fields hf
+  · obtain ⟨_, _, _, _, _, _, _, _, hf⟩ := h; exact holdsBoxPs_of_pay hf
 
 /-- What a local's cell may hold: a value of the local's type, or, in a `Cont` local's cell (a
 clause's `cont k` binder), a continuation; that continuation is typed by its clause's frame. -/

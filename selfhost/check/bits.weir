@@ -1,0 +1,84 @@
+// Sets of small numbers, a bit each: the locals a path holds, the fields that are set.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{DeriveEq, Eq};
+use check::decl::{count};
+
+// A number past the last word is not in the set, and the last word is not 0: two of one content are
+// one value.
+pub struct Bits {
+    words: Buf<u64>,
+}
+
+impl Clone for Bits = DeriveClone;
+impl Eq for Bits = DeriveEq;
+
+impl Bits {
+    pub fn new() -> Bits with Alloc {
+        Bits { words: Buf::new() }
+    }
+
+    fn word(&self, i: usize) -> u64 {
+        if i < self.words.len() { self.words[i] } else { 0 }
+    }
+
+    pub fn has(&self, i: u32) -> Bool {
+        self.word(usize::from(i / 64)) >> (i % 64) & 1 == 1
+    }
+
+    pub fn is_empty(&self) -> Bool {
+        self.words.is_empty()
+    }
+
+    // Whether every number below `n` is in it.
+    pub fn all(&self, n: u32) -> Bool {
+        for i in 0..n { if !self.has(i) { return false } };
+        true
+    }
+
+    pub fn adds(&mut self, i: u32) with Alloc, Panic {
+        let w = usize::from(i / 64);
+        if self.words.len() <= w { self.words.resize(w + 1, 0) };
+        self.words[w] |= 1u64 << (i % 64)
+    }
+
+    pub fn drops(&mut self, i: u32) with Panic {
+        let w = usize::from(i / 64);
+        if self.words.len() <= w { return };
+        self.words[w] &= !(1u64 << (i % 64));
+        self.trim()
+    }
+
+    fn trim(&mut self) {
+        while self.words.last().copied() is Some(0) {
+            self.words.pop();
+        }
+    }
+
+    // Adds what is in `o`.
+    pub fn joins(&mut self, o: &Bits) with Alloc, Panic {
+        for &w in &o.words, i in 0.. {
+            if i < self.words.len() { self.words[i] |= w } else { self.words.push(w) }
+        }
+    }
+
+    // What is in both.
+    pub fn both(&self, o: &Bits) -> Bits with Alloc {
+        let out = Bits::new();
+        for (&a, &b) in self.words.iter().zip(o.words.iter()) { out.words.push(a & b) };
+        out.trim();
+        out
+    }
+
+    // What is in one of the two alone.
+    pub fn differing(&self, o: &Bits) -> Buf<u32> with Alloc, Panic {
+        let out: Buf<u32> = Buf::new();
+        let n = if self.words.len() < o.words.len() { o.words.len() } else { self.words.len() };
+        for k in 0..n {
+            let left = self.word(k) ^ o.word(k);
+            if left == 0 { continue };
+            for i in 0u32..64 { if left >> i & 1 == 1 { out.push(count(k * 64) + i) } }
+        };
+        out
+    }
+}

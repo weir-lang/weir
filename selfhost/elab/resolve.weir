@@ -3,7 +3,7 @@
 use std::buf::{Buf};
 use elab::cx::{Cx};
 use elab::hir;
-use elab::hir::{Path, PatId};
+use elab::hir::{Expr, ExprId, Path, PatId};
 use elab::name::{Name, SELF_TY, tuple_core};
 use elab::pattern::{ANY, Binder, Match, Pat, ResolvedId, SlicePat, Step};
 use elab::place::{member};
@@ -12,7 +12,7 @@ use elab::scope::{Resolved};
 use elab::types::{ConstId, DataId, Len, Ty, TyId};
 use elab::wide::{Wide, bounds};
 use elab::worth;
-use elab::worth::{Value};
+use elab::worth::{Value, Width};
 use refuse::{Refuse};
 use table::{Span, put, rows};
 use token::{IntTy};
@@ -87,7 +87,7 @@ fn one(cx: &mut Cx, m: &mut Match, p: PatId, a: At) -> ResolvedId with Alloc, Pa
     let of = match cx.hir.pat_of(p) {
         hir::Pat::Wild | hir::Pat::Unit => return ANY,
         hir::Pat::Bind(name) => if let Some(c) = worth::named(cx, cx.here.file, name) {
-            literal(cx, c)
+            constant(cx, m, c)
         } else {
             let b = Binder { name, reads: a.reads };
             // What a `&` copies out is bound apart from the borrow tested.
@@ -110,7 +110,7 @@ fn one(cx: &mut Cx, m: &mut Match, p: PatId, a: At) -> ResolvedId with Alloc, Pa
             Pat::Or(put(&mut m.lists, &out))
         },
         hir::Pat::Variant(q, None) => if let Some(c) = konst(cx, q) {
-            literal(cx, c)
+            constant(cx, m, c)
         } else {
             named(cx, m, q, Span::none(), a)
         },
@@ -156,12 +156,153 @@ fn one(cx: &mut Cx, m: &mut Match, p: PatId, a: At) -> ResolvedId with Alloc, Pa
     m.add_pat(of)
 }
 
-// The literal pattern of what `const` `c` is worth.
-fn literal(cx: &mut Cx, c: ConstId) -> Pat with Alloc, Panic, Refuse {
+// The pattern of what `const` `c`, which a pattern names, is worth.
+fn constant(cx: &mut Cx, m: &mut Match, c: ConstId) -> Pat with Alloc, Panic, Refuse {
     cx.here.matched.push(c);
-    match worth::value(cx, c) {
+    worthy(cx, m, c)
+}
+
+// A literal, or the pattern of the parts of a struct, a variant, a tuple or an array.
+fn worthy(cx: &mut Cx, m: &mut Match, c: ConstId) -> Pat with Alloc, Panic, Refuse {
+    let row = cx.prog.const_of(c);
+    if worth::is_whole(cx, row.ty) {
+        let v = worth::value(cx, c);
+        return literal(v, worth::width(cx, row.ty))
+    };
+    // An initialiser's names are its file's, where no `Self` is written.
+    let (file, own) = (cx.here.file, cx.here.self_ty);
+    cx.here.file = row.file;
+    cx.here.self_ty = None;
+    let p = of_value(cx, m, worth::initial(cx, c), At { on: Some(row.ty), reads: None });
+    cx.here.file = file;
+    cx.here.self_ty = own;
+    p
+}
+
+// The pattern of initialiser `e`, whose type `a` has.
+fn of_value(cx: &mut Cx, m: &mut Match, e: ExprId, a: At) -> Pat with Alloc, Panic, Refuse {
+    let t = a.on.expect("a part of a `const` has a type");
+    let file = cx.here.file;
+    if worth::is_whole(cx, t) {
+        let w = worth::width(cx, t);
+        return literal(worth::eval(cx, e, file, w), w)
+    };
+    let parts: Buf<Part> = Buf::new();
+    let q = match cx.hir.get(e) {
+        Expr::Name(n) => {
+            if let Some(c) = worth::named(cx, file, n) { return worthy(cx, m, c) };
+            cx.hir.path(&[n])
+        },
+        Expr::Path(q) => {
+            if let Some(c) = worth::at(cx, file, q, None) { return worthy(cx, m, c) };
+            q
+        },
+        Expr::Call(c) => {
+            unnamed(cx, c.args, &mut parts);
+            match cx.hir.get(c.callee) {
+                Expr::Name(n) => cx.hir.path(&[n]),
+                Expr::Path(q) => q,
+                _ => cx.later("a `const` in a pattern that code computes"),
+            }
+        },
+        Expr::Struct(s) if s.init.base.is_none() => {
+            for i in rows(&cx.hir.inits, s.init.fields) {
+                parts.push(Part { name: Some(i.name), value: i.value })
+            };
+            s.path
+        },
+        Expr::Tuple(es) => {
+            unnamed(cx, es, &mut parts);
+            let Some(Item::Data(d)) = cx.prog.item(tuple_core(es.len)) else {
+                cx.later("a tuple pattern")
+            };
+            return Pat::Struct(d, fields_of_value(cx, m, d, &parts, a))
+        },
+        Expr::Array(es) => {
+            let Some(Ty::Array(_, u)) = matched(cx, a) else { cx.later("an array of this type") };
+            let out: Buf<ResolvedId> = Buf::new();
+            for k in 0..es.count() {
+                let p = of_value(cx, m, cx.hir.nth(es, k), part(a, Some(u)));
+                out.push(m.add_pat(p))
+            };
+            return Pat::Array(put(&mut m.lists, &out))
+        },
+        _ => cx.later("a `const` in a pattern that code computes"),
+    };
+    let Some((d, i)) = variant(cx, q, a) else {
+        let d = strukt(cx, q);
+        return Pat::Struct(d, fields_of_value(cx, m, d, &parts, a))
+    };
+    cx.whole(Item::Data(d));
+    let v = cx.prog.variant(d, i);
+    let out: Buf<ResolvedId> = Buf::new();
+    for k in 0..cx.types.tys(v.fields).len() {
+        let name = if v.named.len == 0 {
+            None
+        } else {
+            Some(rows(&cx.prog.fields, v.named)[k].param.name)
+        };
+        let on = of_part(cx, d, cx.types.tys(v.fields)[k], a);
+        out.push(of_part_value(cx, m, &parts, k, name, on))
+    };
+    Pat::Variant(d, i, put(&mut m.lists, &out))
+}
+
+// A part of a value, by its field's name where that is written.
+struct Part: forget copy {
+    name: Option<Name>,
+    value: ExprId,
+}
+
+fn unnamed(cx: &Cx, es: Span<ExprId>, out: &mut Buf<Part>) with Alloc, Panic {
+    for &value in rows(&cx.hir.expr_lists, es) { out.push(Part { name: None, value }) }
+}
+
+// The patterns of struct `d`'s fields, in their order, from the parts written.
+fn fields_of_value(
+    cx: &mut Cx,
+    m: &mut Match,
+    d: DataId,
+    parts: &Buf<Part>,
+    a: At,
+) -> Span<ResolvedId> with Alloc, Panic, Refuse {
+    let fields = cx.prog.fields_of(d);
+    let out: Buf<ResolvedId> = Buf::new();
+    for k in 0..fields.count() {
+        let f = rows(&cx.prog.fields, fields)[k].param;
+        let on = of_part(cx, d, f.ty, a);
+        out.push(of_part_value(cx, m, parts, k, Some(f.name), on))
+    };
+    put(&mut m.lists, &out)
+}
+
+// The pattern of the part that is field `name`, the `k`th.
+fn of_part_value(
+    cx: &mut Cx,
+    m: &mut Match,
+    parts: &Buf<Part>,
+    k: usize,
+    name: Option<Name>,
+    a: At,
+) -> ResolvedId with Alloc, Panic, Refuse {
+    for p in parts, i in 0.. {
+        if if p.name.is_some() {
+            p.name == name
+        } else {
+            i == k
+        } {
+            let q = of_value(cx, m, p.value, a);
+            return m.add_pat(q)
+        }
+    };
+    cx.later("a `const` in a pattern that leaves a field to its default")
+}
+
+// The literal pattern of `v`, of integer type `w` where it is one.
+fn literal(v: Value, w: Option<Width>) -> Pat with Panic {
+    match v {
         Value::Int(v) => {
-            let w = worth::width(cx, c).expect("an integer's type");
+            let w = w.expect("an integer's type");
             let v = w.wide(v);
             Pat::Ints { chars: false, lo: v, hi: v, suffix: w.ty, dom: Some(bounds(w.ty)) }
         },
@@ -310,7 +451,8 @@ fn chars(lo: Wide, hi: Option<Wide>) -> Pat {
 }
 
 // An end left out is the type's own.
-fn range(cx: &Cx, lo: Option<PatId>, hi: Option<PatId>, inclusive: Bool, a: At) -> Pat with
+fn range(cx: &mut Cx, lo: Option<PatId>, hi: Option<PatId>, inclusive: Bool, a: At) -> Pat with
+    Alloc,
     Panic,
     Refuse,
 {
@@ -327,6 +469,24 @@ fn range(cx: &Cx, lo: Option<PatId>, hi: Option<PatId>, inclusive: Bool, a: At) 
             hir::Pat::Char(c) => {
                 is_char = true;
                 ends[i] = Some(Wide::of(false, u64::from(u32::from(c))))
+            },
+            hir::Pat::Variant(q, None) => {
+                let c = konst(cx, q) ?? cx.later("this end of a range");
+                cx.here.matched.push(c);
+                match worth::value(cx, c) {
+                    Value::Int(v) => {
+                        let w = worth::width(cx, cx.prog.const_of(c).ty).expect(
+                            "an integer's type",
+                        );
+                        ends[i] = Some(w.wide(v));
+                        if suffix.is_none() { suffix = w.ty }
+                    },
+                    Value::Char(c) => {
+                        is_char = true;
+                        ends[i] = Some(Wide::of(false, u64::from(u32::from(c))))
+                    },
+                    _ => cx.later("this end of a range"),
+                }
             },
             _ => cx.later("this end of a range"),
         }

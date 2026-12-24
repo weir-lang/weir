@@ -503,6 +503,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 }
                 let held = (!cells.is_empty()).then(|| Held {
                     lit: self.helds.push(Moves::Literal),
+                    at: e,
                     cells: cells.into(),
                 });
                 Mode::Ret(Value::Closure(Shared::new(Closure {

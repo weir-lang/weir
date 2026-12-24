@@ -39,7 +39,9 @@ impl<'p> Checker<'p> {
         who: Released,
         (at, span): (Option<Point>, Span),
     ) -> Eff {
-        if flow.dead || !self.releases(ty) {
+        // What a local holds, a partly initialised one's fields among it, its caller asked
+        // (`may_release`).
+        if flow.dead || matches!(who, Released::Value(_)) && !self.releases(ty) {
             return Eff::default();
         }
         if let Some(at) = at {
@@ -70,7 +72,9 @@ impl<'p> Checker<'p> {
         self.enter_backings(ctx, flow, origins, (at, span), (Role::Free, Some(ty)), &how)
     }
 
-    /// The owners scope `depth` (1-based) binds, released at `end` where it ends (`release`).
+    /// The owners scope `depth` (1-based) binds, released at `end` where it ends (`release`): the
+    /// last declared first, each gone for those before it, whose release may walk storage a
+    /// later local owned (R-Owner clause 13).
     #[must_use]
     pub(super) fn release_owners(
         &mut self,
@@ -90,12 +94,29 @@ impl<'p> Checker<'p> {
             })
             .filter(|&id| self.released_owner(ctx, flow, id))
             .collect();
-        for id in released {
+        // `close_scope` ends each local with what it still owes, so ownership comes back.
+        let mut gone = Vec::with_capacity(released.len());
+        for id in released.into_iter().rev() {
             let (ty, origins) = (ctx.locals[id].ty().clone(), flow.origins(id).clone());
             let held = (&ty, &origins);
             eff.join(self.release_value(ctx, flow, held, Released::Local(id), end));
+            gone.push((id, flow.give_up(id)));
+        }
+        for (id, was) in gone {
+            flow.take_back(id, was);
         }
         eff
+    }
+
+    /// Each `return` of `vals`, on their joined path `f`, releases the owners the unit's
+    /// parameters still hold where it is taken. The unit's end, which `f` joins, judges the same
+    /// releases, so this only names their points.
+    pub(super) fn release_at_returns(&mut self, ctx: &mut Ctx, f: &Flow, vals: &ExitVals) {
+        for v in vals {
+            let at = (v.at.map(Point::At), v.span);
+            let (mut copy, depth) = (f.fork(), ctx.scopes.len());
+            let _ = self.trial(|c| c.release_owners(ctx, &mut copy, depth, at));
+        }
     }
 
     /// Ends `scope`, still in `ctx.scopes`, at `end` (the closing `}` of its block, or a
@@ -312,12 +333,7 @@ impl<'p> Checker<'p> {
                     flow.record_stores(id, &origins, *span, true);
                     flow.set_origins(&ctx.locals, id, origins);
                     flow.set_owner(id, owner);
-                    if let Ty::Named(_, Some(h), _) = ctx.locals[id].ty()
-                        && self.idx.home_owner(ctx.locals[id].ty()).is_some()
-                    {
-                        // A value holding its home's owner owns that region (R-Home clause 15).
-                        ctx.set_region(id, Some(RegionId::named(h)));
-                    }
+                    self.bind_home(ctx, id);
                     self.note_let(ctx, id, init);
                 }
                 Stmt::Expr(e) => {
@@ -605,7 +621,13 @@ impl<'p> Checker<'p> {
     /// component added there needs its join here (research/run-order.md §4.2: one state, one
     /// join). Their recorded abort and exit paths join per target, even where one path is dead:
     /// it may have aborted or left before it died. A dead path adds nothing else.
-    pub(super) fn merge(&mut self, ctx: &Ctx, a: Flow, b: Flow, span: Span) -> Flow {
+    pub(super) fn merge(&mut self, ctx: &mut Ctx, a: Flow, b: Flow, span: Span) -> Flow {
+        // What a pointer one path re-pointed held on the other, which the joined origins alone
+        // no longer say (`Ctx::held_past`).
+        let past = match a.dead || b.dead {
+            true => Vec::new(),
+            false => ctx.held_past(&a, &b),
+        };
         let Flow {
             owned: a_owned,
             maybe: a_maybe,
@@ -692,11 +714,15 @@ impl<'p> Checker<'p> {
                 uninit: a_uninit,
             };
         }
-        let uninit = self.join_uninit(ctx, a_uninit, b_uninit, span);
+        let uninit = self.join_uninit(ctx, (a_uninit, &a_owned), (b_uninit, &b_owned), span);
         let (owned, maybe) = self.join_owned(ctx, (a_owned, a_maybe), (&b_owned, b_maybe), span);
         // A borrow may hold what either predecessor stored, first stored where either did.
         let mut origins = a_origins;
         origins.join(&b_origins);
+        for (x, l) in past {
+            let p = ctx.past_node(l);
+            origins.add(&ctx.locals, x, [p]);
+        }
         let mut stores = a_stores;
         for (k, s) in b_stores {
             stores.entry(k).or_insert(s);
@@ -733,7 +759,7 @@ impl<'p> Checker<'p> {
     /// holds for the same abort (`key`), if any.
     pub(super) fn join_unwinding(
         &mut self,
-        ctx: &Ctx,
+        ctx: &mut Ctx,
         unwinding: &mut BTreeMap<Level, BTreeMap<UnwindKey, Unwinding>>,
         stop: Level,
         key: UnwindKey,
@@ -753,7 +779,7 @@ impl<'p> Checker<'p> {
     /// Joins path `f` into the abort path `aborted` holds for target `t`, if any.
     pub(super) fn join_aborted(
         &mut self,
-        ctx: &Ctx,
+        ctx: &mut Ctx,
         aborted: &mut BTreeMap<Level, Flow>,
         t: Level,
         f: Flow,
@@ -769,7 +795,13 @@ impl<'p> Checker<'p> {
     /// The abort paths that structured exits crossing the `with` at level `w` took on their way
     /// (in a `finally` they ran): those to the `with` and those stopped at it, moved from each
     /// exit's path in `flow.exits` to `flow`'s, where the `with` takes up its own.
-    pub(super) fn claim_exit_aborts(&mut self, ctx: &Ctx, flow: &mut Flow, w: Level, span: Span) {
+    pub(super) fn claim_exit_aborts(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        w: Level,
+        span: Span,
+    ) {
         let mut aborted = Vec::new();
         let mut unwinding = Vec::new();
         for (ef, _) in flow.exits.values_mut() {
@@ -790,7 +822,7 @@ impl<'p> Checker<'p> {
     /// `return` would double them.
     pub(super) fn join_exit(
         &mut self,
-        ctx: &Ctx,
+        ctx: &mut Ctx,
         exits: &mut Exits,
         t: (Level, bool),
         f: Flow,
@@ -808,7 +840,7 @@ impl<'p> Checker<'p> {
     }
 
     /// Joins path `other` into `*flow`.
-    pub(super) fn absorb(&mut self, ctx: &Ctx, flow: &mut Flow, other: Flow, span: Span) {
+    pub(super) fn absorb(&mut self, ctx: &mut Ctx, flow: &mut Flow, other: Flow, span: Span) {
         let normal = std::mem::take(flow);
         *flow = self.merge(ctx, normal, other, span);
     }
@@ -862,16 +894,23 @@ impl<'p> Checker<'p> {
         (owned, maybe)
     }
 
-    /// R-Init where two live paths join: a value initialised differently on them would need a
-    /// hidden flag.
+    /// R-Init where two live paths join, each its uninitialised storage and what it owns: a
+    /// value initialised differently on them would need a hidden flag. A local one path moved
+    /// out or destroyed is moved after the join, whatever the other left unset: only a store of
+    /// it whole gives it a value again (W-Move).
     pub(super) fn join_uninit(
         &mut self,
         ctx: &Ctx,
-        mut au: BTreeMap<usize, BTreeSet<String>>,
-        mut bu: BTreeMap<usize, BTreeSet<String>>,
+        (mut au, a_owned): (BTreeMap<usize, BTreeSet<String>>, &[bool]),
+        (mut bu, b_owned): (BTreeMap<usize, BTreeSet<String>>, &[bool]),
         span: Span,
     ) -> BTreeMap<usize, BTreeSet<String>> {
         let mut out = BTreeMap::new();
+        let moved = |id: usize, unset: bool, owned: &[bool]| {
+            !unset
+                && !owned.get(id).copied().unwrap_or(false)
+                && matches!(ctx.locals[id].kind, LocalKind::Var(_))
+        };
         let ids: BTreeSet<usize> = au.keys().chain(bu.keys()).copied().collect();
         for id in ids {
             match (au.remove(&id), bu.remove(&id)) {
@@ -889,6 +928,8 @@ impl<'p> Checker<'p> {
                             "`{label}` is initialised differently on the paths that join here"
                         );
                         self.err(Rule::Init, span, msg);
+                    } else if moved(id, x.is_some(), a_owned) || moved(id, y.is_some(), b_owned) {
+                        continue;
                     }
                     let both = x.zip(y).map(|(x, y)| x.intersection(&y).cloned().collect());
                     out.insert(id, both.unwrap_or_default());

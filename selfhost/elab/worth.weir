@@ -1,6 +1,7 @@
 // A `const` named in a pattern (docs/surface.md §5 "Patterns"): its value, read off its initialiser,
 // which the tree of tests needs before any code runs. A literal, another such `const`, a bound of an
-// integer type, or operators over them.
+// integer type, or operators over them; elab::resolve reads one made of parts.
+use ast::{Mutability};
 use elab::cx::{Cx};
 use elab::hir::{BinOp, Expr, ExprId, FileId, Path, UnOp};
 use elab::name::{Name, SELF_TY};
@@ -72,13 +73,34 @@ impl Width {
     }
 }
 
-// The integer type of `const` `c`, `None` where it is of another.
-pub fn width(cx: &Cx, c: ConstId) -> Option<Width> with Panic {
-    match cx.types.get(cx.prog.const_of(c).ty) {
+// Integer type `t`, `None` where it is another.
+pub fn width(cx: &Cx, t: TyId) -> Option<Width> with Panic {
+    match cx.form_of(t) {
         Ty::Int => Some(Width::of(None)),
         Ty::Fixed(t) => Some(Width::of(Some(t))),
         _ => None,
     }
+}
+
+// Whether a pattern compares two values of type `t` whole.
+pub fn is_whole(cx: &Cx, t: TyId) -> Bool with Panic {
+    match cx.form_of(t) {
+        Ty::Int | Ty::Fixed(_) | Ty::Bool | Ty::Char | Ty::Str => true,
+        Ty::Borrow(Mutability::Shared, u, _) => {
+            if let Ty::Slice(e) = cx.form_of(u) {
+                cx.form_of(e) is Ty::Fixed(IntTy::U8)
+            } else {
+                false
+            }
+        },
+        _ => false,
+    }
+}
+
+// The initialiser of `c`, which is written in its file.
+pub fn initial(cx: &Cx, c: ConstId) -> ExprId with Panic {
+    let from = usize::from(cx.prog.const_of(c).from);
+    cx.hir.consts[from].init.expect("a pattern's `const` has a value")
 }
 
 // The `const` that a bare `n` names in file `f`.
@@ -107,8 +129,7 @@ pub fn at(cx: &mut Cx, f: FileId, p: Path, own: Option<TyId>) -> Option<ConstId>
 pub fn value(cx: &mut Cx, c: ConstId) -> Value with Alloc, Panic, Refuse {
     if let Some(&v) = cx.worth.get(&c) { return v };
     let row = cx.prog.const_of(c);
-    let init = cx.hir.consts[usize::from(row.from)].init.expect("a pattern's `const` has a value");
-    let v = eval(cx, init, row.file, width(cx, c));
+    let v = eval(cx, initial(cx, c), row.file, width(cx, row.ty));
     cx.worth.insert(c, v);
     v
 }
@@ -127,7 +148,11 @@ fn truth(cx: &mut Cx, e: ExprId, f: FileId) -> Bool with Alloc, Panic, Refuse {
 
 // `e`, written in file `f` in an initialiser whose integers are `w`. The checker has judged that
 // each step is in its type.
-fn eval(cx: &mut Cx, e: ExprId, f: FileId, w: Option<Width>) -> Value with Alloc, Panic, Refuse {
+pub fn eval(cx: &mut Cx, e: ExprId, f: FileId, w: Option<Width>) -> Value with
+    Alloc,
+    Panic,
+    Refuse,
+{
     match (cx.hir.get(e), w) {
         (Expr::Int(n, _), _) => Value::Int(n),
         (Expr::Byte(b), _) => Value::Int(u64::from(b)),

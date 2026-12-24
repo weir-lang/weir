@@ -1,0 +1,813 @@
+// The checker's types: Core W's (docs/core.md §1), interned, so a type is a `TyId` and one written
+// a thousand times is one row.
+//
+// Nothing in a type is a name. A region is its binder's number, unique in the program, so a region
+// is one whatever hides its name, and a type parameter is its row (check::decl). A signature's own
+// `_`, regions and parameters are replaced where it is used (`Inst`, `Types::at`). A region binder of
+// a `fn` type is how many such types are between it and its use, and which of its binders it is
+// (`Region::Bound`), so two types that differ in what they call it are one.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use ast::{BoundAttr, BoundOptIn, Count, GroundSpec, Kind, Lane, Mutability, RegionClass};
+use elab::name;
+use elab::name::{Name};
+use table::{Interned, List, Lists};
+use token::{FloatTy, IntTy};
+
+pub struct TyId(pub u32): forget copy;
+
+// Rows of the program's tables (check::decl).
+pub struct DataId(pub u32): forget copy;
+
+pub struct EffectId(pub u32): forget copy;
+
+pub struct ConstId(pub u32): forget copy;
+
+pub struct ParamId(pub u32): forget copy;
+
+// A region binder of the program: a region parameter, an owner, an allocator's capability.
+pub struct RegionId(pub u32): forget copy;
+
+impl Eq for TyId = DeriveEq;
+impl Hash for TyId = DeriveHash;
+impl Eq for DataId = DeriveEq;
+impl Hash for DataId = DeriveHash;
+impl Eq for EffectId = DeriveEq;
+impl Hash for EffectId = DeriveHash;
+impl Eq for ConstId = DeriveEq;
+impl Hash for ConstId = DeriveHash;
+impl Eq for ParamId = DeriveEq;
+impl Hash for ParamId = DeriveHash;
+impl Eq for RegionId = DeriveEq;
+impl Hash for RegionId = DeriveHash;
+
+pub enum Region: forget copy {
+    // `_`: the caller's. In `main` it is the heap, in a `const` the compile-time root's
+    // (check::cx `Here::ambient`).
+    Ambient,
+    // A struct's or enum's own, in its fields; an owner's, in what it lists.
+    Home,
+    Heap,
+    // The compile-time root's.
+    Ct,
+    // Memory no region of the program owns, which only a `Ptr[foreign]` points at.
+    Foreign,
+    Of(RegionId),
+    // Binder `.1` of the `fn` type `.0` binding types out.
+    Bound(u32, u32),
+    // One nothing binds, by its name: reported where it is written, and itself alone after. `NONE`:
+    // that of an owner whose type a fault hides, which may be any.
+    Lost(Name),
+}
+
+pub enum Len: forget copy {
+    Lit(u64),
+    // A `const`'s, whose value is not known.
+    Const(ConstId),
+}
+
+pub enum Ty: forget copy {
+    // An expression's whose fault is reported: it is every type.
+    Error,
+    Unit,
+    Int,
+    Bool,
+    Char,
+    Str,
+    Never,
+    Fixed(IntTy),
+    Float(FloatTy),
+    // A struct or enum in its home, when it has one (R-Home), at its type arguments.
+    Named(DataId, Option<Region>, List<TyId>),
+    Boxed(Region, TyId),
+    // A borrow; of a `Slice`, a view. Its origins are the signature's that writes them
+    // (check::decl).
+    Borrow(Mutability, TyId),
+    Ref(Region, TyId),
+    Ptr(Region, TyId),
+    Mem(Region),
+    Slice(TyId),
+    Gen(Region, TyId),
+    Rc(Count, Region, TyId),
+    Cont(TyId, Kind),
+    Queue(TyId, Kind),
+    // `queue()`'s, and `slots[c]()`'s: any `Queue`, any `Slots`.
+    NewQueue,
+    NewSlots,
+    Waker,
+    Fd,
+    Group,
+    Atomic(TyId),
+    Mutex(TyId),
+    Slots(TyId, Kind),
+    // A region owner: the region it owns where a binder names it (its brand, R-Owner), and its
+    // release list.
+    Owner(RegionClass, Option<Region>, List<TyId>),
+    Fn(FnTyId),
+    // `Box[r] dyn [mut] [&] fn …`; `true`: marked `&`.
+    Dyn(Region, Mutability, Bool, FnTyId),
+    Param(ParamId),
+    Simd(Len, Lane),
+    Mask(Len, Lane),
+    Array(Len, TyId),
+    // A handler's answer type where no clause fixes it, as its clauses see it (R-Bound).
+    Answer,
+}
+
+pub struct FnTyId(pub u32): forget copy;
+
+pub struct FnTy: forget copy {
+    // How many regions it binds.
+    pub regions: u32,
+    pub caps: List<CapTy>,
+    pub params: List<TyId>,
+    pub ret: TyId,
+    pub portable: Bool,
+}
+
+// A capability parameter, as a type has it: an effect at its arguments, the region it serves and its
+// bound.
+pub struct CapTy: forget copy {
+    pub effect: EffectId,
+    pub args: List<TyId>,
+    // `None` for one of an effect that serves none.
+    pub region: Option<Region>,
+    pub bound: BoundId,
+}
+
+pub struct BoundId(pub u32): forget copy;
+
+pub const NO_BOUND: BoundId = BoundId(0);
+
+// A capability parameter's bound (docs/syntax.md).
+pub struct Bound: forget copy {
+    pub kinds: List<OpKind>,
+    pub attrs: List<BoundAttr>,
+    pub opt_in: List<BoundOptIn>,
+    pub row: Option<List<RowAtom>>,
+    pub inside: List<Inside>,
+}
+
+pub struct OpKind: forget copy {
+    pub op: Name,
+    pub kind: Kind,
+}
+
+pub enum RowAtom: forget copy {
+    Name(Name),
+    // `names any` or `names except { … }`, then its `ground`.
+    Rest(Option<List<Name>>, Option<GroundSpec>),
+}
+
+pub enum Inside: forget copy {
+    // The capability parameter of the same list at this place.
+    Cap(u32),
+    // Another parameter, or a name that is none.
+    Other(Name),
+    Captures,
+}
+
+impl Eq for Region = DeriveEq;
+impl Hash for Region = DeriveHash;
+impl Eq for Len = DeriveEq;
+impl Hash for Len = DeriveHash;
+impl Eq for Ty = DeriveEq;
+impl Hash for Ty = DeriveHash;
+impl Eq for FnTyId = DeriveEq;
+impl Hash for FnTyId = DeriveHash;
+impl Eq for FnTy = DeriveEq;
+impl Hash for FnTy = DeriveHash;
+impl Eq for CapTy = DeriveEq;
+impl Hash for CapTy = DeriveHash;
+impl Eq for BoundId = DeriveEq;
+impl Hash for BoundId = DeriveHash;
+impl Eq for Bound = DeriveEq;
+impl Hash for Bound = DeriveHash;
+impl Eq for OpKind = DeriveEq;
+impl Hash for OpKind = DeriveHash;
+impl Eq for RowAtom = DeriveEq;
+impl Hash for RowAtom = DeriveHash;
+impl Eq for Inside = DeriveEq;
+impl Hash for Inside = DeriveHash;
+
+// The types every program has, at the numbers `Types::new` gives them.
+pub const ERROR: TyId = TyId(0);
+pub const UNIT: TyId = TyId(1);
+pub const INT: TyId = TyId(2);
+pub const BOOL: TyId = TyId(3);
+pub const CHAR: TyId = TyId(4);
+pub const STR: TyId = TyId(5);
+pub const NEVER: TyId = TyId(6);
+pub const U8: TyId = TyId(7);
+pub const U16: TyId = TyId(8);
+pub const U32: TyId = TyId(9);
+pub const U64: TyId = TyId(10);
+pub const USIZE: TyId = TyId(11);
+pub const F32: TyId = TyId(12);
+pub const F64: TyId = TyId(13);
+// `&Slice u8` and `&mut Slice u8`.
+pub const BYTES: TyId = TyId(15);
+pub const BYTES_MUT: TyId = TyId(16);
+pub const GROUP: TyId = TyId(17);
+
+pub const NO_TYS: List<TyId> = List(0);
+
+// What a type mentions, a set, so a walk looking for something skips a type without it.
+struct Mentions(u8): forget copy;
+
+impl Mentions {
+    const NOTHING: Mentions = Mentions(0);
+    const PARAM: Mentions = Mentions(1);
+    // A region but `home`.
+    const REGION: Mentions = Mentions(2);
+    const HOME: Mentions = Mentions(4);
+    const ERROR: Mentions = Mentions(8);
+    const REGIONS: Mentions = Mentions(2 | 4);
+    // What a use of a declaration replaces.
+    const LEAVES: Mentions = Mentions(1 | 2 | 4);
+
+    fn and(self, o: Mentions) -> Mentions {
+        Mentions(self.0 | o.0)
+    }
+
+    fn any(self, o: Mentions) -> Bool {
+        self.0 & o.0 != 0
+    }
+
+    fn without(self, o: Mentions) -> Mentions {
+        Mentions(self.0 & !o.0)
+    }
+}
+
+// What `Types::rebuild` puts in a type's leaves.
+effect Leaves {
+    fn param(p: ParamId) -> Option<TyId>;
+    // `depth`: how many `fn` types that bind regions are around it.
+    fn region(r: Region, depth: u32) -> Region;
+}
+
+pub struct Types {
+    rows: Interned<Ty>,
+    marks: Buf<Mentions>,
+    tys: Lists<TyId>,
+    fns: Interned<FnTy>,
+    bounds: Interned<Bound>,
+    pub caps: Lists<CapTy>,
+    pub names: Lists<Name>,
+    pub kinds: Lists<OpKind>,
+    pub attrs: Lists<BoundAttr>,
+    pub opt_ins: Lists<BoundOptIn>,
+    pub atoms: Lists<RowAtom>,
+    pub insides: Lists<Inside>,
+}
+
+impl Types {
+    pub fn new() -> Types with Alloc, Panic {
+        let t = Types {
+            rows: Interned::new(),
+            marks: Buf::new(),
+            tys: Lists::new(),
+            fns: Interned::new(),
+            bounds: Interned::new(),
+            caps: Lists::new(),
+            names: Lists::new(),
+            kinds: Lists::new(),
+            attrs: Lists::new(),
+            opt_ins: Lists::new(),
+            atoms: Lists::new(),
+            insides: Lists::new(),
+        };
+        let slice = TyId(14);
+        for (ty, id) in [
+            (Ty::Error, ERROR),
+            (Ty::Unit, UNIT),
+            (Ty::Int, INT),
+            (Ty::Bool, BOOL),
+            (Ty::Char, CHAR),
+            (Ty::Str, STR),
+            (Ty::Never, NEVER),
+            (Ty::Fixed(IntTy::U8), U8),
+            (Ty::Fixed(IntTy::U16), U16),
+            (Ty::Fixed(IntTy::U32), U32),
+            (Ty::Fixed(IntTy::U64), U64),
+            (Ty::Fixed(IntTy::Usize), USIZE),
+            (Ty::Float(FloatTy::F32), F32),
+            (Ty::Float(FloatTy::F64), F64),
+            (Ty::Slice(U8), slice),
+            (Ty::Borrow(Mutability::Shared, slice), BYTES),
+            (Ty::Borrow(Mutability::Mut, slice), BYTES_MUT),
+            (Ty::Group, GROUP),
+        ] { if t.of(ty) != id { Panic.panic("a well-known type is not where its number says") } };
+        t.bound(Bound {
+            kinds: List(0),
+            attrs: List(0),
+            opt_in: List(0),
+            row: None,
+            inside: List(0),
+        });
+        t
+    }
+
+    pub fn of(&mut self, t: Ty) -> TyId with Alloc, Panic {
+        let i = self.rows.id(t);
+        if usize::from(i) == self.marks.len() {
+            let m = self.mentions(t);
+            self.marks.push(m)
+        };
+        TyId(i)
+    }
+
+    pub fn get(&self, t: TyId) -> Ty with Panic {
+        self.rows.row(t.0)
+    }
+
+    // The struct or enum `t` is an instance of.
+    pub fn head(&self, t: TyId) -> Option<DataId> with Panic {
+        if let Ty::Named(d, _, _) = self.get(t) { Some(d) } else { None }
+    }
+
+    pub fn list(&mut self, ts: &[TyId]) -> List<TyId> with Alloc, Panic {
+        self.tys.list(ts)
+    }
+
+    pub fn tys(&self, l: List<TyId>) -> &[TyId] with Panic {
+        self.tys.get(l)
+    }
+
+    pub fn fn_id(&mut self, f: FnTy) -> FnTyId with Alloc, Panic {
+        FnTyId(self.fns.id(f))
+    }
+
+    pub fn fn_of(&self, f: FnTyId) -> FnTy with Panic {
+        self.fns.row(f.0)
+    }
+
+    pub fn bound(&mut self, b: Bound) -> BoundId with Alloc, Panic {
+        BoundId(self.bounds.id(b))
+    }
+
+    pub fn bound_of(&self, b: BoundId) -> Bound with Panic {
+        self.bounds.row(b.0)
+    }
+
+    pub fn borrow(&mut self, m: Mutability, t: TyId) -> TyId with Alloc, Panic {
+        self.of(Ty::Borrow(m, t))
+    }
+
+    // `&Slice T`, `&mut Slice T`.
+    pub fn view(&mut self, m: Mutability, elem: TyId) -> TyId with Alloc, Panic {
+        let s = self.of(Ty::Slice(elem));
+        self.borrow(m, s)
+    }
+
+    // Whether a fault reported in it makes it every type at some depth.
+    pub fn has_error(&self, t: TyId) -> Bool with Panic {
+        self.has(t, Mentions::ERROR)
+    }
+
+    // Whether it names `home`, so a value of it in a field is in the field's home.
+    pub fn has_home(&self, t: TyId) -> Bool with Panic {
+        self.has(t, Mentions::HOME)
+    }
+
+    pub fn has_params(&self, t: TyId) -> Bool with Panic {
+        self.has(t, Mentions::PARAM)
+    }
+
+    pub fn has_regions(&self, t: TyId) -> Bool with Panic {
+        self.has(t, Mentions::REGIONS)
+    }
+
+    fn has(&self, t: TyId, what: Mentions) -> Bool with Panic {
+        self.mark(t).any(what)
+    }
+
+    // What `*` and `.` reach through a borrow, box, count, handle or region reference.
+    pub fn pointee(&self, t: TyId) -> Option<TyId> with Panic {
+        match self.get(t) {
+            Ty::Borrow(_, u) | Ty::Boxed(_, u) | Ty::Ref(_, u) | Ty::Rc(_, _, u) => Some(u),
+            Ty::Gen(_, u) => Some(u),
+            _ => None,
+        }
+    }
+
+    // `t` past every borrow.
+    pub fn stripped(&self, t: TyId) -> TyId with Panic {
+        let t = t;
+        while let Ty::Borrow(_, u) = self.get(t) { t = u };
+        t
+    }
+
+    // The element of a view.
+    pub fn viewed(&self, t: TyId) -> Option<(Mutability, TyId)> with Panic {
+        let Ty::Borrow(m, u) = self.get(t) else { return None };
+        let Ty::Slice(e) = self.get(u) else { return None };
+        Some((m, e))
+    }
+
+    fn mentions(&self, t: Ty) -> Mentions with Panic {
+        match t {
+            Ty::Error => Mentions::ERROR,
+            Ty::Param(_) => Mentions::PARAM,
+            Ty::Named(_, r, ts) => {
+                let m = self.all(ts);
+                if let Some(r) = r { m = m.and(region_mark(r)) };
+                m
+            },
+            Ty::Boxed(r, u) | Ty::Ref(r, u) | Ty::Ptr(r, u) | Ty::Gen(r, u) | Ty::Rc(_, r, u) => {
+                region_mark(r).and(self.mark(u))
+            },
+            Ty::Borrow(_, u) | Ty::Slice(u) | Ty::Array(_, u) | Ty::Atomic(u) => self.mark(u),
+            Ty::Mutex(u) | Ty::Cont(u, _) | Ty::Queue(u, _) | Ty::Slots(u, _) => self.mark(u),
+            Ty::Mem(r) => region_mark(r),
+            // `home` in what it lists is its own region, whatever holds it.
+            Ty::Owner(_, r, ts) => {
+                let m = self.all(ts).without(Mentions::HOME);
+                if let Some(r) = r { m = m.and(region_mark(r)) };
+                m
+            },
+            Ty::Fn(f) => self.fn_mark(f),
+            Ty::Dyn(r, _, _, f) => region_mark(r).and(self.fn_mark(f)),
+            Ty::Unit | Ty::Int | Ty::Bool | Ty::Char | Ty::Str | Ty::Never => Mentions::NOTHING,
+            Ty::Fixed(_) | Ty::Float(_) | Ty::Simd(_, _) | Ty::Mask(_, _) => Mentions::NOTHING,
+            Ty::NewQueue | Ty::NewSlots | Ty::Waker | Ty::Fd | Ty::Group => Mentions::NOTHING,
+            Ty::Answer => Mentions::NOTHING,
+        }
+    }
+
+    fn mark(&self, t: TyId) -> Mentions with Panic {
+        self.marks[usize::from(t.0)]
+    }
+
+    fn all(&self, ts: List<TyId>) -> Mentions with Panic {
+        let m = Mentions::NOTHING;
+        for &t in self.tys(ts) { m = m.and(self.mark(t)) };
+        m
+    }
+
+    fn fn_mark(&self, f: FnTyId) -> Mentions with Panic {
+        let f = self.fn_of(f);
+        let m = self.all(f.params).and(self.mark(f.ret));
+        for &c in self.caps.get(f.caps) {
+            m = m.and(self.all(c.args));
+            if let Some(r) = c.region { m = m.and(region_mark(r)) }
+        };
+        m
+    }
+
+    // The types written directly in `t`, in `out`, the arguments of a `fn` type's capabilities
+    // first.
+    pub fn inside(&self, t: TyId, out: &mut Buf<TyId>) with Alloc, Panic {
+        match self.get(t) {
+            Ty::Boxed(_, u) | Ty::Ref(_, u) | Ty::Ptr(_, u) | Ty::Gen(_, u) | Ty::Rc(_, _, u) => {
+                out.push(u)
+            },
+            Ty::Borrow(_, u) | Ty::Slice(u) | Ty::Array(_, u) | Ty::Atomic(u) => out.push(u),
+            Ty::Mutex(u) | Ty::Cont(u, _) | Ty::Queue(u, _) | Ty::Slots(u, _) => out.push(u),
+            Ty::Named(_, _, us) | Ty::Owner(_, _, us) => out.extend_from_slice(self.tys(us)),
+            Ty::Fn(f) | Ty::Dyn(_, _, _, f) => {
+                let f = self.fn_of(f);
+                for c in self.caps.get(f.caps) { out.extend_from_slice(self.tys(c.args)) };
+                out.extend_from_slice(self.tys(f.params));
+                out.push(f.ret)
+            },
+            _ => (),
+        }
+    }
+
+    // Every region `t` names, first written first, in `out`, one as often as it is named: a
+    // `fn` type's own binders and an owner's `home` are not among them.
+    pub fn regions(&self, t: TyId, out: &mut Buf<Region>) with Alloc, Panic {
+        self.regions_under(t, 0, out)
+    }
+
+    fn regions_under(&self, t: TyId, depth: u32, out: &mut Buf<Region>) with Alloc, Panic {
+        if !self.has(t, Mentions::REGIONS) { return };
+        match self.get(t) {
+            Ty::Named(_, r, ts) => {
+                if let Some(r) = r { named(r, depth, out) };
+                for &u in self.tys(ts) { self.regions_under(u, depth, out) }
+            },
+            Ty::Boxed(r, u) | Ty::Ref(r, u) | Ty::Ptr(r, u) | Ty::Gen(r, u) | Ty::Rc(_, r, u) => {
+                named(r, depth, out);
+                self.regions_under(u, depth, out)
+            },
+            Ty::Mem(r) => named(r, depth, out),
+            Ty::Borrow(_, u) | Ty::Slice(u) | Ty::Array(_, u) | Ty::Atomic(u) => {
+                self.regions_under(u, depth, out)
+            },
+            Ty::Mutex(u) | Ty::Cont(u, _) | Ty::Queue(u, _) | Ty::Slots(u, _) => {
+                self.regions_under(u, depth, out)
+            },
+            Ty::Owner(_, r, ts) => {
+                if let Some(r) = r { named(r, depth, out) };
+                let inner: Buf<Region> = Buf::new();
+                for &u in self.tys(ts) { self.regions_under(u, depth, &mut inner) };
+                for &r in &inner { if r != Region::Home { out.push(r) } }
+            },
+            Ty::Fn(f) => self.fn_regions(f, depth, out),
+            Ty::Dyn(r, _, _, f) => {
+                named(r, depth, out);
+                self.fn_regions(f, depth, out)
+            },
+            _ => (),
+        }
+    }
+
+    fn fn_regions(&self, f: FnTyId, depth: u32, out: &mut Buf<Region>) with Alloc, Panic {
+        let f = self.fn_of(f);
+        let depth = if f.regions == 0 { depth } else { depth + 1 };
+        for &c in self.caps.get(f.caps) {
+            if let Some(r) = c.region { named(r, depth, out) };
+            for &u in self.tys(c.args) { self.regions_under(u, depth, out) }
+        };
+        for &u in self.tys(f.params) { self.regions_under(u, depth, out) };
+        self.regions_under(f.ret, depth, out)
+    }
+
+    // `t` with the leaves `Leaves` gives; a part that mentions none of `what` is kept unread.
+    fn rebuild(&mut self, t: TyId, what: Mentions, depth: u32) -> TyId with Alloc, Panic, Leaves {
+        if !self.has(t, what) { return t };
+        match self.get(t) {
+            Ty::Param(p) => param(p) ?? t,
+            Ty::Named(d, r, ts) => {
+                let r = if let Some(r) = r { Some(placed(r, what, depth)) } else { None };
+                let ts = self.rebuild_all(ts, what, depth);
+                self.of(Ty::Named(d, r, ts))
+            },
+            Ty::Boxed(r, u) => {
+                let u = self.rebuild(u, what, depth);
+                self.of(Ty::Boxed(placed(r, what, depth), u))
+            },
+            Ty::Borrow(m, u) => {
+                let u = self.rebuild(u, what, depth);
+                self.of(Ty::Borrow(m, u))
+            },
+            Ty::Ref(r, u) => {
+                let u = self.rebuild(u, what, depth);
+                self.of(Ty::Ref(placed(r, what, depth), u))
+            },
+            Ty::Ptr(r, u) => {
+                let u = self.rebuild(u, what, depth);
+                self.of(Ty::Ptr(placed(r, what, depth), u))
+            },
+            Ty::Mem(r) => self.of(Ty::Mem(placed(r, what, depth))),
+            Ty::Slice(u) => {
+                let u = self.rebuild(u, what, depth);
+                self.of(Ty::Slice(u))
+            },
+            Ty::Gen(r, u) => {
+                let u = self.rebuild(u, what, depth);
+                self.of(Ty::Gen(placed(r, what, depth), u))
+            },
+            Ty::Rc(c, r, u) => {
+                let u = self.rebuild(u, what, depth);
+                self.of(Ty::Rc(c, placed(r, what, depth), u))
+            },
+            Ty::Cont(u, k) => {
+                let u = self.rebuild(u, what, depth);
+                self.of(Ty::Cont(u, k))
+            },
+            Ty::Queue(u, k) => {
+                let u = self.rebuild(u, what, depth);
+                self.of(Ty::Queue(u, k))
+            },
+            Ty::Atomic(u) => {
+                let u = self.rebuild(u, what, depth);
+                self.of(Ty::Atomic(u))
+            },
+            Ty::Mutex(u) => {
+                let u = self.rebuild(u, what, depth);
+                self.of(Ty::Mutex(u))
+            },
+            Ty::Slots(u, k) => {
+                let u = self.rebuild(u, what, depth);
+                self.of(Ty::Slots(u, k))
+            },
+            Ty::Owner(c, r, ts) => {
+                let r = if let Some(r) = r { Some(placed(r, what, depth)) } else { None };
+                // What it lists is in its own `home`.
+                let ts = self.rebuild_all(ts, what.without(Mentions::HOME), depth);
+                self.of(Ty::Owner(c, r, ts))
+            },
+            Ty::Fn(f) => {
+                let f = self.rebuild_fn(f, what, depth);
+                self.of(Ty::Fn(f))
+            },
+            Ty::Dyn(r, m, holds, f) => {
+                let f = self.rebuild_fn(f, what, depth);
+                self.of(Ty::Dyn(placed(r, what, depth), m, holds, f))
+            },
+            Ty::Array(n, u) => {
+                let u = self.rebuild(u, what, depth);
+                self.of(Ty::Array(n, u))
+            },
+            _ => t,
+        }
+    }
+
+    fn rebuild_all(&mut self, l: List<TyId>, what: Mentions, depth: u32) -> List<TyId> with
+        Alloc,
+        Panic,
+        Leaves,
+    {
+        if !self.all(l).any(what) { return l };
+        let out: Buf<TyId> = Buf::new();
+        for i in 0..self.tys(l).len() {
+            let t = self.tys(l)[i];
+            out.push(self.rebuild(t, what, depth))
+        };
+        self.list(&out)
+    }
+
+    fn rebuild_fn(&mut self, f: FnTyId, what: Mentions, depth: u32) -> FnTyId with
+        Alloc,
+        Panic,
+        Leaves,
+    {
+        let f = self.fn_of(f);
+        let depth = if f.regions == 0 { depth } else { depth + 1 };
+        let params = self.rebuild_all(f.params, what, depth);
+        let ret = self.rebuild(f.ret, what, depth);
+        let caps = self.rebuild_caps(f.caps, what, depth);
+        self.fn_id(FnTy { caps, params, ret, ..f })
+    }
+
+    fn rebuild_caps(&mut self, l: List<CapTy>, what: Mentions, depth: u32) -> List<CapTy> with
+        Alloc,
+        Panic,
+        Leaves,
+    {
+        let out: Buf<CapTy> = Buf::new();
+        for i in 0..self.caps.get(l).len() {
+            let c = self.caps.get(l)[i];
+            if let Some(r) = c.region { c.region = Some(placed(r, what, depth)) };
+            c.args = self.rebuild_all(c.args, what, depth);
+            out.push(c)
+        };
+        self.caps.list(&out)
+    }
+
+    // `t`, of a declaration's signature, as one use of it reads it.
+    pub fn at(&mut self, t: TyId, i: &Inst) -> TyId with Alloc, Panic {
+        with Read(i);
+        self.rebuild(t, Mentions::LEAVES, 0)
+    }
+
+    pub fn all_at(&mut self, l: List<TyId>, i: &Inst) -> List<TyId> with Alloc, Panic {
+        with Read(i);
+        self.rebuild_all(l, Mentions::LEAVES, 0)
+    }
+
+    pub fn cap_at(&mut self, c: CapTy, i: &Inst) -> CapTy with Alloc, Panic {
+        with Read(i);
+        if let Some(r) = c.region { c.region = Some(region(r, 0)) };
+        c.args = self.rebuild_all(c.args, Mentions::LEAVES, 0);
+        c
+    }
+
+    // `t` with region `from` read as `to`.
+    pub fn moved(&mut self, t: TyId, from: Region, to: Region) -> TyId with Alloc, Panic {
+        with Swap(from, to);
+        self.rebuild(t, Mentions::REGIONS, 0)
+    }
+
+    // `t` with its regions forgotten: two types are one up to regions when theirs are.
+    pub fn bare(&mut self, t: TyId) -> TyId with Alloc, Panic {
+        with Forgotten;
+        self.rebuild(t, Mentions::REGIONS, 0)
+    }
+
+    pub fn bare_all(&mut self, l: List<TyId>) -> List<TyId> with Alloc, Panic {
+        with Forgotten;
+        self.rebuild_all(l, Mentions::REGIONS, 0)
+    }
+
+    // `f`, a `fn` type being called, with its own binders at `regions`: it binds none after.
+    pub fn opened(&mut self, f: FnTyId, regions: &[Region]) -> FnTy with Alloc, Panic {
+        let f = self.fn_of(f);
+        if f.regions == 0 { return f };
+        with Open(regions);
+        let what = Mentions::REGIONS;
+        let params = self.rebuild_all(f.params, what, 0);
+        let ret = self.rebuild(f.ret, what, 0);
+        let caps = self.rebuild_caps(f.caps, what, 0);
+        FnTy { regions: 0, caps, params, ret, ..f }
+    }
+
+    // The region an owner that `t` is or borrows is branded with.
+    pub fn brand(&self, t: TyId) -> Option<Region> with Panic {
+        let Ty::Owner(_, r, _) = self.get(self.stripped(t)) else { return None };
+        r
+    }
+
+    // `t` with the owner it is or borrows branded `r`.
+    pub fn branded(&mut self, t: TyId, r: Option<Region>) -> TyId with Alloc, Panic {
+        match self.get(t) {
+            Ty::Owner(c, _, ts) => self.of(Ty::Owner(c, r, ts)),
+            Ty::Borrow(m, u) => {
+                let u = self.branded(u, r);
+                self.borrow(m, u)
+            },
+            _ => t,
+        }
+    }
+}
+
+fn region_mark(r: Region) -> Mentions {
+    match r {
+        Region::Home => Mentions::HOME,
+        Region::Heap | Region::Ct | Region::Foreign => Mentions::REGION,
+        Region::Ambient | Region::Of(_) | Region::Bound(_, _) => Mentions::REGION,
+        Region::Lost(n) => if n == name::NONE {
+            Mentions::REGION.and(Mentions::ERROR)
+        } else {
+            Mentions::REGION
+        },
+    }
+}
+
+// The region for `r`, met `under` binding types deep; `home` is kept where `what` leaves it out.
+fn placed(r: Region, what: Mentions, under: u32) -> Region with Leaves {
+    if r == Region::Home && !what.any(Mentions::HOME) { r } else { region(r, under) }
+}
+
+// Adds `r`, met `depth` binding types deep, but for one of their own binders.
+fn named(r: Region, depth: u32, out: &mut Buf<Region>) with Alloc {
+    if let Region::Bound(d, _) = r { if d < depth { return } };
+    out.push(r)
+}
+
+// What a declaration's parameters stand for at one use of it. `_` and `home` are regions of the
+// declaration too: the ambient region of the call, and the home of the value.
+pub struct Inst {
+    pub types: Buf<(ParamId, TyId)>,
+    pub regions: Buf<(RegionId, Region)>,
+    pub ambient: Region,
+    pub home: Region,
+}
+
+impl Inst {
+    // Nothing replaced.
+    pub fn new() -> Inst with Alloc {
+        Inst {
+            types: Buf::new(),
+            regions: Buf::new(),
+            ambient: Region::Ambient,
+            home: Region::Home,
+        }
+    }
+
+    pub fn region(&self, r: Region) -> Region {
+        match r {
+            Region::Ambient => self.ambient,
+            Region::Home => self.home,
+            Region::Of(n) => {
+                for &(m, s) in &self.regions { if m == n { return s } };
+                r
+            },
+            _ => r,
+        }
+    }
+}
+
+handler Read(i: &Inst) for Leaves {
+    fn param(p) {
+        let i = self.i;
+        for &(q, t) in &i.types { if q == p { return Some(t) } };
+        None
+    }
+    fn region(r, _depth) {
+        self.i.region(r)
+    }
+}
+
+handler Swap(from: Region, to: Region) for Leaves {
+    fn param(_p) {
+        None
+    }
+    fn region(r, _depth) {
+        if r == self.from { self.to } else { r }
+    }
+}
+
+handler Forgotten for Leaves {
+    fn param(_p) {
+        None
+    }
+    fn region(r, _depth) {
+        if r is Region::Bound(_, _) { r } else { Region::Heap }
+    }
+}
+
+handler Open(regions: &[Region]) for Leaves {
+    fn param(_p) {
+        None
+    }
+    fn region(r, under) {
+        let Region::Bound(d, k) = r else { return r };
+        let k = usize::from(k);
+        let regions = self.regions;
+        if d == under && k < regions.len() { regions[k] } else { r }
+    }
+}

@@ -5,17 +5,22 @@
 // capabilities are, which switches on the number to that literal's function for those handlers; a
 // `destroy` goes to a release, which switches to what each literal captured. Both know every
 // literal of the signature, so each is numbered when it is asked for and written once nothing else
-// is left to lower, again if writing one met another literal.
+// is left to lower, again if writing one met another literal. So is the function of a callback that
+// is whichever of its literal's instances (`native::closure`).
 use std::buf::{Buf};
 use std::cmp::{Eq, Hash, DeriveEq, DeriveHash};
 use table::{Interned, List, Span, rows};
 use native::types::{TyId, Ty, Access, Region, EnvId, ROOT, UNIT, NEVER, NO_TYS};
-use native::index::{Index, Closure, Call, CapUse, EffectAt, Body, Block};
+use native::index::{Index, Closure, Call, CapUse, EffectAt, Body, Block, Name};
 use native::lower::{Cx, Bound, Local, Part, signature, result_rep, in_memory, bind_caps, bind_params};
 use native::lower::{body};
-use native::insts::{Cap, Inst, What, NO_FNS};
+use native::insts::{Cap, ClosureAt, Inst, What, NO_FNS};
+use native::closure::{called};
+use native::pool::{begin_unit, retake_cells, take_cells};
+use native::tracked::{lend};
 use native::layout::{up};
 use native::call::{capability, invoke};
+use native::chunk::{mark, of_boxed};
 use native::drop::{allocate, destroy_at, release};
 use native::value::{effect_id};
 use native::expr::{Out, To, DEAD, expr, deliver, read_at};
@@ -33,7 +38,17 @@ struct Lit: forget copy {
 impl Eq for Lit = DeriveEq;
 impl Hash for Lit = DeriveHash;
 
-// A dispatcher or a release, numbered and not written since the literals were `.known`.
+// Callback `of`, which is `any`, where it is the instance `is`.
+struct Choice: forget copy {
+    of: ClosureAt,
+    is: ClosureAt,
+}
+
+impl Eq for Choice = DeriveEq;
+impl Hash for Choice = DeriveHash;
+
+// A dispatcher or a release, numbered and not written since the literals and the choices were
+// `.known`.
 struct Waiting: forget copy {
     fun: FunId,
     what: What,
@@ -43,14 +58,32 @@ struct Waiting: forget copy {
 
 pub struct Boxes {
     lits: Interned<Lit>,
-    // Each literal's signature, regions forgotten.
+    // Each literal's signature, regions forgotten, and the item it is written in.
     sigs: Buf<TyId>,
+    units: Buf<Name>,
+    choices: Interned<Choice>,
     waiting: Buf<Waiting>,
 }
 
 impl Boxes {
     pub fn new() -> Boxes with Alloc {
-        Boxes { lits: Interned::new(), sigs: Buf::new(), waiting: Buf::new() }
+        Boxes {
+            lits: Interned::new(),
+            sigs: Buf::new(),
+            units: Buf::new(),
+            choices: Interned::new(),
+            waiting: Buf::new(),
+        }
+    }
+
+    // The number callback `of` holds where it is `is`.
+    pub fn number(&mut self, of: ClosureAt, is: ClosureAt) -> u32 with Alloc, Panic {
+        self.choices.id(Choice { of, is })
+    }
+
+    // The environment literal `n` is written in.
+    pub fn written_in(&self, n: u32) -> EnvId with Panic {
+        self.lits.row(n).env
     }
 }
 
@@ -122,7 +155,8 @@ pub fn boxed(cx: &mut Cx, idx: &Index, caps: Span<CapUse>, at: u32, a: Access, t
     let sig = signature_of(cx, idx, l, a);
     if cx.boxes.sigs.len() == usize::from(n) {
         let bare = cx.types.bare(sig);
-        cx.boxes.sigs.push(bare)
+        cx.boxes.sigs.push(bare);
+        cx.boxes.units.push(cx.here.unit)
     };
     put(Do::Store(Rep::I64, Val::Bits(u64::from(n)), p, 8));
     for v in vars, o in &offsets {
@@ -151,9 +185,11 @@ pub fn call_boxed(cx: &mut Cx, idx: &Index, f: Local, c: Call, to: To) -> Out wi
     let Ty::Sig(_, _, params, ret) = cx.types.get(sig) else { Panic.panic("a box's signature") };
     let caps: Buf<Cap> = Buf::new();
     let given: Buf<Val> = Buf::new();
+    let supplied: Buf<Bound> = Buf::new();
     given.push(load(Rep::Ptr, at, 8));
     for u in rows(&idx.cap_uses, c.caps) {
         let have = capability(cx, idx, *u);
+        supplied.push(have);
         caps.push(have.cap);
         if cx.insts.held(have.cap) { given.push(have.word) }
     };
@@ -161,11 +197,13 @@ pub fn call_boxed(cx: &mut Cx, idx: &Index, f: Local, c: Call, to: To) -> Out wi
         let p = cx.types.tys(params)[k];
         let o = expr(cx, idx, rows(&idx.args, c.args)[k], Some(p), To::Value);
         if o.ty == NEVER { return DEAD };
+        lend(cx, idx, o.ty, p);
         given.push(o.val)
     };
     let what = What::Dispatch(cx.types.bare(sig));
     let caps = cx.insts.cap_list(&caps[..]);
     let d = cx.insts.want(Inst { what, env: ROOT, caps, fns: NO_FNS });
+    if let Some(k) = of_boxed(cx, idx, c.caps, &supplied) { mark(cx, supplied[k]) };
     invoke(cx, idx, d, &given[..], ret, to)
 }
 
@@ -203,7 +241,7 @@ pub fn boxed_body(cx: &mut Cx, idx: &Index, n: u32, caps: List<Cap>, m: &mut Mir
     m.start(b"boxed", &params[..], r);
     {
         with Build(m);
-        let unit = cx.here.unit;
+        let unit = cx.boxes.units[usize::from(n)];
         cx.enter(unit, i.env, Body { block: l.body, vars: 0, caps: 0, loops: 0 }, ret);
         let first = place_result(cx, idx, ret);
         for v in rows(&idx.vars, l.vars), k in 0.. {
@@ -231,10 +269,12 @@ pub fn reserve(cx: &mut Cx, idx: &Index, i: Inst, m: &mut Mir) with Alloc, Panic
             let Ty::Sig(_, _, ps, ret) = cx.types.get(sig) else { Panic.panic("a signature") };
             (ret, ps)
         },
+        What::Closure(c) => taken(cx, idx, c, i),
         _ => (UNIT, NO_TYS),
     };
     let tys: Buf<TyId> = Buf::from_slice(cx.types.tys(params));
     let params = signature(cx, idx, ret, true, i.caps, &tys[..]);
+    take_cells(cx, &mut params);
     let r = result_rep(cx, idx, ret);
     let fun = m.reserve(b"dyn", &params[..], r);
     cx.boxes.waiting.push(Waiting { fun, what: i.what, caps: i.caps, known: None })
@@ -247,7 +287,7 @@ pub fn settle(cx: &mut Cx, idx: &Index, m: &mut Mir) -> Bool with
     Panic,
     Refuse,
 {
-    let known = cx.boxes.sigs.len();
+    let known = cx.boxes.sigs.len() + cx.boxes.choices.len();
     let before = cx.insts.count();
     for i in 0..cx.boxes.waiting.len() {
         let w = cx.boxes.waiting[i];
@@ -264,13 +304,29 @@ pub fn settle(cx: &mut Cx, idx: &Index, m: &mut Mir) -> Bool with
         w.known = Some(known);
         cx.boxes.waiting[i] = w;
         wrote = true;
+        begin_unit(cx, cx.insts.inst(w.fun));
+        cx.here.unit = written_by(cx, w.what);
         match w.what {
             What::Dispatch(sig) => dispatcher(cx, idx, w, sig, m),
             What::Release(sig) => releaser(cx, idx, w, sig, m),
+            What::Closure(c) => chosen(cx, idx, w, c, m),
             _ => (),
         }
     }
     wrote
+}
+
+// The item a refusal in the dispatcher or release `what` names: where the first literal it goes to
+// is written.
+fn written_by(cx: &Cx, what: What) -> Name with Alloc, Panic {
+    match what {
+        What::Dispatch(sig) | What::Release(sig) => match literals(cx, sig).first() {
+            Some(&n) => cx.boxes.units[usize::from(n)],
+            None => cx.here.unit,
+        },
+        What::Closure(c) => cx.insts.closure_of(c).unit,
+        _ => cx.here.unit,
+    }
 }
 
 // The literals of signature `sig`.
@@ -332,6 +388,51 @@ fn dispatcher(cx: &mut Cx, idx: &Index, w: Waiting, sig: TyId, m: &mut Mir) with
         for n in &lits, l in &starts {
             put(Do::Label(*l));
             let f = literal(cx, *n, w.caps);
+            let to = if first == 1 { To::At(Val::Param(0)) } else { To::Value };
+            let o = invoke(cx, idx, f, &args[..], ret, to);
+            if live() { cx.give_back(idx, o.val) }
+        };
+        cx.close()
+    };
+    m.finish()
+}
+
+// What the literal of closure `c`, called as instance `at` says, answers and takes.
+fn taken(cx: &mut Cx, idx: &Index, c: ClosureAt, at: Inst) -> (TyId, List<TyId>) with Alloc, Panic {
+    let i = cx.insts.closure_of(c);
+    let l = idx.closures[usize::from(i.closure)];
+    let own: Buf<Region> = Buf::from_slice(cx.types.regions_of(cx.types.env_of(at.env).regions));
+    let env = called(cx, idx, l, i.env, at.caps, &own);
+    let written = cx.types.list(rows(&idx.tys, l.params));
+    (cx.types.subst(l.ret, env), cx.types.subst_list(written, env))
+}
+
+// Hands its parameters to the instance the pair its environment is says callback `c` is, on the
+// environment there.
+fn chosen(cx: &mut Cx, idx: &Index, w: Waiting, c: ClosureAt, m: &mut Mir) with
+    Alloc {alloc: tail},
+    Panic,
+    Refuse,
+{
+    let at = cx.insts.inst(w.fun);
+    let (ret, _) = taken(cx, idx, c, at);
+    let numbers: Buf<u32> = Buf::new();
+    for n in 0..cx.boxes.choices.len() {
+        let n = u32::try_from(n).expect("a table's rows fit 32 bits");
+        if cx.boxes.choices.row(n).of == c { numbers.push(n) }
+    };
+    let own = retake_cells(cx, m.funs[usize::from(w.fun.0)].params.len);
+    m.again(w.fun);
+    {
+        with Build(m);
+        let (first, starts) = choose(cx, idx, ret, &numbers);
+        let args: Buf<Val> = Buf::new();
+        for i in first..own { args.push(Val::Param(i)) };
+        for n in &numbers, l in &starts {
+            put(Do::Label(*l));
+            let what = What::Closure(cx.boxes.choices.row(*n).is);
+            let f = cx.insts.want(Inst { what, ..at });
+            args[0] = load(Rep::Ptr, past(Val::Param(first), 8), 8);
             let to = if first == 1 { To::At(Val::Param(0)) } else { To::Value };
             let o = invoke(cx, idx, f, &args[..], ret, to);
             if live() { cx.give_back(idx, o.val) }

@@ -30,7 +30,10 @@ theorem FrLive.cut {p : Program} {s : St} {g : GuardFrame} {o : List GuardFrame}
   refine ⟨?_, fun u F hF => (h fr hfr).2 u F (lookup_filter_lt hF).1⟩
   show (guardIn s.ctx g s.flow).get fr = true
   have hnp : fr ∉ innerPend s.ctx g := fun h' => (hw.frame fr hfr).2.2.1 (List.mem_of_mem_take h')
-  rw [guardIn_get, ite_eq_right (by simp [frame_not_inner hw hfr g, hnp])]; exact (h fr hfr).1
+  have hnc : fr ∉ crossedNodes s.ctx g := fun h' => by
+    have hk := (hw.frame fr hfr).2.2.2.1
+    rcases (crossed_spec h').2 with h2 | h2 <;> rw [h2] at hk <;> cases hk
+  rw [guardIn_get, ite_eq_right (by simp [frame_not_inner hw hfr g, hnp, hnc])]; exact (h fr hfr).1
 
 set_option maxHeartbeats 8000000 in
 /-- A quiet `unwind` to a `with` of this unit records a path owning the frame node where the

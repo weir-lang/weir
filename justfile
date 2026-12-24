@@ -170,7 +170,7 @@ check:
     cargo fmt --check
     cargo clippy --all-targets -- -D warnings
     # The targets `--all-targets` leaves out: Cargo.toml's `test = false`.
-    cargo clippy --test selfhost --test selfhost_fmt --test selfhost_elab --test selfhost_native --test mutate -- -D warnings
+    cargo clippy --test selfhost --test selfhost_fmt --test selfhost_elab --test selfhost_native --test selfhost_check --test mutate -- -D warnings
     # Optimized builds are never incremental (decision 3859); a line prefix, since a caller's
     # CARGO_INCREMENTAL=1 overrides the profiles' `incremental = false`.
     CARGO_INCREMENTAL=0 WEIR_GEN_START=6000 XDG_CACHE_HOME={{test_cache}} cargo test -q --profile gate
@@ -469,6 +469,7 @@ _deep-steps logs base seed jobs="" *flags:
     step "selfhost_fmt" env CARGO_INCREMENTAL=0 XDG_CACHE_HOME={{test_cache}} cargo test -q --profile gate --test selfhost_fmt
     step "selfhost_elab" env CARGO_INCREMENTAL=0 XDG_CACHE_HOME={{test_cache}} cargo test -q --profile gate --test selfhost_elab
     step "selfhost_native" env CARGO_INCREMENTAL=0 XDG_CACHE_HOME={{test_cache}} cargo test -q --profile gate --test selfhost_native
+    step "selfhost_check" env CARGO_INCREMENTAL=0 XDG_CACHE_HOME={{test_cache}} cargo test -q --profile gate --test selfhost_check
     step "mutants-owed" just mutants-owed "{{base}}" "{{jobs}}" --no-defer {{flags}}
     step "gen 100000 6600" just gen 100000 6600
     step "mutate 600 WEIR_MUT_SEED=$seed (replay: WEIR_MUT_SEED=$seed WEIR_MUT_REPLAY=<i> just mutate 600)" env WEIR_MUT_SEED=$seed just mutate 600

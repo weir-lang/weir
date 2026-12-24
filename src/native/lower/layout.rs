@@ -22,16 +22,6 @@ pub(super) fn box_payload<'t>(reg: &str, inner: &'t Ty) -> std::borrow::Cow<'t, 
     }
 }
 
-/// Whether dropping a value of `ty` without a `destroy` releases an arena
-/// (`FnBuilder::dropped_arena`).
-pub(super) fn drops_arena(ty: &Ty) -> bool {
-    match ty {
-        Ty::Owner(RegionClass::Arena, ..) => true,
-        Ty::Mutex(inner) => drops_arena(inner),
-        _ => false,
-    }
-}
-
 /// The region each capability parameter of `params` serves as `ids` supply it, keyed by the
 /// region the parameter names (`_` when unwritten).
 pub(super) fn cap_param_regions<'a>(
@@ -325,6 +315,38 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
     /// place empty; it implies `needs_destroy_call`.
     pub(super) fn has_arena_owner(&self, ty: &Ty) -> bool {
         self.drop_query(ty, DropQuery::ArenaOwner)
+    }
+
+    /// Whether dropping a value of `ty` without a `destroy` releases an arena (R-Owner clause
+    /// 10): it is one, or holds one in a mutex, or in a struct, an enum or an array that needs
+    /// no `destroy`, whose glue then does nothing else.
+    pub(super) fn drops_arena(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Owner(RegionClass::Arena, ..) => true,
+            Ty::Mutex(inner) => self.drops_arena(inner),
+            Ty::Named(..) | Ty::Array(..) => {
+                self.has_arena_owner(ty) && !self.idx.destroy_calls(ty)
+            }
+            _ => false,
+        }
+    }
+
+    /// The fields of the struct of type `ty` at `place` that drop as `drops_arena` says, in
+    /// declaration order: what dropping it partly initialised releases.
+    pub(super) fn field_drops(&self, place: &Place, ty: &Ty) -> Vec<(Place, Ty)> {
+        let (Ty::Named(n, _, args), MirTy::Struct(layout)) = (ty, place.ty) else {
+            return Vec::new();
+        };
+        if self.idx.struct_decl(n).is_none() {
+            return Vec::new();
+        }
+        let tys = self.layouts[layout].fields();
+        (self.idx.fields_at(n, args).unwrap_or_default().into_iter())
+            .zip(tys)
+            .enumerate()
+            .filter(|(_, (t, _))| self.drops_arena(t))
+            .map(|(i, (t, m))| (place.clone().project(PlaceElem::Field(i, *m)), t))
+            .collect()
     }
 
     fn drop_query(&self, ty: &Ty, q: DropQuery) -> bool {

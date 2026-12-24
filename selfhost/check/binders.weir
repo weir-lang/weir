@@ -1,0 +1,196 @@
+// The binders of each unit of code (docs/core.md W-Name clauses 4 to 6): none is spelled `self`, a
+// value's or capability's is no variant's, `const`'s or reserved region's name, no name is bound in
+// two of the three namespaces, and a field binder hides no type parameter.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::map::{HashMap};
+use std::string::{String};
+use ast;
+use ast::{Block, CapParam, Expr, LoopDomain, MatchArm, Param, ParamSort, Program, TypeParam};
+use ast::{VariantPat};
+use check::cx::{Cx};
+use check::decl::{Item};
+use check::parts::{Part, Visit, walk};
+use check::read::{is_reserved};
+use check::report::{Report, Rule};
+use elab::name;
+use elab::name::{Name};
+
+// Region binders are values: a written region names either.
+enum Space: forget copy {
+    Value,
+    Cap,
+    Type,
+}
+
+impl Eq for Space = DeriveEq;
+
+effect Binding {
+    // `n` is bound at `line`.
+    fallible fn bound(n: &String, s: Space, line: u32);
+    // `n` is a type parameter in the parts more than `depth` deep.
+    fallible fn typed(n: &String, line: u32, depth: u32);
+    // A part `depth` deep is met, which ends the scopes opened as deep.
+    fallible fn at(depth: u32);
+}
+
+struct Typed: forget copy {
+    name: Name,
+    depth: u32,
+}
+
+// Judges the binders of one unit. `first`: the namespace each name is first bound in; `types`: the
+// type parameters in scope.
+handler Unit_(
+    mut cx: &mut Cx,
+    mut first: HashMap<Name, Space>,
+    mut types: Buf<Typed>,
+) for Binding with Alloc, Panic, Report {
+    fallible fn bound(n, s, line) {
+        let n = self.cx.names.of(n.as_bytes());
+        let item = s != Space::Type
+            && self.cx.item(n) is Some(Item::Variant(_, _) | Item::Const(_));
+        let region = s == Space::Value && n != name::WILD && (is_reserved(n) || n == name::FOREIGN);
+        let twice = self.first.get(&n).copied().is_some_and(|t| t != s);
+        if n == name::SELF || item || region || twice {
+            wrong(Rule::Name, line)
+        } else {
+            self.first.insert(n, s);
+        }
+    }
+    fallible fn typed(n, line, depth) {
+        let n = self.cx.names.of(n.as_bytes());
+        let hides = false;
+        for t in &self.types { hides |= t.name == n };
+        if hides { wrong(Rule::Name, line) };
+        self.types.push(Typed { name: n, depth })
+    }
+    fallible fn at(depth) {
+        while let Some(&t) = self.types.last() {
+            if t.depth < depth { break };
+            self.types.pop();
+        }
+    }
+}
+
+pub fn binders(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
+    for i in &p.items {
+        with Unit_(cx, HashMap::new(), Buf::new());
+        match i {
+            ast::Item::Fn(d) => {
+                tparams(&d.tparams);
+                caps(&d.caps);
+                params(&d.params);
+                code(&d.body, d.line)
+            },
+            ast::Item::Extern(d) => {
+                params(&d.params);
+                if let Some(b) = &d.body { code(b, d.line) }
+            },
+            ast::Item::Handler(d) => {
+                tparams(&d.tparams);
+                caps(&d.caps);
+                clauses(&d.clauses);
+                if let Some(b) = &d.finally {
+                    if let Some(c) = &d.finally_cap { bound(c, Space::Cap, d.finally_line) };
+                    code(b, d.finally_line)
+                }
+            },
+            ast::Item::Struct(d) => {
+                tparams(&d.tparams);
+                if let Some(g) = &d.drop {
+                    caps(&g.caps);
+                    code(&g.body, d.line)
+                }
+            },
+            ast::Item::Const(d) => code(&d.body, d.line),
+            ast::Item::Enum(_) | ast::Item::Effect(_) => (),
+            ast::Item::Canon(_) | ast::Item::Limit(_) => (),
+        }
+    }
+}
+
+fn tparams(ps: &Buf<TypeParam>) with Binding {
+    for p in ps {
+        if p.bound.sort is ParamSort::Region {
+            bound(&p.name, Space::Value, p.line)
+        } else {
+            bound(&p.name, Space::Type, p.line);
+            typed(&p.name, p.line, 0)
+        }
+    }
+}
+
+fn caps(cs: &Buf<CapParam>) with Binding {
+    for c in cs { bound(&c.name, Space::Cap, c.line) }
+}
+
+fn params(ps: &Buf<Param>) with Binding {
+    for p in ps { bound(&p.name, Space::Value, p.line) }
+}
+
+fn clauses(cs: &Buf<ast::Clause>) with Binding {
+    for c in cs {
+        params(&c.params);
+        if let Some(k) = &c.cont { bound(k, Space::Value, c.line) };
+        code(&c.body, c.line)
+    }
+}
+
+// The binders of the code `b`, whose first line is `line`.
+fn code(b: &Block, line: u32) with Binding {
+    with Binds;
+    walk(Part::Block(b), line, 1)
+}
+
+handler Binds for Visit with Binding {
+    fallible fn part(p, line, depth) {
+        at(depth);
+        match p {
+            Part::Block(_) => (),
+            Part::Let(l) => bound(&l.name, Space::Value, line),
+            Part::Expr(e) => form(e, line, depth),
+        }
+    }
+}
+
+fn form(e: &Expr, line: u32, depth: u32) with Binding {
+    match e {
+        Expr::With(w) => bound(&w.cap, Space::Cap, line),
+        Expr::WithCanon(w) => bound(&w.cap, Space::Cap, line),
+        Expr::Par(l) => bound(&l.var, Space::Value, line),
+        Expr::For(l) => bound(&l.var, Space::Value, line),
+        Expr::Closure(c) => {
+            values(&c.rparams, line);
+            caps(&c.caps);
+            params(&c.params)
+        },
+        Expr::Match(_, _, arms) => arms_bind(arms),
+        Expr::FieldLoop(l) => over(&l.domain, &l.var, line, depth),
+        Expr::ReflectLit(l) => over(&l.domain, &l.field, line, depth),
+        Expr::VariantMatch(m) => if let Some(b) = &m.binder { bound(b, Space::Value, line) },
+        Expr::ReflectMatch(m) => {
+            bound(&m.variant, Space::Type, line);
+            if let Some(b) = &m.binder { bound(b, Space::Value, line) }
+        },
+        _ => (),
+    }
+}
+
+fn values(xs: &Buf<String>, line: u32) with Binding {
+    for x in xs { bound(x, Space::Value, line) }
+}
+
+fn arms_bind(arms: &Buf<MatchArm>) with Binding {
+    for a in arms { patterns(&a.pats, a.line) }
+}
+
+fn patterns(ps: &Buf<VariantPat>, line: u32) with Binding {
+    for q in ps { values(&q.binders, line) }
+}
+
+// The `comptime` binder `x` over `d`: a field's is a type parameter where it binds.
+fn over(d: &LoopDomain, x: &String, line: u32, depth: u32) with Binding {
+    bound(x, Space::Type, line);
+    if !(d is LoopDomain::Variants(_)) { typed(x, line, depth) }
+}

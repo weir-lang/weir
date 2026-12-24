@@ -1,0 +1,1065 @@
+// What a path knows of the integers in scope (docs/core.md R-OverflowFact clauses 3, 5, 6): bounds
+// `x − y ≤ c` between terms, closed by shortest paths, and disequalities `x ≠ c` and `x − y ≠ c`, a
+// bound one sits on held one tighter.
+//
+// `Facts` is plain data. A path copies it where it forks (`clone`), a write forgets or assigns a
+// term, and two paths meet by `Facts::join`, or at a loop's head by `Facts::widen`. Reading a program
+// into it is its user's.
+//
+// Its tables are sorted rows. A bound between two terms is kept only where their bounds against `0`
+// do not imply it, so a path's facts grow with its terms, not with their pairs.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{DeriveEq, DeriveOrd, Eq, Ord, Order, max, min};
+use std::debug::{Debug, DeriveDebug};
+use std::iter::{Iterator};
+use std::result::{catch};
+use elab::wide::{Wide, ZERO};
+
+// How many bounds a term keeps with others each way: past it, only those against `0` (clause 5).
+const RELATED: usize = 64;
+
+// How many disequalities a term keeps with constants, and how many with terms.
+const APART: usize = 16;
+
+// A place that holds an integer, by its number among its user's.
+pub enum Term: forget copy {
+    Local(u32),
+    // An integer read through a path from a local.
+    Field(u32),
+    // A value fixed where it was taken, which no write changes.
+    Ghost(u32),
+}
+
+pub enum Value: forget copy {
+    Const(Wide),
+    // The term plus the number.
+    Of(Term, Wide),
+}
+
+pub enum Atom: forget copy {
+    Le(Value, Value),
+    Lt(Value, Value),
+    Eq(Value, Value),
+    Ne(Value, Value),
+}
+
+// The values of an integer type.
+pub struct Range: forget copy {
+    pub lo: Wide,
+    pub hi: Wide,
+}
+
+// An end of a bound.
+enum Node: forget copy {
+    Zero,
+    At(Term),
+}
+
+impl Eq for Term = DeriveEq;
+impl Ord for Term = DeriveOrd;
+impl Debug for Term = DeriveDebug;
+impl Eq for Value = DeriveEq;
+impl Debug for Value = DeriveDebug;
+impl Debug for Atom = DeriveDebug;
+impl Eq for Node = DeriveEq;
+impl Eq for Range = DeriveEq;
+
+impl Value {
+    pub fn of(t: Term) -> Value {
+        Of(t, ZERO)
+    }
+
+    pub fn plus(self, c: Wide) -> Value with Panic {
+        match self {
+            Const(k) => Const(k.plus(c)),
+            Of(t, k) => Of(t, k.plus(c)),
+        }
+    }
+
+    fn parts(self) -> (Node, Wide) {
+        match self {
+            Const(k) => (Zero, k),
+            Of(t, k) => (At(t), k),
+        }
+    }
+}
+
+impl Atom {
+    pub fn sides(self) -> (Value, Value) {
+        match self {
+            Le(a, b) | Lt(a, b) | Eq(a, b) | Ne(a, b) => (a, b),
+        }
+    }
+}
+
+// What a term's bound against `0`, or its difference from another term, is.
+struct Limit: forget copy {
+    at: Term,
+    c: Wide,
+}
+
+struct Edge: forget copy {
+    at: Term,
+    to: Term,
+    c: Wide,
+}
+
+impl Eq for Limit = DeriveEq;
+impl Ord for Limit = DeriveOrd;
+impl Debug for Limit = DeriveDebug;
+impl Eq for Edge = DeriveEq;
+impl Ord for Edge = DeriveOrd;
+impl Debug for Edge = DeriveDebug;
+
+impl Edge {
+    // The same difference, seen from its other end.
+    fn turned(self) -> Edge {
+        Edge { at: self.to, to: self.at, c: self.c }
+    }
+}
+
+// The rows of `t` in a sorted table.
+fn run(rows: &Buf<Edge>, t: Term) -> &{rows} [Edge] with Panic {
+    let lo = rows.partition_point(|e| e.at < t);
+    let hi = lo;
+    while hi < rows.len() && rows[hi].at == t { hi += 1 };
+    &rows[lo..hi]
+}
+
+// The upper bounds of terms, or, as those of `−t` are the lower bounds of `t`, the lower ones.
+// What is said here of a `Side` holds of the other with every sign turned.
+struct Side {
+    // `at ≤ c`.
+    zero: Buf<Limit>,
+    // `at − to ≤ c`.
+    kept: Buf<Edge>,
+}
+
+impl Clone for Side = DeriveClone;
+impl Eq for Side = DeriveEq;
+impl Debug for Side = DeriveDebug;
+
+impl Side {
+    fn new() -> Side with Alloc {
+        Side { zero: Buf::new(), kept: Buf::new() }
+    }
+
+    fn limit(&self, t: Term) -> Option<Wide> {
+        match self.zero.binary_search_by(|l| l.at.cmp(&t)) {
+            Ok(i) => Some(self.zero[i].c),
+            Err(_) => None,
+        }
+    }
+
+    // Lowers the bound of `t` to `c`, where that is lower.
+    fn lower(&mut self, t: Term, c: Wide, moved: &mut Buf<Term>) with Alloc {
+        match self.zero.binary_search_by(|l| l.at.cmp(&t)) {
+            Ok(i) => {
+                if self.zero[i].c <= c { return };
+                self.zero[i].c = c
+            },
+            Err(i) => self.zero.insert(i, Limit { at: t, c }),
+        };
+        moved.push(t)
+    }
+
+    fn unlimit(&mut self, t: Term) {
+        if let Ok(i) = self.zero.binary_search_by(|l| l.at.cmp(&t)) {
+            self.zero.remove(i);
+        }
+    }
+
+    // `t` is now `c` more than it was.
+    fn shift(&mut self, t: Term, c: Wide) with Panic {
+        if let Ok(i) = self.zero.binary_search_by(|l| l.at.cmp(&t)) {
+            self.zero[i].c = self.zero[i].c.plus(c)
+        };
+        shift_ends(&mut self.kept, t, c)
+    }
+
+    fn find(
+        &self,
+        t: Term,
+        u: Term,
+    ) -> Result<usize, usize> ensures Ok(i) => i < self.kept.len, Err(i) => i <= self.kept.len {
+        self.kept.binary_search_by(|e| e.at.cmp(&t).then(e.to.cmp(&u)))
+    }
+
+    fn edge(&self, t: Term, u: Term) -> Option<Wide> {
+        match self.find(t, u) {
+            Ok(i) => Some(self.kept[i].c),
+            Err(_) => None,
+        }
+    }
+
+    fn keep(&mut self, e: Edge) with Alloc {
+        match self.find(e.at, e.to) {
+            Ok(i) => self.kept[i].c = e.c,
+            Err(i) => self.kept.insert(i, e),
+        }
+    }
+
+    fn unkeep(&mut self, t: Term, u: Term) {
+        if let Ok(i) = self.find(t, u) {
+            self.kept.remove(i);
+        }
+    }
+}
+
+// The least `c` known with `t − u ≤ c`, of two terms: one kept is under the one through `0`.
+fn between(side: &Side, other: &Side, t: Term, u: Term) -> Option<Wide> with Panic {
+    if let Some(c) = side.edge(t, u) { return Some(c) };
+    Some(side.limit(t)?.plus(other.limit(u)?))
+}
+
+// Lowers the bound of `t` to `c`, and what the bounds `u − t` of the other side then give each `u`.
+fn lower(side: &mut Side, other: &Side, t: Term, c: Wide, moved: &mut Buf<Term>) with Alloc, Panic {
+    side.lower(t, c, moved);
+    for e in run(&other.kept, t) { side.lower(e.to, e.c.plus(c), moved) }
+}
+
+// Drops the bounds `t − u` that those against `0` now imply.
+fn prune(side: &mut Side, other: &mut Side, t: Term) with Panic {
+    let Some(up) = side.limit(t) else { return };
+    let i = side.kept.partition_point(|e| e.at < t);
+    while i < side.kept.len() && side.kept[i].at == t {
+        let e = side.kept[i];
+        match other.limit(e.to) {
+            Some(down) if up.plus(down) <= e.c => {
+                side.kept.remove(i);
+                other.unkeep(e.to, t)
+            },
+            _ => i += 1,
+        }
+    }
+}
+
+// No run reaches the path.
+struct Unreached: forget copy {}
+
+// What a closing changed, which the steps after it look at.
+struct Changes {
+    // The terms whose bounds against `0` fell, on each side.
+    over: Buf<Term>,
+    under: Buf<Term>,
+    // The ends of the bounds between terms it kept.
+    related: Buf<Term>,
+    // The terms a disequality may sit on a bound of.
+    touched: Buf<Term>,
+}
+
+impl Changes {
+    fn new() -> Changes with Alloc {
+        Changes { over: Buf::new(), under: Buf::new(), related: Buf::new(), touched: Buf::new() }
+    }
+}
+
+// The facts of a path some run may reach.
+//
+// Closed: a bound the others imply is no looser than what they give. Each bound and disequality
+// between two terms is in the rows of both.
+struct Known {
+    // `t − u ≤ c` and `t ≤ c`.
+    over: Side,
+    // `u − t ≤ c` and `−t ≤ c`.
+    under: Side,
+    // `at ≠ c`.
+    ne: Buf<Limit>,
+    // `at − to ≠ c`.
+    apart: Buf<Edge>,
+}
+
+impl Clone for Limit = DeriveClone;
+impl Clone for Edge = DeriveClone;
+impl Clone for Known = DeriveClone;
+impl Eq for Known = DeriveEq;
+impl Debug for Known = DeriveDebug;
+
+impl Known {
+    fn new() -> Known with Alloc {
+        Known { over: Side::new(), under: Side::new(), ne: Buf::new(), apart: Buf::new() }
+    }
+
+    // The least `c` known with `x − y ≤ c`.
+    fn bound(&self, x: Node, y: Node) -> Option<Wide> with Panic {
+        match (x, y) {
+            (Zero, Zero) => Some(ZERO),
+            (At(t), Zero) => self.over.limit(t),
+            (Zero, At(u)) => self.under.limit(u),
+            (At(t), At(u)) => if t == u { Some(ZERO) } else { self.between(t, u) },
+        }
+    }
+
+    fn between(&self, t: Term, u: Term) -> Option<Wide> with Panic {
+        between(&self.over, &self.under, t, u)
+    }
+
+    // Adds `x − y ≤ c`, and all it implies.
+    fn add(&mut self, x: Node, y: Node, c: Wide) with Throw<Unreached>, Alloc, Panic {
+        let ch = Changes::new();
+        self.close(x, y, c, &mut ch);
+        self.finish(&mut ch)
+    }
+
+    // Tightens and caps after the closings that made `ch`.
+    fn finish(&mut self, ch: &mut Changes) with Throw<Unreached>, Alloc, Panic {
+        self.tighten(ch);
+        self.cap(&mut ch.related)
+    }
+
+    // Adds `x − y ≤ c` and closes: `u − v ≤ (u − x) + c + (y − v)`.
+    fn close(&mut self, x: Node, y: Node, c: Wide, ch: &mut Changes) with
+        Throw<Unreached>,
+        Alloc,
+        Panic,
+    {
+        if let Some(back) = self.bound(y, x) { if back.plus(c) < ZERO { throw(Unreached {}) } };
+        if let Some(now) = self.bound(x, y) { if now <= c { return } };
+        let (below, above) = (self.bound(Zero, x), self.bound(y, Zero));
+        if let (At(t), Some(b)) = (x, above) {
+            lower(&mut self.over, &self.under, t, c.plus(b), &mut ch.over)
+        };
+        if let (At(u), Some(a)) = (y, below) {
+            lower(&mut self.under, &self.over, u, a.plus(c), &mut ch.under)
+        };
+        if let (At(t), At(u)) = (x, y) { self.relate(t, u, c, ch) };
+        self.settle(ch)
+    }
+
+    // Keeps `u − v ≤ (u − t) + c + (w − v)` for each `u` and `v` the kept bounds lead from and to.
+    fn relate(&mut self, t: Term, w: Term, c: Wide, ch: &mut Changes) with Alloc, Panic {
+        let (from, to): (Buf<Limit>, Buf<Limit>) = (Buf::new(), Buf::new());
+        from.push(Limit { at: t, c });
+        for e in run(&self.under.kept, t) { from.push(Limit { at: e.to, c: e.c.plus(c) }) };
+        to.push(Limit { at: w, c: ZERO });
+        for e in run(&self.over.kept, w) { to.push(Limit { at: e.to, c: e.c }) };
+        for &Limit { at: u, c: a } in &from {
+            let up = self.over.limit(u);
+            for &Limit { at: v, c: b } in &to {
+                let c = a.plus(b);
+                if u == v || self.over.edge(u, v).is_some_and(|now| now <= c) { continue };
+                if let (Some(up), Some(down)) = (up, self.under.limit(v)) {
+                    if up.plus(down) <= c { continue }
+                };
+                let e = Edge { at: u, to: v, c };
+                self.over.keep(e);
+                self.under.keep(e.turned());
+                ch.related.push(u);
+                ch.related.push(v);
+                ch.touched.push(u)
+            }
+        }
+    }
+
+    // Drops what the bounds against `0` that fell now imply.
+    fn settle(&mut self, ch: &mut Changes) with Alloc, Panic {
+        while let Some(t) = ch.over.pop() {
+            prune(&mut self.over, &mut self.under, t);
+            ch.touched.push(t)
+        };
+        while let Some(t) = ch.under.pop() {
+            prune(&mut self.under, &mut self.over, t);
+            ch.touched.push(t)
+        }
+    }
+
+    // Tightens each bound a disequality of a touched term sits on, and what that touches, until none
+    // does: the facts are then those of the integers, in whatever order they came.
+    fn tighten(&mut self, ch: &mut Changes) with Throw<Unreached>, Alloc, Panic {
+        while let Some(t) = ch.touched.pop() {
+            while let Some((x, y, c)) = self.excluded(t) { self.close(x, y, c.prior(), ch) }
+        }
+    }
+
+    // A bound of `t` a disequality sits on.
+    fn excluded(&self, t: Term) -> Option<(Node, Node, Wide)> with Panic {
+        for l in self.unequal(t) {
+            if self.over.limit(t) == Some(l.c) { return Some((At(t), Zero, l.c)) };
+            if self.under.limit(t) == Some(l.c.neg()) { return Some((Zero, At(t), l.c.neg())) }
+        };
+        for e in run(&self.apart, t) {
+            if self.between(t, e.to) == Some(e.c) { return Some((At(t), At(e.to), e.c)) };
+            let back = e.c.neg();
+            if self.between(e.to, t) == Some(back) { return Some((At(e.to), At(t), back)) }
+        };
+        None
+    }
+
+    // The rows of `ne` of `t`.
+    fn unequal(&self, t: Term) -> &{self} [Limit] with Panic {
+        let lo = self.ne.partition_point(|l| l.at < t);
+        let hi = lo;
+        while hi < self.ne.len() && self.ne[hi].at == t { hi += 1 };
+        &self.ne[lo..hi]
+    }
+
+    // Each of `ts` with more than `RELATED` bounds either way keeps only those against `0`, all at
+    // once.
+    fn cap(&mut self, ts: &mut Buf<Term>) with Free, Panic {
+        if self.over.kept.len() <= RELATED { return };
+        ts.sort_unstable();
+        ts.dedup();
+        ts.retain(|&t| self.is_crowded(t));
+        if !ts.is_empty() { self.unrelate(ts) }
+    }
+
+    fn is_crowded(&self, t: Term) -> Bool with Panic {
+        RELATED < run(&self.over.kept, t).len() || RELATED < run(&self.under.kept, t).len()
+    }
+
+    // Forgets the bounds between a term of `ts` and another. The rest stays closed: what a chain
+    // through `t` gives is no tighter than the bounds against `0` do.
+    fn unrelate(&mut self, ts: &[Term]) with Free {
+        let apart = |e: &Edge| !ts.contains(&e.at) && !ts.contains(&e.to);
+        self.over.kept.retain(apart);
+        self.under.kept.retain(apart)
+    }
+
+    // Forgets every fact about `t`, whose disequalities with others go to a term it equals.
+    fn forget(&mut self, t: Term) with Alloc, Panic {
+        if !run(&self.apart, t).is_empty() {
+            self.hand_on(t);
+            self.apart.retain(|e| e.at != t && e.to != t)
+        };
+        if !run(&self.over.kept, t).is_empty() || !run(&self.under.kept, t).is_empty() {
+            self.unrelate(&[t])
+        };
+        self.over.unlimit(t);
+        self.under.unlimit(t);
+        self.ne.retain(|l| l.at != t)
+    }
+
+    // Before `t` is forgotten: the first term it is known to equal differs from what `t` did
+    // (clause 7).
+    fn hand_on(&mut self, t: Term) with Alloc, Panic {
+        let equal = self.equals(Value::of(t));
+        for &v in &equal {
+            let Of(w, d) = v else { continue };
+            if w == t { continue };
+            let own: Buf<Edge> = Buf::from_slice(run(&self.apart, t));
+            for e in &own {
+                let c = e.c.plus(d.neg());
+                if e.to != w && !self.differs(w, e.to, c) { self.part(w, e.to, c) }
+            };
+            return
+        }
+    }
+
+    // The values `v` equals: itself, a constant, and what kept bounds pin it to.
+    fn equals(&self, v: Value) -> Buf<Value> with Alloc, Panic {
+        let out: Buf<Value> = Buf::new();
+        out.push(v);
+        let Of(t, c) = v else { return out };
+        if let (Some(up), Some(down)) = (self.over.limit(t), self.under.limit(t)) {
+            if up == down.neg() { out.push(Const(c.plus(up))) }
+        };
+        for e in run(&self.over.kept, t) {
+            if self.under.edge(t, e.to) == Some(e.c.neg()) { out.push(Of(e.to, c.plus(e.c))) }
+        };
+        out
+    }
+
+    // Whether `t − u ≠ c` is recorded, or the bounds keep `t − u` off `c`.
+    fn differs(&self, t: Term, u: Term, c: Wide) -> Bool with Panic {
+        self.apart.binary_search(&Edge { at: t, to: u, c }).is_ok()
+            || self.between(t, u).is_some_and(|b| b < c)
+            || self.between(u, t).is_some_and(|b| b < c.neg())
+    }
+
+    // Whether `t ≠ c` is recorded, or the bounds keep `t` off `c`.
+    fn is_not(&self, t: Term, c: Wide) -> Bool {
+        self.ne.binary_search(&Limit { at: t, c }).is_ok()
+            || self.over.limit(t).is_some_and(|b| b < c)
+            || self.under.limit(t).is_some_and(|b| b < c.neg())
+    }
+
+    // Whether `a ≠ b` holds of two values equal to them.
+    fn is_apart(&self, a: Value, b: Value) -> Bool with Alloc, Panic {
+        let bs = self.equals(b);
+        for &p in &self.equals(a) {
+            for &q in &bs {
+                let holds = match (p, q) {
+                    (Const(j), Const(k)) => j != k,
+                    (Of(t, j), Const(k)) | (Const(k), Of(t, j)) => self.is_not(t, k.plus(j.neg())),
+                    (Of(t, j), Of(u, k)) => if t == u {
+                        j != k
+                    } else {
+                        self.differs(t, u, k.plus(j.neg()))
+                    },
+                };
+                if holds { return true }
+            }
+        };
+        false
+    }
+
+    // Records `t ≠ c`; past `APART`, the farthest from `0` goes.
+    fn exclude(&mut self, t: Term, c: Wide) with Alloc, Panic {
+        let l = Limit { at: t, c };
+        let Err(i) = self.ne.binary_search(&l) else { return };
+        self.ne.insert(i, l);
+        let own = self.unequal(t);
+        if own.len() <= APART { return };
+        let (first, last) = (own[0], own[own.len() - 1]);
+        let far = if last.c < first.c.neg() { first } else { last };
+        self.ne.retain(|&l| l != far)
+    }
+
+    // Records `t − u ≠ c`; past `APART`, a term's last in order goes.
+    fn part(&mut self, t: Term, u: Term, c: Wide) with Alloc, Panic {
+        for e in [Edge { at: t, to: u, c }, Edge { at: u, to: t, c: c.neg() }] {
+            if let Err(i) = self.apart.binary_search(&e) { self.apart.insert(i, e) }
+        };
+        for t in [t, u] {
+            let own = run(&self.apart, t);
+            if own.len() <= APART { continue };
+            let last = own[own.len() - 1];
+            let twin = Edge { at: last.to, to: t, c: last.c.neg() };
+            self.apart.retain(|&e| e != last && e != twin)
+        }
+    }
+
+    fn assume(&mut self, atom: Atom) with Throw<Unreached>, Alloc, Panic {
+        let (a, b) = atom.sides();
+        let ((x, c), (y, d)) = (a.parts(), b.parts());
+        let by = d.plus(c.neg());
+        match atom {
+            Le(_, _) => self.add(x, y, by),
+            Lt(_, _) => self.add(x, y, by.prior()),
+            Eq(_, _) => {
+                self.add(x, y, by);
+                self.add(y, x, by.neg())
+            },
+            Ne(_, _) => self.separate(x, y, by),
+        }
+    }
+
+    // Assumes `x − y ≠ c`.
+    fn separate(&mut self, x: Node, y: Node, c: Wide) with Throw<Unreached>, Alloc, Panic {
+        let ch = Changes::new();
+        match (x, y) {
+            (Zero, Zero) => if c == ZERO { throw(Unreached {}) },
+            (At(t), Zero) => {
+                self.exclude(t, c);
+                ch.touched.push(t)
+            },
+            (Zero, At(u)) => {
+                self.exclude(u, c.neg());
+                ch.touched.push(u)
+            },
+            (At(t), At(u)) => if t == u {
+                if c == ZERO { throw(Unreached {}) }
+            } else if !self.differs(t, u, c) {
+                self.part(t, u, c);
+                ch.touched.push(t)
+            },
+        };
+        self.finish(&mut ch)
+    }
+
+    // Assumes `t` is in `r`.
+    fn range(&mut self, t: Term, r: Range) with Throw<Unreached>, Alloc, Panic {
+        let ch = Changes::new();
+        lower(&mut self.over, &self.under, t, r.hi, &mut ch.over);
+        lower(&mut self.under, &self.over, t, r.lo.neg(), &mut ch.under);
+        if let (Some(up), Some(down)) = (self.over.limit(t), self.under.limit(t)) {
+            if up.plus(down) < ZERO { throw(Unreached {}) }
+        };
+        self.settle(&mut ch);
+        self.finish(&mut ch)
+    }
+
+    // `t` is now `c` more than it was.
+    fn shift(&mut self, t: Term, c: Wide) with Panic {
+        self.over.shift(t, c);
+        self.under.shift(t, c.neg());
+        for i in 0..self.ne.len() {
+            let l = &mut self.ne[i];
+            if l.at == t { l.c = l.c.plus(c) }
+        };
+        shift_ends(&mut self.apart, t, c)
+    }
+
+    // `t` was made `u + c`: it differs from what `u` did (clause 6), read before any is recorded.
+    fn copy_apart(&self, t: Term, u: Term, c: Wide) -> Buf<Atom> with Alloc, Panic {
+        let out: Buf<Atom> = Buf::new();
+        for l in self.unequal(u) { out.push(Ne(Value::of(t), Const(l.c.plus(c)))) };
+        for e in run(&self.apart, u) {
+            for v in &self.equals(Of(e.to, e.c.plus(c))) {
+                if !(*v is Of(_, _)) || v.parts().0 != At(t) { out.push(Ne(Value::of(t), *v)) }
+            }
+        };
+        out
+    }
+}
+
+// The differences of `t` from others, `c` more than they were.
+fn shift_ends(rows: &mut Buf<Edge>, t: Term, c: Wide) with Panic {
+    for i in 0..rows.len() {
+        let e = &mut rows[i];
+        if e.at == t { e.c = e.c.plus(c) } else if e.to == t { e.c = e.c.plus(c.neg()) }
+    }
+}
+
+// The terms both of two tables limit, each with its two limits.
+struct Both: forget {
+    a: &[Limit],
+    b: &[Limit],
+    i: usize,
+    j: usize,
+}
+
+fn both(a: &Side, b: &Side) -> Both {
+    Both { a: &a.zero, b: &b.zero, i: 0, j: 0 }
+}
+
+impl Iterator for Both {
+    type Item = (Term, Wide, Wide);
+
+    fn next(&mut self) -> Option<(Term, Wide, Wide)> {
+        while self.i < self.a.len() && self.j < self.b.len() {
+            let (l, m) = (self.a[self.i], self.b[self.j]);
+            let order = l.at.cmp(&m.at);
+            if order != Order::Greater { self.i +%= 1 };
+            if order != Order::Less { self.j +%= 1 };
+            if order == Order::Equal { return Some((l.at, l.c, m.c)) }
+        };
+        None
+    }
+}
+
+// The ends of the rows either of two sorted tables has, each once.
+struct Either: forget {
+    a: &[Edge],
+    b: &[Edge],
+    i: usize,
+    j: usize,
+}
+
+fn either(a: &[Edge], b: &[Edge]) -> Either {
+    Either { a, b, i: 0, j: 0 }
+}
+
+impl Iterator for Either {
+    type Item = (Term, Term);
+
+    fn next(&mut self) -> Option<(Term, Term)> {
+        let ends = |e: &Edge| (e.at, e.to);
+        let (l, m) = (self.a.get(self.i).map(ends), self.b.get(self.j).map(ends));
+        let next = match (l, m) {
+            (Some(l), Some(m)) => Some(min(l, m)),
+            (l, None) => l,
+            (None, m) => m,
+        };
+        if l == next { self.i +%= 1 };
+        if m == next { self.j +%= 1 };
+        next
+    }
+}
+
+// How much looser the bound against `0` of `at` is on the other path.
+struct Slack: forget copy {
+    by: Wide,
+    at: Term,
+}
+
+// Those of the terms both paths limit, but not alike, the least first.
+fn slacks(head: &Side, back: &Side) -> Buf<Slack> with Alloc, Panic {
+    let out: Buf<Slack> = Buf::new();
+    for (t, h, b) in both(head, back) {
+        if h != b { out.push(Slack { by: b.plus(h.neg()), at: t }) }
+    };
+    out.sort_unstable_by_key(|s| (s.by, s.at));
+    out
+}
+
+// What a path keeps where another meets it.
+enum Meeting: forget copy {
+    // Of each bound, the weaker of the two.
+    Join,
+    // The bounds of the first that the second, a back edge, entails.
+    Widen,
+}
+
+// One side of a path, the head, and of one that meets it, the back edge.
+//
+// Their bounds between two terms are looked at one by one where either keeps one. Where neither
+// does, `t − u` goes through `0` on both, `t`'s bound looser on the back edge by `a` and `u`'s by
+// `d`. A widening keeps it where `a + d ≤ 0`, and what is kept against `0` does not imply it where
+// one of the two is above 0; a join's bounds against `0` do not where one is above 0 and one below.
+struct Way: forget copy {
+    how: Meeting,
+    head: &Side,
+    back: &Side,
+    // The other side of each.
+    head_to: &Side,
+    back_to: &Side,
+    slacks_to: &Buf<Slack>,
+}
+
+impl Way {
+    // What stays of a bound that is `c` on the head and `d` on the back edge.
+    fn meet(self, c: Wide, d: Wide) -> Option<Wide> {
+        match self.how {
+            Join => Some(max(c, d)),
+            Widen => if d <= c { Some(c) } else { None },
+        }
+    }
+
+    // The bound on `t − u` that stays, where those that stay against `0` do not imply it.
+    fn stays(self, t: Term, u: Term) -> Option<Wide> with Panic {
+        let c = self.meet(
+            between(self.head, self.head_to, t, u)?,
+            between(self.back, self.back_to, t, u)?,
+        )?;
+        let limit = |h: &Side, b: &Side, t: Term| -> Option<Wide> {
+            self.meet(h.limit(t)?, b.limit(t)?)
+        };
+        if let (Some(up), Some(down)) = (limit(self.head, self.back, t), limit(
+            self.head_to,
+            self.back_to,
+            u,
+        )) {
+            if up.plus(down) <= c { return None }
+        };
+        Some(c)
+    }
+
+    // The `u` whose `t − u` stays though it goes through `0` on both, for a `t` looser by `a`.
+    fn through(self, a: Wide) -> &{self.slacks_to} [Slack] with Panic {
+        let below = |c: Wide| self.slacks_to.partition_point(|s| s.by <= c);
+        let lo = if ZERO < a { 0 } else { below(ZERO) };
+        let hi = match self.how {
+            Widen => below(a.neg()),
+            Join => if ZERO < a { below(ZERO) } else { self.slacks_to.len() },
+        };
+        if lo < hi { &self.slacks_to[lo..hi] } else { &[] }
+    }
+
+    fn slack(self, t: Term) -> Wide with Panic {
+        match (self.head.limit(t), self.back.limit(t)) {
+            (Some(h), Some(b)) => b.plus(h.neg()),
+            _ => ZERO,
+        }
+    }
+
+    fn keeps(self, t: Term, u: Term) -> Bool {
+        self.head.edge(t, u).is_some() || self.back.edge(t, u).is_some()
+    }
+
+    // Whether more than `RELATED` bounds `t − u` stay.
+    fn crowds(self, t: Term) -> Bool with Panic {
+        let n = 0usize;
+        let a = self.slack(t);
+        if a != ZERO {
+            for s in self.through(a) { if s.at != t && !self.keeps(t, s.at) { n += 1 } }
+        };
+        for (t, u) in either(run(&self.head.kept, t), run(&self.back.kept, t)) {
+            if self.stays(t, u).is_some() { n += 1 }
+        };
+        RELATED < n
+    }
+}
+
+// The bounds between two terms that stay where `back` meets `head`, but none of a term that would
+// keep more than `RELATED` of them either way (clause 6).
+fn shared(head: &Known, back: &Known, how: Meeting) -> Buf<Edge> with Alloc, Panic {
+    let (over, under) = (slacks(&head.over, &back.over), slacks(&head.under, &back.under));
+    let up = Way {
+        how,
+        head: &head.over,
+        back: &back.over,
+        head_to: &head.under,
+        back_to: &back.under,
+        slacks_to: &under,
+    };
+    let down = Way {
+        how,
+        head: &head.under,
+        back: &back.under,
+        head_to: &head.over,
+        back_to: &back.over,
+        slacks_to: &over,
+    };
+    let crowded: Buf<Term> = Buf::new();
+    let edges = head.over.kept.len() + back.over.kept.len();
+    if RELATED < edges + max(over.len(), under.len()) {
+        for rows in [&head.over.kept, &back.over.kept] {
+            for e in rows {
+                crowded.push(e.at);
+                crowded.push(e.to)
+            }
+        };
+        for rows in [&over, &under] { for s in rows { crowded.push(s.at) } };
+        crowded.sort_unstable();
+        crowded.dedup();
+        crowded.retain(|&t| up.crowds(t) || down.crowds(t))
+    };
+    let out: Buf<Edge> = Buf::new();
+    let fits = |t: Term| crowded.binary_search(&t).is_err();
+    for s in &over {
+        if !fits(s.at) { continue };
+        for d in up.through(s.by) {
+            if d.at == s.at || !fits(d.at) || up.keeps(s.at, d.at) { continue };
+            let c = up.stays(s.at, d.at).expect("a bound through `0` that stays");
+            out.push(Edge { at: s.at, to: d.at, c })
+        }
+    };
+    for (t, u) in either(&head.over.kept, &back.over.kept) {
+        if fits(t) && fits(u) {
+            if let Some(c) = up.stays(t, u) { out.push(Edge { at: t, to: u, c }) }
+        }
+    };
+    out
+}
+
+impl Known {
+    // What holds on both paths. Closed as each is, being of each bound the weaker, and tight, as no
+    // disequality both entail sits on that.
+    fn join(a: &Known, b: &Known) -> Known with Alloc, Panic {
+        if a == b { return a.clone() };
+        let out = Known::new();
+        for (t, c, d) in both(&a.over, &b.over) {
+            out.over.zero.push(Limit { at: t, c: max(c, d) })
+        };
+        for (t, c, d) in both(&a.under, &b.under) {
+            out.under.zero.push(Limit { at: t, c: max(c, d) })
+        };
+        a.unequal_on(b, &mut out);
+        b.unequal_on(a, &mut out);
+        out.over.kept = shared(a, b, Meeting::Join);
+        out.over.kept.sort_unstable();
+        for e in &out.over.kept { out.under.kept.push(e.turned()) };
+        out.under.kept.sort_unstable();
+        out
+    }
+
+    // The facts of a loop's head that its back edge entails.
+    fn widen(head: &Known, back: &Known) -> Known with Throw<Unreached>, Alloc, Panic {
+        let out = Known::new();
+        for (t, c, d) in both(&head.over, &back.over) {
+            if d <= c { out.over.zero.push(Limit { at: t, c }) }
+        };
+        for (t, c, d) in both(&head.under, &back.under) {
+            if d <= c { out.under.zero.push(Limit { at: t, c }) }
+        };
+        head.unequal_on(back, &mut out);
+        let edges = shared(head, back, Meeting::Widen);
+        let whole = edges.len() == head.over.kept.len()
+            && out.over.zero.len() == head.over.zero.len()
+            && out.under.zero.len() == head.under.zero.len();
+        if whole {
+            out.over.kept = head.over.kept.clone();
+            out.under.kept = head.under.kept.clone();
+            edges.clear()
+        };
+        out.close_all(&edges);
+        out
+    }
+
+    // Records in `out` the disequalities of `self` that `other` entails.
+    fn unequal_on(&self, other: &Known, out: &mut Known) with Alloc, Panic {
+        for l in &self.ne { if other.is_not(l.at, l.c) { out.exclude(l.at, l.c) } };
+        for e in &self.apart { if other.differs(e.at, e.to, e.c) { out.part(e.at, e.to, e.c) } }
+    }
+
+    // Adds `edges`, then tightens every bound a disequality sits on.
+    fn close_all(&mut self, edges: &[Edge]) with Throw<Unreached>, Alloc, Panic {
+        let ch = Changes::new();
+        for l in &self.ne { ch.touched.push(l.at) };
+        for e in &self.apart { ch.touched.push(e.at) };
+        ch.touched.dedup();
+        for e in edges { self.close(At(e.at), At(e.to), e.c, &mut ch) };
+        self.finish(&mut ch)
+    }
+}
+
+// The facts of one path.
+pub struct Facts {
+    // None where no run reaches the path, which then entails everything.
+    known: Option<Known>,
+    // The terms code may change behind the path's back, sorted: no fact names one from then on.
+    unstable: Buf<Term>,
+}
+
+impl Clone for Facts = DeriveClone;
+impl Eq for Facts = DeriveEq;
+impl Debug for Facts = DeriveDebug;
+
+impl Facts {
+    // A path nothing is known of.
+    pub fn new() -> Facts with Alloc {
+        Facts { known: Some(Known::new()), unstable: Buf::new() }
+    }
+
+    // A path no run reaches.
+    pub fn unreached() -> Facts with Alloc {
+        Facts { known: None, unstable: Buf::new() }
+    }
+
+    // What a path leaving this one starts from: no fact, but the borrows and closures that made
+    // terms unstable outlive the jump.
+    pub fn left(&self) -> Facts with Alloc {
+        Facts { known: Some(Known::new()), unstable: self.unstable.clone() }
+    }
+
+    pub fn is_reached(&self) -> Bool {
+        self.known.is_some()
+    }
+
+    pub fn is_unstable(&self, t: Term) -> Bool {
+        self.unstable.binary_search(&t).is_ok()
+    }
+
+    // The least `c` known with `a − b ≤ c`. A path no run reaches knows none, and entails all.
+    pub fn most(&self, a: Value, b: Value) -> Option<Wide> with Panic {
+        let Some(k) = &self.known else { return None };
+        let ((x, c), (y, d)) = (a.parts(), b.parts());
+        Some(k.bound(x, y)?.plus(c).plus(d.neg()))
+    }
+
+    // Whether `atom` holds on every run that reaches the path.
+    pub fn entails(&self, atom: Atom) -> Bool with Alloc, Panic {
+        let Some(k) = &self.known else { return true };
+        let within = |a: Value, b: Value, c: Wide| self.most(a, b).is_some_and(|m| m <= c);
+        match atom {
+            Le(a, b) => within(a, b, ZERO),
+            Lt(a, b) => within(a, b, ZERO.prior()),
+            Eq(a, b) => within(a, b, ZERO) && within(b, a, ZERO),
+            Ne(a, b) => k.is_apart(a, b),
+        }
+    }
+
+    // `atom` holds from here on.
+    pub fn assume(&mut self, atom: Atom) with Alloc, Panic {
+        let (a, b) = atom.sides();
+        if self.is_loose(a) || self.is_loose(b) { return };
+        let Some(k) = replace(&mut self.known, None) else { return };
+        if catch(|| k.assume(atom)).is_ok() { self.known = Some(k) }
+    }
+
+    // `t` holds a value of its type.
+    pub fn range(&mut self, t: Term, r: Range) with Alloc, Panic {
+        if self.is_unstable(t) { return };
+        let Some(k) = replace(&mut self.known, None) else { return };
+        if catch(|| k.range(t, r)).is_ok() { self.known = Some(k) }
+    }
+
+    // `t = v`, or a value not known where there is none, of a type of range `r`. `t = t + c` shifts
+    // what is known of `t`.
+    pub fn assign(&mut self, t: Term, v: Option<Value>, r: Range) with Alloc, Panic {
+        match v {
+            Some(Of(u, c)) if u == t => if let Some(k) = &mut self.known { k.shift(t, c) },
+            _ => {
+                self.forget(t);
+                if self.is_unstable(t) { return };
+                if let Some(v) = v { self.bind(t, v) }
+            },
+        };
+        self.range(t, r)
+    }
+
+    fn bind(&mut self, t: Term, v: Value) with Alloc, Panic {
+        self.assume(Atom::Eq(Value::of(t), v));
+        let (Some(k), Of(u, c)) = (&self.known, v) else { return };
+        let apart = k.copy_apart(t, u, c);
+        for &a in &apart { self.assume(a) }
+    }
+
+    // A write to `t`: every fact about it goes, and what went through it stays.
+    pub fn forget(&mut self, t: Term) with Alloc, Panic {
+        if let Some(k) = &mut self.known { k.forget(t) }
+    }
+
+    // `forget` of each term `written` accepts.
+    pub fn forget_where(&mut self, written: fn(Term) -> Bool) with Alloc, Panic {
+        for &t in &self.named() { if written(t) { self.forget(t) } }
+    }
+
+    // Leaves the scope of the terms `kept` refuses: `forget_where`, and none stays unstable.
+    pub fn retain(&mut self, kept: fn(Term) -> Bool) with Alloc, Panic {
+        self.forget_where(|t| !kept(t));
+        self.unstable.retain(|&t| kept(t))
+    }
+
+    // `t` may change behind the path's back from here on.
+    pub fn unsettle(&mut self, t: Term) with Alloc, Panic {
+        self.forget(t);
+        if let Err(i) = self.unstable.binary_search(&t) { self.unstable.insert(i, t) }
+    }
+
+    // `t` names a place of its own again, which nothing else writes.
+    pub fn settle(&mut self, t: Term) with Free {
+        self.unstable.retain(|&u| u != t)
+    }
+
+    // Every term a fact names, sorted.
+    pub fn named(&self) -> Buf<Term> with Alloc, Panic {
+        let out: Buf<Term> = Buf::new();
+        let Some(k) = &self.known else { return out };
+        for rows in [&k.over.zero, &k.under.zero, &k.ne] { for l in rows { out.push(l.at) } };
+        for rows in [&k.over.kept, &k.under.kept, &k.apart] { for e in rows { out.push(e.at) } };
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    // Assumes the bounds `other` knows of ghosts numbered `from` on, `other` being the facts at a
+    // point no term changed between here and there: what a ghost is it is at both.
+    pub fn meet_ghosts(&mut self, other: &Facts, from: u32) with Alloc, Panic {
+        let named = other.named();
+        for &t in &named {
+            let Ghost(n) = t else { continue };
+            if n < from { continue };
+            self.meet(other, Value::of(t), Const(ZERO));
+            for &u in &named { if u != t { self.meet(other, Value::of(t), Value::of(u)) } }
+        }
+    }
+
+    fn meet(&mut self, other: &Facts, a: Value, b: Value) with Alloc, Panic {
+        if let Some(c) = other.most(a, b) { self.assume(Le(a, b.plus(c))) };
+        if let Some(c) = other.most(b, a) { self.assume(Le(b, a.plus(c))) }
+    }
+
+    // What holds on both of two paths that meet (clause 6).
+    pub fn join(a: &Facts, b: &Facts) -> Facts with Alloc, Panic {
+        let known = match (&a.known, &b.known) {
+            (Some(j), Some(k)) => Some(Known::join(j, k)),
+            (k, None) | (None, k) => k.clone(),
+        };
+        Facts { known, unstable: Buf::new() }.settled(a, b)
+    }
+
+    // The facts of a loop's head once `back`, an edge back to it, is known: those of `head` that
+    // `back` entails. Bounds only weaken, so a loop reaches its fixpoint.
+    pub fn widen(head: &Facts, back: &Facts) -> Facts with Alloc, Panic {
+        let Some(h) = &head.known else {
+            return if back.is_reached() { back } else { head }.clone()
+        };
+        let known = if let Some(b) = &back.known {
+            catch(|| Known::widen(h, b)).ok()
+        } else {
+            head.known.clone()
+        };
+        Facts { known, unstable: Buf::new() }.settled(head, back)
+    }
+
+    // These facts without the terms unstable on either path, which stay so.
+    fn settled(self, a: &Facts, b: &Facts) -> Facts with Alloc, Panic {
+        let out = self;
+        out.unstable.extend_from_slice(&a.unstable);
+        out.unstable.extend_from_slice(&b.unstable);
+        out.unstable.sort_unstable();
+        out.unstable.dedup();
+        if let Some(k) = &mut out.known { for &t in &out.unstable { k.forget(t) } };
+        out
+    }
+
+    fn is_loose(&self, v: Value) -> Bool {
+        match v {
+            Const(_) => false,
+            Of(t, _) => self.is_unstable(t),
+        }
+    }
+}

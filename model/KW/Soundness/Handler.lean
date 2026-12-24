@@ -1064,7 +1064,8 @@ the loan exactly when the handler is exclusive. -/
 theorem wp_callClause {Q : Mode → State → Prop} {i : Nat} {inst : Inst} {h : HandlerDecl}
     {caps : List Nat} {cl : Clause} {args : List Value} (hi : s.insts[i]? = some inst)
     (hk : inst.kind = .user h caps) (hl : h.shared = false → inst.loan = false)
-    (hlen : cl.params.length = args.length) (hnb : ∀ v ∈ args, ∀ o, v ≠ .box o)
+    (hlen : cl.params.length = args.length)
+    (hnb : (∀ v ∈ args, ∀ o, v ≠ .box o) ∧ ∀ v ∈ args, holdsBox v = false)
     (hq : WP (if cl.cont.isNone then
           naEnter cl.op cl.params
             (bindLoop (cl.params.zip args) s.cells.length (instEnv i h caps) []).2
@@ -1095,7 +1096,7 @@ theorem wp_callClause {Q : Mode → State → Prop} {i : Nat} {inst : Inst} {h :
     refine wp_handlerEnv (inst := { inst with loan := true, entries := inst.entries + 1 }) hi' hk ?_
     rw [wp_bind]
     refine wp_bindParams _ _ _ hlen ?_
-    rw [wp_bind, noteParamOwners_eq hnb, wp_pure, upd_upd]
+    rw [wp_bind, noteParamOwners_eq hnb.1 hnb.2, wp_pure, upd_upd]
     cases hc : cl.cont.isNone
     · simp only [hc, Bool.false_eq_true, ↓reduceIte] at hq ⊢
       rw [wp_pure] at hq
@@ -1119,7 +1120,7 @@ theorem wp_callClause {Q : Mode → State → Prop} {i : Nat} {inst : Inst} {h :
     refine wp_handlerEnv (inst := { inst with entries := inst.entries + 1 }) hi' hk ?_
     rw [wp_bind]
     refine wp_bindParams _ _ _ hlen ?_
-    rw [wp_bind, noteParamOwners_eq hnb, wp_pure]
+    rw [wp_bind, noteParamOwners_eq hnb.1 hnb.2, wp_pure]
     cases hc : cl.cont.isNone
     · simp only [hc, Bool.false_eq_true, ↓reduceIte] at hq ⊢
       rw [wp_pure] at hq
@@ -1951,7 +1952,7 @@ theorem NaFw.kill {p : Program} {g : Ghost} {s s' : State} {l : List Nat}
     · obtain ⟨cell', hb', hd⟩ := hsafe b hbl
       have hb'' : s.cells[b]? = some cell' := hb'
       rw [hb] at hb''; cases hb''
-      exact absurd (hd _ hv) id
+      exact absurd (hd _ hv).1 id
     · exact ⟨cell, by rw [hc, killCells_other _ _ _ hbl]; exact hb, hv⟩
   · rw [hc] at hb'
     have hlt : b < s.cells.length := by
@@ -2038,7 +2039,7 @@ theorem NaBnd.popClause {p : Program} {g : Ghost} {s s' : State} {i : Nat} {op :
       obtain ⟨cell', hc', hd⟩ := hsafe b (List.mem_of_getLast? hb)
       have hc'' : s.cells[b]? = some cell' := hc'
       rw [hcell] at hc''; cases hc''
-      exact hd _ hv)
+      exact (hd _ hv).1)
     fun a' h' => by
       rw [ha, List.mem_filter] at h'
       refine ⟨a', h'.1, rfl, rfl, fun cs0 hc he => ?_⟩

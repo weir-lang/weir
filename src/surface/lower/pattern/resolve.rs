@@ -105,6 +105,40 @@ pub(super) fn int_pat(
     }
 }
 
+/// A range's end as a literal: a `const`'s is its value; `None`, reported, where it has none.
+fn range_end(
+    env: &mut Env,
+    p: &ast::Pattern,
+    self_head: Option<&str>,
+    ty: Option<&ITy>,
+    errors: &mut Vec<PatError>,
+) -> Option<ast::Pattern> {
+    let ast::Pattern::Variant { path, span, .. } = p else {
+        return Some(p.clone());
+    };
+    let Some(core) = const_at(env, path, self_head) else {
+        let msg = format!(
+            "`{}` names no `const`: a range pattern's ends are literals and `const`s",
+            written(path)
+        );
+        errors.push((SRule::Name, *span, msg));
+        return None;
+    };
+    match const_pat(env, &core, path, *span, ty, errors) {
+        Pat::Int { lo, suf, .. } => Some(ast::Pattern::Int(lo, suf, *span)),
+        Pat::Char { lo, .. } => {
+            let c = u32::try_from(lo).ok().and_then(char::from_u32);
+            Some(ast::Pattern::Char(c.expect("a `char`'s value"), *span))
+        }
+        Pat::Any(_) => None,
+        _ => {
+            let msg = "a range pattern's ends are both integers or both `char`s";
+            errors.push((SRule::Type, *span, msg.to_string()));
+            None
+        }
+    }
+}
+
 /// `lo..=hi` or `lo..hi`, both integers or both `char`s, or open at one end (`lo..`, `..=hi`,
 /// `..hi`), which is then the type's bound: `S-Type` otherwise, and `S-Match` when no value lies
 /// in it.
@@ -178,7 +212,7 @@ fn range_pat(
     }
 }
 
-fn resolve_inner(
+pub(super) fn resolve_inner(
     env: &mut Env,
     p: &ast::Pattern,
     self_head: Option<&str>,
@@ -200,12 +234,16 @@ fn resolve_inner(
             hi,
             inclusive,
             span,
-        } => range_pat(
-            (lo.as_deref(), hi.as_deref(), *inclusive),
-            *span,
-            ty,
-            errors,
-        ),
+        } => {
+            let mut end = |p: &Option<Box<ast::Pattern>>| match p {
+                Some(p) => range_end(env, p, self_head, ty, errors).map(Some),
+                None => Some(None),
+            };
+            let (Some(lo), Some(hi)) = (end(lo), end(hi)) else {
+                return Pat::Any(None);
+            };
+            range_pat((lo.as_ref(), hi.as_ref(), *inclusive), *span, ty, errors)
+        }
         ast::Pattern::At(b, p, _) => Pat::At(
             b.clone(),
             Rc::new(resolve_inner(env, p, self_head, ty, errors)),
@@ -450,15 +488,12 @@ fn resolve_inner(
             };
             let st = st.expect("resolved");
             // Each field's type at the scrutinee's instance, for the variants inside.
-            let sub = match ty.map(matched) {
-                Some(ITy::Named(n, _, targs)) if *n == st => Some(subst_for(&decl.tparams, targs)),
-                _ => None,
+            let tys = match ty {
+                Some(ty) => struct_fields(env, &st, ty),
+                None => vec![None; decl.fields.len()],
             };
-            let tys = (decl.fields.iter())
-                .map(|f| {
-                    let ty = sub.as_ref().map(|sub| subst_ty_to_ity(&f.ty, sub));
-                    (f.name.as_str(), ty)
-                })
+            let tys = (decl.fields.iter().map(|f| f.name.as_str()))
+                .zip(tys)
                 .collect();
             let owner = ("struct", st.as_str(), written.as_str());
             let args = field_pats(env, owner, tys, braces, self_head, errors);
@@ -515,10 +550,22 @@ fn braced(
     })
 }
 
+/// Each field's type of struct `st` at the instance `ty`; none where `ty` is of another.
+pub(super) fn struct_fields(env: &Env, st: &str, ty: &ITy) -> Vec<Option<ITy>> {
+    let decl = env.decls.struct_decl(st).expect("declared");
+    let sub = match matched(ty) {
+        ITy::Named(n, _, targs) if n == st => Some(subst_for(&decl.tparams, targs)),
+        _ => None,
+    };
+    (decl.fields.iter())
+        .map(|f| sub.as_ref().map(|sub| subst_ty_to_ity(&f.ty, sub)))
+        .collect()
+}
+
 /// The field names of variant `variant` of enum `en` (none where they are positional), and each
 /// field's type at the instance `ty`, the scrutinee's, for the variants inside; no type where the
 /// scrutinee is of another.
-fn payload_of(
+pub(super) fn payload_of(
     env: &Env,
     en: &str,
     variant: &str,

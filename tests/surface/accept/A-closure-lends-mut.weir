@@ -1,0 +1,61 @@
+// surface-only A-closure-lends-mut ✅ a closure literal at an `Fn` bound that only reads through an `&mut` local lends what it points to, `&*t`, so it stands beside another borrow of that value [from Rust]: under `any` in a loop over a field, and in a method through `self`; one that writes through it still takes `&mut` (surface.md §5, decision 16106)
+//~ OUTCOME value 62
+//~ TRACE 5
+use std::buf::{Buf};
+
+struct Table {
+    all: Buf<Int>,
+    skip: Buf<Int>,
+}
+
+fn skips(t: &Table, x: Int) -> Bool {
+    t.skip.contains(&x)
+}
+
+effect Say {
+    fallible fn say(n: Int);
+}
+
+handler Count for Say {
+    fallible fn say(_n) {
+        event("5")
+    }
+}
+
+fn walk(t: &mut Table, more: &Buf<Int>) with Say, Alloc {
+    t.skip.push(9);
+    for x in &t.all[..] {
+        if more.iter().any(|m| skips(t, *m) || t.skip.len() == 7) { continue };
+        say(*x)
+    }
+}
+
+impl Table {
+    fn kept(&mut self, more: &Buf<Int>) -> Int {
+        let s = 0;
+        for x in &self.all[..] {
+            if more.iter().all(|m| !self.skip.contains(m)) { s = s *% 10 +% *x }
+        }
+        s
+    }
+}
+
+fn each<F: Fn(Int)>(n: Int, f: F) with F::E {
+    for i in 0..n { f(i) }
+}
+
+fn total(n: &mut Int) {
+    each(4, |i| { *n +%= i })
+}
+
+fn main() -> Int with Alloc {
+    let t = Table { all: Buf::new(), skip: Buf::new() };
+    t.all.push(5);
+    let more: Buf<Int> = Buf::new();
+    more.push(4);
+    with Count;
+    walk(&mut t, &more);
+    let n = t.kept(&more);
+    total(&mut n);
+    n *% 5 +% 7
+}

@@ -446,7 +446,7 @@ theorem cut_corr {p : Program} {s sx : St} {g : GuardFrame} {Gx G : Nat → Prop
     (hl : Γ1.length = bs1.length) (hm : mk1.length = bs1.length) (hns : ∀ e ∈ Γ1, e.1 ≠ "self")
     (hg : KW.Soundness.Ctx.GLe p A Γx) (hlv : ∀ id ∈ locIds bs0, lvlOf s id = lvlOf sx id)
     (hcl : s.ctx.clause = sx.ctx.clause) (hAb : ABnd A)
-    (hin : ∀ id ∈ innerIds s.ctx g ++ innerPend s.ctx g, id ∉ locIds bs0) :
+    (hin : ∀ id ∈ innerIds s.ctx g ++ innerPend s.ctx g ++ crossedNodes s.ctx g, id ∉ locIds bs0) :
     Corr p s (guardIn s.ctx g s.flow) (fun _ => False) cm0 bs0 A mk := by
   obtain ⟨_, -, h0⟩ := corr_split bs1 h hl hm hns
   have h1 := corr_flow_other h0 (f' := guardIn s.ctx g s.flow) (fun id hid => by
@@ -480,8 +480,14 @@ theorem cut_corr_at {p : Program} {s1 s sx : St} {g : GuardFrame} {Gx G : Nat �
     (hlv : ∀ id ∈ locIds (binds s1.ctx), lvlOf s id = lvlOf sx id)
     (hcl : s.ctx.clause = sx.ctx.clause) (hAb : ABnd A) :
     Corr p s (guardIn s.ctx g s.flow) (fun _ => False) cm0 (binds s1.ctx) A mk := by
-  have hin : ∀ id ∈ innerIds s.ctx g ++ innerPend s.ctx g, id ∉ locIds (binds s1.ctx) := by
+  have hin : ∀ id ∈ innerIds s.ctx g ++ innerPend s.ctx g ++ crossedNodes s.ctx g,
+      id ∉ locIds (binds s1.ctx) := by
     intro id hid
+    rcases List.mem_append.mp hid with hid | hid
+    rotate_left
+    · intro h2
+      refine not_crossed (locIds_scopeIds ?_) hid
+      rw [hga.binds_split, seq_locIds_append]; exact List.mem_append_right _ h2
     rcases List.mem_append.mp hid with hid | hid
     · exact hga.inner_disj hnd hid
     · intro h2

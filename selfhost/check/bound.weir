@@ -1,0 +1,131 @@
+// Whether type arguments are what a declaration takes: as many as its type parameters, each within
+// its parameter's bound (docs/core.md W-TypeArity, R-TypeBound clauses 4, 5, 8 and 12, R-Reflect,
+// R-Canon clause 5). A bound missed is reported and hides nothing: the type is the one written.
+//
+// A bound asks what a declaration's fields are, so one met while the tables are read is kept and
+// judged once they are full (`settle`). An answer depends on the arguments and regions alone: a type
+// parameter among them is its own row.
+use std::buf::{Buf};
+use check::canon;
+use check::cx::{Cx, Instance, Met, Pending};
+use check::decl::{EffectAt, TParam};
+use check::kind;
+use check::report::{Report, Rule};
+use check::types::{NEVER, ParamId, Region, TyId};
+use elab::name;
+use table::{List, Span, rows};
+
+// Whether `args` are as many as the type parameters among `ps`, none of them `!`; reported where they
+// are not, and where one is outside its bound.
+pub fn instantiable(cx: &mut Cx, ps: Span<TParam>, args: List<TyId>) -> Bool with
+    Alloc,
+    Panic,
+    Report,
+{
+    let r = cx.here.ambient;
+    instantiable_in(cx, ps, args, r)
+}
+
+// `instantiable` where the declaration's `_` is `served`, in which its `canon` bounds resolve.
+pub fn instantiable_in(cx: &mut Cx, ps: Span<TParam>, args: List<TyId>, served: Region) -> Bool with
+    Alloc,
+    Panic,
+    Report,
+{
+    let wanted = 0usize;
+    for p in rows(&cx.prog.tparams, ps) { if p.is_type() { wanted += 1 } };
+    if cx.types.tys(args).len() != wanted {
+        cx.wrong(Rule::TypeArity);
+        return false
+    };
+    // No value has type `!`, so a type at it says nothing of the code around.
+    if cx.types.tys(args).contains(&NEVER) {
+        cx.wrong(Rule::TypeBound);
+        return false
+    };
+    if wanted != 0 {
+        let ambient = cx.here.ambient;
+        ask(cx, Instance { of: ParamId(ps.at), count: ps.len, args, served, ambient, under: None })
+    };
+    true
+}
+
+// Judges `i`, now or once the tables are full.
+fn ask(cx: &mut Cx, i: Instance) with Alloc, Panic, Report {
+    let line = cx.at;
+    match &mut cx.pending {
+        Some(ps) => ps.push(Pending { of: i, line }),
+        None => judge(cx, i),
+    }
+}
+
+// Judges `args` for the type parameters among `ps` of what a `canon` declaration of `under` names,
+// resolved as its own requirement (R-Canon clause 5).
+pub fn instantiable_under(cx: &mut Cx, ps: Span<TParam>, args: List<TyId>, under: EffectAt) with
+    Alloc,
+    Panic,
+    Report,
+{
+    let r = cx.here.ambient;
+    let (of, under) = (ParamId(ps.at), Some(under));
+    judge(cx, Instance { of, count: ps.len, args, served: r, ambient: r, under })
+}
+
+// Judges what was kept while the tables were read, which are full now.
+pub fn settle(cx: &mut Cx) with Alloc, Panic, Report {
+    canon::find_traits(cx);
+    let Some(kept) = replace(&mut cx.pending, None) else { return };
+    unit(b"");
+    for &p in &kept {
+        cx.at = p.line;
+        cx.here.ambient = p.of.ambient;
+        judge(cx, p.of)
+    };
+    cx.enter(name::NONE)
+}
+
+fn judge(cx: &mut Cx, i: Instance) with Alloc, Panic, Report {
+    let met = match cx.judged.get(&i) {
+        Some(&m) => m,
+        None => {
+            let m = met(cx, i);
+            cx.judged.insert(i, m);
+            m
+        },
+    };
+    if !met.kinds {
+        cx.wrong(Rule::TypeBound);
+    };
+    if !met.fields {
+        cx.wrong(Rule::Reflect);
+    };
+    if !met.canons {
+        cx.wrong(Rule::Canon);
+    }
+}
+
+fn met(cx: &mut Cx, i: Instance) -> Met with Alloc, Panic {
+    let ps: Span<TParam> = Span { at: i.of.0, len: i.count };
+    let inst = cx.prog.inst(&cx.types, ps, i.args);
+    // The `_` its `canon` bounds write (R-Canon clause 8).
+    inst.ambient = i.served;
+    let out = Met { kinds: true, fields: true, canons: true };
+    for &(p, t) in &inst.types {
+        if cx.types.has_error(t) { continue };
+        if !admits(cx, cx.prog.tparam(p), t) { out.kinds = false };
+        if t == NEVER { continue };
+        if !canon::reflects(cx, p, t, i) { out.fields = false };
+        if !canon::served(cx, p, t, &inst, i) { out.canons = false }
+    };
+    out
+}
+
+// Whether `t` is of the kinds parameter `p` declares.
+pub fn admits(cx: &mut Cx, p: TParam, t: TyId) -> Bool with Alloc, Panic {
+    t != NEVER
+        && cx.destr(t) <= kind::bound_destr(p)
+        && (!p.copy || cx.is_copy(t) && !cx.has_mut(t) && !cx.shares_writer(t))
+        && (!p.portable || cx.portable(t))
+        && (p.fix || !cx.is_fix(t))
+        && (!p.owned || !cx.borrows(t))
+}

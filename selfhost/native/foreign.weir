@@ -1,0 +1,154 @@
+// Calls of the C functions `extern`s link (docs/core.md W-Link), and the linked handlers the root
+// installs around `main` (W-Root, clause 6).
+//
+// A number crosses as itself, a narrow one extended as its sign says; a `Bool` as C's, a byte; a
+// view as its address, then its count; an `Option` of a pointer as the pointer, null for `None`.
+// The rest the checker admits is a pointer: a `Str`, a borrow, a `Ptr`.
+use std::buf::{Buf};
+use table::{rows};
+use native::types::{TyId, UNIT, ROOT};
+use native::index::{Call, EffectId, ForeignId, Handler, HandlerId, Index};
+use native::insts::{Cap, HandlerAt, HandlerInst, Inst, What, NO_CAPS, NO_FNS};
+use native::lower::{Cx};
+use native::expr::{Out, To, deliver, signed};
+use native::value::{arg, if_some, is_variant, some, unit, SOME};
+use native::mir::{Code, Rep, Test, Val, Cast, cast, first, load, past, second, select, test};
+use refuse::{Refuse, refuse_name};
+
+// How C takes a value held as `r`, by `mir::param`'s letters.
+fn letter(r: Rep, signed: Bool) -> &[u8] with Panic {
+    match r {
+        Rep::I1 => b"u",
+        Rep::I8 => if signed { b"s" } else { b"u" },
+        Rep::I16 => if signed { b"h" } else { b"w" },
+        Rep::I32 => b"i",
+        Rep::I64 => b"l",
+        Rep::F32 => b"f",
+        Rep::F64 => b"d",
+        Rep::Ptr | Rep::Memory => b"p",
+        Rep::View => b"pl",
+        Rep::Lanes(_, _) | Rep::Truths(_, _) | Rep::Reals(_, _) => {
+            Panic.panic("no vector crosses to C")
+        },
+    }
+}
+
+// The `Option` of a pointer of type `t` at `p`, as C has it.
+fn nullable(cx: &mut Cx, idx: &Index, t: TyId, p: Val) -> Val with Alloc, Panic, Code, Refuse {
+    cx.layout(idx, t);
+    let f = cx.layouts.part(idx, &mut cx.types, t, SOME, 0);
+    let there = is_variant(cx, t, SOME, p);
+    let q = load(Rep::Ptr, past(p, f.at), 8);
+    select(Rep::Ptr, there, q, Val::Null)
+}
+
+// Whether the backend gives a symbol of its own the name `s`, which C's would then be.
+fn taken(s: &[u8]) -> Bool with Panic {
+    let [b'f' | b'g' | b't', digits @ ..] = s else { return false };
+    if digits.is_empty() { return false };
+    for d in digits { if !(*d in b'0'..=b'9') { return false } };
+    true
+}
+
+// The call `c` of the C function `f`, or `None` where an operand does not come back.
+pub fn foreign(cx: &mut Cx, idx: &Index, f: ForeignId, c: Call, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let d = idx.foreigns[usize::from(f.0)];
+    let symbol = idx.text(d.symbol);
+    if taken(symbol) {
+        refuse_name("a C function by a name of the backend's own,", symbol, idx.text(cx.here.unit))
+    };
+    let letters: Buf<u8> = Buf::new();
+    let vals: Buf<Val> = Buf::new();
+    for i in 0..usize::from(d.params.len) {
+        let t = rows(&idx.tys, d.params)[i];
+        let v = arg(cx, idx, c, i, Some(t))?.val;
+        let r = cx.layout(idx, t).rep;
+        letters.extend_from_slice(letter(r, signed(cx, t)));
+        match r {
+            Rep::View => {
+                vals.push(first(v));
+                vals.push(second(v))
+            },
+            Rep::Memory => vals.push(nullable(cx, idx, t, v)),
+            Rep::I1 => vals.push(cast(Cast::ExtU, Rep::I1, Rep::I8, v)),
+            _ => vals.push(v),
+        }
+    };
+    if d.ret == UNIT {
+        imported(import(symbol, &letters, None), &vals, None);
+        return Some(unit(cx, idx, to))
+    };
+    let r = cx.layout(idx, d.ret).rep;
+    let crosses = match r {
+        Rep::Memory => Rep::Ptr,
+        // A C `bool` is a byte, 0 or 1.
+        Rep::I1 => Rep::I8,
+        r => r,
+    };
+    let v = reg();
+    imported(import(symbol, &letters, Some(crosses)), &vals, Some(v));
+    let v = Val::Reg(v);
+    Some(match r {
+        Rep::Memory => {
+            cx.layout(idx, d.ret);
+            let f = cx.layouts.part(idx, &mut cx.types, d.ret, SOME, 0);
+            let there = test(Test::Ne, Rep::Ptr, v, Val::Null);
+            let s = if_some(cx, idx, f.ty, there, to);
+            some(cx, idx, s, v)
+        },
+        Rep::I1 => {
+            let b = test(Test::Ne, Rep::I8, v, Val::Bits(0));
+            deliver(cx, idx, d.ret, b, to)
+        },
+        _ => deliver(cx, idx, d.ret, v, to),
+    })
+}
+
+// The linked handler of effect `e`, its first declared.
+fn linked(idx: &Index, e: EffectId) -> Option<(HandlerId, Handler)> with Panic {
+    for h in &idx.handlers, n in 0u32.. {
+        if h.linked && h.effect.effect == e { return Some((HandlerId(n), *h)) }
+    };
+    None
+}
+
+// What the root gives `main` for its effect `e`: a capability of its own, or the effect's linked
+// handler over some, which has no state and no word.
+pub fn supplied(cx: &mut Cx, idx: &Index, e: EffectId, unit: &[u8]) -> Cap with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    if let Some(r) = idx.effect(e).root { return Cap::Root(r) };
+    let Some((h, decl)) = linked(idx, e) else {
+        refuse_name(
+            "`main` given an effect the root does not handle:",
+            idx.text(idx.effect(e).name),
+            unit,
+        )
+    };
+    let caps: Buf<Cap> = Buf::new();
+    for p in rows(&idx.cap_params, decl.caps) {
+        let r = idx.effect(p.effect.effect).root;
+        caps.push(Cap::Root(r.expect("a linked handler is over the root's own")))
+    };
+    let caps = cx.insts.cap_list(&caps);
+    Cap::Handler(cx.insts.handler(idx, HandlerInst { handler: h, env: ROOT, caps, site: 0 }, unit))
+}
+
+// Asks for the `finally` of each handler the root installed around `main`, the innermost first.
+pub fn root_finallies(cx: &mut Cx, idx: &Index, installed: &[Cap]) with Alloc, Panic {
+    let hs: Buf<HandlerAt> = Buf::new();
+    for c in installed { if let Cap::Handler(h) = *c { hs.push(h) } };
+    while let Some(h) = hs.pop() {
+        if idx.handler(cx.insts.handler_of(h).handler).finally.is_none() { continue };
+        let i = Inst { what: What::Finally(h), env: ROOT, caps: NO_CAPS, fns: NO_FNS };
+        let f = cx.insts.want(i);
+        cx.finallies.push(f)
+    }
+}

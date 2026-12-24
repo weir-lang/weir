@@ -1,0 +1,195 @@
+// Tasks: `task(f)` and `task_in(g, f)`, whose value is a continuation not started that runs the
+// closure `f` (R-Held).
+//
+// A task's function has one piece alone, which its handler's `drive` steps as it does the `with`'s
+// body. Its frame outlives the perform that handed `f` over, so it comes from the table's own
+// allocator, one block with what `f` captured after it, and its header says how it goes back.
+use std::buf::{Buf};
+use native::types::{Ty, UNIT, ROOT};
+use native::index::{Index, ExprId, Block, Body};
+use native::lower::{Cx};
+use native::insts::{Inst, What, HandlerAt, ClosureAt, NO_CAPS, NO_FNS};
+use native::closure::{called, owes, laid};
+use native::call::{invoke};
+use native::suspend::{answer_of, opened, closed};
+use native::pool::{hand_cells, take_cells};
+use native::expr::{Out, To, callback_at, deliver, place, through};
+use native::with::{state};
+use native::slots::{grouped};
+use native::mir::{Mir, Build, Code, Val, Rep, Rt, Bin, Test, Inst as Do};
+use native::mir::{BACKING, BACKED, SIZE, GROUP, VALUE, HEADER, CHUNK, CHUNK_ALIGN};
+use native::mir::{bin, load, offset, past, select, test};
+use table::{Span, rows};
+use refuse::{Refuse};
+
+// The address of the table of the handler whose clause, `finally` or `drive` this is.
+pub fn own_table(cx: &mut Cx, idx: &Index) -> Option<Val> with Alloc, Panic, Code, Refuse {
+    let (h, _) = cx.here.frame?;
+    let fields = idx.handler(cx.insts.handler_of(h).handler).fields;
+    for f in rows(&idx.fields, fields), i in 0u32.. {
+        if cx.types.get(f.ty) is Ty::Slots(_) { return Some(state(cx, idx, i).val) }
+    };
+    None
+}
+
+// The task that runs the closure `f`, in the group `group` if one is named.
+pub fn task(cx: &mut Cx, idx: &Index, f: ExprId, group: Option<ExprId>, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let l = callback_at(cx, idx, f).expect("a task runs a parameter of its clause");
+    let c = l.closure.expect("a callback is a literal");
+    let (h, word) = cx.here.frame.expect("a task is made in a clause");
+    let t = own_table(cx, idx).expect("a clause that makes tasks has a table");
+    // It counts before its frame is taken.
+    let g = match group {
+        Some(g) => {
+            let p = place(cx, idx, g);
+            let p = through(cx, p).val;
+            let r = reg();
+            runtime(Rt::GroupEnter, &[t, p], Some(r));
+            Some(Val::Reg(r))
+        },
+        None => None,
+    };
+    let own = cx.insts.closure_of(c);
+    let e = laid(cx, idx, own);
+    let run = cx.insts.want(Inst { what: What::Task(c, h), env: ROOT, caps: NO_CAPS, fns: NO_FNS });
+    let (n, a) = (reg(), reg());
+    put(Do::Frame(n, a, run));
+    let most = if e.align < CHUNK_ALIGN { CHUNK_ALIGN } else { e.align };
+    let up = bin(Bin::Add, Rep::I64, Val::Reg(n), Val::Bits(most - 1));
+    let at = bin(Bin::And, Rep::I64, up, Val::Bits(0 -% most));
+    let size = bin(Bin::Add, Rep::I64, at, Val::Bits(e.size));
+    let less = test(Test::LtU, Rep::I64, Val::Reg(a), Val::Bits(most));
+    let align = select(Rep::I64, less, Val::Bits(most), Val::Reg(a));
+    let (backing, given) = (load(Rep::Ptr, past(t, 8), 8), load(Rep::Ptr, past(t, 16), 8));
+    let p = taken(backing, given, size, align);
+    let vars = offset(p, at, 1);
+    put(Do::Copy(vars, load(Rep::Ptr, l.at, 8), Val::Bits(e.size)));
+    let args: Buf<Val> = Buf::from_slice(&[vars, word]);
+    hand_cells(cx, idx, run, &mut args);
+    seat(p, run, &args);
+    put(Do::Store(Rep::Ptr, backing, past(p, BACKING), 8));
+    put(Do::Store(Rep::Ptr, given, past(p, BACKED), 8));
+    put(Do::Store(Rep::I64, size, past(p, SIZE), 8));
+    if let Some(g) = g { put(Do::Store(Rep::I64, g, past(p, GROUP), 8)) };
+    let ty = cx.types.of(Ty::Cont(UNIT));
+    deliver(cx, idx, ty, p, to)
+}
+
+// A block for a frame of `size` bytes, from a table's allocator: the root's where it has none.
+fn taken(backing: Val, given: Val, size: Val, align: Val) -> Val with Code {
+    let p = Val::Slot(slot(8, 8));
+    let (heap, asks, fits, over, done) = (label(), label(), label(), label(), label());
+    put(Do::Branch(test(Test::Eq, Rep::Ptr, backing, Val::Null), heap, asks));
+    put(Do::Label(heap));
+    let r = reg();
+    runtime(Rt::FrameAlloc, &[size, align], Some(r));
+    put(Do::Store(Rep::Ptr, Val::Reg(r), p, 8));
+    put(Do::Jump(done));
+    put(Do::Label(asks));
+    let small = test(Test::LeU, Rep::I64, size, Val::Bits(CHUNK));
+    let even = test(Test::LeU, Rep::I64, align, Val::Bits(CHUNK_ALIGN));
+    put(Do::Branch(bin(Bin::And, Rep::I1, small, even), fits, over));
+    put(Do::Label(fits));
+    let r = reg();
+    runtime(Rt::FrameChunk, &[backing, given, Val::Bits(CHUNK), Val::Bits(CHUNK_ALIGN)], Some(r));
+    put(Do::Store(Rep::Ptr, Val::Reg(r), p, 8));
+    put(Do::Jump(done));
+    put(Do::Label(over));
+    let r = reg();
+    let args = [backing, given, Val::Bits(CHUNK), Val::Bits(CHUNK_ALIGN), size, align];
+    runtime(Rt::FrameChunkOver, &args, Some(r));
+    put(Do::Store(Rep::Ptr, Val::Reg(r), p, 8));
+    put(Do::Jump(done));
+    put(Do::Label(done));
+    load(Rep::Ptr, p, 8)
+}
+
+// Continuation `k` ran to its end: a task's leaves its group, where it did not unwind past the
+// `with`, and gives its frame back.
+pub fn over(cx: &mut Cx, idx: &Index, k: Val, leaves: Bool) with Alloc, Panic, Code, Refuse {
+    let Some(t) = own_table(cx, idx) else { return };
+    let size = load(Rep::I64, past(k, SIZE), 8);
+    let (task, done) = (label(), label());
+    put(Do::Branch(test(Test::Eq, Rep::I64, size, Val::Bits(0)), done, task));
+    put(Do::Label(task));
+    if leaves && grouped(idx) {
+        let g = load(Rep::I64, past(k, GROUP), 8);
+        let (left, on) = (label(), label());
+        put(Do::Branch(test(Test::Eq, Rep::I64, g, Val::Bits(0)), on, left));
+        put(Do::Label(left));
+        runtime(Rt::GroupLeave, &[t, g], None);
+        put(Do::Jump(on));
+        put(Do::Label(on))
+    };
+    let (backing, given) = (load(Rep::Ptr, past(k, BACKING), 8), load(
+        Rep::Ptr,
+        past(k, BACKED),
+        8,
+    ));
+    let (heap, asked) = (label(), label());
+    put(Do::Branch(test(Test::Eq, Rep::Ptr, backing, Val::Null), heap, asked));
+    put(Do::Label(heap));
+    runtime(Rt::FrameFree, &[k, size], None);
+    put(Do::Jump(done));
+    put(Do::Label(asked));
+    let args = [backing, given, k, Val::Bits(CHUNK), Val::Bits(CHUNK_ALIGN)];
+    runtime(Rt::FrameChunkFree, &args, None);
+    put(Do::Jump(done));
+    put(Do::Label(done))
+}
+
+// The function of a task of handler `h`'s that runs closure `c`, on what it captured and the
+// frame of the `with`.
+pub fn run(cx: &mut Cx, idx: &Index, c: ClosureAt, h: HandlerAt, m: &mut Mir) with
+    Alloc {alloc: tail},
+    Panic,
+    Refuse,
+{
+    let unit = idx.handler(cx.insts.handler_of(h).handler).name;
+    let i = cx.insts.closure_of(c);
+    let l = idx.closures[usize::from(i.closure)];
+    let params: Buf<Rep> = Buf::from_slice(&[Rep::Ptr, Rep::Ptr]);
+    take_cells(cx, &mut params);
+    m.start(b"task", &params, None);
+    m.as_task();
+    {
+        with Build(m);
+        let none = Block { stmts: Span::none(), tail: None };
+        cx.enter(unit, ROOT, Body { block: none, vars: 0, caps: 0, loops: 0 }, UNIT);
+        let k = slot(HEADER, 8);
+        let ty = answer_of(cx, h);
+        let size = cx.layout(idx, ty);
+        let own = Val::Slot(slot(size.size, size.align));
+        let code = opened(cx, k, h);
+        put(Do::Store(Rep::Ptr, own, past(Val::Slot(k), VALUE), 8));
+        let stops = reg();
+        put(Do::Cancelled(stops));
+        let (unstarted, runs) = (label(), label());
+        put(Do::Branch(Val::Reg(stops), unstarted, runs));
+        put(Do::Label(unstarted));
+        if owes(cx, idx, c) {
+            let g = Inst { what: What::Start(c), env: ROOT, caps: NO_CAPS, fns: NO_FNS };
+            let g = cx.insts.want(g);
+            invoke(cx, idx, g, &[Val::Param(0)], UNIT, To::Value);
+        };
+        put(Do::Return(Val::Param(1), None));
+        put(Do::Label(runs));
+        let env = called(cx, idx, l, i.env, NO_CAPS, &[]);
+        let ret = cx.types.subst(l.ret, env);
+        let f = cx.insts.want(Inst {
+            what: What::Closure(c),
+            env: ROOT,
+            caps: NO_CAPS,
+            fns: NO_FNS,
+        });
+        invoke(cx, idx, f, &[Val::Param(0)], ret, To::At(own));
+        closed(cx, code);
+        put(Do::Unreachable)
+    };
+    m.finish()
+}

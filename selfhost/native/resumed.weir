@@ -1,0 +1,109 @@
+// Where a clause drives its continuation: each `resume` and `cancel` its value may be is marked as
+// one that ends it, and a clause that does nothing else with its continuation needs none.
+use std::buf::{Buf};
+use table::{Span, rows};
+use native::index::{Index, ExprId, VarId, Block, Expr, Arm, Then};
+
+pub struct Resumed: forget copy {
+    // Its nodes are the rows `from..to` of `Index::exprs`.
+    pub from: usize,
+    pub to: usize,
+    // Whether it names its continuation only to resume it where it ends, so it may run where its
+    // op is performed (core.md §1.3).
+    pub in_place: Bool,
+    // Whether it drives a continuation elsewhere than where it ends (R-FrameAlloc clause 6).
+    pub nests: Bool,
+}
+
+// Judges the clause whose body is `b`, whose nodes start at row `from`, with the continuation
+// `cont`; `answers` are the operands of its `return`s.
+pub fn judge(
+    idx: &mut Index,
+    b: Block,
+    cont: Option<VarId>,
+    answers: &Buf<ExprId>,
+    from: usize,
+) -> Resumed with Alloc, Panic {
+    let ends: Buf<ExprId> = Buf::new();
+    // Those a `shield` holds, or a `return`: the clause is not left where they run.
+    let inside: Buf<ExprId> = Buf::new();
+    if let Some(e) = b.tail { ending(idx, e, &mut ends, &mut inside) };
+    let plain = ends.len();
+    for &e in answers { ending(idx, e, &mut ends, &mut inside) };
+    for l in [&ends, &inside] {
+        for &e in l {
+            idx.exprs[usize::from(e.0)] = match idx.expr(e) {
+                Expr::Resume(k, v, _) => Expr::Resume(k, v, Then::Ends),
+                Expr::Cancel(k, _) => Expr::Cancel(k, Then::Ends),
+                x => x,
+            }
+        }
+    };
+    let to = idx.exprs.len();
+    // Its uses of `k`, and those of them that resume it at its end.
+    let (named, resumes, nests) = (0usize, 0usize, false);
+    for i in from..to {
+        match idx.exprs[i] {
+            Expr::Resume(k, _, then) => {
+                named += 1;
+                if Some(k) == cont && then is Ends { resumes += 1 };
+                if then is Goes { nests = true }
+            },
+            Expr::Cancel(_, then) => {
+                named += 1;
+                if then is Goes { nests = true }
+            },
+            x => { if let Some(k) = cont { if names(idx, x, k) { named += 1 } } },
+        }
+    };
+    let only = inside.is_empty() && ends.len() == plain;
+    Resumed { from, to, in_place: only && 0 < resumes && resumes == named, nests }
+}
+
+// Whether node `x` itself names the local `k`.
+fn names(idx: &Index, x: Expr, k: VarId) -> Bool with Panic {
+    match x {
+        Expr::Var(v) | Expr::Forget(v) | Expr::Destroy(v, _) | Expr::Consume(v, _) => v == k,
+        Expr::Closure(c) => rows(&idx.vars, rows(&idx.closures, c)[0].vars).contains(&k),
+        Expr::Dyn(_, c, _) => rows(&idx.vars, rows(&idx.closures, c)[0].vars).contains(&k),
+        _ => false,
+    }
+}
+
+// Pushes the `resume`s and `cancel`s the value `e` may be, those under a `shield` on `inside`.
+fn ending(idx: &Index, e: ExprId, ends: &mut Buf<ExprId>, inside: &mut Buf<ExprId>) with
+    Alloc,
+    Panic,
+{
+    match idx.expr(e) {
+        Expr::Resume(_, _, _) | Expr::Cancel(_, _) => ends.push(e),
+        Expr::Block(b) => ending_block(idx, rows(&idx.blocks, b)[0], ends, inside),
+        Expr::Shield(b) => {
+            let shielded: Buf<ExprId> = Buf::new();
+            ending_block(idx, rows(&idx.blocks, b)[0], &mut shielded, inside);
+            inside.extend_from_slice(&shielded)
+        },
+        Expr::If(i) => {
+            let i = rows(&idx.ifs, i)[0];
+            ending_block(idx, i.then, ends, inside);
+            ending_block(idx, i.otherwise, ends, inside)
+        },
+        Expr::Match(m) => {
+            let arms: Span<Arm> = rows(&idx.matches, m)[0].arms;
+            for a in rows(&idx.arms, arms) { ending(idx, a.body, ends, inside) }
+        },
+        Expr::View(v) => {
+            let v = rows(&idx.views, v)[0];
+            ending(idx, v.then, ends, inside);
+            if let Some(o) = v.otherwise { ending(idx, o, ends, inside) }
+        },
+        _ => (),
+    }
+}
+
+fn ending_block(idx: &Index, b: Block, ends: &mut Buf<ExprId>, inside: &mut Buf<ExprId>) with
+    Alloc,
+    Panic,
+{
+    if let Some(e) = b.tail { ending(idx, e, ends, inside) }
+}

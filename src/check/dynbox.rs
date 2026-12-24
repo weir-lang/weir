@@ -201,6 +201,11 @@ impl<'p> Checker<'p> {
             susp_on: _,
             cleanup_on: _,
             reenter_caps: _,
+            // Its capability parameters' edges are its call's (R-Call). A record's two
+            // capabilities are both parameters, which `reenters_params` refuses below: the box
+            // captures no capability and no callback, and a `with` of its body is judged there.
+            takes: _,
+            kept: _,
             caps,
             // A supplied capability's, which a call takes (R-Call), or the enclosing clause's
             // receiver loan, which the body does not run under: each call is a scheduling point
@@ -332,6 +337,11 @@ impl<'p> Checker<'p> {
         // only the type.
         if sig.param_loans().0 != Loans::default() {
             let msg = "the boxed closure holds a borrow of a capability parameter's state where another capability parameter may enter that instance; its type does not show that, so no call can check what it supplies";
+            self.err(Rule::Dyn, span, msg);
+        }
+        // Nor that it hands an op of one capability parameter code entering another.
+        if sig.reenters_params() {
+            let msg = "the boxed closure hands an op of one of its capability parameters a closure that may enter another: its type does not show that, so no call can check that it supplies two instances (R-NoReentry)";
             self.err(Rule::Dyn, span, msg);
         }
     }

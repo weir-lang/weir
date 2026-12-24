@@ -1,0 +1,206 @@
+// What a `within` admits (docs/core.md R-Residual, R-GroundCharge): the effects a limited function
+// may declare capabilities of, and the routes code charges that no clause runs.
+use std::buf::{Buf};
+use std::string::{String};
+use ast;
+use ast::{BoundExpr, BoundNames, BoundTerm, Expr, GroundAtom, Program};
+use check::cx::{Cx};
+use check::decl::{Admits, Fn, Item};
+use check::known::{is_feature};
+use check::parts::{Part, Visit, bodies};
+use check::report::{Report, Rule};
+use check::types::{EffectId};
+use table::{put, rows};
+
+// Every ground atom.
+const ALL: u8 = 127;
+
+// The bit of `g` in what a limit admits, as `ast::GroundSpec` has it.
+pub fn bit(g: GroundAtom) -> u8 {
+    match g {
+        Heap => 1,
+        Block => 2,
+        Io => 4,
+        Halt => 8,
+        Thread => 16,
+        Diverge => 32,
+        Foreign => 64,
+    }
+}
+
+struct Admitted {
+    // The effects whose ops it lists: those alone, or all but those.
+    listed: Buf<EffectId>,
+    only: Bool,
+    ground: u8,
+    suspends: Bool,
+}
+
+impl Admitted {
+    fn meet(&mut self, only: Bool, names: &[EffectId]) with Alloc {
+        let kept: Buf<EffectId> = Buf::new();
+        if self.only {
+            for &e in &self.listed { if names.contains(&e) == only { kept.push(e) } }
+        } else {
+            for &e in names { if !only || !self.listed.contains(&e) { kept.push(e) } };
+            if !only { kept.extend_from_slice(&self.listed) }
+        };
+        self.listed = kept;
+        self.only |= only
+    }
+}
+
+// Finds what each limit of the trees `ps` admits, each from those it names, in any order. One
+// defined through itself, reported where it is declared, admits everything.
+pub fn limits(cx: &mut Cx, ps: &[&Program]) with Alloc, Panic {
+    let more = true;
+    while more {
+        more = false;
+        for p in ps {
+            for i in &p.items {
+                let ast::Item::Limit(d) = i else { continue };
+                let Some(l) = limit(cx, &d.name) else { continue };
+                if cx.prog.limits[l].admits.is_some() || !settled(cx, &d.expr) { continue };
+                let a = admits_of(cx, &d.expr);
+                cx.prog.limits[l].admits = Some(a);
+                more = true
+            }
+        }
+    }
+}
+
+// What `b` admits, as a row.
+pub fn admits_of(cx: &mut Cx, b: &BoundExpr) -> Admits with Alloc, Panic {
+    let a = admitted(cx, b);
+    let listed = put(&mut cx.prog.effect_ids, &a.listed);
+    Admits { listed, only: a.only, ground: a.ground, suspends: a.suspends }
+}
+
+// The row of the limit named `n`.
+fn limit(cx: &mut Cx, n: &String) -> Option<usize> with Alloc, Panic {
+    let n = cx.names.of(n.as_bytes());
+    let Some(Item::Limit(l)) = cx.item(n) else { return None };
+    Some(usize::from(l.0))
+}
+
+fn settled(cx: &mut Cx, b: &BoundExpr) -> Bool with Alloc, Panic {
+    for t in &b.terms {
+        let BoundTerm::Named(n) = t else { continue };
+        if let Some(l) = limit(cx, n) { if cx.prog.limits[l].admits.is_none() { return false } }
+    };
+    true
+}
+
+// What `b` admits, its terms met; a limit nothing declares constrains nothing.
+fn admitted(cx: &mut Cx, b: &BoundExpr) -> Admitted with Alloc, Panic {
+    let e = Admitted { listed: Buf::new(), only: false, ground: ALL, suspends: true };
+    for t in &b.terms {
+        match t {
+            BoundTerm::Named(n) => {
+                let Some(l) = limit(cx, n) else { continue };
+                let Some(a) = cx.prog.limits[l].admits else { continue };
+                e.meet(a.only, rows(&cx.prog.effect_ids, a.listed));
+                e.ground &= a.ground;
+                e.suspends = e.suspends && a.suspends
+            },
+            BoundTerm::Parts(names, ground, edges) => {
+                match names {
+                    Some(BoundNames::Only(ns)) => e.meet(true, &listed(cx, ns)),
+                    Some(BoundNames::Except(ns)) => e.meet(false, &listed(cx, ns)),
+                    Some(BoundNames::Any) | None => (),
+                };
+                if let Some(g) = ground {
+                    e.ground &= if g.except { ALL ^ g.atoms } else { g.atoms }
+                };
+                if let Some(w) = edges { e.suspends = e.suspends && w.s }
+            },
+        }
+    };
+    e
+}
+
+fn listed(cx: &mut Cx, ns: &Buf<String>) -> Buf<EffectId> with Alloc, Panic {
+    let out: Buf<EffectId> = Buf::new();
+    for n in ns {
+        let n = cx.names.of(n.as_bytes());
+        if let Some(e) = cx.effect_named(n) { owners(cx, e, &mut out) }
+    };
+    out
+}
+
+// The effects that declare the ops of a capability of `e`, in `out`. One with no op and no parent
+// is an op of its own: what the built-ins that take it do.
+fn owners(cx: &Cx, e: EffectId, out: &mut Buf<EffectId>) with Alloc, Panic {
+    for &i in rows(&cx.prog.effect_ids, cx.prog.effect(e).includes) {
+        let row = cx.prog.effect(i);
+        if row.ops.len != 0 || row.parents.len == 0 { out.push(i) }
+    }
+}
+
+// Whether `l` admits an op that effect `e` declares, or `e` by name where it is an op of its own.
+pub fn admits(cx: &Cx, l: Admits, e: EffectId) -> Bool with Panic {
+    rows(&cx.prog.effect_ids, l.listed).contains(&e) == l.only
+}
+
+// Judges that `l`, the limit of `f`, admits each effect it takes a capability of.
+pub fn declares(cx: &Cx, f: Fn, l: Admits) with Alloc, Panic, Report {
+    for c in rows(&cx.prog.caps, f.caps) {
+        let Some(t) = c.ty else { continue };
+        let ops: Buf<EffectId> = Buf::new();
+        owners(cx, t.effect, &mut ops);
+        for &e in &ops {
+            if !admits(cx, l, e) {
+                wrong(Rule::Residual, c.line);
+                break
+            }
+        }
+    }
+}
+
+// The code of a `within`, or a closure's, which runs where it is called.
+struct Extent: forget copy {
+    ground: u8,
+    closure: Bool,
+    depth: u32,
+}
+
+// Judges what the code of `i` does by itself under each `within`.
+pub fn charges(cx: &mut Cx, i: &ast::Item) with Alloc, Panic, Report {
+    with Charged(cx, Buf::new());
+    bodies(i)
+}
+
+handler Charged(cx: &mut Cx, mut around: Buf<Extent>) for Visit with Alloc, Panic, Report {
+    fallible fn part(p, line, depth) {
+        while let Some(&e) = self.around.last() {
+            if e.depth < depth { break };
+            self.around.pop();
+        };
+        let Part::Expr(e) = p else { return };
+        let charged = match e {
+            Expr::Within(w) => {
+                let l = admitted(self.cx, &w.bound);
+                self.around.push(Extent { ground: l.ground, closure: false, depth });
+                0
+            },
+            Expr::Closure(_) => {
+                self.around.push(Extent { ground: ALL, closure: true, depth });
+                0
+            },
+            Expr::Par(_) => bit(Heap) | bit(GroundAtom::Block) | bit(Thread),
+            // It halts where the CPU lacks the feature (W-Root clause 1).
+            Expr::With(w) => if is_feature(self.cx, &w.handler) { bit(Halt) } else { 0 },
+            _ => 0,
+        };
+        let i = self.around.len();
+        while charged != 0 && 0 < i {
+            i -= 1;
+            let e = self.around[i];
+            if e.closure { return };
+            if charged & e.ground != charged {
+                wrong(Rule::GroundCharge, line);
+                return
+            }
+        }
+    }
+}

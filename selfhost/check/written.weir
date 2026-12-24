@@ -1,0 +1,304 @@
+// Types as the program writes them: each name in one resolved where it stands (docs/core.md W-Name
+// clause 2, R-Home clause 12, W-TypeArity), and whether the type may be written there (check::formed).
+//
+// The tree's homes are filled before it is read (fill.weir), so `N` is `N[_]` here already, a bare
+// type parameter is one, and an owner parameter's type has the parameter's name for its brand.
+use std::buf::{Buf};
+use ast;
+use ast::{BoundDecl, BoundRowAtom};
+use check::cx::{Cx, Place};
+use check::decl::{EffectAt, Item};
+use check::bound::{instantiable};
+use check::formed::{formed};
+use check::report::{Report, Rule};
+use check::types::{Bound, BoundId, CapTy, DataId, EffectId, ERROR, FnTy, FnTyId, Inside, Len};
+use check::types::{NO_TYS, OpKind, Region, RowAtom, Ty, TyId, USIZE};
+use elab::name;
+use elab::name::{Name};
+use std::string::{String};
+use table::{List};
+
+// The type `t` is where it stands; `ERROR` for one with a name nothing declares.
+pub fn written(cx: &mut Cx, t: &ast::Ty) -> TyId with Alloc, Panic, Report {
+    let out = match t {
+        ast::Ty::Unit => Ty::Unit,
+        ast::Ty::Int => Ty::Int,
+        ast::Ty::Bool => Ty::Bool,
+        ast::Ty::Char => Ty::Char,
+        ast::Ty::Str => Ty::Str,
+        ast::Ty::Never => Ty::Never,
+        ast::Ty::NewQueue => Ty::NewQueue,
+        ast::Ty::NewSlots => Ty::NewSlots,
+        ast::Ty::Waker => Ty::Waker,
+        ast::Ty::Fd => Ty::Fd,
+        ast::Ty::Group => Ty::Group,
+        &ast::Ty::Fixed(i) => Ty::Fixed(i),
+        &ast::Ty::Float(f) => Ty::Float(f),
+        ast::Ty::Param(n) => {
+            let n = cx.names.of(n.as_bytes());
+            let Some(p) = cx.tparam(n) else { return cx.wrong(Rule::Name) };
+            Ty::Param(p)
+        },
+        ast::Ty::Named(n, home, args) => {
+            let n = cx.names.of(n.as_bytes());
+            if home.is_none() && args.is_empty() {
+                if let Some(p) = cx.tparam(n) { return cx.types.of(Ty::Param(p)) }
+            };
+            let args = written_all(cx, args);
+            let Some(Item::Data(d)) = cx.item(n) else { return cx.wrong(Rule::Name) };
+            let home = if let Some(r) = home { Some(region(cx, r)) } else { None };
+            return named(cx, d, home, args)
+        },
+        ast::Ty::Boxed(r, u) => {
+            let u = written(cx, u);
+            Ty::Boxed(region(cx, r), u)
+        },
+        ast::Ty::Borrow(m, u, _) => {
+            // A `Slice` is a type behind a borrow alone.
+            let u = if let ast::Ty::Slice(e) = &**u {
+                let e = written(cx, e);
+                cx.types.of(Ty::Slice(e))
+            } else {
+                written(cx, u)
+            };
+            Ty::Borrow(*m, u)
+        },
+        ast::Ty::RRef(r, u) => {
+            let u = written(cx, u);
+            Ty::Ref(region(cx, r), u)
+        },
+        ast::Ty::Ptr(r, u) => {
+            let u = written(cx, u);
+            let r = if r.eq_str("foreign") { Region::Foreign } else { region(cx, r) };
+            Ty::Ptr(r, u)
+        },
+        ast::Ty::Mem(r) => Ty::Mem(region(cx, r)),
+        ast::Ty::Slice(u) => Ty::Slice(written(cx, u)),
+        ast::Ty::Gen(r, u) => {
+            let u = written(cx, u);
+            Ty::Gen(region(cx, r), u)
+        },
+        ast::Ty::Rc(c, r, u) => {
+            let u = written(cx, u);
+            Ty::Rc(*c, region(cx, r), u)
+        },
+        ast::Ty::Cont(u, k) => Ty::Cont(written(cx, u), *k),
+        ast::Ty::Queue(u, k) => Ty::Queue(written(cx, u), *k),
+        ast::Ty::Slots(u, k) => Ty::Slots(written(cx, u), *k),
+        ast::Ty::Atomic(u) => Ty::Atomic(written(cx, u)),
+        ast::Ty::Mutex(u) => {
+            // The home of an owned payload is the mutex's own region (R-Home clause 15).
+            let place = cx.here.place;
+            if place is Place::Code && is_owned(cx, u) { cx.here.place = Place::Glue };
+            let u = written(cx, u);
+            cx.here.place = place;
+            Ty::Mutex(u)
+        },
+        ast::Ty::Owner(c, brand, us) => {
+            let brand = if let Some(r) = brand { Some(region(cx, r)) } else { None };
+            // What it lists is in its own `home`.
+            let place = replace(&mut cx.here.place, Place::Glue);
+            let us = written_all(cx, us);
+            cx.here.place = place;
+            Ty::Owner(*c, brand, us)
+        },
+        ast::Ty::Fn(f) => Ty::Fn(signature(cx, f)),
+        ast::Ty::Dyn(r, m, holds, f) => {
+            let r = region(cx, r);
+            Ty::Dyn(r, *m, *holds, signature(cx, f))
+        },
+        ast::Ty::Simd(n, l) => Ty::Simd(length(cx, n), *l),
+        ast::Ty::Mask(n, l) => Ty::Mask(length(cx, n), *l),
+        ast::Ty::Array(n, u) => {
+            let u = written(cx, u);
+            Ty::Array(length(cx, n), u)
+        },
+    };
+    let t = cx.types.of(out);
+    if formed(cx, t) { t } else { ERROR }
+}
+
+pub fn written_all(cx: &mut Cx, ts: &Buf<ast::Ty>) -> List<TyId> with Alloc, Panic, Report {
+    if ts.is_empty() { return NO_TYS };
+    let out: Buf<TyId> = Buf::new();
+    for t in ts { out.push(written(cx, t)) };
+    cx.types.list(&out)
+}
+
+// Whether `t`, a `Mutex`'s payload, is a struct that holds its home's owner, in that home.
+fn is_owned(cx: &mut Cx, t: &ast::Ty) -> Bool with Alloc, Panic {
+    let ast::Ty::Named(n, Some(h), _) = t else { return false };
+    let n = cx.names.of(n.as_bytes());
+    let Some(Item::Data(d)) = cx.item(n) else { return false };
+    h.eq_str("home") && cx.prog.data(d).owned
+}
+
+// Struct or enum `d` at `args`, in `home` when it has one: `ERROR` where they are not what it takes.
+fn named(cx: &mut Cx, d: DataId, home: Option<Region>, args: List<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Report,
+{
+    let ps = cx.prog.data(d).tparams;
+    if !instantiable(cx, ps, args) { return ERROR };
+    let t = cx.types.of(Ty::Named(d, home, args));
+    if formed(cx, t) { t } else { ERROR }
+}
+
+// The region a type names by `r`.
+pub fn region(cx: &mut Cx, r: &String) -> Region with Alloc, Panic, Report {
+    let n = cx.names.of(r.as_bytes());
+    if let Some(r) = bound_region(cx, n) { return r };
+    if cx.is_faulty(n) { return Region::Lost(name::NONE) };
+    cx.wrong(Rule::Name);
+    // Misplaced, it is one region still; and a declaration's own is told from every other.
+    if n == name::HOME { return Region::Home };
+    if n == name::WILD { return Region::Ambient };
+    Region::Lost(if cx.pending.is_some() { n } else { name::NONE })
+}
+
+// The region `n` names where the code is, reserved names first (W-Name clause 6).
+pub fn bound_region(cx: &Cx, n: Name) -> Option<Region> with Panic {
+    let place = cx.here.place;
+    if n == name::HEAP { return Some(Region::Heap) };
+    if n == name::WILD { return if place is Field { None } else { Some(cx.here.ambient) } };
+    if n == name::HOME { return if place is Field | Glue { Some(Region::Home) } else { None } };
+    let code = place is Code | Glue;
+    if n == name::CALLER { return if code { Some(cx.here.ambient) } else { None } };
+    if n == name::CT { return if code { Some(Region::Ct) } else { None } };
+    if let Some(r) = cx.binding(n) { return Some(r) };
+    if code { cx.region_named(n) } else { None }
+}
+
+// The number of elements or lanes `n` is.
+fn length(cx: &mut Cx, n: &ast::Len) -> Len with Alloc, Panic, Report {
+    match n {
+        ast::Len::Lit(n) => Len::Lit(*n),
+        ast::Len::Const(c) => {
+            let c = cx.names.of(c.as_bytes());
+            // A length is a `usize` `const` (W-Const clause 3).
+            let Some(Item::Const(c)) = cx.item(c) else {
+                cx.wrong(Rule::Const);
+                return Len::Lit(1)
+            };
+            let row = cx.prog.constant(c);
+            // One of a `const`'s own type may name a later one, whose type is not read yet.
+            if row.ty != USIZE && row.ty != ERROR {
+                cx.wrong(Rule::Const);
+            };
+            if let Some(n) = row.length { Len::Lit(n) } else { Len::Const(c) }
+        },
+    }
+}
+
+// The signature a `fn` or `dyn` type writes.
+fn signature(cx: &mut Cx, f: &ast::FnTy) -> FnTyId with Alloc, Panic, Report {
+    cx.binds(&f.rparams);
+    let caps = granted(cx, &f.caps);
+    let params = written_all(cx, &f.params);
+    let ret = written(cx, &f.ret);
+    cx.unbinds(&f.rparams);
+    let regions = check::decl::count(f.rparams.len());
+    cx.types.fn_id(FnTy { regions, caps, params, ret, portable: f.portable })
+}
+
+// The capabilities a closure takes. One whose effect nothing declares is reported and left out.
+pub fn caps(cx: &mut Cx, cs: &Buf<ast::CapParam>) -> List<CapTy> with Alloc, Panic, Report {
+    // A capability list may name `home`: the value's its `drops` use ends (W-Name clause 2).
+    let place = replace(&mut cx.here.place, Place::Glue);
+    let l = granted(cx, cs);
+    cx.here.place = place;
+    l
+}
+
+fn granted(cx: &mut Cx, cs: &Buf<ast::CapParam>) -> List<CapTy> with Alloc, Panic, Report {
+    let out: Buf<CapTy> = Buf::new();
+    for c in cs { if let Some(t) = cap(cx, c, cs) { out.push(t) } };
+    cx.types.caps.list(&out)
+}
+
+// Capability parameter `c` of the list `cs`.
+pub fn cap(cx: &mut Cx, c: &ast::CapParam, cs: &Buf<ast::CapParam>) -> Option<CapTy> with
+    Alloc,
+    Panic,
+    Report,
+{
+    let n = cx.names.of(c.effect.as_bytes());
+    let region = if let Some(r) = &c.region { Some(region(cx, r)) } else { None };
+    let args = written_all(cx, &c.effect_args);
+    let Some(effect) = cx.effect_named(n) else {
+        cx.wrong(Rule::Name);
+        return None
+    };
+    let at = effect_at(cx, effect, args)?;
+    // One that serves a region and writes none serves the code's own (R-Home clause 5).
+    if region.is_none() && cx.prog.effect(effect).regional { region = Some(cx.here.ambient) };
+    let bound = bound(cx, &c.bound, cs);
+    Some(CapTy { effect, args: at.args, region, bound })
+}
+
+// Effect `e` at `args`, those left out at their defaults, which may name the ones before them.
+pub fn effect_at(cx: &mut Cx, e: EffectId, args: List<TyId>) -> Option<EffectAt> with
+    Alloc,
+    Panic,
+    Report,
+{
+    let ps = cx.prog.effect(e).tparams;
+    let args = cx.prog.filled(&mut cx.types, e, args);
+    if !instantiable(cx, ps, args) { return None };
+    Some(EffectAt { effect: e, args })
+}
+
+fn bound(cx: &mut Cx, b: &BoundDecl, cs: &Buf<ast::CapParam>) -> BoundId with Alloc, Panic {
+    let kinds: Buf<OpKind> = Buf::new();
+    for k in &b.kinds { kinds.push(OpKind { op: cx.names.of(k.op.as_bytes()), kind: k.kind }) };
+    let inside: Buf<Inside> = Buf::new();
+    for i in &b.inside {
+        inside.push(match i {
+            ast::Inside::Captures => Inside::Captures,
+            ast::Inside::Name(n) => match cs.iter().position(|c| c.name == *n) {
+                Some(k) => Inside::Cap(check::decl::count(k)),
+                None => Inside::Other(cx.names.of(n.as_bytes())),
+            },
+        })
+    };
+    let row = if let Some(atoms) = &b.row {
+        let out: Buf<RowAtom> = Buf::new();
+        for a in atoms {
+            out.push(match a {
+                BoundRowAtom::Name(n) => RowAtom::Name(cx.names.of(n.as_bytes())),
+                BoundRowAtom::Rest(ns, g) => {
+                    let ns = if let Some(ns) = ns { Some(names(cx, ns)) } else { None };
+                    RowAtom::Rest(ns, *g)
+                },
+            })
+        };
+        Some(cx.types.atoms.list(&out))
+    } else {
+        None
+    };
+    let b = Bound {
+        kinds: cx.types.kinds.list(&kinds),
+        attrs: cx.types.attrs.list(&b.attrs),
+        opt_in: cx.types.opt_ins.list(&b.opt_in),
+        row,
+        inside: cx.types.insides.list(&inside),
+    };
+    cx.types.bound(b)
+}
+
+fn names(cx: &mut Cx, ns: &Buf<String>) -> List<Name> with Alloc, Panic {
+    let out: Buf<Name> = Buf::new();
+    for n in ns { out.push(cx.names.of(n.as_bytes())) };
+    cx.types.names.list(&out)
+}
+
+// The brand the type of `p` writes, where it is or borrows an owner.
+pub fn owner_brand(p: &ast::Param) -> Option<Option<&String>> {
+    let t = if let ast::Ty::Borrow(_, u, _) = &p.ty { &**u } else { &p.ty };
+    match t {
+        ast::Ty::Owner(_, Some(r), _) => Some(Some(r)),
+        ast::Ty::Owner(_, None, _) => Some(None),
+        _ => None,
+    }
+}

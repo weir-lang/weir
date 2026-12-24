@@ -206,6 +206,30 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
     }
 }
 
+impl<'a, 'p> LowerCtx<'a, 'p> {
+    /// The function releasing the arenas the value of type `ty` behind its parameter holds
+    /// (`drops_arena`), in the order a `destroy` of it would: its glue, called where no unwind
+    /// edge is, since a release takes none (R-Owner clause 6).
+    pub(super) fn release_fn(&mut self, ty: &Ty) -> Res<String> {
+        let key = ty.erase_regions();
+        if let Some(sym) = self.releases.get(&key) {
+            return Ok(sym.clone());
+        }
+        let sym = self.fresh_sym("release");
+        self.releases.insert(key, sym.clone());
+        let mty = self.mir_ty(ty, Span::default())?;
+        let mut fb = FnBuilder::new(self, sym.clone(), MirTy::Unit, FnShape::Plain);
+        let at = fb.add_param(MirTy::Ptr);
+        let held = Rvalue::Use(Operand::Place(Place::deref(at, mty)));
+        let val = fb.temp_local(mty, held);
+        fb.emit_destroy_value(val, ty, None, Span::default())?;
+        fb.emit_return_ok(Operand::Unit);
+        let f = fb.finish();
+        self.push_fn(f);
+        Ok(sym)
+    }
+}
+
 impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     /// `destroy[caps]` of the `ty` in `val_local`: every glue and box reclaim it runs takes
     /// `caps` first, then what is in scope (R-DropRow clause 9).

@@ -277,10 +277,11 @@ struct Closure<'p> {
 /// The cells a `held` argument's `move(…)` list moved the values into, with their entries
 /// (R-Held clause 4): the task's own, ended where its body returns or, if it is cancelled before
 /// it starts, after the entries' guards ran (clause 9); `lit` is the literal's entry in
-/// `M::helds`, which says what owns them.
+/// `M::helds`, which says what owns them, and `at` the literal.
 #[derive(Clone)]
 struct Held<'p> {
     lit: Id,
+    at: &'p Expr,
     cells: Rc<[(Id, &'p Moved)]>,
 }
 
@@ -1016,8 +1017,9 @@ enum K<'p> {
         env: Env<'p>,
     },
     /// The cells of the moved captures of a task cancelled before it started, ended after its
-    /// start guards ran.
+    /// start guards ran, at its literal, where the check judges its start.
     StartEnd {
+        at: &'p Expr,
         cells: Vec<Id>,
     },
     /// The executor cancelled the task: once its unwinding is done, the process halts.
@@ -1490,6 +1492,8 @@ struct M<'a, 'p, 't> {
     prep: &'t Prepared<'p>,
     /// A `let x: T = uninit` ran: until one has, no value holds `Value::Uninit` (R-Init).
     uninit_made: bool,
+    /// A region owner was made: until one has, no value holds one (`M::held_owners`).
+    owners_made: bool,
     /// The frees the running step owes through an allocator's clause (`M::give`): `None`
     /// between steps, as the step ends by running them (`M::drain`).
     owing: Option<Owing<'p>>,
@@ -2021,6 +2025,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             sleep: Outside(setup.sleep.map(Sleep::new)),
             prep,
             uninit_made: false,
+            owners_made: false,
             owing: None,
             byte_blocks: std::collections::HashMap::new(),
             bytes_homes: std::collections::HashMap::new(),

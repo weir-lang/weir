@@ -402,6 +402,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         self.note_held_owners(&ty, local);
         let vb = VarBinding {
             local,
+            drops: self.cx.drops_arena(&ty),
             ty,
             region_id,
             closure,
@@ -542,6 +543,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             local,
             closure,
             by_ref: true,
+            drops: false,
             ..vb
         };
         self.push_var(name, vb);
@@ -635,6 +637,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 region_id: rid,
                 closure: None,
                 by_ref: true,
+                drops: false,
             };
             self.bind_by_ref(name.to_string(), vb, ptr);
         }
@@ -670,6 +673,10 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             return false;
         };
         let idx = self.cx.idx;
+        // A box's payload carries the box's region (`box_payload`) whether or not it is homed.
+        if !idx.homed(sname) {
+            return false;
+        }
         match idx.struct_decl(sname) {
             Some(s) => s.fields.iter().any(|f| home_owner_field(&f.ty)),
             None => (idx.enum_decl(sname)).is_some_and(|e| {
@@ -1212,24 +1219,19 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     }
 
     /// What releases handler state field `f` of type `fty` in frame `frame` behind `frame_ptr`
-    /// when its handler's frame dies: the arena it is, or holds in a mutex, is destroyed
-    /// (`dropped_arena`).
+    /// when its handler's frame dies (`release_of`).
     pub(super) fn state_release(
         &mut self,
         frame_ptr: LocalId,
         frame: LayoutId,
         f: &Param,
         fty: &Ty,
-    ) -> Res<Option<MirStmt>> {
-        if !matches!(fty, Ty::Owner(RegionClass::Arena, ..) | Ty::Mutex(_)) {
-            return Ok(None);
+    ) -> Res<Vec<MirStmt>> {
+        if !self.cx.drops_arena(fty) {
+            return Ok(Vec::new());
         }
         let place = self.frame_field_place(frame_ptr, frame, HField::State(&f.name))?;
-        Ok(self.dropped_arena(place, fty).map(|arena| MirStmt::RtCall {
-            dst: None,
-            func: RtFn::ArenaDestroy,
-            args: vec![Operand::Addr(arena)],
-        }))
+        self.release_of(place, fty)
     }
 
     /// Field `field` of handler frame `frame` through pointer local `ptr_local`.
@@ -1396,35 +1398,56 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         }
     }
 
-    /// The arena owner that dropping the value of type `ty` at `place` without a `destroy`
-    /// releases: the value itself or, through mutexes, their contents. An owner a struct, an
-    /// enum or an array holds stays, as the interpreter's `dropped` leaves it.
-    pub(super) fn dropped_arena(&self, place: Place, ty: &Ty) -> Option<Place> {
+    /// What dropping the value of type `ty` at `place` without a `destroy` runs (R-Owner clause
+    /// 10), of a type that `drops_arena`: the release of the arena it is, its mutex's contents',
+    /// or a call of its type's `release_fn`. A moved-out place is zeroed, and releases nothing.
+    fn release_of(&mut self, place: Place, ty: &Ty) -> Res<Vec<MirStmt>> {
         match ty {
-            Ty::Owner(RegionClass::Arena, ..) => Some(place),
+            Ty::Owner(RegionClass::Arena, ..) => Ok(vec![MirStmt::RtCall {
+                dst: None,
+                func: RtFn::ArenaDestroy,
+                args: vec![Operand::Addr(place)],
+            }]),
             Ty::Mutex(inner) => {
                 let MirTy::Struct(mutex) = place.ty else {
-                    return None;
+                    return Err(format!("a mutex laid out as `{:?}`", place.ty).into());
                 };
                 let contents = self.cx.layouts[mutex].fields()[1];
-                self.dropped_arena(place.project(PlaceElem::Field(1, contents)), inner)
+                self.release_of(place.project(PlaceElem::Field(1, contents)), inner)
             }
-            _ => None,
+            _ => {
+                let callee = Callee::Fn(self.cx.release_fn(ty)?);
+                let at = self.new_local(MirTy::Ptr);
+                let dst = self.new_local(MirTy::Unit);
+                Ok(vec![
+                    MirStmt::Assign(Place::local(at, MirTy::Ptr), Rvalue::AddrOf(place)),
+                    MirStmt::Call {
+                        dst: Place::local(dst, MirTy::Unit),
+                        callee,
+                        ret: RetShape::Plain,
+                        args: vec![Operand::local(at, MirTy::Ptr)],
+                    },
+                ])
+            }
         }
     }
 
-    /// Drops the value of type `ty` at `place` where nothing takes it: a statement's value, a
-    /// loop body's, a wildcard's, the rest of a temporary.
-    pub(super) fn drop_place(&mut self, place: Place, ty: &Ty) {
-        if let Some(a) = self.dropped_arena(place, ty) {
-            self.rt(None, RtFn::ArenaDestroy, vec![Operand::Addr(a)]);
+    /// Drops the value of type `ty` at `place` where nothing takes it: a binding's at its
+    /// scope's end, a statement's value, a loop body's, a wildcard's, the rest of a temporary.
+    pub(super) fn drop_place(&mut self, place: Place, ty: &Ty) -> Res<()> {
+        if self.cx.drops_arena(ty) {
+            for s in self.release_of(place, ty)? {
+                self.push_stmt(s);
+            }
         }
+        Ok(())
     }
 
     /// `drop_place` of the value `op`.
-    pub(super) fn drop_value(&mut self, op: &Operand, ty: &Ty) {
-        if let Operand::Place(p) = op {
-            self.drop_place(p.clone(), ty);
+    pub(super) fn drop_value(&mut self, op: &Operand, ty: &Ty) -> Res<()> {
+        match op {
+            Operand::Place(p) => self.drop_place(p.clone(), ty),
+            _ => Ok(()),
         }
     }
 

@@ -1,0 +1,119 @@
+// The checker: reads `.w` files and prints, for each, the rules it breaks (docs/core.md) and where,
+// one `rule line` a line, by line and then by rule, each once.
+//
+//   weir build -O selfhost/check.weir -o check && ./check p.w
+//
+// It judges some of the rules (check/report.weir `Rule`), and what it does not judge of a program it
+// names on stderr. `weir check` alone says whether a program is accepted (design decision 20).
+//
+// Exit: 0 when nothing is broken, 1 when something is, 2 when nothing is and something was not
+// judged, 3 when a file is not read or does not parse. With several files each one's lines follow
+// `= <file> <exit>`.
+use std::buf::{Buf};
+use std::env::{arg};
+use std::fs::{Blocking, cwd};
+use std::string::{eprintln, println};
+use std::utf8::{valid_up_to};
+use check::program::{check};
+use check::report::{Report, Rule};
+use front::{lined};
+use parse::{Diag};
+use refuse::{Refuse};
+
+struct Wrong: forget copy {
+    line: u32,
+    rule: Rule,
+}
+
+// Keeps each report once.
+handler Kept(out: &mut Buf<Wrong>) for Report with Alloc {
+    fallible fn wrong(rule, line) {
+        for w in &*self.out { if w.rule == rule && w.line == line { return } };
+        self.out.push(Wrong { line, rule })
+    }
+    fallible fn unit(_name) {}
+}
+
+handler Unparsed for Diag -> Bool with Stderr {
+    tail fn error(lo, hi, msg) {
+        eprintln(f"error {lo} {hi} {msg}")
+    }
+    fn stop() {
+        false
+    }
+}
+
+// What is not judged, which hides nothing else.
+handler Unjudged(mut count: &mut usize) for Refuse -> Bool with Stderr {
+    fn outside(what, unit) {
+        *self.count +%= 1;
+        eprintln(f"not judged: {what} in `{unit}`")
+    }
+    fn stop() {
+        true
+    }
+}
+
+const BROKEN: u8 = 1;
+const PARTLY: u8 = 2;
+const UNREAD: u8 = 3;
+
+fn main() -> ExitCode with Sys, Env, Alloc, Panic, Stdout, Stderr {
+    let several = arg(1).is_some();
+    let worst: u8 = 0;
+    let k = 0usize;
+    while let Some(path) = arg(k) {
+        k += 1;
+        let read = with Blocking {
+            match cwd() {
+                Ok(d) => d.read_all(path.as_bytes()),
+                Err(e) => Err(e),
+            }
+        };
+        let Ok(src) = read else {
+            eprintln(f"check: cannot read `{path}`");
+            return ExitCode { code: UNREAD }
+        };
+        if valid_up_to(src.as_bytes()) < src.len() {
+            eprintln(f"check: `{path}` is not UTF-8");
+            return ExitCode { code: UNREAD }
+        };
+        let wrongs: Buf<Wrong> = Buf::new();
+        let code = judged(src.as_bytes(), &mut wrongs);
+        wrongs.sort_by_key(|w| (w.line, w.rule.ordinal()));
+        if several { println(f"= {path} {code}") };
+        for w in &wrongs { println(f"{w.rule.name()} {w.line}") };
+        worst = worst.max(code)
+    };
+    if k == 0 {
+        eprintln(f"usage: check <file.w> …");
+        return ExitCode { code: UNREAD }
+    };
+    ExitCode { code: if several { 0 } else { worst } }
+}
+
+// What `src` breaks, in `wrongs`, and the exit it earns.
+fn judged(src: &[u8], wrongs: &mut Buf<Wrong>) -> u8 with Alloc, Panic, Stderr {
+    let left: usize = 0;
+    let whole = {
+        with Unjudged(&mut left);
+        with Unparsed;
+        with Kept(wrongs);
+        let prog = lined(src);
+        if prog.uses.is_empty() {
+            check(&mut prog)
+        } else {
+            outside(b"a `use` (`weir elaborate` prints a program whole)", b"")
+        };
+        true
+    };
+    if !whole {
+        UNREAD
+    } else if !wrongs.is_empty() {
+        BROKEN
+    } else if left != 0 {
+        PARTLY
+    } else {
+        0
+    }
+}

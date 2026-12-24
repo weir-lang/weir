@@ -197,10 +197,38 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         self.cells.free(c);
     }
 
+    /// The owners inline object `o` holds, in its fields, payloads or elements at any depth and
+    /// in their mutexes, in declaration order: what dropping it releases (R-Owner clause 13).
+    fn held_owners(&self, o: Id, out: &mut Vec<Value<'p>>) {
+        for f in self.objs[o].fields.iter().flatten() {
+            match f {
+                Value::Obj(c) => self.held_owners(*c, out),
+                Value::Owner(_) | Value::Mutex(_) => out.push(f.clone()),
+                _ => {}
+            }
+        }
+    }
+
+    /// Inline object `o` is dropped: its storage ends, then the owners it holds are released.
+    fn drop_inline(
+        &mut self,
+        at: Option<Site<'p>>,
+        name: impl fmt::Display + Copy,
+        o: Id,
+    ) -> R<()> {
+        let mut held = Vec::new();
+        if self.owners_made {
+            self.held_owners(o, &mut held);
+        }
+        self.end_inline(o);
+        (held.into_iter()).try_for_each(|v| self.dropped(at, name, v))
+    }
+
     /// Value `v`, held as `name`, is given up without a destructor at `at`, the point of the
     /// running code that drops it: it must not need one, an inline object's storage ends with
-    /// it (`end_inline`), and an owner is released through its backing there. After a drop
-    /// that owes a clause's `free`, it waits for that `free` (`Owed::Drop`).
+    /// it (`end_inline`), and an owner, itself or one it holds, is released through its backing
+    /// there. After a drop that owes a clause's `free`, it waits for that `free`
+    /// (`Owed::Drop`).
     pub(super) fn dropped(
         &mut self,
         at: Option<Site<'p>>,
@@ -218,10 +246,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
         if self.holds_uninit(&v) {
             // Never initialised in full, so there is nothing to destroy (R-Init).
-            if let Value::Obj(o) = v {
-                self.end_inline(o);
-            }
-            return Ok(());
+            return match v {
+                Value::Obj(o) => self.drop_inline(at, name, o),
+                _ => Ok(()),
+            };
         }
         match v {
             Value::Obj(o) | Value::Rc(o) => {
@@ -232,12 +260,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                         format!("linear `{name}: {ty}` is unconsumed at scope exit"),
                     ),
                     Some(m) => viol(m, format!("`{name}: {ty}` is still owned at scope exit")),
-                    None => {
-                        if let Value::Obj(o) = v {
-                            self.end_inline(o);
-                        }
-                        Ok(())
-                    }
+                    None => match v {
+                        Value::Obj(o) => self.drop_inline(at, name, o),
+                        _ => Ok(()),
+                    },
                 }
             }
             Value::Mutex(m) if !self.mutexes[m].destroyed => {

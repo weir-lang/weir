@@ -20,6 +20,7 @@ pub(in crate::check) enum Query {
     CarriesBorrow,
     RepointsToPlace,
     RepointsToShape,
+    RepointedUnnamed,
     ShapeBehindHandle,
     HasMutBorrow,
     InteriorMutBorrow,
@@ -163,6 +164,13 @@ pub(super) struct Answers {
     /// `may_borrow_into_shape`'s answers by the numbers of the result and the storage type,
     /// each with the closed type parameters it was asked under.
     shapes: crate::fxhash::FxMap<(u32, u32), Vec<ShapeAnswer>>,
+    /// `Index::borrows_into`'s answers by the numbers of the holder and the storage type and
+    /// whether only a write's borrows count.
+    borrows: crate::fxhash::FxMap<(u32, u32, bool), bool>,
+    /// The types a type stores (`Index::parts_in`), and with whether only a write's borrows
+    /// count, those the borrows among them reach (`Index::pointees`); `None` at an opaque part.
+    parts: crate::fxhash::FxMap<u32, Option<Arc<[Ty]>>>,
+    pointees: crate::fxhash::FxMap<(u32, bool), Option<Arc<[Ty]>>>,
     /// `Checker::borrow_positions`' lists, by the number of the type.
     positions: crate::fxhash::FxMap<u32, Arc<[Ty]>>,
     /// The walks `asked` made to keep an answer, for the tests that pin what is kept.
@@ -185,6 +193,9 @@ impl Answers {
     fn forget(&mut self) {
         self.kept.clear();
         self.shapes.clear();
+        self.borrows.clear();
+        self.parts.clear();
+        self.pointees.clear();
         self.positions.clear();
     }
     /// The drop glue kept for `ty` (`Index::glue_of`).
@@ -1194,6 +1205,48 @@ impl<'p> Index<'p> {
             | Ty::Fn(_) => false,
         }
     }
+    /// Whether code that does not name a local of type `ty`, nor borrow it `&mut`, may re-point
+    /// a borrow it holds (W-ClosureBorrow clause 6): one lying past a step out of the local's
+    /// own storage, which another way there may reach, or in a part the type does not show. A
+    /// borrow in the storage itself, in a field, a payload or an array's element, changes by
+    /// the local's name alone. Every type is named here, so a new one says which it is.
+    pub(in crate::check) fn repointed_unnamed(&self, ty: &Ty) -> bool {
+        self.asked_bool(
+            Query::RepointedUnnamed,
+            ty,
+            TParams::NONE,
+            Self::repointed_unnamed_in,
+        )
+    }
+    fn repointed_unnamed_in(&self, ty: &Ty, tps: TParams<'_>, seen: Seen<'_>) -> bool {
+        match ty {
+            Ty::Array(_, t) => self.repointed_unnamed_in(t, tps, seen),
+            Ty::Named(..) => {
+                let q = Query::RepointedUnnamed;
+                self.named_any(q, ty, tps, seen, Self::repointed_unnamed_in)
+            }
+            Ty::Borrow(_, t, _)
+            | Ty::Boxed(_, t)
+            | Ty::RRef(_, t)
+            | Ty::Ptr(_, t)
+            | Ty::Slice(t)
+            | Ty::Gen(_, t)
+            | Ty::Rc(_, _, t)
+            | Ty::Mutex(t) => self.carries_borrow_in(t, tps, seen),
+            // What these hold their type does not show.
+            Ty::Param(_)
+            | Ty::Answer(_)
+            | Ty::Cont(..)
+            | Ty::Queue(..)
+            | Ty::NewQueue
+            | Ty::Slots(..)
+            | Ty::NewSlots
+            | Ty::Owner(..)
+            | Ty::Fn(_) => true,
+            Ty::Dyn(_, _, h, _) => *h == DynHolds::Borrows,
+            plain_ty!() | Ty::Fd | Ty::Group | Ty::Mem(_) | Ty::Atomic(_) => false,
+        }
+    }
     /// Whether a value of `ty` can reach storage through an exclusive borrow, which a callee
     /// may store into. Behind an `&` only interior-mutable storage counts
     /// (`interior_mut_borrow_in`; decision 652).
@@ -1403,6 +1456,17 @@ impl<'p> Index<'p> {
         let answer = || Answer::Bool(walk(self, ty, tps, self.walk().top()));
         self.asked((query, 0), ty, tps, answer, Answer::bool)
     }
+    /// Whether `borrow`, if it points into storage of type `storage`, points at it whole: no
+    /// part of it is a pointee.
+    pub(in crate::check) fn points_whole(&self, borrow: &Ty, storage: &Ty) -> bool {
+        let Ty::Borrow(_, to, _) = borrow else {
+            return false;
+        };
+        let mut parts = Vec::new();
+        self.expansive.is_empty()
+            && self.parts_in(storage, &mut parts, self.walk().top())
+            && !parts[1..].iter().any(|p| may_same(to, p, &[]))
+    }
     /// Whether a value of type `holder` may reach storage of type `storage`: through the
     /// borrows among its parts and theirs, a borrow whose pointee may be one of `storage`'s
     /// parts. A part is the type itself and what it stores through fields, payloads, boxes and
@@ -1418,14 +1482,56 @@ impl<'p> Index<'p> {
     pub(in crate::check) fn may_write_into(&self, holder: &Ty, storage: &Ty) -> bool {
         self.borrows_into(holder, storage, true)
     }
+    /// The answer reads the two types and the declarations alone, and a call asks it of each
+    /// argument's storage and every node it hands: kept by the types' numbers. A pair naming no
+    /// declaration walks no field, so is not worth keeping.
     fn borrows_into(&self, holder: &Ty, storage: &Ty, written: bool) -> bool {
-        let mut parts = Vec::new();
-        if !self.expansive.is_empty() || !self.parts_in(storage, &mut parts, self.walk().top()) {
+        if !self.expansive.is_empty() {
             return true;
         }
+        let parts_of = || {
+            let mut parts = Vec::new();
+            (self.parts_in(storage, &mut parts, self.walk().top())).then(|| parts.into())
+        };
+        let meet = |parts: &Option<Arc<[Ty]>>, pointees: &Option<Arc<[Ty]>>| match (parts, pointees)
+        {
+            (Some(parts), Some(pointees)) => {
+                (pointees.iter()).any(|v| parts.iter().any(|p| may_same(v, p, &[])))
+            }
+            _ => true,
+        };
+        if !names_decl(holder) && !names_decl(storage) {
+            return meet(&parts_of(), &self.pointees(holder, written));
+        }
+        let (parts, pointees) = {
+            let a = self.answers.read().expect("walk memo");
+            let ids = (a.tys.get(holder).copied(), a.tys.get(storage).copied());
+            if let (Some(h), Some(s)) = ids
+                && let Some(&b) = a.borrows.get(&(h, s, written))
+            {
+                return b;
+            }
+            (
+                ids.1.and_then(|s| a.parts.get(&s)).cloned(),
+                ids.0.and_then(|h| a.pointees.get(&(h, written))).cloned(),
+            )
+        };
+        let parts = parts.unwrap_or_else(parts_of);
+        let pointees = pointees.unwrap_or_else(|| self.pointees(holder, written));
+        let b = meet(&parts, &pointees);
+        let mut a = self.answers.write().expect("walk memo");
+        let (h, s) = (a.ty_id(holder), a.ty_id(storage));
+        a.borrows.insert((h, s, written), b);
+        a.parts.entry(s).or_insert(parts);
+        a.pointees.entry((h, written)).or_insert(pointees);
+        b
+    }
+    /// What the borrows among `holder`'s parts, and among theirs, point to; with `written`, what
+    /// those among its own parts a write goes through do. `None` where one of them is opaque.
+    fn pointees(&self, holder: &Ty, written: bool) -> Option<Arc<[Ty]>> {
         let mut reached = Vec::new();
         if !self.parts_in(holder, &mut reached, self.walk().top()) {
-            return true;
+            return None;
         }
         let mut pointees: Vec<Ty> = Vec::new();
         let mut i = 0;
@@ -1434,18 +1540,15 @@ impl<'p> Index<'p> {
                 && !pointees.contains(v)
                 && (!written || *m == Mutability::Mut || self.has_mut_borrow(&reached[i]))
             {
-                if parts.iter().any(|p| may_same(v, p, &[])) {
-                    return true;
-                }
                 let v = (**v).clone();
                 if !written && !self.parts_in(&v, &mut reached, self.walk().top()) {
-                    return true;
+                    return None;
                 }
                 pointees.push(v);
             }
             i += 1;
         }
-        false
+        Some(pointees.into())
     }
     /// Pushes `ty` and the types it stores (`may_borrow_into`); false at an opaque part.
     fn parts_in(&self, ty: &Ty, out: &mut Vec<Ty>, seen: Seen<'_>) -> bool {
@@ -1460,7 +1563,12 @@ impl<'p> Index<'p> {
                 out.extend([Ty::Slice(Box::new(byte.clone())), byte]);
                 true
             }
-            Ty::Boxed(_, t) | Ty::Mutex(t) | Ty::Atomic(t) | Ty::Array(_, t) => {
+            Ty::Boxed(_, t) | Ty::Mutex(t) | Ty::Atomic(t) | Ty::Array(_, t) | Ty::Slice(t) => {
+                self.parts_in(t, out, seen)
+            }
+            // The elements raw storage holds, lent one by one or as a view.
+            Ty::Ptr(_, t) => {
+                out.push(Ty::Slice(t.clone()));
                 self.parts_in(t, out, seen)
             }
             Ty::Named(n, _, args) => {
@@ -1477,8 +1585,6 @@ impl<'p> Index<'p> {
             | Ty::NewSlots
             | Ty::Answer(_)
             | Ty::RRef(..)
-            | Ty::Ptr(..)
-            | Ty::Slice(..)
             | Ty::Gen(..)
             | Ty::Rc(..)
             | Ty::Cont(..)

@@ -1,0 +1,116 @@
+// The frames an allocator of the program's gives (R-FrameAlloc): which calls take their callee's
+// from the `Alloc` they supply, each a chunk its `alloc` and `free` see. The root's are taken
+// where `native::step` cuts a cycle of calls, which no program can tell apart.
+use std::buf::{Buf};
+use std::cmp::{Eq, DeriveEq};
+use table::{Span, rows};
+use native::index::{Index, FnId, HandlerId, CapParam, CapUse, EffectAt, Item, Root};
+use native::insts::{Cap};
+use native::lower::{Cx, Bound};
+use native::mir::{Code};
+use native::tracked::{backing_of};
+
+// Notes that the next call's frame is a chunk of the allocator `b`.
+pub fn mark(cx: &mut Cx, b: Bound) with Alloc, Panic, Code {
+    if b.cap == Cap::Root(Root::Alloc) { return };
+    let (backing, env) = backing_of(cx, b);
+    chunk(backing, env)
+}
+
+// The first `Alloc` among `params`, by its place.
+pub fn frame_cap(idx: &Index, params: &[CapParam]) -> Option<usize> with Panic {
+    for p in params, i in 0.. { if allocates(idx, p.effect) { return Some(i) } };
+    None
+}
+
+// Which of the capabilities `given` by `uses` to a call of `f`, here, its frame is a chunk of
+// (clause 5): one it is given may suspend, whether `f` performs on it or not, and `f` may run the
+// code that calls it.
+pub fn of_call(
+    cx: &Cx,
+    idx: &Index,
+    f: FnId,
+    uses: Span<CapUse>,
+    given: &[Bound],
+) -> Option<usize> with Alloc, Panic {
+    let at = frame_cap(idx, rows(&idx.cap_params, idx.fun(f).caps))?;
+    if given[at].cap == Cap::Root(Root::Alloc) || !suspend(cx, idx, uses, given) { return None };
+    let from = match idx.named(cx.here.unit) {
+        Some(Item::Fn(g)) => Writer::Fn(g),
+        Some(Item::Handler(h)) => Writer::Handler(h),
+        _ => return None,
+    };
+    if reached(idx, f).contains(&from) { Some(at) } else { None }
+}
+
+// A call through a box takes one wherever it may suspend (clause 12).
+pub fn of_boxed(cx: &Cx, idx: &Index, uses: Span<CapUse>, given: &[Bound]) -> Option<usize> with
+    Panic,
+{
+    let at: Option<usize> = None;
+    for b in given, i in 0.. { if at.is_none() && allocates(idx, b.effect) { at = Some(i) } };
+    if given[at?].cap == Cap::Root(Root::Alloc) || !suspend(cx, idx, uses, given) { return None };
+    at
+}
+
+// Whether a call here that supplies `uses`, which are `given`, may suspend, as the checker has it:
+// a parameter of this code by its bound, any other by the clauses of its handler.
+fn suspend(cx: &Cx, idx: &Index, uses: Span<CapUse>, given: &[Bound]) -> Bool with Panic {
+    let caps = match idx.named(cx.here.unit) {
+        Some(Item::Fn(g)) => idx.fun(g).caps,
+        Some(Item::Handler(h)) => idx.handler(h).caps,
+        _ => Span::none(),
+    };
+    for u in rows(&idx.cap_uses, uses), b in given {
+        let CapUse::Bound(v) = *u else { continue };
+        let may = match rows(&idx.cap_params, caps).get(usize::from(v.0)) {
+            Some(p) => p.suspends,
+            None => takes(cx, idx, b.cap),
+        };
+        if may { return true }
+    };
+    false
+}
+
+// Whether a clause of `c`, or of a handler it is given, is written to take its continuation.
+fn takes(cx: &Cx, idx: &Index, c: Cap) -> Bool with Panic {
+    let Cap::Handler(h) = c else { return false };
+    let i = cx.insts.handler_of(h);
+    for c in rows(&idx.clauses, idx.handler(i.handler).clauses) { if c.takes { return true } };
+    for c in cx.insts.caps_of(i.caps) { if takes(cx, idx, *c) { return true } };
+    false
+}
+
+fn allocates(idx: &Index, e: EffectAt) -> Bool with Panic {
+    idx.effect(e.effect).root == Some(Root::Alloc)
+}
+
+enum Writer: forget copy {
+    Fn(FnId),
+    Handler(HandlerId),
+}
+
+impl Eq for Writer = DeriveEq;
+
+// What a call of `f` may run, by the calls and `with`s written, `f` first.
+fn reached(idx: &Index, f: FnId) -> Buf<Writer> with Alloc, Panic {
+    let seen: Buf<Writer> = Buf::new();
+    seen.push(Writer::Fn(f));
+    let i = 0;
+    while i < seen.len() {
+        let r = match seen[i] {
+            Fn(g) => idx.fun(g).ran,
+            Handler(h) => idx.handler(h).ran,
+        };
+        i += 1;
+        for c in rows(&idx.calls, r.calls) {
+            let Callee::Fn(g) = c.callee else { continue };
+            if !seen.contains(&Writer::Fn(g)) { seen.push(Writer::Fn(g)) }
+        };
+        for w in rows(&idx.withs, r.withs) {
+            let Handler(h, _) = w.handler else { continue };
+            if !seen.contains(&Writer::Handler(h)) { seen.push(Writer::Handler(h)) }
+        }
+    }
+    seen
+}

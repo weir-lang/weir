@@ -7,7 +7,8 @@ use native::insts::{Cap};
 use native::expr::{Out, To, DEAD, deliver};
 use native::drop::{allocate_aligned, release};
 use native::value::{room_for, unit};
-use native::mir::{Code, Val, Rep, Rt, Test, Inst as Do, load, past, first, second, test};
+use native::mir::{Bin, Code, Val, Rep, Rt, Test, Inst as Do, bin, load, past, first, second, test};
+use native::cpu::{Feature, asked};
 use refuse::{Refuse};
 
 // The length of the `Str` `s`, held in the eight bytes before its own.
@@ -28,12 +29,12 @@ pub fn root_perform(
 ) -> Out with Alloc, Panic, Code, Refuse {
     let root = match c.cap {
         Cap::Root(r) => r,
-        Cap::Arena => Root::Alloc,
+        Cap::Arena | Cap::Pool(_) => Root::Alloc,
         Cap::Handler(_) => Panic.panic("a handler's op is its clause's"),
     };
     let name = idx.text(op);
     match root {
-        Root::Alloc | Root::Free => storage(cx, idx, c, op, args, ret, to),
+        Root::Alloc | Root::Free | Root::Comptime => storage(cx, idx, c, op, args, ret, to),
         Root::Panic | Root::Fatal => {
             runtime(Rt::Fatal, &[args[0], Val::Null], None);
             put(Do::Unreachable);
@@ -108,8 +109,19 @@ pub fn root_perform(
             DEAD
         },
         Root::Sys | Root::Isa | Root::Threads | Root::Reactor => cx.refuse(idx, "the root's", op),
-        Root::Lock | Root::Loopback | Root::Cpu | Root::Other => cx.refuse(idx, "the root's", op),
+        Root::Cpu => {
+            let f = asked(name).expect("an op of `Cpu`");
+            let v = detected(f);
+            deliver(cx, idx, BOOL, v, to)
+        },
+        Root::Lock | Root::Loopback | Root::Other => cx.refuse(idx, "the root's", op),
     }
+}
+
+// Whether the runtime found `f` in the CPU.
+pub fn detected(f: Feature) -> Val with Code {
+    let found = load(Rep::I64, Val::Runtime(Rt::Cpu), 8);
+    test(Test::Ne, Rep::I64, bin(Bin::And, Rep::I64, found, Val::Bits(f.bit())), Val::Bits(0))
 }
 
 // `try_write(b)` of stdout (`stream` 0) or stderr: the runtime writes the `Result`.
@@ -168,7 +180,7 @@ fn storage(
             release(cx, idx, c, load(Rep::Ptr, args[0], 8), load(Rep::I64, past(args[0], 8), 8));
             unit(cx, idx, to)
         },
-        // Neither the heap nor an arena resizes the block it is lent.
+        // Neither the heap nor an owner resizes the block it is lent.
         b"resize" => unit(cx, idx, to),
         _ => Panic.panic("an op of `Alloc`"),
     }

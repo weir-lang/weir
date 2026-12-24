@@ -1,0 +1,166 @@
+// What the branches of a `par` may do with what is around them, which all of them share on several
+// threads (docs/core.md R-Par). What a callee or a clause does there is not judged, nor what a branch
+// aborts or suspends through.
+use ast::{Dispatch, Expr, Policy, Recv};
+use check::cx::{Bound, CapId, Code, Cx, LocalId, Self_, Source};
+use check::decl::{HandlerId, Item};
+use check::expr::{bare};
+use check::report::{Report, Rule};
+use check::types::{Ty};
+use elab::name;
+use elab::name::{Name};
+use table::{rows};
+
+// The `par` whose branch the code is in.
+pub struct Beside: forget copy {
+    // How many of the unit's locals and capabilities its branches share.
+    locals: usize,
+    caps: usize,
+    line: u32,
+}
+
+// Enters a branch of the `par` at `cx.at`; the one around it.
+pub fn enter(cx: &mut Cx) -> Option<Beside> {
+    let b = Beside { locals: cx.locals.len(), caps: cx.caps.len(), line: cx.at };
+    replace(&mut cx.here.beside, Some(b))
+}
+
+// Judges where a `par` on capability `th` is written (clauses 1 to 3).
+pub fn placed(cx: &mut Cx, th: Name) with Alloc, Panic, Report {
+    let here = if cx.here.clause.is_none() || cx.here.depth != 0 {
+        false
+    } else if let Self_::State(h, _) = cx.here.self_ {
+        let r = cx.prog.handler(h);
+        r.dispatch is Dispatch::Cross && r.recv is Recv::Shared && !keeps_state(cx, h)
+    } else {
+        true
+    };
+    if !here || !is_threads(cx, th) {
+        cx.wrong(Rule::Par);
+    }
+}
+
+// Whether `th` is a `Threads` capability the handler was given.
+fn is_threads(cx: &Cx, th: Name) -> Bool with Panic {
+    let Some(Bound::Cap(c)) = cx.lookup(th) else { return false };
+    let c = cx.cap_of(c);
+    let Some(of) = c.of else { return false };
+    c.from is Source::Param(_) && cx.effect_named(name::THREADS) == Some(of.effect)
+}
+
+// Whether a field of `h` keeps its instances on their thread: one written plainly, or one of a type
+// that is not portable whatever the handler's type parameters are (R-ShareCap clause 1).
+fn keeps_state(cx: &mut Cx, h: HandlerId) -> Bool with Alloc, Panic {
+    let fields = cx.prog.handler(h).fields;
+    for i in 0..fields.count() {
+        let f = rows(&cx.prog.params, fields)[i];
+        if f.mutable { return true };
+        let known = !cx.types.has_params(f.ty) && !cx.types.has_error(f.ty);
+        if known && !cx.portable(f.ty) { return true }
+    };
+    false
+}
+
+// Whether the width `e` is known to be less than one branch.
+pub fn is_empty(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic {
+    match bare(e) {
+        Expr::Int(n) => *n < 1,
+        Expr::IntLit(n, _) => *n == 0,
+        Expr::Const(n) => {
+            let n = cx.names.of(n.as_bytes());
+            let Some(Item::Const(c)) = cx.item(n) else { return false };
+            cx.prog.constant(c).length == Some(0)
+        },
+        _ => false,
+    }
+}
+
+// Whether every branch around the code has local `l`.
+pub fn is_shared(cx: &Cx, l: LocalId) -> Bool {
+    let Some(b) = cx.here.beside else { return false };
+    usize::from(l.0) < b.locals
+}
+
+// A branch names local `l`: one from outside goes to every branch's thread (clause 4).
+pub fn names(cx: &mut Cx, l: LocalId) with Alloc, Panic, Report {
+    let Some(b) = cx.here.beside else { return };
+    if !is_shared(cx, l) { return };
+    let r = cx.local_of(l);
+    let stays = match r.code {
+        Callback => if let Ty::Fn(f) = cx.ty(r.ty) { !cx.types.fn_of(f).portable } else { false },
+        None => !cx.types.has_error(r.ty) && !cx.portable(r.ty),
+        // What a closure captures is not known here, and a task's captures were judged where it was
+        // handed over.
+        _ => false,
+    };
+    if stays { wrong(Rule::Par, b.line) }
+}
+
+// A branch names capability `c`, whose token then goes to every branch's thread.
+pub fn performs(cx: &mut Cx, c: CapId) with Alloc, Panic, Report {
+    let Some(b) = cx.here.beside else { return };
+    if b.caps <= usize::from(c.0) { return };
+    let Source::Installed(h) = cx.cap_of(c).from else { return };
+    let r = cx.prog.handler(h);
+    let stays = if r.recv is Recv::Excl { r.fields.len != 0 } else { keeps_state(cx, h) };
+    if stays { wrong(Rule::Par, b.line) }
+}
+
+// A branch resumes or cancels a continuation, which another thread may have captured (clause 7).
+pub fn resumes(cx: &Cx) with Panic, Report {
+    let Some(b) = cx.here.beside else { return };
+    let Self_::State(h, _) = cx.here.self_ else { return };
+    if !(cx.prog.handler(h).policy is Policy::Strict) { wrong(Rule::Par, b.line) }
+}
+
+// A branch writes the place `p`, which starts at local `root`: nothing another branch reaches
+// (clause 5).
+pub fn writes(cx: &mut Cx, p: &Expr, root: Option<LocalId>) with Alloc, Panic, Report {
+    if cx.here.beside.is_none() { return };
+    let shared = if let Some(l) = root { is_shared(cx, l) } else { false };
+    if shared || is_state(cx, p) {
+        cx.wrong(Rule::Par);
+    }
+}
+
+// A branch fills or empties what `e` is or lends: an owner's storage, or a handle's node.
+pub fn fills(cx: &mut Cx, e: &Expr) with Alloc, Panic, Report {
+    let p = if let Expr::Borrow(_, p) = bare(e) { &**p } else { e };
+    let root = root(cx, p);
+    writes(cx, p, root)
+}
+
+// The local that the place `e` starts at.
+fn root(cx: &mut Cx, e: &Expr) -> Option<LocalId> with Alloc, Panic {
+    match bare(e) {
+        Expr::Field(b, _) | Expr::ReflectField(b, _) | Expr::Deref(b, _) => root(cx, b),
+        Expr::Var(x) => {
+            let x = cx.names.of(x.as_bytes());
+            let Some(Bound::Local(l)) = cx.lookup(x) else { return None };
+            Some(l)
+        },
+        _ => None,
+    }
+}
+
+// A branch calls local `l`: a callback from outside may write anything its captures reach.
+pub fn calls(cx: &Cx, l: LocalId) with Panic, Report {
+    if !is_shared(cx, l) || !(cx.local_of(l).code is Code::Callback) { return };
+    if let Ty::Fn(f) = cx.ty(cx.local_of(l).ty) {
+        if !cx.types.fn_of(f).portable {
+            cx.wrong(Rule::Par);
+        }
+    }
+}
+
+// Whether the place `e` starts at a handler's `self`.
+fn is_state(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic {
+    match bare(e) {
+        Expr::Field(b, _) | Expr::ReflectField(b, _) | Expr::Deref(b, _) => is_state(cx, b),
+        Expr::Var(x) => {
+            let x = cx.names.of(x.as_bytes());
+            x == name::SELF && cx.lookup(x).is_none() && cx.here.self_ is Self_::State(_, _)
+        },
+        _ => false,
+    }
+}

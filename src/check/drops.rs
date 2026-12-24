@@ -638,7 +638,7 @@ impl<'p> Checker<'p> {
         let resolved = used.iter().chain(&frees).map(|c| c.uid);
         self.stale_use(ctx, flow, resolved.collect::<Vec<_>>(), span, &what);
         here.join(call_eff(&used, None, reach, ctx.shield));
-        here.aborts.clear();
+        here.clear_aborts();
         let given = [origins.clone()];
         let at = (span, what.as_str());
         self.glue_point(ctx, flow, glue, (&mut here, &eff), (ty, &origins), at);
@@ -684,6 +684,7 @@ impl<'p> Checker<'p> {
         }
         here.join(glue.held);
         here.reenter_caps.extend(glue.reenter_caps);
+        here.kept.union(glue.kept);
         let mut entry = here.clone();
         entry.join(beside.clone());
         let given = std::slice::from_ref(given);
@@ -751,6 +752,7 @@ impl<'p> Checker<'p> {
             let loans = self.glue_loans(ctx, flow, &glue.loans, (&ty, &given), at);
             eff.loans.join(loans);
             eff.reenter_caps.extend(glue.reenter_caps);
+            eff.kept.union(glue.kept);
         }
     }
 
@@ -851,6 +853,15 @@ impl<'p> Checker<'p> {
                     c.glue_regions(g, d, &got, blame.at);
                     let (sum, nested) = c.glue_instance(ctx, g, d, &got, blame.at);
                     c.glue_reenters(g.s, d, &sum, &got, blame);
+                    if let Some(ctx) = ctx {
+                        let by = format!("the drop glue of `{}`", g.s.name);
+                        let supplied = |i: usize| got.get(i).cloned();
+                        let none = |_: &str| (None, Vec::new());
+                        let at = (by.as_str(), blame.at);
+                        let mut met = Eff::default();
+                        c.meet_kept(ctx, &sum.kept, supplied, none, at, &mut met);
+                        out.kept.union(met.kept);
+                    }
                     out.add(g.s, sum, got);
                     out.absorb(nested);
                 }
@@ -1278,7 +1289,7 @@ impl<'p> Checker<'p> {
                 );
             }
         }
-        cleanup.aborts.clear();
+        cleanup.clear_aborts();
         let reentered = cleanup.susp_on.clone();
         // A `cancel` unwinding `x` runs the guard, which may suspend on what it names.
         info.eff.join(cleanup);
@@ -1341,7 +1352,8 @@ impl<'p> Checker<'p> {
     /// R-Held clause 9: a task begins at a point its cancellation aborts before the body runs.
     /// The guards of its literal `lit`'s `move(…)` list run there, in list order, on the state
     /// the body starts in; every moved capture (`moved`: the body's local and its entry) still
-    /// owed after them is R-Edge's. Returns their effect.
+    /// owed after them is R-Edge's, and one holding an owner is released there. Returns their
+    /// effect.
     pub(super) fn task_start(
         &mut self,
         ctx: &mut Ctx,
@@ -1368,8 +1380,17 @@ impl<'p> Checker<'p> {
                 self.err(Rule::Edge, m.span, msg);
             }
         }
+        // What the guards leave is dropped there (R-Owner clause 10), last entry first.
+        for &(id, m) in moved.iter().rev() {
+            if !fl.dead && self.released_owner(ctx, &fl, id) {
+                let (ty, origins) = (ctx.locals[id].ty().clone(), fl.origins(id).clone());
+                let (held, at) = ((&ty, &origins), (Some(Point::At(lit)), m.span));
+                eff.join(self.release_value(ctx, &mut fl, held, Released::Local(id), at));
+                fl.set(id, false);
+            }
+        }
         // A guard's abort was reported by `check_guard`.
-        eff.aborts.clear();
+        eff.clear_aborts();
         eff
     }
 

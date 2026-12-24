@@ -17,7 +17,8 @@ use elab::hir;
 use elab::hir::{Block, Expr, ExprId, Index, Stmt, Type, UnOp};
 use elab::infer::{Lit};
 use elab::lower::{expr, wanted_form};
-use elab::name::{AS_MUT_SLICE, BUF, Fresh, ITERATOR, LEN, Name, SELF, SELF_PARAM, STD_ITER, STRING};
+use elab::name::{AS_MUT_SLICE, BUF, Fresh, ITERATOR, LEN, Name, RANGE, RANGE_INCLUSIVE, SELF};
+use elab::name::{SELF_PARAM, STD_ITER, STRING};
 use elab::name::{U8 as U8_NAME, USIZE as USIZE_NAME};
 use elab::op::{is_quiet, temporary};
 use elab::place;
@@ -26,7 +27,7 @@ use elab::prog::{Item};
 use elab::trait_call::{implements, is_method};
 use elab::types::{Len, Ty, TyId, U8, USIZE, VARS};
 use refuse::{Refuse};
-use table::{Span, put, rows};
+use table::{List, Span, put, rows};
 use token::{IntTy};
 
 // What an indexed or sliced operand is, through at most one borrow.
@@ -47,6 +48,8 @@ pub enum Shape: forget copy {
     Str,
     Atomic,
     Mutex,
+    // std's `Range` of an integer type, or, when `true`, `RangeInclusive`.
+    Range(Bool),
     Other,
 }
 
@@ -86,12 +89,35 @@ pub fn view_at(cx: &Cx, t: TyId) -> View with Panic {
         Ty::Atomic(_) => Shape::Atomic,
         Ty::Mutex(_) => Shape::Mutex,
         _ if elem.is_some() => Shape::Buf,
+        Ty::Named(d, _, args) if counts(cx, d, args) => {
+            Shape::Range(cx.prog.data(d).core == RANGE_INCLUSIVE)
+        },
         _ => Shape::Other,
     };
     let Some(u) = elem else { return View { borrow, shape, copy: false, bytes: false, above } };
     let bytes = cx.infer.shallow(&cx.types, u) == U8
         || cx.infer.lit(&cx.types, u) is Some(Lit::Byte);
     View { borrow, shape, copy: is_copy(cx, u), bytes, above }
+}
+
+// Whether data `d` of arguments `args` is a range that a `for` counts through.
+fn counts(cx: &Cx, d: elab::types::DataId, args: List<TyId>) -> Bool with Panic {
+    let core = cx.prog.data(d).core;
+    if core != RANGE && core != RANGE_INCLUSIVE { return false };
+    let t = cx.types.tys(args)[0];
+    cx.form_of(t) is Ty::Int | Ty::Fixed(_)
+        || cx.infer.lit(&cx.types, t) is Some(Lit::Int | Lit::Byte)
+}
+
+// Whether the path `e` passes through a `Box`, past which no fact names what a field holds.
+pub fn boxed(cx: &mut Cx, e: ExprId) -> Bool with Alloc, Panic, Refuse {
+    let Expr::Field(b, _) = cx.hir.get(e) else { return false };
+    let here = look(cx, b, |cx: &mut Cx, t| {
+        let t = cx.form_of(t);
+        while let Ty::Borrow(_, u, _) = t { t = cx.form_of(u) };
+        t is Ty::Boxed(_, _)
+    });
+    here || boxed(cx, b)
 }
 
 // The element type of a view or an array of type `t`, through at most one borrow.
@@ -647,7 +673,12 @@ fn array_assign(
         return stored(cx, o, p, None, Buf::new(), v, k)
     };
     let bv = cx.names.fresh(Fresh::Value, k);
-    let first = if of.copy { bind(bv, v) } else { bind_elem(cx, bv, x, v) };
+    // A `copy` element's type is the value's own, but for a reference, which is weakened.
+    let weakened = !of.copy
+        || look(cx, x, |cx: &mut Cx, t| {
+            if let Some(u) = elem_at(cx, t) { cx.form_of(u) is Ty::Borrow(_, _, _) } else { false }
+        });
+    let first = if weakened { bind_elem(cx, bv, x, v) } else { bind(bv, v) };
     let stmts: Buf<Stmt> = Buf::from_slice(&[first]);
     let (i, v) = (i, row(cx, Expr::Name(bv)));
     if let Some(o) = o {

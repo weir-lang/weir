@@ -31,6 +31,8 @@ mod generator;
 mod groups;
 #[path = "native/halt.rs"]
 mod halt;
+#[path = "native/held_owner.rs"]
+mod held_owner;
 #[path = "native/inline.rs"]
 mod inline;
 #[path = "native/link.rs"]
@@ -820,6 +822,17 @@ fn literal_widen_binary_differential() {
 #[test]
 fn shift_amounts_of_other_widths_differential() {
     in_slice("shift_amounts.w", include_str!("native/shift_amounts.w"));
+}
+
+/// A page-aligned value in one case of a `match`, by reference, by value and returned
+/// (`mir.rs` `PAGE_ALIGN`): both opt levels match the interpreter, where LLVM jumped past the
+/// prologue it had sunk into that case, and no `alloca` or `byval` states a page's alignment.
+#[test]
+fn page_aligned_storage_in_a_case_differential() {
+    let ir = in_slice("page_match.w", include_str!("native/page_match.w")).ir;
+    let stated =
+        |l: &&str| (l.contains(" = alloca ") || l.contains("byval(")) && l.contains("align 4096");
+    assert_eq!(ir.lines().find(stated), None);
 }
 
 /// `prefetch` and `prefetch_write` (decision 9423): one `llvm.prefetch` each, declared once,

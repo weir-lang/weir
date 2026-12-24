@@ -1,0 +1,104 @@
+// What the root's `Cpu` answers, and the instructions a function is compiled with (docs/systems.md
+// §18.4). A capability proves features where the installation that made it tested for them, so a
+// function given one, or a handler over one, is compiled with them.
+use std::cmp::{DeriveEq, Eq};
+
+// The prelude's effects of `Cpu`, each the whole set of its x86-64 level.
+pub enum Feature: forget copy {
+    Sse42,
+    Avx2,
+    Bmi2,
+    Avx512,
+}
+
+// A set of them, by the bits of rt.c's `weir_rt_cpu`.
+pub struct Features(u64): forget copy;
+
+impl Eq for Features = DeriveEq;
+
+pub const NONE: Features = Features(0);
+
+impl Feature {
+    // Its bit alone.
+    pub fn bit(self) -> u64 {
+        match self {
+            Sse42 => 1,
+            Avx2 => 2,
+            Bmi2 => 4,
+            Avx512 => 8,
+        }
+    }
+
+    // It and those it includes.
+    pub fn set(self) -> Features {
+        match self {
+            Sse42 => Features(1),
+            Avx2 => Features(3),
+            Bmi2 => Features(4),
+            Avx512 => Features(11),
+        }
+    }
+
+    // What an installation of its handler halts with on a CPU without it.
+    pub fn lacked(self) -> Str {
+        match self {
+            Sse42 => "the CPU lacks `Sse42`",
+            Avx2 => "the CPU lacks `Avx2`",
+            Bmi2 => "the CPU lacks `Bmi2`",
+            Avx512 => "the CPU lacks `Avx512`",
+        }
+    }
+}
+
+// What the installation of the prelude's handler `name` proves.
+pub fn proved(name: &[u8]) -> Option<Feature> {
+    match name {
+        b"HasSse42" => Some(Feature::Sse42),
+        b"HasAvx2" => Some(Feature::Avx2),
+        b"HasBmi2" => Some(Feature::Bmi2),
+        b"HasAvx512" => Some(Feature::Avx512),
+        _ => None,
+    }
+}
+
+// What the op `name` of `Cpu` asks.
+pub fn asked(name: &[u8]) -> Option<Feature> {
+    match name {
+        b"sse42" => Some(Feature::Sse42),
+        b"avx2" => Some(Feature::Avx2),
+        b"bmi2" => Some(Feature::Bmi2),
+        b"avx512" => Some(Feature::Avx512),
+        _ => None,
+    }
+}
+
+impl Features {
+    pub fn with(self, b: Features) -> Features {
+        Features(self.0 | b.0)
+    }
+
+    pub fn has(self, f: Feature) -> Bool {
+        self.0 & f.bit() != 0
+    }
+
+    // The place of its level among `IsaLevel`'s variants.
+    pub fn level(self) -> u64 {
+        if self.has(Feature::Avx2) && self.has(Feature::Bmi2) {
+            if self.has(Feature::Avx512) { 3 } else { 2 }
+        } else if self.has(Feature::Sse42) {
+            1
+        } else {
+            0
+        }
+    }
+
+    // LLVM's names of `f`'s instructions, those of a feature it includes apart.
+    pub fn named(f: Feature) -> Str {
+        match f {
+            Sse42 => "+sse4.2,+popcnt",
+            Avx2 => "+avx2,+fma,+f16c,+movbe",
+            Bmi2 => "+bmi,+bmi2,+lzcnt",
+            Avx512 => "+avx512f,+avx512cd,+avx512bw,+avx512dq,+avx512vl",
+        }
+    }
+}

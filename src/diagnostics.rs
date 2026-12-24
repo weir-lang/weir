@@ -196,7 +196,8 @@ pub fn collect(an: &Analysis, scope: Scope) -> Vec<Diagnostic> {
 /// What `weir check` reports for `an` in `scope`: `collect`'s diagnostics, then `packages`, the
 /// packages' (`Packages::diagnostics`), which only `Scope::Check` computes and whose errors
 /// reject the program as the check's do. What the CLI prints, `--format json` lists and the
-/// language server publishes.
+/// language server publishes. Beside another error, two or more R-Interface diagnostics are one
+/// line (decision 16102).
 pub fn reported(an: &Analysis, scope: Scope, packages: &[Diagnostic]) -> Vec<Diagnostic> {
     let sm = an.sources();
     let errors = match (an.program(), scope) {
@@ -229,6 +230,38 @@ pub fn reported(an: &Analysis, scope: Scope, packages: &[Diagnostic]) -> Vec<Dia
 /// check, `Analysis::kept`), without running it.
 pub fn reported_clean(an: &Analysis, packages: &[Diagnostic]) -> Vec<Diagnostic> {
     merged(an, Vec::new(), checked_verdict(&[], packages), packages)
+}
+
+/// Whether `d` says that a committed interface is not its module's (R-Interface).
+pub fn is_interface(d: &Diagnostic) -> bool {
+    d.code == Code::Package(PackageRule::Interface)
+}
+
+/// `packages` as reported beside another error where `held`: its R-Interface diagnostics as one
+/// line where the first is, for the program being edited will write its interfaces again.
+fn held_interfaces(packages: &[Diagnostic], held: bool) -> Vec<Diagnostic> {
+    let (stale, mut out): (Vec<Diagnostic>, Vec<Diagnostic>) =
+        packages.iter().cloned().partition(is_interface);
+    if !held || stale.len() < 2 {
+        return packages.to_vec();
+    }
+    let files: std::collections::HashSet<_> = stale.iter().map(|d| d.primary.file_id).collect();
+    let of = match files.len() {
+        1 => String::new(),
+        m => format!(" in {m} modules"),
+    };
+    let message = format!(
+        "{} differences from committed `.iface` files{of}, the first here: each is reported once no other error is",
+        stale.len()
+    );
+    out.extend(stale.into_iter().next().map(|first| Diagnostic {
+        message,
+        notes: Vec::new(),
+        chain: Vec::new(),
+        fixes: Vec::new(),
+        ..first
+    }));
+    out
 }
 
 /// The verdict of a checked program whose check reported `errors`.
@@ -266,8 +299,10 @@ fn merged(
         }
         out.push(e);
     }
+    let other = |d: &Diagnostic| d.is_error() && !is_interface(d);
+    let held = out.iter().any(other) || packages.iter().any(other);
     out.extend(warnings);
-    out.extend_from_slice(packages);
+    out.extend(held_interfaces(packages, held));
     out
 }
 
@@ -882,6 +917,12 @@ fn check(sm: &SourceMap, prog: &Program, names: Option<&Names>, d: &Diag) -> Dia
                 })
                 .collect(),
         });
+    }
+    // Std is no text of the program's to edit (decision 16115).
+    let std = |at: &Location| at.file_id == FileId::Prelude || at.file_id.embedded().is_some();
+    if !std(&out.primary) {
+        out.fixes
+            .retain(|f| !f.edits.iter().any(|e| std(&e.location)));
     }
     out
 }

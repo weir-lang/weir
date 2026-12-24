@@ -14,6 +14,10 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `match o { Some(v) => v, None => d }`, `o.unwrap_or(d)`, `o.unwrap_or_else(\|\| d)` on an `Option` | `o ?? d`: `d` is evaluated only on `None`, with no closure | 1 |
 | `match m.get(&k) { Some(v) => *v, None => 0 }` | `m.get(&k).copied() ?? 0`; `cloned()` for a `Clone` value | 1 |
 | `m.get(&String::from_str(w))`, or `get_mut(&w)` then `insert(w, 1)` with `w` made from bytes: an owned key built to look one up | `m.get_view(w.as_bytes())`, `m.get_or_insert_view(b, \|b\| (key, 0))`: a `String` or `Buf<u8>` key looked up by its bytes, a struct key by a view of its own (`std::cmp::KeyView`), the key made only on a miss | 1 |
+| `m.get_or_insert(k, \|\| Buf::new())`, a closure where the value goes | `m.get_or_insert(k, 0)` for a value at hand, `m.get_or_insert_with(k, \|\| Buf::new())` for one made only on a miss | 1 |
+| A body of `panic("todo")` so that callers check first, its row then unused | `fn plan(xs: &Buf<Int>) -> Buf<Int> with Alloc, Panic { ?plan }`: the hole takes any type and row, and `weir check` lists it (`W-Hole`) beside the callers' own errors | 7 |
+| `for i in r.start..r.end` over a `Range` a function answers or a field holds | `for i in r`, `for i in rows(b)` | 4 |
+| `match key { x if x == b"get" => …, x if x == LIMIT => … }`, a guard that compares with a literal or a `const` | `match key { b"get" => …, LIMIT => … }`: the pattern is counted in coverage and an arm it repeats is warned of, which a guard hides | 1 |
 | `match o { Some(s) => s, None => String::new() }` | `o ?? String::new()`: an owning or costly default is made only on `None` | 1 |
 | `match op { Add \| Sub => true, _ => false }`, a function of five lines for one such test, `if let P = e { true } else { false }` | `op is Add \| Sub`, any pattern that binds nothing: `(w, on) is (Inline, _)`, `&b[..] is [b'0', b'x' \| b'b', ..]`; `!(o is None)`. A test used at several places, or a `pub` one, keeps its name, its body the one line | 1 |
 | `match r { Ok(_) => { … }, Err(_) => () }`, a payload never read | `if r.is_ok() { … }`; `if send(fd, &b) == Ok(1) { … }` for the one success that counts | 1 |
@@ -74,7 +78,7 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `file.write_all(String::from_fmt(f"…").as_bytes())?` on a `Writer` per line, number or record | `let out = dir.create(p)?.buffered();`, `out.write_fmt(f"…")?` per piece, `out.close()` | 20 |
 | `s.push_string(&String::from_fmt(f"…"))`, `let t = String::from_fmt(f"…");` only to write `t`: a `String` built to be copied | `s.push_fmt(f"…")`, `println(f"…")`, `out.write_fmt(f"…")`: `f"…"` formats into the sink, no `String` | 20 |
 | `s.push_padded(&n, 4, '0')`, a hand-written hex digit loop, `s.push_fixed(x, 3)`, `f"{debugged(&v)}"`, for a literal width, radix or precision | a hole's format specification, as Rust's: `f"{n:04}"`, `{b:02x}`, `{x:.3}`, `{v:?}`, `{name:<12}`; the methods for a width or precision known only at run time | 20 |
-| `fn int_arg(i, d) { let Some(a) = arg(i) else { return d }; parse_int(a.as_bytes()).unwrap_or(d) }`, an index loop over `arg(i)` testing for `-` | `parse_arg_or(i, parse_int, d)`; a `std::args::Parser` loop for flags | 21 |
+| `fn int_arg(i, d) { let Some(a) = arg(i) else { return d }; parse_int(a.as_bytes()).unwrap_or(d) }`, an index loop over `arg(i)` testing for `-` | `parse_arg_or(i, parse_int, d)`, where a wrong argument may mean the default too; a `std::args::Parser` loop for flags | 21 |
 | a `Log` effect of the program's own, a `verbose: Bool` threaded through calls | `std::log`: `info(f"…")` with `Log` in the row, the handler (`ToStderr`, `Capture`, `Discard`, `Filter`, or one of yours) chosen in `main` | 21 |
 | counters threaded through calls, numbers packed into a result, or a copy of the program, to see what a run did | `debug(f"…")` with `Log` in the row; `main` installs `ToStderr`, a test or a benchmark `Discard` | 21 |
 | a binder, import, `mut` field or private item nothing uses, kept "for later" | delete it; a binder an interface fixes (a trait impl's or a clause's parameter, a `let` whose value must live to the scope's end) is named `_x`, which `S-UnusedVar` never reports (surface.md §12) | 1 |
@@ -384,6 +388,8 @@ fn unwrap_of_an_error_panics() with Panic {
 Use `with H;` when the rest of the block runs under `H`. Keep braces where a handler must finish before the next statement: `with Scope(open()) { fork(|| work()) }; joined()` waits before `joined()`, whereas `with Scope(open()); fork(|| work()); joined()` does not.
 
 A function lists in its row the effects it performs (`with Fs`, `with Log`), never the handler that will serve them, and it installs no handler for its caller's sake. The handler is chosen once, where the policy is known: `main` (`with Blocking { … }` in examples/wc.weir), a test (`with MemFs(slots()) { … }` in the same file), a server's setup. The same function then runs under each.
+
+What is drawn once is drawn in `main` and passed in. A map whose keys a client or another's file chooses takes hash secrets no one can guess, `let seen = with OsRandom([0; 256], 0) { HashMap::new_randomized() };`; code given the map needs no `Random`, which beside `Fs` or `Net` it could not have (`OsRandom` keeps its bytes in a field, so a task that moves between threads may not use it: R-Bound).
 
 ```weir
 effect Log {
@@ -827,7 +833,7 @@ fn main() -> Int {
 
 ## 14. Pass the reference you hold: a call weakens it
 
-An argument of type `&mut T`, `&Box<T>` or `&mut Box<T>` goes to a parameter declared `&T` (or `&mut Box<T>` to `&mut T`) as it is: the call elaborates the reborrow `&*x` or `&**x` (surface.md §8, decision 8950), so the reader sees the value passed, not the pointer arithmetic. Write `&*x` only where no call weakens: a `let` with a declared `&T`, a `return`, a struct field, or a parameter that is a bare type parameter.
+An argument of type `&mut T`, `&Box<T>` or `&mut Box<T>` goes to a parameter declared `&T` (or `&mut Box<T>` to `&mut T`) as it is: the call elaborates the reborrow `&*x` or `&**x` (surface.md §8, decision 8950), so the reader sees the value passed, not the pointer arithmetic. A `let` with a declared `&T`, a `return`, a struct field, a variant's payload and an assignment to a `&T` place weaken it too. Write `&*x` only for a parameter that is a bare type parameter, a `let` with no written type, and the tail of an inner block.
 
 ```weir
 enum Expr {
@@ -1084,7 +1090,7 @@ fn main() -> Int with Alloc {
 ## 19. One `impl` block for a container, its `drops` bound on the block
 
 A container over `T` writes its methods in one `impl<T: drops {Alloc}>` block: each method keeps the bound only where its row names `Alloc` (surface.md §10, decision 10066), so `push` and `new`, which allocate, are bounded and `len`, `get` and `pop`, which destroy no `T`, are not, and a caller of `len` needs no `Alloc`. A method that destroys a `T` (dropping a popped element, assigning over a slot) writes `with Alloc`; without it each call with a `T` that owns memory is ``error[R-TypeBound]``, whose message names the method and the edit. Two blocks, `impl<T>` for the methods without `Alloc` and the bounded one, are the same program and still valid.
-A method needing a bound the block does not give (`T: Eq` for one method) goes in an `impl` block of its own: an inherent method cannot add a `where` bound on its impl's parameter (``S-Name: `T` is a parameter of the enclosing `impl` ``). And `x.clone()` of a `T` cannot be served by a region-generic `Alloc in r`, so a method that would clone a key for its caller takes a closure that makes it instead (`HashMap::get_or_insert_from(&k, |k| (key, v))`). A cursor over the container's entries holds `&Buf<Entry<K, V>>`, not `&Self`, to yield two borrows of one entry, `(&e.k, &e.v)`: through `&Self` the field is no place an `Iterator` may lend from (R-HandOut).
+A method needing a bound the block does not give (`T: Eq` for one method) goes in an `impl` block of its own: an inherent method cannot add a `where` bound on its impl's parameter (``S-Name: `T` is a parameter of the enclosing `impl` ``). And `x.clone()` of a `T` cannot be served by a region-generic `Alloc in r`, so a method that would clone a key for its caller takes a closure that makes it instead (`HashMap::get_or_insert_from(&k, |k| (key, v))`). A cursor holds a borrow of the container or of its entries, and its `next` copies that borrow into a local before it reads through it (`let map = self.map; let e = map.entries[..].get(self.at)?; … Some((&e.k, &e.v))`): the item then borrows the container, where one read through `self.map.entries` borrows the cursor, which `next` may not lend from (R-HandOut).
 
 ```weir
 use std::buf::{Buf};
@@ -1207,7 +1213,7 @@ fn main() -> usize with Alloc, Loopback {
 
 ## 21. Flags are a `std::args` loop, logging is `Log` in the row
 
-A program reads its options with `std::args::Parser` (`Parser::from_env()` in `main`, `Parser::new(args)` in a test): `while let Some(arg) = p.next()? { … }`, `arg.is('j', "jobs")` for the two spellings of an option, `p.value_usize()?` or `p.value_with(f)?` for its value, and `other.unexpected()` for the error, whose text is what the user reads. The values are the arguments' own buffers, so a file list is a `Buf<Buf<u8>>` and nothing is copied. A single positional number is one line, `parse_arg_or(0, parse_int, 4)`, never a helper over `arg(i)`. Code that reports what it does has `Log` in its row and calls `info`, `warn` or `debug` with an `f"…"`, which is formatted only when the handler enables the level; `main` picks the handler from the flags, as §7 says. A handler of your own is two clauses: `JsonLines` below writes each record as a line of JSON.
+A program reads its options with `std::args::Parser` (`Parser::from_env()` in `main`, `Parser::new(args)` in a test): `while let Some(arg) = p.next()? { … }`, `arg.is('j', "jobs")` for the two spellings of an option, `p.value_usize()?` or `p.value_with(f)?` for its value, and `other.unexpected()` for the error, whose text is what the user reads. The values are the arguments' own buffers, so a file list is a `Buf<Buf<u8>>` and nothing is copied. A single positional number is one line, `parse_arg_or(0, parse_int, 4)`, never a helper over `arg(i)`; it answers the default for a wrong argument as for a missing one, so a program that a user runs reads the argument with `Parser` and says what is wrong. Code that reports what it does has `Log` in its row and calls `info`, `warn` or `debug` with an `f"…"`, which is formatted only when the handler enables the level; `main` picks the handler from the flags, as §7 says. A handler of your own is two clauses: `JsonLines` below writes each record as a line of JSON.
 
 ```weir
 use std::args::{Error, Parser, Value};

@@ -3,10 +3,11 @@
 // literals its callback parameters are, so every perform and every callback is a direct call.
 //
 // Each part is interned, so an instance is six numbers and a recursion that hands on what it was
-// given reaches the instance it is in. One that builds a new handler or closure around its own at
-// each call never would: its nesting is counted as it is made and refused at `DEPTH`. One that hands
-// on two closures around its own doubles them at each level, so a literal's instances are counted
-// too and refused at `WIDTH`.
+// given reaches the instance it is in. One that builds a new closure around its own at each call
+// does too, once that captures the one inside as whichever of its literal's (`ClosureInst::any`).
+// One that builds a new handler never would: its nesting is counted as it is made and refused at
+// `DEPTH`, or `CANON_DEPTH` for the handlers a type has, whose chain the checker found the end of.
+// What a literal is copied for otherwise is counted and refused at `WIDTH`.
 use std::buf::{Buf};
 use ast::{Kind};
 use std::cmp::{Eq, Hash, DeriveEq, DeriveHash};
@@ -15,10 +16,13 @@ use table::{Interned, List, Lists, rows};
 use native::types::{TyId, EnvId};
 use native::index::{ConstId, ExprId, FnId, HandlerId, Index, Name, Root};
 use native::mir::{FunId};
+use native::cpu::{Features, NONE};
 use refuse::{Refuse, refuse};
 
 // The deepest nesting of handlers and closures an instance names: src/native/lower.rs's bound.
 pub const DEPTH: u32 = 128;
+// R-Canon clause 13's limit.
+const CANON_DEPTH: u32 = 8192;
 // The most instances of one closure literal.
 const WIDTH: u32 = 4096;
 
@@ -33,17 +37,23 @@ pub enum Cap: forget copy {
     // Some arena's `alloc` or `free`; the run-time word says which.
     Arena,
     Handler(HandlerAt),
+    // The `alloc` or `free` of the pool the unit knows by this number, whose address is the word.
+    Pool(u32),
 }
 
 pub struct HandlerInst: forget copy {
     pub handler: HandlerId,
     pub env: EnvId,
     pub caps: List<Cap>,
+    // Which `with` installs it, where it drives that one's body; else 0.
+    pub site: u32,
 }
 
 // A closure literal where it was made: its row in `Index::closures`, and what its captures are.
 pub struct ClosureInst: forget copy {
     pub closure: u32,
+    // The item it is written in, for a refusal.
+    pub unit: Name,
     pub env: EnvId,
     // The captured locals' types, the captured capabilities, and which literal each captured
     // callback is, in the closure's order.
@@ -52,7 +62,21 @@ pub struct ClosureInst: forget copy {
     pub fns: List<ClosureAt>,
     // The handler whose clause it is written in, whose frame it captures.
     pub frame: Option<HandlerAt>,
+    // Whether it is handed over to be a task, so what it copies is its own (R-Held clause 4).
+    pub held: Bool,
+    // Whether it is some instance of the literal in `env`, which one its value says at run time;
+    // the captures are then empty.
+    pub any: Bool,
 }
+
+// What calls a `Drive`: the `with`, or one of its own clauses (R-FrameAlloc clause 6).
+pub enum Caller: forget copy {
+    With,
+    Clause,
+}
+
+impl Eq for Caller = DeriveEq;
+impl Hash for Caller = DeriveHash;
 
 pub enum What: forget copy {
     Fn(FnId),
@@ -61,12 +85,20 @@ pub enum What: forget copy {
     // Its `raise` clause `.1`, for a `with` whose value is of type `.2`.
     Raise(HandlerAt, u32, TyId),
     Finally(HandlerAt),
+    // What runs a continuation of its `with` until that ends or a clause answers for it.
+    Drive(HandlerAt, Caller),
     Closure(ClosureAt),
+    // A task of the handler's that runs the closure, and the guards one that never starts runs.
+    Task(ClosureAt, HandlerAt),
+    Start(ClosureAt),
+    // A branch of a `par` whose width is of this type, and what the runtime runs one by.
+    Branch(ClosureAt, TyId),
+    Fork(ClosureAt, TyId),
     // The drop glue of a type.
     Glue(TyId),
-    // What an arena over an allocator of the handler instance takes its chunks from, in the
+    // What an arena over a handler's allocator, or a `const`'s, takes its chunks from, in the
     // runtime's own convention (rt.c, `WeirBacking`).
-    Backing(HandlerAt),
+    Backing(Cap),
     // A `const`'s initialiser, storing its value in the `const`'s global.
     Const(ConstId),
     // What stores constant `.0`, of type `.1` and lent in unit `.2`, in its global.
@@ -76,6 +108,8 @@ pub enum What: forget copy {
     Boxed(u32),
     Dispatch(TyId),
     Release(TyId),
+    // The release of the tracked arena made as `.0` (`native::tracked`).
+    Emptied(u32),
 }
 
 pub struct Inst: forget copy {
@@ -109,6 +143,8 @@ struct Made: forget copy {
     // Whether a capability it answers has a word at run time, its frame's address: it has state,
     // a clause that leaves the `with`, or a capability that has one.
     held: Bool,
+    // What its installation proved of the CPU, and those of its capabilities.
+    features: Features,
 }
 
 pub struct Insts {
@@ -171,7 +207,7 @@ impl Insts {
     pub fn held(&self, c: Cap) -> Bool with Panic {
         match c {
             Cap::Root(_) => false,
-            Cap::Arena => true,
+            Cap::Arena | Cap::Pool(_) => true,
             Cap::Handler(h) => self.made[usize::from(h.0)].held,
         }
     }
@@ -185,9 +221,10 @@ impl Insts {
         let at = self.handlers.id(h);
         if usize::from(at) < self.made.len() { return HandlerAt(at) };
         let depth = self.cap_depth(h.caps) + 1;
-        if DEPTH < depth { refuse("a recursion that installs a handler around itself", unit) };
         let decl = idx.handler(h.handler);
-        let held = decl.fields.len != 0;
+        let most = if idx.effect(decl.effect.effect).canonical { CANON_DEPTH } else { DEPTH };
+        if most < depth { refuse("a recursion that installs a handler around itself", unit) };
+        let held = decl.fields.len != 0 || decl.drives;
         for c in self.caps.get(h.caps) { if self.held(*c) { held = true } };
         for c in rows(&idx.clauses, decl.clauses) {
             match c.kind {
@@ -195,8 +232,37 @@ impl Insts {
                 Tail | Terminal | Linear | Once => (),
             }
         }
-        self.made.push(Made { depth, held });
+        let own = if let Some(f) = decl.proves { f.set() } else { NONE };
+        let features = own.with(self.proved(h.caps));
+        self.made.push(Made { depth, held, features });
         HandlerAt(at)
+    }
+
+    // The CPU features the capabilities `l` prove.
+    fn proved(&self, l: List<Cap>) -> Features with Panic {
+        let fs = NONE;
+        for c in self.caps.get(l) {
+            if let Cap::Handler(h) = *c { fs = fs.with(self.proved_by(h)) }
+        };
+        fs
+    }
+
+    pub fn proved_by(&self, h: HandlerAt) -> Features with Panic {
+        self.made[usize::from(h.0)].features
+    }
+
+    // The CPU features instance `i` is compiled with: those of every capability it is given.
+    pub fn features(&self, i: Inst) -> Features with Panic {
+        let own = match i.what {
+            What::Clause(h, _) | Raise(h, _, _) | Finally(h) | Drive(h, _) => self.proved_by(h),
+            What::Closure(c) | Task(c, _) | Start(c) | Branch(c, _) | Fork(c, _) => {
+                let c = self.closure_of(c);
+                let around = if let Some(h) = c.frame { self.proved_by(h) } else { NONE };
+                around.with(self.proved(c.given))
+            },
+            _ => NONE,
+        };
+        own.with(self.proved(i.caps))
     }
 
     pub fn handler_of(&self, h: HandlerAt) -> HandlerInst with Panic {
@@ -228,6 +294,17 @@ impl Insts {
 
     pub fn closure_of(&self, c: ClosureAt) -> ClosureInst with Panic {
         self.closures.row(c.0)
+    }
+
+    // How many instances of the literal `l` the closure `c` is or captures, one in another.
+    pub fn nested(&self, c: ClosureAt, l: u32) -> usize with Panic {
+        let i = self.closure_of(c);
+        let n = 0usize;
+        for f in self.fns.get(i.fns) {
+            let k = self.nested(*f, l);
+            if n < k { n = k }
+        };
+        if i.closure == l && !i.any { n + 1 } else { n }
     }
 
     // The function of instance `i`, queued to be lowered the first time it is asked for.

@@ -103,6 +103,10 @@ pub struct Parser {
     // `expr_list`). A nested list is taken off before its element is pushed.
     pub stmts: Buf<Stmt>,
     pub exprs: Buf<Expr>,
+    // Where each line of the source starts, for a tree with its lines; none for one without.
+    pub starts: Buf<usize>,
+    // The line of the innermost expression being parsed.
+    pub around: u32,
 }
 
 // The names `toks` declares `const` where an item starts: at the first token, and outside every
@@ -204,7 +208,37 @@ impl Parser {
             effects: Buf::new(),
             stmts: Buf::new(),
             exprs: Buf::new(),
+            starts: Buf::new(),
+            around: 0,
         }
+    }
+
+    // `new`, whose tree says where each of its declarations and expressions starts.
+    pub fn with_lines(src: &[u8], toks: &[Token]) -> Parser with Alloc, Panic {
+        let p = Parser::new(src, toks);
+        p.starts.push(0);
+        for &b in src, i in 1usize.. { if b == b'\n' { p.starts.push(i) } };
+        p
+    }
+
+    // The line of the current token, the first 1; 0 in a tree without lines.
+    pub fn line(&self) -> u32 with Panic {
+        if self.starts.is_empty() { return 0 };
+        self.line_of(self.lo())
+    }
+
+    fn line_of(&self, at: usize) -> u32 with Panic {
+        let n = match self.starts.binary_search(&at) {
+            Ok(i) => i + 1,
+            Err(i) => i,
+        };
+        u32::try_from(n).expect("a source has fewer than 2^32 lines")
+    }
+
+    // The line of the last consumed token.
+    pub fn last_line(&self) -> u32 with Panic {
+        if self.starts.is_empty() || self.pos == 0 { return 0 };
+        self.line_of(self.toks[self.pos - 1].lo)
     }
 
     // The current token.

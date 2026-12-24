@@ -930,8 +930,36 @@ def dropOwner (line : Nat) (name : String) (o : Nat) : M Unit := do
   if unreleasedOwner (← get) o then viol .explicitDrop s!"region `{name}` is not released"
   releaseOwner line o
 
-/-- A value dropped at a frame exit or unwind (interp.rs `dropped`). -/
-def dropped (name : String) : Value → M Unit
+mutual
+/-- Whether a field or payload of `v`, at any depth, is a box, which an owner it holds is. -/
+def holdsBox : Value → Bool
+  | .fobj _ fs => holdsBoxPs fs
+  | .enum _ _ ps => holdsBoxPs ps
+  | _ => false
+def holdsBoxPs : List (Option Value) → Bool
+  | [] => false
+  | some (.box _) :: _ => true
+  | some v :: ps => holdsBox v || holdsBoxPs ps
+  | none :: ps => holdsBoxPs ps
+end
+
+mutual
+/-- The arena owners a struct or enum holds are released where it is dropped, in declaration
+order (interp/drop.rs `drop_inline`, R-Owner clause 13). -/
+def releaseHeld (line : Nat) (name : String) : Value → M Unit
+  | .fobj _ fs => releaseHeldPs line name fs
+  | .enum _ _ ps => releaseHeldPs line name ps
+  | .box o => do if isOwner (← get) o then dropOwner line name o
+  | _ => pure ()
+def releaseHeldPs (line : Nat) (name : String) : List (Option Value) → M Unit
+  | [] => pure ()
+  | none :: ps => releaseHeldPs line name ps
+  | some v :: ps => do releaseHeld line name v; releaseHeldPs line name ps
+end
+
+/-- What a value dropped at a frame exit or unwind owes itself (interp.rs `dropped`); the owners
+its fields hold are `droppedAt`'s. -/
+def droppedOwn (name : String) : Value → M Unit
   | .obj o => do
     let s ← get
     let ob ← objAt o
@@ -983,12 +1011,17 @@ def dropped (name : String) : Value → M Unit
 def droppedAt (line : State → Nat) (name : String) : Value → M Unit
   | .box o => do
     let s ← get
-    if isOwner s o then dropOwner (line s) name o else dropped name (.box o)
-  | v => dropped name v
+    if isOwner s o then dropOwner (line s) name o else droppedOwn name (.box o)
+  | v => do
+    droppedOwn name v
+    if holdsBox v then releaseHeld (line (← get)) name v
 
-theorem droppedAt_eq {line : State → Nat} {name : String} {v : Value} (h : ∀ o, v ≠ .box o) :
-    droppedAt line name v = dropped name v := by
-  cases v <;> first | rfl | exact absurd rfl (h _)
+/-- A value dropped at a frame exit or unwind (interp.rs `dropped`), at the line evaluated last. -/
+def dropped (name : String) (v : Value) : M Unit := droppedAt (·.line) name v
+
+theorem droppedAt_eq {line : State → Nat} {name : String} {v : Value} (h : ∀ o, v ≠ .box o)
+    (hb : holdsBox v = false) : droppedAt line name v = droppedOwn name v := by
+  cases v <;> first | exact absurd rfl (h _) | simp [droppedAt, hb]
 
 def dropAll (name : String) (vs : List Value) : M Unit := do
   for v in vs do dropped name v
@@ -1884,15 +1917,15 @@ def bindParams (env : Env) (ps : List Param) (vs : List Value) : M (Env × List 
 /-- An owner bound to a parameter cell is released where its unit ends, recorded at the unit's
 `line` (§2.4, S6 R6c), as `noteOwnerDecl` records a `let`'s. -/
 def noteParamOwners (line : Nat) : List Nat → List Value → M Unit
-  | c :: cs, .box o :: vs => do
-    if isOwner (← get) o then
+  | c :: cs, v :: vs => do
+    if v matches .box _ || holdsBox v then
       modify fun s => { s with ownerDecls := s.ownerDecls ++ [(c, line)] }
     noteParamOwners line cs vs
-  | _ :: cs, _ :: vs => noteParamOwners line cs vs
   | _, _ => pure ()
 
 theorem noteParamOwners_eq {line : Nat} {cs : List Nat} {vs : List Value}
-    (h : ∀ v ∈ vs, ∀ o, v ≠ .box o) : noteParamOwners line cs vs = pure () := by
+    (h : ∀ v ∈ vs, ∀ o, v ≠ .box o) (hb : ∀ v ∈ vs, holdsBox v = false) :
+    noteParamOwners line cs vs = pure () := by
   induction vs generalizing cs with
   | nil => cases cs <;> simp [noteParamOwners]
   | cons v vs ih =>
@@ -1900,8 +1933,9 @@ theorem noteParamOwners_eq {line : Nat} {cs : List Nat} {vs : List Value}
     | nil => simp [noteParamOwners]
     | cons c cs =>
       have hv : ∀ o, v ≠ .box o := h v (by simp)
-      have ih' := ih (cs := cs) (fun w hw => h w (by simp [hw]))
-      cases v <;> first | exact absurd rfl (hv _) | simp [noteParamOwners, ih']
+      have ih' := ih (cs := cs) (fun w hw => h w (by simp [hw])) (fun w hw => hb w (by simp [hw]))
+      have hb' := hb v (by simp)
+      cases v <;> first | exact absurd rfl (hv _) | simp [noteParamOwners, ih', hb']
 
 def handlerEnv (i : Nat) : M Env := do
   match (← instAt i).kind with
@@ -2835,17 +2869,15 @@ def stmtLine (p : Program) (b : Expr) : Option Nat :=
     | _ => none
 
 /-- A `let` binding an owner records its line, where the local's scope end releases it (§2.4). -/
-def noteOwnerDecl (c : Nat) (x : String) (body : Expr) : Value → M Unit
-  | .box o => do
-    let s ← get
-    if isOwner s o then
-      let line := (letLine s.prog x body).getD s.line
-      modify fun s => { s with ownerDecls := s.ownerDecls ++ [(c, line)] }
-  | _ => pure ()
+def noteOwnerDecl (c : Nat) (x : String) (body : Expr) (v : Value) : M Unit :=
+  if v matches .box _ || holdsBox v then
+    modify fun s =>
+      { s with ownerDecls := s.ownerDecls ++ [(c, (letLine s.prog x body).getD s.line)] }
+  else pure ()
 
 theorem noteOwnerDecl_eq {c : Nat} {x : String} {body : Expr} {v : Value}
-    (h : ∀ o, v ≠ .box o) : noteOwnerDecl c x body v = pure () := by
-  cases v <;> first | rfl | exact absurd rfl (h _)
+    (h : ∀ o, v ≠ .box o) (hb : holdsBox v = false) : noteOwnerDecl c x body v = pure () := by
+  cases v <;> first | exact absurd rfl (h _) | simp [noteOwnerDecl, hb]
 
 /-- A value returns to frame `f`. -/
 def retFrame (f : Frame) (v : Value) : M Mode :=

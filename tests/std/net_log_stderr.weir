@@ -1,0 +1,38 @@
+// `ToStderr` around `std::net`'s executors: a server's task logs before and after it waits on its
+// socket, which may move it to another thread. The client speaks only once it is connected and
+// ends the server's wait, so the lines have one order.
+use std::log::{Info, Log, ToStderr, info};
+use std::net::{Addr, Blocking, Evented, Listener, Net, Socket};
+
+const PORT: u16 = 18377;
+
+// One connection, logged around each wait.
+fn serve(l: Listener) with Log, Net {
+    let Ok(s) = l.accept() else { return };
+    let b = [0u8; 16];
+    info(f"accepted");
+    let n = s.recv(&mut b).unwrap_or(0);
+    info(f"received {n} bytes");
+    let _ = s.send_all(b"ok");
+}
+
+fn client(port: u16) with Net {
+    let Ok(s) = Socket::connect(Addr::loopback(port)) else { return };
+    let b = [0u8; 2];
+    if s.send_all(b"hello").is_err() || s.recv_exact(&mut b).is_err() { event("no answer") }
+}
+
+fn start(port: u16) with Log, Net {
+    let Ok(l) = Listener::bind(Addr::loopback(port), 4) else { return };
+    spawn(move(l) || serve(l));
+    spawn(|| client(port))
+}
+
+fn main() with Alloc, Reactor, Stderr, Sys, Threads {
+    with ToStderr(Info);
+    with Evented(slots(), 2, atomic(false)) { start(PORT) };
+    with Blocking(slots(), atomic(false)) { start(PORT) }
+}
+
+//> outcome: value ()
+//> trace: stderr:INFO accepted, stderr:INFO received 5 bytes, stderr:INFO accepted, stderr:INFO received 5 bytes

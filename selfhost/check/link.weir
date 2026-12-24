@@ -1,0 +1,128 @@
+// The externs that name a C symbol: their form, their row, and what C may take and return
+// (docs/core.md W-Link).
+use ast;
+use ast::{Abi, ExternDecl, Program};
+use check::cx::{Cx};
+use check::decl::{Item};
+use check::report::{Report, Rule};
+use check::types::{Region, Ty, TyId};
+use elab::name;
+use table::{rows};
+
+// Judges the linked externs of `p`.
+pub fn links(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
+    for i in &p.items {
+        let ast::Item::Extern(d) = i else { continue };
+        let Some(s) = &d.link else { continue };
+        unit(d.name.as_bytes());
+        cx.at = d.line;
+        if !(d.abi is Abi::C) {
+            cx.wrong(Rule::Link);
+        };
+        // A pure one's block is its model, one with authority has its effect's (clause 2).
+        let modelled = match (&d.row, &d.body) {
+            (None, _) => false,
+            (Some(r), b) => r.is_empty() == b.is_some(),
+        };
+        if !modelled {
+            cx.wrong(Rule::Link);
+        };
+        if !is_symbol(s) || 1 < links_of(p, s) {
+            cx.wrong(Rule::Link);
+        };
+        signature(cx, d)
+    }
+}
+
+fn signature(cx: &mut Cx, d: &ExternDecl) with Alloc, Panic, Report {
+    let n = cx.names.of(d.name.as_bytes());
+    let Some(Item::Fn(f)) = cx.item(n) else { return };
+    let f = cx.prog.fun(f);
+    for i in 0..f.params.count() {
+        let p = rows(&cx.prog.params, f.params)[i];
+        cx.at = p.line;
+        if !passes(cx, p.ty) {
+            cx.wrong(Rule::Link);
+        }
+    };
+    cx.at = d.ret_line;
+    if !returns(cx, f.ret) {
+        cx.wrong(Rule::Link);
+    }
+}
+
+// How many externs of `p` link `s`: the module declares a symbol once.
+fn links_of(p: &Program, s: &[u8]) -> usize with Panic {
+    let n = 0;
+    for i in &p.items {
+        let ast::Item::Extern(d) = i else { continue };
+        if let Some(t) = &d.link { if t.as_slice() == s { n += 1 } }
+    };
+    n
+}
+
+// A C identifier that neither the program's entry nor its runtime has (clause 3).
+fn is_symbol(s: &[u8]) -> Bool {
+    for &b in s, i in 0.. {
+        let letter = b in b'a'..=b'z' || b in b'A'..=b'Z' || b == b'_';
+        if !letter && !(b in b'0'..=b'9' && i != 0) { return false }
+    };
+    !(s.is_empty() || s == b"main" || s.starts_with(b"weir_"))
+}
+
+fn is_number(t: Ty) -> Bool {
+    t is Ty::Int | Ty::Fixed(_) | Ty::Float(_)
+}
+
+// Whether C lays `t` out as Weir does.
+fn is_storage(cx: &Cx, t: TyId) -> Bool with Panic {
+    match cx.ty(t) {
+        Ty::Array(_, u) => is_number(cx.ty(u)),
+        Ty::Ptr(_, u) => is_storage(cx, u),
+        t => is_number(t),
+    }
+}
+
+// Whether a parameter of type `t` is C's too (clause 4).
+fn passes(cx: &Cx, t: TyId) -> Bool with Panic {
+    if cx.types.has_error(t) { return true };
+    match cx.ty(t) {
+        Ty::Bool | Ty::Str => true,
+        Ty::Borrow(_, u) => match cx.ty(u) {
+            Ty::Slice(e) => is_number(cx.ty(e)),
+            _ => is_storage(cx, u),
+        },
+        Ty::Ptr(_, u) => is_storage(cx, u),
+        Ty::Named(_, _, _) => match nullable(cx, t) {
+            Some(u) => match cx.ty(u) {
+                Ty::Borrow(_, v) | Ty::Ptr(_, v) => is_storage(cx, v),
+                _ => false,
+            },
+            None => false,
+        },
+        t => is_number(t),
+    }
+}
+
+// Whether C may return a `t` (clause 5): a pointer of its is into memory of no Weir region.
+fn returns(cx: &Cx, t: TyId) -> Bool with Panic {
+    if cx.types.has_error(t) { return true };
+    match cx.ty(t) {
+        Ty::Bool | Ty::Unit => true,
+        Ty::Ptr(Region::Foreign, u) => is_storage(cx, u),
+        Ty::Named(_, _, _) => match nullable(cx, t) {
+            Some(u) => match cx.ty(u) {
+                Ty::Ptr(Region::Foreign, v) => is_storage(cx, v),
+                _ => false,
+            },
+            None => false,
+        },
+        t => is_number(t),
+    }
+}
+
+// `T` of an `Option<T>`, null for `None`.
+fn nullable(cx: &Cx, t: TyId) -> Option<TyId> with Panic {
+    let Ty::Named(d, _, args) = cx.ty(t) else { return None };
+    if cx.prog.data(d).name == name::OPTION { Some(cx.types.tys(args)[0]) } else { None }
+}

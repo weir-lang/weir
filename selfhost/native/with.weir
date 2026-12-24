@@ -19,6 +19,11 @@ use native::layout::{Part as Placed, up};
 use native::insts::{Inst, What, Cap, HandlerAt, HandlerInst, ClosureAt, NO_CAPS, NO_FNS};
 use native::expr::{Out, To, Join, DEAD, expr, block, join, arm, joined};
 use native::call::{capability, invoke};
+use native::root::{detected};
+use native::suspend::{answer_of, driven};
+use native::pool::{branded, take_cells};
+use native::value::{store};
+use native::slots::{watched};
 use native::mir::{Mir, Build, Code, Val, Rep, Test, Case, Inst as Do, Label, load, past, test};
 use refuse::{Refuse};
 
@@ -33,6 +38,8 @@ pub struct Frame: forget copy {
     pub caps: usize,
     // Where a `raise` op's arguments start.
     pub raised: u64,
+    // The task a thread runs, where the handler's clauses ask (`native::slots`).
+    pub running: Option<u64>,
 }
 
 const NUMBER: u64 = 8;
@@ -58,6 +65,12 @@ pub fn frame(cx: &mut Cx, idx: &Index, h: HandlerAt) -> Frame with Alloc, Panic,
         cx.offsets.push(at);
         if cx.insts.held(cx.insts.caps_of(i.caps)[k]) { at += 8 }
     };
+    let running = if watched(idx, decl) {
+        at += 8;
+        Some(at - 8)
+    } else {
+        None
+    };
     // The arguments of any `raise` op start at the most aligned of them all.
     let (most, size) = (1u64, 0u64);
     for c in rows(&idx.clauses, decl.clauses), n in 0u32.. {
@@ -69,7 +82,7 @@ pub fn frame(cx: &mut Cx, idx: &Index, h: HandlerAt) -> Frame with Alloc, Panic,
     };
     align = if align < most { most } else { align };
     let start = up(at, most);
-    let f = Frame { size: start + size, align, fields, caps, raised: start };
+    let f = Frame { size: start + size, align, fields, caps, raised: start, running };
     cx.frames.insert(h, f);
     f
 }
@@ -81,8 +94,13 @@ fn is_raise(k: Kind) -> Bool {
     }
 }
 
+// Whether a clause of kind `k` suspends the code that performs its op.
+pub fn suspends(k: Kind) -> Bool {
+    k is Kind::Linear | Kind::Once
+}
+
 // Whether a clause of `decl` ends its `with`: a `raise`, or a `fallible` one, which may `abort`.
-fn leaves(idx: &Index, decl: Handler) -> Bool with Panic {
+pub fn leaves(idx: &Index, decl: Handler) -> Bool with Panic {
     for c in rows(&idx.clauses, decl.clauses) {
         match c.kind {
             Kind::Raise | Fallible => return true,
@@ -98,10 +116,20 @@ fn raised(cx: &mut Cx, idx: &Index, h: HandlerAt, n: u32) -> (Buf<Placed>, u64, 
     Panic,
     Refuse,
 {
+    laid_from(cx, idx, h, n, 0, 1)
+}
+
+// Where op `n`'s arguments lie past the first `at` bytes of a block aligned to `align`, and the
+// block's extent and alignment.
+pub fn laid_from(cx: &mut Cx, idx: &Index, h: HandlerAt, n: u32, at: u64, align: u64) -> (
+    Buf<Placed>,
+    u64,
+    u64,
+) with Alloc, Panic, Refuse {
     let i = cx.insts.handler_of(h);
     let c = clause_of(idx, h, cx, n);
     let out: Buf<Placed> = Buf::new();
-    let (at, align) = (0u64, 1u64);
+    let (at, align) = (at, align);
     for t in rows(&idx.tys, c.params) {
         let ty = cx.types.subst(*t, i.env);
         let l = cx.layout(idx, ty);
@@ -113,7 +141,7 @@ fn raised(cx: &mut Cx, idx: &Index, h: HandlerAt, n: u32) -> (Buf<Placed>, u64, 
     (out, at, align)
 }
 
-fn clause_of(idx: &Index, h: HandlerAt, cx: &Cx, n: u32) -> Clause with Panic {
+pub fn clause_of(idx: &Index, h: HandlerAt, cx: &Cx, n: u32) -> Clause with Panic {
     let decl = idx.handler(cx.insts.handler_of(h).handler);
     rows(&idx.clauses, decl.clauses)[usize::from(n)]
 }
@@ -139,9 +167,10 @@ pub fn answered(cx: &mut Cx, idx: &Index, h: HandlerAt, word: Val) -> Bound with
 pub fn answer(cx: &mut Cx, idx: &Index, c: Cap, word: Val) -> Bound with Alloc, Panic {
     match c {
         Cap::Root(r) => {
-            let region = match r {
-                Root::Alloc | Root::Free => Region::Heap,
-                _ => Region::Elsewhere,
+            let (r, region) = match r {
+                Root::Alloc | Root::Free => (r, Region::Heap),
+                Root::Comptime => (Root::Alloc, Region::Heap),
+                _ => (r, Region::Elsewhere),
             };
             Bound { cap: c, word, effect: of_root(idx, r), region }
         },
@@ -152,6 +181,12 @@ pub fn answer(cx: &mut Cx, idx: &Index, c: Cap, word: Val) -> Bound with Alloc, 
             region: Region::Arena,
         },
         Cap::Handler(h) => answered(cx, idx, h, word),
+        Cap::Pool(n) => Bound {
+            cap: c,
+            word,
+            effect: of_root(idx, Root::Alloc),
+            region: Region::Pool(n),
+        },
     }
 }
 
@@ -173,12 +208,17 @@ fn lay(cx: &mut Cx, idx: &Index, h: HandlerAt, words: &[Val]) -> Val with
     if !cx.insts.held(Cap::Handler(h)) { return Val::Null };
     let f = frame(cx, idx, h);
     let at = Val::Slot(slot(f.size, f.align));
-    let caps = cx.insts.handler_of(h).caps;
+    let i = cx.insts.handler_of(h);
     for k in 0..words.len() {
-        if !cx.insts.held(cx.insts.caps_of(caps)[k]) { continue };
+        if !cx.insts.held(cx.insts.caps_of(i.caps)[k]) { continue };
         let p = past(at, cx.offsets[f.caps + k]);
         put(Do::Store(Rep::Ptr, words[k], p, 8))
-    }
+    };
+    if let Some(c) = idx.handler(i.handler).serves {
+        let k = usize::from(c.0);
+        let under = answer(cx, idx, cx.insts.caps_of(i.caps)[k], words[k]);
+        if let Some(a) = cx.arena_of(under) { cx.here.over.push((at, a)) }
+    };
     at
 }
 
@@ -213,7 +253,8 @@ pub fn canonical(cx: &mut Cx, idx: &Index, at: EffectAt, given: &[Bound]) -> Bou
     let env = cx.types.env(e);
     let caps = cx.insts.cap_list(&caps[..]);
     let unit = cx.here.unit;
-    let h = cx.insts.handler(idx, HandlerInst { handler: r.handler, env, caps }, idx.text(unit));
+    let i = HandlerInst { handler: r.handler, env, caps, site: 0 };
+    let h = cx.insts.handler(idx, i, idx.text(unit));
     let word = lay(cx, idx, h, &words[..]);
     answered(cx, idx, h, word)
 }
@@ -284,6 +325,14 @@ fn install(
     given: &[Bound],
 ) -> Option<Bound> with Alloc, Panic, Code, Refuse {
     let decl = idx.handler(h);
+    if let Some(f) = decl.proves {
+        let (has, lacks) = (label(), label());
+        put(Do::Branch(detected(f), has, lacks));
+        put(Do::Label(lacks));
+        runtime(Rt::Halt, &[Val::Text(text(f.lacked().as_bytes()))], None);
+        put(Do::Unreachable);
+        put(Do::Label(has))
+    };
     let b = Binds::new(usize::from(decl.generics.types), usize::from(decl.generics.regions));
     if let Some(ts) = ts {
         for i in 0..cx.types.tys(ts).len() {
@@ -312,34 +361,31 @@ fn install(
             cx.handed(idx, outside);
             return None
         };
-        cx.hold(idx, o.ty, o.val);
+        let o = branded(cx, idx, o);
+        cx.wait(idx, outside, o.ty, o.val);
         b.ty(&cx.types, f.ty, o.ty);
         args.push(o)
     };
     let env = bound(&mut cx.types, &b, ambient);
-    if carries(idx, decl.effect.effect) {
-        if let Some(c) = decl.serves {
-            // Nothing is freed in an arena, and this handler's `free` would have to run.
-            if given[usize::from(c.0)].region == Region::Arena {
-                cx.refuse(idx, "an allocator over an arena:", decl.name)
-            }
-        }
-    };
     cx.handed(idx, outside);
     let caps = cx.insts.cap_list(&caps[..]);
     let unit = cx.here.unit;
-    let at = cx.insts.handler(idx, HandlerInst { handler: h, env, caps }, idx.text(unit));
+    // The continuations of two `with`s have two functions to run them.
+    let site = if decl.drives {
+        cx.sites += 1;
+        cx.sites
+    } else {
+        0
+    };
+    let at = cx.insts.handler(idx, HandlerInst { handler: h, env, caps, site }, idx.text(unit));
     let word = lay(cx, idx, at, &words[..]);
     if !args.is_empty() {
         let fr = frame(cx, idx, at);
         for i in 0..args.len() {
-            let l = cx.layout(idx, args[i].ty);
             let p = past(word, cx.offsets[fr.fields + i]);
-            match l.rep {
-                Rep::Memory => put(Do::Copy(p, args[i].val, Val::Bits(l.size))),
-                r => put(Do::Store(r, args[i].val, p, l.align)),
-            }
-        }
+            store(cx, idx, args[i].ty, args[i].val, p)
+        };
+        if let Some(n) = fr.running { put(Do::Store(Rep::Ptr, Val::Null, past(word, n), 8)) }
     };
     Some(answered(cx, idx, at, word))
 }
@@ -353,6 +399,7 @@ fn handled(cx: &mut Cx, idx: &Index, w: With, b: Bound, want: Option<TyId>, to: 
 {
     let Cap::Handler(h) = b.cap else { Panic.panic("a `with` of no handler") };
     let decl = idx.handler(cx.insts.handler_of(h).handler);
+    if decl.drives { return driven(cx, idx, w, h, b, want, to) };
     let ends = leaves(idx, decl);
     let j = join(to);
     if ends { put(Do::Store(Rep::Ptr, j.at, b.word, 8)) };
@@ -378,11 +425,12 @@ fn handled(cx: &mut Cx, idx: &Index, w: With, b: Bound, want: Option<TyId>, to: 
             let is_mine = test(Test::Eq, Rep::Ptr, u, b.word);
             put(Do::Branch(is_mine, mine, other));
             put(Do::Label(mine));
-            if let Some(t) = want { j = arm(cx, idx, j, Out { ty: t, val: Val::Undef }) };
+            let says = if j.ty == NEVER { want ?? ended_by(cx, idx, h, true) } else { NEVER };
+            j = arm(cx, idx, j, Out { ty: says, val: Val::Undef });
             if j.ty == NEVER {
                 j = typing(cx, idx, h, decl, b.word, j, ended)
             } else {
-                caught(cx, idx, h, decl, b.word, j.ty, j.at, ended)
+                caught(cx, idx, h, decl, b.word, j.ty, j.at, ended, ended)
             };
             put(Do::Label(other))
         };
@@ -400,9 +448,10 @@ fn handled(cx: &mut Cx, idx: &Index, w: With, b: Bound, want: Option<TyId>, to: 
     joined(cx, idx, j)
 }
 
-// An unwind reached its own `with`: an `abort` left its value; a `raise` op's clause runs now, on
-// the arguments its perform left in the frame, and its value is the `with`'s.
-fn caught(
+// An unwind reached its own `with`: an `abort` left its value, and goes on at `aborted`; a `raise`
+// op's clause runs now, on the arguments its perform left in the frame, and its value is the
+// `with`'s.
+pub fn caught(
     cx: &mut Cx,
     idx: &Index,
     h: HandlerAt,
@@ -410,15 +459,16 @@ fn caught(
     word: Val,
     ty: TyId,
     at: Val,
+    aborted: Label,
     ended: Label,
 ) with Alloc, Panic, Code, Refuse {
     let cases = raises(idx, decl);
     if cases.is_empty() {
-        put(Do::Jump(ended));
+        put(Do::Jump(aborted));
         return
     };
     let number = load(Rep::I64, past(word, NUMBER), 8);
-    switch(Rep::I64, number, &cases[..], ended);
+    switch(Rep::I64, number, &cases[..], aborted);
     let f = frame(cx, idx, h);
     for c in &cases {
         put(Do::Label(c.to));
@@ -455,8 +505,68 @@ fn raises(idx: &Index, decl: Handler) -> Buf<Case> with Alloc, Panic, Code {
     cases
 }
 
-// `caught` where neither the body nor the use of the `with` says its type: the `raise` clauses do,
-// and are lowered here, since a function would need the type first.
+// The type of the value a clause of `h` that leaves the `with` gives it, where neither the body nor
+// the use of the `with` says it: a `fallible` one's `abort`, and, but where `aborts`, a `raise`
+// one's own and that of one that suspends (R-Clause clause 7). It is lowered to be read and taken
+// back. `NEVER` where none does.
+pub fn ended_by(cx: &mut Cx, idx: &Index, h: HandlerAt, aborts: Bool) -> TyId with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let i = cx.insts.handler_of(h);
+    let decl = idx.handler(i.handler);
+    for c in rows(&idx.clauses, decl.clauses), op in rows(
+        &idx.op_decls,
+        idx.effect(decl.effect.effect).ops,
+    ) {
+        let own = is_raise(c.kind) || suspends(c.kind);
+        if !(c.kind is Fallible) && (aborts || !own) { continue };
+        let known = cx.aborted.len();
+        let t = trial();
+        let word = Val::Slot(slot(8, 8));
+        let around = replace(&mut cx.here, Here::new());
+        let b = answered(cx, idx, h, word);
+        let env = op_env(cx, b);
+        let answer = cx.types.subst(op.ret, env);
+        let ret = if own { NEVER } else { answer };
+        cx.enter(decl.name, i.env, c.body, ret);
+        cx.here.out = cx.room(idx, ret);
+        cx.here.clause = Some(c.kind);
+        enter(cx, idx, h, word);
+        for p in rows(&idx.tys, c.params), n in 0u32.. {
+            let ty = cx.types.subst(*p, i.env);
+            if is_callback(cx, ty) {
+                cx.refuse(
+                    idx,
+                    "a `with` whose value only a clause given a callback types,",
+                    decl.name,
+                )
+            };
+            let at = cx.room(idx, ty);
+            cx.bind(VarId(n), Local { ty, at, closure: None })
+        };
+        if suspends(c.kind) {
+            let ty = cx.types.of(Ty::Cont(answer));
+            cx.bind(VarId(c.params.len), Local { ty, at: Val::Slot(slot(8, 8)), closure: None });
+            cx.here.next = Some(Val::Slot(slot(16, 8)))
+        };
+        let o = block(cx, idx, c.body.block, None, To::Value);
+        cx.here = around;
+        undo(t);
+        let said = if own { o.ty } else { NEVER };
+        while known < cx.aborted.len() {
+            let (g, t) = cx.aborted.pop().expect("an `abort` was met");
+            if g == h && t != NEVER { said = t }
+        }
+        if said != NEVER { return said }
+    };
+    NEVER
+}
+
+// `caught` where neither the body nor the use of the `with` says its type, nor an `abort`: the
+// `raise` clauses do, and are lowered here, since a function would need the type first.
 fn typing(
     cx: &mut Cx,
     idx: &Index,
@@ -466,11 +576,6 @@ fn typing(
     j: Join,
     ended: Label,
 ) -> Join with Alloc, Panic, Code, Refuse {
-    for c in rows(&idx.clauses, decl.clauses) {
-        if let Fallible = c.kind {
-            cx.refuse(idx, "a `with` whose value only an `abort` types,", decl.name)
-        }
-    };
     let cases = raises(idx, decl);
     let number = load(Rep::I64, past(word, NUMBER), 8);
     let none = label();
@@ -518,12 +623,7 @@ pub fn raise_to(cx: &mut Cx, idx: &Index, h: HandlerAt, word: Val, n: u32, args:
     let (parts, _, _) = raised(cx, idx, h, n);
     for i in 0..parts.len() {
         let p = parts[i];
-        let l = cx.layout(idx, p.ty);
-        let q = past(word, f.raised + p.at);
-        match l.rep {
-            Rep::Memory => put(Do::Copy(q, args[i], Val::Bits(l.size))),
-            r => put(Do::Store(r, args[i], q, l.align)),
-        }
+        store(cx, idx, p.ty, args[i], past(word, f.raised + p.at))
     };
     put(Do::Store(Rep::I64, Val::Bits(u64::from(n) + 1), past(word, NUMBER), 8));
     cx.unwind(word)
@@ -540,6 +640,8 @@ pub fn abort_to(cx: &mut Cx, idx: &Index, v: native::index::ExprId) -> Out with
     let at = load(Rep::Ptr, word, 8);
     let o = expr(cx, idx, v, None, To::At(at));
     if o.ty == NEVER { return DEAD };
+    // Whether the body's or this one is what the `with`'s use calls is known only as it runs.
+    if is_callback(cx, o.ty) { cx.refuse(idx, "an `abort` of a closure, in", cx.here.unit) };
     cx.aborted.push((h, o.ty));
     put(Do::Store(Rep::I64, Val::Bits(0), past(word, NUMBER), 8));
     cx.unwind(word);
@@ -567,7 +669,8 @@ pub fn run_finally(cx: &mut Cx, idx: &Index, h: HandlerAt, at: Val) with
     let decl = idx.handler(inst.handler);
     // The state goes with the `with`, an unwind out of `finally` included.
     let outside = cx.here.scopes.len();
-    for i in 0..usize::from(decl.fields.len) {
+    // The last scope opened ends first, and what a holder holds goes in the order declared.
+    for i in (0..usize::from(decl.fields.len)).iter().rev() {
         let ty = cx.types.subst(rows(&idx.fields, decl.fields)[i].ty, inst.env);
         if !cx.layout(idx, ty).owns { continue };
         let f = frame(cx, idx, h);
@@ -589,7 +692,7 @@ pub fn run_finally(cx: &mut Cx, idx: &Index, h: HandlerAt, at: Val) with
 }
 
 // Enters a clause or `finally` of `h`, whose frame is `word`: its capabilities are the first ones.
-fn enter(cx: &mut Cx, idx: &Index, h: HandlerAt, word: Val) with Alloc, Panic, Code, Refuse {
+pub fn enter(cx: &mut Cx, idx: &Index, h: HandlerAt, word: Val) with Alloc, Panic, Code, Refuse {
     let i = cx.insts.handler_of(h);
     let decl = idx.handler(i.handler);
     cx.here.frame = Some((h, word));
@@ -615,7 +718,8 @@ pub fn op_env(cx: &mut Cx, b: Bound) -> EnvId with Alloc, Panic {
 }
 
 // The function of clause `n` of handler `h`, its callbacks the literals `fns`. A `raise` clause's
-// value is the `with`'s, of type `ends`.
+// value is the `with`'s, of type `ends`. One that suspends takes, last, the continuation and where
+// to leave the one it ends by driving, and its value is the `with`'s too.
 pub fn clause(
     cx: &mut Cx,
     idx: &Index,
@@ -638,12 +742,15 @@ pub fn clause(
         },
         Kind::Raise => ends.expect("a `raise` clause runs for a `with`"),
         Terminal => NEVER,
-        Linear | Once => cx.refuse(idx, "a suspending clause of", decl.name),
+        Linear | Once => answer_of(cx, h),
     };
     let tys: Buf<TyId> = Buf::new();
     for t in rows(&idx.tys, c.params) { tys.push(cx.types.subst(*t, i.env)) };
     let own = cx.insts.held(Cap::Handler(h));
     let params = signature(cx, idx, ret, own, NO_CAPS, &tys[..]);
+    let last = u32::try_from(params.len()).expect("few parameters");
+    if suspends(c.kind) { params.extend_from_slice(&[Rep::Ptr, Rep::Ptr]) };
+    take_cells(cx, &mut params);
     let r = result_rep(cx, idx, ret);
     m.start(idx.text(op.name), &params[..], r);
     {
@@ -654,6 +761,17 @@ pub fn clause(
         cx.here.out = if big { Val::Param(0) } else { Val::Undef };
         enter(cx, idx, h, if own { Val::Param(first) } else { Val::Null });
         bind_params(cx, idx, &tys[..], fns, VarId(0), if own { first + 1 } else { first });
+        cx.here.clause = Some(c.kind);
+        if suspends(c.kind) {
+            let at = Val::Slot(slot(8, 8));
+            put(Do::Store(Rep::Ptr, Val::Param(last), at, 8));
+            let b = answered(cx, idx, h, Val::Undef);
+            let env = op_env(cx, b);
+            let t = cx.types.subst(op.ret, env);
+            let ty = cx.types.of(Ty::Cont(t));
+            cx.bind(VarId(c.params.len), Local { ty, at, closure: None });
+            cx.here.next = Some(Val::Param(last + 1))
+        };
         body(cx, idx, c.body.block)
     };
     m.finish()
@@ -672,6 +790,7 @@ pub fn finally(cx: &mut Cx, idx: &Index, h: HandlerAt, m: &mut Mir) with
     let own = cx.insts.held(Cap::Handler(h));
     let none: Buf<TyId> = Buf::new();
     let params = signature(cx, idx, UNIT, own, NO_CAPS, &none[..]);
+    take_cells(cx, &mut params);
     m.start(b"finally", &params[..], None);
     {
         with Build(m);

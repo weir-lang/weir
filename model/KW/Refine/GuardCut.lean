@@ -154,10 +154,32 @@ which the guard, run at its site, cannot see. -/
 def innerPend (c : Check.Ctx) (g : GuardFrame) : List Nat :=
   c.pending.take (c.pending.length - g.pending)
 
+/-- The nodes of the `with`s inside the guarded expression, which an abort leaves before it reaches
+the guard. -/
+def crossedNodes (c : Check.Ctx) (g : GuardFrame) : List Nat :=
+  Check.crossedIds (scopeIds c) c.locals g.level
+
+theorem not_crossed {c : Check.Ctx} {g : GuardFrame} {id : Nat} (h : id ∈ scopeIds c) :
+    id ∉ crossedNodes c g := by
+  simp [crossedNodes, Check.crossedIds, h]
+
+theorem crossed_spec {c : Check.Ctx} {g : GuardFrame} {id : Nat} (h : id ∈ crossedNodes c g) :
+    id < c.locals.size ∧
+      ((c.locals.getD id default).kind = .inst ∨ (c.locals.getD id default).kind = .state) := by
+  simp only [crossedNodes, Check.crossedIds, List.mem_filter, List.mem_range, Bool.and_eq_true] at h
+  refine ⟨h.1, ?_⟩
+  have h2 := h.2.1.1
+  revert h2
+  generalize (c.locals.getD id default).kind = k
+  cases k <;> first
+    | exact fun _ => .inl rfl
+    | exact fun _ => .inr rfl
+    | exact fun h => absurd h (by decide)
+
 /-- The flow an abort from `c` with flow `f` reaches guard `g` with: the guarded expression's block
-locals and pending operands have ended. -/
+locals and pending operands have ended, and the instances of the `with`s in it. -/
 def guardIn (c : Check.Ctx) (g : GuardFrame) (f : Flow) : Flow :=
-  (innerIds c g ++ innerPend c g).foldl (fun st x => st.set x false) (unwBase f)
+  (innerIds c g ++ innerPend c g ++ crossedNodes c g).foldl (fun st x => st.set x false) (unwBase f)
 
 /-- The flow a guard is reached with keeps a dead frame node: it only unowns, origins as they
 are. -/
@@ -390,19 +412,21 @@ theorem qs_unwind_one {blk : Expr → Check.M Check.Info} (fr_blk : ∀ e, Fr (b
             rw [hb1, foldl_unown_get, ite_eq_right hp]; rfl
           simp only [Bool.and_eq_true]; exact ⟨by rw [this]; exact hown, hmd⟩
   subst s0
-  have hgin : r0.1 = guardIn s.ctx g s.flow := hr0
   have hin : ∀ x ∈ innerIds s.ctx g ++ innerPend s.ctx g, s.flow.get x = true →
       Check.mustDestroy s.prog (s.ctx.locals.getD x default).ty = true → x ∈ r0.2 := he0
+  generalize hst0 : Check.endCrossed _ s.ctx.locals g.level r0.1 = st0
+  have hgin : st0 = guardIn s.ctx g s.flow := by
+    rw [← hst0, hr0]; exact (List.foldl_append ..).symm
   qs_bind0
   · fr_tac
   · intro _; fr_tac
   refine qs_mono (gc_forIn_all
       (fun b : Option (Except (Option String) (Flow × List Nat)) × Unit => b.1 = none)
-      (fun id => (r0.1.get id = true ∨ Check.isCopy s.prog (s.ctx.locals.getD id default).ty = true) ∧
-        (∀ o ∈ (r0.1.reach (r0.1.orig id)).filter (· != id), r0.1.get o = true ∨
+      (fun id => (st0.get id = true ∨ Check.isCopy s.prog (s.ctx.locals.getD id default).ty = true) ∧
+        (∀ o ∈ (st0.reach (st0.orig id)).filter (· != id), st0.get o = true ∨
           ((s.ctx.locals.getD o default).kind.isNode = false ∧
             Check.isCopy s.prog (s.ctx.locals.getD o default).ty = true)) ∧
-        ∀ o ∈ r0.1.reach (r0.1.orig id), o ∉ innerIds s.ctx g)
+        ∀ o ∈ st0.reach (st0.orig id), o ∉ innerIds s.ctx g)
       (fun b => ∃ e, b.1 = some (.error e)) (fun _ _ => by no_tac) ?_ rfl)
     fun r1 s1 ⟨hr1, hs1⟩ _ _ => ?_
   · intro id _ b _
@@ -434,7 +458,7 @@ theorem qs_unwind_one {blk : Expr → Check.M Check.Info} (fr_blk : ∀ e, Fr (b
     rename_i hfd
     refine qs_pure (.inl ⟨_, rfl, rfl, ?_, h2 (by revert hld; cases r <;> simp), ?_⟩)
     · revert h1
-      cases r0.1.get id <;> cases Check.isCopy s.prog (s.ctx.locals.getD id default).ty <;> simp
+      cases st0.get id <;> cases Check.isCopy s.prog (s.ctx.locals.getD id default).ty <;> simp
     · intro o ho hi
       obtain ⟨n, hn⟩ := Option.isSome_iff_exists.mp
         ((List.find?_isSome (p := fun x => (innerIds s.ctx g).contains x)).mpr
@@ -526,7 +550,8 @@ theorem foldl_unown_dead (xs : List Nat) (f : Flow) :
   | cons x xs ih => rw [List.foldl_cons, ih]; rfl
 
 theorem guardIn_get (c : Check.Ctx) (g : GuardFrame) (f : Flow) (id : Nat) :
-    (guardIn c g f).get id = if id ∈ innerIds c g ++ innerPend c g then false else f.get id :=
+    (guardIn c g f).get id =
+      if id ∈ innerIds c g ++ innerPend c g ++ crossedNodes c g then false else f.get id :=
   foldl_unown_get _ _ _
 
 theorem guardIn_dead (c : Check.Ctx) (g : GuardFrame) (f : Flow) : (guardIn c g f).dead = false :=
@@ -628,6 +653,9 @@ theorem winv_cutSt {p : Program} {s1 s : St} {g : GuardFrame} (hw1 : WInv p s1) 
     split
     · rename_i hin
       rcases List.mem_append.mp hin with hin | hin
+      rcases List.mem_append.mp hin with hin | hin
+      rotate_left 2
+      · exact absurd hin (not_crossed (pend_scopeIds hid'))
       · exact absurd (innerIds_locIds hin) (hw.pendFresh id hid')
       · obtain ⟨l, hl, hge⟩ := hph id hin
         have hu : u < g.level := (lookup_filter_lt hF').2
@@ -637,8 +665,10 @@ theorem winv_cutSt {p : Program} {s1 s : St} {g : GuardFrame} (hw1 : WInv p s1) 
     · rfl
   · intro g' hg id hid; exact Nat.lt_of_lt_of_le (hw1.guardIds g' hg id hid) hsz
   · exact foldl_unown_size _ _ _ (fun x hx => (List.mem_append.mp hx).elim
-      (fun hx => hw.bindSz x (innerIds_locIds hx))
-      (fun hx => hw.pendSz x (List.mem_of_mem_take hx))) hw.flowSz
+      (fun hx => (List.mem_append.mp hx).elim
+        (fun hx => hw.bindSz x (innerIds_locIds hx))
+        (fun hx => hw.pendSz x (List.mem_of_mem_take hx)))
+      (fun hx => (crossed_spec hx).1)) hw.flowSz
   · intro id hid; rw [hb] at hid; exact Nat.lt_of_lt_of_le (hw1.bindSz id hid) hsz
   · intro id hid; rw [hb] at hid
     rw [hlv id (hw1.bindSz id hid)]; show _ ≤ g.level; rw [h.level]; exact hw1.bindLe id hid
@@ -774,7 +804,8 @@ theorem qs_unwind_ctl {p : Program} {n : Nat} {t : Int} {s : St} (hB : CtlB p n)
       have := lv hlv l hl; omega
     have hin : (cutSt s g (s.ctx.guards.drop (0 + 1)) (guardIn s.ctx g s.flow)).flow.get id = true := by
       show (guardIn s.ctx g s.flow).get id = true
-      rw [guardIn_get, ite_eq_right (by simp [hni, hnp])]; exact hown
+      rw [guardIn_get, ite_eq_right (by simp [hni, hnp, not_crossed (locIds_scopeIds hid)])]
+      exact hown
     rw [hka.2.1 id (lv2 (hw.bindSz id hid) hlv)]
     exact hk2.flow id hsite hun hin
   · intro id hid hlv
@@ -790,7 +821,7 @@ theorem qs_unwind_ctl {p : Program} {n : Nat} {t : Int} {s : St} (hB : CtlB p n)
         have := lv hlv l hl; omega
       rw [hka.2.1 id (lv2 (hw.pendSz id hid) hlv), hc2.pend id hd]
       show (guardIn s.ctx g s.flow).get id = _
-      rw [guardIn_get, ite_eq_right (by simp [hni, hnp])]
+      rw [guardIn_get, ite_eq_right (by simp [hni, hnp, not_crossed (pend_scopeIds hid)])]
 
 /-- `edgeCheck` sets `guardLands` around an abort's `unwind` (decision 3664): a context field no
 invariant reads. -/

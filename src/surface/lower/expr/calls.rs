@@ -1237,6 +1237,12 @@ impl BodyLowerer<'_> {
                 None => Err(Some(self.arity_message(&what, &callable, n))),
             },
         };
+        let chosen = match chosen {
+            Ok(_) if self.lent_shared(callee) => Err(Some(format!(
+                "{what} is reached through a shared borrow, and a call of an `Fn` value takes it `&mut`, so that a closure may write what it captured: take the borrow `&mut` (`&mut self`), or call a copy, `let f = …; f(…)`, where the type is `copy`"
+            ))),
+            chosen => chosen,
+        };
         let (tr, bound) = match chosen {
             Ok(chosen) => chosen,
             Err(msg) => {
@@ -1263,6 +1269,23 @@ impl BodyLowerer<'_> {
         let out = self.lower_trait_call_bound(call, bound.as_deref(), args, span, expected);
         self.made.push(Made::Method { call: span });
         out.expect("a closure trait declares `call`")
+    }
+
+    /// Whether `e` is, or is a place reached through, a shared borrow.
+    fn lent_shared(&mut self, e: &ast::Expr) -> bool {
+        let shared = self.peek(e, |s, t| {
+            matches!(
+                s.infer.shallow_resolve(t),
+                ITy::Borrow(Mutability::Shared, ..)
+            )
+        });
+        shared
+            || match &e.kind {
+                ast::ExprKind::Field(b, _) | ast::ExprKind::Unary(ast::UnOp::Deref, b) => {
+                    self.lent_shared(b)
+                }
+                _ => false,
+            }
     }
 
     /// S-Type's message at a call of `what` with `given` arguments, which no arity of the

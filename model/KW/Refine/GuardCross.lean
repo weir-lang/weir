@@ -424,6 +424,8 @@ theorem qs_edgeCheck_sim {p : Program} {n : Nat} {here : Eff} {site : String} {l
       · exact absurd (hinner id hin (by rw [hfa]; exact hown) (by rw [hla id hid, hpa]; exact emd))
           List.not_mem_nil
     -- kept by the run, then ended at the path's end
+    have hin3 : id ∉ innerIds a.ctx g ++ innerPend a.ctx g ++ crossedNodes a.ctx g := fun h =>
+      (List.mem_append.mp h).elim hin (not_crossed (hsc id hid))
     refine hfin s2 hsc2 id hid hlt ?_
     have hpend : id ∈ s.ctx.pending → s2.flow.get id = true := fun hp => by
       have hp' : id ∈ a.ctx.pending := by rw [hca.pending]; exact hp
@@ -433,7 +435,7 @@ theorem qs_edgeCheck_sim {p : Program} {n : Nat} {here : Eff} {site : String} {l
       · exact absurd (List.mem_append_right _ h1) hin
       · rw [hcut.pend id h1]
         show (guardIn a.ctx g a.flow).get id = true
-        rw [guardIn_get, ite_eq_right hin, hfa]; exact hown
+        rw [guardIn_get, ite_eq_right hin3, hfa]; exact hown
     rcases hprem with hp | hnc | ⟨g', hg', hi'⟩
     · exact hpend hp
     · rcases hid with hl | hp
@@ -445,7 +447,7 @@ theorem qs_edgeCheck_sim {p : Program} {n : Nat} {here : Eff} {site : String} {l
           fun x hx he => hnca ⟨g, hgm, hltg, .inr (.inr ⟨x, hx, he⟩)⟩
         have hin' : (cutSt a g [] (guardIn a.ctx g a.flow)).flow.get id = true := by
           show (guardIn a.ctx g a.flow).get id = true
-          rw [guardIn_get, ite_eq_right hin, hfa]; exact hown
+          rw [guardIn_get, ite_eq_right hin3, hfa]; exact hown
         exact hkeep.flow id hsite hun hin'
       · exact hpend hp
     · rw [← hca.guards, hgs, List.mem_singleton] at hg'

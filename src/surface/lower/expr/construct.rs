@@ -1088,15 +1088,17 @@ impl BodyLowerer<'_> {
             self.instantiate_nominal(&en_name, &ed.tparams, targs, placed_region, span, expected);
         let mut core_args = Vec::new();
         for (i, a) in args.iter().enumerate() {
-            let f_exp = (vdecl.fields.get(i)).map(|(ft, _)| {
-                self.infer
-                    .resolve(&member_ty(ft, &inst.sub, inst.home.as_ref()))
-            });
-            let (ae, at) = self.lower_expr(a, f_exp.as_ref());
-            if let Some(fe) = &f_exp {
-                self.infer.unify(fe, &at);
-            }
-            core_args.push(ae);
+            let Some((declared, _)) = vdecl.fields.get(i) else {
+                core_args.push(self.lower_expr(a, None).0);
+                continue;
+            };
+            let wanted = member_ty(declared, &inst.sub, inst.home.as_ref());
+            let wanted = self.infer.resolve(&wanted);
+            let (value, ty) = self.lower_expr(a, Some(&wanted));
+            // As a named field's (`lower_field_value`).
+            let (value, ty) = self.weaken_arg(&ITy::from_ty(declared), &ed.tparams, value, ty);
+            self.infer.unify(&wanted, &ty);
+            core_args.push(value);
         }
 
         let resolved_ty = self.infer.resolve(&inst.ty);
@@ -1641,8 +1643,14 @@ impl BodyLowerer<'_> {
                 );
                 self.err(SRule::Type, at, msg);
             }
+            let lent = !u.whole
+                && matches!(
+                    self.infer.shallow_resolve(&ty),
+                    ITy::Borrow(Mutability::Mut, ..)
+                );
             let mode = match (u.written, self.copied(&ty)) {
                 (true, _) => Mode::Mut,
+                (false, _) if lent => Mode::Lent,
                 (false, true) => Mode::Copy,
                 (false, false) => Mode::Shared,
             };
@@ -1749,10 +1757,20 @@ impl BodyLowerer<'_> {
             let var = self.mk(ExprKind::Var(c.field.clone()), span, c.ty.clone());
             let value = match c.mode {
                 Mode::Copy => var,
+                Mode::Lent => {
+                    let to = match self.infer.shallow_resolve(&c.ty) {
+                        ITy::Borrow(_, t, _) => (**t).clone(),
+                        t => t.clone(),
+                    };
+                    let bty = ITy::Borrow(Mutability::Shared, Box::new(to.clone()), None);
+                    let place = self.mk(ExprKind::Deref(Box::new(var), Vec::new()), span, to);
+                    let lend = ExprKind::Borrow(Mutability::Shared, Box::new(place));
+                    self.mk(lend, span, bty)
+                }
                 Mode::Shared | Mode::Mut => {
                     let m = match c.mode {
                         Mode::Mut => Mutability::Mut,
-                        Mode::Copy | Mode::Shared => Mutability::Shared,
+                        _ => Mutability::Shared,
                     };
                     let bty = ITy::Borrow(m, Box::new(c.ty.clone()), None);
                     self.mk(ExprKind::Borrow(m, Box::new(var)), span, bty)

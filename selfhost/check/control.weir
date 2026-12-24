@@ -1,0 +1,570 @@
+// `if`, `match`, loops, `par` and structured exits (docs/core.md W-Match, W-For, W-Exit, W-Type
+// clauses 11 and 12).
+use std::buf::{Buf};
+use std::slice::{get};
+use std::string::{String};
+use ast::{Block, Expr, ForExpr, IfExpr, Kind, LoopExpr, MatchArm, MatchMode, ParExpr};
+use check::cx::{Code, Cx, Loop};
+use check::decl::{Item, Shape};
+use check::expr::{Handed, bare, block, block_as, block_to, expect_at, expr, kept, line_of};
+use check::flow;
+use check::flow::{Flow};
+use check::held;
+use check::kind::{parts};
+use check::origin;
+use check::origin::{ValId};
+use check::par;
+use check::place;
+use check::descend;
+use check::descend::{Part};
+use check::prove;
+use check::prove::{Counter};
+use check::row::{Did};
+use check::report::{Quiet, Report, Rule};
+use check::same::{join};
+use check::types::{BOOL, DataId, ERROR, NEVER, Ty, TyId, UNIT};
+use check::value::{Truths};
+use elab::name;
+use elab::name::{Name};
+use refuse::{Refuse};
+
+// What a value of type `t` is where the code has come to: none where the path ended.
+pub fn reached(cx: &Cx, t: TyId) -> TyId {
+    if cx.here.dead { NEVER } else { t }
+}
+
+// The type of a value that is a `t` on one path and a `u` on another, reported at `line` where
+// there is none.
+pub fn joined(cx: &mut Cx, t: TyId, u: TyId, line: u32) -> TyId with Alloc, Panic, Report {
+    join(&mut cx.types, t, u) ?? {
+        cx.meets(t, u);
+        wrong(Rule::Type, line);
+        t
+    }
+}
+
+// `if c { … } else { … }`.
+pub fn if_(cx: &mut Cx, i: &IfExpr, want: Option<TyId>, to: Handed) -> TyId with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
+    let last = replace(&mut cx.here.body.tail, false);
+    let (c, not) = condition(cx, &i.cond);
+    expect_at(cx, line_of(cx, &i.cond), BOOL, c);
+    let start = if let Some(f) = flow::fork(cx) { Some(f.knowing(not)) } else { None };
+    cx.here.body.tail = last;
+    let t = block_to(cx, &i.then, want, to);
+    let end = flow::swap(cx, start);
+    cx.here.body.tail = last;
+    let u = block_to(cx, &i.otherwise, want, to);
+    cx.here.body.tail = false;
+    flow::joins(cx, end);
+    joined(cx, t, u, cx.at)
+}
+
+// The type of the condition `e`, and what is known where it does not hold; the code goes on where it
+// does. An `if` in its place parts the path as its own branches do (R-OverflowFact clause 4).
+fn condition(cx: &mut Cx, e: &Expr) -> (TyId, Truths) with Alloc, Panic, Report, Refuse {
+    match e {
+        Expr::At(l, e) => {
+            let at = replace(&mut cx.at, *l);
+            let c = condition(cx, e);
+            cx.at = at;
+            c
+        },
+        Expr::If(i) => {
+            let (c, not) = condition(cx, &i.cond);
+            expect_at(cx, line_of(cx, &i.cond), BOOL, c);
+            let start = if let Some(f) = flow::fork(cx) { Some(f.knowing(not)) } else { None };
+            let (t, no) = chosen(cx, &i.then);
+            let end = flow::swap(cx, start);
+            let (u, not) = chosen(cx, &i.otherwise);
+            flow::joins(cx, end);
+            not.meet(&no);
+            (joined(cx, t, u, cx.at), not)
+        },
+        _ => {
+            let t = expr(cx, e, None);
+            (t, prove::parts(cx, e))
+        },
+    }
+}
+
+fn chosen(cx: &mut Cx, b: &Block) -> (TyId, Truths) with Alloc, Panic, Report, Refuse {
+    if b.stmts.is_empty() { if let Some(e) = &b.tail { return condition(cx, e) } };
+    let t = block(cx, b, None);
+    // A literal after other code is still one; what else a tail tests is of that code's names.
+    if let Some(e) = &b.tail { if bare(e) is Expr::Bool(_) { return (t, prove::parts(cx, e)) } };
+    (t, prove::blurred(cx))
+}
+
+// What the patterns of a `match` name.
+enum Subject: forget copy {
+    // The variants of this enum.
+    Variants(DataId),
+    // This struct, taken apart (W-Match clause 3).
+    Fields(DataId),
+    // Any enum's: a value of type `!`, or one whose fault is reported.
+    Any,
+}
+
+// `match e { … }`, `match &e { … }`.
+pub fn match_(
+    cx: &mut Cx,
+    m: MatchMode,
+    on: &Expr,
+    arms: &Buf<MatchArm>,
+    want: Option<TyId>,
+) -> TyId with Alloc, Panic, Report, Refuse {
+    let made = origin::mark(cx);
+    let last = replace(&mut cx.here.body.tail, false);
+    let of = match m {
+        Value => expr(cx, on, None),
+        Borrow(b) => place::lent(cx, b, on),
+    };
+    let held = origin::top(cx, made);
+    if of == NEVER { cx.here.dead = true };
+    let part = if m is Borrow(Mutability::Shared) { descend::place(cx, on) } else { None };
+    let subject = subject(cx, m, of, line_of(cx, on));
+    covered(cx, subject, arms);
+    // Where the arms so far came to.
+    let ends: Option<Flow> = None;
+    let t = NEVER;
+    for a in arms {
+        let start = flow::fork(cx);
+        cx.here.body.tail = last;
+        let got = arm(cx, m, on, of, held, subject, part, a, want);
+        t = joined(cx, t, got, cx.at);
+        flow::joins(cx, ends);
+        ends = flow::swap(cx, start)
+    };
+    flow::swap(cx, ends);
+    reached(cx, t)
+}
+
+fn subject(cx: &Cx, m: MatchMode, of: TyId, line: u32) -> Subject with Panic, Report {
+    match cx.ty(of) {
+        Ty::Named(d, _, _) => match (cx.prog.data(d).shape, m) {
+            (Shape::Enum(_), _) => return Subject::Variants(d),
+            (Shape::Struct(_), Value) => return Subject::Fields(d),
+            (Shape::Struct(_), Borrow(_)) => (),
+        },
+        Ty::Error | Ty::Never => return Subject::Any,
+        _ => (),
+    };
+    wrong(Rule::Type, line);
+    Subject::Any
+}
+
+// Judges that `arms` name each variant once, or the struct once (W-Match clauses 1 and 3).
+fn covered(cx: &mut Cx, s: Subject, arms: &Buf<MatchArm>) with Alloc, Panic, Report {
+    let met: Buf<Name> = Buf::new();
+    for a in arms {
+        for p in &a.pats {
+            let n = cx.names.of(p.variant.as_bytes());
+            let again = if s is Subject::Fields(_) { !met.is_empty() } else { met.contains(&n) };
+            if again { wrong(Rule::Match, a.line) };
+            met.push(n)
+        }
+    };
+    let whole = match s {
+        Subject::Variants(d) => cx.prog.variants_of(d).iter().all(|v| met.contains(&v.name)),
+        Subject::Fields(_) => !met.is_empty(),
+        Subject::Any => true,
+    };
+    if !whole {
+        cx.wrong(Rule::Match);
+    }
+}
+
+// The type of the body of arm `a` of a `match` on a value of type `of`.
+fn arm(
+    cx: &mut Cx,
+    m: MatchMode,
+    on: &Expr,
+    of: TyId,
+    // What it matches.
+    matched: ValId,
+    s: Subject,
+    part: Option<Part>,
+    a: &MatchArm,
+    want: Option<TyId>,
+) -> TyId with Alloc, Panic, Report, Refuse {
+    let open = cx.open();
+    let from = cx.scope();
+    let at = replace(&mut cx.at, a.line);
+    for p in &a.pats {
+        let n = cx.names.of(p.variant.as_bytes());
+        let held: Buf<TyId> = Buf::new();
+        let known = payload(cx, of, s, n, &mut held);
+        if known && p.binders.len() != held.len() {
+            cx.wrong(Rule::Arity);
+        };
+        let bound: Buf<Name> = Buf::new();
+        for b in &p.binders, i in 0usize.. {
+            let b = cx.names.of(b.as_bytes());
+            let t = get(&held, i).copied() ?? ERROR;
+            if b == name::WILD {
+                if m is Value { flow::dropped(cx, t, a.line) };
+                continue
+            };
+            if bound.contains(&b) {
+                cx.wrong(Rule::Name);
+            };
+            bound.push(b);
+            let t = if let Borrow(m) = m { cx.types.borrow(m, t) } else { t };
+            let v = prove::payload(cx, on, n, t);
+            let l = cx.local(b, t, Code::None);
+            origin::binds(cx, l, matched);
+            prove::binds(cx, l, v);
+            descend::payload(cx, l, part)
+        }
+    };
+    cx.at = at;
+    let made = origin::mark(cx);
+    let t = expr(cx, &a.body, want);
+    origin::leaves(cx, from, origin::installed(cx), origin::top(cx, made));
+    let t = kept(cx, from, t, line_of(cx, &a.body));
+    flow::leaves(cx, from, line_of(cx, &a.body));
+    cx.close(open);
+    reached(cx, t)
+}
+
+// What pattern `n` binds in a value of type `of`, in `out`; whether it names anything there.
+fn payload(cx: &mut Cx, of: TyId, s: Subject, n: Name, out: &mut Buf<TyId>) -> Bool with
+    Alloc,
+    Panic,
+    Report,
+{
+    match (s, cx.ty(of)) {
+        (Subject::Fields(d), Ty::Named(_, home, args)) => {
+            if cx.prog.data(d).name == n {
+                parts(&cx.prog, &mut cx.types, d, home, args, out);
+                return true
+            }
+        },
+        (Subject::Variants(d), Ty::Named(_, home, args)) => {
+            // The name's item, or a variant that a second item of the name hides.
+            let v = match cx.item(n) {
+                Some(Item::Variant(e, i)) if e == d => Some(cx.prog.variant(d, i)),
+                _ => cx.prog.variants_of(d).iter().find(|v| v.name == n).copied(),
+            };
+            if let Some(v) = v {
+                let inst = cx.prog.inst(&cx.types, cx.prog.data(d).tparams, args);
+                if let Some(h) = home { inst.home = h };
+                let fields = cx.types.all_at(v.fields, &inst);
+                out.extend_from_slice(cx.types.tys(fields));
+                return true
+            }
+        },
+        _ => {
+            if let Some(Item::Variant(d, v)) = cx.item(n) {
+                // What it holds is known only where no argument or home decides it.
+                for &t in cx.types.tys(cx.prog.variant(d, v).fields) {
+                    let open = cx.types.has_params(t) || cx.types.has_regions(t);
+                    out.push(if open { ERROR } else { t })
+                };
+                return true
+            };
+            // A dead scrutinee still names variants, or the struct it takes apart.
+            let taken = if let Some(Item::Data(d)) = cx.item(n) {
+                cx.prog.data(d).shape is Shape::Struct(_)
+            } else {
+                false
+            };
+            if of != NEVER || taken { return false }
+        },
+    };
+    cx.wrong(Rule::Name);
+    false
+}
+
+// `loop { … }`.
+pub fn loop_(cx: &mut Cx, l: &LoopExpr, want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
+    cx.row.note(Did::Loop, cx.at);
+    settles(cx, &l.label, want, None, &l.body);
+    turns(cx, &l.label, want, None, &l.body);
+    cx.here.body.loops.pop().and_then(|l| l.left) ?? NEVER
+}
+
+// Drops what a walk leaves unjudged: it is walked again.
+handler Unheard for Refuse -> Unit {
+    fn outside(_what, _unit) {}
+    raise fn stop() {}
+}
+
+// The most walks that find what is known at a loop's head: past it more is taken for known than is,
+// so less is reported.
+const WALKS: u32 = 8;
+
+// Leaves what is known here as it is at the head of a loop with the body `b`: what the end of each
+// turn still says (R-OverflowFact clause 6). A loop inside two others has what its entry says.
+fn settles(cx: &mut Cx, l: &Option<String>, want: Option<TyId>, each: Option<Each>, b: &Block) with
+    Alloc,
+    Panic,
+{
+    if cx.here.dead || cx.here.tries == 2 { return };
+    cx.here.tries += 1;
+    for _ in 0..WALKS {
+        let m = cx.mark();
+        let back = trial(cx, l, want, each, b);
+        cx.rewind(m);
+        let Some(back) = back else { break };
+        if !prove::weakens(cx, &back) { break }
+    };
+    cx.here.tries -= 1
+}
+
+fn trial(
+    cx: &mut Cx,
+    l: &Option<String>,
+    want: Option<TyId>,
+    each: Option<Each>,
+    b: &Block,
+) -> Option<Truths> with Alloc, Panic {
+    let known: Option<Truths> = None;
+    {
+        with Quiet;
+        with Unheard;
+        let (_, back) = turns(cx, l, want, each, b);
+        known = back
+    };
+    known
+}
+
+// Judges every turn of a loop at once, and leaves it, its row in `loops` last; the path at its head,
+// and what is known where a turn ends.
+fn turns(cx: &mut Cx, l: &Option<String>, want: Option<TyId>, each: Option<Each>, b: &Block) -> (
+    Option<Flow>,
+    Option<Truths>,
+) with Alloc, Panic, Report, Refuse {
+    let i = enter(cx, l, want);
+    let open = cx.open();
+    if let Some(e) = each {
+        let x = cx.local(e.name, e.ty, Code::None);
+        prove::turns(cx, e.within, x, e.inclusive)
+    };
+    turn(cx, i, b);
+    cx.close(open);
+    flow::exits(cx)
+}
+
+// Enters a loop labelled `l`, whose `break`s carry what `want` expects; its place among those around.
+fn enter(cx: &mut Cx, l: &Option<String>, want: Option<TyId>) -> usize with Alloc, Panic {
+    let label = if let Some(l) = l { Some(cx.names.of(l.as_bytes())) } else { None };
+    let branches = cx.here.body.branches;
+    cx.here.body.loops.push(Loop { label, want, left: None, branches });
+    flow::enters(cx);
+    cx.here.body.loops.len() - 1
+}
+
+// One turn of the `i`th loop, which drops what its body `b` makes.
+fn turn(cx: &mut Cx, i: usize, b: &Block) with Alloc, Panic, Report, Refuse {
+    let t = block(cx, b, None);
+    let line = if let Some(e) = &b.tail { line_of(cx, e) } else { b.end };
+    flow::dropped(cx, t, line);
+    flow::repeats(cx, i, b.end)
+}
+
+// What a counted loop binds on every turn: a number within its bounds.
+pub struct Each: forget copy {
+    name: Name,
+    ty: TyId,
+    within: Counter,
+    inclusive: Bool,
+}
+
+// Judges `b`, the body of a loop that ends by itself and may run no turn, so the path to it goes
+// on past it (W-For clause 3). `each`: what every turn binds.
+pub fn bounded(cx: &mut Cx, l: &Option<String>, each: Option<Each>, b: &Block) with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
+    let before = cx.here.flow.truths.clone();
+    settles(cx, l, Some(UNIT), each, b);
+    let (head, back) = turns(cx, l, Some(UNIT), each, b);
+    let ends = flow::swap(cx, head);
+    // No turn ran, or the last ended.
+    cx.here.flow.truths = before;
+    if let Some(e) = each { prove::idles(cx, e.within, e.inclusive) };
+    if let Some(t) = &back { cx.here.flow.truths.meet(t) };
+    flow::joins(cx, ends);
+    let left = cx.here.body.loops.pop().and_then(|l| l.left);
+    if let Some(t) = left { expect_at(cx, cx.at, UNIT, t) }
+}
+
+// `for x in lo..hi { … }`.
+pub fn for_(cx: &mut Cx, f: &ForExpr) -> TyId with Alloc, Panic, Report, Refuse {
+    // An untyped literal takes the other bound's type (W-For clause 1).
+    let ((lo, from), (hi, to)) = if is_untyped(&f.lo) && !is_untyped(&f.hi) {
+        let hi = expr(cx, &f.hi, None);
+        let to = prove::fixes(cx, &f.hi, hi);
+        let lo = expr(cx, &f.lo, integer(cx, hi));
+        ((lo, prove::fixes(cx, &f.lo, lo)), (hi, to))
+    } else {
+        let lo = expr(cx, &f.lo, None);
+        let from = prove::fixes(cx, &f.lo, lo);
+        let hi = expr(cx, &f.hi, integer(cx, lo));
+        ((lo, from), (hi, prove::fixes(cx, &f.hi, hi)))
+    };
+    // `!` is below every type.
+    let t = if cx.types.has_error(lo) || cx.types.has_error(hi) || lo == NEVER {
+        ERROR
+    } else if integer(cx, lo).is_some() {
+        expect_at(cx, line_of(cx, &f.hi), lo, hi);
+        lo
+    } else {
+        wrong(Rule::Type, line_of(cx, &f.lo));
+        ERROR
+    };
+    let name = cx.names.of(f.var.as_bytes());
+    let within = Counter { from, to };
+    bounded(cx, &f.label, Some(Each { name, ty: t, within, inclusive: f.inclusive }), &f.body);
+    UNIT
+}
+
+fn is_untyped(e: &Expr) -> Bool {
+    bare(e) is Expr::Int(_) | Expr::IntLit(_, None)
+}
+
+// `t`, where it is an integer type.
+fn integer(cx: &Cx, t: TyId) -> Option<TyId> with Panic {
+    if cx.ty(t) is Ty::Int | Ty::Fixed(_) { Some(t) } else { None }
+}
+
+// `par[c] i in 0..n { … }`.
+pub fn par(cx: &mut Cx, p: &ParExpr) -> TyId with Alloc, Panic, Report, Refuse {
+    let th = cx.names.of(p.cap.as_bytes());
+    par::placed(cx, th);
+    if par::is_empty(cx, &p.n) { wrong(Rule::Par, line_of(cx, &p.n)) };
+    let n = expr(cx, &p.n, None);
+    let t = if cx.types.has_error(n) || n == NEVER {
+        ERROR
+    } else {
+        integer(cx, n) ?? {
+            wrong(Rule::Type, line_of(cx, &p.n));
+            ERROR
+        }
+    };
+    let within = Counter { from: prove::zero(cx, t), to: prove::fixes(cx, &p.n, n) };
+    let made = prove::makes(cx);
+    let open = cx.open();
+    let around = par::enter(cx);
+    let i = cx.names.of(p.var.as_bytes());
+    let i = cx.local(i, t, Code::None);
+    prove::turns(cx, within, i, false);
+    cx.here.body.branches += 1;
+    let forked = cx.here.body.forked;
+    if is_several(&p.n) && forked.is_none() { cx.here.body.forked = Some(cx.at) };
+    // Whether a branch runs is the facts' to say: a path that ends in every one is taken as ended.
+    block_as(cx, &p.body, UNIT);
+    cx.here.beside = around;
+    cx.here.body.branches -= 1;
+    cx.here.body.forked = forked;
+    cx.close(open);
+    prove::made(cx, made);
+    UNIT
+}
+
+// Whether the width `e` of a `par` is written as more than one.
+fn is_several(e: &Expr) -> Bool {
+    match bare(e) {
+        Expr::Int(n) => 1 < *n,
+        Expr::IntLit(n, _) => 1 < *n,
+        _ => false,
+    }
+}
+
+// `return e`.
+pub fn return_(cx: &mut Cx, v: &Option<Box<Expr>>) -> TyId with Alloc, Panic, Report, Refuse {
+    let want = cx.here.body.ret;
+    cx.here.body.tail = !cx.here.body.owed.is_empty();
+    let (t, line) = carried(cx, v, Some(want));
+    cx.here.body.tail = false;
+    if !cx.here.dead { cx.here.body.returned = true };
+    held::exits(cx, None);
+    // A branch is a thread, not a function or a clause (R-Par clause 9).
+    let direct = cx.here.depth == 0;
+    if direct && cx.here.body.branches != 0 {
+        cx.wrong(Rule::Par);
+        return NEVER
+    };
+    let terminal = if let Some(c) = cx.here.clause { c.kind is Kind::Terminal } else { false };
+    if direct && terminal {
+        cx.wrong(Rule::Conform);
+    } else {
+        expect_at(cx, line, want, t)
+    };
+    flow::returns(cx);
+    NEVER
+}
+
+// The type of what an exit carries, and the line it is at.
+fn carried(cx: &mut Cx, v: &Option<Box<Expr>>, want: Option<TyId>) -> (TyId, u32) with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
+    let Some(e) = v else { return (UNIT, cx.at) };
+    let t = expr(cx, e, want);
+    (t, line_of(cx, e))
+}
+
+// `break 'l e`.
+pub fn break_(cx: &mut Cx, l: &Option<String>, v: &Option<Box<Expr>>) -> TyId with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
+    let Some(i) = target(cx, l) else {
+        carried(cx, v, None);
+        return NEVER
+    };
+    let made = origin::mark(cx);
+    let (t, line) = carried(cx, v, cx.here.body.loops[i].want);
+    held::exits(cx, Some(i));
+    if cx.here.dead { return NEVER };
+    let t = kept(cx, cx.here.body.rounds[i].outside, t, line);
+    let left = joined(cx, cx.here.body.loops[i].left ?? NEVER, t, line);
+    cx.here.body.loops[i].left = Some(left);
+    flow::breaks(cx, i, origin::top(cx, made));
+    NEVER
+}
+
+// `continue 'l`.
+pub fn continue_(cx: &mut Cx, l: &Option<String>) -> TyId with Alloc, Panic, Report {
+    if let Some(i) = target(cx, l) {
+        held::exits(cx, Some(i));
+        flow::repeats(cx, i, cx.at)
+    };
+    NEVER
+}
+
+// The place among the loops around of the one an exit labelled `l` leaves or goes on with: none,
+// and none out of a `par` branch, both reported (W-Exit clause 2, R-Par clause 9).
+fn target(cx: &mut Cx, l: &Option<String>) -> Option<usize> with Alloc, Panic, Report {
+    let label = if let Some(l) = l { Some(cx.names.of(l.as_bytes())) } else { None };
+    let i = cx.here.body.loops.len();
+    while 0 < i {
+        i -= 1;
+        let l = cx.here.body.loops[i];
+        if label.is_none() || l.label == label {
+            if l.branches == cx.here.body.branches { return Some(i) };
+            cx.wrong(Rule::Par);
+            return None
+        }
+    };
+    cx.wrong(Rule::Exit);
+    None
+}

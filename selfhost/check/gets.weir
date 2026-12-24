@@ -1,0 +1,170 @@
+// The regions whose storage code reads through a handle, itself or by what it calls, and the glue a
+// region's release runs that reads it: a peer it reaches may be gone (docs/core.md R-RegionRef
+// clause 3, R-GenCheck).
+use std::buf::{Buf};
+use std::set::{HashSet};
+use check::cx::{Cx};
+use check::droprow::{reads_of, row};
+use check::kind::{MOST, parts};
+use check::report::{Report, Rule};
+use check::types::{Inst, Region, Ty, TyId};
+use elab::name::{Name};
+use table::{Span, put, rows};
+
+// A read in `unit`, in closures `depth` deep.
+struct Read: forget copy {
+    unit: Name,
+    region: Region,
+    depth: u32,
+}
+
+// A call in `from` of `to`, and what each region `to` names is there.
+struct Ran: forget copy {
+    from: Name,
+    to: Name,
+    at: Span<(Region, Region)>,
+}
+
+// A value of type `ty` stored in `region`, whose release destroys it.
+struct Stored: forget copy {
+    ty: TyId,
+    region: Region,
+    rule: Rule,
+    line: u32,
+    // Whether a closure in it reads the region.
+    calls: Bool,
+}
+
+pub struct Gets {
+    reads: Buf<Read>,
+    ran: Buf<Ran>,
+    regions: Buf<(Region, Region)>,
+    stored: Buf<Stored>,
+}
+
+impl Gets {
+    pub fn new() -> Gets with Alloc {
+        Gets { reads: Buf::new(), ran: Buf::new(), regions: Buf::new(), stored: Buf::new() }
+    }
+
+    // How many reads are noted.
+    pub fn mark(&self) -> usize {
+        self.reads.len()
+    }
+
+    // How much of each table is noted, to go back to by `leave`.
+    pub fn met(&self) -> (usize, usize, usize) {
+        (self.reads.len(), self.ran.len(), self.stored.len())
+    }
+
+    pub fn leave(&mut self, met: (usize, usize, usize)) with Free {
+        self.reads.truncate(met.0);
+        self.ran.truncate(met.1);
+        self.stored.truncate(met.2)
+    }
+}
+
+// Notes that the code reads what a handle of type `t` points to; another type's says nothing.
+pub fn note_read(cx: &mut Cx, t: TyId) with Alloc, Panic {
+    if let Ty::Ref(r, _) | Ty::Gen(r, _) | Ty::Rc(_, r, _) = cx.ty(t) { note(cx, r) }
+}
+
+fn note(cx: &mut Cx, region: Region) with Alloc {
+    cx.gets.reads.push(Read { unit: cx.here.unit, region, depth: cx.here.depth })
+}
+
+// Notes that the code hands `ts` to code it does not see, which may read all they hold.
+pub fn note_handed(cx: &mut Cx, ts: &[TyId]) with Alloc, Panic {
+    let met: HashSet<TyId> = HashSet::new();
+    for &t in ts { handles(cx, t, &mut met) }
+}
+
+// Notes each handle a value of type `t` holds.
+fn handles(cx: &mut Cx, t: TyId, met: &mut HashSet<TyId>) with Alloc, Panic {
+    if MOST < met.len() || !met.insert(t) { return };
+    match cx.ty(t) {
+        Ty::Ref(r, u) | Ty::Gen(r, u) | Ty::Rc(_, r, u) | Ty::Ptr(r, u) => {
+            note(cx, r);
+            handles(cx, u, met)
+        },
+        Ty::Boxed(_, u) | Ty::Borrow(_, u) | Ty::Mutex(u) | Ty::Array(_, u) | Ty::Slice(u) => {
+            handles(cx, u, met)
+        },
+        Ty::Mem(r) => note(cx, r),
+        Ty::Named(d, home, args) => {
+            let held: Buf<TyId> = Buf::new();
+            parts(&cx.prog, &mut cx.types, d, home, args, &mut held);
+            for &u in &held { handles(cx, u, met) }
+        },
+        _ => (),
+    }
+}
+
+// Notes a call of `to`, whose parameters are of types `ps`, at `i`.
+pub fn note_call(cx: &mut Cx, to: Name, ps: &[TyId], i: &Inst) with Alloc, Panic {
+    let rs: Buf<Region> = Buf::new();
+    rs.push(Region::Ambient);
+    for &p in ps { cx.types.regions(p, &mut rs) };
+    let at: Buf<(Region, Region)> = Buf::new();
+    for &r in &rs { at.push((r, i.region(r))) };
+    let at = put(&mut cx.gets.regions, &at);
+    cx.gets.ran.push(Ran { from: cx.here.unit, to, at })
+}
+
+// Keeps that `region` destroys the value of type `ty` stored in it, whose reads start at `mark`.
+pub fn keep_stored(cx: &mut Cx, ty: TyId, region: Region, rule: Rule, mark: usize) with
+    Alloc,
+    Panic,
+{
+    if cx.types.has_error(ty) { return };
+    let calls = false;
+    for r in &cx.gets.reads[mark..] { calls |= r.region == region && cx.here.depth < r.depth };
+    let calls = calls && holds_code(cx, ty);
+    let line = cx.at;
+    cx.gets.stored.push(Stored { ty, region, rule, line, calls })
+}
+
+// Whether a value of type `t` holds a callback.
+fn holds_code(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let met: HashSet<TyId> = HashSet::new();
+    let left: Buf<TyId> = Buf::new();
+    left.push(t);
+    while let Some(t) = left.pop() {
+        if MOST < met.len() || !met.insert(t) { continue };
+        match cx.ty(t) {
+            Ty::Fn(_) => return true,
+            Ty::Boxed(_, u) | Ty::Mutex(u) | Ty::Array(_, u) => left.push(u),
+            Ty::Named(d, home, args) => parts(&cx.prog, &mut cx.types, d, home, args, &mut left),
+            _ => (),
+        }
+    };
+    false
+}
+
+// Judges the values kept, once every body is.
+pub fn stored(cx: &mut Cx) with Alloc, Panic, Report {
+    if cx.gets.stored.is_empty() { return };
+    let met: HashSet<(Name, Region)> = HashSet::new();
+    let known: Buf<(Name, Region)> = Buf::new();
+    for r in &cx.gets.reads {
+        let read = (r.unit, r.region);
+        if met.insert(read) { known.push(read) }
+    };
+    loop {
+        let grown = false;
+        for c in &cx.gets.ran {
+            for &(r, s) in rows(&cx.gets.regions, c.at) {
+                if met.contains(&(c.to, r)) && met.insert((c.from, s)) {
+                    known.push((c.from, s));
+                    grown = true
+                }
+            }
+        };
+        if !grown { break }
+    };
+    for i in 0..cx.gets.stored.len() {
+        let s = cx.gets.stored[i];
+        let r = row(cx, s.ty);
+        if s.calls || reads_of(cx, &r, s.region, &known) { wrong(s.rule, s.line) }
+    }
+}

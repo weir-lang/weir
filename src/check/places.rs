@@ -376,6 +376,19 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// Whether `place` lies past a borrow or handle held in what its root borrows (`**e` of an
+    /// element `e` holding an `&mut`): in other storage than the root points to.
+    pub(super) fn past_held_pointer(&self, ctx: &Ctx, place: &Expr) -> bool {
+        match &place.kind {
+            ExprKind::Field(b, _) | ExprKind::ReflectField(b, _) | ExprKind::Deref(b, _) => {
+                let held = !matches!(b.kind, ExprKind::Var(_))
+                    && (self.pure_place(ctx, b)).is_none_or(|p| points_away(&p.ty));
+                held || self.past_held_pointer(ctx, b)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether `place` passes a storage boundary `is` holds of: a `Gen` node (R-GenCheck clause
     /// 6), a `Ref` target or `Rc` cell, which every copy of the handle reaches (W-Type clause 20).
     pub(super) fn passes(
@@ -778,6 +791,18 @@ impl<'p> Checker<'p> {
         match ctx.region_binder(r) {
             Some(id) if self.carries_borrow(elem) => flow.reach(flow.origins(id)),
             _ => BTreeSet::new(),
+        }
+    }
+
+    /// Local `id`, just bound to a value, owns the home of the value's own owner (R-Home
+    /// clause 15): whatever binds it, a `let`, an arm or a task's list, the region's owner is
+    /// now this local.
+    pub(super) fn bind_home(&self, ctx: &mut Ctx, id: usize) {
+        if let Ty::Named(_, Some(h), _) = ctx.locals[id].ty()
+            && self.idx.home_owner(ctx.locals[id].ty()).is_some()
+        {
+            let h = RegionId::named(h);
+            ctx.set_region(id, Some(h));
         }
     }
 

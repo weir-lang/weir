@@ -11,8 +11,9 @@ use crate::layout::{StoredTag, Tag};
 use crate::native::mir::{
     AtomicRmwOp, BitOp, BlockId, BranchHint, CPass, Callee, CasStrength, ConstData, ConvertKind,
     DONE, Direct, FnRoles, FnShape, ForeignDecl, Inline, IrFn, LayoutId, LayoutKind, Layouts,
-    MainOut, MirFn, MirProgram, MirTy, NumTy, Operand, OverflowOp, Pass, Place, PlaceElem, Reloc,
-    RetShape, RtFn, RtTy, Rvalue, STEP_START, SaturatingOp, SimdRv, Stmt, Terminator,
+    MainOut, MirFn, MirProgram, MirTy, NumTy, Operand, OverflowOp, PAGE_ALIGN, Pass, Place,
+    PlaceElem, Reloc, RetShape, RtFn, RtTy, Rvalue, STEP_START, SaturatingOp, SimdRv, Stmt,
+    Terminator,
 };
 use crate::native::visit;
 use crate::native::{ClaimMode, EmitOpts, Isa, OptLevel, Sanitizer};
@@ -1100,9 +1101,11 @@ impl<'a> Emitter<'a> {
     /// registers the callee's own features choose (`<4 x i64>` in one `ymm` with AVX, two
     /// `xmm` without), so a call between instances compiled with different features would
     /// disagree on where it is (rust-lang/rust#116558): where the program has such an instance,
-    /// every value holding a vector crosses in memory, whichever instance calls which.
+    /// every value holding a vector crosses in memory, whichever instance calls which. So does a
+    /// value aligned `PAGE_ALIGN`: a result the registers cannot hold gets a stack slot of
+    /// LLVM's own in the caller, aligned as its type.
     fn abi_pass(&self, ty: MirTy) -> Pass {
-        if self.vec_mem && self.layouts.holds_vector(ty) {
+        if self.vec_mem && self.layouts.holds_vector(ty) || self.layouts.page_aligned(ty) {
             Pass::Mem
         } else {
             self.pass(ty)
@@ -1193,7 +1196,8 @@ impl<'a> Emitter<'a> {
         if f.step.is_none() {
             for p in &f.params {
                 let i = p.local.0 as usize;
-                b.byval[i] = self.abi_pass(f.locals[i]) == Pass::Mem;
+                let t = f.locals[i];
+                b.byval[i] = self.abi_pass(t) == Pass::Mem && !self.layouts.page_aligned(t);
             }
         }
         let ret = self.ret_ty(f.ret, f.shape);
@@ -1298,12 +1302,7 @@ impl<'a> Emitter<'a> {
                             "  %loc.{i} = getelementptr inbounds i8, ptr %arg.{i}, i64 0"
                         );
                     } else {
-                        ir!(
-                            b,
-                            "  %loc.{i} = alloca {}, align {}",
-                            self.ir(*l),
-                            self.alloca_align(*l)
-                        );
+                        self.emit_alloca(&mut b.text, format_args!("%loc.{i}"), *l);
                     }
                 }
                 for p in &f.params {
@@ -1311,7 +1310,17 @@ impl<'a> Emitter<'a> {
                     let t = f.locals[i as usize];
                     let ty = self.ir(t);
                     match self.abi_pass(t) {
-                        Pass::Mem => continue,
+                        Pass::Mem if b.byval[i as usize] => continue,
+                        Pass::Mem => {
+                            let n = self.layouts.type_layout(t).0;
+                            self.intrinsics.insert(Intrinsic::MemCpy);
+                            ir!(
+                                b,
+                                "  call void @{}(ptr %loc.{i}, ptr %arg.{i}, i64 {n}, i1 false)",
+                                Intrinsic::MemCpy
+                            );
+                            continue;
+                        }
                         Pass::Pair => {
                             let a = format!("%arg.{i}");
                             ir!(b, "  {a}.half = insertvalue {ty} poison, ptr {a}.ptr, 0");
@@ -1333,12 +1342,7 @@ impl<'a> Emitter<'a> {
                             b,
                             "  %loc.{i} = getelementptr inbounds {fty}, ptr %frame, i32 0, i32 {k}"
                         ),
-                        None => ir!(
-                            b,
-                            "  %loc.{i} = alloca {}, align {}",
-                            self.ir(*l),
-                            self.alloca_align(*l)
-                        ),
+                        None => self.emit_alloca(&mut b.text, format_args!("%loc.{i}"), *l),
                     }
                 }
                 let cancel = self.loc(b, st.cancel.0);
@@ -1551,6 +1555,32 @@ impl<'a> Emitter<'a> {
         self.layouts[frame].align.min(4)
     }
 
+    /// Stack storage `name` for a `ty`, aligned `alloca_align`: from `PAGE_ALIGN` a 16-aligned
+    /// `alloca` with room to round its address up in.
+    fn emit_alloca(&mut self, out: &mut Located, name: impl fmt::Display, ty: MirTy) {
+        let align = self.alloca_align(ty);
+        if align < PAGE_ALIGN {
+            ir!(out, "  {name} = alloca {}, align {align}", self.ir(ty));
+            return;
+        }
+        let (size, room) = (self.layouts.type_layout(ty).0, align - 16);
+        self.intrinsics.insert(Intrinsic::PtrMask);
+        ir!(
+            out,
+            "  {name}.low = alloca [{} x i8], align 16",
+            size + room
+        );
+        ir!(
+            out,
+            "  {name}.up = getelementptr inbounds i8, ptr {name}.low, i64 {room}"
+        );
+        ir!(
+            out,
+            "  {name} = call align {align} ptr @{}(ptr {name}.up, i64 -{align})",
+            Intrinsic::PtrMask
+        );
+    }
+
     /// A local's `alloca` alignment: its type's, at least `ALLOCA_MIN_ALIGN`; a `Bytes[n]`
     /// local's `BYTES_ALIGN`.
     fn alloca_align(&self, ty: MirTy) -> usize {
@@ -1562,11 +1592,15 @@ impl<'a> Emitter<'a> {
 
     /// A `byval` parameter's alignment, which its callee's copy has and its caller's source
     /// must have (`bytes_args_in_locals` passes only whole locals): a `Bytes[n]`'s
-    /// `BYTES_ALIGN`, as its `alloca`; a struct holding one, its own.
+    /// `BYTES_ALIGN`, as its `alloca`; a struct holding one, its own; from `PAGE_ALIGN` 16, the
+    /// callee copying it into storage aligned by hand.
     fn byval_align(&self, ty: MirTy) -> usize {
         match ty {
             MirTy::Bytes(_) => BYTES_ALIGN,
-            _ => self.align_of(ty),
+            _ => match self.align_of(ty) {
+                PAGE_ALIGN.. => 16,
+                align => align,
+            },
         }
     }
 

@@ -13,6 +13,8 @@ use ast::{InlineHint, Kind};
 use token::{IntTy, FloatTy};
 use table::{List, Span, rows};
 use native::types::{TyId, Ty, DataId, Region, Access, Types, Binds, Env, EnvId, NEVER, UNIT, NO_TYS};
+use native::types::{Elements};
+use native::cpu::{Feature};
 use builtin::{Op};
 
 // An identifier of the program, or text made from one.
@@ -25,6 +27,8 @@ pub struct EffectId(pub u32): forget copy;
 pub struct HandlerId(pub u32): forget copy;
 
 pub struct ConstId(pub u32): forget copy;
+
+pub struct ForeignId(pub u32): forget copy;
 
 pub struct ExprId(pub u32): forget copy;
 
@@ -60,8 +64,8 @@ pub enum Item: forget copy {
     Effect(EffectId),
     Handler(HandlerId),
     Const(ConstId),
-    // An `extern` linked to C's: its call is refused. Any other is a function.
-    Extern,
+    // An `extern` linked to C's; any other is a function.
+    Extern(ForeignId),
     Limit,
     // A built-in, whose name no item or local takes in a call.
     Op(Op),
@@ -98,6 +102,9 @@ pub enum Root: forget copy {
     Cpu,
     // One the root handles no operation of.
     Other,
+    // The compile-time root's `Alloc`, which a `const`'s initialiser is given: the run counts
+    // nothing it takes.
+    Comptime,
 }
 
 impl Eq for Root = DeriveEq;
@@ -116,6 +123,8 @@ impl Hash for EffectAt = DeriveHash;
 pub struct CapParam: forget copy {
     pub effect: EffectAt,
     pub region: Region,
+    // Whether its bound lets an op of it suspend.
+    pub suspends: Bool,
 }
 
 pub struct Block: forget copy {
@@ -138,6 +147,12 @@ pub struct Body: forget copy {
     pub loops: u32,
 }
 
+// The calls and `with`s written in a function or handler, closures' included.
+pub struct Ran: forget copy {
+    pub calls: Span<Call>,
+    pub withs: Span<With>,
+}
+
 pub struct Fn: forget copy {
     pub name: Name,
     pub inline: Option<InlineHint>,
@@ -146,6 +161,7 @@ pub struct Fn: forget copy {
     pub params: Span<TyId>,
     pub ret: TyId,
     pub body: Body,
+    pub ran: Ran,
 }
 
 pub struct Field: forget copy {
@@ -183,12 +199,16 @@ pub struct Data: forget copy {
     pub drop: Option<Glue>,
     // Its canonical abort consumer.
     pub consumer: Option<Name>,
+    // Whether it is declared `copy`, which its arguments' types may still deny it.
+    pub copy: Bool,
 }
 
 pub struct OpDecl: forget copy {
     pub name: Name,
     pub kind: Kind,
     pub params: Span<TyId>,
+    // Of each parameter, whether its clause may keep it as a task (R-Held).
+    pub held: Span<Bool>,
     pub ret: TyId,
 }
 
@@ -209,7 +229,11 @@ pub struct Effect: forget copy {
 }
 
 pub struct Clause: forget copy {
+    // `Tail` for a clause that only resumes its continuation where it ends: it runs where its op
+    // is performed, the value it resumes with its own (core.md §1.3).
     pub kind: Kind,
+    // Whether it is written to take its continuation.
+    pub takes: Bool,
     pub inline: Option<InlineHint>,
     pub params: Span<TyId>,
     pub body: Body,
@@ -227,6 +251,26 @@ pub struct Handler: forget copy {
     pub clauses: Span<Clause>,
     // Its own capability is the one after its parameters.
     pub finally: Option<Body>,
+    // Whether it runs its `with`'s body as a continuation: a clause suspends the code that
+    // performs its op, or it has a table of them.
+    pub drives: Bool,
+    // Whether it is a prelude executor, which may cancel what it suspends (core.md §4).
+    pub executor: Bool,
+    // The capability parameter each run of a clause above another takes its frame from.
+    pub frames: Option<CapVar>,
+    pub ran: Ran,
+    // Whether the root installs it around `main`: its clauses call C.
+    pub linked: Bool,
+    // What an installation of it proves of the CPU, or halts.
+    pub proves: Option<Feature>,
+}
+
+// An `extern` linked to C's.
+pub struct Foreign: forget copy {
+    // The function's name in C.
+    pub symbol: Name,
+    pub params: Span<TyId>,
+    pub ret: TyId,
 }
 
 // `canon<σ̄> E<τ̄> = H<ā>;`.
@@ -266,10 +310,14 @@ fn head(ts: &Types, t: TyId) -> Ty with Panic {
         Ty::InRegion(_, _) => Ty::InRegion(Region::Heap, UNIT),
         Ty::Borrow(a, _) => Ty::Borrow(a, UNIT),
         Ty::Slice(_) => Ty::Slice(UNIT),
-        Ty::Array(n, _) => Ty::Array(n, UNIT),
+        // Its length may not be known yet.
+        Ty::Array(_, _) | Ty::Sized(Elements::Array, _, _) => Ty::Array(0, UNIT),
+        Ty::Simd(_, _) | Ty::Sized(Elements::Simd, _, _) => Ty::Simd(0, UNIT),
+        Ty::Mask(_, _) | Ty::Sized(Elements::Mask, _, _) => Ty::Mask(0, UNIT),
         Ty::Atomic(_) => Ty::Atomic(UNIT),
         Ty::Mutex(_) => Ty::Mutex(UNIT),
         Ty::Mem(_) => Ty::Mem(Region::Heap),
+        Ty::Gen(_, _) => Ty::Gen(Region::Heap, UNIT),
         Ty::Fn(_, _) => Ty::Fn(NO_TYS, UNIT),
         Ty::Param(_) => ANY,
         t => t,
@@ -312,6 +360,7 @@ pub enum Callee: forget copy {
     // A closure's local, or a callback parameter.
     Local(VarId),
     Op(Op),
+    Foreign(ForeignId),
 }
 
 pub struct Call: forget copy {
@@ -398,10 +447,27 @@ pub struct Closure: forget copy {
     pub caps: Span<CapParam>,
     pub cap: CapVar,
     pub ret: TyId,
+    // Its region parameters: the first, and how many.
+    pub region: u32,
+    pub regions: u32,
     pub body: Block,
     // The enclosing body's locals and capabilities its body names.
     pub vars: Span<VarId>,
     pub given: Span<CapVar>,
+    pub moves: Span<Moved>,
+}
+
+// A local a closure moves in, among its `vars`, and what consumes it in a task that never starts.
+pub struct Moved: forget copy {
+    pub var: VarId,
+    pub guard: Option<Block>,
+}
+
+// `par[th] i in 0..n { b }`: `b` is a closure of the one parameter `i`.
+pub struct Par: forget copy {
+    pub threads: CapUse,
+    pub count: ExprId,
+    pub body: Span<Closure>,
 }
 
 // A `comptime for` binder. A field's type is one more type parameter of its body, `ty`.
@@ -444,6 +510,13 @@ pub struct Build: forget copy {
     pub caps: Span<CapUse>,
 }
 
+// What the clause a `resume` or a `cancel` is written in does past it: ends with its value, or goes
+// on (R-FrameAlloc clause 7).
+pub enum Then: forget copy {
+    Ends,
+    Goes,
+}
+
 pub enum Expr: forget copy {
     Unit,
     Bool(Bool),
@@ -466,6 +539,8 @@ pub enum Expr: forget copy {
     Field(ExprId, Name),
     Borrow(Access, ExprId),
     Deref(ExprId),
+    // `*[pa] g`: `pa`, then every capability in scope, for a value a stale handle leaves unstored.
+    Node(Span<CapUse>, ExprId),
     Assign(ExprId, ExprId),
     Call(Span<Call>),
     Perform(Span<Perform>),
@@ -507,6 +582,12 @@ pub enum Expr: forget copy {
     Build(Span<Build>),
     // `[v] {}`.
     BinderVariant(u32),
+    // `resume k(v)` and `cancel k`.
+    Resume(VarId, ExprId, Then),
+    Cancel(VarId, Then),
+    // `shield { b }`.
+    Shield(Span<Block>),
+    Par(Span<Par>),
     // A form outside the slice, in the words its refusal uses.
     Beyond(Str),
 }
@@ -524,6 +605,7 @@ pub struct Index {
     pub fields: Buf<Field>,
     pub effects: Buf<Effect>,
     pub op_decls: Buf<OpDecl>,
+    pub helds: Buf<Bool>,
     pub handlers: Buf<Handler>,
     pub clauses: Buf<Clause>,
     pub canons: Buf<Canon>,
@@ -532,6 +614,9 @@ pub struct Index {
     canon_at: HashMap<Key, u32>,
     canon_before: Buf<u32>,
     pub consts: Buf<Const>,
+    // Those the program's types name as lengths.
+    pub lengths: Buf<ConstId>,
+    pub foreigns: Buf<Foreign>,
     pub cap_params: Buf<CapParam>,
     pub effect_ids: Buf<EffectId>,
     pub tys: Buf<TyId>,
@@ -554,9 +639,13 @@ pub struct Index {
     pub fors: Buf<For>,
     pub withs: Buf<With>,
     pub closures: Buf<Closure>,
+    pub moves: Buf<Moved>,
+    pub pars: Buf<Par>,
     pub field_loops: Buf<FieldLoop>,
     pub views: Buf<View>,
     pub builds: Buf<Build>,
+    // Whether the program makes a pool or names a pool's type.
+    pub pooled: Bool,
 }
 
 // The canonical handler of an effect at concrete arguments, and its parameters there.
@@ -578,6 +667,7 @@ impl Index {
             fields: Buf::new(),
             effects: Buf::new(),
             op_decls: Buf::new(),
+            helds: Buf::new(),
             handlers: Buf::new(),
             clauses: Buf::new(),
             canons: Buf::new(),
@@ -585,6 +675,8 @@ impl Index {
             canon_at: HashMap::new(),
             canon_before: Buf::new(),
             consts: Buf::new(),
+            lengths: Buf::new(),
+            foreigns: Buf::new(),
             cap_params: Buf::new(),
             effect_ids: Buf::new(),
             tys: Buf::new(),
@@ -607,9 +699,12 @@ impl Index {
             fors: Buf::new(),
             withs: Buf::new(),
             closures: Buf::new(),
+            moves: Buf::new(),
+            pars: Buf::new(),
             field_loops: Buf::new(),
             views: Buf::new(),
             builds: Buf::new(),
+            pooled: false,
         }
     }
 
@@ -817,7 +912,7 @@ fn agrees(ts: &mut Types, b: &mut Binds, p: TyId, t: TyId) -> Bool with Alloc, P
 // `ambient`, the region around (R-Home clause 8).
 pub fn bound(ts: &mut Types, b: &Binds, ambient: Region) -> EnvId with Alloc, Panic {
     let types: Buf<TyId> = Buf::new();
-    for t in &b.types { types.push(*t ?? NEVER) };
+    for t in &b.types { types.push(ts.stored(*t ?? NEVER)) };
     let regions: Buf<Region> = Buf::new();
     for r in &b.regions { regions.push(*r ?? ambient) };
     let a = b.ambient ?? ambient;

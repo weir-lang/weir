@@ -241,8 +241,7 @@ impl<'p> Checker<'p> {
         for id in ctx.in_scope() {
             let l = &ctx.locals[id];
             let state = matches!(l.kind, LocalKind::SelfField { glue: false, .. })
-                && flow.may_own(id)
-                && self.local_releases(l);
+                && self.may_release(ctx, flow, id);
             if live.next_if_eq(&&id).is_none() && (state || self.released_owner(ctx, flow, id)) {
                 reached.extend(flow.reach(flow.origins(id)));
             }

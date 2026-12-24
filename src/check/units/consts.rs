@@ -184,7 +184,7 @@ impl<'p> Checker<'p> {
                         surface: None,
                     }];
                     if c.at.span().item != c.root {
-                        let root = graph.item(c.root);
+                        let root = graph.root(c.root);
                         let what = match root {
                             Some(ItemRef::Const(k)) => format!("`const` `{}`", k.name),
                             _ => format!(

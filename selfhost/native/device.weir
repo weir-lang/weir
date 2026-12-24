@@ -1,16 +1,24 @@
-// `sys_run[s](op_*(…))`: a device op run to completion by the runtime (`weir_rt_sys_run`,
-// src/native/rt.c), which takes every op's operands in one shape and writes its `Result`; and
-// `sys_try`, which answers `None` where the op would wait.
+// The device's ops, whose operands the runtime takes in one shape (src/native/rt.c):
+// `sys_run[s](op_*(…))` runs one to completion, which writes its `Result`; `sys_try` answers `None`
+// where the op would wait, `sys_run_in` where a cancel of its table came first; `slot_submit` parks
+// a continuation until the op is done. And what a program does to the simulated disk.
 use table::{rows};
 use token::{IntTy};
-use native::types::{TyId, Ty, INT, USIZE, UNIT, NEVER};
-use native::index::{Index, Call, Expr, Callee};
-use builtin::{Op, Device};
+use ast::{Kind};
+use native::types::{TyId, Ty, INT, USIZE, BOOL, UNIT, BYTES, NEVER};
+use native::index::{Index, Call, Expr, Callee, Root};
+use builtin::{Op, Device, Sys, Disk};
+use native::insts::{Cap};
+use native::slots::{awaits, mark, table};
 use native::lower::{Cx};
 use native::expr::{Out, To, DEAD, expr, deliver};
-use native::value::{arg_id, prelude_ty, room_for, unit, if_some, some};
-use native::mir::{Code, Val, Rep, Rt, Bin, Cast, Test, first, second, load, bin, cast, test};
+use native::value::{arg, arg_id, given, prelude_ty, room_for, unit, if_some, some};
+use native::mir::{Code, Val, Rep, Rt, Bin, Cast, Test, Inst as Do};
+use native::mir::{first, second, load, bin, cast, test};
 use refuse::{Refuse};
+
+// `op_park_timeout`'s, as `code`'s.
+const PARK_TIMEOUT: u64 = 28;
 
 // `d`'s number in rt_dev.c.
 fn code(d: Device) -> u64 {
@@ -64,24 +72,26 @@ fn answer(cx: &mut Cx, idx: &Index, d: Device) -> TyId with Alloc, Panic {
     prelude_ty(cx, idx, b"Result", &[ok, INT])
 }
 
-// An op and the operands the runtime takes: the op's number, the descriptor lent, two buffers and
-// two integers.
-fn operation(cx: &mut Cx, idx: &Index, c: Call) -> Option<(Device, [Val; 8])> with
+// What the op that is operand `i` of `c` answers, and the operands the runtime takes: the op's
+// number, the descriptor lent, two buffers and two integers.
+fn operation(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Option<(TyId, [Val; 8])> with
     Alloc,
     Panic,
     Code,
     Refuse,
 {
-    let Expr::Call(op) = idx.expr(arg_id(idx, c, 0)) else {
+    let Expr::Call(op) = idx.expr(arg_id(idx, c, i)) else {
         cx.refuse(idx, "`sys_run` of no device op, in", cx.here.unit)
     };
     let op = rows(&idx.calls, op)[0];
-    let Callee::Op(Op::Device(d)) = op.callee else {
-        cx.refuse(idx, "a device op, in", cx.here.unit)
+    let (number, answers) = match op.callee {
+        Callee::Op(Op::Device(d)) => (code(d), answer(cx, idx, d)),
+        Callee::Op(Op::Sys(Sys::ParkTimeout)) => (PARK_TIMEOUT, BOOL),
+        _ => cx.refuse(idx, "a device op, in", cx.here.unit),
     };
     // Buffers and integers come in the order written.
     let z = Val::Bits(0);
-    let all = [Val::Bits(code(d)), Val::Null, Val::Null, z, Val::Null, z, z, z];
+    let all = [Val::Bits(number), Val::Null, Val::Null, z, Val::Null, z, z, z];
     let (b, n) = (2usize, 6usize);
     let ip = z;
     for e in rows(&idx.args, op.args) {
@@ -111,12 +121,11 @@ fn operation(cx: &mut Cx, idx: &Index, c: Call) -> Option<(Device, [Val; 8])> wi
             },
         }
     };
-    Some((d, all))
+    Some((answers, all))
 }
 
 pub fn sys_run(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Out with Alloc, Panic, Code, Refuse {
-    let (d, [op, fd, b, n, b2, n2, x, y]) = operation(cx, idx, c) ?? return DEAD;
-    let t = answer(cx, idx, d);
+    let (t, [op, fd, b, n, b2, n2, x, y]) = operation(cx, idx, c, 0) ?? return DEAD;
     if t == UNIT {
         runtime(Rt::SysRun, &[op, fd, b, n, b2, n2, x, y, Val::Null], None);
         return unit(cx, idx, to)
@@ -129,12 +138,80 @@ pub fn sys_run(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Out with Alloc, Pan
 }
 
 pub fn sys_try(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Out with Alloc, Panic, Code, Refuse {
-    let (d, [op, fd, b, n, b2, n2, x, y]) = operation(cx, idx, c) ?? return DEAD;
-    let t = answer(cx, idx, d);
+    let (t, [op, fd, b, n, b2, n2, x, y]) = operation(cx, idx, c, 0) ?? return DEAD;
     let at = cx.room(idx, t);
     let done = reg();
     runtime(Rt::SysTry, &[op, fd, b, n, b2, n2, x, y, at], Some(done));
     let ok = test(Test::Ne, Rep::I8, Val::Reg(done), Val::Bits(0));
     let s = if_some(cx, idx, t, ok, to);
     some(cx, idx, s, at)
+}
+
+// `sys_run_in[s](t, op_*(…))`: an entry of table `t` while it runs.
+pub fn sys_run_in(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let (t, [op, fd, b, n, b2, n2, x, y]) = operation(cx, idx, c, 1) ?? return DEAD;
+    let (of, _) = table(cx, idx, c);
+    let at = if t == UNIT { Val::Null } else { cx.room(idx, t) };
+    let done = reg();
+    runtime(Rt::SysRunIn, &[of, op, fd, b, n, b2, n2, x, y, at], Some(done));
+    let ok = test(Test::Ne, Rep::I8, Val::Reg(done), Val::Bits(0));
+    let s = if_some(cx, idx, t, ok, to);
+    some(cx, idx, s, if t == UNIT { Val::Bits(0) } else { at })
+}
+
+// `slot_submit[rx](t, w, k, op_*(…))`: `k` waits under the key `w` of the table at `t` for the op,
+// on the simulated network where `rx` is the root's `Loopback`.
+pub fn submit(cx: &mut Cx, idx: &Index, c: Call, t: Val, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let on = given(cx, idx, c)[0].cap;
+    let w = arg(cx, idx, c, 1, None)?.val;
+    let k = arg(cx, idx, c, 2, None)?.val;
+    let (answers, [op, fd, b, n, b2, n2, x, y]) = operation(cx, idx, c, 3)?;
+    let once = Val::Bits(if cx.here.clause is Some(Kind::Once) { 1 } else { 0 });
+    let loopback = Val::Bits(if on == Cap::Root(Root::Loopback) { 1 } else { 0 });
+    awaits(k, answers);
+    mark(idx, t, w, k);
+    runtime(Rt::SlotSubmit, &[t, w, k, op, fd, b, n, b2, n2, x, y, once, loopback], None);
+    Some(unit(cx, idx, to))
+}
+
+// `map_bytes(f)`: the snapshot of a file that descriptor `f`, opened to be mapped, holds.
+pub fn map_bytes(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let f = arg(cx, idx, c, 0, None)?.val;
+    let n = Val::Slot(slot(8, 8));
+    let (p, v) = (reg(), reg());
+    runtime(Rt::MapBytes, &[f, n], Some(p));
+    put(Do::Pair(v, Val::Reg(p), load(Rep::I64, n, 8)));
+    Some(deliver(cx, idx, BYTES, Val::Reg(v), to))
+}
+
+// `disk_unsynced[lb](who)`, `disk_settle[lb](who, how)` and `disk_lose[lb](f, how)`.
+pub fn disk(cx: &mut Cx, idx: &Index, d: Disk, c: Call, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let of = arg(cx, idx, c, 0, None)?.val;
+    let r = reg();
+    match d {
+        Unsynced => runtime(Rt::DiskUnsynced, &[of], Some(r)),
+        Settle => runtime(Rt::DiskSettle, &[of, arg(cx, idx, c, 1, Some(INT))?.val], Some(r)),
+        Lose => runtime(Rt::DiskLose, &[of, arg(cx, idx, c, 1, Some(INT))?.val], Some(r)),
+    };
+    Some(deliver(cx, idx, INT, Val::Reg(r), to))
 }

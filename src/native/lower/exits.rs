@@ -70,9 +70,9 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         &mut self,
         scope: &[(String, VarBinding)],
         keep: Option<LocalId>,
-    ) {
+    ) -> Res<()> {
         let ends = self.scope_ends(scope, keep);
-        self.emit_scope_ends(ends);
+        self.drop_places(ends)
     }
 
     /// Code leaves the scopes from `target` in, innermost first, as the interpreter pops their
@@ -91,7 +91,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 }
             }
             let ends = self.scope_ends(&self.scopes[depth], None);
-            self.emit_scope_ends(ends);
+            self.drop_places(ends)?;
         }
         self.guards = guards;
         Ok(())
@@ -100,7 +100,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     /// What leaving guard `g`, installed at `site`, runs.
     fn leave_guard(&mut self, g: &UnwindGuard<'p>, site: Site, by: Leaving) -> Res<()> {
         match g {
-            UnwindGuard::Operands(arenas) => self.emit_scope_ends(arenas.clone()),
+            UnwindGuard::Operands(held) => self.drop_places(held.clone())?,
             UnwindGuard::Written(_) | UnwindGuard::Destroy(..) if by == Leaving::Exit => {}
             UnwindGuard::Written(Guard::Block(b)) => {
                 self.at_site(site, |s| s.lower_block(b, Some(&Ty::Unit)).map(drop))?
@@ -154,24 +154,30 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         self.guards.push((g, site));
     }
 
-    /// Destroys the arenas that `scope_ends` collected.
-    fn emit_scope_ends(&mut self, arenas: Vec<Place>) {
-        for p in arenas {
-            self.rt(None, RtFn::ArenaDestroy, vec![Operand::Addr(p)]);
-        }
+    fn drop_places(&mut self, held: Vec<(Place, Ty)>) -> Res<()> {
+        (held.into_iter()).try_for_each(|(p, ty)| self.drop_place(p, &ty))
     }
 
-    /// What leaving the bindings of `scope` ends, innermost first: the arenas they own or hold
-    /// in a mutex, other than `keep` (the value a block hands out).
-    fn scope_ends(&self, scope: &[(String, VarBinding)], keep: Option<LocalId>) -> Vec<Place> {
+    /// What leaving the bindings of `scope` drops, innermost first: those whose drop releases
+    /// an arena, other than `keep` (the value a block hands out). Of one that must be destroyed,
+    /// so ends only while it is partly initialised, each field whose drop does.
+    fn scope_ends(
+        &self,
+        scope: &[(String, VarBinding)],
+        keep: Option<LocalId>,
+    ) -> Vec<(Place, Ty)> {
         (scope.iter().rev())
-            .filter(|(_, vb)| !vb.by_ref && Some(vb.local) != keep)
-            .filter_map(|(_, vb)| {
+            .filter(|(_, vb)| vb.drops && Some(vb.local) != keep)
+            .flat_map(|(_, vb)| {
                 let mty = match vb.ty {
                     Ty::Owner(..) => MirTy::Arena,
                     _ => self.locals[vb.local.0 as usize],
                 };
-                self.dropped_arena(Place::local(vb.local, mty), &vb.ty)
+                let place = Place::local(vb.local, mty);
+                match self.cx.drops_arena(&vb.ty) {
+                    true => vec![(place, vb.ty.clone())],
+                    false => self.cx.field_drops(&place, &vb.ty),
+                }
             })
             .collect()
     }
@@ -186,13 +192,21 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     /// unwind out of one of them drops it (the interpreter's `K::Args`).
     pub(super) fn hold_operand(&mut self, op: &Operand, ty: &Ty) {
         if let Operand::Place(p) = op
-            && let Some(a) = self.dropped_arena(p.clone(), ty)
+            && self.cx.drops_arena(ty)
         {
-            let Some((UnwindGuard::Operands(list), _)) = self.guards.last_mut() else {
-                unreachable!("an operand held outside an operand list");
-            };
-            list.push(a);
+            self.hold_places(vec![(p.clone(), ty.clone())]);
         }
+    }
+
+    /// `hold_operand` of the values at `held`, each of a type that `drops_arena`.
+    pub(super) fn hold_places(&mut self, held: Vec<(Place, Ty)>) {
+        if held.is_empty() {
+            return;
+        }
+        let Some((UnwindGuard::Operands(list), _)) = self.guards.last_mut() else {
+            unreachable!("an operand held outside an operand list");
+        };
+        list.extend(held);
     }
 
     /// The operands of the innermost list are evaluated: what they are for takes them.

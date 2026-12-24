@@ -41,6 +41,8 @@
 //! and the front end's passes (parse, diagnostics, kernel export, printing) linear in the items.
 //! `host_map` (`tests/cli/host_map.rs`): `weir run`'s `Dir::map` of host files, its refusals
 //! under an address-space and a cgroup limit, its fuel and its lease's length.
+//! `skill` (`tests/cli/skill.rs`): what `skills/weir/SKILL.md` names exists, and `weir doc
+//! <name>` and `weir doc --search`, which it sends its reader to.
 
 mod common;
 
@@ -2427,6 +2429,9 @@ mod kept_test;
 
 #[path = "cli/host_map.rs"]
 mod host_map;
+
+#[path = "cli/skill.rs"]
+mod skill;
 
 #[path = "cli/report_text.rs"]
 mod report_text;
@@ -12992,6 +12997,51 @@ fn package_membership_is_per_file() {
     );
 }
 
+/// Beside another error the interfaces an edit left behind are one line, and `--bless`, which
+/// that error refuses, prints it alone (decision 16102).
+#[test]
+fn stale_interfaces_stand_behind_other_errors() {
+    let dir = Scratch::new("stale-behind");
+    std::fs::write(dir.join("weir.pkg"), "package p\n").expect("write manifest");
+    std::fs::write(dir.join("util.weir"), "pub fn one() -> Int { 1 }\n").expect("write module");
+    let main = |tail: &str| {
+        let text = format!(
+            "use util;\n\npub fn two() -> Int {{ util::one() +% 1 }}\n\nfn main() -> {tail}\n"
+        );
+        std::fs::write(dir.join("main.weir"), text).expect("write entry");
+    };
+    let run = |args: &[&str]| {
+        let (code, _, err) = weir_in(dir.path(), args);
+        (code, err)
+    };
+    let check = ["check", "--format", "short", "main.weir"];
+    main("Int { two() }");
+    let (code, err) = run(&check);
+    assert_eq!(
+        (code, err.matches("error[R-Interface]").count()),
+        (1, 2),
+        "{err}"
+    );
+    main("Bool { two() }");
+    let (code, err) = run(&check);
+    assert_eq!(
+        (code, err.matches("error[R-Interface]").count()),
+        (1, 1),
+        "{err}"
+    );
+    assert!(
+        err.contains("2 differences from committed `.iface` files in 2 modules"),
+        "{err}"
+    );
+    let (code, err) = run(&["interface", "--bless", "--format", "short", "main.weir"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("error[W-Type]") && !err.contains("R-Interface"),
+        "{err}"
+    );
+    assert!(!dir.join("main.iface").exists());
+}
+
 /// Writes `files` (path, text) under `dir`, making their directories.
 fn write_tree(dir: &Path, files: &[(&str, &str)]) {
     for (file, text) in files {
@@ -20253,7 +20303,7 @@ fn holder_pair_refusal_names_no_closure() {
     let (code, _, err) = run("reversed.weir", src, &["check", "--format", "short"]);
     assert_eq!(code, 1, "{err}");
     assert!(
-        err.contains("which the shared borrow `&w` ended: the closure reads through that `&mut` wherever it is handed on; take the borrow inside the closure's body"),
+        err.contains("which the shared borrow `&*w` ended: the closure reads `*w` wherever it is handed on; take the borrow inside the closure's body"),
         "{err}"
     );
     assert!(!err.contains("beside"), "{err}");

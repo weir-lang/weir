@@ -1017,7 +1017,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 if let Some(h) = &f.held {
                     let cells = self.moves_cancelled(h);
                     if !cells.is_empty() {
-                        self.k.push(K::StartEnd { cells });
+                        self.k.push(K::StartEnd { at: h.at, cells });
                         for (_, m) in h.cells.iter().rev() {
                             if let Some(guard) = &m.guard {
                                 let env = f.env.clone();
@@ -1032,8 +1032,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 self.k.push(K::Cleanup { pending: u });
                 self.run_guard(guard, env)?
             }
-            K::StartEnd { cells } => {
-                self.end_cells(u.sites.point(), &cells)?;
+            K::StartEnd { at, cells } => {
+                self.end_cells(Some(Site::At(at)), &cells)?;
                 Mode::Unwind(u)
             }
             K::Cleanup { pending } => {

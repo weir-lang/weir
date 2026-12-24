@@ -400,7 +400,10 @@ impl BodyLowerer<'_> {
         } else {
             let mut i = idx.clone();
             let bv = format!("__bv{k}");
-            if !copy && let Some(elem) = self.elem_hint(base) {
+            // A `copy` element's type is the value's own, but for a reference, which is weakened.
+            if let Some(elem) = self.elem_hint(base)
+                && (!copy || matches!(elem, ITy::Borrow(..)))
+            {
                 self.let_types.insert(bv.clone(), elem);
             }
             let mut stmts = vec![bind(&bv, value.clone())];

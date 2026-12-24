@@ -80,6 +80,8 @@ theorem StoreUp.conts_get {S : Nat → Prop} {σ σ' : Store} (h : StoreUp S σ 
 
 theorem dropOK_up {S : Nat → Prop} {σ σ' : Store} (hσ : StoreUp S σ σ') {v : Value}
     (h : DropOK p σ v) : DropOK p σ' v := by
+  refine ⟨?_, h.2⟩
+  replace h := h.1
   cases v with
   | obj o | fobj o _ =>
     obtain ⟨ob, h1, h2⟩ := h

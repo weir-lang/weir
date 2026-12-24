@@ -1,0 +1,34 @@
+// `ToStderr` around an executor: its capability is shared, so two tasks on two workers log to it,
+// each waiting between its records, after which it may be on the other worker. The first writes
+// `INFO turn: 1`, wakes the second and waits for it, and so on, so the trace has one order; each
+// line is one event, whole.
+use std::log::{Info, Log, ToStderr, info, log};
+use std::sync::{Channel};
+use std::task::{Pool, Tasks};
+
+// Logs each number it receives and hands the next one on, up to `last`.
+fn turns(from: &Channel<Int>, to: &Channel<Int>, last: Int) with Alloc, Lock, Log, Tasks {
+    while let Some(n) = from.recv() {
+        log(Info, "turn", f"{n}");
+        if n == last {
+            to.close();
+            break
+        };
+        let _ = to.send(n +% 1);
+    }
+}
+
+fn main() with Alloc, Lock, Reactor, Stderr, Sys, Threads {
+    let odd: Channel<Int> = Channel::new(1);
+    let even: Channel<Int> = Channel::new(1);
+    with ToStderr(Info);
+    with Pool(slots(), 2, atomic(false)) {
+        let _ = odd.send(1);
+        spawn(|| turns(&odd, &even, 5));
+        spawn(|| turns(&even, &odd, 5))
+    };
+    info(f"done")
+}
+
+//> outcome: value ()
+//> trace: stderr:INFO turn: 1, stderr:INFO turn: 2, stderr:INFO turn: 3, stderr:INFO turn: 4, stderr:INFO turn: 5, stderr:INFO done

@@ -163,6 +163,7 @@ fn alternative(cx: &mut Cx, a: &At, i: Id) -> PatId with Alloc, Panic {
             constant(cx, a, first, false)
         },
         Some(Tok::Kw(_)) => Pat::Wild,
+        _ if starts_range(a, i) => ranged(cx, a, i),
         _ => return with_name(cx, a, i),
     };
     cx.hir.pat(of)
@@ -186,17 +187,47 @@ fn bracketed(cx: &mut Cx, a: &At, i: Id) -> Pat with Alloc, Panic {
     Pat::Array(ps)
 }
 
-// A literal, or a range of them.
+// Whether a pattern that starts with a name is a range: a struct's `..` is after its `{`.
+fn starts_range(a: &At, i: Id) -> Bool with Panic {
+    for t in a.tree.tokens(i) {
+        match a.tree.tok(t) {
+            Some(Tok::Sym(Sym::LBrace)) => return false,
+            Some(Tok::Sym(Sym::DotDot | Sym::DotDotEq)) => return true,
+            _ => (),
+        }
+    };
+    false
+}
+
+// The path of a `const` at an end of a range; one name may be a `const` of the block.
+fn end_path(cx: &mut Cx, path: &Buf<Name>) -> Option<Pat> with Alloc, Panic {
+    let p = match &path[..] {
+        [] => return None,
+        [n] => {
+            let n = cx.hir.block_const(*n);
+            cx.hir.path(&[n])
+        },
+        ns => cx.hir.path(ns),
+    };
+    Some(Pat::Variant(p, None))
+}
+
+// A literal, or a range of them and of `const`s.
 fn ranged(cx: &mut Cx, a: &At, i: Id) -> Pat with Alloc, Panic {
     let (lo, hi): (Option<Pat>, Option<Pat>) = (None, None);
     let (negative, dots, inclusive) = (false, false, false);
+    let path: Buf<Name> = Buf::new();
     for t in a.tree.tokens(i) {
         match a.tree.tok(t) {
             Some(Tok::Sym(Sym::Minus)) => negative = true,
+            Some(Tok::Sym(Sym::ColonColon)) => (),
             Some(Tok::Sym(s)) => {
+                if let Some(p) = end_path(cx, &path) { lo = Some(p) };
+                path.clear();
                 dots = true;
                 inclusive = s == Sym::DotDotEq
             },
+            Some(Tok::Ident(_)) => path.push(a.name(cx, t)),
             _ => {
                 let end = Some(constant(cx, a, t, negative));
                 negative = false;
@@ -204,6 +235,7 @@ fn ranged(cx: &mut Cx, a: &At, i: Id) -> Pat with Alloc, Panic {
             },
         }
     };
+    if let Some(p) = end_path(cx, &path) { hi = Some(p) };
     if !dots { return lo.expect("a pattern that is no range is a literal") };
     let lo = if let Some(p) = lo { Some(cx.hir.pat(p)) } else { None };
     let hi = if let Some(p) = hi { Some(cx.hir.pat(p)) } else { None };

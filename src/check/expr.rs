@@ -1867,7 +1867,7 @@ impl<'p> Checker<'p> {
             // A read the pass found copying an `&mut` whose loan node `loan_nodes` did not make
             // made it in the pass: the loop makes it with the others and runs again from its
             // entry, so the back edge can carry that loan as every other.
-            let made = ctx.copy_sites_made(b, n0);
+            let made = ctx.loan_sites_made(b, n0);
             // A pass that leaves on every path ends the loop on the head it ran from: one from a
             // previous run's fixpoint is redone from the entry state.
             let restart = warm && back.dead;
@@ -1978,7 +1978,7 @@ impl<'p> Checker<'p> {
             self.region_names.clone_from(&region_names);
             if !made.is_empty() {
                 ctx.level = my_level;
-                self.copy_loan_nodes(ctx, &made);
+                self.made_loan_nodes(ctx, made);
                 ctx.level = body_level;
                 n0 = ctx.locals.len();
                 pass = ctx.pass_mark(n0);
@@ -2011,8 +2011,9 @@ impl<'p> Checker<'p> {
     ) -> (Flow, bool) {
         let Flow {
             // Ownership must agree at entry and back edge (decision 59): `loop_head_owned`
-            // checks the last pass.
-            owned: _,
+            // checks the last pass. An owner the body stored may be left there for the next
+            // iteration to release, which is no disagreement (below).
+            owned,
             maybe: _,
             origins,
             dead,
@@ -2042,6 +2043,12 @@ impl<'p> Checker<'p> {
             .collect();
         let mut grew = (0..n0).any(|id| joined[id] != *head.origins(id));
         next.origins.reset(&ctx.locals, joined);
+        for id in (0..n0).filter(|&id| back.may_own(id) && !head.may_own(id)) {
+            if self.local_releases(&ctx.locals[id]) {
+                next.maybe.insert(id);
+                grew = true;
+            }
+        }
         // A cause, not a component of the fixpoint: the back edge's pairs join the head's.
         let gains = elided_gains.iter().filter(|&&(h, x)| h < n0 && x < n0);
         next.elided_gains.extend(gains);
@@ -2069,7 +2076,8 @@ impl<'p> Checker<'p> {
             let outer = |u: &BTreeMap<usize, BTreeSet<String>>| {
                 (u.range(..n0)).map(|(&id, s)| (id, s.clone())).collect()
             };
-            next.uninit = self.join_uninit(ctx, outer(&head.uninit), outer(uninit), span);
+            let (at_head, at_back) = (outer(&head.uninit), outer(uninit));
+            next.uninit = self.join_uninit(ctx, (at_head, &head.owned), (at_back, owned), span);
             grew |= next.uninit != outer(&head.uninit);
         }
         (next, grew)
@@ -2317,7 +2325,7 @@ impl<'p> Checker<'p> {
                     self.err_rewrite(Rule::ExplicitDrop, span, msg, rewrite);
                 }
                 // The old value, on each path that still owns it, is dropped here.
-                if flow.may_own(id) {
+                if self.may_release(ctx, flow, id) {
                     let old = flow.origins(id).clone();
                     let held = (&ty, &old);
                     let at = (self.at.map(Point::At), span);
@@ -2365,7 +2373,12 @@ impl<'p> Checker<'p> {
                 self.note_write(ctx, flow, place, &Footprint::All);
                 // Initialising uninitialised storage overwrites nothing (R-Init).
                 let init = self.init_target(ctx, flow, place);
-                let initialising = init.as_ref().is_some_and(|i| i.initialises(flow));
+                // Storage a path initialised whole may hold an owner in the field all the same.
+                let initialising = init.as_ref().is_some_and(|i| {
+                    let held = &ctx.locals[i.target()];
+                    i.initialises(flow)
+                        && !(flow.may_own(i.target()) && self.releases(init::storage_ty(held)))
+                });
                 // Storing into a moved-out field of an owned `self` re-initialises it.
                 let refill =
                     self_field(place).and_then(|f| ctx.self_fields.as_ref().and_then(|m| m.get(f)));
@@ -3168,7 +3181,13 @@ impl<'p> Checker<'p> {
                         continue;
                     }
                 }
-                _ => kept.retain(|&o| self.may_hold(ctx, h, o)),
+                _ => {
+                    let typed = match ctx.handler_storage(h) || l.kind == LocalKind::State {
+                        true => into,
+                        false => ctx.stood_ty(h),
+                    };
+                    kept.retain(|&o| self.may_hold(ctx, flow, typed, o));
+                }
             }
             gains.push((h, kept));
         }
@@ -3185,20 +3204,25 @@ impl<'p> Checker<'p> {
             .is_none_or(|c| self.cap_holds(c))
     }
 
-    /// Whether storage node `h` may come to hold a borrow of node `o`, by its type. Only a
-    /// local's or field's own storage has a type to tell by (`may_borrow_into`): a parameter's
-    /// referent stands for all the argument reaches. A loan is held where a borrow of its
-    /// base, or of what lies behind the `&mut`s there (`Loan::behind`), can be.
-    pub(super) fn may_hold(&self, ctx: &Ctx, h: usize, o: usize) -> bool {
-        let stored = |x: usize| ctx.storage_ty(x);
-        let Some(ht) = stored(h) else {
+    /// Whether storage of type `held` may come to hold a borrow of node `o`, by the type of the
+    /// storage `o` stands for (`stood_ty`, `may_borrow_into`); where either has none, it may. A
+    /// loan is held where a borrow of its base, or of what lies behind the `&mut`s there
+    /// (`Loan::behind`), can be, and a variant node where one of the storage it is of can. A
+    /// stand-in is held with any below it: a unit's exits read what came from a parameter off
+    /// its referent (`clause_escape`, `param_foots`).
+    pub(super) fn may_hold(&self, ctx: &Ctx, flow: &Flow, held: Option<&Ty>, o: usize) -> bool {
+        let Some(ht) = held else {
             return true;
         };
-        let into = |x: usize| stored(x).is_none_or(|xt| self.idx.may_borrow_into(ht, xt));
-        match ctx.nodes.loans.get(&o) {
-            Some(loan) => loan.base.union(&loan.behind).any(|&b| into(b)),
-            None => into(o),
+        let into = |x: usize| (ctx.stood_ty(x)).is_none_or(|xt| self.idx.may_borrow_into(ht, xt));
+        if let Some(loan) = ctx.nodes.loans.get(&o) {
+            return loan.base.union(&loan.behind).any(|&b| into(b));
         }
+        let stands = |x: &usize| ctx.locals[*x].kind == LocalKind::Referent;
+        let x = ctx.variant_of(o).unwrap_or(o);
+        into(x)
+            || stands(&x)
+                && (flow.reach(&BTreeSet::from([x])).into_iter()).any(|y| stands(&y) && into(y))
     }
 
     /// Node `h` comes to depend on `origins` by a store at `span`: a borrow stored into it, or
@@ -3761,6 +3785,7 @@ impl<'p> Checker<'p> {
                     MatchMode::Value => raw_ft,
                 };
                 let id = self.declare(ctx, &mut arm_flow, b, bty.clone(), None, *bspan);
+                self.bind_home(ctx, id);
                 bound_ids.push(id);
                 let mut b_origins = s_origins.clone();
                 self.keep_origins(ctx, &bty, &mut b_origins);

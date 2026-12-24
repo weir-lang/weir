@@ -1,0 +1,439 @@
+// Lengths the program computes: a `const` that is an array's length or a vector's count of lanes,
+// and a length operand, evaluated here, since a layout asks for them while the program compiles.
+//
+// Only code over integers, truths and texts is run: arithmetic, sizes, branches, loops, locals, and
+// calls of functions of the same. The checker evaluated it too, so it ends, and nothing in it
+// overflows or halts.
+use std::buf::{Buf};
+use builtin::{Arith, Bits, Convert, Op, Raw, View};
+use table::{List, rows};
+use native::types::{TyId, Ty, Env, EnvId, Region, ROOT, USIZE};
+use native::index::{Block, Call, Callee, Cmp, ConstId, Expr, ExprId, FnId, For, Index, LoopId, Name};
+use native::index::{Stmt};
+use native::layout::{Layout, Layouts, int_bits};
+use native::lower::{Cx};
+use native::expr::{literal_ty, signed};
+use refuse::{Refuse};
+
+// A value met on the way: a number as 64 bits, extended as its type says.
+enum Known: forget copy {
+    Nothing,
+    Truth(Bool),
+    Number(u64, TyId),
+    Text(Name),
+}
+
+// What leaves an expression without its value.
+enum Leaving: forget copy {
+    Break(LoopId, Known),
+    Continue(LoopId),
+    Return(Known),
+}
+
+// A body being run: its locals and what its types' parameters are.
+struct Run {
+    locals: Buf<Option<Known>>,
+    env: EnvId,
+}
+
+fn beyond(cx: &Cx, idx: &Index) -> ! with Alloc, Panic, Refuse {
+    cx.refuse(idx, "a computed length, in", cx.here.unit)
+}
+
+// Finds every length a type of the program names.
+pub fn measure(cx: &mut Cx, idx: &Index) with Alloc, Panic, Refuse {
+    for c in &idx.lengths { length(cx, idx, *c) }
+}
+
+fn length(cx: &mut Cx, idx: &Index, c: ConstId) with Alloc, Panic, Refuse {
+    if cx.types.length(c.0).is_some() { return };
+    let unit = cx.here.unit;
+    cx.here.unit = idx.constant(c).name;
+    let n = number(constant(cx, idx, c)) ?? beyond(cx, idx);
+    cx.here.unit = unit;
+    cx.types.measured(c.0, n);
+    // What was laid out without it may name it.
+    cx.layouts = Layouts::new()
+}
+
+// Finds the lengths a value of type `t` is laid out by.
+fn settle(cx: &mut Cx, idx: &Index, t: TyId, seen: &mut Buf<TyId>) with Alloc, Panic, Refuse {
+    match cx.types.get(t) {
+        Ty::Sized(_, c, _) => {
+            length(cx, idx, ConstId(c));
+            settle(cx, idx, t, seen)
+        },
+        Ty::Array(_, u) | Ty::Atomic(u) | Ty::Mutex(u) => settle(cx, idx, u, seen),
+        Ty::Named(d, _, args) => {
+            for s in &*seen { if *s == t { return } };
+            seen.push(t);
+            for i in 0..cx.types.tys(args).len() {
+                let u = cx.types.tys(args)[i];
+                settle(cx, idx, u, seen)
+            };
+            for v in 0..idx.data(d).variants.len {
+                for f in idx.fields_of(d, v) { settle(cx, idx, f.ty, seen) }
+            }
+        },
+        _ => (),
+    }
+}
+
+// The number the length operand `e` is.
+pub fn length_of(cx: &mut Cx, idx: &Index, e: ExprId) -> u64 with Alloc, Panic, Refuse {
+    let r = Run { locals: Buf::new(), env: cx.here.env };
+    let Ok(k) = value(cx, idx, &mut r, e, Some(USIZE)) else { beyond(cx, idx) };
+    number(k) ?? beyond(cx, idx)
+}
+
+fn number(k: Known) -> Option<u64> {
+    if let Number(n, _) = k { Some(n) } else { None }
+}
+
+fn truth(k: Known) -> Option<Bool> {
+    if let Truth(b) = k { Some(b) } else { None }
+}
+
+fn constant(cx: &mut Cx, idx: &Index, c: ConstId) -> Known with Alloc, Panic, Refuse {
+    let decl = idx.constant(c);
+    let r = Run { locals: Buf::new(), env: ROOT };
+    match block(cx, idx, &mut r, decl.value.block, Some(decl.ty)) {
+        Ok(k) | Err(Return(k)) => k,
+        Err(_) => Panic.panic("a `const` leaves no loop around it"),
+    }
+}
+
+fn block(
+    cx: &mut Cx,
+    idx: &Index,
+    r: &mut Run,
+    b: Block,
+    want: Option<TyId>,
+) -> Result<Known, Leaving> with Alloc, Panic, Refuse {
+    for s in rows(&idx.stmts, b.stmts) {
+        match *s {
+            Stmt::Let(v, t, e) => {
+                let want = match t {
+                    Some(t) => Some(cx.types.subst(t, r.env)),
+                    None => None,
+                };
+                let k = match e {
+                    Some(e) => Some(value(cx, idx, r, e, want)?),
+                    None => None,
+                };
+                let v = usize::from(v.0);
+                while r.locals.len() <= v { r.locals.push(None) };
+                r.locals[v] = k
+            },
+            Stmt::Expr(e) => {
+                value(cx, idx, r, e, None)?;
+            },
+        }
+    };
+    match b.tail {
+        Some(e) => value(cx, idx, r, e, want),
+        None => Ok(Nothing),
+    }
+}
+
+// `n` cut to type `t`, and extended to 64 bits again.
+fn fit(cx: &Cx, n: u64, t: TyId) -> Known with Panic {
+    let bits = match cx.types.get(t) {
+        Ty::Fixed(i) => {
+            let (bits, _) = int_bits(i);
+            bits
+        },
+        _ => 64,
+    };
+    if bits == 64 { return Number(n, t) };
+    let mask = (1u64 << u64::from(bits)) - 1;
+    let negative = signed(cx, t) && n & (1 << (u64::from(bits) - 1)) != 0;
+    Number(if negative { n | !mask } else { n & mask }, t)
+}
+
+// Whether `a` is below `b` as numbers of one type.
+fn below(cx: &Cx, a: u64, b: u64, t: TyId) -> Bool with Panic {
+    let top = if signed(cx, t) { 1u64 << 63 } else { 0 };
+    a ^ top < b ^ top
+}
+
+fn value(
+    cx: &mut Cx,
+    idx: &Index,
+    r: &mut Run,
+    e: ExprId,
+    want: Option<TyId>,
+) -> Result<Known, Leaving> with Alloc, Panic, Refuse {
+    Ok(match idx.expr(e) {
+        Expr::Unit => Nothing,
+        Expr::Bool(b) => Truth(b),
+        Expr::Int(n, Some(t)) => Number(n, cx.types.of(Ty::Fixed(t))),
+        Expr::Int(n, None) => Number(n, literal_ty(cx, want)),
+        Expr::Str(n) | Expr::ByteStr(n) => Known::Text(n),
+        Expr::Const(c) => constant(cx, idx, c),
+        Expr::Var(v) => {
+            let v = usize::from(v.0);
+            if r.locals.len() <= v { beyond(cx, idx) };
+            r.locals[v] ?? beyond(cx, idx)
+        },
+        Expr::Block(b) => return block(cx, idx, r, rows(&idx.blocks, b)[0], want),
+        Expr::If(i) => {
+            let i = rows(&idx.ifs, i)[0];
+            let on = truth(value(cx, idx, r, i.cond, None)?) ?? beyond(cx, idx);
+            return block(cx, idx, r, if on { i.then } else { i.otherwise }, want)
+        },
+        Expr::Wrapping(o, a, b) => {
+            let Pair { a, b, ty } = pair(cx, idx, r, a, b, want)?;
+            let n = match o {
+                Wrapping::Add => a +% b,
+                Wrapping::Sub => a -% b,
+                Wrapping::Mul => a *% b,
+            };
+            fit(cx, n, ty)
+        },
+        Expr::Cmp(o, a, b) => {
+            // A `Bool` compares too.
+            let x = value(cx, idx, r, a, None)?;
+            if let Truth(x) = x {
+                let y = truth(value(cx, idx, r, b, None)?) ?? beyond(cx, idx);
+                if !(o is Cmp::Eq) { beyond(cx, idx) };
+                return Ok(Truth(x == y))
+            };
+            let Number(x, t) = x else { beyond(cx, idx) };
+            let y = number(value(cx, idx, r, b, Some(t))?) ?? beyond(cx, idx);
+            Truth(match o {
+                Lt => below(cx, x, y, t),
+                Le => !below(cx, y, x, t),
+                Gt => below(cx, y, x, t),
+                Ge => !below(cx, x, y, t),
+                Cmp::Eq => x == y,
+            })
+        },
+        Expr::Assign(p, v) => {
+            let Expr::Var(x) = idx.expr(p) else { beyond(cx, idx) };
+            let x = usize::from(x.0);
+            if r.locals.len() <= x { beyond(cx, idx) };
+            let want = if let Some(Number(_, t)) = r.locals[x] { Some(t) } else { None };
+            let k = value(cx, idx, r, v, want)?;
+            r.locals[x] = Some(k);
+            Nothing
+        },
+        Expr::Loop(l, b) => return endless(cx, idx, r, l, rows(&idx.blocks, b)[0], want),
+        Expr::For(f) => return counted(cx, idx, r, rows(&idx.fors, f)[0]),
+        Expr::Break(l, v) => {
+            let k = match v {
+                Some(v) => value(cx, idx, r, v, None)?,
+                None => Nothing,
+            };
+            return Err(Leaving::Break(l, k))
+        },
+        Expr::Continue(l) => return Err(Leaving::Continue(l)),
+        Expr::Return(v) => {
+            let k = match v {
+                Some(v) => value(cx, idx, r, v, None)?,
+                None => Nothing,
+            };
+            return Err(Leaving::Return(k))
+        },
+        Expr::Call(c) => {
+            let c = rows(&idx.calls, c)[0];
+            match c.callee {
+                Callee::Fn(f) => return called(cx, idx, r, f, c),
+                Callee::Op(o) => return operation(cx, idx, r, o, c, want),
+                Callee::Local(_) | Callee::Foreign(_) => beyond(cx, idx),
+            }
+        },
+        _ => beyond(cx, idx),
+    })
+}
+
+// Two numbers of one type, and that type.
+struct Pair: forget copy {
+    a: u64,
+    b: u64,
+    ty: TyId,
+}
+
+fn pair(
+    cx: &mut Cx,
+    idx: &Index,
+    r: &mut Run,
+    a: ExprId,
+    b: ExprId,
+    want: Option<TyId>,
+) -> Result<Pair, Leaving> with Alloc, Panic, Refuse {
+    let Number(a, ty) = value(cx, idx, r, a, want)? else { beyond(cx, idx) };
+    let b = number(value(cx, idx, r, b, Some(ty))?) ?? beyond(cx, idx);
+    Ok(Pair { a, b, ty })
+}
+
+fn endless(
+    cx: &mut Cx,
+    idx: &Index,
+    r: &mut Run,
+    l: LoopId,
+    b: Block,
+    want: Option<TyId>,
+) -> Result<Known, Leaving> with Alloc, Panic, Refuse {
+    loop {
+        match block(cx, idx, r, b, want) {
+            Err(Leaving::Break(m, k)) if m.0 == l.0 => return Ok(k),
+            Err(Leaving::Continue(m)) if m.0 == l.0 => (),
+            Err(e) => return Err(e),
+            Ok(_) => (),
+        }
+    }
+}
+
+fn counted(cx: &mut Cx, idx: &Index, r: &mut Run, f: For) -> Result<Known, Leaving> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    // A bare literal takes the type of the other bound.
+    let Number(hi, t) = value(cx, idx, r, f.hi, None)? else { beyond(cx, idx) };
+    let Number(at, u) = value(cx, idx, r, f.lo, Some(t))? else { beyond(cx, idx) };
+    let v = usize::from(f.var.0);
+    while r.locals.len() <= v { r.locals.push(None) };
+    while below(cx, at, hi, u) || f.inclusive && at == hi {
+        r.locals[v] = Some(Number(at, u));
+        match block(cx, idx, r, f.body, None) {
+            Err(Leaving::Break(m, _)) if m.0 == f.id.0 => break,
+            Err(Leaving::Continue(m)) if m.0 == f.id.0 => (),
+            Err(e) => return Err(e),
+            Ok(_) => (),
+        };
+        // The last of an inclusive range may be its type's greatest.
+        if at == hi { break };
+        at +%= 1
+    }
+    Ok(Nothing)
+}
+
+// A call of function `f`, its types written where it has parameters.
+fn called(cx: &mut Cx, idx: &Index, r: &mut Run, f: FnId, c: Call) -> Result<Known, Leaving> with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let decl = idx.fun(f);
+    let types = match c.types {
+        Some(ts) => cx.types.subst_list(ts, r.env),
+        None if decl.generics.types == 0 => List(0),
+        None => beyond(cx, idx),
+    };
+    let env = cx.types.env(Env {
+        types,
+        regions: List(0),
+        caps: List(0),
+        ambient: Region::Heap,
+        home: Region::Heap,
+    });
+    let inner = Run { locals: Buf::new(), env };
+    for a in rows(&idx.args, c.args), p in rows(&idx.tys, decl.params) {
+        let want = cx.types.subst(*p, env);
+        let k = value(cx, idx, r, *a, Some(want))?;
+        inner.locals.push(Some(k))
+    };
+    let ret = cx.types.subst(decl.ret, env);
+    match block(cx, idx, &mut inner, decl.body.block, Some(ret)) {
+        Ok(k) | Err(Leaving::Return(k)) => Ok(k),
+        Err(_) => Panic.panic("a function leaves no loop around its call"),
+    }
+}
+
+// The built-in `o`, on what it is of here.
+fn operation(
+    cx: &mut Cx,
+    idx: &Index,
+    r: &mut Run,
+    o: Op,
+    c: Call,
+    want: Option<TyId>,
+) -> Result<Known, Leaving> with Alloc, Panic, Refuse {
+    let args = rows(&idx.args, c.args);
+    Ok(match o {
+        Op::Arith(o) => {
+            let Pair { a, b, ty } = pair(cx, idx, r, args[0], args[1], want)?;
+            fit(cx, arithmetic(cx, idx, o, a, b, ty), ty)
+        },
+        Op::Bits(Bits::And | Bits::Or | Bits::Xor) => {
+            let Pair { a, b, ty } = pair(cx, idx, r, args[0], args[1], want)?;
+            let n = match o {
+                Op::Bits(Bits::And) => a & b,
+                Op::Bits(Bits::Or) => a | b,
+                _ => a ^ b,
+            };
+            Number(n, ty)
+        },
+        Op::Bits(Bits::Not) => {
+            let Number(n, t) = value(cx, idx, r, args[0], want)? else { beyond(cx, idx) };
+            fit(cx, !n, t)
+        },
+        Op::Bits(Bits::CountOnes | Bits::TrailingZeros | Bits::LeadingZeros) => {
+            let Number(n, t) = value(cx, idx, r, args[0], want)? else { beyond(cx, idx) };
+            Number(counted_bits(cx, o, n, t), t)
+        },
+        Op::Convert(Convert::From | Convert::Wrap) => {
+            let ts = c.types.expect("a conversion names its types");
+            let (from, into) = (cx.types.tys(ts)[0], cx.types.tys(ts)[1]);
+            let (from, into) = (cx.types.subst(from, r.env), cx.types.subst(into, r.env));
+            let Number(n, _) = value(cx, idx, r, args[0], Some(from))? else { beyond(cx, idx) };
+            if !(cx.types.get(into) is Ty::Int | Ty::Fixed(_)) { beyond(cx, idx) };
+            fit(cx, n, into)
+        },
+        Op::Raw(Raw::SizeOf | Raw::AlignOf) => {
+            let t = cx.types.tys(c.types.expect("a size names its type"))[0];
+            let t = cx.types.subst(t, r.env);
+            let seen: Buf<TyId> = Buf::new();
+            settle(cx, idx, t, &mut seen);
+            // Read again: a length found since is part of it.
+            let t = cx.types.subst(t, r.env);
+            let l: Layout = cx.layout(idx, t);
+            Number(if o is Op::Raw(Raw::SizeOf) { l.size } else { l.align }, USIZE)
+        },
+        Op::View(View::StrLen | View::Len) => {
+            let Known::Text(n) = value(cx, idx, r, args[0], None)? else { beyond(cx, idx) };
+            Number(u64::from(idx.text(n).len()), USIZE)
+        },
+        Op::View(View::StrBytes) => value(cx, idx, r, args[0], None)?,
+        _ => beyond(cx, idx),
+    })
+}
+
+// The ones, or the zeros after or before the first one, of `n` in the bits of type `t`.
+fn counted_bits(cx: &Cx, o: Op, n: u64, t: TyId) -> u64 with Panic {
+    let bits = match cx.types.get(t) {
+        Ty::Fixed(i) => {
+            let (bits, _) = int_bits(i);
+            u64::from(bits)
+        },
+        _ => 64,
+    };
+    let low = if bits == 64 { n } else { n & ((1u64 << bits) - 1) };
+    match o {
+        Op::Bits(Bits::CountOnes) => low.count_ones(),
+        Op::Bits(Bits::TrailingZeros) => if low == 0 { bits } else { low.trailing_zeros() },
+        _ => low.leading_zeros() - (64 - bits),
+    }
+}
+
+// `a o b`, which the checker saw does not trap.
+fn arithmetic(cx: &Cx, idx: &Index, o: Arith, a: u64, b: u64, t: TyId) -> u64 with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let s = signed(cx, t);
+    let (x, y) = (a.wrap::<i64>(), b.wrap::<i64>());
+    match o {
+        Arith::Add | AddProved => a +% b,
+        Arith::Sub | SubProved => a -% b,
+        Arith::Mul => a *% b,
+        Arith::Div | DivProved => if s { (x / y).wrap::<u64>() } else { a / b },
+        Arith::Rem | RemProved => if s { (x % y).wrap::<u64>() } else { a % b },
+        Arith::Shl | ShlProved => a << b,
+        Arith::Shr | ShrProved => if s { (x >> y).wrap::<u64>() } else { a >> b },
+        _ => beyond(cx, idx),
+    }
+}

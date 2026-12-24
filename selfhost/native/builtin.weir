@@ -1,19 +1,23 @@
 // The built-ins, by family; those of a family of one are here.
 use native::types::{TyId, Ty, INT, STR, BOOL, USIZE, NEVER};
 use native::index::{Index, ExprId, Call};
-use builtin::{Op, Sys};
+use builtin::{Op, Sys, Tasks};
+use native::suspend::{queue, pushed, popped, emptied};
+use native::slots::{slots, on_table};
+use native::task::{task};
 use native::lower::{Cx};
 use native::arith::{arith, bits, convert, float};
 use native::bytes::{view, array, word};
 use native::raw::{raw};
 use native::lanes::{lanes, reduce};
-use native::device::{sys_run, sys_try};
+use native::device::{sys_run, sys_try, sys_run_in, map_bytes, disk};
 use native::counted::{counted, cloned};
 use native::atomic::{cell, mutex, ordering};
 use native::drop::{free_block};
-use native::tracked::{owner};
+use native::tracked::{may_hold, owner};
+use native::pool::{gen, pool};
 use native::expr::{Out, To, DEAD, expr, deliver, read_at};
-use native::value::{arg, type_arg, view_arg, given, store, unit, prelude_ty};
+use native::value::{arg, arg_id, type_arg, view_arg, given, store, unit, prelude_ty};
 use native::value::{is_variant, panic_with, panic_bounds, panic_detail, SOME};
 use native::mir::{Code, Val, Rep, Rt, Test, Inst as Do, past, first, second, select, test};
 use refuse::{Refuse};
@@ -38,6 +42,8 @@ pub fn builtin(cx: &mut Cx, idx: &Index, o: Op, c: Call, want: Option<TyId>, to:
         Op::Reduce(f) => reduce(cx, idx, f, c, to),
         Op::Sys(Sys::Run) => return sys_run(cx, idx, c, to),
         Op::Sys(Sys::Try) => return sys_try(cx, idx, c, to),
+        Op::Sys(Sys::RunIn) => return sys_run_in(cx, idx, c, to),
+        Op::Disk(d) => disk(cx, idx, d, c, to),
         Op::SpinLoop => return unit(cx, idx, to),
         Op::Coin => {
             let r = reg();
@@ -57,7 +63,11 @@ pub fn builtin(cx: &mut Cx, idx: &Index, o: Op, c: Call, want: Option<TyId>, to:
             put(Do::Prefetch(p.val, w));
             return unit(cx, idx, to)
         },
-        Op::Device(_) => cx.refuse(idx, "a device op outside `sys_run`, in", cx.here.unit),
+        Op::Device(_) | Op::Sys(Sys::ParkTimeout) => cx.refuse(
+            idx,
+            "a device op outside `sys_run`, in",
+            cx.here.unit,
+        ),
         Op::Arena => owner(cx, idx, false, c, to),
         Op::Tracked => owner(cx, idx, true, c, to),
         Op::Replace => replaced(cx, idx, c, to),
@@ -68,8 +78,20 @@ pub fn builtin(cx: &mut Cx, idx: &Index, o: Op, c: Call, want: Option<TyId>, to:
         Op::Unwrap | Op::Expect => unwrapped(cx, idx, o, c, to),
         Op::PanicBounds | Op::PanicDetail => panics(cx, idx, o, c),
         Op::SelectUnpredictable => selected(cx, idx, c, want, to),
-        Op::Sys(Sys::RunIn | Sys::ParkTimeout | Sys::MapBytes) => cx.unlowered(idx, o),
-        Op::Gen(_) | Op::Slot(_) | Op::Tasks(_) | Op::Disk(_) | Op::Pool => cx.unlowered(idx, o),
+        Op::Sys(Sys::MapBytes) => map_bytes(cx, idx, c, to),
+        Op::Tasks(Tasks::Migrate) => return unit(cx, idx, to),
+        Op::Tasks(Tasks::Queue) => return queue(cx, idx, want, to),
+        Op::Tasks(Tasks::Push) => pushed(cx, idx, c, to),
+        Op::Tasks(Tasks::Pop) => popped(cx, idx, c, to),
+        Op::Tasks(Tasks::DropEmpty) => emptied(cx, idx, c, to),
+        Op::Pool => pool(cx, idx, c, to),
+        Op::Gen(g) => gen(cx, idx, g, c, want, to),
+        Op::Tasks(Tasks::Slots) => return slots(cx, idx, c, want, to),
+        Op::Tasks(Tasks::Task) => return task(cx, idx, arg_id(idx, c, 0), None, to),
+        Op::Tasks(Tasks::TaskIn) => {
+            return task(cx, idx, arg_id(idx, c, 1), Some(arg_id(idx, c, 0)), to)
+        },
+        Op::Slot(s) => on_table(cx, idx, s, c, to),
     };
     r ?? DEAD
 }
@@ -83,9 +105,10 @@ fn replaced(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
 {
     let p = arg(cx, idx, c, 0, None)?;
     let t = cx.types.pointee(p.ty).expect("`replace` takes a borrow");
-    let v = arg(cx, idx, c, 1, Some(t))?.val;
+    let v = arg(cx, idx, c, 1, Some(t))?;
+    may_hold(cx, idx, t, v.ty);
     let old = read_at(cx, idx, t, p.val, to);
-    store(cx, idx, t, v, p.val);
+    store(cx, idx, t, v.val, p.val);
     Some(old)
 }
 
@@ -191,11 +214,6 @@ fn selected(cx: &mut Cx, idx: &Index, c: Call, want: Option<TyId>, to: To) -> Op
     let b = arg(cx, idx, c, 2, Some(a.ty))?.val;
     Some(match cx.layout(idx, a.ty).rep {
         Rep::Memory => read_at(cx, idx, a.ty, select(Rep::Ptr, k, a.val, b), to),
-        Rep::Lanes(_, _) | Rep::Truths(_, _) => cx.refuse(
-            idx,
-            "`select_unpredictable` of vectors, in",
-            cx.here.unit,
-        ),
         r => {
             let v = select(r, k, a.val, b);
             deliver(cx, idx, a.ty, v, to)

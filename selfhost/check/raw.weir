@@ -1,0 +1,256 @@
+// The raw memory built-ins (docs/core.md R-RawRegion, R-Provenance, W-Cap clause 2), by their
+// signatures and by the regions no operand names.
+use std::buf::{Buf};
+use ast::{Call, Expr, Lane, Mutability};
+use builtin::{Raw};
+use check::builtin::{Length, Typed, backing, effect_of, length, plain, served, typed};
+use check::cx::{Cx};
+use check::expr::{line_of};
+use check::fix::{given};
+use check::kind::{parts};
+use check::owner;
+use check::place::{operand};
+use check::report::{Report, Rule};
+use check::sig::{Sig};
+use check::types::{BYTES_MUT, DataId, ERROR, Region, Ty, TyId, U8};
+use check::written::{written};
+use elab::name;
+use refuse::{Refuse};
+use token::{FloatTy, IntTy};
+
+// Whether `r` may break memory safety or a type's validity (R-UnsafeScope).
+fn is_unsafe(r: Raw) -> Bool {
+    match r {
+        PtrRead | PtrWrite | PtrRef | PtrMut | PtrCopy | PtrMove | PtrSlice | PtrSliceMut => true,
+        FreeRaw | DestroyRaw | ResizeRaw | ReallocRaw | PtrTag => true,
+        MemFromPtr | BytesStorage | MemPtr | MemIntoPtr => true,
+        LayoutOf | LayoutArray | LayoutNew | CharFromU32 => true,
+        _ => false,
+    }
+}
+
+// Whether the fields of struct `d` keep its `unsafe` code's invariant (R-UnsafeScope clause 6).
+pub fn is_raw(cx: &Cx, d: DataId) -> Bool with Panic {
+    if cx.prog.data(d).name == name::LAYOUT { return true };
+    for f in cx.prog.fields(d) { if cx.ty(f.ty) is Ty::Ptr(_, _) { return true } };
+    false
+}
+
+pub fn holds_raw(cx: &Cx, t: TyId) -> Bool with Panic {
+    if let Ty::Named(d, _, _) = cx.ty(t) { is_raw(cx, d) } else { false }
+}
+
+pub fn call(cx: &mut Cx, r: Raw, s: Sig, c: &Call, want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
+    if is_unsafe(r) && !cx.here.unsafe_ {
+        cx.wrong(Rule::UnsafeScope);
+    };
+    match r {
+        AllocRef | LeakRef => owner::alloc_ref(cx, r is LeakRef, c),
+        AllocRaw => alloc_raw(cx, s, c),
+        FreeRaw => {
+            let t = typed(cx, s, c, None);
+            serving(cx, c, t.t, Frees);
+            t.ret
+        },
+        ResizeRaw | ReallocRaw => {
+            let t = typed(cx, s, c, None);
+            serving(cx, c, t.t, Allocates);
+            if r is ReallocRaw { exposed(cx, c, t) };
+            if let Ty::Ptr(_, u) = cx.ty(t.t) {
+                if c.args.len() == 4 { aligned(cx, &c.args[3], u) }
+            };
+            t.ret
+        },
+        DestroyRaw => {
+            let t = typed(cx, s, c, None);
+            exposed(cx, c, t);
+            for a in &c.caps {
+                given(cx, a);
+            };
+            t.ret
+        },
+        PtrNull => {
+            let t = if c.targs.len() == 1 { written(cx, &c.targs[0]) } else { return ERROR };
+            let r = pointer_region(cx, want);
+            cx.types.of(Ty::Ptr(r, t))
+        },
+        MemFromPtr => {
+            let t = typed(cx, s, c, None);
+            let Ty::Ptr(r, u) = cx.ty(t.t) else { return ERROR };
+            if u != U8 && u != ERROR { wrong(Rule::Type, line_of(cx, &c.args[0])) };
+            cx.types.of(Ty::Mem(r))
+        },
+        SlicePtr | BytesStorage | MemPtr | MemIntoPtr => address(cx, r, c, want),
+        PtrRead | PtrWrite | PtrRef | PtrMut | PtrCopy | PtrMove | PtrSlice | PtrSliceMut => {
+            let t = typed(cx, s, c, None);
+            exposed(cx, c, t);
+            t.ret
+        },
+        PtrOffset | PtrIsNull | PtrAlignOffset | PtrTag | PtrTagOf => plain(cx, s, c, None),
+        PtrFromAddr | LayoutOf | LayoutArray | LayoutNew | SizeOf | AlignOf | CharFromU32 => {
+            plain(cx, s, c, None)
+        },
+    }
+}
+
+// The region of a pointer that nothing the built-in is given names: the one it is wanted in, else
+// the code's own (R-Home clause 8).
+fn pointer_region(cx: &Cx, want: Option<TyId>) -> Region with Panic {
+    if let Some(w) = want { if let Ty::Ptr(r, _) = cx.ty(w) { return r } };
+    cx.here.ambient
+}
+
+// `alloc_raw<T>[c](n)`, `alloc_raw<T>[c](n, align)`.
+fn alloc_raw(cx: &mut Cx, s: Sig, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+    let t = typed(cx, s, c, None).t;
+    if is_opaque(cx, t) {
+        cx.wrong(Rule::UnsafeOpaque);
+    };
+    if c.args.len() == 2 { aligned(cx, &c.args[1], t) };
+    let Some(r) = backing(cx, &c.caps) else { return ERROR };
+    cx.types.of(Ty::Ptr(r, t))
+}
+
+// Reports the pointer operand of `c` where what it points to is not plain data.
+fn exposed(cx: &mut Cx, c: &Call, t: Typed) with Alloc, Panic, Report {
+    let Ty::Ptr(_, u) = cx.ty(t.t) else { return };
+    if is_opaque(cx, u) { wrong(Rule::UnsafeOpaque, line_of(cx, &c.args[0])) }
+}
+
+// Whether a `t` owns, at any depth, what the checker tracks: a continuation, a table, a region or a
+// closure (R-UnsafeOpaque).
+fn is_opaque(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let (left, met): (Buf<TyId>, Buf<TyId>) = (Buf::new(), Buf::new());
+    left.push(t);
+    while let Some(t) = left.pop() {
+        match cx.ty(t) {
+            Ty::Cont(_, _) | Ty::Queue(_, _) | Ty::NewQueue => return true,
+            Ty::Slots(_, _) | Ty::NewSlots | Ty::Owner(_, _, _) | Ty::Fn(_) => return true,
+            Ty::Boxed(_, u) | Ty::Rc(_, _, u) | Ty::Mutex(u) | Ty::Atomic(u) | Ty::Array(_, u) => {
+                left.push(u)
+            },
+            Ty::Named(d, _, args) => if !met.contains(&t) && met.len() < INSTANCES {
+                met.push(t);
+                parts(&cx.prog, &mut cx.types, d, None, args, &mut left)
+            },
+            _ => (),
+        }
+    };
+    false
+}
+
+// More instances than a type of a program holds: an expansive one has no last.
+const INSTANCES: usize = 512;
+
+// The most a declaration or a block is aligned to: a page.
+pub const PAGE: u64 = 4096;
+
+// The alignment `e` of a block of `t`s: a power of two known as the program is compiled, no less
+// than `t`'s own (W-Align clause 5).
+fn aligned(cx: &mut Cx, e: &Expr, t: TyId) with Alloc, Panic, Report {
+    if t == ERROR { return };
+    let fits = match length(cx, e) {
+        Known(n) => {
+            let least = if cx.is_open() { 1 } else { align(cx, t, 0) };
+            n.is_power_of_two() && least <= n <= PAGE
+        },
+        Hidden => true,
+        Length::None => false,
+    };
+    if !fits { wrong(Rule::Align, line_of(cx, e)) }
+}
+
+// The least alignment of a `t`, met `depth` types down.
+fn align(cx: &mut Cx, t: TyId, depth: usize) -> u64 with Alloc, Panic {
+    if INSTANCES < depth { return 1 };
+    match cx.ty(t) {
+        Ty::Unit | Ty::Never | Ty::Bool | Ty::Error => 1,
+        Ty::Fixed(i) => bytes(i),
+        Ty::Float(F32) | Ty::Char => 4,
+        Ty::Simd(Lit(n), l) | Ty::Mask(Lit(n), l) => n.saturating_mul(match l {
+            Lane::Int(i) => bytes(i),
+            Lane::Float(F32) => 4,
+            Lane::Float(F64) => 8,
+        }),
+        Ty::Array(_, u) | Ty::Atomic(u) => align(cx, u, depth + 1),
+        Ty::Mutex(u) => align(cx, u, depth + 1).max(8),
+        Ty::Named(d, _, args) => {
+            let most = cx.prog.data(d).align ?? 1;
+            let held: Buf<TyId> = Buf::new();
+            parts(&cx.prog, &mut cx.types, d, None, args, &mut held);
+            for &u in &held { most = most.max(align(cx, u, depth + 1)) };
+            most
+        },
+        _ => 8,
+    }
+}
+
+fn bytes(i: IntTy) -> u64 {
+    match i {
+        IntTy::U8 | I8 => 1,
+        U16 | I16 => 2,
+        U32 | I32 => 4,
+        _ => 8,
+    }
+}
+
+// What a capability does to the storage it serves.
+enum Does: forget copy {
+    Allocates,
+    Frees,
+}
+
+// Reports the capabilities of `c` where they are not the one that serves the region of `p`.
+fn serving(cx: &mut Cx, c: &Call, p: TyId, does: Does) with Alloc, Panic, Report {
+    let Ty::Ptr(r, _) = cx.ty(p) else { return };
+    if c.caps.len() != 1 {
+        cx.wrong(Rule::Arity);
+        return
+    };
+    let Some(g) = given(cx, &c.caps[0]) else { return };
+    let e = effect_of(cx, g);
+    let fits = e == name::ALLOC || does is Frees && e == name::FREE;
+    if !fits || served(cx, g) != r { wrong(Rule::Cap, cx.at) }
+}
+
+// The address of what the operand lends or is.
+fn address(cx: &mut Cx, r: Raw, c: &Call, want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
+    let t = operand(cx, &c.args[0], None);
+    if t == ERROR { return ERROR };
+    let of = cx.ty(t);
+    let lent = if let Ty::Borrow(_, u) = of { cx.ty(u) } else { Ty::Error };
+    match r {
+        SlicePtr => if let Ty::Slice(u) = lent {
+            let r = pointer_region(cx, want);
+            return cx.types.of(Ty::Ptr(r, u))
+        },
+        MemPtr => if let Ty::Mem(r) = lent { return cx.types.of(Ty::Ptr(r, U8)) },
+        MemIntoPtr => if let Ty::Mem(r) = of { return cx.types.of(Ty::Ptr(r, U8)) },
+        // Bytes of the allocator's own region (R-UnsafeScope clause 10).
+        _ => {
+            let bytes = t == BYTES_MUT
+                || if let (Ty::Borrow(Mutability::Mut, _), Ty::Array(_, u)) = (of, lent) {
+                    u == U8
+                } else {
+                    false
+                };
+            if bytes {
+                let own = if let Some(clause) = cx.here.clause { clause.own } else { None };
+                let Some(r) = own else { return cx.wrong(Rule::UnsafeScope) };
+                return cx.types.of(Ty::Ptr(r, U8))
+            }
+        },
+    };
+    wrong(Rule::Type, line_of(cx, &c.args[0]));
+    ERROR
+}

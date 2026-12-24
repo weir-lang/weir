@@ -6,8 +6,9 @@
 // capability of the enclosing item in scope and each enclosing local under a placeholder's name.
 // What the body does with a placeholder says how the struct holds the local: a `copy` one only
 // read is copied, another only read is borrowed, a written one is borrowed `&mut`, and so is an
-// `&mut` used by value, which is lent on. Once the enclosing item is settled, `settle` puts each
-// placeholder's place under `__self` in its place.
+// `&mut` used by value, which is lent on; what one only read through points to is lent `&`. Once
+// the enclosing item is settled, `settle` puts each placeholder's place under `__self` in its
+// place.
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, Eq};
 use std::string::{String};
@@ -305,9 +306,13 @@ fn uses(cx: &Cx, p: Part, at: At, held: &Buf<Capture>, out: &mut Buf<Capture>) w
     let at = if at == At::Value && lent_on(cx, n) { At::Write } else { at };
     let below = if at == At::Value { At::Read } else { at };
     match cx.core.get(n) {
-        Node::Var(x) => met(cx, x, at, held, out),
+        Node::Var(x) => met(cx, x, at, true, held, out),
         Node::Field(b, _) | Node::ReflectField(b, _) | Node::Deref(b, _) => {
-            uses(cx, Part::Node(b), below, held, out)
+            if let Node::Var(x) = cx.core.get(b) {
+                met(cx, x, below, false, held, out)
+            } else {
+                uses(cx, Part::Node(b), below, held, out)
+            }
         },
         Node::Borrow(m, b) => uses(cx, Part::Node(b), through(m), held, out),
         Node::Assign(l, r) => {
@@ -358,18 +363,32 @@ fn through(m: Mutability) -> At {
     }
 }
 
-// Core W local `x` used as `at`, if it is a placeholder.
-fn met(cx: &Cx, x: Name, at: At, held: &Buf<Capture>, out: &mut Buf<Capture>) with Alloc, Panic {
+// Core W local `x` used as `at`, if it is a placeholder; `whole`: not to reach a field or what it
+// points to.
+fn met(cx: &Cx, x: Name, at: At, whole: Bool, held: &Buf<Capture>, out: &mut Buf<Capture>) with
+    Alloc,
+    Panic,
+{
     let i = 0usize;
     while i < out.len() && out[i].placeholder != x { i += 1 };
     if i == out.len() {
         let found: Option<Capture> = None;
         for &h in held { if h.placeholder == x { found = Some(h) } };
         let Some(c) = found else { return };
-        c.mode = if is_copy(cx, c.ty) { Mode::Copy } else { Mode::Shared };
+        c.mode = if cx.form_of(c.ty) is Ty::Borrow(Mutability::Mut, _, _) {
+            Mode::Lent
+        } else if is_copy(cx, c.ty) {
+            Mode::Copy
+        } else {
+            Mode::Shared
+        };
         out.push(c)
     };
-    if at == At::Write { out[i].mode = Mode::Mut }
+    if at == At::Write {
+        out[i].mode = Mode::Mut
+    } else if whole && out[i].mode is Mode::Lent {
+        out[i].mode = Mode::Shared
+    }
 }
 
 // The region the captures live in, which the struct is homed in; none where they name none but
@@ -639,6 +658,10 @@ fn declare(
         let v = cx.mk(Node::Var(c.field), c.ty);
         let value = match c.mode {
             Mode::Copy => v,
+            Mode::Lent => {
+                let to = elab::place::one_deref(cx, v);
+                elab::place::one_borrow(cx, Mutability::Shared, to)
+            },
             Mode::Shared => elab::place::one_borrow(cx, Mutability::Shared, v),
             Mode::Mut => elab::place::one_borrow(cx, Mutability::Mut, v),
         };
@@ -737,6 +760,7 @@ fn held_as(cx: &mut Cx, c: Capture, home: Option<Region>, to: Region) -> TyId wi
     };
     match c.mode {
         Mode::Copy => t,
+        Mode::Lent => cx.types.borrow(Mutability::Shared, cx.types.pointee(t) ?? t),
         Mode::Shared => cx.types.borrow(Mutability::Shared, t),
         Mode::Mut => cx.types.borrow(Mutability::Mut, t),
     }
@@ -792,6 +816,11 @@ fn replace_at(cx: &mut Cx, c: Closing, cs: &Buf<Capture>, n: NodeId, own: TyId) 
         let field = Node::Field(this, q.field);
         let form = match q.mode {
             Mode::Copy => field,
+            Mode::Lent => {
+                let ty = held_as(cx, q, c.home, Region::Ambient);
+                cx.core.set_ty(n, ty);
+                field
+            },
             Mode::Shared | Mode::Mut => {
                 let ty = held_as(cx, q, c.home, Region::Ambient);
                 Node::Deref(cx.core.mk(field, ty), Span::none())

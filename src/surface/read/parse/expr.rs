@@ -953,6 +953,11 @@ impl<'s> Parser<'s> {
                 }),
                 "shield" => self.sub(SyntaxKind::ExprShield, |p| {
                     p.bump_kw();
+                    if p.is_sym(Sym::LParen) {
+                        return p.err_here(
+                            "`shield` starts a block, `shield { … }`: an op of that name is performed on its capability, `c.shield(…)`",
+                        );
+                    }
                     p.body_block()
                 }),
                 "within" if self.peek_at(1).kind == TokenKind::Ident => {
@@ -1186,19 +1191,20 @@ impl<'s> Parser<'s> {
         let m = self.begin();
         self.sub(SyntaxKind::ExprName, Self::name)?;
         let depth = self.depth;
-        while self.is_sym(Sym::Dot) {
+        let mut r = Ok(());
+        while r.is_ok() && self.is_sym(Sym::Dot) {
             self.descend()?;
             self.bump();
             let field = self.peek().kind;
             if matches!(field, TokenKind::Int(_, None) | TokenKind::Float(None)) {
                 self.bump();
             } else {
-                self.name()?;
+                r = self.name();
             }
             self.end(m, SyntaxKind::ExprField);
         }
         self.depth = depth;
-        Ok(())
+        r
     }
 
     /// Whether the `with` at the cursor, after a closure's parameters, starts its body and not
@@ -1303,7 +1309,9 @@ impl<'s> Parser<'s> {
         self.bump_kw();
         self.scrutinee()?;
         self.with_struct_lit(true, |p| {
-            p.comma_list(Sym::LBrace, Sym::RBrace, |p| {
+            p.expect_sym(Sym::LBrace)?;
+            while !p.is_sym(Sym::RBrace) && !p.is_eof() {
+                let mut ended = false;
                 p.sub(SyntaxKind::Arm, |p| {
                     p.pattern()?;
                     if p.is_kw("if") {
@@ -1313,10 +1321,58 @@ impl<'s> Parser<'s> {
                         })?;
                     }
                     p.expect_sym(Sym::FatArrow)?;
-                    p.expr_or_assign()
-                })
-            })
+                    if !p.starts_blocklike() {
+                        return p.expr_or_assign();
+                    }
+                    p.on_abort_chain(Self::arm_block)?;
+                    ended = matches!(p.children.last(), Some(Child::Node(n)) if Self::is_blocklike_kind(n.kind));
+                    Ok(())
+                })?;
+                if p.eat_sym(Sym::Comma) || ended && p.pattern_at() {
+                    continue;
+                }
+                if ended && !p.is_sym(Sym::RBrace) {
+                    return p.err_here(
+                        "a `match` arm whose body starts with a block ends at its `}`: to go on with an operator, write the block in parentheses, `(if c { a } else { b }) + 1`",
+                    );
+                }
+                if !p.is_sym(Sym::RBrace) {
+                    return p.expected("`,` before the next arm, or `}`");
+                }
+            }
+            p.expect_sym(Sym::RBrace)
         })
+    }
+
+    /// The body of an arm that starts with a block, which ends it as it ends a statement: only
+    /// `.` and `?` continue it, for `[`, `(`, `-` and `&` start the next arm's pattern.
+    fn arm_block(&mut self) -> PResult<()> {
+        let m = self.begin();
+        self.primary_expr()?;
+        match self.is_sym(Sym::LBracket) {
+            true => Ok(()),
+            false => self.postfix_tail(m),
+        }
+    }
+
+    /// Whether a pattern may start here.
+    fn pattern_at(&self) -> bool {
+        self.range_end_at(0)
+            || matches!(
+                self.peek().kind,
+                TokenKind::Ident
+                    | TokenKind::Kw
+                    | TokenKind::Str
+                    | TokenKind::ByteStr
+                    | TokenKind::Sym(
+                        Sym::Amp
+                            | Sym::AndAnd
+                            | Sym::LParen
+                            | Sym::LBracket
+                            | Sym::DotDot
+                            | Sym::DotDotEq
+                    )
+            )
     }
 
     pub(super) fn pattern(&mut self) -> PResult<()> {
@@ -1368,21 +1424,11 @@ impl<'s> Parser<'s> {
             // `..=b` or `..b`: a range open below.
             if (p.is_sym(Sym::DotDotEq) || p.is_sym(Sym::DotDot)) && p.range_end_at(1) {
                 p.bump();
-                p.range_end();
-                return Ok(());
+                return p.range_end();
             }
-            if p.range_end_at(0) {
-                p.range_end();
-                if p.eat_sym(Sym::DotDotEq) {
-                    if !p.range_end_at(0) {
-                        return p.expected("an integer, byte or `char` literal: `a..=b`, or `a..`");
-                    }
-                    p.range_end();
-                } else if p.eat_sym(Sym::DotDot) && p.range_end_at(0) {
-                    // `a..b`; `a..` alone is open above.
-                    p.range_end();
-                }
-                return Ok(());
+            if p.literal_at(0) {
+                p.range_end()?;
+                return p.range_tail();
             }
             // `"…"` or `b"…"`: a string literal, tested by equality.
             if matches!(p.peek().kind, TokenKind::Str | TokenKind::ByteStr) {
@@ -1416,7 +1462,10 @@ impl<'s> Parser<'s> {
             while p.eat_sym(Sym::ColonColon) {
                 p.ident()?;
             }
-            if p.is_sym(Sym::LParen) {
+            if p.is_sym(Sym::DotDot) || p.is_sym(Sym::DotDotEq) {
+                // `A..=b`, `A..b` or `A..`, `A` a `const`.
+                p.range_tail()?;
+            } else if p.is_sym(Sym::LParen) {
                 p.pattern_list(Sym::LParen, Sym::RParen, Self::pattern)?;
             } else if p.is_sym(Sym::LBrace) && !p.bare_pattern {
                 p.struct_pattern_fields()?;
@@ -1448,7 +1497,7 @@ impl<'s> Parser<'s> {
 
     /// One element of an array pattern: a pattern, the rest `..` or `x @ ..`, a `..` that the
     /// element's `,` or the closing `]` ends, or the segment `..[n]` or `x @ ..[n]`. `..`
-    /// followed by a literal is a range open below (`..=b`, `..b`), and `a..` one open above,
+    /// followed by a range's end is a range open below (`..=b`, `..b`), and `a..` one open above,
     /// whose `a` comes first.
     fn array_elem(&mut self) -> PResult<()> {
         let ends_at = |p: &Self, k: usize| {
@@ -1509,9 +1558,9 @@ impl<'s> Parser<'s> {
         self.expect_sym(Sym::RBracket)
     }
 
-    /// Whether a literal pattern or range endpoint starts `k` tokens on: an integer, byte or
-    /// `char` literal, or `-` and an integer (decision 4302).
-    fn range_end_at(&self, k: usize) -> bool {
+    /// Whether an integer, byte or `char` literal, or `-` and an integer (decision 4302), starts
+    /// `k` tokens on.
+    fn literal_at(&self, k: usize) -> bool {
         matches!(
             self.peek_at(k).kind,
             TokenKind::Int(..) | TokenKind::Char(_)
@@ -1519,11 +1568,40 @@ impl<'s> Parser<'s> {
             && matches!(self.peek_at(k + 1).kind, TokenKind::Int(..)))
     }
 
-    fn range_end(&mut self) {
+    /// Whether a range pattern's end starts `k` tokens on: a literal, or a `const`'s path.
+    fn range_end_at(&self, k: usize) -> bool {
+        self.literal_at(k) || self.peek_at(k).kind == TokenKind::Ident
+    }
+
+    fn range_end(&mut self) -> PResult<()> {
+        if self.peek().kind == TokenKind::Ident {
+            self.ident()?;
+            while self.eat_sym(Sym::ColonColon) {
+                self.ident()?;
+            }
+            return Ok(());
+        }
         if self.is_sym(Sym::Minus) {
             self.bump();
         }
         self.bump();
+        Ok(())
+    }
+
+    /// What may follow the first end of a range: `..=b`, `..b` or `..`, open above.
+    fn range_tail(&mut self) -> PResult<()> {
+        if self.eat_sym(Sym::DotDotEq) {
+            if !self.range_end_at(0) {
+                return self.expected(
+                    "an integer, byte or `char` literal, or a `const`: `a..=b`, or `a..`",
+                );
+            }
+            return self.range_end();
+        }
+        if self.eat_sym(Sym::DotDot) && self.range_end_at(0) {
+            return self.range_end();
+        }
+        Ok(())
     }
 
     /// `{ f: p, g, .. }` of a struct pattern: `g` alone is `g: g`, and `..`, last, stands for

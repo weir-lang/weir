@@ -39,13 +39,17 @@ fn block_inner(p: &mut Parser) -> Block with Alloc, Panic, Diag {
     let tail: Option<Box<Expr>> = None;
     loop {
         if p.eat_sym(Sym::RBrace) { break };
-        if p.eat_kw(b"let") {
+        if p.is_kw(b"let") {
+            let line = p.line();
+            p.bump();
             let name = p.ident();
             let t = if p.eat_sym(Sym::Colon) { Some(Box::new(ty(p))) } else { None };
             p.expect_sym(Sym::Assign);
+            let around = replace(&mut p.around, line);
             let init = expr(p);
+            p.around = around;
             p.expect_sym(Sym::Semi);
-            p.stmts.push(Stmt::Let(new LetStmt { name, ty: t, init }));
+            p.stmts.push(Stmt::Let(new LetStmt { name, ty: t, init, line }));
             continue
         };
         let e = assign_expr(p);
@@ -57,7 +61,17 @@ fn block_inner(p: &mut Parser) -> Block with Alloc, Panic, Diag {
             break
         }
     };
-    Block { stmts: p.stmts.split_off_checked(mark), tail }
+    Block { stmts: p.stmts.split_off_checked(mark), tail, end: p.last_line() }
+}
+
+// `e`, which `item` parses, under the line it starts at where that is not the line around it.
+fn at_line(p: &mut Parser, item: fn(&mut Parser) -> Expr) -> Expr with Alloc, Panic {
+    if p.starts.is_empty() { return item(p) };
+    let line = p.line();
+    let around = replace(&mut p.around, line);
+    let e = item(p);
+    p.around = around;
+    if line == around { e } else { Expr::At(line, Box::new(e)) }
 }
 
 // `open expr, … close` (`comma_list` over `expr`), its elements on `p.exprs` until the list
@@ -76,16 +90,23 @@ fn expr_list(p: &mut Parser, open: Sym, close: Sym) -> Buf<Expr> with Alloc, Pan
 
 // An expression (`expr`).
 pub fn expr(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
-    nested(p, expr_inner)
+    at_line(p, |q| nested(q, expr_inner))
+}
+
+// A comparison, where no `{` may start a struct literal's guard or an assignment.
+fn operand(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
+    at_line(p, |q| nested(q, cmp))
 }
 
 // An expression, or `place = e` where a statement, a `match` arm's body or a parenthesis may
 // assign.
 fn assign_expr(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
-    let e = expr(p);
-    if !p.eat_sym(Sym::Assign) { return e };
-    let rhs = expr(p);
-    Expr::Assign(Box::new(e), Box::new(rhs))
+    at_line(p, |q| {
+        let e = nested(q, expr_inner);
+        if !q.eat_sym(Sym::Assign) { return e };
+        let rhs = expr(q);
+        Expr::Assign(Box::new(e), Box::new(rhs))
+    })
 }
 
 fn expr_inner(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
@@ -117,7 +138,7 @@ fn cmp(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
         _ => return lhs,
     };
     p.bump();
-    let rhs = nested(p, add);
+    let rhs = at_line(p, |q| nested(q, add));
     Expr::Binary(op, Box::new(lhs), Box::new(rhs))
 }
 
@@ -143,7 +164,7 @@ fn add(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
         p.descend();
         levels += 1;
         p.bump();
-        let rhs = mul(p);
+        let rhs = at_line(p, |q| mul(q));
         lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
     };
     p.depth -= levels;
@@ -156,7 +177,7 @@ fn mul(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     while p.eat_sym(Sym::WrapMul) {
         p.descend();
         levels += 1;
-        let rhs = unary(p);
+        let rhs = at_line(p, |q| unary(q));
         lhs = Expr::Binary(BinOp::WrapMul, Box::new(lhs), Box::new(rhs));
     };
     p.depth -= levels;
@@ -231,9 +252,10 @@ fn field_inits(p: &mut Parser) -> Buf<FieldInit> with Alloc, Panic, Diag {
 }
 
 fn field_init(p: &mut Parser) -> FieldInit with Alloc, Panic, Diag {
+    let line = p.line();
     let name = p.ident();
     p.expect_sym(Sym::Colon);
-    FieldInit { name, value: expr(p) }
+    FieldInit { name, value: expr(p), line }
 }
 
 fn with_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
@@ -547,7 +569,7 @@ fn par_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     if !p.eat(zero) { p.expected("`0` (a `par` range starts at 0)") };
     p.expect_sym(Sym::Dot);
     p.expect_sym(Sym::Dot);
-    let n = nested(p, cmp);
+    let n = operand(p);
     let body = block(p);
     Expr::Par(new ParExpr { cap, var, n, body })
 }
@@ -618,6 +640,8 @@ fn name_expr(p: &mut Parser, id: String) -> Expr with Alloc, Panic, Diag {
 struct IfArm {
     cond: Expr,
     then: Block,
+    // The line of the `if` after its `else`.
+    next: u32,
 }
 
 // `if c { … } else if … else { … }` after the first `if`; parsed as a loop so a long chain costs
@@ -626,14 +650,14 @@ fn if_chain(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     let arms: Buf<IfArm> = Buf::new();
     let levels = 0u32;
     let last = loop {
-        let cond = nested(p, cmp);
+        let cond = operand(p);
         let then = block(p);
         p.expect_kw(b"else");
         if !p.is_kw(b"if") {
             let els = block(p);
             break Expr::If(new IfExpr { cond, then, otherwise: els })
         };
-        arms.push(IfArm { cond, then });
+        arms.push(IfArm { cond, then, next: p.line() });
         p.descend();
         levels += 1;
         p.bump();
@@ -641,7 +665,8 @@ fn if_chain(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     p.depth -= levels;
     let e = last;
     while let Some(arm) = arms.pop() {
-        let IfArm { cond, then } = arm;
+        let IfArm { cond, then, next } = arm;
+        if next != p.around { e = Expr::At(next, Box::new(e)) };
         let otherwise = Block { stmts: Buf::new(), tail: Some(Box::new(e)) };
         e = Expr::If(new IfExpr { cond, then, otherwise });
     };
@@ -659,7 +684,7 @@ fn match_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
         let arms = comma_list(p, Sym::LBrace, Sym::RBrace, match_arm);
         return Expr::Match(MatchMode::Borrow(m), Box::new(s), arms)
     };
-    let s = nested(p, cmp);
+    let s = operand(p);
     let arms = comma_list(p, Sym::LBrace, Sym::RBrace, match_arm);
     Expr::Match(MatchMode::Value, Box::new(s), arms)
 }
@@ -679,6 +704,7 @@ fn spanned_ident(p: &mut Parser) -> SpannedName with Alloc, Panic, Diag {
 
 // `V(b, …) | … => body`.
 fn match_arm(p: &mut Parser) -> MatchArm with Alloc, Panic, Diag {
+    let line = p.line();
     let pats: Buf<VariantPat> = Buf::new();
     // The range of the first binder other than `_`.
     let named: Option<(usize, usize)> = None;
@@ -706,17 +732,19 @@ fn match_arm(p: &mut Parser) -> MatchArm with Alloc, Panic, Diag {
     };
     p.expect_sym(Sym::FatArrow);
     let body = assign_expr(p);
-    MatchArm { pats, body }
+    MatchArm { pats, body, line }
 }
 
 // `[v](b)` of a reflected `match`: the variant binder and the payload's, if written.
 struct ReflectPat {
     variant: String,
     binder: Option<String>,
+    line: u32,
 }
 
 fn reflect_pat(p: &mut Parser) -> ReflectPat with Alloc, Panic, Diag {
     p.expect_sym(Sym::LBrace);
+    let line = p.line();
     p.expect_sym(Sym::LBracket);
     let variant = p.ident();
     p.expect_sym(Sym::RBracket);
@@ -728,7 +756,7 @@ fn reflect_pat(p: &mut Parser) -> ReflectPat with Alloc, Panic, Diag {
         None
     };
     p.expect_sym(Sym::FatArrow);
-    ReflectPat { variant, binder }
+    ReflectPat { variant, binder, line }
 }
 
 // `{ [v](p) => e₁, _ => e₂ }` after `match &x` (W-FieldLoop clause 6).
@@ -737,7 +765,7 @@ fn variant_match_rest(p: &mut Parser, mutability: Mutability, scrutinee: Expr) -
     Panic,
     Diag,
 {
-    let ReflectPat { variant, binder } = reflect_pat(p);
+    let ReflectPat { variant, binder, line } = reflect_pat(p);
     let then = assign_expr(p);
     p.expect_sym(Sym::Comma);
     if p.word() != b"_" { p.expected("`_` (a reflected `match` ends with a wildcard arm)") };
@@ -754,6 +782,7 @@ fn variant_match_rest(p: &mut Parser, mutability: Mutability, scrutinee: Expr) -
         binder,
         then: Box::new(then),
         otherwise: Some(Box::new(otherwise)),
+        line,
     })
 }
 
@@ -763,7 +792,7 @@ fn reflect_match_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     p.expect_sym(Sym::Amp);
     let mutability = mutability(p);
     let scrutinee = nested(p, unary);
-    let ReflectPat { variant, binder } = reflect_pat(p);
+    let ReflectPat { variant, binder, line } = reflect_pat(p);
     p.comptime.push(Binder { name: variant.clone(), field: false });
     let arm = assign_expr(p);
     p.comptime.pop();
@@ -777,6 +806,7 @@ fn reflect_match_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
         binder,
         then: Box::new(arm),
         otherwise: None,
+        line,
     })
 }
 
@@ -834,11 +864,11 @@ fn for_rest(p: &mut Parser) -> Expr with Alloc, Panic, Diag {
     let label = opt_label(p);
     let var = p.ident();
     p.expect_kw(b"in");
-    let lo = nested(p, cmp);
+    let lo = operand(p);
     p.expect_sym(Sym::Dot);
     p.expect_sym(Sym::Dot);
     let inclusive = p.eat_sym(Sym::Assign);
-    let hi = nested(p, cmp);
+    let hi = operand(p);
     Expr::For(new ForExpr {
         label,
         var,

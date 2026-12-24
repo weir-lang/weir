@@ -1,0 +1,543 @@
+// The program's declarations as the rules read them: the prelude's, then the file's, by kind, a row
+// each, with every name in a type resolved. check::read fills the rows before any body is judged,
+// and nothing writes them after.
+//
+// A row is copied, never borrowed across a judgement, and a list in one is a `Span` of its table.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::map::{HashMap};
+use ast::{Destr, Dispatch, Evaluable, FactOp, Foreign, Kind, Policy, Recv};
+use check::types::{CapTy, ConstId, DataId, EffectId, Inst, ParamId, Region, RegionId, Ty, TyId};
+use check::footprint::{Write};
+use check::types::{Types};
+use elab::name::{Name};
+use elab::wide::{Wide};
+use table::{List, Span, rows};
+
+pub struct FnId(pub u32): forget copy;
+
+pub struct HandlerId(pub u32): forget copy;
+
+pub struct LimitId(pub u32): forget copy;
+
+impl Eq for FnId = DeriveEq;
+impl Hash for FnId = DeriveHash;
+impl Eq for HandlerId = DeriveEq;
+impl Hash for HandlerId = DeriveHash;
+impl Eq for LimitId = DeriveEq;
+
+pub enum Item: forget copy {
+    Fn(FnId),
+    Data(DataId),
+    // Variant `.1` of enum `.0`.
+    Variant(DataId, u32),
+    Effect(EffectId),
+    Handler(HandlerId),
+    Const(ConstId),
+    Limit(LimitId),
+}
+
+// Where an item is written: `given` for the prelude, whose bodies are not judged again.
+pub struct Site: forget copy {
+    pub line: u32,
+    pub given: Bool,
+}
+
+pub enum Sort: forget copy {
+    Type,
+    // `r: region`, and what a type that names it says.
+    Region(RegionId),
+}
+
+// A type or region parameter.
+pub struct TParam: forget copy {
+    pub name: Name,
+    pub sort: Sort,
+    // `None`: unwritten, `destruct`, or `forget` where it is `copy` (R-TypeBound clause 1).
+    pub destr: Option<Destr>,
+    pub copy: Bool,
+    pub portable: Bool,
+    pub fix: Bool,
+    pub owned: Bool,
+    // The capabilities a `drops { … }` names.
+    pub drops: Option<Span<Name>>,
+    pub reflect: Option<Reflect>,
+    pub canon: Span<CanonBound>,
+    pub default: Option<TyId>,
+    pub line: u32,
+}
+
+impl TParam {
+    pub fn is_type(self) -> Bool {
+        self.sort is Sort::Type
+    }
+}
+
+pub struct Reflect: forget copy {
+    pub structs_only: Bool,
+    pub traits: Span<EffectId>,
+}
+
+// `canon(E<args>)`: the arguments after the parameter itself.
+pub struct CanonBound: forget copy {
+    pub effect: EffectId,
+    pub args: List<TyId>,
+}
+
+pub enum Held: forget copy {
+    No,
+    Task,
+    Group(Name),
+}
+
+// A parameter, a struct's field or a handler's.
+pub struct Param: forget copy {
+    pub name: Name,
+    pub ty: TyId,
+    pub held: Held,
+    pub keep: Bool,
+    pub mutable: Bool,
+    pub out: Bool,
+    pub line: u32,
+}
+
+pub struct CapParam: forget copy {
+    pub name: Name,
+    // `None` where it names no effect, which is reported at the declaration.
+    pub ty: Option<CapTy>,
+    pub reserve: Bool,
+    pub line: u32,
+}
+
+// A comparison a signature or a struct declares (R-EntryFact, R-EnsureFact, R-Invariant).
+pub struct Fact: forget copy {
+    pub guard: Option<Guarded>,
+    pub lhs: FactTerm,
+    pub op: FactOp,
+    pub rhs: FactTerm,
+}
+
+// `variant(binder) =>`.
+pub struct Guarded: forget copy {
+    pub variant: Name,
+    pub binder: Name,
+}
+
+// A path of names, empty for a constant, plus a number and `const`s.
+pub struct FactTerm: forget copy {
+    pub path: Span<Name>,
+    pub c: Wide,
+    pub consts: Span<FactConst>,
+}
+
+pub struct FactConst: forget copy {
+    pub name: Name,
+    pub negative: Bool,
+}
+
+pub struct Fn: forget copy {
+    pub name: Name,
+    pub site: Site,
+    pub public: Bool,
+    pub test: Bool,
+    pub evaluable: Evaluable,
+    pub tparams: Span<TParam>,
+    pub caps: Span<CapParam>,
+    pub params: Span<Param>,
+    pub ret: TyId,
+    pub lends: Lends,
+    pub requires: Span<Fact>,
+    pub ensures: Span<Fact>,
+    pub writes: Span<Write>,
+    // What an `extern` declares.
+    pub foreign: Option<Extern>,
+    // What `within B` holds it to.
+    pub limit: Option<Admits>,
+    // Whether the type of a callback it takes has a limit of its own.
+    pub vouched: Bool,
+}
+
+// What a function's result may borrow of its arguments, a bit for each parameter (R-Escape clause 2).
+pub struct Lends: forget copy {
+    // What the argument borrows, and all behind it.
+    pub whole: u64,
+    // What a field of what it points to borrows.
+    pub inner: u64,
+    // Whether one is a range of elements, a loan of its own (R-Loan clause 28).
+    pub ranged: Bool,
+}
+
+// What one that declares no origins may.
+pub const ALL: Lends = Lends { whole: 0xffff_ffff_ffff_ffff, inner: 0, ranged: false };
+
+pub struct Extern: forget copy {
+    // Whether it links a C symbol.
+    pub linked: Bool,
+    // The effects and ground atoms its row names; `None`: undeclared.
+    pub row: Option<Span<Name>>,
+}
+
+pub struct Variant: forget copy {
+    pub name: Name,
+    pub fields: List<TyId>,
+    pub line: u32,
+}
+
+pub enum Shape: forget copy {
+    Struct(Span<Param>),
+    Enum(Span<Variant>),
+}
+
+// A struct or an enum.
+pub struct Data: forget copy {
+    pub name: Name,
+    // The name the program wrote, which reflection yields.
+    pub shown: Name,
+    pub site: Site,
+    pub tparams: Span<TParam>,
+    pub destr: Destr,
+    pub fix: Bool,
+    pub affine: Bool,
+    pub copy: Bool,
+    pub align: Option<u64>,
+    // `unsafe portable(T, …)`.
+    pub unsafe_portable: Option<Span<Name>>,
+    // Whether its values have a home (R-Home clause 1).
+    pub homed: Bool,
+    // Whether one holds its home's owner, itself or in a struct in that home (R-Home clause 15).
+    pub owned: Bool,
+    pub shape: Shape,
+    // Its canonical abort consumer.
+    pub on_abort: Option<Name>,
+    // The capabilities of its `drop`.
+    pub drop: Option<Span<CapParam>>,
+    // The facts of its `invariant`s, and the fields one names.
+    pub invariant: Span<Fact>,
+    pub bounded: Span<Name>,
+}
+
+pub struct Op: forget copy {
+    pub name: Name,
+    pub kind: Kind,
+    pub params: Span<Param>,
+    pub ret: TyId,
+    pub lends: Lends,
+    // Whether its result may borrow the state: `None` where it declares no origins (R-HandOut
+    // clauses 5 and 6).
+    pub state: Option<Bool>,
+    pub row: Option<Span<Name>>,
+    pub terminates: Bool,
+    pub ensures: Span<Fact>,
+    pub line: u32,
+}
+
+pub struct Effect: forget copy {
+    pub name: Name,
+    pub site: Site,
+    pub tparams: Span<TParam>,
+    pub parents: Span<EffectId>,
+    // Its own.
+    pub ops: Span<Op>,
+    // Every effect whose capability one of its serves as, itself first (W-Cap clause 7).
+    pub includes: Span<EffectId>,
+    // Whether its capabilities serve a region: they carry one.
+    pub regional: Bool,
+}
+
+pub struct Clause: forget copy {
+    pub op: Name,
+    pub kind: Kind,
+    // Its parameters as it writes them.
+    pub params: Span<Param>,
+    pub cont: Option<Name>,
+    pub line: u32,
+}
+
+pub struct Handler: forget copy {
+    pub name: Name,
+    pub site: Site,
+    pub tparams: Span<TParam>,
+    pub caps: Span<CapParam>,
+    pub fields: Span<Param>,
+    // The effect it handles, and at what; `None` where that is none.
+    pub effect: Option<EffectAt>,
+    pub recv: Recv,
+    pub policy: Policy,
+    pub dispatch: Dispatch,
+    pub fix: Bool,
+    pub destr: Destr,
+    // `region c`: the capability whose region an allocator serves.
+    pub serves: Option<Name>,
+    pub foreign: Option<Foreign>,
+    pub clauses: Span<Clause>,
+    pub finally: Bool,
+}
+
+// An effect at its type arguments, defaults filled.
+pub struct EffectAt: forget copy {
+    pub effect: EffectId,
+    pub args: List<TyId>,
+}
+
+impl Eq for EffectAt = DeriveEq;
+impl Hash for EffectAt = DeriveHash;
+
+// `canon<σ̄> E<τ̄> = H<ā>;`.
+pub struct Canon: forget copy {
+    pub site: Site,
+    pub tparams: Span<TParam>,
+    pub of: EffectAt,
+    pub handler: HandlerId,
+    pub args: List<TyId>,
+}
+
+pub struct Const: forget copy {
+    pub name: Name,
+    pub site: Site,
+    pub ty: TyId,
+    // Its value where a length may name it.
+    pub length: Option<u64>,
+}
+
+pub struct Limit: forget copy {
+    pub name: Name,
+    pub site: Site,
+    // `None` until check::limits finds it, and for one defined through itself.
+    pub admits: Option<Admits>,
+}
+
+// The ops of the effects listed alone (`only`) or of all but those, and the ground atoms, a bit each
+// in the order of `ast::GroundAtom`.
+pub struct Admits: forget copy {
+    pub listed: Span<EffectId>,
+    pub only: Bool,
+    pub ground: u8,
+    // Whether its edges hold S.
+    pub suspends: Bool,
+}
+
+pub struct Prog {
+    pub fns: Buf<Fn>,
+    pub datas: Buf<Data>,
+    pub effects: Buf<Effect>,
+    pub handlers: Buf<Handler>,
+    pub consts: Buf<Const>,
+    pub canons: Buf<Canon>,
+    pub limits: Buf<Limit>,
+    pub tparams: Buf<TParam>,
+    pub canon_bounds: Buf<CanonBound>,
+    pub params: Buf<Param>,
+    pub caps: Buf<CapParam>,
+    pub variants: Buf<Variant>,
+    pub ops: Buf<Op>,
+    pub clauses: Buf<Clause>,
+    pub effect_ids: Buf<EffectId>,
+    pub names: Buf<Name>,
+    pub facts: Buf<Fact>,
+    pub fact_consts: Buf<FactConst>,
+    pub writes: Buf<Write>,
+    // The name of each region binder.
+    pub regions: Buf<Name>,
+    // The effects whose handlers `canon` finds (check::canon).
+    pub traits: Buf<EffectId>,
+    // The first item of each name; a second one is reported (check::read).
+    items: HashMap<Name, Item>,
+    // The places in `canons` of those that may serve a type.
+    serving: HashMap<Head, Buf<u32>>,
+}
+
+// An effect and the struct or enum a type of it is; `None`: of any other type, or a type parameter.
+struct Head: forget copy {
+    effect: EffectId,
+    data: Option<DataId>,
+}
+
+impl Eq for Head = DeriveEq;
+impl Hash for Head = DeriveHash;
+
+pub fn count(n: usize) -> u32 with Panic {
+    u32::try_from(n).expect("a table's rows fit 32 bits")
+}
+
+impl Prog {
+    pub fn new() -> Prog with Alloc {
+        Prog {
+            fns: Buf::new(),
+            datas: Buf::new(),
+            effects: Buf::new(),
+            handlers: Buf::new(),
+            consts: Buf::new(),
+            canons: Buf::new(),
+            serving: HashMap::new(),
+            limits: Buf::new(),
+            tparams: Buf::new(),
+            canon_bounds: Buf::new(),
+            params: Buf::new(),
+            caps: Buf::new(),
+            variants: Buf::new(),
+            ops: Buf::new(),
+            clauses: Buf::new(),
+            effect_ids: Buf::new(),
+            names: Buf::new(),
+            facts: Buf::new(),
+            fact_consts: Buf::new(),
+            writes: Buf::new(),
+            regions: Buf::new(),
+            traits: Buf::new(),
+            items: HashMap::new(),
+        }
+    }
+
+    // Names item `i`; whether nothing had the name.
+    pub fn name(&mut self, n: Name, i: Item) -> Bool with Alloc {
+        if self.items.contains_key(&n) { return false };
+        self.items.insert(n, i);
+        true
+    }
+
+    pub fn item(&self, n: Name) -> Option<Item> {
+        self.items.get(&n).copied()
+    }
+
+    // A new region binder called `n`.
+    pub fn region(&mut self, n: Name) -> Region with Alloc, Panic {
+        let r = RegionId(count(self.regions.len()));
+        self.regions.push(n);
+        Region::Of(r)
+    }
+
+    pub fn fun(&self, f: FnId) -> Fn with Panic {
+        self.fns[usize::from(f.0)]
+    }
+
+    pub fn data(&self, d: DataId) -> Data with Panic {
+        self.datas[usize::from(d.0)]
+    }
+
+    pub fn effect(&self, e: EffectId) -> Effect with Panic {
+        self.effects[usize::from(e.0)]
+    }
+
+    pub fn handler(&self, h: HandlerId) -> Handler with Panic {
+        self.handlers[usize::from(h.0)]
+    }
+
+    pub fn constant(&self, c: ConstId) -> Const with Panic {
+        self.consts[usize::from(c.0)]
+    }
+
+    pub fn tparam(&self, p: ParamId) -> TParam with Panic {
+        self.tparams[usize::from(p.0)]
+    }
+
+    pub fn effect_named(&self, n: Name) -> Option<EffectId> {
+        let Some(Item::Effect(e)) = self.item(n) else { return None };
+        Some(e)
+    }
+
+    // Adds `c`, whose `Self` has the head `data`.
+    pub fn serve(&mut self, c: Canon, data: Option<DataId>) with Alloc, Panic {
+        let at = count(self.canons.len());
+        self.serving.get_or_insert_with(Head { effect: c.of.effect, data }, || Buf::new()).push(at);
+        self.canons.push(c)
+    }
+
+    // The places in `canons` of those of `e` whose `Self` has the head `data`.
+    pub fn serving(&self, e: EffectId, data: Option<DataId>) -> &[u32] {
+        match self.serving.get(&Head { effect: e, data }) {
+            Some(l) => &l[..],
+            None => &[],
+        }
+    }
+
+    // The fields of a struct; an enum has none of its own.
+    pub fn fields(&self, d: DataId) -> &[Param] with Panic {
+        let Shape::Struct(fs) = self.datas[usize::from(d.0)].shape else { return &[] };
+        rows(&self.params, fs)
+    }
+
+    pub fn variants_of(&self, d: DataId) -> &[Variant] with Panic {
+        let Shape::Enum(vs) = self.datas[usize::from(d.0)].shape else { return &[] };
+        rows(&self.variants, vs)
+    }
+
+    pub fn variant(&self, d: DataId, v: u32) -> Variant with Panic {
+        self.variants_of(d)[usize::from(v)]
+    }
+
+    // Every type a value of `d` holds, a struct's fields' or its variants' payloads', in `out`.
+    pub fn held(&self, ts: &Types, d: DataId, out: &mut Buf<TyId>) with Alloc, Panic {
+        for f in self.fields(d) { out.push(f.ty) };
+        for v in self.variants_of(d) { out.extend_from_slice(ts.tys(v.fields)) }
+    }
+
+    // Op `n` of a capability of `e`: its own, or one an effect it includes declares.
+    pub fn op(&self, e: EffectId, n: Name) -> Option<Op> with Panic {
+        for &i in rows(&self.effect_ids, self.effect(e).includes) {
+            for &o in rows(&self.ops, self.effect(i).ops) { if o.name == n { return Some(o) } }
+        };
+        None
+    }
+
+    // Whether a capability of `have` is one of `want` (W-Cap clause 7).
+    pub fn includes(&self, have: EffectId, want: EffectId) -> Bool with Panic {
+        rows(&self.effect_ids, self.effect(have).includes).contains(&want)
+    }
+
+    // The type parameters among `ps`, which its type arguments stand for in order.
+    pub fn types_of(&self, ps: Span<TParam>, out: &mut Buf<ParamId>) with Alloc, Panic {
+        for p in rows(&self.tparams, ps), i in ps.at.. { if p.is_type() { out.push(ParamId(i)) } }
+    }
+
+    // `args` for effect `e`, those left out at their defaults, which may name the ones before them.
+    pub fn filled(&self, ts: &mut Types, e: EffectId, args: List<TyId>) -> List<TyId> with
+        Alloc,
+        Panic,
+    {
+        let ps = self.effect(e).tparams;
+        let all: Buf<TyId> = Buf::from_slice(ts.tys(args));
+        for p in rows(&self.tparams, ps), i in 0.. {
+            if i < all.len() { continue };
+            let Some(d) = p.default else { break };
+            let so_far = ts.list(&all);
+            let inst = self.inst(ts, ps, so_far);
+            all.push(ts.at(d, &inst))
+        };
+        ts.list(&all)
+    }
+
+    // What `ps` stand for at type arguments `args`, regions left as they are.
+    pub fn inst(&self, ts: &Types, ps: Span<TParam>, args: List<TyId>) -> Inst with Alloc, Panic {
+        let i = Inst::new();
+        let of: Buf<ParamId> = Buf::new();
+        self.types_of(ps, &mut of);
+        // A count that is not the parameters' is reported where the arguments are written.
+        for (p, t) in of.iter().zip(ts.tys(args).iter()) { i.types.push((*p, *t)) };
+        i
+    }
+
+    // Settles which structs are owned, once every field is read.
+    pub fn settle_owned(&mut self, ts: &Types) with Alloc, Panic {
+        // By struct, those that hold one in their home.
+        let holders: Buf<Buf<DataId>> = Buf::new();
+        for _ in &self.datas { holders.push(Buf::new()) };
+        let left: Buf<DataId> = Buf::new();
+        for i in 0..self.datas.len() {
+            let d = DataId(count(i));
+            if !self.datas[i].homed { continue };
+            for f in self.fields(d) {
+                match ts.get(f.ty) {
+                    Ty::Owner(_, Some(Region::Home), _) => left.push(d),
+                    Ty::Named(e, Some(Region::Home), _) => holders[usize::from(e.0)].push(d),
+                    _ => (),
+                }
+            }
+        };
+        while let Some(d) = left.pop() {
+            let i = usize::from(d.0);
+            if self.datas[i].owned { continue };
+            self.datas[i].owned = true;
+            for &h in &holders[i] { left.push(h) }
+        }
+    }
+}

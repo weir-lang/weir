@@ -1,9 +1,8 @@
 // corpus.md §5.O.3 R-owner-replace-arena-field ❌ R-Escape, W-Type
 
-// R-owner-replace-field with an arena: `s.r: Ref[home] P` outlives the arena `replace` swaps out of `s.a` (region-liveness monitor).
-//~ ERROR W-Type @15
-//~ ERROR R-Escape @17
-//~ ERROR R-Escape @18
+// R-owner-replace-field with an arena: `s.r: Ref[home] P` outlives the arena `replace` swaps out of `s.a` (region-liveness monitor). `destroy s` is not reported: only the refused `replace` parts `s` from the owner of its home (decision 15985).
+//~ ERROR W-Type @14
+//~ ERROR R-Escape @16
 //~ UNCHECKED violation region-liveness
 struct P: forget { x: Int }
 struct S: destruct { a: Arena, r: Option<Ref[home] P> }

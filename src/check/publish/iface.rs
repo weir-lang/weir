@@ -10,6 +10,16 @@ use super::*;
 #[cfg(debug_assertions)]
 use declared::below;
 
+/// Record `k` of code handed to a suspending op (R-Envelope clause 13), its capabilities named
+/// by `name`.
+fn kept_line((who, u, op): &Kept, name: impl Fn(usize) -> String) -> String {
+    let who = match who {
+        Taker::Cap(x, by) => format!("code taking the edges of {}.{by}", name(*x)),
+        Taker::Callback(g) => format!("callback {g}"),
+    };
+    format!("hands to {}.{op} {who}", name(*u))
+}
+
 /// The component of a handled body or a `with`'s type that a handler's fact holds by: the
 /// resume envelope or answer bound wider than step `s` (`IfaceStep`).
 fn iface_cause(s: IfaceStep) -> String {
@@ -254,6 +264,9 @@ fn eff(
             name(*x),
             name(*u)
         ));
+    }
+    for k in &e.kept {
+        parts.push(kept_line(k, name));
     }
     parts.extend(loan_lines(&e.loans, name));
     parts.join("; ")
@@ -566,6 +579,9 @@ impl<'p> Checker<'p> {
                 Part::Fact,
                 format!("hands a closure entering {} to {}", name(x), name(u)),
             );
+        }
+        for k in &s.kept {
+            push(Part::Fact, kept_line(k, |i| name(&i)));
         }
         if !s.cleanup_on.is_empty() {
             push(

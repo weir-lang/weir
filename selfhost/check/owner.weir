@@ -1,0 +1,261 @@
+// Region owners, and the handles into what they own (docs/core.md R-Owner, R-RegionRef, R-GenCheck
+// clause 4, R-Home clause 6): the region an owner operand names, and the release list its type
+// gathers.
+use ast::{Call, Count, Destr, Expr, RegionClass};
+use builtin::{Generational, Op};
+use check::builtin::{backing, plain, supplied};
+use check::cx::{Cx, LocalId};
+use check::decl::{count};
+use check::expr::{bare, expect_at, line_of};
+use check::gets::{keep_stored};
+use check::kind::{Owns};
+use check::literal::{placed};
+use check::par;
+use check::origin;
+use check::place::{is_place, local, node_copied, operand, place};
+use check::report::{Report, Rule};
+use check::sig::{Sig, Takes};
+use check::types::{BOOL, ERROR, NEVER, NO_TYS, Region, Ty, TyId};
+use refuse::{Refuse};
+use std::buf::{Buf};
+use table::{List};
+
+// An owner's own built-in, and those of a counted cell.
+pub fn call(cx: &mut Cx, o: Op, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+    match o {
+        Arena => made(cx, RegionClass::Arena, c),
+        Tracked => made(cx, RegionClass::Tracked, c),
+        Pool => made(cx, RegionClass::Pool, c),
+        Counted(k) => counted(cx, k, c),
+        Clone(k) => cloned(cx, k, c),
+        _ => Panic.panic("a built-in that makes an owner or a cell"),
+    }
+}
+
+// Tells the loans that the owner `e` names is gone, where it is: its use is R-Owner's mistake.
+fn missed(cx: &mut Cx, e: &Expr) with Alloc, Panic {
+    let l = local(cx, e) ?? return;
+    if cx.here.flow.is_gone(l) { origin::misses(cx, l) }
+}
+
+fn made(cx: &mut Cx, class: RegionClass, c: &Call) -> TyId with Alloc, Panic, Report {
+    backing(cx, &c.caps);
+    cx.types.of(Ty::Owner(class, None, NO_TYS))
+}
+
+// `rc[c](v)`, `arc[c](v)`.
+fn counted(cx: &mut Cx, k: Count, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+    let Some(r) = backing(cx, &c.caps) else { return ERROR };
+    let mark = cx.gets.mark();
+    let t = placed(cx, &c.args[0], Some(r), None);
+    let known = !cx.types.has_error(t);
+    let linear = known && cx.is_linear(t);
+    match owner_of(cx, r) {
+        Some((_, RegionClass::Tracked)) => {
+            if linear {
+                cx.wrong(Rule::RegionRef);
+            };
+            keep_stored(cx, t, r, Rule::RegionRef, mark);
+            released(cx, r, None, t)
+        },
+        Some((_, RegionClass::Pool)) => {
+            cx.wrong(Rule::RegionRef);
+        },
+        // Cells in a cycle are never destroyed, which an owner may not depend on (clause 10).
+        _ => if linear || known && cx.owns(t).any(Owns::MAY_OWN) {
+            cx.wrong(Rule::RegionRef);
+        },
+    };
+    let t = unbranded(cx, t);
+    cx.types.of(Ty::Rc(k, r, t))
+}
+
+// `rc_clone(&c)`, `arc_clone(&c)`.
+fn cloned(cx: &mut Cx, k: Count, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+    let t = operand(cx, &c.args[0], None);
+    if t == ERROR { return ERROR };
+    if let Ty::Borrow(_, u) = cx.ty(t) {
+        match (cx.ty(u), k) {
+            (Ty::Rc(Plain, _, _), Plain) | (Ty::Rc(Atomic, _, _), Atomic) | (Ty::Error, _) => {
+                return u
+            },
+            _ => (),
+        }
+    };
+    cx.wrong(Rule::Type)
+}
+
+// `t` as storage no binder names holds it: an owner there forgets its brand (W-Type clause 2).
+pub fn unbranded(cx: &mut Cx, t: TyId) -> TyId with Alloc, Panic {
+    if cx.ty(t) is Ty::Owner(_, Some(_), _) { cx.types.branded(t, None) } else { t }
+}
+
+// The owner an operand names.
+struct Owner: forget copy {
+    region: Region,
+    class: RegionClass,
+    // The release list the type of its place fixes; none of an owner local, whose own grows.
+    declared: Option<List<TyId>>,
+}
+
+// The owner that `e` is or lends; reported where it is none, or names no region.
+fn owner(cx: &mut Cx, e: &Expr) -> Option<Owner> with Alloc, Panic, Report, Refuse {
+    if !is_place(e) {
+        cx.wrong(Rule::Type);
+        return None
+    };
+    let t = place(cx, e);
+    if t == ERROR { return None };
+    missed(cx, e);
+    let u = t;
+    while let Ty::Borrow(_, v) | Ty::Boxed(_, v) | Ty::Ref(_, v) | Ty::Rc(_, _, v) = cx.ty(u) {
+        u = v
+    };
+    let Ty::Owner(class, _, list) = cx.ty(u) else {
+        cx.wrong(if bare(e) is Expr::Var(_) { Rule::Name } else { Rule::Type });
+        return None
+    };
+    let Some(region) = cx.types.brand(t) else {
+        cx.wrong(Rule::Name);
+        return None
+    };
+    let grows = u == t && bare(e) is Expr::Var(_);
+    Some(Owner { region, class, declared: if grows { None } else { Some(list) } })
+}
+
+// The local that owns region `r`, and its class.
+pub fn owner_of(cx: &Cx, r: Region) -> Option<(LocalId, RegionClass)> with Panic {
+    // The root's own.
+    if r is Region::Heap | Region::Ct | Region::Foreign { return None };
+    for l in cx.locals.iter().rev(), i in 1usize.. {
+        if l.region != Some(r) { continue };
+        if let Ty::Owner(class, _, _) = cx.ty(l.ty) {
+            let at = count(cx.locals.len() - i);
+            return Some((LocalId(at), class))
+        }
+    };
+    None
+}
+
+// A value of type `t` is stored in region `r`, whose release destroys it: its type is in the
+// owner's list, or joins it.
+fn released(cx: &mut Cx, r: Region, declared: Option<List<TyId>>, t: TyId) with
+    Alloc,
+    Panic,
+    Report,
+{
+    if !cx.must_destroy(t) || cx.types.has_error(t) { return };
+    let t = unbranded(cx, t);
+    let t = cx.types.moved(t, r, Region::Home);
+    if let Some(l) = declared {
+        let listed = false;
+        for i in 0..cx.types.tys(l).len() {
+            let u = cx.types.tys(l)[i];
+            listed |= cx.types.moved(u, r, Region::Home) == t
+        };
+        if !listed { wrong(Rule::Type, cx.at) }
+    };
+    let Some((l, _)) = owner_of(cx, r) else { return };
+    let l = usize::from(l.0);
+    let Ty::Owner(k, brand, has) = cx.ty(cx.locals[l].ty) else { return };
+    if cx.types.tys(has).contains(&t) { return };
+    let list = Buf::from_slice(cx.types.tys(has));
+    list.push(t);
+    let list = cx.types.list(&list);
+    let grown = cx.types.of(Ty::Owner(k, brand, list));
+    cx.locals[l].ty = grown
+}
+
+// `alloc_ref(r, v)`, `leak_ref(r, v)`.
+pub fn alloc_ref(cx: &mut Cx, leaks: Bool, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+    par::fills(cx, &c.args[0]);
+    let Some(o) = owner(cx, &c.args[0]) else { return ERROR };
+    let mark = cx.gets.mark();
+    let t = placed(cx, &c.args[1], Some(o.region), None);
+    missed(cx, &c.args[0]);
+    if !leaks && o.class is Tracked { keep_stored(cx, t, o.region, Rule::RegionRef, mark) };
+    if !cx.types.has_error(t) {
+        // What it leaks needs no destruction (R-Forget); an arena runs none (clause 1).
+        let fits = match o.class {
+            _ if leaks => true,
+            Arena => !cx.must_destroy(t),
+            Tracked => !cx.is_linear(t),
+            Pool => true,
+        };
+        if !fits || o.class is Pool {
+            cx.wrong(Rule::RegionRef);
+        };
+        if leaks && !(cx.destr(t) is Destr::Forget) {
+            cx.wrong(Rule::Forget);
+        }
+    };
+    if !leaks && o.class is Tracked { released(cx, o.region, o.declared, t) };
+    let t = unbranded(cx, t);
+    cx.types.of(Ty::Ref(o.region, t))
+}
+
+// The built-ins of a pool's nodes.
+pub fn generational(cx: &mut Cx, g: Generational, s: Sig, c: &Call, want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
+    if g is New | Set | Free { par::fills(cx, &c.args[0]) };
+    match g {
+        New => {
+            let Some(o) = owner(cx, &c.args[0]) else { return ERROR };
+            let v = &c.args[1];
+            let mark = cx.gets.mark();
+            let t = placed(cx, v, Some(o.region), None);
+            if o.class is Pool { keep_stored(cx, t, o.region, Rule::GenCheck, mark) };
+            // A handle's element is what its place says (W-Type clause 9).
+            if let Ty::Gen(_, u) = cx.wanted(want) {
+                expect_at(cx, line_of(cx, v), u, t);
+                t = u
+            };
+            if o.class is Pool {
+                // A pool may move a node, and destroys what it still holds (clause 2).
+                if !cx.types.has_error(t) && (cx.is_fix(t) || cx.is_linear(t)) {
+                    cx.wrong(Rule::GenCheck);
+                };
+                released(cx, o.region, o.declared, t)
+            } else {
+                cx.wrong(Rule::GenCheck);
+            };
+            let t = unbranded(cx, t);
+            cx.types.of(Ty::Gen(o.region, t))
+        },
+        Get => {
+            let t = plain(cx, s, c, None);
+            node_copied(cx, t);
+            // `gen_set` and `gen_free` take one out (R-GenCheck clause 6).
+            if !cx.types.has_error(t) && !cx.is_copy(t) {
+                cx.wrong(Rule::Move);
+            };
+            t
+        },
+        Set => plain(cx, s, c, None),
+        Free | Live => {
+            if g is Free {
+                supplied(cx, Takes::Checked, c);
+            };
+            let Some(o) = owner(cx, &c.args[0]) else { return ERROR };
+            let h = &c.args[1];
+            let t = operand(cx, h, None);
+            let t = match cx.ty(t) {
+                Ty::Gen(r, u) => {
+                    if r != o.region { wrong(Rule::Type, line_of(cx, h)) };
+                    u
+                },
+                Ty::Error => ERROR,
+                Ty::Never => NEVER,
+                _ => {
+                    wrong(Rule::Type, line_of(cx, h));
+                    ERROR
+                },
+            };
+            if g is Free { t } else { BOOL }
+        },
+    }
+}

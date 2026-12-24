@@ -1,0 +1,133 @@
+// A place as its root local and the steps to it, which says whether two places overlap
+// (docs/core.md R-Loan clause 28).
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use ast::{Expr, Mutability};
+use check::cx::{Bound, Cx, LocalId, Self_};
+use check::expr::{bare};
+use check::flow;
+use check::types::{Ty, TyId};
+use elab::name;
+use elab::name::{Name};
+use table::{Span, put, rows};
+
+// The root of a path of a clause's `self`, whose state is no local.
+pub const SELF: LocalId = LocalId(0xffff_ffff);
+
+pub enum Step: forget copy {
+    Field(Name),
+    // Through an `&mut`. A `Box` adds no step, its contents being its holder's.
+    Star,
+    // Through a shared borrow, past which nothing is written (W-Type clause 15).
+    Frozen,
+}
+
+impl Eq for Step = DeriveEq;
+
+pub struct Place: forget copy {
+    pub root: LocalId,
+    pub steps: Span<Step>,
+    // Whether what the code names lies past a handle at the end of `steps`, in storage that no local
+    // holds (W-Type clause 15).
+    pub past: Bool,
+}
+
+// Where a walk has come to.
+struct Walk: forget copy {
+    root: LocalId,
+    ty: TyId,
+    past: Bool,
+}
+
+// The place `e` names: none for a path of `self`, one out of a temporary or by a reflected field.
+pub fn of(cx: &mut Cx, e: &Expr) -> Option<Place> with Alloc, Panic {
+    let steps: Buf<Step> = Buf::new();
+    let w = walk(cx, e, &mut steps) ?? return None;
+    Some(Place { root: w.root, steps: put(&mut cx.here.trace.steps, &steps), past: w.past })
+}
+
+// What the `&mut` at `p` points to.
+pub fn behind(cx: &mut Cx, p: Place) -> Place with Alloc, Panic {
+    if p.past { return p };
+    let steps = Buf::from_slice(rows(&cx.here.trace.steps, p.steps));
+    steps.push(Step::Star);
+    Place { steps: put(&mut cx.here.trace.steps, &steps), ..p }
+}
+
+fn walk(cx: &mut Cx, e: &Expr, steps: &mut Buf<Step>) -> Option<Walk> with Alloc, Panic {
+    match bare(e) {
+        Expr::Var(x) => {
+            let x = cx.names.of(x.as_bytes());
+            let Some(Bound::Local(l)) = cx.lookup(x) else { return None };
+            Some(Walk { root: l, ty: cx.local_of(l).ty, past: false })
+        },
+        Expr::Deref(b, _) => {
+            let w = walk(cx, b, steps) ?? return None;
+            through(cx, w, steps)
+        },
+        Expr::Field(b, f) => {
+            let f = cx.names.of(f.as_bytes());
+            if let Some(ty) = of_state(cx, b, f) {
+                steps.push(Step::Field(f));
+                return Some(Walk { root: SELF, ty, past: false })
+            };
+            let w = walk(cx, b, steps) ?? return None;
+            loop {
+                if let Ty::Named(d, home, args) = cx.ty(w.ty) {
+                    let ty = cx.prog.fields(d).iter().find(|p| p.name == f).map(
+                        |p| p.ty,
+                    ) ?? return None;
+                    let i = cx.prog.inst(&cx.types, cx.prog.data(d).tparams, args);
+                    if let Some(r) = home { i.home = r };
+                    if !w.past { steps.push(Step::Field(f)) };
+                    return Some(Walk { ty: cx.types.at(ty, &i), ..w })
+                };
+                w = through(cx, w, steps) ?? return None
+            }
+        },
+        _ => None,
+    }
+}
+
+// The type of field `f` of the state, where `b` is a clause's `self`.
+fn of_state(cx: &mut Cx, b: &Expr, f: Name) -> Option<TyId> with Alloc, Panic {
+    let Expr::Var(x) = bare(b) else { return None };
+    if cx.names.of(x.as_bytes()) != name::SELF { return None };
+    let Self_::State(h, _) = cx.here.self_ else { return None };
+    // What `finally` ends is its own, field by field.
+    if flow::field_of(cx, f).is_some() { return None };
+    let fields = rows(&cx.prog.params, cx.prog.handler(h).fields);
+    fields.iter().find(|p| p.name == f).map(|p| p.ty)
+}
+
+// `w` past the pointer that is there.
+fn through(cx: &Cx, w: Walk, steps: &mut Buf<Step>) -> Option<Walk> with Alloc, Panic {
+    match cx.ty(w.ty) {
+        Ty::Borrow(m, ty) => {
+            if !w.past { steps.push(if m is Mutability::Mut { Step::Star } else { Step::Frozen }) };
+            Some(Walk { ty, ..w })
+        },
+        Ty::Boxed(_, ty) => Some(Walk { ty, ..w }),
+        Ty::Ref(_, ty) | Ty::Gen(_, ty) | Ty::Rc(_, _, ty) => Some(Walk { ty, past: true, ..w }),
+        _ => None,
+    }
+}
+
+// Whether `a` leads to `b`: every step of it is `b`'s too.
+pub fn leads(a: &[Step], b: &[Step]) -> Bool with Panic {
+    if a.len > b.len { return false };
+    for i in 0..a.len { if a[i] != b[i] { return false } };
+    true
+}
+
+// Whether the steps are to storage of the root local itself, past no borrow.
+pub fn is_inline(steps: &[Step]) -> Bool {
+    for s in steps { if s is Step::Star | Step::Frozen { return false } };
+    true
+}
+
+// Whether the steps pass a shared borrow.
+pub fn is_frozen(steps: &[Step]) -> Bool {
+    for s in steps { if s is Step::Frozen { return true } };
+    false
+}

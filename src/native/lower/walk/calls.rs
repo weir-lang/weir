@@ -472,6 +472,9 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 return Ok((None, op_ret));
             };
             self.hold_operand(&op, &aty);
+            if held && let Some(c) = &clos {
+                self.hold_captures(c);
+            }
             let templated = |cx: &LowerCtx<'_, '_>, c: &ClosureInfo| {
                 (c.template).is_some_and(|t| unit.as_deref().is_some_and(|u| cx.specialises(u, t)))
             };

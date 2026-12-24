@@ -1,13 +1,15 @@
 // Atomic cells and mutexes. A cell is held as its value, a `Bool`'s as a byte, since LLVM has no
 // atomic access of a bit.
 use table::{rows};
-use native::types::{TyId, Ty};
+use native::types::{Access, TyId, Ty};
 use native::index::{Index, Call, ExprId, Perform, Expr};
 use native::lower::{Cx, Part};
 use native::layout::{Tag, guarded};
 use native::insts::{Inst, What, NO_CAPS, NO_FNS};
-use native::types::{ROOT};
 use builtin::{Cell};
+use native::closure::{Given};
+use native::pool::{branded};
+use native::tracked::{lend};
 use native::call::{invoke};
 use native::expr::{Out, To, DEAD, expr, callback_at, deliver, signed};
 use native::value::{arg, arg_id, prelude_ty, room_for, store, unit};
@@ -212,12 +214,20 @@ pub fn locked(cx: &mut Cx, idx: &Index, p: Perform, to: To) -> Out with Alloc, P
     );
     let at = l.closure.expect("a literal's instance is known");
     let i = cx.insts.closure_of(at);
-    let ret = cx.types.subst(idx.closures[usize::from(i.closure)].ret, i.env);
+    let decl = idx.closures[usize::from(i.closure)];
+    let given = Given::new(decl, i.env, NO_CAPS);
     let from = guarded(cx.layout(idx, u));
     runtime(Rt::LockAcquire, &[m.val], None);
     cx.push(Part::Lock(m.val));
-    let g = cx.insts.want(Inst { what: What::Closure(at), env: ROOT, caps: NO_CAPS, fns: NO_FNS });
-    let o = invoke(cx, idx, g, &[load(Rep::Ptr, l.at, 8), past(m.val, from)], ret, to);
+    let lent = Out { ty: cx.types.of(Ty::Borrow(Access::Mut, u)), val: past(m.val, from) };
+    let lent = branded(cx, idx, lent);
+    let p = given.read(cx, idx, rows(&idx.tys, decl.params)[0]);
+    lend(cx, idx, lent.ty, p);
+    given.argument(cx, idx, 0, lent.ty);
+    let env = given.key(cx);
+    let g = cx.insts.want(Inst { what: What::Closure(at), env, caps: NO_CAPS, fns: NO_FNS });
+    let ret = given.read(cx, idx, decl.ret);
+    let o = invoke(cx, idx, g, &[load(Rep::Ptr, l.at, 8), lent.val], ret, to);
     if live() { runtime(Rt::LockRelease, &[m.val], None) };
     cx.pop(idx);
     o

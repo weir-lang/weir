@@ -1,0 +1,53 @@
+// surface-only A-for-through-box ✅ `for x in &p` over a buffer reached through a `Box` binds the borrow once where no `Panic` checks the reads, so its length is known though no fact names a path through a box: under a perform, a callback, `&mut`, a deeper path and a lockstep head (surface.md §5, decision 16105)
+//~ OUTCOME value 1
+//~ TRACE 1, 2, 1, 2
+use std::buf::{Buf};
+
+struct Call {
+    args: Buf<Int>,
+}
+
+struct Deep {
+    call: Box<Call>,
+}
+
+effect Seen {
+    fn seen(n: &Int);
+}
+
+handler Say for Seen {
+    fn seen(n) {
+        event(if *n == 1 { "1" } else { "2" })
+    }
+}
+
+fn each(c: &Box<Call>) with Seen {
+    for x in &c.args { seen(x) }
+}
+
+fn deep(d: &Deep) with Seen {
+    for i in 0.., x in &d.call.args { if i < 2 { seen(x) } }
+}
+
+fn bump(c: &mut Box<Call>, f: fn(Int) -> Int) {
+    for x in &mut c.args { *x = f(*x) }
+}
+
+fn sum(c: &Box<Call>) -> Int {
+    let s = 0;
+    for x in &c.args { s +%= *x }
+    s
+}
+
+fn main() -> Int with Alloc {
+    let args: Buf<Int> = Buf::new();
+    args.push(1);
+    args.push(2);
+    let c = new Call { args };
+    with Say;
+    each(&c);
+    let d = Deep { call: c };
+    deep(&d);
+    bump(&mut d.call, |x| x *% 10);
+    if sum(&d.call) == 30 { 1 } else { 0 }
+}

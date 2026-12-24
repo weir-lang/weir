@@ -9,6 +9,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let class = Some(class);
         let region = self.new_region(class);
         self.regions[region].back_with(backing);
+        self.owners_made = true;
         if self.walk.is_some() {
             self.regions[region].made_in = self.current_scope();
         }

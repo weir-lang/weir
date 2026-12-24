@@ -22,7 +22,8 @@ fn plain_comment(text: &str) -> bool {
 }
 
 /// The non-trivia tokens, without the commas a list may drop or add before its closer (or, in a
-/// row, before the body's `{`) and with each run of attributes holding no plain comment in one
+/// row, before the body's `{`), nor the one a `match` arm's block may leave out after its `}`,
+/// and with each run of attributes holding no plain comment in one
 /// order (`weir fmt` sorts a member's), and the comments, each with trailing whitespace removed.
 fn tokens_and_comments(src: &str) -> (Vec<String>, Vec<String>) {
     let (toks, _) = lex(FileId::ENTRY, src);
@@ -53,6 +54,9 @@ fn tokens_and_comments(src: &str) -> (Vec<String>, Vec<String>) {
         ) && out.last().is_some_and(|l| l == ",")
         {
             out.pop();
+        }
+        if t.kind == TokenKind::Sym(Sym::Comma) && out.last().is_some_and(|l| l == "}") {
+            continue;
         }
         out.push(t.text(src).to_string());
         after_comment.push(std::mem::take(&mut pending));

@@ -1,0 +1,815 @@
+// Places: what a name, a field and a `*` reach, and what may be read, lent and written there
+// (docs/core.md W-Type clauses 6, 14, 15 and 18 to 22, W-Const clauses 7 and 8, W-Name).
+//
+// One walk types a place and says how code reaches it (`Spot`); a read, a borrow and a write each
+// ask one more thing of what it found, and of what the path holds there (check::flow). Whether a
+// loan allows it is not judged here.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{CapArg, Count, Destr, Expr, Mutability};
+use builtin;
+use builtin::{Op};
+use check::cx::{BinderId, Bound, Cx, Domain, LocalId, Self_, Shared, Source};
+use check::decl::{HandlerId, Item, Shape};
+use check::expr::{bare, expect_at, expr, line_of};
+use check::descend;
+use check::flow;
+use check::gets::{note_read};
+use check::held;
+use check::kind::{Owns};
+use check::literal;
+use check::origin;
+use check::par;
+use check::prove;
+use check::raw::{is_raw};
+use check::report::{Quiet, Report, Rule};
+use check::same::{alike};
+use check::types::{DataId, ERROR, Inst, NEVER, Region, Ty, TyId, Types, UNIT, USIZE};
+use elab::name;
+use elab::name::{Name};
+use refuse::{Refuse};
+use table::{List, rows};
+
+// How code reaches a place (W-Type clause 15).
+enum Way: forget copy {
+    // Through nothing another path reaches: a local, and `&mut`s and boxes from it.
+    Own,
+    // In a `shared` receiver's state, which every clause of the instance reaches.
+    State,
+    // Past a handle, whose every copy reaches it: written in place, never lent `&mut`.
+    Handle,
+    // Past a shared borrow or an `Arc`, or an `&mut` other copies of the path reach: read only.
+    Frozen,
+    // In a value no place holds.
+    Temporary,
+}
+
+struct Spot: forget copy {
+    ty: TyId,
+    way: Way,
+    // Whether it lies in a `Gen` node, which nothing borrows into (R-GenCheck clause 6).
+    node: Bool,
+    // The home what is stored there must live in, for a home-relative field (R-Home clause 9).
+    home: Option<Region>,
+    // Whether it is in a field of a struct of raw pointers, whose invariant a write may break
+    // (R-UnsafeScope clause 6).
+    raw: Bool,
+    // The local it starts at, or the field of a `self` that is taken apart.
+    root: Option<LocalId>,
+    // Whether it is a field its struct's invariant names.
+    bounded: Bool,
+}
+
+// Who is handed a borrow.
+enum To: forget copy {
+    Code,
+    // A built-in, which writes an `&mut` operand and gives it back (W-Type clause 20).
+    Builtin,
+}
+
+const LOST: Spot = Spot {
+    ty: ERROR,
+    way: Way::Own,
+    node: false,
+    home: None,
+    raw: false,
+    root: None,
+    bounded: false,
+};
+
+// A local, or a variant with no payload.
+pub fn var(cx: &mut Cx, x: &String, want: Option<TyId>) -> TyId with Alloc, Panic, Report, Refuse {
+    let n = cx.names.of(x.as_bytes());
+    // Used only through its fields (clause 14).
+    if n == name::SELF && cx.lookup(n).is_none() {
+        if let Some(b) = &mut cx.here.boxing { b.reaches = true };
+        return cx.wrong(Rule::Type)
+    };
+    match cx.lookup(n) {
+        Some(Bound::Local(l)) => {
+            unlent(cx, l);
+            held::named(cx, l);
+            par::names(cx, l);
+            let ty = cx.local_of(l).ty;
+            // What takes a task's is held::task alone.
+            if held::owed(cx, l) { return ty };
+            if cx.is_copy(ty) { flow::uses(cx, l) } else { flow::takes(cx, l) };
+            ty
+        },
+        Some(Bound::Cap(c)) => {
+            // A parameter may be any instance, the root's no `fix` one.
+            let fix = match cx.cap_of(c).from {
+                Source::Installed(h) => cx.prog.handler(h).fix,
+                Source::Param(_) => !of_root(cx),
+                from => from is Source::Closure,
+            };
+            cx.wrong(if fix { Rule::NoMove } else { Rule::Cap })
+        },
+        Some(Bound::Region(_)) | None => {
+            let Some(Item::Variant(d, v)) = cx.item(n) else { return cx.wrong(Rule::Name) };
+            literal::variant(cx, d, v, &Buf::new(), &Buf::new(), true, None, want)
+        },
+    }
+}
+
+// Whether the root gives the unit its capabilities.
+fn of_root(cx: &Cx) -> Bool with Panic {
+    let Some(Item::Fn(f)) = cx.item(cx.here.unit) else { return false };
+    let f = cx.prog.fun(f);
+    f.test || f.name == name::MAIN
+}
+
+// Local `l` is named: the block a `resize` clause is lent, outside `unsafe`, only where it forwards
+// it (R-UnsafeScope clause 3).
+fn unlent(cx: &Cx, l: LocalId) with Report {
+    let Some(clause) = cx.here.clause else { return };
+    if clause.lent == Some(l) && !cx.here.unsafe_ {
+        cx.wrong(Rule::UnsafeScope);
+    }
+}
+
+// A read of the place `e`: a field, a `*`, or `x.[f]`.
+pub fn read(cx: &mut Cx, e: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
+    let s = walk(cx, e);
+    reads(cx, s, e);
+    if cx.is_copy(s.ty) || s.ty == NEVER || cx.types.has_error(s.ty) {
+        copied(cx, s.way, s.ty)
+    } else if of_self(cx, e).is_none() {
+        cx.wrong(Rule::Move);
+    } else if let Some(l) = s.root {
+        flow::takes(cx, l)
+    } else {
+        // A clause's state outlives the clause.
+        let rule = if cx.is_linear(s.ty) { Rule::Linear } else { Rule::Move };
+        cx.wrong(rule);
+    };
+    s.ty
+}
+
+// The type of the place `e`, which must hold a value though none is read of it. An owner that moved
+// took its region along, which is R-Escape's.
+pub fn place(cx: &mut Cx, e: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
+    let s = walk(cx, e);
+    if !(cx.ty(cx.types.stripped(s.ty)) is Ty::Owner(_, _, _)) { reaches(cx, s) };
+    s.ty
+}
+
+// `&p`, `&mut p`.
+pub fn borrow(cx: &mut Cx, m: Mutability, p: &Expr, want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
+    let t = if is_static(cx, p) { static_(cx, m, p, want) } else { lent(cx, m, p) };
+    if m is Mutability::Mut { prove::touches(cx, p) };
+    cx.types.borrow(m, t)
+}
+
+// The type of the place `p`, which `&p` or `&mut p` lends to code that may keep it.
+pub fn lent(cx: &mut Cx, m: Mutability, p: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
+    lent_to(cx, m, p, To::Code)
+}
+
+// Operand `e` of a built-in. One that writes an `&mut` operand and hands none back may be given
+// storage a handle reaches; where its result may hold one, `lent` judges the operand too.
+pub fn operand(cx: &mut Cx, e: &Expr, want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
+    if let Expr::Borrow(m, p) = bare(e) {
+        if !is_static(cx, p) {
+            let at = replace(&mut cx.at, line_of(cx, e));
+            let t = lent_to(cx, *m, p, To::Builtin);
+            cx.at = at;
+            return cx.types.borrow(*m, t)
+        }
+    };
+    expr(cx, e, want)
+}
+
+// Argument `e` of an `&out` parameter: `&mut x` of a local, which the call sets (R-Init clause 5).
+pub fn set_by_call(cx: &mut Cx, e: &Expr) -> Option<LocalId> with Alloc, Panic, Report {
+    let l = if let Expr::Borrow(Mutability::Mut, p) = bare(e) { local(cx, p) } else { None };
+    match l {
+        Some(l) => flow::set_by_call(cx, l),
+        None => wrong(Rule::Type, line_of(cx, e)),
+    };
+    l
+}
+
+// The local `e` names.
+pub fn local(cx: &mut Cx, e: &Expr) -> Option<LocalId> with Alloc, Panic {
+    let Expr::Var(x) = bare(e) else { return None };
+    let x = cx.names.of(x.as_bytes());
+    let Some(Bound::Local(l)) = cx.lookup(x) else { return None };
+    Some(l)
+}
+
+// Ends the value of the local or the field of `self` that `e` names; a clause's state is not its to
+// end.
+pub fn consumed(cx: &mut Cx, e: &Expr) with Alloc, Panic {
+    let l = if let Some(f) = of_self(cx, e) { flow::field_of(cx, f) } else { local(cx, e) };
+    if let Some(l) = l {
+        flow::consumes(cx, l);
+    }
+}
+
+// The queue `e` that `push` or `pop` writes in place.
+pub fn queue(cx: &mut Cx, e: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
+    let s = walk(cx, e);
+    reaches(cx, s);
+    if s.way is Way::Temporary | Way::Frozen { cx.wrong(Rule::Type) } else { s.ty }
+}
+
+// Judges the copy of an element of type `t` out of the array that `a` borrows (clause 15).
+pub fn copied_out(cx: &mut Cx, a: &Expr, t: TyId) with Alloc, Panic, Report, Refuse {
+    let way = {
+        // What is wrong with the operand is reported where it is typed.
+        with Quiet;
+        match bare(a) {
+            Expr::Borrow(_, p) => if is_place(p) { walk(cx, p).way } else { Way::Temporary },
+            _ => if is_place(a) {
+                let s = walk(cx, a);
+                (past(&cx.types, s) ?? s).way
+            } else {
+                Way::Temporary
+            },
+        }
+    };
+    copied(cx, way, t)
+}
+
+// Judges the copy of a node of type `t` out of its pool.
+pub fn node_copied(cx: &mut Cx, t: TyId) with Alloc, Panic, Report {
+    copied(cx, Way::Handle, t)
+}
+
+// `p = v`.
+pub fn assign(cx: &mut Cx, p: &Expr, v: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
+    if !is_place(p) {
+        expr(cx, v, None);
+        cx.wrong(Rule::Type);
+        return UNIT
+    };
+    // An unset or moved place is written all the same: the path is asked once the value is made.
+    let to = match bare(p) {
+        Expr::Var(x) => {
+            let x = cx.names.of(x.as_bytes());
+            if let Some(Bound::Local(l)) = cx.lookup(x) { held::assigned(cx, l) };
+            descend::writes(cx, p);
+            walk(cx, p)
+        },
+        _ => walk(cx, p),
+    };
+    if to.way is Way::Frozen {
+        cx.wrong(Rule::Type);
+    };
+    if to.raw && !cx.here.unsafe_ {
+        cx.wrong(Rule::UnsafeScope);
+    };
+    if !to.raw { par::writes(cx, p, to.root) };
+    // The facts have no term for the state's fields.
+    if to.bounded && in_state(cx, p) {
+        cx.wrong(Rule::Invariant);
+    };
+    let got = expr(cx, v, if to.ty == ERROR { None } else { Some(to.ty) });
+    // It would change the code a name stands for (W-FnValue clause 3).
+    if cx.ty(got) is Ty::Fn(_) {
+        cx.wrong(Rule::FnValue);
+    };
+    // A value of a field binder's type outlives its iteration there (W-FieldLoop clause 2).
+    if names_field(cx, got) && !names_field(cx, to.ty) {
+        cx.wrong(Rule::FieldLoop);
+        return UNIT
+    };
+    let line = line_of(cx, v);
+    if !fits_home(cx, to, got) { wrong(Rule::Home, line) } else { expect_at(cx, line, to.ty, got) };
+    stores(cx, p, to);
+    prove::assigns(cx, p, v);
+    UNIT
+}
+
+// Whether a value of type `got` lives in the home that what is stored in `to` lives in.
+fn fits_home(cx: &Cx, to: Spot, got: TyId) -> Bool with Alloc, Panic {
+    let home = to.home ?? return true;
+    let named: Buf<Region> = Buf::new();
+    cx.types.regions(got, &mut named);
+    let r = named.first().copied() ?? return true;
+    r == home
+}
+
+// What a write of the whole of place `p`, at `s`, does to the path: a value there before is dropped
+// (W-ExplicitDrop clause 2), and storage that held none is set (R-Init clause 1).
+fn stores(cx: &mut Cx, p: &Expr, s: Spot) with Alloc, Panic, Report {
+    let whole = bare(p) is Expr::Var(_) || of_self(cx, p).is_some();
+    if let Some(l) = s.root {
+        flow::writes(cx, l);
+        if flow::is_unset(cx, l) && !(whole && flow::is_out(cx, l)) {
+            sets(cx, p, l, s.ty);
+            return
+        };
+        if whole {
+            flow::replaces(cx, l);
+            return
+        };
+        origin::replaces(cx, l, p)
+    };
+    reaches(cx, s);
+    if flow::owes(cx, s.ty) {
+        cx.wrong(Rule::ExplicitDrop);
+    }
+}
+
+// What of storage that is not whole a write sets.
+enum Part: forget copy {
+    Whole,
+    // Field `.0` of `.1`.
+    Field(usize, usize),
+    // Something inside a field, or behind a pointer no write has set.
+    Inside,
+}
+
+// Sets `p`, of type `t`, in the storage of `l`, which is not whole (R-Init clause 1).
+fn sets(cx: &mut Cx, p: &Expr, l: LocalId, t: TyId) with Alloc, Panic {
+    if cx.local_of(l).depth < cx.here.depth {
+        // The closure may run any number of times.
+        flow::fault(cx, Rule::Init, cx.at);
+        return
+    };
+    match part(cx, p, l) {
+        Whole => {
+            if flow::is_partly_owed(cx, l) { flow::fault(cx, Rule::Init, cx.at) };
+            flow::holds(cx, l)
+        },
+        Field(i, n) => {
+            if flow::is_set(cx, l, i) { flow::dropped_over(cx, t) };
+            flow::sets(cx, l, i, n)
+        },
+        Inside => flow::fault(cx, Rule::Init, cx.at),
+    }
+}
+
+fn part(cx: &mut Cx, p: &Expr, l: LocalId) -> Part with Alloc, Panic {
+    let out = flow::is_out(cx, l);
+    match bare(p) {
+        Expr::Var(_) => Whole,
+        Expr::Deref(b, _) if out && bare(b) is Expr::Var(_) => Whole,
+        Expr::Field(b, f) if bare(b) is Expr::Var(_) || out && is_star(b) => {
+            let t = cx.local_of(l).ty;
+            let t = if out { cx.types.stripped(t) } else { t };
+            let Ty::Named(d, _, _) = cx.ty(t) else { return Inside };
+            let f = cx.names.of(f.as_bytes());
+            let fs = cx.prog.fields(d);
+            let i = fs.iter().position(|q| q.name == f) ?? return Inside;
+            Field(i, fs.len())
+        },
+        _ => Inside,
+    }
+}
+
+// Whether `e` is `*x`.
+fn is_star(e: &Expr) -> Bool {
+    if let Expr::Deref(b, _) = bare(e) { bare(b) is Expr::Var(_) } else { false }
+}
+
+// The name of the field, where `e` is `self.f`.
+fn of_self(cx: &mut Cx, e: &Expr) -> Option<Name> with Alloc, Panic {
+    let Expr::Field(b, f) = bare(e) else { return None };
+    let Expr::Var(x) = bare(b) else { return None };
+    if cx.names.of(x.as_bytes()) != name::SELF { return None };
+    Some(cx.names.of(f.as_bytes()))
+}
+
+// Judges that what holds the place at `s` was not moved out.
+fn reaches(cx: &mut Cx, s: Spot) with Alloc, Panic {
+    if let Some(l) = s.root { flow::reaches(cx, l) }
+}
+
+// `reaches`, and that the place `e` was set.
+fn reads(cx: &mut Cx, s: Spot, e: &Expr) with Alloc, Panic {
+    let l = s.root ?? return;
+    // Lending an `&out` parameter itself reads nothing it points to.
+    if flow::is_out(cx, l) && bare(e) is Expr::Var(_) { return };
+    flow::uses(cx, l)
+}
+
+// Whether the place `e` lies in a handler's state.
+fn in_state(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic {
+    match bare(e) {
+        Expr::Field(b, _) => in_state(cx, b),
+        Expr::Var(x) => {
+            cx.here.self_ is Self_::State(_, _) && cx.names.of(x.as_bytes()) == name::SELF
+        },
+        _ => false,
+    }
+}
+
+// Whether `e` is storage; any other expression makes a temporary.
+pub fn is_place(e: &Expr) -> Bool {
+    match bare(e) {
+        Expr::Var(_) => true,
+        Expr::Field(b, _) | Expr::ReflectField(b, _) | Expr::Deref(b, _) => is_place(b),
+        _ => false,
+    }
+}
+
+fn walk(cx: &mut Cx, e: &Expr) -> Spot with Alloc, Panic, Report, Refuse {
+    match e {
+        Expr::At(l, e) => {
+            let at = replace(&mut cx.at, *l);
+            let s = walk(cx, e);
+            cx.at = at;
+            s
+        },
+        Expr::Var(x) => {
+            let n = cx.names.of(x.as_bytes());
+            // A local of that name, reported where it is bound, hides the other.
+            if n == name::SELF && cx.lookup(n).is_none() {
+                if let Some(b) = &mut cx.here.boxing { b.reaches = true };
+                return itself(cx)
+            };
+            let Some(Bound::Local(l)) = cx.lookup(n) else { return lost(cx, Rule::Name) };
+            unlent(cx, l);
+            held::named(cx, l);
+            par::names(cx, l);
+            Spot { ty: cx.local_of(l).ty, root: Some(l), ..LOST }
+        },
+        Expr::Field(b, f) => {
+            if let Some(f) = of_self(cx, e) {
+                let root = flow::field_of(cx, f);
+                match cx.here.self_ {
+                    None => (),
+                    State(h, shared) => return Spot { root, ..state(cx, h, shared, f) },
+                    Dropped(ty) => return field(cx, Spot { ty, root, ..LOST }, f),
+                }
+            };
+            let f = cx.names.of(f.as_bytes());
+            let s = walk(cx, b);
+            field(cx, s, f)
+        },
+        Expr::ReflectField(b, f) => {
+            let f = cx.names.of(f.as_bytes());
+            let s = walk(cx, b);
+            reflected(cx, b, s, f)
+        },
+        Expr::Deref(b, caps) => {
+            let s = walk(cx, b);
+            pointed(cx, s, caps)
+        },
+        _ => Spot { ty: expr(cx, e, None), way: Way::Temporary, ..LOST },
+    }
+}
+
+fn lost(cx: &Cx, rule: Rule) -> Spot with Report {
+    cx.wrong(rule);
+    LOST
+}
+
+// `self`, whole: drop glue's value; a handler's state is used only through its fields (clause 14).
+fn itself(cx: &mut Cx) -> Spot with Alloc, Panic, Report {
+    match cx.here.self_ {
+        None => lost(cx, Rule::Name),
+        State(_, _) => lost(cx, Rule::Type),
+        Dropped(ty) => {
+            for i in 0..cx.here.fields.len() { flow::reaches(cx, cx.here.fields[i].1) };
+            Spot { ty, ..LOST }
+        },
+    }
+}
+
+// Field `f` of the state of `h`.
+fn state(cx: &Cx, h: HandlerId, shared: Shared, f: Name) -> Spot with Panic, Report {
+    for p in rows(&cx.prog.params, cx.prog.handler(h).fields) {
+        if p.name == f {
+            let way = if shared is Shared::Yes { Way::State } else { Way::Own };
+            return Spot { ty: p.ty, way, ..LOST }
+        }
+    };
+    lost(cx, Rule::Name)
+}
+
+// Field `f` of what `s` holds, through every pointer but a `Gen` on the way.
+fn field(cx: &mut Cx, s: Spot, f: Name) -> Spot with Alloc, Panic, Report {
+    let s = s;
+    // What of a temporary the field is read out of, which drops with it (W-ExplicitDrop clause 4).
+    let boxed = false;
+    let whole = s.way is Way::Temporary;
+    loop {
+        match cx.ty(s.ty) {
+            // What is not known is judged by nothing.
+            Ty::Error | Ty::Never => return Spot { ty: s.ty, ..LOST },
+            Ty::Named(d, home, args) => {
+                if cx.prog.data(d).shape is Shape::Enum(_) { return lost(cx, Rule::Type) };
+                if whole { projects(cx, d, args, f, boxed) };
+                return member(cx, s, d, home, args, f)
+            },
+            Ty::Slice(_) => {
+                if f != name::LEN { return lost(cx, Rule::Name) };
+                // Part of the borrow, not of storage: read, never written.
+                return Spot { ty: USIZE, way: Way::Frozen, home: None, bounded: false, ..s }
+            },
+            Ty::Gen(_, _) => return lost(cx, Rule::Type),
+            _ => {
+                let Some(inner) = past(&cx.types, s) else { return lost(cx, Rule::Type) };
+                note_read(cx, s.ty);
+                // A temporary is read through its own boxes alone (clause 6).
+                if cx.ty(s.ty) is Ty::Boxed(_, _) {
+                    boxed = true
+                } else if s.way is Way::Temporary {
+                    whole = false;
+                    cx.wrong(Rule::Type);
+                };
+                s = inner
+            },
+        }
+    }
+}
+
+// Judges what a read of field `f` out of a temporary `d` at `args` drops: the other fields, its glue,
+// and the box it was in where it is `boxed` (W-ExplicitDrop clause 4, R-Linear clause 2).
+fn projects(cx: &mut Cx, d: DataId, args: List<TyId>, f: Name, boxed: Bool) with
+    Alloc,
+    Panic,
+    Report,
+{
+    let row = cx.prog.data(d);
+    let i = cx.prog.inst(&cx.types, row.tparams, args);
+    let linear = row.destr is Destr::Linear;
+    let owed = boxed || row.drop.is_some();
+    for k in 0..cx.prog.fields(d).len() {
+        let p = cx.prog.fields(d)[k];
+        if p.name == f { continue };
+        let t = cx.types.at(p.ty, &i);
+        linear = linear || cx.is_linear(t);
+        owed = owed || cx.must_destroy(t)
+    };
+    if linear || owed {
+        cx.wrong(if linear { Rule::Linear } else { Rule::ExplicitDrop });
+    }
+}
+
+// Field `f` of the struct `d` at `args`, in `home`, that `s` holds.
+fn member(
+    cx: &mut Cx,
+    s: Spot,
+    d: DataId,
+    home: Option<Region>,
+    args: List<TyId>,
+    f: Name,
+) -> Spot with Alloc, Panic, Report {
+    let declared = cx.prog.fields(d).iter().find(|p| p.name == f);
+    let Some(ty) = declared.map(|p| p.ty) else { return lost(cx, Rule::Name) };
+    let i = cx.prog.inst(&cx.types, cx.prog.data(d).tparams, args);
+    if let Some(r) = home { i.home = r };
+    // An owner field owns the home rather than living in it (R-Home clause 15).
+    let lives = cx.types.has_home(ty) && !(cx.ty(ty) is Ty::Owner(_, _, _));
+    let raw = s.raw || is_raw(cx, d);
+    let home = if lives { home } else { None };
+    let bounded = rows(&cx.prog.names, cx.prog.data(d).bounded).contains(&f);
+    Spot { ty: cx.types.at(ty, &i), home, raw, bounded, ..s }
+}
+
+// The field the binder `f` stands for, of what the place `b` at `s` holds (W-FieldLoop clause 4).
+fn reflected(cx: &mut Cx, b: &Expr, s: Spot, f: Name) -> Spot with Alloc, Panic, Report {
+    if s.ty == ERROR || s.ty == NEVER { return s };
+    let Some((_, over)) = cx.binder(f) else { return lost(cx, Rule::FieldLoop) };
+    let (of, p) = match over {
+        Variants(_) => return lost(cx, Rule::FieldLoop),
+        Fields(of, p) => (of, p),
+        Payload(v, p) => {
+            let Domain::Variants(of) = cx.binders[usize::from(v.0)].1 else { return LOST };
+            if !is_view(cx, b, v) { return lost(cx, Rule::FieldLoop) };
+            (of, p)
+        },
+    };
+    let s = s;
+    while cx.ty(s.ty) is Ty::Borrow(_, _) | Ty::Boxed(_, _) { s = past(&cx.types, s) ?? break };
+    if !cx.types.has_error(s.ty) && !alike(&mut cx.types, s.ty, of) {
+        return lost(cx, Rule::FieldLoop)
+    };
+    Spot { ty: cx.types.of(Ty::Param(p)), home: None, bounded: false, ..s }
+}
+
+// Whether `b` is a view of the variant that binder `v` stands for, or what one borrows (W-FieldLoop
+// clause 4).
+fn is_view(cx: &mut Cx, b: &Expr, v: BinderId) -> Bool with Alloc, Panic {
+    match bare(b) {
+        Expr::Deref(b, _) => is_view(cx, b, v),
+        Expr::Var(x) => {
+            let x = cx.names.of(x.as_bytes());
+            let Some(Bound::Local(l)) = cx.lookup(x) else { return false };
+            cx.views.contains(&(l, v))
+        },
+        _ => false,
+    }
+}
+
+// What `*[caps]` of the value at `s` is.
+fn pointed(cx: &mut Cx, s: Spot, caps: &Buf<CapArg>) -> Spot with Alloc, Panic, Report {
+    if s.way is Way::Temporary {
+        cx.wrong(Rule::Type);
+    };
+    if s.ty == ERROR || s.ty == NEVER { return s };
+    if cx.ty(s.ty) is Ty::Gen(_, _) {
+        if caps.len() == 1 {
+            panics(cx, &caps[0])
+        } else {
+            cx.wrong(Rule::GenCheck);
+        }
+    } else if !caps.is_empty() {
+        cx.wrong(Rule::Cap);
+    };
+    note_read(cx, s.ty);
+    if let Some(inner) = past(&cx.types, s) { inner } else { lost(cx, Rule::Type) }
+}
+
+// The capability a node's check panics through: a `Panic`.
+pub fn panics(cx: &mut Cx, c: &CapArg) with Alloc, Panic, Report {
+    let CapArg::Name(c) = c else {
+        cx.wrong(Rule::Cap);
+        return
+    };
+    let n = cx.names.of(c.as_bytes());
+    match cx.lookup(n) {
+        Some(Bound::Cap(c)) => {
+            let Some(at) = cx.cap_of(c).of else { return };
+            if cx.prog.effect(at.effect).name != name::PANIC {
+                cx.wrong(Rule::Cap);
+            }
+        },
+        Some(_) => {
+            cx.wrong(Rule::Cap);
+        },
+        None => {
+            cx.wrong(Rule::Name);
+        },
+    }
+}
+
+// What the pointer at `s` points to, and how that is reached.
+fn past(ts: &Types, s: Spot) -> Option<Spot> with Panic {
+    let (ty, way) = match ts.get(s.ty) {
+        Ty::Borrow(Mutability::Shared, u) | Ty::Rc(Count::Atomic, _, u) => (u, Way::Frozen),
+        // Unique only where the path to it is.
+        Ty::Borrow(Mutability::Mut, u) => (u, if s.way is Way::Own {
+            Way::Own
+        } else {
+            Way::Frozen
+        }),
+        Ty::Boxed(_, u) => (u, s.way),
+        Ty::Ref(_, u) | Ty::Gen(_, u) | Ty::Rc(Count::Plain, _, u) => (u, Way::Handle),
+        _ => return None,
+    };
+    // What a pointer in a node points to lies outside it, but for a box's contents and what only the
+    // node's `&mut` reaches.
+    let inside = ts.get(s.ty) is Ty::Boxed(_, _) | Ty::Borrow(Mutability::Mut, _);
+    let node = ts.get(s.ty) is Ty::Gen(_, _) || s.node && inside;
+    let way = if s.way is Way::Temporary { s.way } else { way };
+    Some(Spot { ty, way, node, home: None, bounded: false, ..s })
+}
+
+// Judges a copy of type `t` out of storage reached by `way`: it may not carry off an `&mut` that
+// other copies of the path share (clause 15).
+fn copied(cx: &mut Cx, way: Way, t: TyId) with Alloc, Panic, Report {
+    if way is Way::Own | Way::Temporary { return };
+    if cx.is_copy(t) && cx.has_exclusive(t) {
+        cx.wrong(Rule::Type);
+    }
+}
+
+fn lent_to(cx: &mut Cx, m: Mutability, p: &Expr, to: To) -> TyId with Alloc, Panic, Report, Refuse {
+    if m is Mutability::Mut { descend::writes(cx, p) };
+    let s = walk(cx, p);
+    reads(cx, s, p);
+    if s.way is Way::Temporary || s.node {
+        cx.wrong(Rule::Type);
+    };
+    if m is Mutability::Mut && !lends_mut(cx, s, to) {
+        cx.wrong(Rule::Type);
+    };
+    if m is Mutability::Mut && !s.raw { par::writes(cx, p, s.root) };
+    // A shared borrow of a cell writes too.
+    if s.raw && !cx.here.unsafe_ && (m is Mutability::Mut || cx.synchronised(s.ty)) {
+        cx.wrong(Rule::UnsafeScope);
+    };
+    // The code it is lent to could break the invariant unseen.
+    if m is Mutability::Mut && s.bounded {
+        cx.wrong(Rule::Invariant);
+    };
+    if !(s.way is Way::Temporary) { origin::lent(cx, m, p, s.ty) };
+    s.ty
+}
+
+// Whether `&mut` of what is at `s` may be handed `to`: on a shared-reached path it holds no `&mut`,
+// which is a shared borrow there (clause 19), and owns no storage another path may point into
+// (clause 21).
+fn lends_mut(cx: &mut Cx, s: Spot, to: To) -> Bool with Alloc, Panic {
+    let inline = match s.way {
+        Own | Temporary => return true,
+        Frozen => return false,
+        State => true,
+        Handle => to is To::Builtin,
+    };
+    inline && !cx.has_exclusive(s.ty) && !cx.owns(s.ty).any(Owns::STORAGE)
+}
+
+// The type of the constant `e`, whose one copy `&e` borrows: a frozen one, and never `&mut` (W-Const
+// clause 7). An empty array holds nothing to write or drop.
+fn static_(cx: &mut Cx, m: Mutability, e: &Expr, want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
+    let want = if let Some(w) = want { cx.types.pointee(w) } else { None };
+    // A part of the static is lent, not read.
+    let t = if bare(e) is Expr::Field(_, _) { place(cx, e) } else { expr(cx, e, want) };
+    if m is Mutability::Mut || !is_empty_array(cx, e) && !cx.frozen(t) {
+        cx.wrong(Rule::Type);
+    };
+    t
+}
+
+fn is_empty_array(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic {
+    let Expr::Call(c) = bare(e) else { return false };
+    let n = cx.names.of(c.callee.as_bytes());
+    cx.names.op(n) is Some(Op::Array(builtin::Array::Empty))
+}
+
+// The elements an `array_repeat` makes at most of a constant the program keeps one copy of.
+const REPEATED: u64 = 1 << 16;
+
+fn is_static(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic {
+    is_constant(cx, e, 1)
+}
+
+// Whether `e`, written `times` times over by the `array_repeat`s around it, is a constant with a
+// static (W-Const clause 8).
+fn is_constant(cx: &mut Cx, e: &Expr, times: u64) -> Bool with Alloc, Panic {
+    match bare(e) {
+        Expr::Unit | Expr::Int(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) => true,
+        Expr::ByteStr(_) | Expr::IntLit(_, _) | Expr::FloatLit(_, _) => true,
+        Expr::Const(_) => times == 1,
+        Expr::Field(b, _) => times == 1 && in_const(b),
+        Expr::Var(n) => is_variant(cx, n),
+        Expr::ArrayLit(es) => all_constant(cx, es, times),
+        Expr::StructLit(s) => {
+            for f in &s.fields { if !is_constant(cx, &f.value, times) { return false } };
+            true
+        },
+        Expr::Call(c) => {
+            if !c.caps.is_empty() { return false };
+            let n = cx.names.of(c.callee.as_bytes());
+            match cx.names.op(n) {
+                Some(Op::Array(builtin::Array::Repeat)) => {
+                    let [x, n] = &c.args[..] else { return false };
+                    let n = match bare(n) {
+                        Expr::IntLit(n, _) => *n,
+                        Expr::Int(n) => (*n).wrap::<u64>(),
+                        _ => return false,
+                    };
+                    let n = n.saturating_mul(times);
+                    // A `const` in it is its own table: one copy of it is made, or it has none.
+                    n <= REPEATED && is_constant(cx, x, n.max(2))
+                },
+                Some(Op::Array(builtin::Array::Empty))
+                | Some(Op::Arith(builtin::Arith::SubProved))
+                | Some(Op::Float(builtin::Float::Neg)) => all_constant(cx, &c.args, times),
+                Some(_) => false,
+                None => is_variant(cx, &c.callee) && all_constant(cx, &c.args, times),
+            }
+        },
+        _ => false,
+    }
+}
+
+fn all_constant(cx: &mut Cx, es: &Buf<Expr>, times: u64) -> Bool with Alloc, Panic {
+    for e in es { if !is_constant(cx, e, times) { return false } };
+    true
+}
+
+fn in_const(e: &Expr) -> Bool {
+    match bare(e) {
+        Expr::Const(_) => true,
+        Expr::Field(b, _) => in_const(b),
+        _ => false,
+    }
+}
+
+fn is_variant(cx: &mut Cx, n: &String) -> Bool with Alloc, Panic {
+    let n = cx.names.of(n.as_bytes());
+    cx.item(n) is Some(Item::Variant(_, _))
+}
+
+// Whether `t` names the type a field binder in scope stands for (W-FieldLoop clause 2).
+fn names_field(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    if !cx.types.has_params(t) { return false };
+    let i = Inst::new();
+    for &(_, over) in &cx.binders {
+        if let Domain::Fields(_, p) | Domain::Payload(_, p) = over { i.types.push((p, UNIT)) }
+    };
+    !i.types.is_empty() && cx.types.at(t, &i) != t
+}

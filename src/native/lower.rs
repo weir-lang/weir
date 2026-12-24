@@ -71,8 +71,8 @@ use dynbox::{DynCaps, DynKey};
 use exits::{Exit, Leaving, LoopRef, Site};
 use hframe::{HField, makes_tasks, tags_unwinds, takes_from_runtime};
 use layout::{
-    DropQuery, box_payload, cap_param_regions, collect_region_pairs, drops_arena, is_slice_view,
-    mangle_inst, mangle_ty,
+    DropQuery, box_payload, cap_param_regions, collect_region_pairs, is_slice_view, mangle_inst,
+    mangle_ty,
 };
 use moved::{BodyField, FieldAt};
 use resumptive::ClauseKinds;
@@ -554,6 +554,7 @@ pub fn lower<'a>(
         named: HashMap::new(),
         fns: Vec::new(),
         instances: HashMap::new(),
+        releases: HashMap::new(),
         next_id: 0,
         next_region: 0,
         tracked_regs: HashMap::new(),
@@ -1147,6 +1148,9 @@ struct LowerCtx<'a, 'p> {
     named: HashMap<Ty, MirTy>,
     fns: Vec<MirFn>,
     instances: HashMap<UnitKey, String>,
+    /// The release function of each type holding an arena, by the type without its regions
+    /// (`LowerCtx::release_fn`).
+    releases: HashMap<Ty, String>,
     next_id: usize,
     /// The last region identity minted (`FnBuilder::fresh_region`).
     next_region: usize,
@@ -1544,6 +1548,10 @@ pub(super) struct ClosureSite<'p> {
     /// 4: a `held` argument's `copy` captures, since its task may run after their frames end,
     /// and the values its `move(…)` list moves into the task).
     by_value: Vec<bool>,
+    /// The variables of `vis`, by index, moved in and releasing an arena when dropped, as the
+    /// `move(…)` list has them: the task's code takes each from the environment as its own local
+    /// in that order, so what that code leaves goes back the last listed first.
+    owned: Vec<usize>,
     clause_self: Option<(LayoutId, &'p HandlerDecl, Option<MirTy>)>,
     drive_site: Option<String>,
     drop_self: Option<(&'p StructDecl, Vec<Ty>, Option<String>)>,
@@ -1643,15 +1651,19 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
 
         // The environment's words, in `capture_closure_env`'s order.
         let mut words = 0..;
-        for ((n, vb), by_value) in site
-            .vis
-            .vars
-            .iter()
-            .cloned()
-            .zip(site.by_value.iter().copied())
-        {
+        for &i in &site.owned {
+            let (n, vb) = &site.vis.vars[i];
+            let fplace = sub.struct_ptr_field(env_param, env_sname, i);
+            let ty = sub.subst_ty(&vb.ty);
+            let own = sub.temp_local(fplace.ty, Rvalue::Use(Operand::Place(fplace)));
+            sub.bind_var(n, own, ty, None, None);
+        }
+        for (i, (n, vb)) in site.vis.vars.iter().cloned().enumerate() {
             let fplace = sub.struct_ptr_field(env_param, env_sname, words.next().unwrap());
-            let at = if by_value {
+            if site.owned.contains(&i) {
+                continue;
+            }
+            let at = if site.by_value[i] {
                 sub.addr_of_place(fplace)
             } else {
                 Operand::Place(fplace)
@@ -2703,7 +2715,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     }
 
     /// The guards of a task's `move(…)` list, first entry first, each as an `on_abort` guard
-    /// runs; an unguarded entry needs nothing (R-Held clause 9).
+    /// runs; the scope's end then releases the owners they left (R-Held clause 9).
     fn lower_start_guards(&mut self, moves: &'p [Moved]) -> Res<()> {
         for m in moves {
             match &m.guard {
@@ -2715,6 +2727,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             }
         }
         if self.cur.is_some() {
+            self.leave_scopes(0, Leaving::Exit)?;
             self.emit_return_ok(Operand::Unit);
         }
         Ok(())
@@ -2739,6 +2752,9 @@ struct VarBinding {
     closure: Option<ClosureInfo>,
     /// True if `local` holds a `MirTy::Ptr` to an outer local (captured by reference in a closure).
     by_ref: bool,
+    /// Its scope's end releases an arena (`LowerCtx::drops_arena`), whole or, of storage that
+    /// starts uninitialised, in a field: it is its own, not by reference.
+    drops: bool,
 }
 
 #[derive(Clone)]
@@ -2832,9 +2848,9 @@ enum UnwindGuard<'p> {
     Destroy(LocalId, Ty, Span),
     /// A reflected literal's evaluated field (W-FieldLoop clause 5), which either destroys.
     Field(LocalId, Ty, Span),
-    /// The arenas the evaluated operands of an operand list own, in the order evaluated, which
-    /// either releases.
-    Operands(Vec<Place>),
+    /// The evaluated operands of an operand list that own an arena or hold one, in the order
+    /// evaluated, which either drops.
+    Operands(Vec<(Place, Ty)>),
 }
 
 #[derive(Clone)]
@@ -3039,13 +3055,20 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         Ok(())
     }
 
-    /// The canonical consumer of `var` run as its guard, written at `span`.
+    /// The canonical consumer of `var` run as its guard, written at `span`: the call the
+    /// shorthand stands for, whose type arguments and capabilities `var`'s type and the scope
+    /// give, and whose argument moves `var` as any call's does (R-Canonical).
     fn run_canonical_guard(&mut self, var: &str, span: Span) -> Res<()> {
-        let vb = self
-            .lookup_var(var)
-            .ok_or_else(|| format!("unknown variable `{var}` in canonical guard"))?
-            .clone();
-        let (sname, stargs) = match &vb.ty {
+        let Lowered {
+            op: Some(arg),
+            ty,
+            region_id,
+            ..
+        } = self.lower_var(var, false, span)?
+        else {
+            return Ok(());
+        };
+        let (sname, stargs) = match &ty {
             Ty::Named(n, _, args) => (n.as_str(), args.as_slice()),
             other => return Err(format!("`{other}` has no canonical consumer").into()),
         };
@@ -3076,8 +3099,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             }
             given.caps.push((cb.id, cb.ptr));
         }
-        let arg = Operand::Place(self.var_place(&vb)?);
-        given.args.push((arg, vb.ty.clone(), vb.region_id.clone()));
+        given.args.push((arg, ty.clone(), region_id));
         self.call_fn(fdecl, stargs, given, false, span).map(drop)
     }
 }

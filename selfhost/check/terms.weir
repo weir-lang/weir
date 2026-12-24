@@ -1,0 +1,280 @@
+// The terms of a signature's facts and origins (docs/core.md R-EntryFact clause 1, R-EnsureFact
+// clauses 1 and 7, R-Invariant clause 1, W-Type clause 1): each names a parameter, or what the fact
+// is of, and a path from it.
+use std::buf::{Buf};
+use std::string::{String};
+use ast;
+use ast::{Ensure, Expr, FactTerm, Kind, OpDecl, OriginPath, Require};
+use builtin::{Op};
+use check::cx::{Bound, Cx};
+use check::decl::{Param, Shape, Variant};
+use check::expr::{bare};
+use check::report::{Quiet, Report, Rule};
+use check::types::{DataId, ERROR, INT, Region, STR, Ty, TyId, USIZE};
+use check::written::{written};
+use elab::name;
+use elab::name::{Name};
+use table::{List, Span, rows};
+
+// The type of `e`, just judged, where `e` says it.
+pub fn said(cx: &mut Cx, e: &Expr) -> Option<TyId> with Alloc, Panic {
+    match bare(e) {
+        Expr::Var(x) => {
+            let x = cx.names.of(x.as_bytes());
+            let Some(Bound::Local(l)) = cx.lookup(x) else { return None };
+            Some(cx.local_of(l).ty)
+        },
+        Expr::IntLit(_, Some(i)) => Some(cx.types.of(Ty::Fixed(*i))),
+        Expr::Call(c) => {
+            let n = cx.names.of(c.callee.as_bytes());
+            if !(cx.names.op(n) is Some(Op::Lanes(Splat))) || c.targs.len() != 1 { return None };
+            with Quiet;
+            Some(written(cx, &c.targs[0]))
+        },
+        _ => None,
+    }
+}
+
+// Judges the facts a function needs of its parameters `ps`, written at `cx.at`.
+pub fn entry(cx: &mut Cx, ps: Span<Param>, rs: &Buf<Require>) with Alloc, Panic, Report {
+    for r in rs {
+        for t in [&r.lhs, &r.rhs] { if !t.path.is_empty() { param_term(cx, ps, &t.path) } }
+    }
+}
+
+// Judges the facts of the result `ret` of what takes `ps`.
+pub fn result(cx: &mut Cx, ps: Span<Param>, ret: TyId, es: &Buf<Ensure>) with Alloc, Panic, Report {
+    if es.is_empty() { return };
+    for p in rows(&cx.prog.params, ps) {
+        if p.name == name::RESULT_PLACE {
+            wrong(Rule::Name, p.line);
+            return
+        }
+    };
+    for e in es { of_result(cx, ps, ret, e) }
+}
+
+// The facts of an op's: one whose clause does not return its result takes none.
+pub fn op_result(cx: &mut Cx, ps: Span<Param>, ret: TyId, o: &OpDecl) with Alloc, Panic, Report {
+    if o.ensures.is_empty() { return };
+    if o.kind is Kind::Tail | Kind::Fallible {
+        result(cx, ps, ret, &o.ensures)
+    } else {
+        cx.wrong(Rule::Type);
+    }
+}
+
+fn of_result(cx: &mut Cx, ps: Span<Param>, ret: TyId, e: &Ensure) with Alloc, Panic, Report {
+    let (root, of) = match &e.guard {
+        None => (name::RESULT_PLACE, ret),
+        Some(g) => {
+            let binder = cx.names.of(g.binder.as_bytes());
+            if binder == name::RESULT_PLACE || param(cx, ps, binder).is_some() {
+                cx.wrong(Rule::Name);
+                return
+            };
+            let v = cx.names.of(g.variant.as_bytes());
+            let Some(t) = payload(cx, ret, v) else {
+                cx.wrong(Rule::Type);
+                return
+            };
+            (binder, t)
+        },
+    };
+    let names_it = false;
+    for t in [&e.fact.lhs, &e.fact.rhs] {
+        if let Some(x) = t.path.first() { names_it |= cx.names.of(x.as_bytes()) == root }
+    };
+    if !names_it {
+        cx.wrong(Rule::Type);
+        return
+    };
+    for t in [&e.fact.lhs, &e.fact.rhs] {
+        let Some(x) = t.path.first() else { continue };
+        let x = cx.names.of(x.as_bytes());
+        if x == root {
+            if !reads_int(cx, of, &t.path) {
+                cx.wrong(Rule::Type);
+            }
+        } else if x == name::RESULT_PLACE {
+            // Under a guard it is the whole result, which no fact names.
+            cx.wrong(Rule::Type);
+        } else {
+            param_term(cx, ps, &t.path)
+        }
+    }
+}
+
+// Judges `path`, which starts at one of `ps`: it reads an integer.
+fn param_term(cx: &mut Cx, ps: Span<Param>, path: &[String]) with Alloc, Panic, Report {
+    let x = cx.names.of(path[0].as_bytes());
+    match param(cx, ps, x) {
+        None => {
+            cx.wrong(Rule::Name);
+        },
+        Some(p) => if !reads_int(cx, p.ty, path) {
+            cx.wrong(Rule::Type);
+        },
+    }
+}
+
+fn param(cx: &Cx, ps: Span<Param>, n: Name) -> Option<Param> with Panic {
+    for p in rows(&cx.prog.params, ps) { if p.name == n { return Some(*p) } };
+    None
+}
+
+// The one payload of variant `v` of enum type `t`.
+pub fn payload(cx: &mut Cx, t: TyId, v: Name) -> Option<TyId> with Alloc, Panic {
+    if t == ERROR { return Some(ERROR) };
+    let Ty::Named(d, home, args) = cx.ty(t) else { return None };
+    let found: Option<Variant> = None;
+    for w in cx.prog.variants_of(d) { if w.name == v { found = Some(*w) } };
+    let [held] = cx.types.tys(found?.fields) else { return None };
+    let held = *held;
+    Some(at(cx, held, d, home, args))
+}
+
+// `t`, a part of `d`, as a value of `d` at `args` in `home` has it.
+fn at(cx: &mut Cx, t: TyId, d: DataId, home: Option<Region>, args: List<TyId>) -> TyId with
+    Alloc,
+    Panic,
+{
+    let i = cx.prog.inst(&cx.types, cx.prog.data(d).tparams, args);
+    if let Some(r) = home { i.home = r };
+    cx.types.at(t, &i)
+}
+
+// Whether the fields of `path` past its first name read an integer from a value of `t`.
+fn reads_int(cx: &mut Cx, t: TyId, path: &[String]) -> Bool with Alloc, Panic {
+    let t = t;
+    for f in &path[1..] {
+        let f = cx.names.of(f.as_bytes());
+        if f == name::LEN && has_len(cx, t) {
+            t = USIZE;
+            continue
+        };
+        // It is read through borrows alone (R-EntryFact clause 1).
+        while let Ty::Borrow(_, u) = cx.ty(t) { t = u };
+        if !(cx.ty(t) is Ty::Named(_, _, _) | Ty::Error) { return false };
+        t = match field(cx, t, f) {
+            Step::To(u) => u,
+            Step::NoFields | Step::NoField => return false,
+        }
+    };
+    t == INT || cx.ty(t) is Ty::Fixed(_) | Ty::Error
+}
+
+// A view's length is in its borrow, a `Str`'s in the value.
+fn has_len(cx: &Cx, t: TyId) -> Bool with Panic {
+    t == STR || cx.ty(cx.types.stripped(t)) is Ty::Slice(_)
+}
+
+enum Step: forget copy {
+    To(TyId),
+    // The type is no struct's.
+    NoFields,
+    NoField,
+}
+
+// Field `f` of the struct `t` is or points to.
+fn field(cx: &mut Cx, t: TyId, f: Name) -> Step with Alloc, Panic {
+    let t = t;
+    while let Some(u) = cx.types.pointee(t) { t = u };
+    if t == ERROR { return Step::To(ERROR) };
+    let Ty::Named(d, home, args) = cx.ty(t) else { return NoFields };
+    if !(cx.prog.data(d).shape is Shape::Struct(_)) { return NoFields };
+    let found: Option<TyId> = None;
+    for p in cx.prog.fields(d) { if p.name == f { found = Some(p.ty) } };
+    let Some(u) = found else { return NoField };
+    Step::To(at(cx, u, d, home, args))
+}
+
+// The type of field `f` of the struct `t` is or borrows; none where it has none, or is no struct.
+pub fn field_type(cx: &mut Cx, t: TyId, f: Name) -> Option<TyId> with Alloc, Panic {
+    if let Step::To(u) = field(cx, t, f) { Some(u) } else { None }
+}
+
+// Judges the invariant of struct `d`: comparisons of its own integer fields.
+pub fn invariant(cx: &mut Cx, d: DataId, rs: &Buf<Require>) with Alloc, Panic, Report {
+    for r in rs { for t in [&r.lhs, &r.rhs] { if !t.path.is_empty() { own_term(cx, d, t) } } }
+}
+
+fn own_term(cx: &mut Cx, d: DataId, t: &FactTerm) with Alloc, Panic, Report {
+    let f = cx.names.of(t.path[0].as_bytes());
+    let found: Option<TyId> = None;
+    for p in cx.prog.fields(d) { if p.name == f { found = Some(p.ty) } };
+    let one = t.path.len() == 1;
+    match found {
+        None if one => {
+            cx.wrong(Rule::Name);
+        },
+        Some(u) if one && (u == INT || cx.ty(u) is Ty::Fixed(_) | Ty::Error) => (),
+        _ => {
+            cx.wrong(Rule::Type);
+        },
+    }
+}
+
+// Judges the origins the result `t` of what takes `ps` declares: on one borrow, each a parameter's
+// or a field of one's; `op`: `self` too, the handler's instance (R-HandOut clause 6).
+pub fn origins(cx: &mut Cx, ps: Span<Param>, t: &ast::Ty, op: Bool) with Alloc, Panic, Report {
+    if 1 < declaring(t) {
+        cx.wrong(Rule::Type);
+    };
+    if let Some(os) = declared(t) { for o in os { origin(cx, ps, o, op) } }
+}
+
+fn declaring(t: &ast::Ty) -> u32 with Panic {
+    match t {
+        ast::Ty::Borrow(_, u, o) => if o.is_some() { 1 + declaring(u) } else { declaring(u) },
+        ast::Ty::Named(_, _, us) => {
+            let n = 0u32;
+            for u in us { n += declaring(u) };
+            n
+        },
+        _ => 0,
+    }
+}
+
+// The origins of the first borrow in `t` that declares any.
+fn declared(t: &ast::Ty) -> Option<&Buf<OriginPath>> {
+    match t {
+        ast::Ty::Borrow(_, _, Some(o)) => Some(o),
+        ast::Ty::Borrow(_, u, None) => declared(u),
+        ast::Ty::Named(_, _, us) => {
+            for u in us { if let Some(o) = declared(u) { return Some(o) } };
+            None
+        },
+        _ => None,
+    }
+}
+
+fn origin(cx: &mut Cx, ps: Span<Param>, o: &OriginPath, op: Bool) with Alloc, Panic, Report {
+    let Some(x) = o.path.first() else { return };
+    let x = cx.names.of(x.as_bytes());
+    if op && x == name::SELF {
+        if 1 < o.path.len() || o.range.is_some() {
+            cx.wrong(Rule::Type);
+        };
+        return
+    };
+    let Some(p) = param(cx, ps, x) else {
+        cx.wrong(Rule::Name);
+        return
+    };
+    let t = p.ty;
+    for f in &o.path[1..] {
+        let f = cx.names.of(f.as_bytes());
+        t = match field(cx, t, f) {
+            Step::To(u) => u,
+            Step::NoFields => {
+                cx.wrong(Rule::Type);
+                return
+            },
+            Step::NoField => {
+                cx.wrong(Rule::Name);
+                return
+            },
+        }
+    }
+}

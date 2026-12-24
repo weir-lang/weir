@@ -31,9 +31,31 @@ pub(super) struct Liveness {
     /// `x.f = …`, `&mut x…`, or a `match` on `&mut x…` (W-ClosureBorrow clause 6). Keyed by
     /// item, so a unit's verdict reads its own code only (decision 338).
     stored: HashMap<ItemId, HashSet<String>>,
+    /// The places each item borrows `&mut` or matches so, by the name of the local each is rooted
+    /// at.
+    lent_mut: HashMap<ItemId, HashMap<String, Vec<Lent>>>,
+    /// The names each item reads whole as a value (`let q = x`, `f(x)`), where a copy of the
+    /// `&mut` a local is goes on under another name.
+    bare: HashMap<ItemId, HashSet<String>>,
     /// The items that write through a reference (`*x = …`, `&mut *x`, a `match` on one), or hand
     /// a reference to a call, a handler or a `with`, which may write through it.
     through: HashSet<ItemId>,
+}
+
+/// A place of a local an item borrows `&mut` (`Liveness::lent_mut`).
+#[derive(Debug, PartialEq)]
+pub(super) struct Lent {
+    /// The fields below the local, those before any other step.
+    pub(super) fields: Vec<String>,
+    /// Whether another step follows them (a dereference, a field no name says): the place lies
+    /// somewhere below.
+    pub(super) cut: bool,
+    /// Where the local is dereferenced first (`(*x).f.g`): the fields below what it points to,
+    /// and whether another step follows them.
+    pub(super) behind: Option<(Vec<String>, bool)>,
+    /// The first such borrow, or the first one stored as it is written (`r = &mut b`).
+    pub(super) span: Span,
+    stored: bool,
 }
 
 /// The uses of one name liveness tracks: a local, or a field of `self` (`Liveness::local`,
@@ -77,12 +99,15 @@ impl Liveness {
                 locals: FxMap::default(),
                 self_fields: Vec::new(),
                 stored: HashMap::new(),
+                lent_mut: HashMap::new(),
+                bare: HashMap::new(),
                 through: HashSet::new(),
             },
             next: 0,
             fields: &[],
             kids: Vec::new(),
             blocks: Vec::new(),
+            place: None,
         };
         for f in &prog.fns {
             w.block(&f.body);
@@ -116,6 +141,21 @@ impl Liveness {
     /// Whether item `item` stores into a place rooted at a local named `name`, not through a `*`.
     pub(super) fn stored(&self, item: ItemId, name: &str) -> bool {
         self.stored
+            .get(&item)
+            .is_some_and(|names| names.contains(name))
+    }
+
+    /// The places of a local named `name` that item `item` borrows `&mut`. An `&mut` into a local
+    /// is made nowhere else, however it is then stored.
+    pub(super) fn lent_mut(&self, item: ItemId, name: &str) -> &[Lent] {
+        (self.lent_mut.get(&item))
+            .and_then(|names| names.get(name))
+            .map_or(&[], |places| places)
+    }
+
+    /// Whether item `item` reads a local named `name` whole as a value.
+    pub(super) fn read_bare(&self, item: ItemId, name: &str) -> bool {
+        self.bare
             .get(&item)
             .is_some_and(|names| names.contains(name))
     }
@@ -198,6 +238,8 @@ struct Walk<'p> {
     /// in it, popped as `kids` are: once the parent's own position is known, the block's range
     /// runs from there to past it.
     blocks: Vec<(BlockId, u32)>,
+    /// The expression numbered next, where its parent takes it as a place, not a value.
+    place: Option<ExprId>,
 }
 
 impl Walk<'_> {
@@ -302,11 +344,63 @@ impl Walk<'_> {
         }
     }
 
+    /// Records an `&mut` borrow of `place` at `span`, one an assignment stores if `stored`
+    /// (`Liveness::lent_mut`).
+    fn lend_mut(&mut self, item: ItemId, mut place: &Expr, (span, stored): (Span, bool)) {
+        let (mut fields, mut cut, mut behind) = (Vec::new(), false, None);
+        loop {
+            match &place.kind {
+                ExprKind::Var(x) => {
+                    fields.reverse();
+                    let of = self.live.lent_mut.entry(item).or_default();
+                    let places = of.entry(x.clone()).or_default();
+                    let same =
+                        |l: &&mut Lent| l.fields == fields && l.cut == cut && l.behind == behind;
+                    match places.iter_mut().find(same) {
+                        Some(l) if stored && !l.stored => (l.span, l.stored) = (span, true),
+                        Some(_) => {}
+                        None => places.push(Lent {
+                            fields,
+                            cut,
+                            behind,
+                            span,
+                            stored,
+                        }),
+                    }
+                    return;
+                }
+                ExprKind::Field(b, f) => {
+                    fields.push(f.clone());
+                    place = b;
+                }
+                // Into a box, or a field no name says: it lies below the place above.
+                ExprKind::Deref(b, _) | ExprKind::ReflectField(b, _) => {
+                    if matches!(
+                        (&place.kind, &b.kind),
+                        (ExprKind::Deref(..), ExprKind::Var(_))
+                    ) {
+                        fields.reverse();
+                        behind = Some((std::mem::take(&mut fields), cut));
+                    }
+                    fields.clear();
+                    cut = true;
+                    place = b;
+                }
+                _ => return,
+            }
+        }
+    }
+
     fn expr(&mut self, e: &Expr) {
         let (kids, blocks) = (self.kids.len(), self.blocks.len());
         match &e.kind {
-            ExprKind::Assign(place, _)
-            | ExprKind::Borrow(Mutability::Mut, place)
+            ExprKind::Assign(place, value) => {
+                self.write_to(e.id.item, place);
+                if let ExprKind::Borrow(Mutability::Mut, p) = &value.kind {
+                    self.lend_mut(e.id.item, p, (value.span, true));
+                }
+            }
+            ExprKind::Borrow(Mutability::Mut, place)
             | ExprKind::Match {
                 mode: MatchMode::Borrow(Mutability::Mut),
                 scrutinee: place,
@@ -321,7 +415,10 @@ impl Walk<'_> {
                 mutability: Mutability::Mut,
                 scrutinee: place,
                 ..
-            } => self.write_to(e.id.item, place),
+            } => {
+                self.write_to(e.id.item, place);
+                self.lend_mut(e.id.item, place, (e.span, false));
+            }
             ExprKind::Call { args, .. }
             | ExprKind::Perform { args, .. }
             | ExprKind::With { args, .. }
@@ -343,8 +440,15 @@ impl Walk<'_> {
             | ExprKind::Hole(..)
             | ExprKind::Uninit
             | ExprKind::Const(..) => {}
-            ExprKind::Var(_)
-            | ExprKind::Discard(_)
+            ExprKind::Var(x) => {
+                if self.place.take() != Some(e.id) {
+                    let names = self.live.bare.entry(e.id.item).or_default();
+                    if !names.contains(x) {
+                        names.insert(x.clone());
+                    }
+                }
+            }
+            ExprKind::Discard(_)
             | ExprKind::Forget(_)
             | ExprKind::Cancel(_)
             | ExprKind::Destroy { .. } => {}
@@ -360,21 +464,23 @@ impl Walk<'_> {
                     self.live.end[i] = at;
                     self.field_use_at(f, at);
                 } else {
+                    self.place = Some(b.id);
                     self.expr(b);
                 }
                 self.kids.push(b.id);
             }
-            ExprKind::Borrow(_, x)
-            | ExprKind::Deref(x, _)
-            | ExprKind::Event(x)
-            | ExprKind::Resume(_, x)
-            | ExprKind::Abort(x) => self.kid(x),
+            ExprKind::Borrow(_, x) | ExprKind::Deref(x, _) => {
+                self.place = Some(x.id);
+                self.kid(x);
+            }
+            ExprKind::Event(x) | ExprKind::Resume(_, x) | ExprKind::Abort(x) => self.kid(x),
             ExprKind::Call { args, .. } | ExprKind::Perform { args, .. } => {
                 args.iter().for_each(|a| self.kid(a))
             }
             ExprKind::Assign(place, rhs) => {
                 // The value is evaluated before the place it is stored into.
                 self.kid(rhs);
+                self.place = Some(place.id);
                 self.kid(place);
             }
             ExprKind::Binary(_, a, b) => {

@@ -1,0 +1,210 @@
+// What the clauses of a handler may do, judged from what every unit does (check::row): the edges that
+// leave a clause and whether a `terminal` one ends (docs/core.md R-Conform clauses 2, 6 and 7), what a
+// `finally` may ask of its own capability (R-With clause 8), what an op that may halt is handed
+// (R-Perform clause 2), and whether a canonical handler stays within its trait's bound (R-Canon
+// clauses 3, 6 and 7).
+//
+// An edge that a capability parameter's bound may rule out, one that aborts, is its caller's to
+// answer for (R-Bound), and is not reported here.
+use std::buf::{Buf};
+use ast::{GroundAtom, Kind};
+use check::canon::{row_of};
+use check::cx::{Answer, Cx};
+use check::decl::{Canon, Clause, HandlerId};
+use check::edge::{aborted};
+use check::limit::{limited};
+use check::report::{Report, Rule};
+use check::row::{Act, Atom, By, CodeId, Did, Follow, Given_, Unit_, aborts, kind_of};
+use check::supply::{supplies};
+use check::types::{EffectId, FnTyId};
+use elab::name;
+use elab::name::{Name};
+use table::{rows};
+
+// Judges every unit once each is known.
+pub fn conform(cx: &mut Cx) with Alloc, Panic, Report {
+    let f = Follow::new(cx);
+    for u in 0..f.units.len() {
+        match f.units[u].is {
+            Unit_::Clause(h, k) => clause(cx, &f, u, h, k),
+            Unit_::Finally(h) => finally_(cx, &f, u, h),
+            _ => (),
+        };
+        halting(cx, &f, u);
+        limited(cx, &f, u);
+        for &a in &f.acts(cx, u) { for &line in &f.strays(cx, u, a) { wrong(Rule::Held, line) } }
+    };
+    boxed(cx, &f);
+    for i in 0..cx.prog.canons.len() { canonical(cx, &f, cx.prog.canons[i]) };
+    supplies(cx, &f);
+    aborted(cx, &f)
+}
+
+// The body of a `dyn` closure does what its type says alone: a caller reads the effects of its
+// capability parameters, `diverge` aside (R-Dyn clause 2).
+fn boxed(cx: &mut Cx, f: &Follow) with Alloc, Panic, Report {
+    for i in 0..cx.dyns.len() {
+        let d = cx.dyns[i];
+        for &a in &f.acts_of(cx, d.unit, d.code) {
+            for &m in &f.atoms_of(cx, a, None) {
+                if !says(cx, d.sig, m) { wrong(Rule::Dyn, d.line) }
+            }
+        }
+    }
+}
+
+// Whether type `f` of a closure says that calling one may do `m`.
+fn says(cx: &Cx, f: FnTyId, m: Atom) -> Bool with Panic {
+    let e = match m {
+        Ground(g) => return g is GroundAtom::Diverge,
+        Effect(e) => e,
+    };
+    for c in cx.types.caps.get(cx.types.fn_of(f).caps) {
+        if cx.prog.includes(c.effect, e) { return true }
+    };
+    false
+}
+
+fn allocates(cx: &Cx, h: HandlerId) -> Bool with Panic {
+    let Some(of) = cx.prog.handler(h).effect else { return false };
+    let n = cx.prog.effect(of.effect).name;
+    n == name::ALLOC || n == name::FREE
+}
+
+fn suspends(k: Kind) -> Bool {
+    k is Kind::Linear | Kind::Once
+}
+
+fn clause_of(cx: &Cx, h: HandlerId, k: u32) -> Clause with Panic {
+    rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)]
+}
+
+// The first act of clause `u` of `h` that may suspend through a capability `h` is given.
+fn suspending(cx: &Cx, f: &Follow, u: usize, h: HandlerId) -> Option<Act> with Alloc, Panic {
+    let caps = cx.prog.handler(h).caps;
+    for &a in &f.acts(cx, u) {
+        for &r in &f.performed(cx, a, true) {
+            let Some(i) = r.of else { continue };
+            if let Some(k) = kind_of(cx, caps, i, r.op) { if suspends(k) { return Some(a) } }
+        }
+    };
+    None
+}
+
+fn endless(cx: &mut Cx, f: &Follow, u: usize) -> Option<Act> with Alloc, Panic {
+    for &a in &f.acts(cx, u) { if f.is_endless(cx, a) { return Some(a) } };
+    None
+}
+
+fn clause(cx: &mut Cx, f: &Follow, u: usize, h: HandlerId, k: u32) with Alloc, Panic, Report {
+    let c = clause_of(cx, h, k);
+    // One of another kind runs at the `with`, whose body takes such edges already (clause 4).
+    if !(c.kind is Kind::Tail | Kind::Fallible | Kind::Terminal) { return };
+    if let Some(a) = suspending(cx, f, u, h) {
+        // One that an allocator's takes is R-AllocNoSuspend's.
+        if !allocates(cx, h) {
+            cx.at = a.line;
+            cx.wrong(Rule::Conform);
+            // A clause beside one that forwards a task takes no edge (R-Held clause 8).
+            if f.forwards(cx, h) {
+                cx.wrong(Rule::Held);
+            }
+        }
+    };
+    if !(c.kind is Kind::Terminal) { return };
+    if let Some(a) = endless(cx, f, u) {
+        cx.at = a.line;
+        cx.wrong(Rule::Conform);
+    }
+}
+
+// The `with`'s delimiter is gone where its `finally` runs, so an op of its own that aborts or
+// suspends has nowhere to go.
+fn finally_(cx: &mut Cx, f: &Follow, u: usize, h: HandlerId) with Alloc, Panic, Report {
+    for &a in &f.acts(cx, u) {
+        for &r in &f.performed(cx, a, true) {
+            if r.of.is_some() { continue };
+            let Some(k) = own_kind(cx, h, r.op) else { continue };
+            if suspends(k) || aborts(k) {
+                cx.at = a.line;
+                cx.wrong(Rule::Conform);
+                return
+            }
+        }
+    }
+}
+
+// Whether the trait row `row` admits `m`: an effect it names, or one that effect includes.
+fn admits(cx: &Cx, row: &Buf<EffectId>, m: Atom) -> Bool with Panic {
+    let Atom::Effect(x) = m else { return false };
+    for &y in row { if cx.prog.includes(y, x) { return true } };
+    false
+}
+
+fn own_kind(cx: &Cx, h: HandlerId, op: Name) -> Option<Kind> with Panic {
+    for c in rows(&cx.prog.clauses, cx.prog.handler(h).clauses) {
+        if c.op == op { return Some(c.kind) }
+    };
+    None
+}
+
+// Judges the code unit `u` hands to ops whose clause may run it under a frame that halts.
+fn halting(cx: &mut Cx, f: &Follow, u: usize) with Alloc, Panic, Report {
+    for &a in &f.acts(cx, u) {
+        let Did::Halts(g) = a.did else { continue };
+        let ok = match g {
+            Given_::Literal(c) => halts_well(cx, f, u, c),
+            Given_::Callback => false,
+            Given_::None => true,
+        };
+        if !ok {
+            cx.at = a.line;
+            cx.wrong(Rule::Conform);
+        }
+    }
+}
+
+// Whether closure `c` ends and takes no edge that its unit's callers could not rule out.
+pub fn halts_well(cx: &mut Cx, f: &Follow, u: usize, c: CodeId) -> Bool with Alloc, Panic {
+    let caps = f.caps_of(cx, u);
+    for &a in &f.acts_of(cx, u, c) {
+        if a.did is Did::Callback || f.is_endless(cx, a) { return false };
+        if let Did::Perform(By::Installed(h, _, true), op, _) = a.did {
+            if let Some(k) = own_kind(cx, h, op) { if suspends(k) || aborts(k) { return false } }
+        };
+        for &r in &f.performed(cx, a, true) {
+            let Some(i) = r.of else { continue };
+            if let Some(k) = kind_of(cx, caps, i, r.op) { if suspends(k) { return false } }
+        }
+    };
+    true
+}
+
+// Whether what `d` names does no more than an installation of its trait may.
+fn canonical(cx: &mut Cx, f: &Follow, d: Canon) with Alloc, Panic, Report {
+    let h = cx.prog.handler(d.handler);
+    let Some(of) = h.effect else { return };
+    let s = f.units_of(d.handler);
+    let row = row_of(cx, of.effect);
+    let within = !(cx.answers[usize::from(d.handler.0)] is Answer::Fixed(_));
+    for u in usize::from(s.at)..usize::from(s.at + s.len) {
+        let Unit_::Clause(_, k) = f.units[u].is else { continue };
+        let c = clause_of(cx, d.handler, k);
+        let terminates = if let Some(o) = cx.prog.op(of.effect, c.op) {
+            o.terminates
+        } else {
+            false
+        };
+        within = within && suspending(cx, f, u, d.handler).is_none();
+        within = within && !(terminates && (f.recurs(u) || endless(cx, f, u).is_some()));
+        within = within && !(terminates && f.asks_endless(cx, u, h));
+        for &a in &f.acts(cx, u) {
+            // What the trait's row names an installation may run, whichever op names it (clause 7).
+            for &m in &f.atoms_of(cx, a, None) { within = within && admits(cx, &row, m) }
+        }
+    };
+    if !within {
+        cx.at = d.site.line;
+        cx.wrong(Rule::Canon);
+    }
+}

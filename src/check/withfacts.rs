@@ -323,6 +323,21 @@ impl<'p> Checker<'p> {
                 );
             }
         }
+        // Or handing a suspending op code that takes edges to another of them (R-Envelope
+        // clause 13).
+        let fin = facts.fin.iter().map(|(e, ..)| e);
+        let kept: BTreeSet<&Kept> = (std::iter::once(&facts.esc).chain(fin))
+            .flat_map(|e| &e.kept)
+            .collect();
+        if !kept.is_empty() {
+            let who = format!("a clause or `finally` of `{handler}`");
+            let supplied = |i: usize| site.cap(i).cloned();
+            let none = |_: &str| (None, Vec::new());
+            let at = (who.as_str(), span);
+            // `site_eff` renamed the records this `with`'s own caller must judge.
+            let mut met = Eff::default();
+            self.meet_kept(ctx, kept, supplied, none, at, &mut met);
+        }
         let both = facts.marks.both(&facts.fin_marks);
         out.moves = self.site_fact(&both.fields.held_why(), site);
         out.held = (both.held_owners().into_iter())

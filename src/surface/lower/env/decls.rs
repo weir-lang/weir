@@ -313,11 +313,19 @@ impl Decls {
     }
 
     /// Keeps `init`, the initialiser of declared `const` `name`, in an `impl` of `head`, where
-    /// its type is one a pattern compares.
+    /// its type is one a pattern may compare.
     pub fn declare_const_init(&mut self, name: &str, init: &ast::Expr, head: Option<&str>) {
         let compared = |t: &Ty| {
-            matches!(t, Ty::Int | Ty::Fixed(_) | Ty::Bool | Ty::Char | Ty::Str)
-                || t.is_byte_view(Mutability::Shared)
+            matches!(
+                t,
+                Ty::Int
+                    | Ty::Fixed(_)
+                    | Ty::Bool
+                    | Ty::Char
+                    | Ty::Str
+                    | Ty::Named(..)
+                    | Ty::Array(..)
+            ) || t.is_byte_view(Mutability::Shared)
         };
         if self.consts.get(name).is_some_and(compared) {
             let init = ConstInit {

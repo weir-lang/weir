@@ -1,0 +1,367 @@
+// Tables of continuations: `slots[c]()` and the built-ins on one, each a call of rt.c's
+// `weir_rt_slot_*` with the table's address (core.md §4).
+//
+// The runtime links a continuation by its header, whose first 16 bytes are its `WeirFrame`, and
+// reads a task's group from the header's `GROUP` word, whose offset it is given.
+use builtin::{Op, Slot, Tasks};
+use table::{rows};
+use native::types::{TyId, Ty, INT, BOOL, UNIT, NEVER};
+use native::index::{Index, Call, Callee, Handler};
+use native::lower::{Cx};
+use native::insts::{Cap, HandlerAt};
+use native::with::{frame};
+use native::tracked::{backing_of};
+use native::device::{submit};
+use native::expr::{Out, To, deliver, place, through};
+use native::value::{arg, arg_id, given, room_for, unit};
+use native::mir::{Code, Val, Rep, Rt, Cast, Test, Case, Inst as Do, SLOT, ASK, SIZE, GROUP};
+use native::mir::{ANSWER, COMPLETES, BRANCH, RESUME, cast, load, past, select, test};
+use refuse::{Refuse};
+
+// What `weir_rt_slot_next` answers where a continuation is in hand, and where none is ready while
+// some run (`NEXT_*` in rt.c).
+const TAKEN: u64 = 1;
+const WAIT: u64 = 2;
+
+// How an ask is answered when its continuation, taken from a table, is resumed: by no device op,
+// whose completion there is then none of, or by one done, which answers nothing, a `Result` of one
+// word or a truth, and may have been cancelled.
+const NO_OP: u64 = 0;
+const NOTHING: u64 = 1;
+const RESULT: u64 = 2;
+const TRUTH: u64 = 3;
+
+// Whether a task of the program may be in a group: a program that writes no `task_in` parks and
+// submits without telling the runtime of one.
+pub fn grouped(idx: &Index) -> Bool {
+    idx.calls.iter().any(|c| c.callee is Callee::Op(Op::Tasks(Tasks::TaskIn)))
+}
+
+// Whether a handler's code asks for the group of the task it runs in, which its frame then says.
+pub fn watched(idx: &Index, h: Handler) -> Bool with Panic {
+    let calls = rows(&idx.calls, h.ran.calls);
+    calls.iter().any(|c| c.callee is Callee::Op(Op::Slot(GroupCancelled))) && grouped(idx)
+}
+
+// Whether handler `h` holds a table, whose continuations it takes back and drives.
+pub fn holds_table(cx: &Cx, idx: &Index, h: HandlerAt) -> Bool with Panic {
+    let decl = idx.handler(cx.insts.handler_of(h).handler);
+    for f in rows(&idx.fields, decl.fields) {
+        if cx.types.get(f.ty) is Ty::Slots(_) { return true }
+    }
+    false
+}
+
+// `slots[c]()`: its state, its keys and its tasks' frames come from `c`, a null pair the root's.
+pub fn slots(cx: &mut Cx, idx: &Index, c: Call, want: Option<TyId>, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let b = given(cx, idx, c)[0];
+    let (backing, of) = match b.cap {
+        Cap::Root(_) => (Val::Null, Val::Null),
+        Cap::Arena | Cap::Pool(_) | Cap::Handler(_) => backing_of(cx, b),
+    };
+    let ty = want ?? cx.types.of(Ty::Slots(NEVER));
+    let at = room_for(cx, idx, ty, to);
+    put(Do::Store(Rep::Ptr, backing, past(at, 8), 8));
+    put(Do::Store(Rep::Ptr, of, past(at, 16), 8));
+    runtime(Rt::SlotsInit, &[at], None);
+    Out { ty, val: at }
+}
+
+// The address of the table a built-in's first operand names, and what its continuations take.
+pub fn table(cx: &mut Cx, idx: &Index, c: Call) -> (Val, TyId) with Alloc, Panic, Code, Refuse {
+    let p = place(cx, idx, arg_id(idx, c, 0));
+    let t = through(cx, p);
+    let Ty::Slots(holds) = cx.types.get(t.ty) else { Panic.panic("a `slot_*` of no table") };
+    (t.val, holds)
+}
+
+// Calls `f`, which answers nothing.
+fn tell(cx: &mut Cx, idx: &Index, f: Rt, args: &[Val], to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    runtime(f, args, None);
+    unit(cx, idx, to)
+}
+
+// Calls `f`, which answers an `Int`.
+fn count(cx: &mut Cx, idx: &Index, f: Rt, args: &[Val], to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let r = reg();
+    runtime(f, args, Some(r));
+    deliver(cx, idx, INT, Val::Reg(r), to)
+}
+
+// Calls `f`, which answers a truth.
+fn whether(cx: &mut Cx, idx: &Index, f: Rt, args: &[Val], to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let r = reg();
+    runtime(f, args, Some(r));
+    let v = test(Test::Ne, Rep::I8, Val::Reg(r), Val::Bits(0));
+    deliver(cx, idx, BOOL, v, to)
+}
+
+// Has `f` write a new key of the table at `t`, of type `ty`.
+fn key(cx: &mut Cx, idx: &Index, f: Rt, t: Val, ty: Ty, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let ty = cx.types.of(ty);
+    let at = room_for(cx, idx, ty, to);
+    runtime(f, &[t, at], None);
+    Out { ty, val: at }
+}
+
+// Has `f` hand over a continuation of the table at `t`, which takes a `holds`.
+fn taken(cx: &mut Cx, idx: &Index, f: Rt, t: Val, holds: TyId, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let r = reg();
+    runtime(f, &[t], Some(r));
+    let ty = cx.types.of(Ty::Cont(holds));
+    deliver(cx, idx, ty, Val::Reg(r), to)
+}
+
+// `slot_next(t)`: whether a continuation is in hand. A `par` branch that has to wait for another's
+// lets it run and asks again; elsewhere none is left to wait for.
+fn next(cx: &mut Cx, idx: &Index, t: Val, to: To) -> Out with Alloc, Panic, Code, Refuse {
+    let (again, waits, on) = (label(), label(), label());
+    put(Do::Jump(again));
+    put(Do::Label(again));
+    let r = reg();
+    runtime(Rt::SlotNext, &[t], Some(r));
+    put(Do::Branch(test(Test::Eq, Rep::I64, Val::Reg(r), Val::Bits(WAIT)), waits, on));
+    put(Do::Label(waits));
+    if cx.here.in_branch {
+        // For no `with`.
+        let a = Val::Slot(slot(ANSWER, 8));
+        put(Do::Store(Rep::Ptr, Val::Null, a, 8));
+        put(Do::Suspend(a, BRANCH, again))
+    } else {
+        runtime(Rt::Deadlock, &[], None);
+        put(Do::Unreachable)
+    };
+    put(Do::Label(on));
+    let v = test(Test::Eq, Rep::I64, Val::Reg(r), Val::Bits(TAKEN));
+    deliver(cx, idx, BOOL, v, to)
+}
+
+// Before continuation `k` is parked or submitted under the key at `w`: the slot keeps its task's
+// group, which the runtime may ask for once another thread has freed the task.
+pub fn mark(idx: &Index, t: Val, w: Val, k: Val) with Code {
+    if grouped(idx) { runtime(Rt::SlotMark, &[t, w, k, Val::Null, Val::Bits(GROUP)], None) }
+}
+
+// Notes in the ask of `k` that `how` answers it.
+fn answered_by(k: Val, how: u64) with Code {
+    let a = load(Rep::Ptr, past(k, ASK), 8);
+    put(Do::Store(Rep::I8, Val::Bits(how), past(a, COMPLETES), 1))
+}
+
+// Notes that a device op, which answers a `t`, answers the ask of `k`.
+pub fn awaits(k: Val, t: TyId) with Code {
+    answered_by(k, if t == UNIT { NOTHING } else if t == BOOL { TRUTH } else { RESULT })
+}
+
+// Whether continuation `k` holds the completion of a device op, or of a group's join.
+pub fn holds(k: Val) -> Val with Code {
+    test(Test::LtS, Rep::I32, load(Rep::I32, past(k, SLOT), 4), Val::Bits(0))
+}
+
+// Before continuation `k`, taken from a table, is resumed: the completion it holds is written where
+// its op is answered. How it goes on: cancelled where the op was.
+pub fn completed(k: Val) -> Val with Code {
+    let how = Val::Slot(slot(1, 1));
+    put(Do::Store(Rep::I8, Val::Bits(RESUME), how, 1));
+    let (held, result, truth, ends, on) = (label(), label(), label(), label(), label());
+    put(Do::Branch(holds(k), held, on));
+    put(Do::Label(held));
+    runtime(Rt::SlotDrive, &[k, Val::Bits(0)], None);
+    let a = load(Rep::Ptr, past(k, ASK), 8);
+    let cases = [
+        Case { value: NOTHING, to: ends },
+        Case { value: RESULT, to: result },
+        Case { value: TRUTH, to: truth },
+    ];
+    switch(Rep::I8, load(Rep::I8, past(a, COMPLETES), 1), &cases, on);
+    put(Do::Label(result));
+    runtime(Rt::SlotCompletion, &[past(a, ANSWER)], None);
+    put(Do::Jump(ends));
+    put(Do::Label(truth));
+    let r = reg();
+    runtime(Rt::SlotCompletionBool, &[], Some(r));
+    let v = test(Test::Ne, Rep::I8, Val::Reg(r), Val::Bits(0));
+    put(Do::Store(Rep::I1, v, past(a, ANSWER), 1));
+    put(Do::Jump(ends));
+    put(Do::Label(ends));
+    // `RESUME` where it answers 0, `CANCEL` where 1.
+    let c = reg();
+    runtime(Rt::SlotCancelled, &[], Some(c));
+    put(Do::Store(Rep::I8, Val::Reg(c), how, 1));
+    put(Do::Jump(on));
+    put(Do::Label(on));
+    load(Rep::I8, how, 1)
+}
+
+// Where the frame `word` of handler `h` says which task this thread runs, the innermost of its
+// table: a `par` drives them on several.
+fn running(cx: &mut Cx, idx: &Index, h: HandlerAt, word: Val) -> Option<Val> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let n = frame(cx, idx, h).running?;
+    let r = reg();
+    runtime(Rt::Comm, &[past(word, n), Val::Bits(8), Val::Bits(8)], Some(r));
+    Some(Val::Reg(r))
+}
+
+// What a `drive` of `h` that starts with continuation `k` runs in, which it says again where it
+// ends: no task where that is `k`'s own, whose clause then drives a continuation it has spent.
+pub fn ran_in(cx: &mut Cx, idx: &Index, h: HandlerAt, word: Val, k: Val) -> Option<Val> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let at = running(cx, idx, h, word)?;
+    let was = load(Rep::Ptr, at, 8);
+    Some(select(Rep::Ptr, test(Test::Eq, Rep::Ptr, was, k), Val::Null, was))
+}
+
+// Says that this thread runs `task`, where `h` asks.
+pub fn runs(cx: &mut Cx, idx: &Index, h: HandlerAt, word: Val, task: Val) with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    if let Some(at) = running(cx, idx, h, word) { put(Do::Store(Rep::Ptr, task, at, 8)) }
+}
+
+// The task continuation `k` is, `other` where it is a `with`'s body.
+pub fn task_of(k: Val, other: Val) -> Val with Code {
+    let body = test(Test::Eq, Rep::I64, load(Rep::I64, past(k, SIZE), 8), Val::Bits(0));
+    select(Rep::Ptr, body, other, k)
+}
+
+// `slot_*(t, …)`, but `slot_submit`.
+pub fn on_table(cx: &mut Cx, idx: &Index, s: Slot, c: Call, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let (t, holds) = table(cx, idx, c);
+    Some(match s {
+        New => key(cx, idx, Rt::SlotNew, t, Ty::Waker, to),
+        Park => {
+            let w = arg(cx, idx, c, 1, None)?.val;
+            let k = arg(cx, idx, c, 2, None)?.val;
+            // A clause's park readies a task of a cancelled group at once; what a `finally` took
+            // from the table it parks as it is.
+            if cx.here.clause.is_some() && grouped(idx) {
+                let args = [t, w, k, Val::Null, Val::Bits(GROUP)];
+                tell(cx, idx, Rt::SlotParkGroup, &args, to)
+            } else {
+                mark(idx, t, w, k);
+                tell(cx, idx, Rt::SlotPark, &[t, w, k], to)
+            }
+        },
+        PushReady => {
+            let k = arg(cx, idx, c, 1, None)?.val;
+            tell(cx, idx, Rt::SlotPushReady, &[t, k], to)
+        },
+        Next => next(cx, idx, t, to),
+        Take => taken(cx, idx, Rt::SlotTake, t, holds, to),
+        TakeParked => taken(cx, idx, Rt::SlotTakeParked, t, holds, to),
+        TakeJoinedParked => taken(cx, idx, Rt::SlotTakeJoinedParked, t, holds, to),
+        Wake => {
+            let w = arg(cx, idx, c, 1, None)?.val;
+            whether(cx, idx, Rt::SlotWake, &[t, w], to)
+        },
+        Parked => whether(cx, idx, Rt::SlotParked, &[t], to),
+        JoinedParked => whether(cx, idx, Rt::SlotJoinedParked, &[t], to),
+        Slot::Drop => tell(cx, idx, Rt::SlotDrop, &[t], to),
+        Done => tell(cx, idx, Rt::SlotDone, &[t], to),
+        Slot::Label => {
+            let l = arg(cx, idx, c, 1, Some(INT))?.val;
+            count(cx, idx, Rt::SlotLabel, &[t, l], to)
+        },
+        LabelAt => {
+            let i = arg(cx, idx, c, 1, Some(INT))?.val;
+            let peer = arg(cx, idx, c, 2, Some(BOOL))?.val;
+            let peer = cast(Cast::ExtU, Rep::I1, Rep::I8, peer);
+            count(cx, idx, Rt::SlotLabelAt, &[t, i, peer], to)
+        },
+        Reap => count(cx, idx, Rt::SlotReap, &[t], to),
+        Enabled => count(cx, idx, Rt::SlotEnabled, &[t], to),
+        Inflight => count(cx, idx, Rt::SlotInflight, &[t], to),
+        ReapAt | BytesAt => {
+            let i = arg(cx, idx, c, 1, Some(INT))?.val;
+            let f = if s is ReapAt { Rt::SlotReapAt } else { Rt::SlotBytesAt };
+            count(cx, idx, f, &[t, i], to)
+        },
+        FailAt | ShortAt => {
+            let i = arg(cx, idx, c, 1, Some(INT))?.val;
+            let x = arg(cx, idx, c, 2, Some(INT))?.val;
+            let f = if s is FailAt { Rt::SlotFailAt } else { Rt::SlotShortAt };
+            count(cx, idx, f, &[t, i, x], to)
+        },
+        Cancel => {
+            let w = arg(cx, idx, c, 1, None)?.val;
+            tell(cx, idx, Rt::SlotCancel, &[t, w], to)
+        },
+        CancelAll => tell(cx, idx, Rt::SlotCancelAll, &[t], to),
+        Kill => {
+            let l = arg(cx, idx, c, 1, Some(INT))?.val;
+            tell(cx, idx, Rt::SlotKill, &[t, l], to)
+        },
+        Killed => whether(cx, idx, Rt::SlotKilled, &[t], to),
+        Slot::Group => key(cx, idx, Rt::SlotGroup, t, Ty::Group, to),
+        GroupJoin => {
+            let g = arg(cx, idx, c, 1, None)?.val;
+            let k = arg(cx, idx, c, 2, None)?.val;
+            answered_by(k, NO_OP);
+            tell(cx, idx, Rt::SlotGroupJoin, &[t, g, k, Val::Null, Val::Bits(GROUP)], to)
+        },
+        GroupClose | GroupCancel => {
+            let g = arg(cx, idx, c, 1, None)?.val;
+            let f = if s is GroupClose { Rt::SlotGroupClose } else { Rt::SlotGroupCancel };
+            tell(cx, idx, f, &[t, g], to)
+        },
+        GroupCancelled => {
+            let (h, word) = cx.here.frame.expect("a `slot_*` in a handler's code");
+            match running(cx, idx, h, word) {
+                Some(at) => {
+                    let args = [t, load(Rep::Ptr, at, 8), Val::Bits(GROUP)];
+                    whether(cx, idx, Rt::SlotGroupCancelled, &args, to)
+                },
+                // No task has a group: none's is cancelled.
+                None => deliver(cx, idx, BOOL, Val::Bits(0), to),
+            }
+        },
+        Submit => return submit(cx, idx, c, t, to),
+    })
+}

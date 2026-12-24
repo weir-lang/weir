@@ -49,6 +49,25 @@ impl Checker<'_> {
         }
     }
 
+    /// Whether storage `id` may hold on `flow` an owner that dropping it releases (R-Owner
+    /// clause 10): a field already set of storage partly initialised, or its value where some
+    /// path into here still owns one. The one question of what a place still holds: a scope's
+    /// end, an exit, an abort, an overwrite and a migration point ask it alike.
+    pub(super) fn may_release(&self, ctx: &Ctx, flow: &Flow, id: usize) -> bool {
+        let l = &ctx.locals[id];
+        let part = flow.uninit.get(&id).is_some_and(|set| {
+            let Ty::Named(n, _, args) = storage_ty(l) else {
+                return false;
+            };
+            (set.iter().filter_map(|f| self.idx.field_ty(n, args, f))).any(|t| self.releases(&t))
+        });
+        part || flow.may_own(id)
+            && match l.kind {
+                LocalKind::Referent => self.releases(storage_ty(l)),
+                _ => self.local_releases(l),
+            }
+    }
+
     /// R-Init where `id`'s scope ends on `flow`, at a block end, a structured exit or an abort
     /// that unwinds it after the guards it crossed ran: its storage leaves the path's
     /// uninitialised storage, and what it holds there that must be destroyed (`holds_owed`);
@@ -61,16 +80,21 @@ impl Checker<'_> {
 
     /// R-Init where an abort leaves the function, on the state it leaves with: the caller takes
     /// each `&out` parameter's referent as unset, so it may hold no value that needs
-    /// destruction, whole or in part.
+    /// destruction and no owner to release, whole or in part.
     pub(super) fn init_out_abort(&mut self, ctx: &Ctx, flow: &Flow, (span, what): (Span, &str)) {
         for (&p, &r) in &ctx.nodes.out_refs {
-            if let Some(held) = self.holds_owed(ctx, flow, r) {
-                let how = match held {
-                    Held::Part => "partly initialised",
-                    Held::Whole => "initialised",
+            let owed = self.holds_owed(ctx, flow, r);
+            if owed.is_some() || self.may_release(ctx, flow, r) {
+                let how = match flow.uninit.contains_key(&r) {
+                    true => "partly initialised",
+                    false => "initialised",
+                };
+                let held = match owed {
+                    Some(_) => "a value that needs destruction",
+                    None => "a region owner",
                 };
                 let msg = format!(
-                    "{what} may abort while `*{}` is {how}, holding a value that needs destruction: the caller takes it as unset",
+                    "{what} may abort while `*{}` is {how}, holding {held}: the caller takes it as unset",
                     ctx.locals[p].label()
                 );
                 self.err(Rule::Init, span, msg);
@@ -204,7 +228,8 @@ impl Checker<'_> {
 
     /// After a call, each local its `&out` arguments name is initialised. One that already
     /// held a value needing destruction, whole or in a field already set, would be overwritten
-    /// without it (W-ExplicitDrop).
+    /// without it (W-ExplicitDrop); one holding an owner would be released by the callee's
+    /// first write, which the callee, taking it as unset, does not judge.
     pub(super) fn init_by_call(
         &mut self,
         ctx: &Ctx,
@@ -213,11 +238,15 @@ impl Checker<'_> {
         span: Span,
     ) {
         for &(_, id) in locals {
-            let owed = self.holds_owed(ctx, flow, id).is_some();
+            let owed = match self.holds_owed(ctx, flow, id) {
+                Some(_) => Some("whose value needs destruction"),
+                None => (self.may_release(ctx, flow, id))
+                    .then_some("which holds a region owner: pass a new `uninit` local"),
+            };
             flow.uninit.remove(&id);
-            if owed {
+            if let Some(owed) = owed {
                 let msg = format!(
-                    "the `&out` argument overwrites `{}`, whose value needs destruction",
+                    "the `&out` argument overwrites `{}`, {owed}",
                     ctx.locals[id].label()
                 );
                 self.err(Rule::ExplicitDrop, span, msg);
@@ -234,6 +263,10 @@ pub(super) struct InitTarget {
 }
 
 impl InitTarget {
+    /// The storage written.
+    pub(super) fn target(&self) -> usize {
+        self.target
+    }
     /// Whether the assignment initialises the storage, so it overwrites nothing: storage none of
     /// whose fields is set, or a field not yet set.
     pub(super) fn initialises(&self, flow: &Flow) -> bool {

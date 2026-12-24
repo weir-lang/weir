@@ -1,0 +1,1145 @@
+// What the facts of a path tell of an expression's integer value (docs/core.md R-OverflowFact clauses
+// 2, 17 to 19): that it is a term plus a constant, or lies within bounds, or nothing.
+//
+// A call may write more, and answer more, than is known here. What is in doubt is kept, not
+// forgotten, and what a value may be is `Unknown`, which no question is asked of: the facts here
+// are then all that the path has, and one they do not give is not there.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash, max, min};
+use std::string::{String};
+use ast;
+use ast::{Block, Call, Expr, FactOp, Stmt};
+use builtin::{Arith, Array, Bits, Convert, Op, View};
+use check::cx::{Bound, Cx, LocalId};
+use check::decl::{Fact, FactTerm, Item, Param, Shape, count};
+use check::expr::{bare};
+use check::fact::{Atom, Facts, Range, Term, Value};
+use check::footprint::{Write};
+use check::terms;
+use check::types::{ERROR, Len, STR, Ty, TyId, USIZE};
+use elab::name;
+use elab::name::{Name};
+use elab::wide;
+use elab::wide::{Wide, ZERO};
+use table::{List, Lists, Span, rows};
+use token::{IntTy};
+
+// A step from a place to one inside it.
+enum Step: forget copy {
+    Field(Name),
+    // The length of a view or a `Str`, which is in the value that holds it, not in storage.
+    Len,
+}
+
+impl Eq for Step = DeriveEq;
+impl Hash for Step = DeriveHash;
+
+// An integer read through fields and borrows from a local.
+struct Path: forget copy {
+    root: LocalId,
+    steps: List<Step>,
+    ty: TyId,
+    // Whether it goes through a borrow, so other code may reach its storage.
+    deref: Bool,
+}
+
+// The terms of a unit that are no locals, by their numbers.
+pub struct Terms {
+    steps: Lists<Step>,
+    paths: Buf<Path>,
+    ghosts: Buf<TyId>,
+    // The writes met so far, by which a closure's are found again where it runs.
+    pub wrote: Buf<Wrote>,
+    // The closure that each such local is, by its writes, and the last one made.
+    pub closures: Buf<(LocalId, Span<Wrote>)>,
+    pub made: Span<Wrote>,
+}
+
+// A write, by the last field of the place where it is one.
+pub enum Wrote: forget copy {
+    // Of a local, or behind a borrow it is.
+    Under(LocalId, Option<Name>),
+    // Behind a handle, whose every copy reaches it.
+    Behind(Option<Name>),
+}
+
+impl Terms {
+    pub fn new() -> Terms with Alloc, Panic {
+        Terms {
+            steps: Lists::new(),
+            paths: Buf::new(),
+            ghosts: Buf::new(),
+            wrote: Buf::new(),
+            closures: Buf::new(),
+            made: Span::none(),
+        }
+    }
+}
+
+// What is known on a path.
+pub struct Truths {
+    pub facts: Facts,
+    // The locals of which more may be known than is here: their values, or their fields'.
+    vague: Buf<LocalId>,
+    // Whether the path was chosen by a test of such a value, so what holds on it is not known.
+    unsure: Bool,
+}
+
+impl Clone for Truths = DeriveClone;
+
+impl Truths {
+    pub fn new() -> Truths with Alloc {
+        Truths { facts: Facts::new(), vague: Buf::new(), unsure: false }
+    }
+
+    // What is known where this path meets `o`.
+    pub fn meet(&mut self, o: &Truths) with Alloc, Panic {
+        self.facts = Facts::join(&self.facts, &o.facts);
+        for &l in &o.vague { self.blur(l) };
+        self.unsure |= o.unsure
+    }
+
+    // Keeps what `back` entails, where a loop's turns end; whether that is less.
+    pub fn widen(&mut self, back: &Truths) -> Bool with Alloc, Panic {
+        let head = Facts::widen(&self.facts, &back.facts);
+        let less = head != self.facts || back.unsure && !self.unsure;
+        self.facts = head;
+        self.unsure |= back.unsure;
+        for &l in &back.vague {
+            less |= !self.vague.contains(&l);
+            self.blur(l)
+        };
+        less
+    }
+
+    pub fn blur(&mut self, l: LocalId) with Alloc {
+        if !self.vague.contains(&l) { self.vague.push(l) }
+    }
+
+    // A path no run reaches.
+    pub fn ended() -> Truths with Alloc {
+        Truths { facts: Facts::unreached(), vague: Buf::new(), unsure: false }
+    }
+
+    // `l` was given a value that is known.
+    pub fn sharpen(&mut self, l: LocalId) with Free {
+        self.vague.retain(|&v| v != l)
+    }
+
+    pub fn is_vague(&self, l: LocalId) -> Bool {
+        self.vague.contains(&l)
+    }
+
+    pub fn doubt(&mut self) {
+        self.unsure = true
+    }
+
+    pub fn is_sure(&self) -> Bool {
+        !self.unsure
+    }
+}
+
+pub struct Bounds {
+    // Each at least, and each at most, the value.
+    pub above: Buf<Value>,
+    pub below: Buf<Value>,
+}
+
+pub enum Read {
+    Exactly(Value),
+    // Empty for a value no fact speaks of.
+    Within(Bounds),
+    Unknown,
+}
+
+impl Bounds {
+    pub fn none() -> Bounds with Alloc {
+        Bounds { above: Buf::new(), below: Buf::new() }
+    }
+
+    fn is_none(&self) -> Bool {
+        self.above.is_empty() && self.below.is_empty()
+    }
+}
+
+fn nothing() -> Read with Alloc {
+    Read::Within(Bounds::none())
+}
+
+impl Read {
+    // The bounds of it, none where it is not known.
+    fn bounds(self) -> Option<Bounds> with Alloc {
+        match self {
+            Exactly(v) => {
+                let b = Bounds::none();
+                b.above.push(v);
+                b.below.push(v);
+                Some(b)
+            },
+            Within(b) => Some(b),
+            Unknown => None,
+        }
+    }
+
+    pub fn plus(self, c: Wide) -> Read with Alloc, Panic {
+        match self {
+            Exactly(v) => Read::Exactly(v.plus(c)),
+            Within(b) => {
+                let out = Bounds::none();
+                for v in &b.above { out.above.push(v.plus(c)) };
+                for v in &b.below { out.below.push(v.plus(c)) };
+                Read::Within(out)
+            },
+            Unknown => Read::Unknown,
+        }
+    }
+}
+
+pub fn number(n: u64) -> Value {
+    Value::Const(Wide::of(false, n))
+}
+
+fn wide_of(n: Int) -> Wide {
+    Wide::of(n < 0, n.unsigned_abs())
+}
+
+// The values of integer type `t`; none of another.
+pub fn range(cx: &Cx, t: TyId) -> Option<Range> with Panic {
+    let (lo, hi) = match cx.ty(t) {
+        Ty::Int => wide::bounds(None),
+        Ty::Fixed(i) => wide::bounds(Some(i)),
+        _ => return None,
+    };
+    Some(Range { lo, hi })
+}
+
+// The least of them on any target: a pointer is at least 32 bits wide (clause 14).
+pub fn floor(cx: &Cx, t: TyId) -> Option<Range> with Panic {
+    match cx.ty(t) {
+        Ty::Fixed(Usize) => t_range(IntTy::U32),
+        Ty::Fixed(Isize) => t_range(IntTy::I32),
+        _ => range(cx, t),
+    }
+}
+
+fn t_range(i: IntTy) -> Option<Range> {
+    let (lo, hi) = wide::bounds(Some(i));
+    Some(Range { lo, hi })
+}
+
+pub fn type_of(cx: &Cx, t: Term) -> TyId with Panic {
+    match t {
+        Local(l) => cx.local_of(LocalId(l)).ty,
+        Field(i) => cx.here.terms.paths[usize::from(i)].ty,
+        Ghost(g) => cx.here.terms.ghosts[usize::from(g)],
+    }
+}
+
+// The local field term `t` is read from, unless it is read through a borrow.
+pub fn owner(cx: &Cx, t: Term) -> Option<LocalId> with Panic {
+    let Field(i) = t else { return None };
+    let p = cx.here.terms.paths[usize::from(i)];
+    if p.deref { None } else { Some(p.root) }
+}
+
+// A fresh value of type `t` that no code changes.
+pub fn ghost(cx: &mut Cx, t: TyId) -> Term with Alloc, Panic {
+    let g = Term::Ghost(count(cx.here.terms.ghosts.len()));
+    cx.here.terms.ghosts.push(t);
+    g
+}
+
+pub fn assume(cx: &mut Cx, a: Atom) with Alloc, Panic {
+    cx.here.flow.truths.facts.assume(a)
+}
+
+// Assumes of every term the facts or `vs` name what its type and the invariants of the structs it is
+// read from say (R-Invariant clause 4).
+pub fn ranged(cx: &mut Cx, vs: &[Value]) with Alloc, Panic {
+    let ts = cx.here.flow.truths.facts.named();
+    for &v in vs { if let Of(t, _) = v { if !ts.contains(&t) { ts.push(t) } } };
+    let i = 0usize;
+    while i < ts.len() {
+        let t = ts[i];
+        i += 1;
+        if let Field(p) = t { invariants(cx, p, &mut ts) };
+        let Some(r) = range(cx, type_of(cx, t)) else { continue };
+        cx.here.flow.truths.facts.range(t, r)
+    }
+}
+
+// Assumes the invariant of the struct whose field path `p` reads; the terms it names join `ts`.
+fn invariants(cx: &mut Cx, p: u32, ts: &mut Buf<Term>) with Alloc, Panic {
+    let p = cx.here.terms.paths[usize::from(p)];
+    let steps: Buf<Step> = Buf::from_slice(cx.here.terms.steps.get(p.steps));
+    if steps.pop() is None | Some(Step::Len) { return };
+    let base = Place { root: p.root, steps, ty: ERROR, deref: p.deref };
+    let t = cx.local_of(p.root).ty;
+    for &s in &base.steps {
+        let Step::Field(f) = s else { return };
+        t = terms::field_type(cx, t, f) ?? return
+    };
+    base.ty = t;
+    let Ty::Named(d, _, _) = cx.ty(cx.types.stripped(t)) else { return };
+    let facts = cx.prog.data(d).invariant;
+    for i in 0..facts.count() {
+        let f = rows(&cx.prog.facts, facts)[i];
+        let (Exactly(a), Exactly(b)) = (part(cx, &base, f.lhs), part(cx, &base, f.rhs)) else {
+            cx.here.flow.truths.doubt();
+            continue
+        };
+        for v in [a, b] { if let Of(t, _) = v { if !ts.contains(&t) { ts.push(t) } } };
+        assume(cx, atom(f.op, a, b))
+    }
+}
+
+// Side `t` of a fact about the struct at `base`.
+fn part(cx: &mut Cx, base: &Place, t: FactTerm) -> Read with Alloc, Panic {
+    let c = constant(cx, t) ?? return Read::Unknown;
+    if t.path.len == 0 { return Read::Exactly(Value::Const(c)) };
+    below(cx, base, t.path, 0).plus(c)
+}
+
+// The integer the fields `path[from..]` read from `base`.
+pub fn below(cx: &mut Cx, base: &Place, path: Span<Name>, from: usize) -> Read with Alloc, Panic {
+    let p = base.copied();
+    for i in from..path.count() {
+        let f = rows(&cx.prog.names, path)[i];
+        if !p.step(cx, f) { return Read::Unknown }
+    };
+    term(cx, &p)
+}
+
+// The write of `p`.
+pub fn wrote(cx: &Cx, p: &Place) -> Wrote with Panic {
+    let f = if let Some(Step::Field(f)) = p.steps.last() { Some(*f) } else { None };
+    if cx.ty(cx.types.stripped(cx.local_of(p.root).ty)) is Ty::Ref(_, _) && p.deref {
+        Wrote::Behind(f)
+    } else {
+        Wrote::Under(p.root, f)
+    }
+}
+
+// Forgets the fields read through a borrow that `w` reaches, but `but` (R-OverflowFact clauses 8, 9
+// and 12).
+pub fn reaches(cx: &mut Cx, w: Wrote, but: Option<Term>) with Alloc, Panic {
+    for &t in &cx.here.flow.truths.facts.named() {
+        let Field(i) = t else { continue };
+        let q = cx.here.terms.paths[usize::from(i)];
+        if !q.deref || Some(t) == but { continue };
+        let last = cx.here.terms.steps.get(q.steps).last().copied();
+        let (f, met) = match w {
+            Wrote::Under(l, f) => (f, q.root == l),
+            Wrote::Behind(f) => {
+                let of = cx.types.stripped(cx.local_of(q.root).ty);
+                (f, !may_vary(cx, of, 0))
+            },
+        };
+        let same = match (f, last) {
+            (None, _) => true,
+            (Some(f), Some(Step::Field(g))) => f == g,
+            _ => false,
+        };
+        if met && same { cx.here.flow.truths.facts.forget(t) }
+    }
+}
+
+// Whether a value of type `t` may hold an enum, whose storage no handle reaches unless its borrow
+// came from one: that is not told here (R-ShapeStable clause 1).
+fn may_vary(cx: &mut Cx, t: TyId, depth: u32) -> Bool with Alloc, Panic {
+    if 8 <= depth { return true };
+    match cx.ty(t) {
+        Ty::Int | Ty::Bool | Ty::Char | Ty::Fixed(_) | Ty::Float(_) | Ty::Unit | Ty::Str => false,
+        Ty::Borrow(_, _) | Ty::Ref(_, _) | Ty::Ptr(_, _) => false,
+        Ty::Slice(_) => false,
+        Ty::Named(d, _, _) => {
+            if cx.prog.data(d).shape is Shape::Enum(_) { return true };
+            for i in 0..cx.prog.fields(d).len() {
+                let f = cx.prog.fields(d)[i].ty;
+                if may_vary(cx, f, depth + 1) { return true }
+            };
+            false
+        },
+        _ => true,
+    }
+}
+
+// Field `f` of the place that argument `a` lends or is, an `&mut` that local holds; the place itself
+// without one.
+pub fn lent(cx: &mut Cx, a: &Expr, f: Option<Name>) -> Option<Place> with Alloc, Panic {
+    let p = match bare(a) {
+        Expr::Borrow(_, p) => place(cx, p)?,
+        a => {
+            let p = place(cx, a)?;
+            p.ty = cx.types.pointee(p.ty)?;
+            p.deref = true;
+            p
+        },
+    };
+    if let Some(f) = f { if !p.step(cx, f) { return None } };
+    Some(p)
+}
+
+// The constant of a fact's term; none where a `const` it names has no value known here.
+pub fn constant(cx: &Cx, t: FactTerm) -> Option<Wide> with Panic {
+    let c = t.c;
+    for k in rows(&cx.prog.fact_consts, t.consts) {
+        let Some(Item::Const(n)) = cx.item(k.name) else { return None };
+        let n = Wide::of(false, cx.prog.constant(n).length?);
+        c = c.plus(if k.negative { n.neg() } else { n })
+    };
+    Some(c)
+}
+
+pub fn atom(op: FactOp, a: Value, b: Value) -> Atom {
+    match op {
+        Lt => Atom::Lt(a, b),
+        Le => Atom::Le(a, b),
+        Gt => Atom::Lt(b, a),
+        Ge => Atom::Le(b, a),
+        Eq => Atom::Eq(a, b),
+        Ne => Atom::Ne(a, b),
+    }
+}
+
+// Storage reached from a local.
+pub struct Place {
+    pub root: LocalId,
+    steps: Buf<Step>,
+    pub ty: TyId,
+    pub deref: Bool,
+}
+
+impl Place {
+    fn copied(&self) -> Place with Alloc {
+        Place {
+            root: self.root,
+            steps: Buf::from_slice(&self.steps),
+            ty: self.ty,
+            deref: self.deref,
+        }
+    }
+
+    // Goes on to field `f`, through every borrow on the way; whether there is one.
+    fn step(&mut self, cx: &mut Cx, f: Name) -> Bool with Alloc, Panic {
+        let t = self.ty;
+        let layers = 0;
+        while let Some(u) = cx.types.pointee(t) {
+            t = u;
+            layers += 1
+        };
+        let sized = cx.ty(t) is Ty::Slice(_) || layers == 0 && t == STR;
+        if sized && f == name::LEN {
+            self.deref |= 1 < layers;
+            self.steps.push(Step::Len);
+            self.ty = USIZE;
+            return true
+        };
+        self.deref |= 0 < layers;
+        self.steps.push(Step::Field(f));
+        self.ty = terms::field_type(cx, t, f) ?? return false;
+        true
+    }
+}
+
+// The place local `l` is.
+pub fn local(cx: &Cx, l: LocalId) -> Place with Alloc, Panic {
+    Place { root: l, steps: Buf::new(), ty: cx.local_of(l).ty, deref: false }
+}
+
+// The length of the view or `Str` local `l` holds.
+pub fn extent_of(cx: &mut Cx, l: LocalId) -> Read with Alloc, Panic {
+    let p = local(cx, l);
+    if p.step(cx, name::LEN) { term(cx, &p) } else { nothing() }
+}
+
+// Where the place `e` is; none of what is reached otherwise than from a local by fields and borrows.
+pub fn place(cx: &mut Cx, e: &Expr) -> Option<Place> with Alloc, Panic {
+    match e {
+        Expr::At(_, e) => place(cx, e),
+        Expr::Var(x) => {
+            let n = cx.names.of(x.as_bytes());
+            let Some(Bound::Local(l)) = cx.lookup(n) else { return None };
+            Some(local(cx, l))
+        },
+        Expr::Deref(b, _) => {
+            let p = place(cx, b)?;
+            p.ty = cx.types.pointee(p.ty)?;
+            p.deref = true;
+            Some(p)
+        },
+        Expr::Field(b, f) => {
+            let f = cx.names.of(f.as_bytes());
+            let of: &Expr = if f == name::LEN { viewed(cx, b) } else { &**b };
+            let p = place(cx, of)?;
+            if p.step(cx, f) { Some(p) } else { None }
+        },
+        Expr::ReflectField(b, _) => place(cx, b),
+        _ => None,
+    }
+}
+
+// `*s` for a view `s` is `s` where its length is read.
+fn viewed(cx: &mut Cx, e: &Expr) -> &{e} Expr with Alloc, Panic {
+    let Expr::Deref(b, _) = bare(e) else { return e };
+    let Some(p) = place(cx, b) else { return e };
+    let Some(u) = cx.types.pointee(p.ty) else { return e };
+    if cx.ty(u) is Ty::Slice(_) { viewed(cx, b) } else { e }
+}
+
+// The term the integer at `p` is.
+fn term(cx: &mut Cx, p: &Place) -> Read with Alloc, Panic {
+    if p.ty == ERROR || cx.types.has_error(cx.local_of(p.root).ty) { return Read::Unknown };
+    if range(cx, p.ty).is_none() { return nothing() };
+    let truths = &cx.here.flow.truths;
+    if truths.vague.contains(&p.root) { return Read::Unknown };
+    if !p.deref && truths.facts.is_unstable(Term::Local(p.root.0)) { return nothing() };
+    if p.steps.is_empty() {
+        return if p.deref { nothing() } else { Read::Exactly(Value::of(Term::Local(p.root.0))) }
+    };
+    Read::Exactly(Value::of(field(cx, p)))
+}
+
+fn field(cx: &mut Cx, p: &Place) -> Term with Alloc, Panic {
+    let steps = cx.here.terms.steps.list(&p.steps);
+    for q in &cx.here.terms.paths, i in 0u32.. {
+        if q.root == p.root && q.steps == steps { return Term::Field(i) }
+    };
+    let i = count(cx.here.terms.paths.len());
+    cx.here.terms.paths.push(Path { root: p.root, steps, ty: p.ty, deref: p.deref });
+    Term::Field(i)
+}
+
+// Forgets what a write to the place at `p` changes for certain: a local, and the fields read from the
+// same local by the same way, the one in the other. What another borrow may reach is kept.
+pub fn written(cx: &mut Cx, p: &Place, but: Option<Term>) with Alloc, Panic {
+    let facts = &cx.here.flow.truths.facts;
+    let named = facts.named();
+    if p.steps.is_empty() && !p.deref { cx.here.flow.truths.facts.forget(Term::Local(p.root.0)) };
+    for &t in &named {
+        let Field(i) = t else { continue };
+        let q = cx.here.terms.paths[usize::from(i)];
+        if Some(t) == but || q.root != p.root { continue };
+        let steps = cx.here.terms.steps.get(q.steps);
+        let one = steps.starts_with(&p.steps) || p.steps.starts_with(steps);
+        if one && (q.deref == p.deref || !p.deref) { cx.here.flow.truths.facts.forget(t) }
+    }
+}
+
+// The value of `e`, which was just evaluated.
+pub fn read(cx: &mut Cx, e: &Expr) -> Read with Alloc, Panic {
+    match e {
+        Expr::At(_, e) => read(cx, e),
+        Expr::Int(n) => Read::Exactly(Value::Const(wide_of(*n))),
+        Expr::IntLit(n, _) => Read::Exactly(number(*n)),
+        Expr::Const(n) => {
+            let n = cx.names.of(n.as_bytes());
+            let Some(Item::Const(c)) = cx.item(n) else { return Read::Unknown };
+            if let Some(v) = cx.prog.constant(c).length {
+                Read::Exactly(number(v))
+            } else {
+                Read::Unknown
+            }
+        },
+        Expr::Var(_) | Expr::Field(_, _) => {
+            if let Some(p) = place(cx, e) { return term(cx, &p) };
+            let Expr::Var(x) = root(e) else { return Read::Unknown };
+            let x = cx.names.of(x.as_bytes());
+            // A name that is none has its fault, and gives the facts none.
+            if x == name::SELF || cx.lookup(x) is Some(Bound::Local(_)) {
+                nothing()
+            } else {
+                Read::Unknown
+            }
+        },
+        Expr::Block(b) => if let Some(t) = tail(b) { read(cx, t) } else { nothing() },
+        Expr::If(i) => conditional(cx, i),
+        Expr::Call(c) => {
+            let n = cx.names.of(c.callee.as_bytes());
+            match cx.names.op(n) {
+                Some(o) => computed(cx, o, c),
+                None => called(cx, e),
+            }
+        },
+        Expr::Perform(_) => called(cx, e),
+        Expr::Match(_, _, _) | Expr::With(_) | Expr::WithCanon(_) => Read::Unknown,
+        Expr::Reflect(_) | Expr::ReflectField(_, _) => Read::Unknown,
+        _ => nothing(),
+    }
+}
+
+fn root(e: &Expr) -> &Expr {
+    match e {
+        Expr::At(_, e) => root(e),
+        Expr::Field(b, _) | Expr::Deref(b, _) => root(b),
+        _ => e,
+    }
+}
+
+// The tail of a block whose statements bind literals alone.
+pub fn tail(b: &Block) -> Option<&{b} Expr> {
+    for s in &b.stmts {
+        let Stmt::Let(l) = s else { return None };
+        if !is_literal(&l.init) { return None }
+    };
+    if let Some(e) = &b.tail { Some(&**e) } else { None }
+}
+
+fn is_literal(e: &Expr) -> Bool {
+    match bare(e) {
+        Expr::Unit | Expr::Int(_) | Expr::IntLit(_, _) | Expr::Bool(_) | Expr::Char(_) => true,
+        Expr::Str(_) | Expr::ByteStr(_) | Expr::FloatLit(_, _) | Expr::Const(_) => true,
+        _ => false,
+    }
+}
+
+// Whether evaluating `e` writes storage for certain. What a call writes is its body's to say, so one
+// that is handed nothing it is known to write through may write nothing.
+pub fn writes(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic {
+    match e {
+        Expr::At(_, e) | Expr::Field(e, _) | Expr::ReflectField(e, _) => writes(cx, e),
+        Expr::Deref(e, _) | Expr::Borrow(_, e) => writes(cx, e),
+        Expr::Var(_) | Expr::Reflect(_) | Expr::Closure(_) => false,
+        Expr::Binary(_, a, b) => writes(cx, a) || writes(cx, b),
+        Expr::StructLit(s) => {
+            for f in &s.fields { if writes(cx, &f.value) { return true } };
+            false
+        },
+        Expr::ArrayLit(es) => any_writes(cx, es),
+        Expr::Block(b) => if let Some(t) = tail(b) { writes(cx, t) } else { true },
+        Expr::If(i) => {
+            if writes(cx, &i.cond) { return true };
+            for b in [&i.then, &i.otherwise] {
+                let Some(t) = tail(b) else { return true };
+                if writes(cx, t) { return true }
+            };
+            false
+        },
+        Expr::Call(c) => {
+            let n = cx.names.of(c.callee.as_bytes());
+            let loud = match cx.names.op(n) {
+                Some(o) => !is_quiet(o),
+                None => match (cx.lookup(n), cx.item(n)) {
+                    (Some(Bound::Local(_)), _) => true,
+                    (_, Some(Item::Fn(f))) if cx.prog.fun(f).writes.len != 0 => true,
+                    _ => !c.caps.is_empty(),
+                },
+            };
+            loud || any_writes(cx, &c.args)
+        },
+        Expr::New(_) => false,
+        _ => !is_literal(e),
+    }
+}
+
+fn any_writes(cx: &mut Cx, es: &Buf<Expr>) -> Bool with Alloc, Panic {
+    for e in es { if writes(cx, e) { return true } };
+    false
+}
+
+// Whether a built-in may leave every field as it is.
+fn is_quiet(o: Op) -> Bool {
+    match o {
+        View(PutStr | PutBytes | Copy) | Op::Array(Array::Replace) => false,
+        Gen(_) | Replace | Swap | Unbox | Mutex | Counted(_) | Clone(_) => false,
+        Op::Slot(_) | Op::Tasks(_) | Op::Sys(_) | Op::Disk(_) | Op::Device(_) => false,
+        _ => true,
+    }
+}
+
+// The first of `args` evaluated after every one that writes: from it on, what an argument names it
+// still names at the call (R-EntryFact clause 3).
+pub fn settled(cx: &mut Cx, args: &[Expr]) -> usize with Alloc, Panic {
+    let from = 0usize;
+    for a in args, i in 1usize.. { if writes(cx, a) { from = i } };
+    from
+}
+
+fn is_constant(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic {
+    match bare(e) {
+        Expr::Reflect(_) => true,
+        Expr::Call(c) => {
+            if !c.caps.is_empty() { return false };
+            let n = cx.names.of(c.callee.as_bytes());
+            if !(cx.names.op(n) is Some(Op::Arith(AddProved | SubProved))) { return false };
+            for a in &c.args { if !is_constant(cx, a) { return false } };
+            true
+        },
+        e => is_literal(e),
+    }
+}
+
+// Side `t` of a fact about the parameters `ps`, for the arguments `args`, of which those from `from`
+// on, and constants, are what the callee receives.
+pub fn given(cx: &mut Cx, ps: Span<Param>, args: &[Expr], t: FactTerm, from: usize) -> Read with
+    Alloc,
+    Panic,
+{
+    let c = constant(cx, t) ?? return Read::Unknown;
+    if t.path.len == 0 { return Read::Exactly(Value::Const(c)) };
+    let path = t.path;
+    let x = rows(&cx.prog.names, path)[0];
+    let i = rows(&cx.prog.params, ps).iter().position(|p| p.name == x) ?? return Read::Unknown;
+    if args.len() <= i { return Read::Unknown };
+    let a = &args[i];
+    if i < from && !is_constant(cx, a) { return nothing() };
+    let v = if path.len == 1 {
+        read(cx, a)
+    } else if path.len == 2 && rows(&cx.prog.names, path)[1] == name::LEN {
+        length(cx, a)
+    } else {
+        let of = match bare(a) {
+            Expr::Borrow(_, p) => &**p,
+            a => a,
+        };
+        if let Some(p) = place(cx, of) { below(cx, &p, path, 1) } else { nothing() }
+    };
+    v.plus(c)
+}
+
+// The length of `e`, or of what it borrows.
+pub fn length(cx: &mut Cx, e: &Expr) -> Read with Alloc, Panic {
+    let of = match bare(e) {
+        Expr::Str(b) | Expr::ByteStr(b) => return Read::Exactly(number(u64::from(b.len()))),
+        Expr::Const(_) => return Read::Unknown,
+        // A name has a character at least.
+        Expr::Reflect(_) => {
+            let b = Bounds::none();
+            b.above.push(number(1));
+            return Read::Within(b)
+        },
+        Expr::Block(b) => return if let Some(t) = tail(b) { length(cx, t) } else { nothing() },
+        Expr::Call(c) => {
+            let n = cx.names.of(c.callee.as_bytes());
+            return match cx.names.op(n) {
+                Some(Op::View(View::StrBytes)) => length(cx, &c.args[0]),
+                Some(Op::Array(View | ViewMut)) => length(cx, &c.args[0]),
+                Some(Op::View(Slice | SliceMut)) => {
+                    let [_, lo, hi] = &c.args[..] else { return Read::Unknown };
+                    let Exactly(Const(lo)) = read(cx, lo) else { return nothing() };
+                    match read(cx, hi) {
+                        Exactly(v) => Read::Exactly(v.plus(lo.neg())),
+                        Within(_) => nothing(),
+                        Unknown => Read::Unknown,
+                    }
+                },
+                _ => nothing(),
+            }
+        },
+        Expr::Borrow(_, p) => match bare(p) {
+            Expr::ArrayLit(es) => return Read::Exactly(number(u64::from(es.len()))),
+            Expr::Call(_) | Expr::Const(_) => return Read::Unknown,
+            _ => viewed(cx, p),
+        },
+        e => e,
+    };
+    let Some(p) = place(cx, of) else { return Read::Unknown };
+    if let Ty::Array(n, _) = cx.ty(cx.types.stripped(p.ty)) {
+        return if let Len::Lit(n) = n { Read::Exactly(number(n)) } else { Read::Unknown }
+    };
+    if p.step(cx, name::LEN) { term(cx, &p) } else { nothing() }
+}
+
+// `l` is a new local: what was known of the last one with its number is of another.
+pub fn declares(cx: &mut Cx, l: LocalId) with Alloc, Panic {
+    for &t in &cx.here.flow.truths.facts.named() {
+        let mine = match t {
+            Local(i) => i == l.0,
+            Field(i) => cx.here.terms.paths[usize::from(i)].root == l,
+            Ghost(_) => false,
+        };
+        if mine { cx.here.flow.truths.facts.forget(t) }
+    };
+    cx.here.flow.truths.facts.settle(Term::Local(l.0));
+    cx.here.flow.truths.sharpen(l)
+}
+
+// What a call or a perform takes, ensures and answers.
+pub struct Promise: forget copy {
+    params: Span<Param>,
+    facts: Span<Fact>,
+    ret: TyId,
+    // Whether it writes a term a fact names: the fact is of what that held before (R-EnsureFact
+    // clause 3), and is not read.
+    stale: Bool,
+}
+
+impl Promise {
+    // The same of a variant's payload, of type `t`.
+    pub fn held(self, t: TyId) -> Promise {
+        Promise { ret: t, ..self }
+    }
+}
+
+// The result of a call of a function, or of a perform.
+fn called(cx: &mut Cx, e: &Expr) -> Read with Alloc, Panic {
+    let Some((p, args)) = promised(cx, e) else { return nothing() };
+    answered(cx, p, args, None)
+}
+
+// Whether one of `ws` is of a place that one of `facts`, over `ps`, names.
+fn stales(cx: &Cx, ps: Span<Param>, facts: Span<Fact>, ws: Span<Write>) -> Bool with Panic {
+    for w in rows(&cx.prog.writes, ws) {
+        let p = rows(&cx.prog.params, ps)[usize::from(w.param)].name;
+        for f in rows(&cx.prog.facts, facts) {
+            for t in [f.lhs, f.rhs] {
+                let path = rows(&cx.prog.names, t.path);
+                if path.is_empty() || path[0] != p { continue };
+                if w.field is None || path.len() == 1 || w.field == Some(path[1]) { return true }
+            }
+        }
+    };
+    false
+}
+
+// What the call or perform `e` runs takes, ensures and answers, and its arguments; none where it
+// ensures nothing.
+pub fn promised(cx: &mut Cx, e: &Expr) -> Option<(Promise, &{e} Buf<Expr>)> with Alloc, Panic {
+    let (p, args) = match bare(e) {
+        Expr::Call(c) => {
+            let n = cx.names.of(c.callee.as_bytes());
+            if cx.lookup(n) is Some(Bound::Local(_)) { return None };
+            let Some(Item::Fn(f)) = cx.item(n) else { return None };
+            let f = cx.prog.fun(f);
+            let stale = stales(cx, f.params, f.ensures, f.writes);
+            (Promise { params: f.params, facts: f.ensures, ret: f.ret, stale }, &c.args)
+        },
+        Expr::Perform(p) => {
+            let (c, n) = (cx.names.of(p.cap.as_bytes()), cx.names.of(p.op.as_bytes()));
+            let Some(Bound::Cap(c)) = cx.lookup(c) else { return None };
+            let o = cx.prog.op(cx.cap_of(c).of?.effect, n)?;
+            (Promise { params: o.params, facts: o.ensures, ret: o.ret, stale: false }, &p.args)
+        },
+        _ => return None,
+    };
+    if p.facts.len == 0 { None } else { Some((p, args)) }
+}
+
+// What a call of what takes `ps` and ensures `facts` answers, of type `t`: itself, or the payload of
+// variant `of` (R-EnsureFact clauses 3 to 5).
+pub fn answered(cx: &mut Cx, p: Promise, args: &[Expr], of: Option<Name>) -> Read with
+    Alloc,
+    Panic,
+{
+    let Promise { params: ps, facts, ret: t, stale } = p;
+    if any_of(cx, args) { return nothing() };
+    if stale { return Read::Unknown };
+    let g: Option<Term> = None;
+    let known = true;
+    for i in 0..facts.count() {
+        let f = rows(&cx.prog.facts, facts)[i];
+        let subject = match f.guard {
+            None => name::RESULT_PLACE,
+            Some(w) => w.binder,
+        };
+        let guard = if let Some(w) = f.guard { Some(w.variant) } else { None };
+        if guard != of { continue };
+        let sides = (side(cx, ps, args, f.lhs, subject), side(cx, ps, args, f.rhs, subject));
+        let (Some(l), Some(r)) = sides else { continue };
+        let me = g ?? ghost(cx, t);
+        g = Some(me);
+        let (Some(l), Some(r)) = (fixed(cx, l, me), fixed(cx, r, me)) else {
+            known = false;
+            continue
+        };
+        assume(cx, atom(f.op, l, r))
+    };
+    match g {
+        Some(g) if known => Read::Exactly(Value::of(g)),
+        Some(_) => Read::Unknown,
+        None => nothing(),
+    }
+}
+
+fn any_of(cx: &mut Cx, es: &[Expr]) -> Bool with Alloc, Panic {
+    for e in es { if writes(cx, e) { return true } };
+    false
+}
+
+// A side of a result fact at a call.
+enum Side {
+    // The subject, plus this.
+    Subject(Wide),
+    Given(Read),
+}
+
+// None for a side that reads a field of the subject.
+fn side(
+    cx: &mut Cx,
+    ps: Span<Param>,
+    args: &[Expr],
+    t: FactTerm,
+    subject: Name,
+) -> Option<Side> with Alloc, Panic {
+    if t.path.len != 0 && rows(&cx.prog.names, t.path)[0] == subject {
+        if t.path.len != 1 { return None };
+        return if let Some(c) = constant(cx, t) {
+            Some(Side::Subject(c))
+        } else {
+            Some(Side::Given(Read::Unknown))
+        }
+    };
+    Some(Side::Given(given(cx, ps, args, t, 0)))
+}
+
+// The value of side `s` where the subject is `me`; none where it is not known.
+fn fixed(cx: &mut Cx, s: Side, me: Term) -> Option<Value> with Alloc, Panic {
+    match s {
+        Subject(c) => Some(Of(me, c)),
+        Given(Exactly(v)) => Some(v),
+        Given(Within(b)) => {
+            let g = Value::of(ghost(cx, cx.here.terms.ghosts[ghost_of(me)]));
+            for &v in &b.above { assume(cx, Atom::Le(v, g)) };
+            for &v in &b.below { assume(cx, Atom::Le(g, v)) };
+            Some(g)
+        },
+        Given(Unknown) => None,
+    }
+}
+
+fn ghost_of(t: Term) -> usize {
+    if let Ghost(g) = t { usize::from(g) } else { 0 }
+}
+
+// What `c` compares, and what holds where it is false; none where it compares no two values, which
+// is not known where `sure` is false.
+pub struct Test {
+    pub holds: Option<(Atom, Atom)>,
+    pub sure: Bool,
+}
+
+pub fn tested(cx: &mut Cx, c: &Expr) -> Test with Alloc, Panic {
+    let none = Test { holds: None, sure: true };
+    let Expr::Binary(o, a, b) = bare(c) else {
+        return Test { holds: None, sure: !(bare(c) is Expr::Match(_, _, _) | Expr::With(_)) }
+    };
+    if !(o is Lt | Le | Gt | Ge | Eq) || writes(cx, b) { return none };
+    let (x, y) = match (read(cx, a), read(cx, b)) {
+        (Exactly(x), Exactly(y)) => (x, y),
+        (Unknown, _) | (_, Unknown) => return Test { holds: None, sure: false },
+        _ => return none,
+    };
+    let holds = match o {
+        Lt => (Atom::Lt(x, y), Atom::Le(y, x)),
+        Le => (Atom::Le(x, y), Atom::Lt(y, x)),
+        Gt => (Atom::Lt(y, x), Atom::Le(x, y)),
+        Ge => (Atom::Le(y, x), Atom::Lt(x, y)),
+        _ => (Atom::Eq(x, y), Atom::Ne(x, y)),
+    };
+    Test { holds: Some(holds), sure: true }
+}
+
+// The bounds of `if c { t } else { u }` (clause 19): of the four values, those above both, each where
+// it is picked, and those below.
+fn conditional(cx: &mut Cx, i: &ast::IfExpr) -> Read with Alloc, Panic {
+    let t = tested(cx, &i.cond);
+    if !t.sure { return Read::Unknown };
+    let Some((yes, no)) = t.holds else { return nothing() };
+    let (Some(a), Some(b)) = (tail(&i.then), tail(&i.otherwise)) else { return nothing() };
+    if writes(cx, a) || writes(cx, b) { return nothing() };
+    let (x, y) = match (read(cx, a), read(cx, b)) {
+        (Exactly(x), Exactly(y)) => (x, y),
+        (Unknown, _) | (_, Unknown) => return Read::Unknown,
+        _ => return nothing(),
+    };
+    let (p, q) = yes.sides();
+    let of = [p, q, x, y];
+    ranged(cx, &of);
+    let on_yes = cx.here.flow.truths.facts.clone();
+    let on_no = on_yes.clone();
+    on_yes.assume(yes);
+    on_no.assume(no);
+    let out = Bounds::none();
+    for v in of {
+        if on_yes.entails(Atom::Le(x, v)) && on_no.entails(Atom::Le(y, v)) { out.below.push(v) };
+        if on_yes.entails(Atom::Le(v, x)) && on_no.entails(Atom::Le(v, y)) { out.above.push(v) }
+    };
+    Read::Within(out)
+}
+
+// The result of built-in `o`.
+fn computed(cx: &mut Cx, o: Op, c: &Call) -> Read with Alloc, Panic {
+    match o {
+        Op::Convert(From) => {
+            let [_, d] = &c.targs[..] else { return Read::Unknown };
+            if !(d is ast::Ty::Int | ast::Ty::Fixed(_)) { return nothing() };
+            if c.targs[0] is ast::Ty::Int | ast::Ty::Fixed(_) {
+                read(cx, &c.args[0])
+            } else {
+                nothing()
+            }
+        },
+        Op::View(Len | StrLen) => length(cx, &c.args[0]),
+        Op::Arith(a) => {
+            let [l, r] = &c.args[..] else { return nothing() };
+            let ys = read(cx, r);
+            let xs = if writes(cx, r) { nothing() } else { read(cx, l) };
+            match a {
+                Add | AddProved => summed(cx, xs, ys, false),
+                Sub | SubProved => summed(cx, xs, ys, true),
+                Rem | RemProved => remainder(cx, xs, ys),
+                Div | DivProved => quotient(cx, xs, ys, false),
+                Shr | ShrProved => quotient(cx, xs, ys, true),
+                _ => nothing(),
+            }
+        },
+        Op::Bits(Bits::And) => {
+            let [l, r] = &c.args[..] else { return nothing() };
+            let ys = read(cx, r);
+            let xs = if writes(cx, r) { nothing() } else { read(cx, l) };
+            masked(cx, xs, ys)
+        },
+        // What they answer another op, or the program's code, decides.
+        Unwrap | Expect | Op::Convert(TryFrom) => nothing(),
+        _ => nothing(),
+    }
+}
+
+fn least(cx: &Cx, v: Value) -> Option<Wide> with Panic {
+    Some(cx.here.flow.truths.facts.most(number(0), v)?.neg())
+}
+
+fn most(cx: &Cx, v: Value) -> Option<Wide> with Panic {
+    cx.here.flow.truths.facts.most(v, number(0))
+}
+
+fn range_all(cx: &mut Cx, xs: &Bounds, ys: &Bounds) with Alloc, Panic {
+    let vs: Buf<Value> = Buf::new();
+    for b in [&xs.above, &xs.below, &ys.above, &ys.below] { vs.extend_from_slice(b) };
+    ranged(cx, &vs)
+}
+
+// `x + y`, or `x − y` where `less`.
+fn summed(cx: &mut Cx, x: Read, y: Read, less: Bool) -> Read with Alloc, Panic {
+    match (&x, &y) {
+        (Exactly(v), Exactly(Const(c))) => return Read::Exactly(
+            v.plus(if less { c.neg() } else { *c }),
+        ),
+        (Exactly(Const(c)), Exactly(v)) if !less => return Read::Exactly(v.plus(*c)),
+        _ => (),
+    };
+    let (Some(xs), Some(ys)) = (x.bounds(), y.bounds()) else { return Read::Unknown };
+    Read::Within(sum(cx, &xs, &ys, less))
+}
+
+// The bounds of a sum or a difference from its operands' (clause 17); none names two terms.
+pub fn sum(cx: &mut Cx, xs: &Bounds, ys: &Bounds, less: Bool) -> Bounds with Alloc, Panic {
+    let out = Bounds::none();
+    if xs.is_none() || ys.is_none() { return out };
+    range_all(cx, xs, ys);
+    let (up, down) = if less { (&ys.above, &ys.below) } else { (&ys.below, &ys.above) };
+    for &u in &xs.below {
+        for &w in up {
+            let c = if less { least(cx, w) } else { most(cx, w) };
+            if let Some(c) = c { out.below.push(u.plus(if less { c.neg() } else { c })) };
+            if !less {
+                if let Some(c) = most(cx, u) { out.below.push(w.plus(c)) }
+            } else if let Some(d) = apart(cx, u, w) {
+                out.below.push(Value::Const(d))
+            }
+        }
+    };
+    for &u in &xs.above {
+        for &w in down {
+            let c = if less { most(cx, w) } else { least(cx, w) };
+            if let Some(c) = c { out.above.push(u.plus(if less { c.neg() } else { c })) };
+            if !less {
+                if let Some(c) = least(cx, u) { out.above.push(w.plus(c)) }
+            } else if let Some(d) = apart(cx, w, u) {
+                out.above.push(Value::Const(d.neg()))
+            }
+        }
+    };
+    out
+}
+
+// The most two different terms, each plus its constant, are known to be apart.
+fn apart(cx: &Cx, a: Value, b: Value) -> Option<Wide> with Panic {
+    if a is Of(_, _) && b is Of(_, _) { cx.here.flow.truths.facts.most(a, b) } else { None }
+}
+
+fn is_nonneg(cx: &Cx, b: &Bounds) -> Bool with Alloc, Panic {
+    for &v in &b.above {
+        if cx.here.flow.truths.facts.entails(Atom::Le(number(0), v)) { return true }
+    };
+    false
+}
+
+fn remainder(cx: &mut Cx, x: Read, y: Read) -> Read with Alloc, Panic {
+    let b = match y {
+        Exactly(b) => b,
+        Within(_) => return nothing(),
+        Unknown => return Read::Unknown,
+    };
+    let Some(xs) = x.bounds() else { return Read::Unknown };
+    let of = Bounds::none();
+    of.above.push(b);
+    range_all(cx, &xs, &of);
+    let facts = &cx.here.flow.truths.facts;
+    let positive = facts.entails(Atom::Lt(number(0), b))
+        || facts.entails(Atom::Ne(b, number(0))) && facts.entails(Atom::Le(number(0), b));
+    let out = Bounds::none();
+    if positive {
+        out.below.push(b.plus(ZERO.prior()));
+        if is_nonneg(cx, &xs) {
+            out.above.push(number(0));
+            out.below.extend_from_slice(&xs.below)
+        }
+    };
+    Read::Within(out)
+}
+
+fn masked(cx: &mut Cx, x: Read, y: Read) -> Read with Alloc, Panic {
+    let (Some(xs), Some(ys)) = (x.bounds(), y.bounds()) else { return Read::Unknown };
+    range_all(cx, &xs, &ys);
+    let out = Bounds::none();
+    for b in [&xs, &ys] {
+        if is_nonneg(cx, b) {
+            out.above.push(number(0));
+            out.below.extend_from_slice(&b.below)
+        }
+    };
+    Read::Within(out)
+}
+
+// `x / k`, or `x >> k` where `shifts` (clause 18).
+fn quotient(cx: &mut Cx, x: Read, k: Read, shifts: Bool) -> Read with Alloc, Panic {
+    let (Some(xs), Some(ks)) = (x.bounds(), k.bounds()) else { return Read::Unknown };
+    range_all(cx, &xs, &ks);
+    let out = Bounds::none();
+    let Some(k0) = lowest(cx, &ks) else { return nothing() };
+    if k0 < (if shifts { ZERO } else { ZERO.next() }) || !is_nonneg(cx, &xs) { return nothing() };
+    out.above.push(number(0));
+    out.below.extend_from_slice(&xs.below);
+    if let Some(hi) = highest(cx, &xs) { out.below.push(divided(hi, k0, shifts)) };
+    if let (Some(lo), Some(k1)) = (lowest(cx, &xs), highest(cx, &ks)) {
+        if k0 <= k1 { out.above.push(divided(lo, k1, shifts)) }
+    };
+    Read::Within(out)
+}
+
+fn lowest(cx: &Cx, b: &Bounds) -> Option<Wide> with Panic {
+    let out: Option<Wide> = None;
+    for &v in &b.above {
+        let Some(c) = least(cx, v) else { continue };
+        out = Some(if let Some(o) = out { max(o, c) } else { c })
+    };
+    out
+}
+
+fn highest(cx: &Cx, b: &Bounds) -> Option<Wide> with Panic {
+    let out: Option<Wide> = None;
+    for &v in &b.below {
+        let Some(c) = most(cx, v) else { continue };
+        out = Some(if let Some(o) = out { min(o, c) } else { c })
+    };
+    out
+}
+
+// Neither is below 0, and a divisor is not 0.
+fn divided(x: Wide, k: Wide, shifts: Bool) -> Value with Panic {
+    let ((_, x), (_, k)) = (x.parts(), k.parts());
+    if !shifts { return number(x / k) };
+    number(if k < 64 { x >> k.wrap::<u32>() } else { 0 })
+}

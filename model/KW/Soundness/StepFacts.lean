@@ -174,7 +174,7 @@ theorem cellSafe_noCont {σ : Store} {c : Nat} (h : CellSafe p σ c) :
   intro cell k hc hv
   obtain ⟨cell', h1, h2⟩ := h
   rw [hc] at h1; cases h1
-  exact h2 _ hv
+  exact (h2 _ hv).1
 
 /-! ## Scope invariants -/
 

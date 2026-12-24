@@ -1,0 +1,123 @@
+// `par[th] i in 0..n { b }`: rt.c starts and steps the branches, on threads or in turns, through
+// one function of the `par`'s, for a branch that waits in `slot_next` lets the others run.
+use std::buf::{Buf};
+use native::types::{TyId, Ty, UNIT, ROOT};
+use native::index::{Index, Par, Block, Body};
+use native::lower::{Cx};
+use native::insts::{Inst, What, ClosureAt, NO_CAPS, NO_FNS};
+use native::closure::{closure};
+use native::layout::{int_bits, int_rep};
+use native::with::{leaves};
+use native::pool::{bundled, hand_cells, unbundled};
+use native::value::{unit};
+use native::expr::{Out, To, DEAD, expr};
+use native::mir::{Mir, Build, Code, Val, Rep, Rt, Cast, Test, Inst as Do, RESUME};
+use native::mir::{cast, is_ask, load, offset, select, test};
+use table::{Span, rows};
+use refuse::{Refuse};
+
+pub fn par(cx: &mut Cx, idx: &Index, p: Par, to: To) -> Out with Alloc, Panic, Code, Refuse {
+    let o = expr(cx, idx, p.count, None, To::Value);
+    if !live() { return DEAD };
+    let l = closure(cx, idx, rows(&idx.closures, p.body)[0], p.body.at);
+    let c = l.closure.expect("a branch is a literal");
+    let branch = cx.insts.want(Inst {
+        what: What::Branch(c, o.ty),
+        env: ROOT,
+        caps: NO_CAPS,
+        fns: NO_FNS,
+    });
+    let fork = cx.insts.want(Inst {
+        what: What::Fork(c, o.ty),
+        env: ROOT,
+        caps: NO_CAPS,
+        fns: NO_FNS,
+    });
+    let (n, a, u) = (reg(), reg(), reg());
+    put(Do::Frame(n, a, branch));
+    // Two branches may not share what one `with`'s frame keeps of a `raise`.
+    let threads = match cx.here.frame {
+        Some((h, _)) => !leaves(idx, idx.handler(cx.insts.handler_of(h).handler)),
+        None => false,
+    };
+    let args = [
+        counted(cx, o),
+        Val::Fun(fork),
+        bundled(cx, idx, branch, load(Rep::Ptr, l.at, 8)),
+        Val::Reg(n),
+        Val::Reg(a),
+        Val::Bits(if threads { 1 } else { 0 }),
+    ];
+    runtime(Rt::Par, &args, Some(u));
+    let (escaped, on) = (label(), label());
+    put(Do::Unwinds(Val::Reg(u), escaped, on));
+    put(Do::Label(escaped));
+    runtime(Rt::ParEscape, &[], None);
+    put(Do::Unreachable);
+    put(Do::Label(on));
+    unit(cx, idx, to)
+}
+
+// The width `n` as the runtime counts, one past its reach the most it holds.
+fn counted(cx: &Cx, n: Out) -> Val with Panic, Code {
+    let Ty::Fixed(t) = cx.types.get(n.ty) else { return n.val };
+    let (bits, signed) = int_bits(t);
+    if bits < 64 {
+        return cast(if signed { Cast::ExtS } else { Cast::ExtU }, int_rep(t), Rep::I64, n.val)
+    };
+    if signed { return n.val };
+    let past = test(Test::LtS, Rep::I64, n.val, Val::Bits(0));
+    select(Rep::I64, past, Val::Bits(9223372036854775807), n.val)
+}
+
+// What the runtime calls for branch `i` of closure `c`, `(env, i, frame, first, unwind)`: puts it
+// in its frame `first`, and steps it after. Whether it has more to run, as an address, whose
+// lowest byte the runtime reads; an unwind out of the branch goes to `unwind`.
+pub fn fork(cx: &mut Cx, idx: &Index, c: ClosureAt, t: TyId, m: &mut Mir) with
+    Alloc {alloc: tail},
+    Panic,
+    Refuse,
+{
+    let unit = cx.here.unit;
+    m.start(b"fork", &[Rep::Ptr, Rep::I64, Rep::Ptr, Rep::I8, Rep::Ptr], None);
+    {
+        with Build(m);
+        let none = Block { stmts: Span::none(), tail: None };
+        cx.enter(unit, ROOT, Body { block: none, vars: 0, caps: 0, loops: 0 }, UNIT);
+        let f = cx.insts.want(Inst {
+            what: What::Branch(c, t),
+            env: ROOT,
+            caps: NO_CAPS,
+            fns: NO_FNS,
+        });
+        let (frame, out) = (Val::Param(2), Val::Param(4));
+        let more = offset(Val::Null, Val::Bits(1), 1);
+        let (starts, steps) = (label(), label());
+        put(Do::Store(Rep::Ptr, Val::Null, out, 8));
+        put(Do::Branch(test(Test::Ne, Rep::I8, Val::Param(3), Val::Bits(0)), starts, steps));
+        put(Do::Label(starts));
+        let i = match cx.types.get(t) {
+            Fixed(w) if int_bits(w).0 < 64 => {
+                cast(Cast::Trunc, Rep::I64, int_rep(w), Val::Param(1))
+            },
+            _ => Val::Param(1),
+        };
+        let args: Buf<Val> = Buf::new();
+        args.push(unbundled(cx, f, Val::Param(0)));
+        args.push(i);
+        hand_cells(cx, idx, f, &mut args);
+        seat(frame, f, &args);
+        put(Do::Return(more, None));
+        put(Do::Label(steps));
+        let u = reg();
+        put(Do::StepFun(u, f, frame, Val::Bits(RESUME)));
+        let (waits, ends) = (label(), label());
+        put(Do::Branch(is_ask(Val::Reg(u)), waits, ends));
+        put(Do::Label(waits));
+        put(Do::Return(more, None));
+        put(Do::Label(ends));
+        put(Do::Store(Rep::Ptr, Val::Reg(u), out, 8));
+        put(Do::Return(Val::Null, None))
+    };
+    m.finish()
+}

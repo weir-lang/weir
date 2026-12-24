@@ -1387,7 +1387,23 @@ module.exports = grammar({
       field('body', $.match_block),
     ),
 
-    match_block: $ => seq('{', commaSep($.match_arm), '}'),
+    // The comma after an arm is optional where a block ends it.
+    match_block: $ => seq(
+      '{',
+      repeat(choice(
+        seq($.match_arm, ','),
+        prec.dynamic(1, alias($._block_arm, $.match_arm)),
+      )),
+      optional($.match_arm),
+      '}',
+    ),
+
+    _block_arm: $ => prec(PREC.block_statement, seq(
+      field('pattern', $._pattern),
+      optional(field('guard', $.match_guard)),
+      '=>',
+      field('value', $._blocklike_expression),
+    )),
 
     match_arm: $ => seq(
       field('pattern', $._pattern),
@@ -1520,10 +1536,12 @@ module.exports = grammar({
 
     negative_literal: $ => seq('-', $.integer_literal),
 
-    // `0..=9`, `b'a'..=b'z'`, `-128i8..0`, `10..`, `..=9`: literal ends, one of them may be left
-    // open. A literal followed by `..` is a range start (precedence over `P { x: 1 .. }`, the
-    // rest marker, which wants a comma first).
-    _range_bound: $ => prec(1, choice($.integer_literal, $.negative_literal, $.byte_literal, $.char_literal)),
+    // `0..=9`, `b'a'..=b'z'`, `-128i8..0`, `LOW..=m::HIGH`, `10..`, `..=9`: literals or `const`s,
+    // one of them may be left open. An end followed by `..` is a range start (precedence over
+    // `P { x: 1 .. }`, the rest marker, which wants a comma first).
+    _range_bound: $ => prec(1, choice(
+      $.integer_literal, $.negative_literal, $.byte_literal, $.char_literal, $._path,
+    )),
 
     range_pattern: $ => choice(
       seq(field('start', $._range_bound), field('operator', '..='), field('end', $._range_bound)),

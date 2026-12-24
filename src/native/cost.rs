@@ -1031,12 +1031,13 @@ fn frame_backing(
 /// `byval`, which LLVM copies: an assignment, store or start argument of a value in memory,
 /// an aggregate's field in memory, a result returned through `%out`, a `MemMove`. A result or
 /// argument is in memory as it crosses a call (`abi_pass`: with `vec_mem`, a value holding a
-/// vector too).
+/// vector too, and one aligned `PAGE_ALIGN`).
 fn block_moves(prog: &MirProgram, f: &MirFn, sources: &SourceMap, vec_mem: bool) -> Vec<Copy> {
     let layouts = &prog.layouts;
     let size = |t: MirTy| layouts.type_layout(t).0;
     let in_mem = |t: MirTy| layouts.pass(t) == Pass::Mem;
-    let crosses_in_mem = |t: MirTy| in_mem(t) || (vec_mem && layouts.holds_vector(t));
+    let crosses_in_mem =
+        |t: MirTy| in_mem(t) || (vec_mem && layouts.holds_vector(t)) || layouts.page_aligned(t);
     let mut out = Vec::new();
     let mut push = |at: Option<Span>, bytes: Option<usize>, how: &'static str| {
         if bytes.is_none_or(|n| n > COPY_THRESHOLD) {

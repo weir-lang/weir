@@ -1,0 +1,490 @@
+// What kind of type one is (docs/core.md §1.1, R-Kinds clause 5, R-TypeBound clauses 3, 8 and 12): how
+// it ends, whether it is copied, moved, sent, and what a value of it may hold.
+//
+// A type parameter is its declaration's row, whose bound says all there is to know of it, so an
+// answer depends on the type alone and is kept. Each question is whether some part of a value has a
+// property, found by one walk that enters an instance once (`Kinds::some`).
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash, max};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use ast::{Count, Destr, Mutability, RegionClass};
+use check::decl::{Prog, TParam};
+use check::types::{BYTES, DataId, Inst, ParamId, Region, Ty, TyId, Types, UNIT};
+use table::{List, rows};
+
+// A property some part of a value may have.
+enum Part: forget copy {
+    // Moved, never copied.
+    Moved,
+    // Never moved.
+    Fixed,
+    // Kept on its thread.
+    Local,
+    // A borrow.
+    Borrows,
+    // An `&mut` a copy of the value could write through.
+    Mut,
+    // One, or a borrow a write may put there, behind a shared borrow of the value.
+    Inner,
+    // An `&mut` past no shared borrow or handle.
+    Exclusive,
+    // An `Atomic` or a `Mutex` in place.
+    Cell,
+    // A handle or an owner, whose copies write one region.
+    Writer,
+}
+
+impl Eq for Part = DeriveEq;
+impl Hash for Part = DeriveHash;
+
+struct Asked: forget copy {
+    of: TyId,
+    part: Part,
+}
+
+impl Eq for Asked = DeriveEq;
+impl Hash for Asked = DeriveHash;
+
+// What a value owns that its destruction must reach (W-ExplicitDrop clause 1), a set.
+pub struct Owns(pub u16): forget copy;
+
+impl Owns {
+    pub const NOTHING: Owns = Owns(0);
+    const GLUE: Owns = Owns(1);
+    const LINEAR: Owns = Owns(2);
+    const BOX: Owns = Owns(4);
+    const RC: Owns = Owns(8);
+    pub const CONT: Owns = Owns(16);
+    pub const FD: Owns = Owns(32);
+    const MEM: Owns = Owns(64);
+    const OWNER: Owns = Owns(128);
+    // What a type parameter's argument may own.
+    const MAY_DROP: Owns = Owns(256);
+    const MAY_BOX: Owns = Owns(512);
+    // A region's owner, or what a type parameter may stand for.
+    pub const MAY_OWN: Owns = Owns(128 | 256);
+    // Region storage, which a borrow may point into and which ends with its owner.
+    pub const STORAGE: Owns = Owns(1 | 4 | 8 | 64 | 256 | 512);
+    // What is ended by a resume.
+    pub const RESUMED: Owns = Owns(16 | 256);
+    // What ends by running or freeing something.
+    pub const ENDED: Owns = Owns(1 | 4 | 8 | 128 | 512);
+
+    // What a destruction gives back to an allocator.
+    pub const FREED: Owns = Owns(4 | 8 | 16 | 64);
+    // What runs code of its own where it ends.
+    pub const RUNS: Owns = Owns(1 | 16);
+
+    pub fn and(self, o: Owns) -> Owns {
+        Owns(self.0 | o.0)
+    }
+
+    pub fn any(self, of: Owns) -> Bool {
+        self.0 & of.0 != 0
+    }
+}
+
+// How a type parameter's argument ends at most.
+pub fn bound_destr(p: TParam) -> Destr {
+    p.destr ?? if p.copy { Destr::Forget } else { Destr::Destruct }
+}
+
+// More instances than a type of any program holds: an expansive one, reported where it is declared
+// (W-Type clause 13), has no last.
+pub const MOST: usize = 4096;
+
+pub struct Kinds {
+    kept: HashMap<Asked, Bool>,
+    ends: HashMap<TyId, Destr>,
+    owned: HashMap<TyId, Owns>,
+}
+
+impl Kinds {
+    pub fn new() -> Kinds with Alloc {
+        Kinds { kept: HashMap::new(), ends: HashMap::new(), owned: HashMap::new() }
+    }
+
+    // How a value ends: skipped, destroyed, or consumed by name.
+    pub fn destr(&mut self, p: &Prog, ts: &mut Types, t: TyId) -> Destr with Alloc, Panic {
+        if let Some(&k) = self.ends.get(&t) { return k };
+        let k = destr(p, ts, t);
+        self.ends.insert(t, k);
+        k
+    }
+
+    // What a value of `t` owns.
+    pub fn owns(&mut self, p: &Prog, ts: &mut Types, t: TyId) -> Owns with Alloc, Panic {
+        if let Some(&o) = self.owned.get(&t) { return o };
+        let seen: HashSet<TyId> = HashSet::new();
+        let o = owns_in(p, ts, t, &mut seen);
+        self.owned.insert(t, o);
+        o
+    }
+
+    // Whether a value must be destroyed or consumed by name (W-ExplicitDrop clause 1).
+    pub fn must_destroy(&mut self, p: &Prog, ts: &mut Types, t: TyId) -> Bool with Alloc, Panic {
+        self.owns(p, ts, t).0 != 0
+    }
+
+    // Whether a value of `t` is one the program can keep a read-only copy of (W-Const clause 1).
+    pub fn frozen(&mut self, p: &Prog, ts: &mut Types, t: TyId) -> Bool with Alloc, Panic {
+        let seen: HashSet<TyId> = HashSet::new();
+        self.frozen_in(p, ts, t, &mut seen)
+    }
+
+    fn frozen_in(
+        &mut self,
+        p: &Prog,
+        ts: &mut Types,
+        t: TyId,
+        seen: &mut HashSet<TyId>,
+    ) -> Bool with Alloc, Panic {
+        match ts.get(t) {
+            Ty::Error | Ty::Unit | Ty::Bool | Ty::Char | Ty::Int | Ty::Str => true,
+            Ty::Fixed(_) | Ty::Float(_) => true,
+            // A view of static bytes, which owns no more than a `Str` does.
+            Ty::Borrow(_, _) => t == BYTES,
+            Ty::Array(_, u) => self.frozen_in(p, ts, u, seen),
+            Ty::Named(d, None, args) => {
+                if MOST < seen.len() || !seen.insert(t) { return true };
+                if p.data(d).homed || self.must_destroy(p, ts, t) { return false };
+                if !(self.destr(p, ts, t) is Destr::Forget) { return false };
+                let held: Buf<TyId> = Buf::new();
+                parts(p, ts, d, None, args, &mut held);
+                let all = true;
+                for &u in &held { all = all && self.frozen_in(p, ts, u, seen) };
+                all
+            },
+            _ => false,
+        }
+    }
+
+    pub fn is_copy(&mut self, p: &Prog, ts: &mut Types, t: TyId) -> Bool with Alloc, Panic {
+        !self.some(p, ts, t, Part::Moved)
+    }
+
+    pub fn is_fix(&mut self, p: &Prog, ts: &mut Types, t: TyId) -> Bool with Alloc, Panic {
+        self.some(p, ts, t, Part::Fixed)
+    }
+
+    pub fn portable(&mut self, p: &Prog, ts: &mut Types, t: TyId) -> Bool with Alloc, Panic {
+        !self.some(p, ts, t, Part::Local)
+    }
+
+    // Whether a value may hold a borrow, through fields, boxes and handles.
+    pub fn borrows(&mut self, p: &Prog, ts: &mut Types, t: TyId) -> Bool with Alloc, Panic {
+        self.some(p, ts, t, Part::Borrows)
+    }
+
+    // Whether a copy of a value may write what another reaches through an `&mut`.
+    pub fn has_mut(&mut self, p: &Prog, ts: &mut Types, t: TyId) -> Bool with Alloc, Panic {
+        self.some(p, ts, t, Part::Mut)
+    }
+
+    // Whether a value reaches an `&mut` past no shared borrow and no handle (W-Type clause 15).
+    pub fn has_exclusive(&mut self, p: &Prog, ts: &mut Types, t: TyId) -> Bool with Alloc, Panic {
+        self.some(p, ts, t, Part::Exclusive)
+    }
+
+    // Whether a shared borrow of a value lends a cell code can write through.
+    pub fn synchronised(&mut self, p: &Prog, ts: &mut Types, t: TyId) -> Bool with Alloc, Panic {
+        self.some(p, ts, t, Part::Cell)
+    }
+
+    // Whether copies of a value share a writer of region storage (R-TypeBound clause 8).
+    pub fn shares_writer(&mut self, p: &Prog, ts: &mut Types, t: TyId) -> Bool with Alloc, Panic {
+        self.some(p, ts, t, Part::Writer)
+    }
+
+    fn some(&mut self, p: &Prog, ts: &mut Types, t: TyId, part: Part) -> Bool with Alloc, Panic {
+        let key = Asked { of: t, part };
+        if let Some(&b) = self.kept.get(&key) { return b };
+        let seen: HashSet<Asked> = HashSet::new();
+        let b = self.walk(p, ts, t, part, &mut seen);
+        if b {
+            self.kept.insert(key, true);
+        } else {
+            for k in seen.iter() {
+                self.kept.insert(*k, false);
+            }
+        };
+        b
+    }
+
+    fn walk(
+        &self,
+        p: &Prog,
+        ts: &mut Types,
+        t: TyId,
+        part: Part,
+        seen: &mut HashSet<Asked>,
+    ) -> Bool with Alloc, Panic {
+        match ts.get(t) {
+            Ty::Param(n) => param(p.tparam(n), part),
+            Ty::Named(d, _, args) => {
+                let key = Asked { of: t, part };
+                // One met before has said all it does.
+                if MOST < seen.len() || !seen.insert(key) { return false };
+                if let Some(b) = declared(p, d, part) { return b };
+                let held: Buf<TyId> = Buf::new();
+                if part is Local {
+                    sent(p, ts, d, args, &mut held)
+                } else {
+                    parts(p, ts, d, None, args, &mut held)
+                };
+                let found = false;
+                for &u in &held { found = found || self.walk(p, ts, u, part, seen) };
+                found
+            },
+            Ty::Error => false,
+            Ty::Answer => part is Moved | Mut | Inner | Exclusive | Local,
+            Ty::Borrow(m, u) => match part {
+                Moved | Fixed | Cell => false,
+                Borrows => true,
+                Local | Writer => self.walk(p, ts, u, part, seen),
+                Mut => m is Mutability::Mut || self.walk(p, ts, u, Inner, seen),
+                Inner => self.walk(p, ts, u, Inner, seen),
+                Exclusive => m is Mutability::Mut,
+            },
+            Ty::Boxed(_, u) => match part {
+                Moved => true,
+                Fixed | Cell => false,
+                _ => self.walk(p, ts, u, part, seen),
+            },
+            Ty::Array(_, u) => self.walk(p, ts, u, part, seen),
+            Ty::Slice(u) => match part {
+                Moved => true,
+                Fixed | Cell => false,
+                _ => self.walk(p, ts, u, part, seen),
+            },
+            Ty::Ref(_, u) | Ty::Gen(_, u) => match part {
+                Moved | Fixed | Cell | Exclusive => false,
+                Writer => true,
+                Inner => self.payload(p, ts, u, seen),
+                _ => self.walk(p, ts, u, part, seen),
+            },
+            Ty::Ptr(_, u) => match part {
+                Moved | Fixed | Cell | Exclusive => false,
+                Local | Writer => true,
+                _ => self.walk(p, ts, u, part, seen),
+            },
+            Ty::Rc(c, _, u) => match part {
+                Moved | Writer => true,
+                Fixed | Cell | Exclusive => false,
+                Local => c is Count::Plain || self.walk(p, ts, u, part, seen),
+                Inner => if c is Count::Atomic {
+                    self.walk(p, ts, u, part, seen)
+                } else {
+                    self.payload(p, ts, u, seen)
+                },
+                _ => self.walk(p, ts, u, part, seen),
+            },
+            Ty::Mutex(u) => match part {
+                Moved | Cell => true,
+                Fixed | Exclusive => false,
+                Inner => { self.walk(p, ts, u, Borrows, seen) || self.walk(p, ts, u, Mut, seen) },
+                _ => self.walk(p, ts, u, part, seen),
+            },
+            Ty::Atomic(u) => match part {
+                Moved | Cell => true,
+                Local => !(ts.get(u) is Ty::Ptr(_, _)) && self.walk(p, ts, u, part, seen),
+                _ => false,
+            },
+            Ty::Slots(u, _) => match part {
+                Moved | Borrows => true,
+                Local => self.walk(p, ts, u, part, seen),
+                _ => false,
+            },
+            Ty::Owner(_, _, us) => match part {
+                Moved | Borrows | Writer => true,
+                Local => {
+                    let us: Buf<TyId> = Buf::from_slice(ts.tys(us));
+                    let found = false;
+                    for &u in &us { found = found || self.walk(p, ts, u, part, seen) };
+                    found
+                },
+                _ => false,
+            },
+            Ty::Fn(_) => part is Borrows,
+            Ty::Dyn(_, _, holds, _) => part is Moved || part is Borrows && holds,
+            Ty::NewSlots => part is Moved | Borrows,
+            Ty::Mem(_) => part is Moved | Writer,
+            Ty::NewQueue | Ty::Cont(_, _) | Ty::Queue(_, _) | Ty::Fd | Ty::Group => part is Moved,
+            Ty::Unit | Ty::Int | Ty::Bool | Ty::Char | Ty::Str | Ty::Never | Ty::Fixed(_) => false,
+            Ty::Float(_) | Ty::Waker | Ty::Simd(_, _) | Ty::Mask(_, _) => false,
+        }
+    }
+
+    // What a handle's payload may be handed to keep, whichever copy reaches it.
+    fn payload(&self, p: &Prog, ts: &mut Types, u: TyId, seen: &mut HashSet<Asked>) -> Bool with
+        Alloc,
+        Panic,
+    {
+        self.walk(p, ts, u, Mut, seen) || self.walk(p, ts, u, Inner, seen)
+    }
+}
+
+// What a type parameter's bound says of its arguments.
+fn param(p: TParam, part: Part) -> Bool {
+    match part {
+        Moved => !p.copy,
+        Fixed => p.fix,
+        Local => !p.portable,
+        Borrows => !p.owned,
+        Mut | Exclusive => !p.copy && !p.owned,
+        // Opaque to the code that holds it, which can write nothing of it.
+        Inner | Writer => false,
+        Cell => true,
+    }
+}
+
+// What a declaration says of its values whatever they hold.
+fn declared(p: &Prog, d: DataId, part: Part) -> Option<Bool> with Panic {
+    let d = p.data(d);
+    match part {
+        Moved => if !d.copy { Some(true) } else if d.tparams.len == 0 { Some(false) } else { None },
+        Fixed => if d.fix { Some(true) } else { None },
+        Local => if d.affine { Some(true) } else { None },
+        _ => None,
+    }
+}
+
+// What must be `portable` for a value of `d` at `args` to be, in `held`: its fields, or what its
+// `unsafe portable` names.
+fn sent(p: &Prog, ts: &mut Types, d: DataId, args: List<TyId>, held: &mut Buf<TyId>) with
+    Alloc,
+    Panic,
+{
+    let row = p.data(d);
+    let Some(ns) = row.unsafe_portable else {
+        parts(p, ts, d, None, args, held);
+        return
+    };
+    let ps: Buf<ParamId> = Buf::new();
+    p.types_of(row.tparams, &mut ps);
+    for &n in rows(&p.names, ns) {
+        for &q in &ps, i in 0.. {
+            if p.tparam(q).name == n && i < ts.tys(args).len() { held.push(ts.tys(args)[i]) }
+        }
+    }
+}
+
+// The types of the fields, or of every variant's payload, of `d` at `args` in `home`, in `out`.
+pub fn parts(
+    p: &Prog,
+    ts: &mut Types,
+    d: DataId,
+    home: Option<Region>,
+    args: List<TyId>,
+    out: &mut Buf<TyId>,
+) with Alloc, Panic {
+    let row = p.data(d);
+    let i: Inst = p.inst(ts, row.tparams, args);
+    if let Some(r) = home { i.home = r };
+    let held: Buf<TyId> = Buf::new();
+    p.held(ts, d, &mut held);
+    for &t in &held { out.push(ts.at(t, &i)) }
+}
+
+// The join over every type a value owns, each read once: one met again adds nothing (R-Kinds clause
+// 6).
+fn destr(p: &Prog, ts: &mut Types, t: TyId) -> Destr with Alloc, Panic {
+    let k = Destr::Forget;
+    let left: Buf<TyId> = Buf::new();
+    let met: HashSet<TyId> = HashSet::new();
+    left.push(t);
+    while let Some(t) = left.pop() {
+        let own = match ts.get(t) {
+            Ty::Param(n) => bound_destr(p.tparam(n)),
+            Ty::Named(d, _, args) => {
+                if met.len() < MOST && met.insert(t) { adds(p, ts, d, args, &mut left) };
+                p.data(d).destr
+            },
+            Ty::Boxed(_, u) | Ty::Mutex(u) | Ty::Array(_, u) => {
+                left.push(u);
+                Destr::Forget
+            },
+            Ty::Rc(_, _, u) => {
+                left.push(u);
+                Destr::Destruct
+            },
+            Ty::Cont(_, _) | Ty::Queue(_, _) | Ty::NewQueue | Ty::Slots(_, _) => Destr::Linear,
+            Ty::NewSlots | Ty::Fd | Ty::Group | Ty::Mem(_) => Destr::Linear,
+            Ty::Owner(RegionClass::Arena, _, _) => Destr::Forget,
+            Ty::Owner(_, _, _) => Destr::Destruct,
+            _ => Destr::Forget,
+        };
+        k = max(k, own);
+        if k is Destr::Linear { return k }
+    };
+    k
+}
+
+// What `d` at `args` joins to its declared kind (R-Kinds clause 5), in `out`. What a declaration
+// holds whatever its arguments, its declared kind covers.
+fn adds(p: &Prog, ts: &mut Types, d: DataId, args: List<TyId>, out: &mut Buf<TyId>) with
+    Alloc,
+    Panic,
+{
+    let row = p.data(d);
+    if row.tparams.len == 0 { return };
+    // Glue consumes the fields that are linear by themselves, and never runs on an instance with a
+    // linear argument.
+    if row.drop.is_some() { out.extend_from_slice(ts.tys(args)) };
+    let held: Buf<TyId> = Buf::new();
+    parts(p, ts, d, None, args, &mut held);
+    for &u in &held {
+        // A struct owns the values in its own raw storage.
+        if let Ty::Ptr(Region::Home, v) = ts.get(u) {
+            out.push(v)
+        } else if row.drop.is_none() {
+            out.push(u)
+        }
+    }
+}
+
+// Field type `f` of `d` with every type parameter at a `forget` type (R-Kinds clause 3).
+pub fn at_forget(p: &Prog, ts: &mut Types, d: DataId, f: TyId) -> TyId with Alloc, Panic {
+    let i = Inst::new();
+    let ps: Buf<ParamId> = Buf::new();
+    p.types_of(p.data(d).tparams, &mut ps);
+    for &q in &ps { i.types.push((q, UNIT)) };
+    ts.at(f, &i)
+}
+
+// What a value of `t` owns, but for the instances in `seen`.
+fn owns_in(p: &Prog, ts: &mut Types, t: TyId, seen: &mut HashSet<TyId>) -> Owns with Alloc, Panic {
+    match ts.get(t) {
+        Ty::Param(n) => {
+            let q = p.tparam(n);
+            let drops = if bound_destr(q) is Destr::Forget {
+                Owns::NOTHING
+            } else {
+                Owns::MAY_DROP
+            };
+            drops.and(if q.copy { Owns::NOTHING } else { Owns::MAY_BOX })
+        },
+        Ty::Answer => Owns::MAY_DROP,
+        Ty::Named(d, _, args) => {
+            if MOST < seen.len() || !seen.insert(t) { return Owns::NOTHING };
+            let row = p.data(d);
+            let o = if row.destr is Destr::Linear { Owns::LINEAR } else { Owns::NOTHING };
+            if row.drop.is_some() { o = o.and(Owns::GLUE) };
+            let held: Buf<TyId> = Buf::new();
+            parts(p, ts, d, None, args, &mut held);
+            for &u in &held { o = o.and(owns_in(p, ts, u, seen)) };
+            o
+        },
+        Ty::Boxed(_, u) => Owns::BOX.and(owns_in(p, ts, u, seen)),
+        Ty::Rc(_, _, u) => Owns::RC.and(owns_in(p, ts, u, seen)),
+        Ty::Mutex(u) | Ty::Array(_, u) => owns_in(p, ts, u, seen),
+        Ty::Dyn(_, _, _, _) => Owns::BOX,
+        Ty::Cont(_, _) | Ty::Queue(_, _) | Ty::NewQueue => Owns::CONT,
+        Ty::Slots(_, _) | Ty::NewSlots => Owns::CONT,
+        Ty::Fd => Owns::FD,
+        Ty::Mem(_) => Owns::MEM,
+        Ty::Owner(c, _, _) => if c is RegionClass::Arena { Owns::NOTHING } else { Owns::OWNER },
+        _ => Owns::NOTHING,
+    }
+}

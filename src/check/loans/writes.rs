@@ -99,9 +99,9 @@ impl Checker<'_> {
         let mut keep: BTreeSet<usize> = through.chain(keep.iter().copied()).collect();
         let lp = LoanPlace {
             base: written.clone(),
-            behind: BTreeSet::new(),
-            path: Vec::new(),
             through: keep.clone(),
+            may: ctx.given_whole(&keep),
+            ..LoanPlace::default()
         };
         keep.extend(ctx.frontier_holders(flow, written, direct));
         self.end_loans(ctx, flow, &lp, &keep, (cause(), span));
@@ -140,14 +140,26 @@ impl Checker<'_> {
         (end, span): (impl Fn() -> LoanEnd, Span),
     ) {
         let keep: BTreeSet<usize> = keep.union(&excl).copied().collect();
-        let place = |l: &Loan| LoanPlace {
-            base: l.base.clone(),
-            behind: l.behind.clone(),
-            path: l.path.clone(),
-            through: keep.clone(),
+        let given = ctx.given_whole(&keep);
+        let place = |l: &Loan| {
+            let mut may = given.clone();
+            for (&way, s) in &l.may {
+                join_spot(&mut may, way, s.clone());
+            }
+            LoanPlace {
+                base: l.base.clone(),
+                behind: l.behind.clone(),
+                path: l.path.clone(),
+                depth: None,
+                through: keep.clone(),
+                may,
+            }
         };
         let places: Vec<LoanPlace> = excl.iter().map(|l| place(&ctx.nodes.loans[l])).collect();
-        let lent: BTreeSet<usize> = places.iter().flat_map(|p| p.base.iter().copied()).collect();
+        let lent: BTreeSet<usize> = (places.iter())
+            .flat_map(|p| p.base.iter().chain(p.may.values().flat_map(|s| &s.base)))
+            .copied()
+            .collect();
         let rest: BTreeSet<usize> = (written.iter().copied())
             .filter(|x| !lent.contains(x) && ctx.locals[*x].kind != LocalKind::Loan)
             .collect();
@@ -159,9 +171,9 @@ impl Checker<'_> {
             keep.extend(ctx.frontier_holders(flow, &rest, &BTreeSet::new()));
             let lp = LoanPlace {
                 base: rest,
-                behind: BTreeSet::new(),
-                path: Vec::new(),
                 through: keep.clone(),
+                may: given,
+                ..LoanPlace::default()
             };
             self.end_loans_as(ctx, flow, &lp, &keep, (end, span));
         }
@@ -275,9 +287,9 @@ impl Checker<'_> {
                     {
                         let lp = LoanPlace {
                             base: BTreeSet::from([e]),
-                            behind: BTreeSet::new(),
-                            path: Vec::new(),
+                            may: lp.spots().collect(),
                             through: lp.through,
+                            ..LoanPlace::default()
                         };
                         self.end_loans(ctx, flow, &lp, &keep, cause);
                     }
@@ -324,11 +336,12 @@ impl Checker<'_> {
             .filter(|x| ctx.nodes.loans.contains_key(x))
             .collect();
         let keep: BTreeSet<usize> = keep.union(&ctx.gone_through(&held)).copied().collect();
+        let through: BTreeSet<usize> = target.through.union(&held).copied().collect();
         let lp = LoanPlace {
             base: behind,
-            behind: BTreeSet::new(),
-            path: Vec::new(),
-            through: target.through.union(&held).copied().collect(),
+            may: ctx.given_whole(&through),
+            through,
+            ..LoanPlace::default()
         };
         self.end_loans(ctx, flow, &lp, &keep, cause);
     }
@@ -384,7 +397,9 @@ impl Checker<'_> {
                 base: loan.base.clone(),
                 behind: loan.behind.clone(),
                 path: loan.path.clone(),
+                depth: None,
                 through,
+                may: loan.may.clone(),
             });
         }
         let lp = match &a.kind {

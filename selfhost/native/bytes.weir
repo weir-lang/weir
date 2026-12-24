@@ -3,7 +3,8 @@
 // A view is an address and a count, a `Str` the address of its bytes, its length before them. A
 // check without a `Panic` was proved and is not written.
 use native::types::{TyId, Ty, Access, U8, USIZE, BYTES, BOOL};
-use native::index::{Index, Call, ExprId, Expr};
+use native::index::{Index, Call};
+use native::length::{length_of};
 use builtin::{View, Array, Word};
 use native::lower::{Cx};
 use native::constant::{empty};
@@ -12,8 +13,8 @@ use native::expr::{Out, To, DEAD, deliver, read_at};
 use native::root::{str_len};
 use native::value::{arg, arg_id, view_arg, type_arg, panic_of, trap_if, trap_bounds, if_some, some};
 use native::value::{store, room_for, unit, count_to, next_turn};
-use native::mir::{Code, Val, Rep, Bin, Un, Test, Inst as Do, load, within, bin, un, test};
-use native::mir::{pair};
+use native::mir::{Code, Val, Rep, Bin, Un, Test, Cast, Inst as Do, load, within, bin, un, test};
+use native::mir::{cast, pair};
 use refuse::{Refuse};
 
 fn above(a: Val, b: Val) -> Val with Code {
@@ -183,21 +184,28 @@ fn word_op(cx: &mut Cx, idx: &Index, o: Word, c: Call, to: To) -> Option<Out> wi
     let room = bin(Bin::Sub, Rep::I64, n, i);
     trap_if(cx, idx, p, above(Val::Bits(l.size), room), "window out of bounds");
     let q = within(at, i, 1);
-    let lane = match cx.types.get(t) {
+    let one = match cx.types.get(t) {
         Ty::Simd(_, e) => cx.layout(idx, e).size,
         _ => l.size,
     };
     // The target is little-endian, and one byte has no order.
-    let swap = big && 1 < lane;
+    let swap = big && 1 < one;
+    // Only integers' bytes are swapped.
+    let raw = match l.rep {
+        Rep::Reals(n, w) if swap => Rep::Lanes(n, w),
+        r => r,
+    };
     match stored {
         Some(v) => {
-            let v = if swap { un(Un::SwapBytes, l.rep, v.val) } else { v.val };
-            put(Do::Store(l.rep, v, q, 1));
+            let v = if raw != l.rep { cast(Cast::Same, l.rep, raw, v.val) } else { v.val };
+            let v = if swap { un(Un::SwapBytes, raw, v) } else { v };
+            put(Do::Store(raw, v, q, 1));
             Some(unit(cx, idx, to))
         },
         None => {
-            let v = load(l.rep, q, 1);
-            let v = if swap { un(Un::SwapBytes, l.rep, v) } else { v };
+            let v = load(raw, q, 1);
+            let v = if swap { un(Un::SwapBytes, raw, v) } else { v };
+            let v = if raw != l.rep { cast(Cast::Same, raw, l.rep, v) } else { v };
             Some(deliver(cx, idx, t, v, to))
         },
     }
@@ -220,26 +228,6 @@ pub fn array(cx: &mut Cx, idx: &Index, o: Array, c: Call, want: Option<TyId>, to
     r ?? DEAD
 }
 
-// The number a length operand is: a literal, a `const` that is one, or wrapping arithmetic on them.
-pub fn constant_of(cx: &Cx, idx: &Index, e: ExprId) -> u64 with Alloc, Panic, Refuse {
-    match idx.expr(e) {
-        Expr::Int(n, _) => n,
-        Expr::Const(k) => match idx.constant(k).value.block.tail {
-            Some(e) => constant_of(cx, idx, e),
-            None => cx.refuse(idx, "a computed length,", idx.constant(k).name),
-        },
-        Expr::Wrapping(o, a, b) => {
-            let (a, b) = (constant_of(cx, idx, a), constant_of(cx, idx, b));
-            match o {
-                Wrapping::Add => a +% b,
-                Wrapping::Sub => a -% b,
-                Wrapping::Mul => a *% b,
-            }
-        },
-        _ => cx.refuse(idx, "a computed length, in", cx.here.unit),
-    }
-}
-
 // `array_repeat(x, n)`.
 fn repeat(cx: &mut Cx, idx: &Index, c: Call, want: Option<TyId>, to: To) -> Option<Out> with
     Alloc,
@@ -255,7 +243,7 @@ fn repeat(cx: &mut Cx, idx: &Index, c: Call, want: Option<TyId>, to: To) -> Opti
         None => None,
     };
     let x = arg(cx, idx, c, 0, elem)?;
-    let n = constant_of(cx, idx, arg_id(idx, c, 1));
+    let n = length_of(cx, idx, arg_id(idx, c, 1));
     let t = cx.types.of(Ty::Array(n, x.ty));
     let at = room_for(cx, idx, t, to);
     let l = cx.layout(idx, x.ty);

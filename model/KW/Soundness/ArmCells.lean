@@ -159,7 +159,7 @@ def armCells : List ((String × Nat) × Option Value) → List Cell
   | ((_, _), none) :: l => armCells l
 
 theorem dropOK_scalar {σ : Store} {v : Value} {t : Ty} (h : ScalarVTy v t) : DropOK p σ v := by
-  cases v <;> cases t <;> simp_all [ScalarVTy, DropOK]
+  cases v <;> cases t <;> simp_all [ScalarVTy, DropOK, DropOwnOK, holdsBox]
 
 theorem armRes_gone (P : Value → Prop) : ∀ (L : List ((String × Nat) × Option Value))
     (n : Nat) (env : Env) (cs : List Nat) (gone : List Value),

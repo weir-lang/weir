@@ -687,21 +687,34 @@ A commit that edits only bodies, or other files, is passed over. An item no comm
 ### weir doc
 
 ```text
-usage: weir doc [--out <dir>] [--format human|short] [--std | <file.weir> | <dir>]
+usage: weir doc <name>
+       weir doc --search <word>..
+       weir doc [--out <dir>] [--format human|short] [--std | <file.weir> | <dir>]
 ```
 
-Writes the API reference (docs/surface.md §15) of a file's module, of every module of the package at or above `<dir>` (default `.`), or of the embedded std. It elaborates and never checks.
+With a name or words, looks one thing up in what the binary embeds, std and the guides ("Looking up" below). Otherwise writes the API reference (docs/surface.md §15) of a file's module, of every module of the package at or above `<dir>` (default `.`), or of the embedded std. It elaborates and never checks.
 
 | Option | Effect |
 |---|---|
+| `<name>` | print one module, item or method of std, the sections of a guide, or one section |
+| `--search <word>..` | print the names of the std items and guide sections the words are about; takes no other option |
 | `--out <dir>` | write `index.md` and `<module>.md` plus static HTML (`.html`, `style.css`, `logo.svg`, `highlight.js`, and the search: `search.js` with its index `search-index.js`) there instead of Markdown on stdout; for a file or a package, std's reference, which its links reach, goes to `<dir>/std/` (`wrote <n> files to dir, and std's reference to dir/std`), and the package's search index holds std's items too |
 | `--std` | document the embedded std; takes no file or package |
 
-Exit: 0, 1 diagnostics, 2 no package or an unreadable file, 7 `<dir>` unwritable.
+Exit: 0, 1 diagnostics, 2 no package, an unreadable file, or a name or words nothing answers, 7 `<dir>` unwritable.
 
 ```sh
+weir doc HashMap::insert
 weir doc --std --out target/doc-std
 ```
+
+**Looking up.** `<name>` is a path of std or its last segments: `std::map` prints a module's doc comment and a line per item, `std::map::HashMap` or `HashMap` a type's declaration, doc comment and each method's signature, `HashMap::insert` one method with its row, doc comment and example. `std` lists the modules.
+A name several entries share (`insert`) prints a line for each; where just one of them is an item, not a member, that one is shown and the others are named after it. An unknown name exits 2 naming the nearest.
+`reference` and `idioms` list the sections of docs/reference.md and docs/idioms.md, and `reference:3.8` prints one, with a line for each section below it (`idioms:0` is what stands before the first, its table of forms).
+`--search` ranks by where a word stands: a name, a path, the doc comment's first paragraph, the rest. It keeps the entries that answer the most of the words, at most 20 items and 8 sections.
+An existing file or directory of the name is a package, not a name: write `./map` or `std::map` to say which. A lookup parses std and elaborates nothing, so it shows no `.iface` line; the full reference does.
+
+**The reference.**
 
 Each `pub` item has its declaration as `weir fmt` writes it, its `///` doc comment, its members (ops with their control kinds, methods, `pub` fields, variants, clauses; a struct with other fields shows `/* private fields */`) and a `pub fn`'s committed `.iface` lines.
 A `#[builtin]` item, std's declaration of a compiler built-in (surface.md §3), says `Built-in` where a `pub fn` has `.iface` lines; its built-in types head the Types group, with their methods under them: `std::prelude`, `std::sched`, `std::device`, `std::raw` and `std::simd` are made of them.

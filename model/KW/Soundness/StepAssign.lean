@@ -1836,7 +1836,7 @@ private theorem not_payload_of_ref {σ : Store} {w : Nat} {Γ : Ctx} {env : Env}
 /-- A scalar needs no destruction. -/
 private theorem dropOK_of_scalar {σ : Store} {v : Value} {t : Ty} (h : ScalarVTy v t) :
     DropOK p σ v := by
-  cases v <;> cases t <;> simp_all [ScalarVTy, DropOK]
+  cases v <;> cases t <;> simp_all [ScalarVTy, DropOK, DropOwnOK, holdsBox]
 
 /-- Writing a scalar of the declared type into a payload keeps the payloads typed. -/
 private theorem payVTy_set : ∀ {pl : List (Option Value)} {ts : List Ty} {j : Nat} {u : Ty}
@@ -2336,7 +2336,7 @@ private theorem ret_assignDeref {b : String} {Γk : Ctx} (hwf : WfState p C s) (
       · subst he
         change s.cells[c']? = some cl at h
         rw [hcell'] at h; cases h
-        exact ⟨_, hc', .inr (.inr ⟨nv, rfl, ⟨hlin, hnd⟩, hnvc⟩)⟩
+        exact ⟨_, hc', .inr (.inr ⟨nv, rfl, ⟨⟨hlin, hnd⟩, holdsBox_of_vty hnvT⟩, hnvc⟩)⟩
       · exact ⟨cl, by rw [hoth c' he]; exact h, .inl rfl⟩,
       fun o ob h => ⟨ob, h, id, id⟩, rfl, fun _ _ => ⟨fun _ _ h => h, fun _ _ _ h => h⟩,
       hwoff _ (by omega)⟩

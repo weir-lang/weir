@@ -1,0 +1,166 @@
+// `const`s made of parts, `const` range ends, ranges held in values and what assignments and
+// closures weaken, where one meets another.
+use std::buf::{Buf};
+use std::iter::{Range, RangeInclusive};
+
+struct Id(pub u32): forget copy;
+
+enum Tag: forget copy {
+    Plain,
+    One(Id),
+    Both { a: Id, b: Option<Id> },
+    Text(&[u8], char),
+}
+
+struct Row<T>: forget copy {
+    key: T,
+    tag: Tag,
+}
+
+const BASE: u32 = 1 << 4;
+const FIRST: Id = Id(BASE | 1);
+const NESTED: Tag = Both { b: Some(FIRST), a: Id(!0) };
+const TEXT: Tag = Tag::Text(b"a\n", 'x');
+const ROW: Row<i8> = Row { tag: NESTED, key: -128 };
+const GRID: [[Id; 2]; 2] = [[FIRST, Id(0)], [Id(1), FIRST]];
+const TRIPLE: (Option<Tag>, Bool, i64) = (Some(Tag::One(FIRST)), !false, -5 - 3);
+const LOW: Int = -4;
+const TOP: u8 = u8::MAX - 1;
+
+fn row(r: &Row<i8>) -> Int {
+    match r {
+        ROW => 1,
+        Row { key: 0, tag: TEXT } => 2,
+        Row { key:..0, tag: One(FIRST) | Plain } => 3,
+        Row { tag: Both { a: FIRST, .. }, .. } => 4,
+        _ => 5,
+    }
+}
+
+fn grid(g: [[Id; 2]; 2]) -> Bool {
+    g is GRID
+}
+
+fn triple(t: &(Option<Tag>, Bool, i64)) -> Int {
+    match t {
+        TRIPLE => 1,
+        (Some(One(_)), _, _) if t.1 => 2,
+        _ => 3,
+    }
+}
+
+fn ends(n: Int, b: u8) -> Int {
+    const LOW: Int = 2;
+    const HIGH: Int = LOW + 3;
+    let a = match n {
+        ..LOW => 1,
+        LOW..HIGH => 2,
+        HIGH => 3,
+        HIGH.. => 4,
+    };
+    let c = match b {
+        0..=9 | TOP.. => 1,
+        _ => 0,
+    };
+    a *% 10 +% c
+}
+
+struct Spans {
+    rows: Buf<Range<usize>>,
+    all: RangeInclusive<u8>,
+}
+
+struct Held {
+    spans: Box<Spans>,
+    on: &Int,
+}
+
+fn spans(h: &Held) -> usize with Panic {
+    let n: usize = 0;
+    for r in &h.spans.rows { for k in r { n = n *% 3 +% k } };
+    for k in h.spans.all, i in 10usize.. { n +%= usize::from(k) *% i };
+    for i in 1.., k in h.spans.rows[1] { n +%= k *% i };
+    n
+}
+
+fn proved(h: &mut Held) -> usize {
+    let n: usize = 0;
+    for r in &h.spans.rows, i in 0usize.. { n +%= r.end *% i };
+    for r in &mut h.spans.rows {
+        r.start = 0;
+        n +%= r.end
+    };
+    n
+}
+
+fn relent(h: &mut Held, m: &mut Int, by: &Box<Int>) -> Int {
+    h.on = m;
+    let a = *h.on;
+    h.on = by;
+    a +% *h.on
+}
+
+enum Lent<T> {
+    At(&Int, &[Int]),
+    Any(T),
+}
+
+fn lent(m: &mut Int, b: &Box<Int>, v: &Buf<Int>) -> Int {
+    let n = 0;
+    for l in &[At(b, v), At(m, &[1, 2]), Lent::Any(4)] {
+        n = n *% 10 +% match l {
+            At(x, xs) => **x +% xs.len().wrap::<Int>(),
+            Any(x) => *x,
+        }
+    };
+    n
+}
+
+fn any(n: Int, f: fn(Int) -> Bool) -> Bool {
+    for i in 0..n { if f(i) { return true } };
+    false
+}
+
+fn over<F: Fn(usize)>(r: Range<usize>, f: F) with F::E {
+    for k in r { f(k) }
+}
+
+fn through(s: &mut Spans, t: &mut Int) -> Int with Alloc, Panic {
+    let n = 0;
+    over(0..s.rows.len(), |k| { n +%= *t +% s.rows[k].end.wrap::<Int>() });
+    over(0..2, |_| {
+        *t +%= 1;
+        s.rows.push(0..1)
+    });
+    n *% 100 +% *t
+}
+
+fn main() -> Int with Alloc, Panic {
+    let rows = [
+        row(&Row { key: -128, tag: Both { a: Id(u32::MAX), b: Some(Id(17)) } }),
+        row(&Row { key: 0, tag: Tag::Text(b"a\n", 'x') }),
+        row(&Row { key: -3, tag: One(Id(17)) }),
+        row(&Row { key: 5, tag: Both { a: Id(17), b: None } }),
+        row(&Row { key: 5, tag: Plain }),
+        if grid([[Id(17), Id(0)], [Id(1), Id(17)]]) { 1 } else { 0 },
+        triple(&(Some(One(Id(17))), true, -8)),
+        triple(&(Some(One(Id(1))), true, -8)),
+        ends(4, TOP),
+        ends(LOW, 10),
+        if any(9, |i| i is LOW..=-1 | 8..) { 1 } else { 0 },
+    ];
+    let spans_of = Spans { rows: Buf::new(), all: 2..=4 };
+    spans_of.rows.push(1..3);
+    spans_of.rows.push(4..6);
+    let t = 7;
+    let sum = through(&mut spans_of, &mut t);
+    let (zero, five, eight) = (0, 5, Box::new(8));
+    let h = Held { spans: Box::new(spans_of), on: &zero };
+    let n = 0;
+    for r in rows { n = n *% 7 +% r };
+    n = n *% 1000 +% spans(&h).wrap::<Int>() +% proved(&mut h).wrap::<Int>();
+    let own: Buf<Int> = Buf::new();
+    own.push(3);
+    let six = 6;
+    n +% sum +% lent(&mut six, &eight, &own) +% relent(&mut h, &mut five, &eight)
+}

@@ -1,0 +1,177 @@
+// The program's code, unit by unit: a function, a handler, drop glue and a `const`, each judged once
+// with its type parameters abstract (docs/core.md R-TypeBound clause 3, R-Bound).
+use std::buf::{Buf};
+use ast;
+use ast::{Block, DropDecl, Program};
+use check::cx::{Cap, Code, Cx, Place, Self_, Source};
+use check::decl::{CapParam, EffectAt, FnId, Held, Item, Param, Shape, TParam, count};
+use check::expr::{block, block_as, expect_at};
+use check::flow;
+use check::install;
+use check::origin;
+use check::prove;
+use check::reach::{faulty};
+use check::report::{Report};
+use check::row::{Unit_};
+use check::types::{DataId, EffectId, NO_TYS, ParamId, Region, Ty, TyId, UNIT};
+use check::written::{effect_at};
+use elab::name;
+use elab::name::{Name};
+use refuse::{Refuse};
+use table::{Span, rows};
+
+// Judges the code of every item of `p`, whose names are each declared once.
+pub fn units(cx: &mut Cx, p: &Program) with Alloc, Panic, Report, Refuse {
+    install::answers(cx, p);
+    // What reaches a `const` whose own code is at fault is not judged: it has no value.
+    let left: Buf<u32> = Buf::new();
+    for i in &p.items, k in 0u32.. {
+        let ast::Item::Const(d) = i else { continue };
+        let faults: usize = 0;
+        with Counted(&mut faults) { constant(cx, d) };
+        if faults != 0 { left.push(k) }
+    };
+    faulty(cx, left);
+    for i in &p.items {
+        match i {
+            ast::Item::Fn(d) => {
+                let Some(Item::Fn(f)) = item(cx, d.name.as_bytes()) else { continue };
+                function(cx, f, &d.body, d.ret_line)
+            },
+            ast::Item::Extern(d) => {
+                let Some(Item::Fn(f)) = item(cx, d.name.as_bytes()) else { continue };
+                if let Some(b) = &d.body { function(cx, f, b, d.ret_line) }
+            },
+            ast::Item::Handler(d) => {
+                let Some(Item::Handler(h)) = item(cx, d.name.as_bytes()) else { continue };
+                install::handler(cx, h, d)
+            },
+            ast::Item::Struct(d) => {
+                let Some(Item::Data(s)) = item(cx, d.name.as_bytes()) else { continue };
+                if let Some(g) = &d.drop { glue(cx, s, g) }
+            },
+            ast::Item::Const(_) | ast::Item::Enum(_) | ast::Item::Effect(_) => (),
+            ast::Item::Canon(_) | ast::Item::Limit(_) => (),
+        }
+    };
+    cx.enter(name::NONE)
+}
+
+// Counts what it passes on.
+handler Counted(mut faults: &mut usize) for Report with Report {
+    fallible fn wrong(rule, line) {
+        *self.faults +%= 1;
+        wrong(rule, line)
+    }
+    fallible fn unit(name) {
+        unit(name)
+    }
+}
+
+fn constant(cx: &mut Cx, d: &ast::ConstDecl) with Alloc, Panic, Report, Refuse {
+    let Some(Item::Const(c)) = item(cx, d.name.as_bytes()) else { return };
+    let c = cx.prog.constant(c);
+    begin(cx, c.name, c.site.line, Span::none());
+    cx.row.begin(Unit_::Other);
+    cx.here.ambient = Region::Ct;
+    cx.here.body.ret = c.ty;
+    for e in 0..count(cx.prog.effects.len()) { root_cap(cx, EffectId(e)) };
+    block_as(cx, &d.body, c.ty);
+}
+
+// The item a unit is of; `None` for one that reaches a `const` without a value.
+fn item(cx: &mut Cx, n: &[u8]) -> Option<Item> with Alloc, Panic {
+    let n = cx.names.of(n);
+    if cx.silent.contains(&n) { None } else { cx.item(n) }
+}
+
+// Starts unit `n`, written at `line`, with its parameters `ps` in scope.
+pub fn begin(cx: &mut Cx, n: Name, line: u32, ps: Span<TParam>) with Alloc, Panic, Report {
+    cx.enter(n);
+    unit(cx.names.text(n));
+    cx.at = line;
+    cx.tparams(ps)
+}
+
+// Judges function `id`, whose body `b` starts after its result's type, at `line`.
+fn function(cx: &mut Cx, id: FnId, b: &Block, line: u32) with Alloc, Panic, Report, Refuse {
+    let f = cx.prog.fun(id);
+    begin(cx, f.name, f.site.line, f.tparams);
+    cx.row.begin(Unit_::Fn(id));
+    if f.name == name::MAIN || f.test { cx.here.ambient = Region::Heap };
+    cx.here.body.ret = f.ret;
+    cap_params(cx, f.caps);
+    params(cx, f.params);
+    prove::entered(cx, f.requires);
+    prove::promises(cx, f.ensures);
+    cx.here.body.tail = !cx.here.body.owed.is_empty();
+    origin::body(cx, 0);
+    let t = block(cx, b, Some(f.ret));
+    expect_at(cx, line, f.ret, t);
+    flow::ends(cx, f.site.line, b.end);
+    flow::settle(cx)
+}
+
+fn glue(cx: &mut Cx, s: DataId, g: &DropDecl) with Alloc, Panic, Report, Refuse {
+    let d = cx.prog.data(s);
+    let Some(caps) = d.drop else { return };
+    begin(cx, d.name, d.site.line, d.tparams);
+    cx.row.begin(Unit_::Glue(s));
+    cx.here.place = Place::Glue;
+    cap_params(cx, caps);
+    cx.here.self_ = Self_::Dropped(itself(cx, s));
+    if let Shape::Struct(fs) = d.shape { flow::owns_fields(cx, fs) };
+    origin::body(cx, 0);
+    block_as(cx, &g.body, UNIT);
+    flow::ends(cx, g.line, g.body.end);
+    flow::settle(cx)
+}
+
+// `s` at its own parameters, in its own home: what its declaration sees of itself.
+fn itself(cx: &mut Cx, s: DataId) -> TyId with Alloc, Panic {
+    let d = cx.prog.data(s);
+    let own: Buf<TyId> = Buf::new();
+    let ps: Buf<ParamId> = Buf::new();
+    cx.prog.types_of(d.tparams, &mut ps);
+    for &p in &ps { own.push(cx.types.of(Ty::Param(p))) };
+    let own = cx.types.list(&own);
+    let home = if d.homed { Some(Region::Home) } else { None };
+    cx.types.of(Ty::Named(s, home, own))
+}
+
+// Brings the unit's capability parameters into scope.
+pub fn cap_params(cx: &mut Cx, cs: Span<CapParam>) with Alloc, Panic {
+    for i in 0..cs.len {
+        let c = rows(&cx.prog.caps, cs)[usize::from(i)];
+        let (of, region) = match c.ty {
+            Some(t) => (Some(EffectAt { effect: t.effect, args: t.args }), t.region),
+            None => (None, None),
+        };
+        cx.cap(Cap { name: c.name, of, region, from: Source::Param(i), depth: 0 });
+    }
+}
+
+// Declares the unit's parameters.
+pub fn params(cx: &mut Cx, ps: Span<Param>) with Alloc, Panic {
+    let line = cx.at;
+    for i in 0..ps.count() {
+        let p = rows(&cx.prog.params, ps)[i];
+        cx.at = p.line;
+        let code = if cx.ty(p.ty) is Ty::Fn(_) { Code::Callback } else { Code::None };
+        let l = cx.local(p.name, p.ty, code);
+        if p.out { flow::declared_out(cx, l) };
+        // Whether it is run on every path is R-Held's.
+        if !(p.held is Held::No) { flow::forgets(cx, l) }
+    };
+    cx.at = line
+}
+
+// The root's capability of effect `e`, one of the prelude's: a `const` names each, and R-Bound says
+// which it may use (R-Comptime clause 1).
+fn root_cap(cx: &mut Cx, e: EffectId) with Alloc, Panic, Report {
+    let row = cx.prog.effect(e);
+    if !row.site.given { return };
+    let region = if row.regional { Some(Region::Ct) } else { None };
+    let of = effect_at(cx, e, NO_TYS);
+    cx.cap(Cap { name: row.name, of, region, from: Source::Param(0), depth: 0 });
+}

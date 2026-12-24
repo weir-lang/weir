@@ -121,7 +121,11 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         let lid = self.new_local(mty);
         self.assign(Place::local(lid, mty), Rvalue::ZeroInit(mty));
         let rid = matches!(var_ty, Ty::Owner(..)).then(|| self.fresh_region(name));
+        let parts = self.cx.has_arena_owner(&var_ty);
         self.bind_var(name, lid, var_ty, rid, None);
+        if parts && let Some((_, vb)) = self.scopes.last_mut().and_then(|s| s.last_mut()) {
+            vb.drops = true;
+        }
         Ok(())
     }
 
@@ -137,7 +141,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     /// `None` when the block's end is not reached.
     fn lower_block_dropped(&mut self, b: &'p Block) -> Res<Option<()>> {
         let Lowered { op, ty, .. } = self.lower_block_typed(b, None)?;
-        Ok(op.map(|op| self.drop_value(&op, &ty)))
+        op.map(|op| self.drop_value(&op, &ty)).transpose()
     }
 
     pub(super) fn lower_expr(
@@ -158,6 +162,37 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             )),
             None => Ok(Lowered::of(Some(Operand::Int(n as i64)), Ty::Int)),
         }
+    }
+
+    /// Variable `x` as a value: one holding an arena moves out of its place, which is zeroed and
+    /// so releases nothing where its scope ends. One some later operand may write (`copied`) is
+    /// read here, in evaluation order: `x +% f()` with closure `f` writing `x` adds the old `x`
+    /// (decision 578). The others stay places, read where they are consumed, which saves a copy
+    /// at -O0.
+    pub(super) fn lower_var(&mut self, x: &str, copied: bool, span: Span) -> ExprRes {
+        let vb = self
+            .lookup_var(x)
+            .ok_or_else(|| Outside::at(format!("unknown variable `{x}`"), span))?
+            .clone();
+        let ty = self.var_ty(&vb);
+        let place = self.var_place(&vb)?;
+        let mty = place.ty;
+        let owner = self.cx.has_arena_owner(&ty);
+        let op = if owner || copied {
+            let tmp = self.temp_local(mty, Rvalue::Use(Operand::Place(place.clone())));
+            if owner && !self.cx.is_bitcopy_type(&ty) {
+                self.assign(place, Rvalue::ZeroInit(mty));
+            }
+            Operand::local(tmp, mty)
+        } else {
+            Operand::Place(place)
+        };
+        Ok(Lowered {
+            op: Some(op),
+            ty,
+            region_id: vb.region_id,
+            closure: vb.closure,
+        })
     }
 
     pub(super) fn lower_expr_full(&mut self, e: &'p Expr, expected: Option<&Ty>) -> ExprRes {
@@ -210,44 +245,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 if let Some((en, v)) = self.cx.idx.variant(x) {
                     return self.lower_variant_lit(en, v, &[], &[], expected);
                 }
-                let vb = self
-                    .lookup_var(x)
-                    .ok_or_else(|| Outside::at(format!("unknown variable `{x}`"), span))?
-                    .clone();
-                let vty = self.var_ty(&vb);
-                let place = self.var_place(&vb)?;
-                if self.cx.has_arena_owner(&vty) {
-                    let mty = place.ty;
-                    let tmp = self.temp_local(mty, Rvalue::Use(Operand::Place(place.clone())));
-                    if !self.cx.is_bitcopy_type(&vty) {
-                        self.assign(place, Rvalue::ZeroInit(mty));
-                    }
-                    return Ok(Lowered {
-                        op: Some(Operand::local(tmp, mty)),
-                        ty: vty,
-                        region_id: vb.region_id,
-                        closure: vb.closure,
-                    });
-                }
-                // A variable some later operand may write is read here, in evaluation order:
-                // `x +% f()` with closure `f` writing `x` adds the old `x` (decision 578). The
-                // others stay places, read where they are consumed, which saves a copy at -O0.
-                if self.cx.copied.contains(&e.id) {
-                    let mty = place.ty;
-                    let tmp = self.temp_local(mty, Rvalue::Use(Operand::Place(place)));
-                    return Ok(Lowered {
-                        op: Some(Operand::local(tmp, mty)),
-                        ty: vty,
-                        region_id: vb.region_id,
-                        closure: vb.closure,
-                    });
-                }
-                Ok(Lowered {
-                    op: Some(Operand::Place(place)),
-                    ty: vty,
-                    region_id: vb.region_id,
-                    closure: vb.closure,
-                })
+                self.lower_var(x, self.cx.copied.contains(&e.id), span)
             }
             ExprKind::Discard(x) | ExprKind::Forget(x) => {
                 if let Some(vb) = self.lookup_var(x).cloned() {
@@ -285,6 +283,11 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     vb.local
                 };
                 self.emit_destroy_site(local, &vty, explicit, span)?;
+                // Its scope's end releases what the place holds: nothing, now.
+                if self.cx.has_arena_owner(&vty) && matches!(vty, Ty::Named(..) | Ty::Array(..)) {
+                    let mty = self.locals[local.0 as usize];
+                    self.assign(Place::local(local, mty), Rvalue::ZeroInit(mty));
+                }
                 Ok(Lowered::of(Some(Operand::Unit), Ty::Unit))
             }
             // A `Str`, or a byte view's bytes as trace text (decision 4509).
@@ -470,7 +473,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                         let rty = homed(&f.ty, home.as_deref()).subst_ty(&sub);
                         let rmty = self.cx.layouts[mname].fields()[i];
                         let rest = Place::local(tmp, bmty).project(PlaceElem::Field(i, rmty));
-                        self.drop_place(rest, &rty);
+                        self.drop_place(rest, &rty)?;
                     }
                 }
                 Ok(Lowered::of(Some(Operand::Place(fplace)), fty))
@@ -555,7 +558,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     rv = Operand::local(val, lplace.ty);
                 }
                 // The old value is dropped where the new one is stored.
-                self.drop_place(lplace.clone(), &lty);
+                self.drop_place(lplace.clone(), &lty)?;
                 self.assign(lplace, Rvalue::Use(rv));
                 if let Some(f) = self_field(lhs) {
                     self.note_self_field(f, &lty, false);
@@ -1082,7 +1085,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     let Some(op) = op else {
                         break;
                     };
-                    self.drop_value(&op, &ty);
+                    self.drop_value(&op, &ty)?;
                 }
             }
         }
@@ -1118,7 +1121,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         if let Some(scope) = self.pop_scope()
             && self.cur.is_some()
         {
-            self.cleanup_scope_vars(&scope, keep_place);
+            self.cleanup_scope_vars(&scope, keep_place)?;
         }
         Ok(res)
     }
@@ -1655,7 +1658,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                                 .named(&en_decl.variants, |v| v.name.as_str(), &p.variant))
                             .into_iter()
                             .flat_map(|i| &en_decl.variants[i].fields)
-                            .any(|(t, _)| drops_arena(&t.subst_ty(&en_sub)));
+                            .any(|(t, _)| self.cx.drops_arena(&t.subst_ty(&en_sub)));
                         let via = if drops { self.new_block() } else { bb };
                         if drops {
                             several.push((via, p, bb));
@@ -1685,7 +1688,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                         let variant = (vdecl, &vlayout);
                         let (place, ft) =
                             payload_place(&scrut_base_place, variant, &en_sub, home.as_deref(), i);
-                        self.drop_place(place, &ft);
+                        self.drop_place(place, &ft)?;
                     }
                     self.terminate(Terminator::Goto(bb));
                 }
@@ -1748,7 +1751,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                         _ => return Err(format!("unknown variant `{}`", p.variant).into()),
                     };
                     if wild {
-                        self.drop_place(place, &ft);
+                        self.drop_place(place, &ft)?;
                         continue;
                     }
                     match mode {

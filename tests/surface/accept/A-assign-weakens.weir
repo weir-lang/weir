@@ -1,0 +1,65 @@
+// surface-only A-assign-weakens ✅ an assignment weakens the reference it is given to its place's type, as a `let` with a written type does: `&Box<T>` and `&mut T` to a local, a field, a `*p`, an element of a `Buf` or an array and a field of one, of type `&T` (surface.md §8, decision 16107)
+//~ OUTCOME value 53
+use std::buf::{Buf};
+
+enum Ty {
+    Leaf(Int),
+    Borrow(Box<Ty>),
+}
+
+struct At {
+    t: &Ty,
+}
+
+fn stripped(t: &Ty) -> &Ty {
+    let t = t;
+    while let Borrow(u) = t { t = u }
+    t
+}
+
+fn leaf(t: &Ty) -> Int {
+    match t {
+        Leaf(n) => *n,
+        Borrow(_) => 0,
+    }
+}
+
+fn field_of(v: &mut Buf<At>, t: &Box<Ty>) -> Int with Panic {
+    v[0].t = t;
+    leaf(v[0].t)
+}
+
+fn element(w: &mut Buf<&Int>, m: &mut Int) -> Int with Panic {
+    w[0] = m;
+    *w[0]
+}
+
+fn listed(z: &Int, m: &mut Int) -> Int {
+    let a = [z, z];
+    a[1] = m;
+    *a[0] +% *a[1]
+}
+
+fn through(z: &Int, m: &mut Int) -> Int {
+    let r = z;
+    let p = &mut r;
+    *p = m;
+    *r
+}
+
+fn main() -> Int with Alloc, Panic {
+    let t = Borrow(Box::new(Borrow(Box::new(Leaf(1)))));
+    let n = leaf(stripped(&t));
+    let at = At { t: &t };
+    let b = Box::new(Leaf(2));
+    at.t = &b;
+    let zero = 0;
+    let one = 1;
+    let v: Buf<At> = Buf::new();
+    v.push(At { t: &t });
+    let w: Buf<&Int> = Buf::new();
+    w.push(&zero);
+    let sum = field_of(&mut v, &b) +% element(&mut w, &mut one);
+    let two = 1;
+    n +% leaf(at.t) +% 10 *% (sum +% listed(&zero, &mut two) +% through(&zero, &mut two))
+}

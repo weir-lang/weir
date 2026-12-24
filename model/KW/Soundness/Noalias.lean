@@ -352,7 +352,7 @@ theorem kty_pinQ {σ : Store} {Γ : Ctx} {env : Env} {T : Ty} {os : List Node} {
       · exact hq hsp
       · obtain ⟨cell', hc', hsafe⟩ := (hin b (List.mem_of_getLast? hb)).1
         rw [hcb] at hc'; cases hc'
-        exact hsafe _ hv
+        exact (hsafe _ hv).1
     · obtain ⟨c, cs', rfl⟩ := List.exists_cons_of_ne_nil hne
       exact ⟨_, c, rfl, rfl, hpin c rfl⟩
   | _ => simp [PinQ] at hq
@@ -451,7 +451,7 @@ theorem uty_pinQ {σ : Store} {t : Nat} {Γ : Ctx} {env : Env} {w n : Nat} {g : 
       · exact hq hsp
       · obtain ⟨cell', hc', hsafe⟩ := (hin b (List.mem_of_getLast? hb)).1
         rw [hcb] at hc'; cases hc'
-        exact hsafe _ hv
+        exact (hsafe _ hv).1
     · obtain ⟨c, cs', rfl⟩ := List.exists_cons_of_ne_nil hne
       exact ⟨_, c, rfl, rfl, hpin c rfl⟩
   | _ => simp [PinQ] at hq

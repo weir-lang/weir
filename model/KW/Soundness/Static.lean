@@ -441,6 +441,7 @@ theorem Ctx.GLe.restore (H : List String) :
 
 theorem dropOK_of_vty {σ : Store} {v : Value} {t : Ty} (hv : VTy p σ v t) (hm : md p t = false) :
     DropOK p σ v := by
+  refine ⟨?_, holdsBox_of_vty hv⟩
   cases v <;> cases t <;> simp only [VTy] at hv <;> try trivial
   all_goals first
     | (obtain ⟨rfl, h1, h2, -⟩ := hv; exact ⟨h1, h2⟩)
@@ -5609,6 +5610,8 @@ theorem dropOK_mono {S : Nat → Prop} {σ σ' : Store} (hσ : StoreAgree S σ �
     · exact .inl (hd h2)
     · exact .inr (.inl (hl h2))
     · exact .inr (.inr (ht ▸ h2))
+  refine ⟨?_, h.2⟩
+  replace h := h.1
   cases v with
   | obj o => exact key o h
   | fobj o _ => exact key o h
@@ -5724,6 +5727,8 @@ theorem dropOK_monoW {S : Nat → Prop} {F : Nat → String → Prop} {σ σ' : 
     · exact .inl (hd h2)
     · exact .inr (.inl (hl h2))
     · exact .inr (.inr (ht ▸ h2))
+  refine ⟨?_, h.2⟩
+  replace h := h.1
   cases v with
   | obj o => exact key o h
   | fobj o _ => exact key o h

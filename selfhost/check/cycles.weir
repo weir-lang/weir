@@ -1,0 +1,87 @@
+// The cycles of a graph whose nodes are numbered.
+use std::buf::{Buf};
+use table::{Span, rows};
+
+pub struct Edge: forget copy {
+    pub from: u32,
+    pub to: u32,
+}
+
+struct Frame: forget copy {
+    node: u32,
+    // How many of its edges are followed.
+    done: usize,
+}
+
+// The component of each node `0..n`: two nodes have one number where each reaches the other
+// (Tarjan's algorithm, its stack a table: a chain of items is as deep as it is long).
+pub fn components(n: usize, edges: &[Edge]) -> Buf<u32> with Alloc, Panic {
+    let next: Buf<u32> = Buf::new();
+    let out = leaving(n, edges, &mut next);
+    // The order each node is met in, from 1, and the least one it reaches.
+    let (met, low): (Buf<u32>, Buf<u32>) = (Buf::new(), Buf::new());
+    let of: Buf<Option<u32>> = Buf::new();
+    met.resize(n, 0);
+    low.resize(n, 0);
+    of.resize(n, None);
+    let (open, calls): (Buf<u32>, Buf<Frame>) = (Buf::new(), Buf::new());
+    let (count, groups) = (0u32, 0u32);
+    for root in 0..n {
+        if met[root] != 0 { continue };
+        calls.push(Frame { node: u32::try_from(root).expect("few nodes"), done: 0 });
+        while let Some(c) = calls.pop() {
+            let v = usize::from(c.node);
+            if c.done == 0 {
+                count += 1;
+                met[v] = count;
+                low[v] = count;
+                open.push(c.node)
+            };
+            let after = rows(&next, out[v]);
+            if c.done < after.len() {
+                let w = after[c.done];
+                calls.push(Frame { done: c.done + 1, ..c });
+                let at = usize::from(w);
+                if met[at] == 0 {
+                    calls.push(Frame { node: w, done: 0 })
+                } else if of[at].is_none() {
+                    low[v] = low[v].min(met[at])
+                };
+                continue
+            };
+            if let Some(&up) = calls.last() {
+                let u = usize::from(up.node);
+                low[u] = low[u].min(low[v])
+            };
+            if low[v] != met[v] { continue };
+            while let Some(w) = open.pop() {
+                of[usize::from(w)] = Some(groups);
+                if w == c.node { break }
+            };
+            groups += 1
+        }
+    };
+    let all: Buf<u32> = Buf::new();
+    for &g in &of { all.push(g.expect("every node is met")) };
+    all
+}
+
+// Where the edges of each node go, in `next`.
+fn leaving(n: usize, edges: &[Edge], next: &mut Buf<u32>) -> Buf<Span<u32>> with Alloc, Panic {
+    let out: Buf<Span<u32>> = Buf::new();
+    out.resize(n, Span::none());
+    for e in edges { out[usize::from(e.from)].len += 1 };
+    let at = 0u32;
+    for i in 0..n {
+        out[i].at = at;
+        at += out[i].len;
+        out[i].len = 0
+    };
+    next.resize(edges.len(), 0);
+    for e in edges {
+        let f = usize::from(e.from);
+        next[usize::from(out[f].at + out[f].len)] = e.to;
+        out[f].len += 1
+    };
+    out
+}

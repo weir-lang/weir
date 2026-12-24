@@ -1,0 +1,404 @@
+// Whether a program's types and instances are finite (docs/core.md W-Type clauses 5 and 13): no type
+// holds itself by value, and no generic item leads back to itself with one of its own type
+// parameters in a larger argument, or with one of its own capabilities in a new handler's instance.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::map::{HashMap};
+use ast;
+use ast::{CapArg, Expr, ParamSort, Program};
+use check::cx::{Cx};
+use check::cycles::{Edge, components};
+use check::decl::{Item, count};
+use check::kind::{parts};
+use check::parts::{Naming, Part, Visit, bodies, named, names_of};
+use check::report::{Report, Rule};
+use check::types::{DataId, ParamId, Ty, TyId};
+use elab::name;
+use elab::name::{Name};
+use table::{Span, put, rows};
+
+pub fn finite(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
+    let ends = generic(cx, p);
+    capable(cx, p);
+    sized(cx, ends)
+}
+
+// A place of a list a declaration has: its type parameters', or its capabilities'.
+struct Slot: forget copy {
+    of: Name,
+    at: u32,
+}
+
+impl Eq for Slot = DeriveEq;
+impl Hash for Slot = DeriveHash;
+
+// The parameter at `from` is handed on to the one at `to`; `grows`: inside something larger.
+struct Flow: forget copy {
+    from: Slot,
+    to: Slot,
+    grows: Bool,
+    line: u32,
+}
+
+// The flows on a cycle, and that grow: each makes a new instance at each turn.
+fn endless(all: &[Flow]) -> Buf<Flow> with Alloc, Panic {
+    let out: Buf<Flow> = Buf::new();
+    if all.iter().all(|f| !f.grows) { return out };
+    let ids: HashMap<Slot, u32> = HashMap::new();
+    let edges: Buf<Edge> = Buf::new();
+    for f in all {
+        let from = numbered(&mut ids, f.from);
+        edges.push(Edge { from, to: numbered(&mut ids, f.to) })
+    };
+    let of = components(ids.len(), &edges);
+    for f in all, e in &edges {
+        if f.grows && of[usize::from(e.from)] == of[usize::from(e.to)] { out.push(*f) }
+    };
+    out
+}
+
+fn numbered(ids: &mut HashMap<Slot, u32>, s: Slot) -> u32 with Alloc, Panic {
+    let next = count(ids.len());
+    *ids.get_or_insert(s, next)
+}
+
+// The type parameters of each generic item, and the arguments it writes that mention one; whether
+// no item has infinitely many instances.
+fn generic(cx: &mut Cx, p: &Program) -> Bool with Alloc, Panic, Report {
+    let g = Generic { of: name::NONE, own: Buf::new(), line: 0, flows: Buf::new() };
+    for i in &p.items {
+        let (n, ps) = match i {
+            ast::Item::Struct(d) => (&d.name, &d.tparams),
+            ast::Item::Enum(d) => (&d.name, &d.tparams),
+            ast::Item::Effect(d) => (&d.name, &d.tparams),
+            ast::Item::Fn(d) => (&d.name, &d.tparams),
+            ast::Item::Handler(d) => (&d.name, &d.tparams),
+            _ => continue,
+        };
+        g.own.clear();
+        for q in ps {
+            if q.bound.sort is ParamSort::Type { g.own.push(cx.names.of(q.name.as_bytes())) }
+        };
+        if g.own.is_empty() { continue };
+        g.of = cx.names.of(n.as_bytes());
+        if let ast::Item::Struct(d) = i {
+            if let Some(f) = &d.on_abort { g.consumed(cx.names.of(f.as_bytes())) }
+        };
+        with Uses(cx, &mut g);
+        names_of(i)
+    };
+    let found = endless(&g.flows);
+    // One report an item, for the first of its parameters that grows, where it first does.
+    for f in &found, k in 0.. {
+        let first = true;
+        for h in &found, j in 0.. {
+            if f.from.of != h.from.of { continue };
+            first &= f.from.at < h.from.at || f.from.at == h.from.at && k <= j
+        };
+        if first { wrong(Rule::Type, f.line) }
+    };
+    found.is_empty()
+}
+
+struct Generic {
+    // The item, and its type parameters.
+    of: Name,
+    own: Buf<Name>,
+    line: u32,
+    flows: Buf<Flow>,
+}
+
+impl Generic {
+    // The arguments `args` of `to`.
+    fn hands(&mut self, to: Name, args: &[Arg]) with Alloc, Panic {
+        for i in 0..self.own.len() {
+            let (p, at) = (self.own[i], count(i));
+            for a in args {
+                if a.names != p { continue };
+                let (from, to) = (Slot { of: self.of, at }, Slot { of: to, at: a.at });
+                self.flows.push(Flow { from, to, grows: a.grows, line: self.line })
+            }
+        }
+    }
+
+    // `f`, the item's canonical consumer, is instantiated at the item's own arguments.
+    fn consumed(&mut self, f: Name) with Alloc, Panic {
+        for at in 0..count(self.own.len()) {
+            let (from, to) = (Slot { of: self.of, at }, Slot { of: f, at });
+            self.flows.push(Flow { from, to, grows: false, line: self.line })
+        }
+    }
+}
+
+// Argument `at` of a list mentions the type parameter `names`; `grows`: inside something larger.
+struct Arg: forget copy {
+    names: Name,
+    at: u32,
+    grows: Bool,
+}
+
+handler Uses(mut cx: &mut Cx, mut g: &mut Generic) for Naming with Alloc, Panic {
+    fallible fn at(line) {
+        self.g.line = line
+    }
+    fallible fn item(n, args) {
+        let n = self.cx.names.of(n.as_bytes());
+        // A variant's arguments are its enum's.
+        let to = match self.cx.item(n) {
+            Some(Item::Variant(d, _)) => self.cx.prog.data(d).name,
+            _ => n,
+        };
+        let args = mentioned(self.cx, args);
+        self.g.hands(to, &args)
+    }
+    fallible fn cap(c) {
+        let to = self.cx.names.of(c.effect.as_bytes());
+        let args = mentioned(self.cx, &c.effect_args);
+        self.g.hands(to, &args)
+    }
+    fallible fn bare(_n) {}
+    fallible fn param(_n) {}
+    fallible fn value(_n) {}
+    fallible fn constant(_n) {}
+    fallible fn term(_n) {}
+    fallible fn limit(_n) {}
+    fallible fn listed(_n) {}
+}
+
+// The type parameters `args` mention.
+fn mentioned(cx: &mut Cx, args: &[ast::Ty]) -> Buf<Arg> with Alloc, Panic {
+    let out: Buf<Arg> = Buf::new();
+    for a in args, at in 0u32.. {
+        let grows = !(a is ast::Ty::Param(_));
+        with Params(cx, &mut out, at, grows);
+        named(a)
+    };
+    out
+}
+
+handler Params(mut cx: &mut Cx, out: &mut Buf<Arg>, at: u32, grows: Bool) for Naming with
+    Alloc,
+    Panic,
+{
+    fallible fn param(n) {
+        let n = self.cx.names.of(n.as_bytes());
+        self.out.push(Arg { names: n, at: self.at, grows: self.grows })
+    }
+    fallible fn at(_line) {}
+    fallible fn item(_n, _args) {}
+    fallible fn cap(_c) {}
+    fallible fn bare(_n) {}
+    fallible fn value(_n) {}
+    fallible fn constant(_n) {}
+    fallible fn term(_n) {}
+    fallible fn limit(_n) {}
+    fallible fn listed(_n) {}
+}
+
+// Whether the code of each function and handler hands on its capabilities forever in new instances
+// (clause 13's last sentences): reported once a callee.
+fn capable(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
+    let supplies = Supplies {
+        of: name::NONE,
+        own: Buf::new(),
+        scope: Buf::new(),
+        next: Buf::new(),
+        held: Buf::new(),
+        flows: Buf::new(),
+    };
+    for handlers in [false, true] {
+        for i in &p.items {
+            let (n, cs) = match i {
+                ast::Item::Fn(d) if !handlers => (&d.name, &d.caps),
+                ast::Item::Handler(d) if handlers => (&d.name, &d.caps),
+                _ => continue,
+            };
+            if cs.is_empty() { continue };
+            supplies.of = cx.names.of(n.as_bytes());
+            supplies.own.clear();
+            for c in cs { supplies.own.push(cx.names.of(c.name.as_bytes())) };
+            supplies.scope.clear();
+            supplies.next.clear();
+            with Supplied(cx, &mut supplies);
+            bodies(i)
+        }
+    };
+    let told: Buf<Name> = Buf::new();
+    for f in &endless(&supplies.flows) {
+        if told.contains(&f.to.of) { continue };
+        told.push(f.to.of);
+        wrong(Rule::Type, f.line)
+    }
+}
+
+// A capability in scope: which of the unit's it holds, and whether in an instance of its own.
+struct Holds: forget copy {
+    name: Name,
+    held: Span<u32>,
+    made: Bool,
+    // It is in scope in the parts deeper than this.
+    depth: u32,
+}
+
+struct Supplies {
+    // The unit, and its capability parameters.
+    of: Name,
+    own: Buf<Name>,
+    scope: Buf<Holds>,
+    // Those a `with` around the code makes, before its body is met.
+    next: Buf<Holds>,
+    held: Buf<u32>,
+    flows: Buf<Flow>,
+}
+
+impl Supplies {
+    // The scopes around a part `depth` deep; `body`: a block, which a `with` just met may have.
+    fn meet(&mut self, depth: u32, body: Bool) with Alloc {
+        while let Some(&h) = self.scope.last() {
+            if h.depth < depth { break };
+            self.scope.pop();
+        };
+        if !body { return };
+        if let Some(&h) = self.next.last() {
+            if h.depth +% 1 == depth {
+                self.next.pop();
+                self.scope.push(h)
+            }
+        }
+    }
+
+    // The unit's own parameters `n` holds, in `out`, and whether in an instance made for them.
+    fn reads(&self, n: Name, out: &mut Buf<u32>) -> Bool with Alloc, Panic {
+        for h in self.scope.iter().rev() {
+            if h.name == n {
+                out.extend_from_slice(rows(&self.held, h.held));
+                return h.made
+            }
+        };
+        if let Some(i) = self.own.iter().position(|o| *o == n) { out.push(count(i)) };
+        false
+    }
+
+    // `to` is handed `caps` at `line`.
+    fn supply(&mut self, to: Name, caps: &[Name], line: u32) with Alloc, Panic {
+        for &c in caps, at in 0u32.. {
+            let ps: Buf<u32> = Buf::new();
+            let grows = self.reads(c, &mut ps);
+            for &p in &ps {
+                let (from, to) = (Slot { of: self.of, at: p }, Slot { of: to, at });
+                self.flows.push(Flow { from, to, grows, line })
+            }
+        }
+    }
+
+    // The body of the form `depth` deep has `cap`, made of `caps`.
+    fn make(&mut self, cap: Name, caps: &[Name], depth: u32) with Alloc, Panic {
+        let ps: Buf<u32> = Buf::new();
+        for &c in caps {
+            self.reads(c, &mut ps);
+        };
+        let held = put(&mut self.held, &ps);
+        self.next.push(Holds { name: cap, held, made: true, depth })
+    }
+}
+
+handler Supplied(mut cx: &mut Cx, mut s: &mut Supplies) for Visit with Alloc, Panic {
+    fallible fn part(p, line, depth) {
+        self.s.meet(depth, p is Part::Block(_));
+        let Part::Expr(e) = p else { return };
+        match e {
+            Expr::Call(c) => {
+                let to = self.cx.names.of(c.callee.as_bytes());
+                let caps = given(self.cx, &c.caps);
+                self.s.supply(to, &caps, line)
+            },
+            Expr::With(w) => {
+                let to = self.cx.names.of(w.handler.as_bytes());
+                let cap = self.cx.names.of(w.cap.as_bytes());
+                let caps = given(self.cx, &w.caps);
+                self.s.supply(to, &caps, line);
+                self.s.make(cap, &caps, depth)
+            },
+            Expr::WithCanon(w) => {
+                let cap = self.cx.names.of(w.cap.as_bytes());
+                let caps = given(self.cx, &w.caps);
+                self.s.make(cap, &caps, depth)
+            },
+            Expr::Closure(c) => {
+                for q in &c.caps {
+                    let name = self.cx.names.of(q.name.as_bytes());
+                    self.s.scope.push(Holds { name, held: Span::none(), made: false, depth })
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+// The capabilities of a list; an owner's own, `r.alloc`, holds none of the unit's.
+fn given(cx: &mut Cx, cs: &Buf<CapArg>) -> Buf<Name> with Alloc, Panic {
+    let out: Buf<Name> = Buf::new();
+    for c in cs {
+        out.push(match c {
+            CapArg::Name(n) => cx.names.of(n.as_bytes()),
+            CapArg::Region(_, _) => name::NONE,
+        })
+    };
+    out
+}
+
+// Judges that no type holds itself by value; `ends`: whether every type has finitely many
+// instances.
+fn sized(cx: &mut Cx, ends: Bool) with Alloc, Panic, Report {
+    let edges: Buf<Edge> = Buf::new();
+    let n = cx.prog.datas.len();
+    for d in 0..count(n) {
+        let held: Buf<TyId> = Buf::new();
+        cx.prog.held(&cx.types, DataId(d), &mut held);
+        while let Some(t) = held.pop() {
+            if let Ty::Named(e, _, _) = cx.ty(t) { edges.push(Edge { from: d, to: e.0 }) };
+            cx.types.inside(t, &mut held)
+        }
+    };
+    let of = components(n, &edges);
+    let cyclic: Buf<Bool> = Buf::new();
+    cyclic.resize(n, false);
+    // An edge between two nodes of a component is on a cycle, a node's to itself too.
+    for e in &edges {
+        let from = usize::from(e.from);
+        if of[from] == of[usize::from(e.to)] { cyclic[from] = true }
+    };
+    for d in 0..count(n) {
+        if !cyclic[usize::from(d)] { continue };
+        let row = cx.prog.data(DataId(d));
+        if holds_itself(cx, DataId(d), ends) { wrong(Rule::Type, row.site.line) }
+    }
+}
+
+// Whether a value of `d` at its own parameters holds another of `d` in place. An instance is
+// entered once; where instances have no end, a declaration is.
+fn holds_itself(cx: &mut Cx, d: DataId, ends: Bool) -> Bool with Alloc, Panic {
+    let ps: Buf<ParamId> = Buf::new();
+    cx.prog.types_of(cx.prog.data(d).tparams, &mut ps);
+    let own: Buf<TyId> = Buf::new();
+    for &p in &ps { own.push(cx.types.of(Ty::Param(p))) };
+    let args = cx.types.list(&own);
+    let left: Buf<TyId> = Buf::new();
+    parts(&cx.prog, &mut cx.types, d, None, args, &mut left);
+    let entered: Buf<(TyId, DataId)> = Buf::new();
+    while let Some(t) = left.pop() {
+        match cx.ty(t) {
+            Ty::Named(e, _, args) => {
+                if e == d { return true };
+                let seen = false;
+                for &(u, f) in &entered { seen |= if ends { u == t } else { f == e } };
+                if seen { continue };
+                entered.push((t, e));
+                parts(&cx.prog, &mut cx.types, e, None, args, &mut left)
+            },
+            Ty::Mutex(u) | Ty::Atomic(u) | Ty::Array(_, u) => left.push(u),
+            _ => (),
+        }
+    };
+    false
+}

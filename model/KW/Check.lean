@@ -2279,7 +2279,7 @@ structure Flow where
   /-- Per local holding continuations, its owner; a local not here is foreign (R-Escape). -/
   owners : List (Nat × Owner) := []
   /-- The locals a join left unowned that one of its paths still owned (`Flow::maybe`), kept for a
-  field drop glue stores to again. -/
+  field drop glue stores to again and for an owner released where its scope ends. -/
   maybe : List Nat := []
   deriving Inhabited
 
@@ -2527,23 +2527,35 @@ def Ctx.selfPlace (c : Ctx) : List Nat := match c.selfState with
   | some s => [s]
   | none => c.selfStorage
 
-/-- Whether storage node `h` may come to hold a borrow of node `o`, by its type (`may_hold`):
-only a local's or a field's own storage has a type to tell by (`borrowsInto`); a loan is held
-where a borrow of its base, or of what lies behind the `&mut`s there (`Loan.behind`), can be
-(decision 15420). -/
-def mayHold (p : Program) (c : Ctx) (h o : Nat) : Bool :=
-  let stored (x : Nat) : Option CTy :=
-    let l := c.locals.getD x default
-    if l.kind == .var || l.kind == .selfField then some l.ty else none
-  match stored h with
+/-- The type of the storage node `x` stands for, as what a borrow may point into or be stored in
+(`stood_ty`): a local's or a field's own, or a stand-in's, the pointee of the borrow position it is
+typed by (`receiveUnder`); `none` for a by-value parameter's referent, which stands for what several
+positions point to, and for a `resume` value's, which stands for all it reaches. -/
+def Ctx.stoodTy (c : Ctx) (x : Nat) : Option CTy :=
+  let l := c.locals.getD x default
+  match l.kind, l.ty with
+  | .var, t | .selfField, t => some t
+  | .referent, .ref t | .referent, .refMut t => if c.answer == some x then none else some t
+  | _, _ => none
+
+/-- Whether storage of type `held` may come to hold a borrow of node `o`, by the type of the
+storage `o` stands for (`may_hold`, `Ctx.stoodTy`, `borrowsInto`); where either has none, it may. A
+loan is held where a borrow of its base, or of what lies behind the `&mut`s there (`Loan.behind`),
+can be (decision 15420), and a variant node where one of the storage it is of can. A stand-in is
+held with any below it: a unit's exits read what came from a parameter off its referent. -/
+def mayHold (p : Program) (c : Ctx) (f : Flow) (held : Option CTy) (o : Nat) : Bool :=
+  match held with
   | none => true
   | some ht =>
-    let into (x : Nat) : Bool := match stored x with
+    let into (x : Nat) : Bool := match c.stoodTy x with
       | some xt => borrowsInto p ht xt
       | none => true
     match c.loans.lookup o with
     | some ln => ln.base.any into || ln.behind.any into
-    | none => into o
+    | none =>
+      let stands (x : Nat) : Bool := (c.locals.getD x default).kind == .referent
+      let x := ((c.variants.find? (·.2 == o)).map (·.1)).getD o
+      into x || stands x && (f.reach [x]).any fun y => stands y && into y
 
 /-- The storage that outlives handler code, which `self` and what its fields borrow may come to
 borrow (`outer_storage`, R-Store clause 6): what `*self` reaches, the instances and states at
@@ -2637,8 +2649,10 @@ def storeGain (p : Program) (c : Ctx) (f : Flow) (hs : List Nat) (into : CTy) (o
       | .referent, .ref t | .referent, .refMut t => t
       | _, t => t
     if !carriesBorrow p held then (f, bad) else
+    let typed := if storage || l.kind == .state then some into else c.stoodTy h
     let kept := os.filter fun o =>
-      (mayHold p c h o || (o == h && selves.contains h)) && !(again.1.contains h && again.2.contains o)
+      (mayHold p c f typed o || (o == h && selves.contains h)) &&
+        !(again.1.contains h && again.2.contains o)
     let seam := storage || seamPosition c h && l.kind != .referent
     let bad := bad || seam && kept.any fun o => !outerStorage c f o
     let bad := bad || c.answer == some h && kept.any fun o =>
@@ -2809,8 +2823,14 @@ lands on a frontier judged by the type written through (a handler instance given
 type `&mut ()`, which describes nothing), and past it on `mutReach`. -/
 def valueWrites (p : Program) (c : Ctx) (f : Flow) (t : CTy) (os : List Nat) : List Nat :=
   let seen :=
-    if hasMutBorrow p t then
-      frontierBy p (writePoints p c (if t == .refMut .unit then none else some t)) c f os
+    if t == .refMut .unit then
+      -- Storage only its shared loans lend (`frozen_storage`) it writes only through a cell there.
+      let below := loanContents c f os
+      let frozen := frozenStorage c (os.filter (!below.contains ·))
+      (frontierBy p (writePoints p c none) c f os).filter fun x =>
+        !frozen.contains x || (c.stoodTy x).all fun u => hasMutBorrow p (.ref u)
+    else if hasMutBorrow p t then
+      frontierBy p (writePoints p c (some t)) c f os
     else match t with
       | .ref _ => []
       | _ => (f.reach os).filter (holdsMut p c f)
@@ -3919,6 +3939,17 @@ def runGuard (blk : Expr → M Info) (g : GuardFrame) (outer : List GuardFrame) 
 def lostRule (o : Nat) : M String :=
   return if ((← getCtx).endedLoan o).isSome then "R-Loan" else "R-Escape"
 
+/-- The instances of the `with`s inside a guarded expression of level `level`, and their states:
+such a node is in no scope (`sc`). -/
+def crossedIds (sc : List Nat) (locals : Array Local) (level : Int) : List Nat :=
+  (List.range locals.size).filter fun id =>
+    let l := locals.getD id default
+    (l.kind == .inst || l.kind == .state) && decide (level ≤ l.level) && !sc.contains id
+
+/-- `state` where an abort has left those `with`s, each ended on its way (`leave_with`'s `gone`). -/
+def endCrossed (sc : List Nat) (locals : Array Local) (level : Int) (state : Flow) : Flow :=
+  (crossedIds sc locals level).foldl (fun st x => st.set x false) state
+
 /-- The state an abort to level `t` leaves (`unwind`): each guard it crosses has run, innermost
 first, on the state the abort reaches it in (`runGuard`, checking its block with `blk`), after
 the guarded expression's blocks around the abort point have ended; then the locals it unwinds
@@ -3945,6 +3976,7 @@ def unwind (blk : Expr → M Info) (t : Int) : M (Except (Option String) (Flow �
     for x in inner ++ c.pending.take (c.pending.length - g.pending) do
       if state.get x && (← owes (← local_ x)) then ended := ended ++ [x]
       state := state.set x false
+    state := endCrossed sc c.locals g.level state
     for id in g.touched do
       let l ← local_ id
       if !state.get id && !isCopy (← prog) l.ty then return .error none
@@ -3965,22 +3997,25 @@ def visit (kind : String) (line : Nat) : M Unit :=
   modify fun s => { s with visits := s.visits ++ [(kind, line)] }
 
 /-- Whether implicitly dropping a value of type `t` releases an owner (`releases`, R-Owner
-clause 5): an owner, or a clause's answer type `R` under a bound that lets the clause drop it,
-which a `with` may make an owner (clause 8), when it needs no `destroy`. -/
+clauses 5, 10): an owner, a struct or enum holding one, or a clause's answer type `R` under a
+bound that lets the clause drop it, which a `with` may make an owner (clause 8), when it needs no
+`destroy`. -/
 def releases (p : Program) (t : CTy) : Bool :=
   let held := match t with
     | .answer k => !k.copy
     | .owner _ => true
+    | .struct n | .hstruct n _ => holdsOwner p (.struct n)
+    | .enum n | .henum n _ => holdsOwner p (.enum n)
     | _ => false
   held && !mustDestroy p t
 
-/-- A local (a `let` or a pending operand) whose drop may release an owner (`released_owner`).
-Weir asks that some path into the point own it (`may_own`); the flow here keeps only what every
-path owns, so this asks nothing of ownership: a release on a path that moved or destroyed the
-owner is a visit too many, and finds what it depends on still there. -/
+/-- A local (a `let` or a pending operand) whose drop may release an owner (`released_owner`):
+some path into the point owns it (`may_own`). -/
 def releasedOwner (id : Nat) : M Bool := do
   let l ← local_ id
-  return (l.kind == .var || l.kind == .pending) && releases (← prog) l.ty
+  let f ← getFlow
+  return (l.kind == .var || l.kind == .pending) && (f.get id || f.maybe.contains id) &&
+    releases (← prog) l.ty
 
 /-- An abort to level `t` unwinds the owners in scope above it (`unwind_on`'s `released`): each is
 released where the abort is taken (`release` and `backing` visits at its declaration), and one
@@ -3990,12 +4025,16 @@ parameter, whose state nothing borrows. -/
 def unwindRelease (p : Program) (t : Int) (state : Flow) (line : Nat) : M Unit := do
   if !usesMut p then return
   if (← getFlow).dead then return
-  for id in ← inScope do
+  -- The last declared first, each gone for those before it (R-Owner clause 13).
+  let f ← getFlow
+  for id in (← inScope).reverse do
     let l ← local_ id
     if l.level > t && (← releasedOwner id) then
       regionDeps l.ty (state.orig id) (some id) line
       visit "release" l.decl
       visit "backing" l.decl
+      setOwned id false
+  modifyFlow fun _ => f
 
 theorem unwindRelease_free {p : Program} (h : usesMut p = false) (t state line) :
     unwindRelease p t state line = pure () := by
@@ -5538,6 +5577,31 @@ def writeBack (tys : List CTy) (holders oss : List (List Nat)) (lents : List (Op
     modifyFlow fun _ => f'
     if bad then err "R-Store" line
 
+/-- Whether a capability whose instance is among `held` hands out storage a borrow may be stored
+into (`cap_holds`, `opHandouts`). -/
+def heldLends (p : Program) (c : Ctx) (held : List Nat) : Bool :=
+  c.scopes.any fun sc => sc.any fun (_, b) => match b with
+    | .cap ci => ci.node.any held.contains && !(opHandouts p ci).isEmpty
+    | _ => false
+
+/-- The loan what a callee stores of operand `i`, of type `t` holding `os`, holds (`kept_loan`,
+R-Store clause 4): past an `&mut` it is or holds, beside another operand a borrow may be stored
+through (`lendsPosition`) or a capability of `held` lending such storage (`heldLends`), what the
+`&mut`s there point to is lent too (R-Loan clause 14), as by a result handed back through it
+(`resultLoanOf`). `none` where nothing lies behind. -/
+def keptLoan (p : Program) (c : Ctx) (f : Flow) (tys : List CTy) (held : List Nat) (i : Nat)
+    (t : CTy) (os : List Nat) : Option Loan :=
+  let past := match t with
+    | .refMut u => hasMutBorrow p u
+    | t => hasMutBorrow p t
+  let beside := tys.zipIdx.any (fun (t', j) => j != i && lendsPosition p t') || heldLends p c held
+  if !past || !beside then none
+  else
+    let own := (ownLoans c f os).filter fun l => ((c.loans.lookup l).map (·.excl)).getD false
+    let behind := own.any fun l =>
+      !(behindMut p c f (((c.loans.lookup l).map (·.base)).getD [])).isEmpty
+    if behind then some (resultLoanOf p c f true own none) else none
+
 /-- What each operand of a call hands its code (`cross_args`): what it reaches here. -/
 def handedBy (oss : List (List Nat)) : M (List (List Nat)) := do
   let mut out := []
@@ -5838,14 +5902,16 @@ activated by the footprints `foots` (none: everything); the handing check, with 
 another (`cross`), the write-back of what it is handed. Returns, per argument, the storage it
 may be written into (`holders`: the place an `&mut` lends, or what the argument holds, and an
 `&mut` variable whose pointee holds borrows; at a call none for a parameter type `pts` reaching no
-`&mut`) and the place it lends (`lent`). An `&mut` operand for a parameter `exps` types `&T` is
-activated as the shared reborrow `&*a` (R-Loan clause 14), which writes nothing. -/
+`&mut`) and the place it lends (`lent`), and what it hands the code (`handedBy`, with its
+`keptLoan`). An `&mut` operand for a parameter `exps` types `&T` is activated as the shared
+reborrow `&*a` (R-Loan clause 14), which writes nothing. -/
 def mutOperands (args : List Expr) (tys : List CTy) (pts : Option (List CTy)) (exps : List CTy)
     (oss : List (List Nat)) (held : List Nat) (foots : List Footprint) (keeps : List Bool)
-    (cross : Bool) (line : Nat) : M (List (List Nat) × List (Option (List Nat))) := do
+    (cross : Bool) (line : Nat) :
+    M (List (List Nat) × List (Option (List Nat)) × List (List Nat)) := do
   let p ← prog
   -- A program without `&mut` has no operand or instance that may write (`usesMut`).
-  if !usesMut p then return ([], [])
+  if !usesMut p then return ([], [], oss)
   let c0 ← getCtx
   let f0 ← getFlow
   -- A capability's instance writes what its origins reach through an `&mut` (`held_writes`),
@@ -5853,7 +5919,7 @@ def mutOperands (args : List Expr) (tys : List CTy) (pts : Option (List CTy)) (e
   -- reaches a local holding one (`value_writes`, as `handed` takes every operand's writes).
   let heldW := held.any fun h => !(heldWrites p c0 f0 h).isEmpty
   let argWrites := (tys.zip oss).any fun (t, o) => !(valueWrites p c0 f0 t o).isEmpty
-  if !tys.any (hasMutBorrow p) && !heldW && !argWrites then return ([], [])
+  if !tys.any (hasMutBorrow p) && !heldW && !argWrites then return ([], [], oss)
   for ((a, t), i) in (args.zip tys).zipIdx do
     if !hasMutBorrow p t then continue
     let .read _ q := a | continue
@@ -5893,9 +5959,15 @@ def mutOperands (args : List Expr) (tys : List CTy) (pts : Option (List CTy)) (e
       if !writes then h := []
     holders := holders ++ [h]
     lents := lents ++ [lent]
-  let handed ← handedBy oss
+  let mut handed := []
+  for ((o, os), i) in ((← handedBy oss).zip oss).zipIdx do
+    let some ln := keptLoan p (← getCtx) (← getFlow) tys held i (tys.getD i .err) os
+      | handed := handed ++ [o]
+    let l ← newLocal ⟨"loan", .loan, .unit, (← getCtx).level, line⟩ false []
+    modifyCtx fun c => { c with loans := c.loans ++ [(l, ln)] }
+    handed := handed ++ [o ++ [l]]
   if cross then writeBack tys holders oss lents handed [] line
-  return (holders, lents)
+  return (holders, lents, handed)
 
 /-- R-Store and R-Loan where a function or clause leaves through `exits` (`stored_through`), each
 with why it is taken: `&mut` parameter `id` points into storage outliving the unit (its referent
@@ -6284,8 +6356,9 @@ def callOperands (p : Program) (fname : String) (args : List Expr) (tys pts exps
   let foots := (List.range pts.length).map fun i =>
     (known.writes.lookup i).getD (if back i then .all else .none)
   let keeps := (List.range pts.length).map fun i => !known.moves.contains i
-  let _ ← mutOperands args tys (some pts) exps oss (got.filterMap (·.node)) foots keeps true l
-  storeIntoLent got tys oss l
+  let (_, _, handed) ←
+    mutOperands args tys (some pts) exps oss (got.filterMap (·.node)) foots keeps true l
+  storeIntoLent got tys handed l
   if !(← getCtx).foots.isEmpty then
     for ((a, t), (o, i)) in (args.zip tys).zip oss.zipIdx do
       noteHanded a t o (foots.getD i .all)
@@ -6298,7 +6371,8 @@ def performOperands (p : Program) (args : List Expr) (tys pts : List CTy) (oss :
     (ci : CapInfo) (res : OpRes) (l : Nat) : M (List (List Nat) × List (Option (List Nat))) := do
   if !usesMut p then return ([], [])
   opsChecked args oss
-  mutOperands args tys none pts oss ci.node.toList [] [] res.args l
+  let (holders, lents, _) ← mutOperands args tys none pts oss ci.node.toList [] [] res.args l
+  return (holders, lents)
 
 /-- A `with`'s constructor arguments, checked as a call's (`check_args`): their `&mut` operands
 (`mutOperands`) under no footprint, handed beside Δ_inst's instances, and the write-back of what
@@ -6307,8 +6381,9 @@ def withOperands (p : Program) (args : List Expr) (tys fts : List CTy) (oss : Li
     (inst : List CapInfo) (l : Nat) : M Unit := do
   if !usesMut p then return
   opsChecked args oss
-  let _ ← mutOperands args tys (some fts) fts oss (inst.filterMap (·.node)) [] [] true l
-  storeIntoLent inst tys oss l
+  let (_, _, handed) ←
+    mutOperands args tys (some fts) fts oss (inst.filterMap (·.node)) [] [] true l
+  storeIntoLent inst tys handed l
 
 /-- What a perform's result depends on (`opDeps`), and, for an op with an `&mut` parameter, what
 the clause may return or store through an `&mut` argument out of the instance (`op_deps`,
@@ -6835,14 +6910,19 @@ theorem resultLoans_free {p : Program} (h : usesMut p = false) (reached line) :
   simp [resultLoans, h]
 
 /-- Where a function's or clause's scope ends (`end_scope`'s `release_owners` over its
-parameters, S6 R6c): an owner parameter is released, visited at its declaration (the unit's
-line), its dependencies judged at `line`. Without a region (`usesMut`) nothing happens. -/
+parameters, S6 R6c): an owner parameter is released, the last declared first and each gone for
+those before it (R-Owner clause 13), visited at its declaration (the unit's line), its
+dependencies judged at `line`. Without a region (`usesMut`) nothing happens. -/
 def paramRelease (p : Program) (params : List Nat) (line : Nat) : M Unit := do
   if !usesMut p then return
-  for id in params do
+  let mut gone : List (Nat × Bool) := []
+  for id in params.reverse do
     if ← releasedOwner id then
       let l ← local_ id
       discard <| releaseValue l.ty (← origins id) (some id) false l.decl line
+      gone := (id, ← owned id) :: gone
+      setOwned id false
+  for (id, was) in gone do setOwned id was
 
 theorem paramRelease_free {p : Program} (h : usesMut p = false) (params line) :
     paramRelease p params line = pure () := by
@@ -8327,12 +8407,16 @@ def scrutR (m : Bool) (q : Place) (line : Nat) : M (CTy × Eff × List Nat × Ow
   return (t, ({} : Eff), os, Owner.foreign, nu)
 
 /-- The old value of an assignment to `q` (`check_assign`, R-Owner clause 10; S6 R6c): where
-the path still holds one (`own`), it is dropped here, so an owner it is or holds is released
-through its backings (`releaseValue`), what it depends on judged as the local's (`who`) or as the
-place's value. Without a region (`usesMut`) nothing happens. -/
+the path still holds one (`own`), or a path joined into it does (`Flow.maybe`), it is dropped here,
+so an owner it is or holds is released through its backings (`releaseValue`), what it depends on
+judged as the local's (`who`) or as the place's value. Without a region (`usesMut`) nothing
+happens. -/
 def asgRelease (p : Program) (own : Bool) (t : CTy) (q : Place) (who : Option Nat) (line : Nat) :
     M Unit := do
-  if !usesMut p || !own || !releases p t then return
+  if !usesMut p then return
+  let f ← getFlow
+  if !(own || who.any f.maybe.contains) || !releases p t then return
+  modifyFlow fun f => { f with maybe := f.maybe.filter fun id => who != some id }
   let os ← match who with
     | some id => origins id
     | none => placeOrigins q

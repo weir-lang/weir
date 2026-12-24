@@ -1,0 +1,419 @@
+// The parts of code, for the judgements that read a body for what it names rather than for what it
+// types: its binders, the instances it makes, the items it reaches.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{Block, BoundExpr, BoundTerm, CapParam, Clause, Ensure, Expr, FactConst, Item, OpDecl};
+use ast::{Require, TypeParam, VariantDecl};
+use ast::{FieldInit, FnTy, Guard, Len, LetStmt, LoopDomain};
+use ast::{MatchArm, Moved, NewInit, Param, ReflectQuery, Stmt, Ty, VariantPat};
+
+pub enum Part: forget copy {
+    Block(&Block),
+    Let(&LetStmt),
+    Expr(&Expr),
+}
+
+// What a walk of code meets.
+pub effect Visit {
+    // Part `p`, before those inside it. `line`: where it starts; `depth`: how many parts it is
+    // inside, so a scope opened at one ends at the next that is no deeper.
+    fallible fn part(p: Part, line: u32, depth: u32);
+}
+
+// Visits `p`, met at `line`, and every part inside it, in the order they are written.
+pub fn walk(p: Part, line: u32, depth: u32) with Visit {
+    let line = match p {
+        Part::Let(l) => if l.line == 0 { line } else { l.line },
+        Part::Expr(Expr::At(l, _)) => *l,
+        _ => line,
+    };
+    part(p, line, depth);
+    let depth = depth +% 1;
+    match p {
+        Part::Block(b) => {
+            for s in &b.stmts {
+                match s {
+                    Stmt::Let(l) => walk(Part::Let(&**l), line, depth),
+                    Stmt::Expr(e) => walk(Part::Expr(e), line, depth),
+                }
+            };
+            if let Some(e) = &b.tail { walk(Part::Expr(&**e), line, depth) }
+        },
+        Part::Let(l) => walk(Part::Expr(&l.init), line, depth),
+        Part::Expr(e) => within(e, line, depth),
+    }
+}
+
+fn within(e: &Expr, line: u32, depth: u32) with Visit {
+    match e {
+        Expr::At(_, x)
+        | Expr::Field(x, _)
+        | Expr::ReflectField(x, _)
+        | Expr::Borrow(_, x)
+        | Expr::Deref(x, _)
+        | Expr::Event(x)
+        | Expr::Resume(_, x)
+        | Expr::Abort(x)
+        | Expr::Return(Some(x))
+        | Expr::Break(_, Some(x)) => walk(Part::Expr(&**x), line, depth),
+        Expr::Assign(a, b) | Expr::Binary(_, a, b) => {
+            walk(Part::Expr(&**a), line, depth);
+            walk(Part::Expr(&**b), line, depth)
+        },
+        Expr::ArrayLit(es) => exprs(es, line, depth),
+        Expr::StructLit(s) => inits(&s.fields, line, depth),
+        Expr::New(n) => {
+            match &n.init {
+                NewInit::Struct(is) => inits(is, line, depth),
+                NewInit::Variant(Some(es)) => exprs(es, line, depth),
+                NewInit::Variant(None) => (),
+                NewInit::Value(x) => walk(Part::Expr(&**x), line, depth),
+            }
+        },
+        Expr::Call(c) => exprs(&c.args, line, depth),
+        Expr::Perform(c) => exprs(&c.args, line, depth),
+        Expr::With(w) => {
+            exprs(&w.args, line, depth);
+            walk(Part::Block(&w.body), line, depth)
+        },
+        Expr::WithCanon(w) => walk(Part::Block(&w.body), line, depth),
+        Expr::Activate(a) => walk(Part::Block(&a.body), line, depth),
+        Expr::If(i) => {
+            walk(Part::Expr(&i.cond), line, depth);
+            walk(Part::Block(&i.then), line, depth);
+            walk(Part::Block(&i.otherwise), line, depth)
+        },
+        Expr::Loop(l) => walk(Part::Block(&l.body), line, depth),
+        Expr::For(l) => {
+            walk(Part::Expr(&*l.lo), line, depth);
+            walk(Part::Expr(&*l.hi), line, depth);
+            walk(Part::Block(&l.body), line, depth)
+        },
+        Expr::Par(l) => {
+            walk(Part::Expr(&l.n), line, depth);
+            walk(Part::Block(&l.body), line, depth)
+        },
+        Expr::Block(b) | Expr::Shield(b) | Expr::Unsafe(b) => walk(Part::Block(b), line, depth),
+        Expr::Within(w) => walk(Part::Block(&w.body), line, depth),
+        Expr::OnAbort(o) => {
+            walk(Part::Expr(&o.body), line, depth);
+            if let Guard::Block(b) = &o.guard { walk(Part::Block(b), line, depth) }
+        },
+        Expr::Closure(c) => {
+            guards(&c.moves, line, depth);
+            walk(Part::Block(&c.body), line, depth)
+        },
+        Expr::Dyn(d) => walk(Part::Expr(&d.closure), line, depth),
+        Expr::Match(_, x, arms) => {
+            walk(Part::Expr(&**x), line, depth);
+            for a in arms { walk(Part::Expr(&a.body), line, depth) }
+        },
+        Expr::FieldLoop(l) => walk(Part::Block(&l.body), line, depth),
+        Expr::ReflectLit(l) => walk(Part::Block(&l.value), line, depth),
+        Expr::VariantMatch(v) | Expr::ReflectMatch(v) => {
+            walk(Part::Expr(&*v.scrutinee), line, depth);
+            walk(Part::Expr(&*v.then), line, depth);
+            if let Some(x) = &v.otherwise { walk(Part::Expr(&**x), line, depth) }
+        },
+        Expr::Unit | Expr::Int(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) => (),
+        Expr::ByteStr(_) | Expr::Var(_) | Expr::Const(_) | Expr::IntLit(_, _) => (),
+        Expr::FloatLit(_, _) | Expr::Hole(_, _) | Expr::Uninit | Expr::Discard(_) => (),
+        Expr::Forget(_) | Expr::Destroy(_) | Expr::Cancel(_) | Expr::Continue(_) => (),
+        Expr::Return(None) | Expr::Break(_, None) | Expr::Reflect(_) | Expr::VariantLit(_) => (),
+    }
+}
+
+fn exprs(es: &Buf<Expr>, line: u32, depth: u32) with Visit {
+    for x in es { walk(Part::Expr(x), line, depth) }
+}
+
+fn inits(is: &Buf<FieldInit>, line: u32, depth: u32) with Visit {
+    for i in is { walk(Part::Expr(&i.value), line, depth) }
+}
+
+fn guards(ms: &Buf<Moved>, line: u32, depth: u32) with Visit {
+    for m in ms { if let Some(Guard::Block(b)) = &m.guard { walk(Part::Block(b), line, depth) } }
+}
+
+// Walks every body of `i`.
+pub fn bodies(i: &Item) with Visit {
+    match i {
+        Item::Fn(d) => walk(Part::Block(&d.body), d.line, 1),
+        Item::Extern(d) => if let Some(b) = &d.body { walk(Part::Block(b), d.line, 1) },
+        Item::Handler(d) => {
+            clauses(&d.clauses);
+            if let Some(b) = &d.finally { walk(Part::Block(b), d.finally_line, 1) }
+        },
+        Item::Struct(d) => if let Some(g) = &d.drop { walk(Part::Block(&g.body), d.line, 1) },
+        Item::Const(d) => walk(Part::Block(&d.body), d.line, 1),
+        Item::Enum(_) | Item::Effect(_) | Item::Canon(_) | Item::Limit(_) => (),
+    }
+}
+
+fn clauses(cs: &Buf<Clause>) with Visit {
+    for c in cs { walk(Part::Block(&c.body), c.line, 1) }
+}
+
+// What code or a declaration names.
+pub effect Naming {
+    // What follows is written at `line`.
+    fallible fn at(line: u32);
+    // Item `n` at the type arguments `args`, whose own names follow.
+    fallible fn item(n: &String, args: &[Ty]);
+    // One no type arguments are written for: a pattern's variant, a canonical consumer.
+    fallible fn bare(n: &String);
+    // The effect of a capability.
+    fallible fn cap(c: &CapParam);
+    // A type parameter.
+    fallible fn param(n: &String);
+    // A value, which may be an item or a local.
+    fallible fn value(n: &String);
+    // A `const`, as a value or a length.
+    fallible fn constant(n: &String);
+    // A `const` in a fact.
+    fallible fn term(n: &String);
+    // A limit, and an effect that one lists.
+    fallible fn limit(n: &String);
+    fallible fn listed(n: &String);
+}
+
+// Everything `i` names, its declaration first.
+pub fn names_of(i: &Item) with Naming {
+    match i {
+        Item::Effect(d) => {
+            at(d.line);
+            defaults(&d.tparams);
+            ops(&d.ops)
+        },
+        Item::Limit(d) => {
+            at(d.line);
+            limited(&d.expr)
+        },
+        Item::Struct(d) => {
+            at(d.line);
+            defaults(&d.tparams);
+            facts(&d.invariant);
+            params_named(&d.fields);
+            at(d.line);
+            if let Some(f) = &d.on_abort { bare(f) };
+            if let Some(g) = &d.drop { caps_named(&g.caps) }
+        },
+        Item::Enum(d) => {
+            at(d.line);
+            defaults(&d.tparams);
+            variants_named(&d.variants)
+        },
+        Item::Fn(d) => {
+            at(d.line);
+            defaults(&d.tparams);
+            caps_named(&d.caps);
+            params_named(&d.params);
+            at(d.ret_line);
+            named(&d.ret);
+            if let Some(b) = &d.limit { limited(b) };
+            facts(&d.requires);
+            promises(&d.ensures)
+        },
+        Item::Extern(d) => {
+            at(d.line);
+            params_named(&d.params);
+            at(d.line);
+            named(&d.ret)
+        },
+        Item::Handler(d) => {
+            at(d.line);
+            defaults(&d.tparams);
+            caps_named(&d.caps);
+            at(d.line);
+            used(&d.effect, &d.effect_args);
+            params_named(&d.fields);
+            for c in &d.clauses { params_named(&c.params) }
+        },
+        Item::Const(d) => {
+            at(d.line);
+            named(&d.ty)
+        },
+        Item::Canon(d) => {
+            at(d.line);
+            defaults(&d.tparams);
+            used(&d.effect, &d.effect_args);
+            used(&d.handler, &d.targs)
+        },
+    };
+    with Written;
+    bodies(i)
+}
+
+handler Written for Visit with Naming {
+    fallible fn part(p, line, _depth) {
+        at(line);
+        names(p)
+    }
+}
+
+fn defaults(ps: &Buf<TypeParam>) with Naming {
+    for p in ps { if let Some(t) = &p.default { named(t) } }
+}
+
+fn ops(os: &Buf<OpDecl>) with Naming {
+    for o in os {
+        params_named(&o.params);
+        at(o.line);
+        named(&o.ret);
+        promises(&o.ensures)
+    }
+}
+
+fn variants_named(vs: &Buf<VariantDecl>) with Naming {
+    for v in vs {
+        at(v.line);
+        all_named(&v.fields)
+    }
+}
+
+fn facts(rs: &Buf<Require>) with Naming {
+    for r in rs { fact(r) }
+}
+
+fn promises(es: &Buf<Ensure>) with Naming {
+    for e in es { fact(&e.fact) }
+}
+
+fn fact(r: &Require) with Naming {
+    terms(&r.lhs.consts);
+    terms(&r.rhs.consts)
+}
+
+fn terms(cs: &Buf<FactConst>) with Naming {
+    for c in cs { term(&c.name) }
+}
+
+fn limited(b: &BoundExpr) with Naming {
+    for t in &b.terms {
+        match t {
+            BoundTerm::Named(n) => limit(n),
+            BoundTerm::Parts(Some(Only(ns) | Except(ns)), _, _) => all_listed(ns),
+            BoundTerm::Parts(_, _, _) => (),
+        }
+    }
+}
+
+fn all_listed(ns: &Buf<String>) with Naming {
+    for n in ns { listed(n) }
+}
+
+// What `p` names itself, the parts inside it aside.
+fn names(p: Part) with Naming {
+    let e = match p {
+        Part::Block(_) => return,
+        Part::Let(l) => {
+            if let Some(t) = &l.ty { named(&**t) };
+            return
+        },
+        Part::Expr(e) => e,
+    };
+    match e {
+        Expr::Var(n) => value(n),
+        Expr::Const(n) => constant(n),
+        Expr::StructLit(s) => used(&s.name, &s.targs),
+        Expr::New(n) => if !(&n.init is NewInit::Value(_)) { used(&n.name, &n.targs) },
+        Expr::Call(c) => used(&c.callee, &c.targs),
+        Expr::With(w) => used(&w.handler, &w.targs),
+        Expr::WithCanon(w) => used(&w.effect, &w.targs),
+        Expr::Within(w) => limited(&w.bound),
+        Expr::OnAbort(o) => if let Guard::Canonical(n) = &o.guard { bare(n) },
+        Expr::Closure(c) => {
+            caps_named(&c.caps);
+            params_named(&c.params);
+            named(&c.ret);
+            moved(&c.moves)
+        },
+        Expr::Match(_, _, arms) => variants(arms),
+        Expr::FieldLoop(l) => domain(&l.domain),
+        Expr::ReflectLit(l) => domain(&l.domain),
+        Expr::Reflect(ReflectQuery::TypeName(t)) => named(&**t),
+        Expr::Hole(_, Some(t)) => named(&**t),
+        _ => (),
+    }
+}
+
+fn used(n: &String, args: &Buf<Ty>) with Naming {
+    item(n, args);
+    all_named(args)
+}
+
+fn moved(ms: &Buf<Moved>) with Naming {
+    for m in ms {
+        value(&m.name);
+        if let Some(Guard::Canonical(n)) = &m.guard { bare(n) }
+    }
+}
+
+fn variants(arms: &Buf<MatchArm>) with Naming {
+    for a in arms { patterns(&a.pats) }
+}
+
+fn patterns(ps: &Buf<VariantPat>) with Naming {
+    for q in ps { bare(&q.variant) }
+}
+
+fn domain(d: &LoopDomain) with Naming {
+    if let LoopDomain::Variants(t) | LoopDomain::Fields(t) = d { named(&**t) }
+}
+
+fn caps_named(cs: &Buf<CapParam>) with Naming {
+    for c in cs {
+        cap(c);
+        all_named(&c.effect_args)
+    }
+}
+
+fn params_named(ps: &Buf<Param>) with Naming {
+    for p in ps {
+        if p.line != 0 { at(p.line) };
+        named(&p.ty)
+    }
+}
+
+fn all_named(ts: &Buf<Ty>) with Naming {
+    for t in ts { named(t) }
+}
+
+// What type `t` names, at any depth.
+pub fn named(t: &Ty) with Naming {
+    match t {
+        Ty::Param(n) => param(n),
+        Ty::Named(n, _, us) => used(n, us),
+        Ty::Owner(_, _, us) => all_named(us),
+        Ty::Array(n, u) => {
+            length(n);
+            named(&**u)
+        },
+        Ty::Simd(n, _) | Ty::Mask(n, _) => length(n),
+        Ty::Boxed(_, u)
+        | Ty::Borrow(_, u, _)
+        | Ty::RRef(_, u)
+        | Ty::Ptr(_, u)
+        | Ty::Gen(_, u)
+        | Ty::Rc(_, _, u)
+        | Ty::Slice(u)
+        | Ty::Cont(u, _)
+        | Ty::Queue(u, _)
+        | Ty::Slots(u, _)
+        | Ty::Atomic(u)
+        | Ty::Mutex(u) => named(&**u),
+        Ty::Fn(f) | Ty::Dyn(_, _, _, f) => signature(&**f),
+        _ => (),
+    }
+}
+
+fn signature(f: &FnTy) with Naming {
+    caps_named(&f.caps);
+    all_named(&f.params);
+    named(&f.ret);
+    if let Some(b) = &f.limit { limited(b) }
+}
+
+fn length(n: &Len) with Naming {
+    if let Len::Const(c) = n { constant(c) }
+}

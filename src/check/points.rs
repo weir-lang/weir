@@ -505,20 +505,21 @@ impl<'p> Checker<'p> {
             }
         }
         // The owners it unwinds give their storage back through their backings (R-Owner
-        // clause 9), after the guards it crosses: what each depends on must still be owned.
-        for id in ctx.in_scope() {
-            if ctx.locals[id].level > t
-                && self.released_owner(ctx, &state, id)
-                && let Some(dep) = self.lost_dep(
-                    ctx,
-                    &state,
-                    (ctx.locals[id].ty(), true),
-                    state.origins(id),
-                    Some(id),
-                )
-            {
+        // clause 9), after the guards it crosses, the last declared first: what each depends on
+        // must still be owned, by no local gone before it (R-Owner clause 13).
+        let released: Vec<usize> = (ctx.in_scope())
+            .filter(|&id| ctx.locals[id].level > t && self.released_owner(ctx, &state, id))
+            .collect();
+        let mut gone = Vec::with_capacity(released.len());
+        for id in released.into_iter().rev() {
+            let held = (ctx.locals[id].ty(), true);
+            if let Some(dep) = self.lost_dep(ctx, &state, held, state.origins(id), Some(id)) {
                 return Err(Unwound::Release(id, dep));
             }
+            gone.push((id, state.give_up(id)));
+        }
+        for (id, was) in gone {
+            state.take_back(id, was);
         }
         // An `&out` referent is the caller's storage: where the abort leaves the function, it is
         // judged as the caller takes it (`init_out_abort`). Each other local ends, with what it

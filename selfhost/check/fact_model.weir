@@ -1,0 +1,386 @@
+// `check::fact` against a brute-force model: the values of three locals in -3..=3 that some run of a
+// drawn program reaches, all 343 of them tried. And its caps, against a run that satisfies all that
+// was assumed.
+//
+//   weir test --native selfhost/check/fact_model.weir
+use std::buf::{Buf};
+use std::cmp::{max, min};
+use std::rand::{Random, Xoshiro, XoshiroRandom, below, chance, coin};
+use std::test::{assert, assert_eq};
+use check::fact::{Atom, Facts, Range, Term, Value};
+use elab::wide::{Wide};
+
+const SMALL: Range = Range { lo: Wide::of(true, 3), hi: Wide::of(false, 3) };
+
+const POINTS: usize = 343;
+
+// The values of the three locals at the `i`th point of the box.
+fn point(i: usize) -> [Int; 3] with Panic {
+    let digit = |n: usize| Int::try_from(n % 7).expect("a digit") - 3;
+    [digit(i / 49), digit(i / 7), digit(i)]
+}
+
+fn number(p: [Int; 3]) -> usize with Panic {
+    let n = 0;
+    for x in p { n = n * 7 + x + 3 };
+    usize::try_from(n).expect("a point of the box")
+}
+
+// Which points some run leaves.
+struct Reached([Bool; POINTS]): forget copy;
+
+impl Reached {
+    // Adds the points of `o`; whether one is new.
+    fn add(&mut self, o: &Reached) -> Bool {
+        let grew = false;
+        for i in 0..POINTS {
+            if o.0[i] && !self.0[i] {
+                self.0[i] = true;
+                grew = true
+            }
+        };
+        grew
+    }
+}
+
+enum Step {
+    Assume(Atom),
+    Assign(u32, Option<Value>),
+    Forget(u32),
+    Branch(Buf<Step>, Buf<Step>),
+    // A loop that runs its body any number of times.
+    Loop(Buf<Step>),
+}
+
+fn wide(n: Int) -> Wide {
+    Wide::of(n < 0, n.unsigned_abs())
+}
+
+fn narrow(w: Wide) -> Int with Panic {
+    let (negative, n) = w.parts();
+    let n = Int::try_from(n).expect("a small number");
+    if negative { -n } else { n }
+}
+
+fn between(lo: Int, hi: Int) -> Int with Random, Panic {
+    let n = u64::try_from(hi - lo + 1).expect("a range");
+    if n == 0 { return lo };
+    lo + below(n).wrap::<Int>()
+}
+
+fn local() -> u32 with Random {
+    below(3).wrap::<u32>()
+}
+
+fn draw_value() -> Value with Random, Panic {
+    if coin() {
+        Value::Of(Term::Local(local()), wide(between(-2, 2)))
+    } else {
+        Value::Const(wide(between(-3, 3)))
+    }
+}
+
+// With `ne`, an inequality too.
+fn draw_atom(ne: Bool) -> Atom with Random, Panic {
+    let (a, b) = (draw_value(), draw_value());
+    match if ne { below(4) } else { below(3) } {
+        0 => Atom::Le(a, b),
+        1 => Atom::Lt(a, b),
+        2 => Atom::Eq(a, b),
+        _ => Atom::Ne(a, b),
+    }
+}
+
+fn draw_steps(most: u64, nested: Bool) -> Buf<Step> with Random, Alloc, Panic {
+    let out: Buf<Step> = Buf::new();
+    for _ in 0..between(1, most.wrap::<Int>()) {
+        out.push(match below(7) {
+            0 => Step::Assign(local(), Some(draw_value())),
+            1 => Step::Assign(local(), None),
+            2 => Step::Forget(local()),
+            3 if nested => Step::Branch(draw_steps(2, false), draw_steps(2, false)),
+            4 if nested => Step::Loop(draw_steps(3, false)),
+            _ => Step::Assume(draw_atom(true)),
+        })
+    };
+    out
+}
+
+fn value_at(v: Value, p: [Int; 3]) -> Int with Panic {
+    match v {
+        Value::Const(c) => narrow(c),
+        Value::Of(Term::Local(i), c) => p[usize::from(i)] + narrow(c),
+        Value::Of(_, _) => Panic.panic("the model's terms are locals"),
+    }
+}
+
+fn holds(a: Atom, p: [Int; 3]) -> Bool with Panic {
+    let (x, y) = a.sides();
+    let (x, y) = (value_at(x, p), value_at(y, p));
+    match a {
+        Atom::Le(_, _) => x <= y,
+        Atom::Lt(_, _) => x < y,
+        Atom::Eq(_, _) => x == y,
+        Atom::Ne(_, _) => x != y,
+    }
+}
+
+// The points after local `x` is made `v`, or any value where there is none; one outside the box is
+// no run's.
+fn assigned(m: &Reached, x: u32, v: Option<Value>) -> Reached with Panic {
+    let out = Reached([false; POINTS]);
+    for i in 0..POINTS {
+        if !m.0[i] { continue };
+        let p = point(i);
+        let (lo, hi) = if let Some(v) = v { (value_at(v, p), value_at(v, p)) } else { (-3, 3) };
+        for n in max(lo, -3)..=min(hi, 3) {
+            p[usize::from(x)] = n;
+            out.0[number(p)] = true
+        }
+    };
+    out
+}
+
+fn run_model(steps: &[Step], m: Reached) -> Reached with Panic {
+    let m = m;
+    for s in steps {
+        match s {
+            Step::Assume(a) => for i in 0..POINTS {
+                if m.0[i] && !holds(*a, point(i)) { m.0[i] = false }
+            },
+            Step::Assign(x, v) => m = assigned(&m, *x, *v),
+            Step::Forget(x) => m = assigned(&m, *x, None),
+            Step::Branch(a, b) => {
+                let other = run_model(b, m);
+                m = run_model(a, m);
+                m.add(&other);
+            },
+            Step::Loop(body) => while m.add(&run_model(body, m)) {},
+        }
+    };
+    m
+}
+
+fn run_facts(steps: &[Step], f: Facts) -> Facts with Alloc, Panic {
+    let f = f;
+    for s in steps {
+        match s {
+            Step::Assume(a) => f.assume(*a),
+            Step::Assign(x, v) => f.assign(Term::Local(*x), *v, SMALL),
+            Step::Forget(x) => f.forget(Term::Local(*x)),
+            Step::Branch(a, b) => {
+                let (yes, no) = (run_facts(a, f.clone()), run_facts(b, f.clone()));
+                f = Facts::join(&yes, &no)
+            },
+            Step::Loop(body) => {
+                let passes = 0;
+                loop {
+                    let head = Facts::widen(&f, &run_facts(body, f.clone()));
+                    if head == f { break };
+                    f = head;
+                    passes += 1;
+                    assert(passes < 16, "a loop's head reaches its fixpoint")
+                }
+            },
+        }
+    };
+    f
+}
+
+// The values bounds are asked between.
+const ENDS: [Value; 4] = [
+    Value::Const(Wide::of(false, 0)),
+    Value::of(Term::Local(0)),
+    Value::of(Term::Local(1)),
+    Value::of(Term::Local(2)),
+];
+
+// The facts and the points `steps` leaves, from three locals of the box.
+fn run(steps: &[Step]) -> (Facts, Buf<[Int; 3]>) with Alloc, Panic {
+    let f = Facts::new();
+    for i in 0u32..3 { f.range(Term::Local(i), SMALL) };
+    let m = run_model(steps, Reached([true; POINTS]));
+    let left: Buf<[Int; 3]> = Buf::new();
+    for i in 0..POINTS { if m.0[i] { left.push(point(i)) } };
+    (run_facts(steps, f), left)
+}
+
+// The most `a − b` is on a run.
+fn most(left: &[[Int; 3]], a: Value, b: Value) -> Int with Panic {
+    let out = Int::MIN;
+    for &p in left { out = max(out, value_at(a, p) - value_at(b, p)) };
+    out
+}
+
+#[test]
+fn what_facts_entail_holds_of_every_run() with Alloc, Panic {
+    with XoshiroRandom(Xoshiro::seed(1));
+    for _ in 0..400 {
+        let steps = draw_steps(6, true);
+        let (f, left) = run(&steps);
+        if left.is_empty() { continue };
+        assert(f.is_reached(), "a path some run reaches is reached");
+        for a in ENDS {
+            for b in ENDS {
+                if let Some(c) = f.most(a, b) {
+                    assert(most(&left, a, b) <= narrow(c), "a bound holds")
+                };
+                for k in -4..=4 {
+                    if a != b && f.entails(Atom::Ne(a, b.plus(wide(k)))) {
+                        for &p in &left {
+                            assert(value_at(a, p) != value_at(b, p) + k, "a disequality holds")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Of bounds alone, the closure is exact.
+#[test]
+fn facts_entail_every_bound_the_runs_force() with Alloc, Panic {
+    with XoshiroRandom(Xoshiro::seed(2));
+    for _ in 0..400 {
+        let steps: Buf<Step> = Buf::new();
+        for _ in 0..between(1, 6) { steps.push(Step::Assume(draw_atom(false))) };
+        let (f, left) = run(&steps);
+        assert_eq(f.is_reached(), !left.is_empty());
+        if left.is_empty() { continue };
+        for a in ENDS {
+            for b in ENDS { assert_eq(f.most(a, b).map(|c| narrow(c)), Some(most(&left, a, b))) }
+        }
+    }
+}
+
+fn at(t: u32, c: Int) -> Value {
+    Value::Of(Term::Local(t), wide(c))
+}
+
+fn known(n: u32, range: Int) -> Facts with Alloc, Panic {
+    let f = Facts::new();
+    for t in 0..n { f.range(Term::Local(t), Range { lo: wide(0 - range), hi: wide(range) }) };
+    f
+}
+
+// `i ≤ n` and `i ≠ n` give `i < n`, whichever came first, and what follows from it.
+#[test]
+fn a_disequality_tightens_the_bound_it_sits_on() with Alloc, Panic {
+    let atoms = [
+        Atom::Le(at(0, 0), at(1, 0)),
+        Atom::Ne(at(1, 0), at(0, 0)),
+        Atom::Le(at(1, 0), at(2, 2)),
+        Atom::Le(at(0, 0), Value::Const(wide(5))),
+        Atom::Ne(at(0, 0), Value::Const(wide(5))),
+        Atom::Ne(Value::Const(wide(4)), at(0, 0)),
+    ];
+    let first: Option<Facts> = None;
+    for order in [[0, 1, 2, 3, 4, 5], [5, 4, 3, 2, 1, 0], [1, 2, 0, 4, 5, 3], [4, 5, 1, 3, 2, 0]] {
+        let f = known(3, 100);
+        for k in order { f.assume(atoms[k]) };
+        assert(f.entails(Atom::Lt(at(0, 0), at(2, 2))), "through `n`");
+        assert(!f.entails(Atom::Lt(at(0, 0), at(2, 1))), "and no further");
+        assert_eq(f.most(at(0, 0), Value::Const(wide(0))), Some(wide(3)));
+        if let Some(g) = &first {
+            assert(f == *g, "the order does not matter")
+        } else {
+            first = Some(f)
+        }
+    }
+}
+
+// A term keeps 64 bounds with others, and at the 65th those against `0` alone (clause 5).
+#[test]
+fn a_term_past_the_cap_keeps_its_bounds_against_zero() with Alloc, Panic {
+    let f = known(66, 100);
+    for t in 1u32..=64 { f.assume(Atom::Le(at(0, 0), at(t, 0))) };
+    assert_eq(f.most(at(0, 0), at(1, 0)), Some(wide(0)));
+    f.assume(Atom::Le(at(0, 0), at(65, 0)));
+    for t in 1u32..=65 { assert_eq(f.most(at(0, 0), at(t, 0)), Some(wide(200))) };
+    assert_eq(f.most(at(0, 0), Value::Const(wide(0))), Some(wide(100)))
+}
+
+// Of disequalities with constants a term keeps the 16 nearest `0` (clause 5).
+#[test]
+fn the_farthest_disequality_goes_first() with Alloc, Panic {
+    let f = known(1, 100);
+    let not = |k: Int| Atom::Ne(at(0, 0), Value::Const(wide(k)));
+    for k in -8..=8 { f.assume(not(k)) };
+    for k in -8..8 { assert(f.entails(not(k)), "one of the nearest") };
+    assert(!f.entails(not(8)), "of two as far, the positive one goes")
+}
+
+// A term forgotten hands what it differs from to one it equals (clause 7), and a copy differs from
+// what its source does (clause 6).
+#[test]
+fn a_disequality_outlives_the_term_it_was_learned_of() with Alloc, Panic {
+    let f = known(4, 100);
+    f.assume(Atom::Ne(at(0, 0), at(1, 0)));
+    f.assign(Term::Local(2), Some(at(0, 2)), Range { lo: wide(-100), hi: wide(100) });
+    f.forget(Term::Local(0));
+    assert(f.entails(Atom::Ne(at(2, 0), at(1, 2))), "the copy differs");
+    f.assume(Atom::Eq(at(3, 0), at(1, 1)));
+    f.forget(Term::Local(1));
+    assert(f.entails(Atom::Ne(at(2, 0), at(3, 1))), "and from what the other equals")
+}
+
+// No fact names an unstable term, on its path or on one it joins (clause 10).
+#[test]
+fn an_unstable_term_has_no_facts() with Alloc, Panic {
+    let (f, g) = (known(2, 100), known(2, 100));
+    let t = Term::Local(0);
+    f.unsettle(t);
+    f.assume(Atom::Le(at(0, 0), at(1, 0)));
+    f.assign(t, Some(at(1, 0)), SMALL);
+    assert_eq(f.most(at(0, 0), Value::Const(wide(0))), None);
+    let j = Facts::join(&g, &f);
+    assert(j.is_unstable(t), "the join's too");
+    assert_eq(j.most(at(0, 0), Value::Const(wide(0))), None);
+    j.retain(|u| u != t);
+    assert(!j.is_unstable(t), "until its scope ends")
+}
+
+// Facts relating far more terms than the caps allow stay true of a run that satisfies all assumed.
+#[test]
+fn capped_facts_stay_true() with Alloc, Panic {
+    with XoshiroRandom(Xoshiro::seed(3));
+    let n: u32 = 100;
+    let vals: Buf<Int> = Buf::new();
+    for _ in 0..n { vals.push(between(-20, 20)) };
+    let f = known(n, 1000);
+    for _ in 0..3 {
+        learn(&mut f, &vals, 200);
+        let (a, b) = (f.clone(), f.clone());
+        learn(&mut a, &vals, 100);
+        learn(&mut b, &vals, 100);
+        f = Facts::join(&a, &b);
+        assert(f.is_reached(), "true facts do not contradict");
+        for i in 0..n {
+            for j in 0..n {
+                let Some(c) = f.most(at(i, 0), at(j, 0)) else { continue };
+                assert(value(&vals, i) - value(&vals, j) <= narrow(c), "a bound holds")
+            }
+        }
+    }
+}
+
+fn value(vals: &Buf<Int>, t: u32) -> Int with Panic {
+    vals[usize::from(t)]
+}
+
+// Assumes `n` atoms true of `vals`.
+fn learn(f: &mut Facts, vals: &Buf<Int>, n: usize) with Random, Alloc, Panic {
+    let len = u64::from(vals.len());
+    for _ in 0..n {
+        if len == 0 { return };
+        let (i, j) = (below(len).wrap::<u32>(), below(len).wrap::<u32>());
+        let d = value(vals, i) - value(vals, j);
+        f.assume(
+            if chance(0.25) {
+                Atom::Eq(at(i, 0), at(j, d))
+            } else {
+                Atom::Le(at(i, 0), at(j, d + between(0, 2)))
+            },
+        )
+    }
+}

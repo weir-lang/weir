@@ -423,8 +423,10 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
 
     /// A closure literal's function over an environment of this scope's places, holding the
     /// values `moves` lists; returns it, the environment's address and local. A `par` branch's
-    /// (`par_branch`) may wait in `slot_next`. With guards in `moves`, the literal's start
-    /// guards are a function over the same environment (`LowerCtx::task_starts`).
+    /// (`par_branch`) may wait in `slot_next`. With guards in `moves`, or a value whose drop
+    /// releases an arena, what a task cancelled before it starts runs, the guards and then the
+    /// release of what they left, is a function over the same environment
+    /// (`LowerCtx::task_starts`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn lower_closure_fn(
         &mut self,
@@ -457,7 +459,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             expr: None,
         });
         self.cx.closure_sources.insert(fn_sym.clone(), t);
-        if moves.iter().any(|m| m.guard.is_some()) {
+        if moves.iter().any(|m| m.guard.is_some()) || !site.owned.is_empty() {
             let start = self.cx.fresh_sym("clos_start");
             let shape = ClosureShape {
                 clos_caps: &[],
@@ -525,6 +527,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         let vis = self.visible_to(body, moves);
         let mut env_ops = self.visible_operands(&vis, true)?;
         let mut by_value = vec![false; vis.vars.len()];
+        let mut left = Vec::new();
         let mut var_tys = vec![MirTy::Ptr; vis.vars.len()];
         for (i, (n, vb)) in vis.vars.iter().enumerate() {
             let moved = moves.iter().any(|m| m.name == *n);
@@ -542,8 +545,22 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             let copied = vb.region_id.is_none() && self.cx.idx.is_copy_with(&ty, TParams::NONE);
             if moved || copied {
                 var_tys[i] = self.cx.mir_ty(&ty, span)?;
-                env_ops[i] = Operand::Place(self.var_place(vb)?);
+                let place = self.var_place(vb)?;
+                // A move leaves the local as any other does: its scope's end releases nothing.
+                if moved && self.cx.has_arena_owner(&ty) {
+                    left.push(place.clone());
+                }
+                env_ops[i] = Operand::Place(place);
                 by_value[i] = true;
+            }
+        }
+        let mut owned = Vec::new();
+        for m in moves {
+            let of = |(n, _): &(String, VarBinding)| *n == m.name;
+            if let Some(i) = vis.vars.iter().position(of)
+                && self.cx.drops_arena(&self.subst_ty(&vis.vars[i].1.ty))
+            {
+                owned.push(i);
             }
         }
         let mut env_fields: Vec<MirTy> = var_tys;
@@ -568,6 +585,10 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         };
         let env_mty = MirTy::Struct(env_sname);
         let env_local = self.temp_local(env_mty, Rvalue::Aggregate(env_ops));
+        for place in left {
+            let mty = place.ty;
+            self.assign(place, Rvalue::ZeroInit(mty));
+        }
         let env_ptr = self.addr_of_place(Place::local(env_local, env_mty));
         let first_pool = vis.vars.len() + vis.caps.len() + vis.frees.len();
         for (i, (r, _)) in vis.pools.iter().enumerate() {
@@ -579,6 +600,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             env_sname,
             vis,
             by_value,
+            owned,
             clause_self: (self.clause_self.as_ref())
                 .map(|(_, sname, hdecl, ans)| (*sname, *hdecl, *ans)),
             drive_site: self.drive_site.clone(),
@@ -590,6 +612,30 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             checker_regions: self.checker_regions.clone(),
         };
         Ok((site, env_ptr, env_local))
+    }
+
+    /// Literal `c`, a perform's `held` argument, waits for the arguments after it as any operand
+    /// does (`hold_operand`): an exit or unwind out of one of them drops what its `move(…)` list
+    /// moved in, the last listed first.
+    pub(super) fn hold_captures(&mut self, c: &ClosureInfo) {
+        let (Some(env), Some(&t)) = (c.env_local, self.cx.closure_sources.get(&c.func)) else {
+            return;
+        };
+        let site = &self.cx.closure_templates[t].site;
+        let MirTy::Struct(sname) = self.locals[env.0 as usize] else {
+            return;
+        };
+        let tys = self.cx.layouts[sname].fields();
+        let held: Vec<(Place, Ty)> = (site.owned.iter().rev())
+            .map(|&i| {
+                let at = Place::local(env, MirTy::Struct(sname));
+                (
+                    at.project(PlaceElem::Field(i, tys[i])),
+                    self.subst_ty(&site.vis.vars[i].1.ty),
+                )
+            })
+            .collect();
+        self.hold_places(held);
     }
 
     /// What a closure or `with` body made here reaches: the innermost binding of each visible

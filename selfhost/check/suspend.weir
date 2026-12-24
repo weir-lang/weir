@@ -1,0 +1,325 @@
+// The built-ins of suspended code: queues, a handler's `Slots` table, tasks, and the device ops that
+// park in one or run where they are written (docs/core.md R-ContCapture, R-Device, R-Sys, R-Held).
+use ast::{Call, Dispatch, Expr, Kind, Mutability};
+use builtin::{Op, Slot, Sys, Tasks};
+use check::builtin::{backing, operand_as, option, plain, supplied, term, typed};
+use check::cx::{Bound, Code, Cx, Self_};
+use check::expr::{bare, expect_at, line_of};
+use check::held;
+use check::place::{consumed, operand, place, queue};
+use check::report::{Quiet, Report, Rule};
+use check::sig::{Sig, Term, sig};
+use check::types::{ERROR, NO_TYS, Ty, TyId, UNIT};
+use refuse::{Refuse};
+use table::{rows};
+
+pub fn tasks(cx: &mut Cx, t: Tasks, s: Sig, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+    match t {
+        Queue | Migrate => plain(cx, s, c, None),
+        Slots => {
+            backing(cx, &c.caps);
+            plain(cx, s, c, None)
+        },
+        Push => push(cx, c),
+        Pop => {
+            let q = queue(cx, &c.args[0]);
+            queued(cx, q) ?? ERROR
+        },
+        DropEmpty => {
+            let q = &c.args[0];
+            if !(bare(q) is Expr::Var(_)) && !is_own_field(q) {
+                wrong(Rule::Type, line_of(cx, q));
+                return UNIT
+            };
+            let t = place(cx, q);
+            if !(cx.ty(t) is Ty::Queue(_, _) | Ty::NewQueue | Ty::Error) {
+                wrong(Rule::Type, cx.at)
+            };
+            consumed(cx, q);
+            UNIT
+        },
+        Task => task(cx, None, &c.args[0]),
+        TaskIn => {
+            let group = term(cx, Term::Lent(Ty::Group), ERROR) ?? ERROR;
+            operand_as(cx, &c.args[0], group);
+            task(cx, Some(&c.args[0]), &c.args[1])
+        },
+    }
+}
+
+// The continuation a queue of type `q` holds: reported where `q` is none.
+fn queued(cx: &mut Cx, q: TyId) -> Option<TyId> with Alloc, Panic, Report {
+    let of = match cx.ty(q) {
+        Ty::Borrow(ast::Mutability::Mut, u) => cx.ty(u),
+        of => of,
+    };
+    match of {
+        Ty::Queue(t, k) => Some(cx.types.of(Ty::Cont(t, k))),
+        Ty::NewQueue | Ty::Error => None,
+        _ => {
+            cx.wrong(Rule::Type);
+            None
+        },
+    }
+}
+
+fn push(cx: &mut Cx, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+    let q = queue(cx, &c.args[0]);
+    let held = queued(cx, q);
+    if let Expr::Var(n) = bare(&c.args[0]) {
+        let n = cx.names.of(n.as_bytes());
+        if let Some(Bound::Local(l)) = cx.lookup(n) { cx.locals[usize::from(l.0)].fed = true }
+    };
+    let k = &c.args[1];
+    let got = operand(cx, k, None);
+    // The queue is written once its operand is made.
+    place(cx, &c.args[0]);
+    match held {
+        Some(t) => expect_at(cx, line_of(cx, k), t, got),
+        None => if !(cx.ty(got) is Ty::Cont(_, _) | Ty::Error | Ty::Never) {
+            wrong(Rule::Type, line_of(cx, k))
+        },
+    };
+    UNIT
+}
+
+// Whether `e` is `self.f`.
+fn is_own_field(e: &Expr) -> Bool {
+    let Expr::Field(b, _) = bare(e) else { return false };
+    let Expr::Var(n) = bare(b) else { return false };
+    n.eq_str("self")
+}
+
+// Whether `e` is `self.f` of the handler whose clause or `finally` the code is in, outside closures.
+fn is_state(cx: &Cx, e: &Expr) -> Bool {
+    is_own_field(e) && cx.here.self_ is Self_::State(_, _) && cx.here.depth == 0
+}
+
+// Whether `k` is the `finally`'s, which runs the handler's tasks: a clause runs inside one.
+fn ends_tasks(k: Slot) -> Bool {
+    match k {
+        Next | Take | Done | Parked | TakeParked | Drop | Reap | Inflight | Enabled => true,
+        ReapAt | FailAt | ShortAt | BytesAt | LabelAt | JoinedParked | TakeJoinedParked => true,
+        _ => false,
+    }
+}
+
+// Whether the code is in a clause or the `finally` of a `cross` handler with one table, which its
+// tasks are of.
+fn one_table(cx: &Cx) -> Bool with Panic {
+    let Self_::State(h, _) = cx.here.self_ else { return false };
+    let h = cx.prog.handler(h);
+    let tables = 0;
+    for f in rows(&cx.prog.params, h.fields) { if cx.ty(f.ty) is Ty::Slots(_, _) { tables += 1 } };
+    h.dispatch is Dispatch::Cross && tables == 1
+}
+
+// Whether `e` is the clause's own continuation, its `cont k` binder and no copy of it.
+fn is_own_cont(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic {
+    let Some(clause) = cx.here.clause else { return false };
+    let Expr::Var(n) = bare(e) else { return false };
+    let n = cx.names.of(n.as_bytes());
+    if let Some(Bound::Local(l)) = cx.lookup(n) { clause.cont == Some(l) } else { false }
+}
+
+// A built-in on a handler's table.
+pub fn slot(cx: &mut Cx, k: Slot, s: Sig, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+    if k is Submit { return submit(cx, s, c) };
+    if !is_state(cx, &c.args[0]) {
+        wrong(Rule::ContCapture, line_of(cx, &c.args[0]));
+        return ERROR
+    };
+    if ends_tasks(k) && !ends(cx) {
+        cx.wrong(Rule::Par);
+    };
+    let grouped = k is Group | GroupJoin | GroupClose | GroupCancel | GroupCancelled;
+    if grouped && !one_table(cx) {
+        cx.wrong(Rule::Device);
+    };
+    if k is GroupJoin && !is_own_cont(cx, &c.args[2]) {
+        wrong(Rule::Device, line_of(cx, &c.args[2]))
+    };
+    if !supplied(cx, s.caps, c) { return ERROR };
+    let ends = if k is GroupClose { held::ended(cx, &c.args[1]) } else { None };
+    if let Some(l) = ends {
+        held::recode(cx, l, Code::None);
+    };
+    let t = typed(cx, s, c, None);
+    if k is Drop {
+        consumed(cx, &c.args[0])
+    } else {
+        place(cx, &c.args[0]);
+    };
+    if let Some(l) = ends {
+        held::recode(cx, l, Code::Ends);
+    };
+    if k is GroupJoin {
+        // The clause's own continuation, which a table of `once` ones takes where it is `linear`.
+        let Some(want) = term(cx, Term::Parked, t.t) else { return UNIT };
+        if let (Ty::Cont(u, Once), Some(clause)) = (cx.ty(want), cx.here.clause) {
+            if clause.kind is Linear { want = cx.types.of(Ty::Cont(u, Kind::Linear)) }
+        };
+        let got = cx.types.tys(t.got)[2];
+        expect_at(cx, line_of(cx, &c.args[2]), want, got)
+    };
+    t.ret
+}
+
+// Whether the code is in a `finally`.
+fn ends(cx: &Cx) -> Bool {
+    if let Some(clause) = cx.here.clause { clause.ends } else { false }
+}
+
+// `slot_submit[rx](self.s, w, k, op_*(…))`, in a suspending clause of a `cross` handler.
+fn submit(cx: &mut Cx, s: Sig, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+    let Self_::State(h, _) = cx.here.self_ else { return cx.wrong(Rule::Device) };
+    let Some(clause) = cx.here.clause else { return cx.wrong(Rule::Device) };
+    let suspends = clause.kind is Linear | Once;
+    let crosses = cx.prog.handler(h).dispatch is Dispatch::Cross;
+    if !suspends || !crosses || cx.here.depth != 0 { return cx.wrong(Rule::Device) };
+    if !supplied(cx, s.caps, c) { return ERROR };
+    let table = &c.args[0];
+    if !is_own_field(table) || !one_table(cx) { wrong(Rule::Device, line_of(cx, table)) };
+    let t = place(cx, table);
+    let parks = match cx.ty(t) {
+        Ty::Slots(u, k) => {
+            // A `once` continuation fits no `linear` table (clause 2).
+            if u == UNIT && clause.kind is Once && k is Linear {
+                cx.wrong(Rule::Device);
+            };
+            u == UNIT
+        },
+        Ty::Error => true,
+        _ => false,
+    };
+    if !parks { wrong(Rule::Type, line_of(cx, table)) };
+    let waker = cx.types.of(Ty::Waker);
+    operand_as(cx, &c.args[1], waker);
+    let k = &c.args[2];
+    if !is_own_cont(cx, k) {
+        wrong(Rule::Device, line_of(cx, k));
+        return ERROR
+    };
+    // What the op answers resumes the continuation.
+    let k = operand(cx, k, None);
+    let Ty::Cont(resumed, _) = cx.ty(k) else { return ERROR };
+    let e = &c.args[3];
+    let Some((o, args)) = device(cx, e) else {
+        wrong(Rule::Device, line_of(cx, e));
+        return ERROR
+    };
+    // One that completes where it is made is never in flight (clause 9).
+    if o is Op::Device(Now | Realtime | Getrandom) { wrong(Rule::Device, line_of(cx, e)) };
+    for (a, p) in args.args.iter().zip(sig(o).params.iter()) {
+        // A field outlives the op where it is a shared borrow, which the op only reads (clause 3).
+        if !is_own_field(a) || !(*p is Lent(_) | Bytes(_)) { continue };
+        let t = {
+            with Quiet;
+            place(cx, a)
+        };
+        let shared = !(*p is Bytes(Mutability::Mut))
+            && cx.ty(t) is Ty::Borrow(Mutability::Shared, _);
+        if !shared && t != ERROR { wrong(Rule::Device, line_of(cx, a)) }
+    };
+    let answer = term(cx, sig(o).ret, ERROR) ?? ERROR;
+    expect_at(cx, line_of(cx, e), resumed, answer);
+    if run(cx, e, o, args) { UNIT } else { ERROR }
+}
+
+// The device op an operand writes (R-Device clause 9), which names no capability and no type.
+fn device(cx: &mut Cx, e: &Expr) -> Option<(Op, &{e} Call)> with Alloc, Panic, Report {
+    let Expr::Call(c) = bare(e) else { return None };
+    let n = cx.names.of(c.callee.as_bytes());
+    let o = cx.names.op(n)?;
+    if !(o is Op::Device(_) | Op::Sys(Sys::ParkTimeout)) { return None };
+    if !c.targs.is_empty() || !c.caps.is_empty() { wrong(Rule::Arity, line_of(cx, e)) };
+    Some((o, &**c))
+}
+
+// Judges the operands of device op `o`, written at `e`; whether it has as many as it takes.
+fn run(cx: &mut Cx, e: &Expr, o: Op, c: &Call) -> Bool with Alloc, Panic, Report, Refuse {
+    let s = sig(o);
+    if c.args.len() != s.params.len() {
+        // A path names a file only beneath a directory.
+        let short = c.args.len() < s.params.len() && takes_path(o);
+        wrong(if short { Rule::Path } else { Rule::Arity }, line_of(cx, e));
+        return false
+    };
+    let at = replace(&mut cx.at, line_of(cx, e));
+    typed(cx, s, c, None);
+    cx.at = at;
+    true
+}
+
+fn takes_path(o: Op) -> Bool {
+    let Op::Device(d) = o else { return false };
+    d is Openat | Mkdirat | Removeat | Renameat | Statat | Readlinkat | Symlinkat
+}
+
+// `sys_run[s](op)`, `sys_try[s](op)`, `sys_run_in[s](self.t, op)`; the others are plain.
+pub fn sys(cx: &mut Cx, k: Sys, s: Sig, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+    let e = match k {
+        // It is written as `slot_submit`'s operand.
+        ParkTimeout => return cx.wrong(Rule::Device),
+        MapBytes => return plain(cx, s, c, None),
+        Run | Try => &c.args[0],
+        RunIn => &c.args[1],
+    };
+    if !supplied(cx, s.caps, c) { return if k is Run { ERROR } else { option(cx, ERROR) } };
+    if k is RunIn {
+        let table = &c.args[0];
+        if is_state(cx, table) {
+            let t = place(cx, table);
+            if !(cx.ty(t) is Ty::Slots(_, _) | Ty::Error) { wrong(Rule::Type, line_of(cx, table)) }
+        } else {
+            wrong(Rule::Sys, line_of(cx, table))
+        }
+    };
+    let Some((o, args)) = device(cx, e) else {
+        wrong(Rule::Sys, line_of(cx, e));
+        return ERROR
+    };
+    if !runs(k, o) { wrong(Rule::Sys, line_of(cx, e)) };
+    run(cx, e, o, args);
+    if k is RunIn {
+        place(cx, &c.args[0]);
+    };
+    let t = term(cx, sig(o).ret, ERROR) ?? ERROR;
+    if k is Run { t } else { option(cx, t) }
+}
+
+// Whether `k` takes the device op `o` (R-Device clause 9).
+fn runs(k: Sys, o: Op) -> Bool {
+    match k {
+        // One a kernel may answer with "would block".
+        Try => o is Op::Device(Recv | Send | Accept),
+        // One whose wait a cancel request can end.
+        RunIn => o is Op::Device(Recv | Send | Accept | Connect | Poll | Timeout),
+        // Only a wake of a key cuts it short, and it holds none.
+        _ => !(o is Op::Sys(Sys::ParkTimeout)),
+    }
+}
+
+// `task(f)`: what `f` answers is the `with`'s value.
+fn task(cx: &mut Cx, group: Option<&Expr>, f: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
+    let made = cx.types.of(Ty::Cont(UNIT, Kind::Once));
+    let Some(l) = held::task(cx, group, f) else {
+        operand(cx, f, None);
+        return made
+    };
+    // Its frame is the one table's (R-FrameAlloc).
+    if !one_table(cx) {
+        cx.wrong(Rule::FrameAlloc);
+    };
+    let t = cx.local_of(l).ty;
+    if let Some(clause) = cx.here.clause {
+        match cx.ty(t) {
+            Ty::Error => (),
+            Ty::Fn(g) if cx.types.fn_of(g).params == NO_TYS => {
+                expect_at(cx, line_of(cx, f), clause.with_ty, cx.types.fn_of(g).ret)
+            },
+            _ => wrong(Rule::Type, line_of(cx, f)),
+        }
+    };
+    made
+}

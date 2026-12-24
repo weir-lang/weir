@@ -12,6 +12,41 @@ fn said(case: &str) -> String {
     format!("{out}{err}")
 }
 
+/// A log written by a task of `Evented`: `ToStderr` crosses its threads, `Filter` does not, and
+/// no help edits std, whose text is not the program's (decision 16115).
+#[test]
+fn no_help_edits_std() {
+    let src = |inner: &str| {
+        format!(
+            "use std::log::{{Filter, Level, Log, ToStderr, info}};\nuse std::net::{{Addr, Evented, Listener, Net}};\n\nfn work() with Net, Log {{\n    info(\"a\");\n    if Listener::bind(Addr::loopback(80), 1) is Ok(_) {{ info(\"b\") }}\n}}\n\nfn main() with Reactor, Stderr, Alloc, Sys, Threads {{\n    with ToStderr(Level::Info);\n    {inner}with Evented(slots(), 1, atomic(false)) {{ work() }}\n}}\n"
+        )
+    };
+    let check = |inner: &str| {
+        let (code, out, err) = run("main.weir", &src(inner), &["check", "--format", "short"]);
+        (code, format!("{out}{err}"))
+    };
+    let (code, said) = check("");
+    assert!(code == 0 && !said.contains("error["), "{said}");
+    let (code, said) = check("with Filter(Level::Info, \"\");\n    ");
+    assert!(code == 1 && said.contains("error[R-Bound]"), "{said}");
+    assert!(
+        said.contains("write `Net local`") && !said.contains("<std>/log.weir"),
+        "{said}"
+    );
+}
+
+/// `use m::{self}` is Rust's import of the module itself.
+#[test]
+fn a_module_is_imported_by_its_path() {
+    let src = "use std::args::{self};\n\nfn main() {}\n";
+    let (code, out, err) = run("main.weir", src, &["check", "--format", "short"]);
+    let said = format!("{out}{err}");
+    assert!(
+        code == 1 && said.contains("write `use std::args;`"),
+        "{said}"
+    );
+}
+
 #[test]
 fn an_error_names_the_form_to_write() {
     for (case, wants) in [

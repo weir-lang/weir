@@ -10,7 +10,7 @@
 use std::buf::{Buf};
 use std::cmp::{Eq};
 use std::test::{assert, assert_eq};
-use native::mir::{Mir, Bin, Fun, Inst, Rep, Reg, Val, Label, Run, ends, each_def, each_use};
+use native::mir::{Mir, Bin, Fun, Inst, Rep, Reg, Val, Label, Run, bytes, ends, each_def, each_use};
 
 pub effect Fault {
     // `what` is wrong at instruction `at` of function `f`, lowered from the item `name`.
@@ -139,7 +139,12 @@ fn misread(m: &Mir, f: Fun, seen: &Seen, v: Val, r: Rep) -> Option<Str> {
         },
         Val::Null | Val::Runtime(_) => Rep::Ptr,
     };
-    if have == r { None } else { Some("an operand of another representation than its use reads") }
+    if have == r { return None };
+    // In a register a truth has no width: only a load and a store of them do.
+    match (have, r) {
+        (Truths(n, _), Truths(k, _)) if n == k => None,
+        _ => Some("an operand of another representation than its use reads"),
+    }
 }
 
 // What `i`'s operands alone do not say.
@@ -161,6 +166,14 @@ fn shape(m: &Mir, f: Fun, i: Inst, at: usize) with Panic, Here {
             let s = g.sig();
             if s.params.len() != args.len { fault(at, "a call with another count of arguments") };
             if v.is_some() && s.ret.is_none() { fault(at, "a result of a call that has none") }
+        },
+        Inst::Foreign(v, f, args) => {
+            if m.imports.len() <= usize::from(f.0) { return fault(at, "a call of no function") };
+            let c = m.imports[usize::from(f.0)];
+            if m.texts[usize::from(c.params.0)].len() != args.len {
+                fault(at, "a call with another count of arguments")
+            };
+            if v.is_some() && c.ret.is_none() { fault(at, "a result of a call that has none") }
         },
         Return(_, v) => {
             if v.is_none() && f.ret.is_some() { fault(at, "a return without its result") }
@@ -189,20 +202,6 @@ fn inside(m: &Mir, f: Fun, i: Inst, at: usize) with Panic, Here {
         },
         Fill(to, _, Bits(n)) => reach(to, n, 1),
         _ => (),
-    }
-}
-
-// How many bytes a value of `r` takes.
-fn bytes(r: Rep) -> u64 {
-    match r {
-        I1 | I8 => 1,
-        I16 => 2,
-        I32 | F32 => 4,
-        I64 | F64 | Rep::Ptr => 8,
-        View => 16,
-        Lanes(n, w) | Truths(n, w) => u64::from(n *% w / 8),
-        // Of no access.
-        Memory => 0,
     }
 }
 

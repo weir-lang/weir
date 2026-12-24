@@ -161,6 +161,7 @@ fn misplaced_hint(p: &Parser, h: InlineHint) -> Option<String> with Alloc, Panic
 }
 
 fn struct_decl(p: &mut Parser, on_abort: Option<String>) -> StructDecl with Alloc, Panic, Diag {
+    let line = p.last_line();
     let name = p.decl_name("struct");
     let shown = shown_name(p);
     let tparams = type_params(p, false);
@@ -190,7 +191,8 @@ fn struct_decl(p: &mut Parser, on_abort: Option<String>) -> StructDecl with Allo
     let fields = comma_list(p, Sym::LBrace, Sym::RBrace, param);
     let drop = if p.eat_kw(b"drop") {
         let caps = opt_list(p, Sym::LBracket, Sym::RBracket, cap_param);
-        Some(DropDecl { caps, body: block(p) })
+        let line = p.line();
+        Some(DropDecl { caps, body: block(p), line })
     } else {
         None
     };
@@ -209,6 +211,7 @@ fn struct_decl(p: &mut Parser, on_abort: Option<String>) -> StructDecl with Allo
         on_abort,
         drop,
         tparams,
+        line,
     }
 }
 
@@ -261,6 +264,7 @@ fn shape_attr(
 }
 
 fn enum_decl(p: &mut Parser) -> EnumDecl with Alloc, Panic, Diag {
+    let line = p.last_line();
     let name = p.decl_name("enum");
     let shown = shown_name(p);
     let tparams = type_params(p, false);
@@ -276,11 +280,12 @@ fn enum_decl(p: &mut Parser) -> EnumDecl with Alloc, Panic, Diag {
     };
     let variants = comma_list(p, Sym::LBrace, Sym::RBrace, variant_decl);
     let Shape { fix, affine, copy, align } = shape;
-    EnumDecl { name, shown, destr, fix, affine, copy, align, variants, tparams }
+    EnumDecl { name, shown, destr, fix, affine, copy, align, variants, tparams, line }
 }
 
 // One variant of an enum: `Name as N(T, …)` or `Name as N(f: T, …)`, every field named or none.
 fn variant_decl(p: &mut Parser) -> VariantDecl with Alloc, Panic, Diag {
+    let line = p.line();
     let name = p.decl_name("variant");
     let shown = shown_name(p);
     let names: Buf<String> = Buf::new();
@@ -297,7 +302,7 @@ fn variant_decl(p: &mut Parser) -> VariantDecl with Alloc, Panic, Diag {
         };
         ty(p)
     });
-    VariantDecl { name, shown, fields, names }
+    VariantDecl { name, shown, fields, names, line }
 }
 
 // `as N` after a struct's, enum's or variant's name: the name the program wrote.
@@ -307,6 +312,7 @@ fn shown_name(p: &mut Parser) -> Option<String> with Alloc, Panic, Diag {
 }
 
 fn handler_decl(p: &mut Parser) -> HandlerDecl with Alloc, Panic, Diag {
+    let line = p.last_line();
     let name = p.decl_name("handler");
     let tparams = type_params(p, false);
     let caps = opt_list(p, Sym::LBracket, Sym::RBracket, item_cap_param);
@@ -353,8 +359,10 @@ fn handler_decl(p: &mut Parser) -> HandlerDecl with Alloc, Panic, Diag {
     let clauses: Buf<Clause> = Buf::new();
     let finally: Option<Block> = None;
     let finally_cap: Option<String> = None;
+    let finally_line: u32 = 0;
     while !p.eat_sym(Sym::RBrace) {
         if p.eat_kw(b"finally") {
+            finally_line = p.last_line();
             if p.is_sym(Sym::LBracket) {
                 p.expect_sym(Sym::LBracket);
                 finally_cap = Some(p.ident());
@@ -367,12 +375,13 @@ fn handler_decl(p: &mut Parser) -> HandlerDecl with Alloc, Panic, Diag {
         };
         let inline = clause_hint(p);
         if p.word().len() == 0 { p.expected("a clause, `finally` or `}`") };
+        let line = p.line();
         let kind = kind(p);
         let op = p.ident();
         let params = comma_list(p, Sym::LParen, Sym::RParen, param);
         let cont = if p.eat_kw(b"cont") { Some(p.ident()) } else { None };
         let body = block(p);
-        clauses.push(Clause { kind, inline, op, params, cont, body })
+        clauses.push(Clause { kind, inline, op, params, cont, body, line })
     };
     HandlerDecl {
         name,
@@ -386,6 +395,8 @@ fn handler_decl(p: &mut Parser) -> HandlerDecl with Alloc, Panic, Diag {
         finally_cap,
         tparams,
         effect_args,
+        line,
+        finally_line,
     }
 }
 
@@ -531,6 +542,7 @@ pub fn program(p: &mut Parser) -> Program with Alloc, Panic, Diag {
     let items: Buf<Item> = Buf::new();
     loaded_effects(p);
     while !at_eof(p) {
+        let line = p.line();
         let on_abort: Option<String> = None;
         let test = false;
         let hint: Option<(InlineHint, usize, usize)> = None;
@@ -555,6 +567,8 @@ pub fn program(p: &mut Parser) -> Program with Alloc, Panic, Diag {
         let inline: Option<InlineHint> = None;
         if let Some((h, lo, hi)) = hint {
             if let Some(msg) = misplaced_hint(p, h) { reject(lo, hi, msg) };
+            // The hint is no part of the item's text.
+            line = p.line();
             inline = Some(h)
         };
         let public = p.eat_kw(b"pub");
@@ -604,11 +618,16 @@ pub fn program(p: &mut Parser) -> Program with Alloc, Panic, Diag {
                 Item::Effect(e)
             },
             KwLimit => Item::Limit(limit_item(p)),
-            KwStruct => Item::Struct(struct_decl(p, on_abort)),
+            KwStruct => {
+                let s = struct_decl(p, on_abort);
+                s.line = line;
+                Item::Struct(s)
+            },
             KwEnum => Item::Enum(enum_decl(p)),
             KwFn => {
                 let f = fn_decl(p, public, evaluable, test);
                 f.inline = inline;
+                f.line = line;
                 Item::Fn(f)
             },
             KwExtern => Item::Extern(extern_decl(p)),
@@ -635,6 +654,7 @@ enum ItemKw: forget copy {
 
 // `NAME: T = e;` after `const`.
 fn const_decl(p: &mut Parser, public: Bool) -> ConstDecl with Alloc, Panic, Diag {
+    let line = p.last_line();
     let name = p.decl_name("const");
     p.expect_sym(Sym::Colon);
     let ty = ty(p);
@@ -642,19 +662,22 @@ fn const_decl(p: &mut Parser, public: Bool) -> ConstDecl with Alloc, Panic, Diag
     let init = expr(p);
     p.expect_sym(Sym::Semi);
     let body = Block { stmts: Buf::new(), tail: Some(Box::new(init)) };
-    ConstDecl { public, name, ty, body }
+    ConstDecl { public, name, ty, body, line }
 }
 
 // `effect E<…> : P + Q { op* }`.
 fn effect_decl(p: &mut Parser) -> EffectDecl with Alloc, Panic, Diag {
+    let line = p.last_line();
     let name = p.decl_name("effect");
     let tparams = type_params(p, true);
     // `effect E : P + Q`: each parent is declared earlier (the prelude's `Alloc : Free`).
     let parents: Buf<String> = Buf::new();
+    let parent_lines: Buf<u32> = Buf::new();
     if p.eat_sym(Sym::Colon) {
         loop {
             let lo = p.lo();
             let hi = p.hi();
+            parent_lines.push(p.line());
             let parent = p.ident();
             if tparams.len() != 0 || find_earlier(&p.effects, &parent) != Some(false) {
                 reject(
@@ -672,6 +695,7 @@ fn effect_decl(p: &mut Parser) -> EffectDecl with Alloc, Panic, Diag {
     p.expect_sym(Sym::LBrace);
     let ops: Buf<OpDecl> = Buf::new();
     while !p.eat_sym(Sym::RBrace) {
+        let line = p.line();
         let kind = kind(p);
         p.expect_kw(b"op");
         let op = p.ident();
@@ -686,9 +710,9 @@ fn effect_decl(p: &mut Parser) -> EffectDecl with Alloc, Panic, Diag {
         let terminates = p.eat_kw(b"terminates");
         let ensures = ensures_clause(p);
         p.expect_sym(Sym::Semi);
-        ops.push(OpDecl { kind, name: op, params, ret, row, terminates, ensures })
+        ops.push(OpDecl { kind, name: op, params, ret, row, terminates, ensures, line })
     };
-    EffectDecl { name, parents, ops, tparams }
+    EffectDecl { name, parents, parent_lines, ops, tparams, line }
 }
 
 // Whether the first effect named `name` in `earlier` has type parameters, if there is one.
@@ -699,6 +723,7 @@ fn find_earlier(earlier: &Buf<Earlier>, name: &String) -> Option<Bool> {
 
 // `<σ̄> E<τ̄> = H<ā>;` after `canon`.
 fn canon_decl(p: &mut Parser) -> CanonDecl with Alloc, Panic, Diag {
+    let line = p.last_line();
     let tparams = type_params(p, false);
     let effect = p.ident();
     let effect_args = type_args(p);
@@ -706,12 +731,13 @@ fn canon_decl(p: &mut Parser) -> CanonDecl with Alloc, Panic, Diag {
     let handler = p.ident();
     let targs = type_args(p);
     p.expect_sym(Sym::Semi);
-    CanonDecl { tparams, effect, effect_args, handler, targs }
+    CanonDecl { tparams, effect, effect_args, handler, targs, line }
 }
 
 // `limit NAME = BEXPR;`. A component keyword cannot name a limit: `within names …` would read
 // as the component.
 fn limit_item(p: &mut Parser) -> LimitItem with Alloc, Panic, Diag {
+    let line = p.last_line();
     if p.is_kw(b"names") || p.is_kw(b"ground") || p.is_kw(b"edges") {
         p.expected("a limit name (not `names`, `ground` or `edges`)")
     };
@@ -719,7 +745,7 @@ fn limit_item(p: &mut Parser) -> LimitItem with Alloc, Panic, Diag {
     p.expect_sym(Sym::Assign);
     let expr = bound_expr(p);
     p.expect_sym(Sym::Semi);
-    LimitItem { name, expr }
+    LimitItem { name, expr, line }
 }
 
 // Whether the last token consumed is `)` (`Parser::after_paren`): a type ending so is one in
@@ -753,11 +779,13 @@ fn fn_decl(p: &mut Parser, public: Bool, evaluable: Evaluable, test: Bool) -> Fn
     Panic,
     Diag,
 {
+    let line = p.last_line();
     let name = p.ident();
     let tparams = type_params(p, false);
     let caps = opt_list(p, Sym::LBracket, Sym::RBracket, item_cap_param);
     let params = comma_list(p, Sym::LParen, Sym::RParen, fn_param);
     p.expect_sym(Sym::Arrow);
+    let ret_line = p.line();
     let ret = ty(p);
     let open = ends_in_fn(&ret) && !after_paren(p);
     let limit = fn_limit(p, open);
@@ -778,6 +806,8 @@ fn fn_decl(p: &mut Parser, public: Bool, evaluable: Evaluable, test: Bool) -> Fn
         ensures,
         body,
         tparams,
+        line,
+        ret_line,
     }
 }
 
@@ -798,6 +828,7 @@ fn fn_limit(p: &mut Parser, open: Bool) -> Option<BoundExpr> with Alloc, Panic, 
 }
 
 fn extern_decl(p: &mut Parser) -> ExternDecl with Alloc, Panic, Diag {
+    let line = p.last_line();
     let abi = match p.peek() {
         Tok::StrLit => {
             let s = str_value(p.src, p.toks[p.pos]);
@@ -820,6 +851,7 @@ fn extern_decl(p: &mut Parser) -> ExternDecl with Alloc, Panic, Diag {
     let name = p.ident();
     let params = comma_list(p, Sym::LParen, Sym::RParen, param);
     p.expect_sym(Sym::Arrow);
+    let ret_line = p.line();
     let ret = ty(p);
     let row = if p.eat_kw(b"with") {
         Some(comma_list(p, Sym::LBrace, Sym::RBrace, |q| q.ident()))
@@ -835,5 +867,5 @@ fn extern_decl(p: &mut Parser) -> ExternDecl with Alloc, Panic, Diag {
     };
     // `;` for no model: a linked extern with authority, whose model is a handler (W-Link).
     let body = if link.is_some() && p.eat_sym(Sym::Semi) { None } else { Some(block(p)) };
-    ExternDecl { abi, name, params, ret, row, link, body }
+    ExternDecl { abi, name, params, ret, row, link, body, line, ret_line }
 }

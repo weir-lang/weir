@@ -131,6 +131,12 @@ pub(super) struct Eff {
     /// (entered, receiving), by uid: a closure that may enter the first was handed to an op of
     /// the second; for capability parameters only the caller knows Δ_inst (R-NoReentry).
     pub(super) reenter_caps: VecSet<(usize, usize)>,
+    /// The edges of `aborts` and `susp`, by the instance and op they are taken through, which the
+    /// levels of two capability parameters do not tell apart (R-Envelope clause 13).
+    pub(super) takes: VecSet<Take>,
+    /// Code handed to a suspending op whose edges only this code's caller, or the `with` of the
+    /// handler it is in, can place (R-Envelope clause 13).
+    pub(super) kept: VecSet<Kept>,
     /// Some point may be a scheduling point, where other tasks may run (R-Loan clause 7).
     pub(super) sched: bool,
     /// Instances, by uid, of which code this code runs may hold a loan at a scheduling point it
@@ -324,6 +330,8 @@ impl Eff {
             susp_on,
             cleanup_on,
             reenter_caps,
+            takes,
+            kept,
             sched,
             held: holds,
             loans,
@@ -434,6 +442,24 @@ impl Eff {
                 .filter_map(|(a, b)| Some(((r.uid)(*a)?, (r.uid)(*b)?)))
                 .collect(),
         };
+        e.takes = (takes.iter())
+            .filter_map(|t| {
+                let cap = (r.uid)(t.cap)?;
+                Some(Take { cap, ..t.clone() })
+            })
+            .collect();
+        for (who, u, op) in kept {
+            let Some(u) = (r.uid)(*u) else { continue };
+            let mut add = |who| _ = e.kept.insert((who, u, op.clone()));
+            match who {
+                Taker::Cap(x, by) => {
+                    if let Some(x) = (r.uid)(*x) {
+                        add(Taker::Cap(x, by.clone()));
+                    }
+                }
+                Taker::Callback(_) => add(who.clone()),
+            }
+        }
         if *sched {
             let f = (r.fact)(&self.sched_why());
             if !f.is_empty() {
@@ -499,6 +525,7 @@ impl Eff {
         e.aborts.clear();
         e.raises.clear();
         e.susp.clear();
+        e.takes = VecSet::default();
         e
     }
     /// Whether joining it into an effect changes nothing there but dropping stale raises: no
@@ -521,6 +548,8 @@ impl Eff {
             susp_on,
             cleanup_on,
             reenter_caps,
+            takes,
+            kept,
             sched,
             held,
             loans:
@@ -552,6 +581,8 @@ impl Eff {
             && susp_on.is_empty()
             && cleanup_on.is_empty()
             && reenter_caps.is_empty()
+            && takes.is_empty()
+            && kept.is_empty()
             && held.is_empty()
             && loan_caps.is_empty()
             && loan_calls.is_empty()
@@ -593,6 +624,8 @@ impl Eff {
             susp_on,
             cleanup_on,
             reenter_caps,
+            takes,
+            kept,
             sched,
             held,
             loans,
@@ -628,10 +661,27 @@ impl Eff {
         self.susp_on.union(susp_on);
         self.cleanup_on.union(cleanup_on);
         self.reenter_caps.union(reenter_caps);
+        self.takes.union(takes);
+        self.kept.union(kept);
         self.sched |= sched;
         self.held.union(held);
         self.loans.join(loans);
         self.sites.join(sites);
+    }
+    /// Forgets the A edges, where the code cannot abort or an abort of it is reported apart.
+    pub(super) fn clear_aborts(&mut self) {
+        self.aborts.clear();
+        self.takes.retain(|t| t.susp);
+    }
+    /// The edge a perform of op `op` of `c` takes, `ed` of its kind, if any (`takes`).
+    pub(super) fn take(&mut self, c: &CapInfo, op: &str, ed: Edges) {
+        if ed.a || ed.s {
+            self.takes.insert(Take {
+                cap: c.uid,
+                op: op.to_string(),
+                susp: ed.s,
+            });
+        }
     }
     /// An A edge to `level`, caused by `why`; `raise`: it may be other than a cancellation
     /// (`raises`).
@@ -1245,6 +1295,9 @@ pub(super) fn enter_cap(
     e.caps.insert(c.uid);
     e.enters.extend(c.entered());
     e.backs.extend(c.backs.iter().copied());
+    if let Some(op) = op {
+        e.take(c, op, ed);
+    }
     if ed.a {
         e.abort(c.level, a_why(), raise);
         // The op's clause, run inline, aborts through what its instance was given from here.

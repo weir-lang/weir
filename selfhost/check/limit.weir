@@ -1,0 +1,135 @@
+// Whether the bodies, the blocks and the callbacks a limit holds stay inside it (docs/core.md
+// R-Residual), judged from what every unit does (check::row). What a limit admits, and whether it
+// admits what a function declares, is check::limits's.
+//
+// An abort that a limit's edges exclude narrows what a caller may supply (clause 4) and is not
+// reported here; nor is what a capability made outside a block or a closure brings with it
+// (R-BoundSupply).
+use std::buf::{Buf};
+use ast::{GroundAtom, Kind};
+use check::cx::{Cx};
+use check::decl::{Admits, CapParam, HandlerId};
+use check::limits;
+use check::report::{Report, Rule};
+use check::row::{Act, Atom, By, CodeId, Did, Follow, Given_, Unit_, own_effect};
+use table::{Span};
+
+fn admits(cx: &Cx, l: Admits, a: Atom) -> Bool with Panic {
+    let bit = match a {
+        Effect(e) => return limits::admits(cx, l, e),
+        Ground(g) => limits::bit(g),
+    };
+    l.ground & bit != 0
+}
+
+// What is judged against a limit: code, and the handlers it installs.
+struct Extent {
+    acts: Buf<Act>,
+    inside: Buf<HandlerId>,
+    // The parameters of the unit it is in.
+    caps: Span<CapParam>,
+    // Whether those are outside it, so that what it performs on one is in its residual by name; a
+    // function's are judged where it declares them.
+    open: Bool,
+}
+
+// Whether `b` is a capability made in `x`.
+fn is_inside(x: &Extent, b: By) -> Bool {
+    if let By::Installed(h, _, _) = b { x.inside.contains(&h) } else { false }
+}
+
+impl Extent {
+    fn new(acts: Buf<Act>, caps: Span<CapParam>, open: Bool) -> Extent with Alloc {
+        let inside: Buf<HandlerId> = Buf::new();
+        for a in &acts { if let Did::Install(h, _, _) = a.did { inside.push(h) } };
+        Extent { acts, inside, caps, open }
+    }
+}
+
+struct Leaving: forget copy {
+    line: u32,
+    // Whether the act itself is to blame, not the code it is in (clause 4).
+    event: Bool,
+}
+
+// Where what `x` does leaves `l`, once for each atom, once for its suspensions.
+fn leaves(cx: &mut Cx, f: &Follow, x: &Extent, l: Admits) -> Buf<Leaving> with Alloc, Panic {
+    let out: Buf<Leaving> = Buf::new();
+    let met: Buf<Atom> = Buf::new();
+    let suspends = !l.suspends;
+    for &a in &x.acts {
+        let atoms = f.atoms_of(cx, a, Some(&x.inside));
+        if f.diverges(cx, a, Some(&x.inside)) { atoms.push(Atom::Ground(GroundAtom::Diverge)) };
+        for &(b, op) in &f.ops_of(cx, a, false) {
+            if !x.open { break };
+            if is_inside(x, b) { continue };
+            if let Some(e) = own_effect(cx, x.caps, b, op) { atoms.push(Atom::Effect(e)) }
+        };
+        for &m in &atoms {
+            if met.contains(&m) || admits(cx, l, m) { continue };
+            met.push(m);
+            out.push(Leaving { line: a.line, event: m is Atom::Ground(GroundAtom::Diverge) })
+        };
+        for &(b, op) in &f.ops_of(cx, a, true) {
+            if !suspends { break };
+            if is_inside(x, b) { continue };
+            if let Some(Kind::Linear | Kind::Once) = f.kind_of(cx, x.caps, b, op) {
+                suspends = false;
+                out.push(Leaving { line: a.line, event: true })
+            }
+        }
+    };
+    out
+}
+
+fn wrong_at(cx: &mut Cx, line: u32) with Report {
+    cx.at = line;
+    cx.wrong(Rule::Residual);
+}
+
+// Judges unit `u`: its body where it has a limit, its `within` blocks, and the closures it gives to
+// functions that have one.
+pub fn limited(cx: &mut Cx, f: &Follow, u: usize) with Alloc, Panic, Report {
+    let caps = f.caps_of(cx, u);
+    if let Unit_::Fn(g) = f.units[u].is {
+        if let Some(l) = cx.prog.fun(g).limit {
+            let x = Extent::new(f.acts(cx, u), caps, false);
+            for l in &leaves(cx, f, &x, l) { wrong_at(cx, l.line) }
+        }
+    };
+    for &(l, acts) in &f.blocks_of(cx, u) {
+        let x = Extent::new(f.acts_in(cx, u, acts), caps, true);
+        for l in &leaves(cx, f, &x, l) { wrong_at(cx, l.line) }
+    };
+    // Whether nothing holds what this unit's callers give it.
+    let free = if let Unit_::Fn(g) = f.units[u].is {
+        let g = cx.prog.fun(g);
+        g.limit.is_none() && !g.vouched
+    } else {
+        false
+    };
+    for &a in &f.acts(cx, u) {
+        let Did::Hands(g, given) = a.did else { continue };
+        let Some(l) = cx.prog.fun(g).limit else { continue };
+        match given {
+            Literal(c) => given_leaves(cx, f, u, c, free, a.line, l),
+            Callback => if free { wrong_at(cx, a.line) },
+            None => (),
+        }
+    }
+}
+
+// Judges closure `c` of unit `u`, written at `line`, against limit `l`, which holds the function it
+// is given to. `free`: a callback parameter it runs is held to nothing (clause 3).
+fn given_leaves(cx: &mut Cx, f: &Follow, u: usize, c: CodeId, free: Bool, line: u32, l: Admits) with
+    Alloc,
+    Panic,
+    Report,
+{
+    let x = Extent::new(f.acts_of(cx, u, c), f.caps_of(cx, u), true);
+    if let Some(&l) = leaves(cx, f, &x, l).first() {
+        wrong_at(cx, if l.event { l.line } else { line })
+    } else if free && x.acts.iter().any(|a| a.did is Did::Callback) {
+        wrong_at(cx, line)
+    }
+}

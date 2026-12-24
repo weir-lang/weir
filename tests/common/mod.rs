@@ -402,8 +402,9 @@ pub fn check_printed(name: &str, src: &str) -> weir::cli::Printed {
 
 /// Limit for a built test binary or a harness run; a hang fails the test instead of stalling it.
 pub const RUN_LIMIT: Duration = Duration::from_secs(60);
-/// Limit for a compiler or other tool the tests invoke (`weir build`, clang, objdump).
-pub const TOOL_LIMIT: Duration = Duration::from_secs(300);
+/// Limit for a compiler or other tool the tests invoke (`weir build`, clang, objdump). It catches
+/// a hang and judges no speed: far above what a run takes on a host several times overbooked.
+pub const TOOL_LIMIT: Duration = Duration::from_secs(1200);
 
 /// `Command::output` with a deadline. Runs with captured stdout and stderr and stdin closed. If
 /// the process is still running after `limit` it is killed and the error is `TimedOut`, naming
@@ -490,6 +491,15 @@ pub fn examples_md_programs(doc: &str) -> Vec<MdProgram> {
     }
     out
 }
+
+/// The pages of the agent skill `skills/weir`: the one loaded whole, then those it names for a
+/// kind of program.
+pub const SKILL_PAGES: [&str; 4] = [
+    "skills/weir/SKILL.md",
+    "skills/weir/references/memory.md",
+    "skills/weir/references/tasks-and-network.md",
+    "skills/weir/references/testing.md",
+];
 
 /// The fenced block opening at `lines[i]` (```` ```<info> ````, `info` non-empty): its info
 /// string, its body and the index after its closing fence.

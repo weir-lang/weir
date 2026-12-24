@@ -272,6 +272,7 @@ impl<'p> Checker<'p> {
         };
         self.result_loans(&ctx, &flow, (&body.ty, &body.origins), &fname, tail_at);
         if let Some((rf, vals)) = flow.exits.remove(&(OUTER, false)) {
+            self.release_at_returns(&mut ctx, &rf, &vals);
             for v in vals {
                 body.ty = join_ty(&body.ty, &v.ty).unwrap_or(body.ty);
                 body.origins.extend(v.origins.iter().copied());
@@ -298,7 +299,7 @@ impl<'p> Checker<'p> {
                     Rule::Escape,
                 );
             }
-            self.absorb(&ctx, &mut flow, rf, f.body.span);
+            self.absorb(&mut ctx, &mut flow, rf, f.body.span);
         }
         self.init_out_exit(&ctx, &flow, &f, f.body.end);
         // A store through an exclusive borrow lands in the caller's storage: it may not keep a
@@ -427,6 +428,7 @@ impl<'p> Checker<'p> {
         let cap_reenters = (eff.reenter_caps.iter())
             .filter_map(|(x, u)| Some((index(x)?, index(u)?)))
             .collect();
+        let kept = export_kept(&eff.kept, index);
         let cleanup_on = eff.cleanup_on.iter().filter_map(index).collect();
         // A region the body binds itself is gone by the time the caller could read through it.
         let gets = (eff.gets.iter())
@@ -490,6 +492,7 @@ impl<'p> Checker<'p> {
             borrows_caps,
             holds_caps,
             cap_reenters,
+            kept,
             cleanup_on,
             gets,
             puts,
@@ -891,7 +894,7 @@ impl<'p> Checker<'p> {
         let ExprInfo { ty, eff, .. } = self.check_block(&mut ctx, &mut flow, &drop.body);
         self.expect_ty(&Ty::Unit, &ty, drop.body.span);
         if let Some((rf, _)) = flow.exits.remove(&(OUTER, false)) {
-            self.absorb(&ctx, &mut flow, rf, drop.body.span);
+            self.absorb(&mut ctx, &mut flow, rf, drop.body.span);
         }
         // What it stores behind `self`'s fields outlives it; glue never aborts (R-DropRow).
         let who = format!("the drop glue of `{}`", s.name);
@@ -940,12 +943,14 @@ impl<'p> Checker<'p> {
         let cap_reenters = (eff.reenter_caps.iter())
             .filter_map(|(x, u)| Some((at(x)?, at(u)?)))
             .collect();
+        let kept = export_kept(&eff.kept, at);
         InstSummary {
             migrates: param_fact(&moves.strict_why(), &cap_uids),
             sched: param_fact(&eff.sched_why(), &cap_uids),
             holds_loans: param_holds(&eff, &cap_uids),
             loans,
             cap_reenters,
+            kept,
             // The type parameters the glue destroys, which each instance checks against the
             // capabilities it supplies (R-DropRow clause 16).
             destroys: std::mem::take(&mut ctx.destroyed_tparams),

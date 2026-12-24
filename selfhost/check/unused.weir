@@ -1,0 +1,420 @@
+// R-UnusedCap: a capability parameter that its unit's code never names or hands on and its
+// signature does not need.
+use std::buf::{Buf};
+use std::string::{String};
+use ast;
+use ast::{Block, CapArg, DestroyExpr, Expr, Guard, Inside, NewInit, Program, Stmt};
+use builtin;
+use check::canon::{is_trait, row_of};
+use check::cx::{Bound, Cx};
+use check::decl::{CapParam, Handler, Item, TParam};
+use check::kind::{Owns};
+use check::report::{Report, Rule};
+use check::types::{EffectId, Ty, TyId};
+use elab::name;
+use elab::name::{Name, Names};
+use table::{Span, rows};
+
+// A `destroy` of a local called `local` in the code of `unit`.
+pub struct Ending: forget copy {
+    unit: Name,
+    local: Name,
+    // What the value owns; `None` where its type is not known.
+    owns: Option<Owns>,
+}
+
+// Notes what `d` destroys: its glue and its storage's `Free` take capabilities it need not name.
+pub fn ends(cx: &mut Cx, d: &DestroyExpr) with Alloc, Panic {
+    let local = cx.names.of(d.var.as_bytes());
+    let owns = if let Some(Bound::Local(l)) = cx.lookup(local) {
+        owned(cx, cx.local_of(l).ty)
+    } else {
+        None
+    };
+    let unit = cx.here.unit;
+    cx.endings.push(Ending { unit, local, owns })
+}
+
+// What `t` owns, and what an owner's release list does.
+fn owned(cx: &mut Cx, t: TyId) -> Option<Owns> with Alloc, Panic {
+    if cx.types.has_error(t) { return None };
+    let o = cx.owns(t);
+    if let Ty::Owner(_, _, l) = cx.ty(t) {
+        for i in 0..cx.types.tys(l).len() { o = o.and(cx.owns(cx.types.tys(l)[i])) }
+    };
+    Some(o)
+}
+
+// The effects some capability of which code takes without naming it.
+struct Unnamed {
+    // By the drop glue of some type.
+    glue: Buf<EffectId>,
+    // By some canonical guard's consumer.
+    guards: Buf<EffectId>,
+    free: Option<EffectId>,
+}
+
+// Judges the capability parameters of every function and handler of `p`, whose code was judged.
+pub fn unused(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
+    let unnamed = unnamed(cx);
+    for i in &p.items {
+        match i {
+            ast::Item::Fn(d) => {
+                if d.caps.is_empty() { continue };
+                let n = cx.names.of(d.name.as_bytes());
+                let Some(Item::Fn(f)) = cx.item(n) else { continue };
+                let f = cx.prog.fun(f);
+                let uses = Uses::new();
+                uses.block(&mut cx.names, &d.body, Place::Apart);
+                unit(d.name.as_bytes());
+                let u = Owner { name: n, caps: f.caps, tparams: f.tparams, handler: None };
+                let bounds = bounds(cx, &d.caps);
+                judge(cx, u, &bounds, d.public, &uses, &unnamed)
+            },
+            ast::Item::Handler(d) => {
+                if d.caps.is_empty() { continue };
+                let n = cx.names.of(d.name.as_bytes());
+                let Some(Item::Handler(h)) = cx.item(n) else { continue };
+                let h = cx.prog.handler(h);
+                let uses = Uses::new();
+                for c in &d.clauses { uses.block(&mut cx.names, &c.body, Place::Tail) };
+                if let Some(b) = &d.finally { uses.block(&mut cx.names, b, Place::Apart) };
+                unit(d.name.as_bytes());
+                let u = Owner { name: n, caps: h.caps, tparams: h.tparams, handler: Some(h) };
+                let bounds = bounds(cx, &d.caps);
+                judge(cx, u, &bounds, false, &uses, &unnamed)
+            },
+            _ => (),
+        }
+    }
+}
+
+// A function or handler, whose capability parameters are judged.
+struct Owner: forget copy {
+    name: Name,
+    caps: Span<CapParam>,
+    tparams: Span<TParam>,
+    handler: Option<Handler>,
+}
+
+// What a unit's capability parameters name.
+struct Bounds {
+    // The effect of each, `None` where nothing declares it.
+    effects: Buf<Option<EffectId>>,
+    // What their `inside(…)` bounds name.
+    inside: Buf<Name>,
+}
+
+fn bounds(cx: &mut Cx, cs: &Buf<ast::CapParam>) -> Bounds with Alloc, Panic {
+    let out = Bounds { effects: Buf::new(), inside: Buf::new() };
+    for c in cs {
+        let e = cx.names.of(c.effect.as_bytes());
+        out.effects.push(cx.effect_named(e));
+        for i in &c.bound.inside {
+            if let Inside::Name(x) = i { out.inside.push(cx.names.of(x.as_bytes())) }
+        }
+    };
+    out
+}
+
+// `u`, whose code uses what `uses` says.
+fn judge(cx: &Cx, u: Owner, bounds: &Bounds, public: Bool, uses: &Uses, unnamed: &Unnamed) with
+    Alloc,
+    Panic,
+    Report,
+{
+    // A hole may be filled with a use of any of them (clause 7).
+    if uses.hole { return };
+    for c in rows(&cx.prog.caps, u.caps), i in 0usize.. {
+        if c.reserve {
+            // Only what callers are yet to reach keeps one for them (clause 5).
+            if !public { wrong(Rule::UnusedCap, c.line) };
+            continue
+        };
+        // One of no declared effect is W-Name's.
+        let Some(e) = bounds.effects[i] else { continue };
+        if uses.named.contains(&c.name) || bounds.inside.contains(&c.name) { continue };
+        if taken(cx, u.name, e, uses, unnamed) || needed(cx, u, i, e, uses) { continue };
+        wrong(Rule::UnusedCap, c.line)
+    }
+}
+
+// Whether the code of unit `n` may take a capability of `e` it does not name (clause 2).
+fn taken(cx: &Cx, n: Name, e: EffectId, uses: &Uses, unnamed: &Unnamed) -> Bool with Panic {
+    let frees = if let Some(f) = unnamed.free { cx.prog.includes(e, f) } else { false };
+    let glue = serves(cx, e, &unnamed.glue);
+    if uses.unboxes && frees || uses.guards && serves(cx, e, &unnamed.guards) { return true };
+    for &x in &uses.ended {
+        let met = false;
+        for d in &cx.endings {
+            if d.unit != n || d.local != x { continue };
+            met = true;
+            let Some(o) = d.owns else { return frees || glue };
+            if frees && o.any(Owns::FREED) || glue && o.any(Owns::RUNS) { return true }
+        };
+        // In a form that was not judged.
+        if !met && (frees || glue) { return true }
+    };
+    false
+}
+
+// Whether a capability of `e` is one of some effect of `of`.
+fn serves(cx: &Cx, e: EffectId, of: &Buf<EffectId>) -> Bool with Panic {
+    for &w in of { if cx.prog.includes(e, w) { return true } };
+    false
+}
+
+// Whether the signature of `u` needs its `i`th capability whatever its code does (clause 3).
+fn needed(cx: &Cx, u: Owner, i: usize, of: EffectId, uses: &Uses) -> Bool with Alloc, Panic {
+    let caps = rows(&cx.prog.caps, u.caps);
+    let c = caps[i];
+    for p in rows(&cx.prog.tparams, u.tparams) {
+        if let Some(ns) = p.drops { if rows(&cx.prog.names, ns).contains(&c.name) { return true } }
+    };
+    // The canonical handler of a type parameter, and what its provided methods may perform.
+    for d in caps {
+        let Some(t) = d.ty else { continue };
+        let [self_, ..] = cx.types.tys(t.args) else { continue };
+        if !is_trait(cx, t.effect) || !cx.types.has_params(*self_) { continue };
+        // An effect the row names: one that only includes it, or is included, is not of the row.
+        if c.ty == Some(t) || row_of(cx, t.effect).contains(&of) { return true }
+    };
+    // It selects the instructions its holder is compiled with.
+    for n in [name::ISA, name::BMI2] {
+        if let Some(e) = cx.effect_named(n) { if cx.prog.includes(of, e) { return true } }
+    };
+    let Some(h) = u.handler else { return false };
+    if h.serves == Some(c.name) { return true };
+    if let Some(e) = h.effect { if is_trait(cx, e.effect) { return true } };
+    // The clauses' frames come from the first `Alloc` (R-FrameAlloc clauses 6, 8 and 11).
+    let alloc = cx.effect_named(name::ALLOC);
+    let first = caps.iter().position(
+        |c| if let Some(t) = c.ty { alloc == Some(t.effect) } else { false },
+    );
+    uses.drives && first == Some(i)
+}
+
+fn unnamed(cx: &Cx) -> Unnamed with Alloc, Panic {
+    let free = cx.effect_named(name::FREE);
+    let out = Unnamed { glue: Buf::new(), guards: Buf::new(), free };
+    for d in &cx.prog.datas {
+        if let Some(cs) = d.drop { effects(cx, cs, &mut out.glue) };
+        let Some(f) = d.on_abort else { continue };
+        if let Some(Item::Fn(f)) = cx.item(f) { effects(cx, cx.prog.fun(f).caps, &mut out.guards) }
+    };
+    out
+}
+
+// Adds the effects of the parameters `cs` to `out`.
+fn effects(cx: &Cx, cs: Span<CapParam>, out: &mut Buf<EffectId>) with Alloc, Panic {
+    for c in rows(&cx.prog.caps, cs) {
+        let Some(t) = c.ty else { continue };
+        if !out.contains(&t.effect) { out.push(t.effect) }
+    }
+}
+
+// Where code of a handler is, for the `resume`s and `cancel`s in it.
+enum Place: forget copy {
+    // The clause's own value, which goes back to the loop that ran it.
+    Tail,
+    Inside,
+    // In a closure, in `finally` or in no clause.
+    Apart,
+}
+
+impl Place {
+    fn operand(self) -> Place {
+        if self is Apart { Apart } else { Inside }
+    }
+}
+
+// What a unit's code does with capabilities.
+struct Uses {
+    named: Buf<Name>,
+    // The capabilities it binds around the code being read, which hide the unit's.
+    hidden: Buf<Name>,
+    hole: Bool,
+    // The locals it destroys.
+    ended: Buf<Name>,
+    // Whether a canonical guard's consumer, or an `unbox`, finds its capabilities in scope.
+    guards: Bool,
+    unboxes: Bool,
+    // Whether a clause of it drives a continuation other than as its value.
+    drives: Bool,
+}
+
+impl Uses {
+    fn new() -> Uses with Alloc {
+        Uses {
+            named: Buf::new(),
+            hidden: Buf::new(),
+            hole: false,
+            ended: Buf::new(),
+            guards: false,
+            unboxes: false,
+            drives: false,
+        }
+    }
+
+    fn name(&mut self, ns: &mut Names, n: &String) with Alloc, Panic {
+        let n = ns.of(n.as_bytes());
+        if !self.hidden.contains(&n) && !self.named.contains(&n) { self.named.push(n) }
+    }
+
+    fn arg(&mut self, ns: &mut Names, c: &CapArg) with Alloc, Panic {
+        if let CapArg::Name(n) = c { self.name(ns, n) }
+    }
+
+    fn args(&mut self, ns: &mut Names, cs: &Buf<CapArg>) with Alloc, Panic {
+        for c in cs { self.arg(ns, c) }
+    }
+
+    fn block(&mut self, ns: &mut Names, b: &Block, at: Place) with Alloc, Panic {
+        for s in &b.stmts {
+            match s {
+                Stmt::Let(l) => self.expr(ns, &l.init, at.operand()),
+                Stmt::Expr(e) => self.expr(ns, e, at.operand()),
+            }
+        };
+        if let Some(e) = &b.tail { self.expr(ns, e, at) }
+    }
+
+    // `b`, where `cap` is bound.
+    fn under(&mut self, ns: &mut Names, cap: &String, b: &Block, at: Place) with Alloc, Panic {
+        self.hidden.push(ns.of(cap.as_bytes()));
+        self.block(ns, b, at);
+        self.hidden.pop();
+    }
+
+    fn guard(&mut self, ns: &mut Names, g: &Guard, at: Place) with Alloc, Panic {
+        match g {
+            Guard::Block(b) => self.block(ns, b, at),
+            Guard::Canonical(_) => self.guards = true,
+        }
+    }
+
+    fn exprs(&mut self, ns: &mut Names, es: &Buf<Expr>, at: Place) with Alloc, Panic {
+        for e in es { self.expr(ns, e, at) }
+    }
+
+    fn expr(&mut self, ns: &mut Names, e: &Expr, at: Place) with Alloc, Panic {
+        let in_ = at.operand();
+        match e {
+            Expr::At(_, e) => self.expr(ns, e, at),
+            Expr::Unit | Expr::Int(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) => (),
+            Expr::ByteStr(_) | Expr::IntLit(_, _) | Expr::FloatLit(_, _) | Expr::Const(_) => (),
+            Expr::Var(_) | Expr::Discard(_) | Expr::Forget(_) | Expr::Continue(_) => (),
+            Expr::Uninit | Expr::Reflect(_) | Expr::VariantLit(_) => (),
+            Expr::Hole(_, _) => self.hole = true,
+            Expr::StructLit(s) => for f in &s.fields { self.expr(ns, &f.value, in_) },
+            Expr::New(n) => {
+                self.arg(ns, &n.cap);
+                match &n.init {
+                    NewInit::Struct(fs) => for f in fs { self.expr(ns, &f.value, in_) },
+                    NewInit::Variant(es) => if let Some(es) = es { self.exprs(ns, es, in_) },
+                    NewInit::Value(e) => self.expr(ns, e, in_),
+                }
+            },
+            Expr::ArrayLit(es) => self.exprs(ns, es, in_),
+            Expr::Field(e, _) | Expr::ReflectField(e, _) => self.expr(ns, e, in_),
+            Expr::Borrow(_, e) => self.expr(ns, e, in_),
+            Expr::Event(e) | Expr::Abort(e) => self.expr(ns, e, in_),
+            Expr::Deref(e, cs) => {
+                self.args(ns, cs);
+                self.expr(ns, e, in_)
+            },
+            Expr::Assign(p, v) | Expr::Binary(_, p, v) => {
+                self.expr(ns, p, in_);
+                self.expr(ns, v, in_)
+            },
+            Expr::Call(c) => {
+                let f = ns.of(c.callee.as_bytes());
+                self.unboxes |= ns.op(f) is Some(builtin::Op::Unbox);
+                self.args(ns, &c.caps);
+                self.exprs(ns, &c.args, in_)
+            },
+            Expr::Perform(p) => {
+                self.name(ns, &p.cap);
+                self.exprs(ns, &p.args, in_)
+            },
+            Expr::If(i) => {
+                self.expr(ns, &i.cond, in_);
+                self.block(ns, &i.then, at);
+                self.block(ns, &i.otherwise, at)
+            },
+            Expr::With(w) => {
+                self.args(ns, &w.caps);
+                self.exprs(ns, &w.args, in_);
+                self.under(ns, &w.cap, &w.body, in_)
+            },
+            Expr::WithCanon(w) => {
+                self.args(ns, &w.caps);
+                self.under(ns, &w.cap, &w.body, in_)
+            },
+            Expr::Activate(a) => self.block(ns, &a.body, in_),
+            Expr::Destroy(d) => {
+                self.ended.push(ns.of(d.var.as_bytes()));
+                if let Some(cs) = &d.caps { self.args(ns, cs) }
+            },
+            Expr::Loop(l) => self.block(ns, &l.body, in_),
+            Expr::For(f) => {
+                self.expr(ns, &f.lo, in_);
+                self.expr(ns, &f.hi, in_);
+                self.block(ns, &f.body, in_)
+            },
+            Expr::Block(b) | Expr::Shield(b) | Expr::Unsafe(b) => self.block(ns, b, at),
+            Expr::Within(w) => self.block(ns, &w.body, at),
+            Expr::OnAbort(o) => {
+                self.expr(ns, &o.body, in_);
+                self.guard(ns, &o.guard, in_)
+            },
+            Expr::Closure(c) => {
+                let depth = self.hidden.len();
+                for p in &c.caps { self.hidden.push(ns.of(p.name.as_bytes())) };
+                for m in &c.moves { if let Some(g) = &m.guard { self.guard(ns, g, Place::Apart) } };
+                self.block(ns, &c.body, Place::Apart);
+                self.hidden.truncate(depth)
+            },
+            Expr::Dyn(d) => {
+                self.arg(ns, &d.cap);
+                self.expr(ns, &d.closure, in_)
+            },
+            Expr::Resume(_, v) => {
+                self.driven(at);
+                self.expr(ns, v, in_)
+            },
+            Expr::Cancel(_) => self.driven(at),
+            Expr::Par(p) => {
+                self.name(ns, &p.cap);
+                self.expr(ns, &p.n, in_);
+                self.block(ns, &p.body, in_)
+            },
+            Expr::Match(_, on, arms) => {
+                self.expr(ns, on, in_);
+                for a in arms { self.expr(ns, &a.body, at) }
+            },
+            // What a clause returns is its value.
+            Expr::Return(v) => {
+                let at = if at is Place::Apart { at } else { Place::Tail };
+                if let Some(e) = v { self.expr(ns, e, at) }
+            },
+            Expr::Break(_, v) => if let Some(e) = v { self.expr(ns, e, in_) },
+            Expr::FieldLoop(l) => self.block(ns, &l.body, in_),
+            Expr::VariantMatch(m) => {
+                self.expr(ns, &m.scrutinee, in_);
+                self.expr(ns, &m.then, at);
+                if let Some(e) = &m.otherwise { self.expr(ns, e, at) }
+            },
+            Expr::ReflectMatch(m) => {
+                self.expr(ns, &m.scrutinee, in_);
+                self.expr(ns, &m.then, in_)
+            },
+            Expr::ReflectLit(l) => self.block(ns, &l.value, in_),
+        }
+    }
+
+    // A `resume` or `cancel` at `at`.
+    fn driven(&mut self, at: Place) {
+        self.drives |= at is Place::Inside
+    }
+}

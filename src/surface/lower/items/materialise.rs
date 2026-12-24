@@ -657,9 +657,14 @@ fn fn_text(m: &ast::Fn) -> (u32, u32) {
 mod tests {
     use super::SUGAR;
 
+    /// The items the lowerer only compares a value's type or an impl's handler with: a program
+    /// that has one has reached its declaration.
+    const COMPARED: [&str; 3] = ["Range", "RangeInclusive", "DeriveEq"];
+
     /// Every std item the lowerer names by its Core W name (`"Item__std__module"`, a member
-    /// `"Type__std__module__m"`) is one `SUGAR` reaches, or a name the program writes: a
-    /// lowering that calls std where the program wrote no name of it needs its declaration.
+    /// `"Type__std__module__m"`) is one `SUGAR` reaches, one it only compares with, or a name the
+    /// program writes: a lowering that calls std where the program wrote no name of it needs its
+    /// declaration.
     #[test]
     fn sugar_names_every_std_item_the_lowerer_writes() {
         fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -674,7 +679,7 @@ mod tests {
         }
         let reached = |n: &str| {
             let n = n.strip_suffix("_checked").unwrap_or(n);
-            SUGAR.iter().any(|(_, names)| names.contains(&n))
+            COMPARED.contains(&n) || SUGAR.iter().any(|(_, names)| names.contains(&n))
         };
         let mut paths = Vec::new();
         files(std::path::Path::new("src/surface/lower"), &mut paths);

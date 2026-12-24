@@ -2501,6 +2501,7 @@ impl<'a> BodyLowerer<'a> {
             let val = self.bind_value_temp(val_expr, &val_ty, value.span);
             let (place_expr, place_ty) = self.lower_place(place, PlaceUse::Assign, None);
             self.place_elem = None;
+            let (val, val_ty) = self.weaken_arg(&place_ty, &[], val, val_ty);
             self.infer.unify(&place_ty, &val_ty);
             let assign = ExprKind::Assign(Box::new(place_expr), Box::new(val));
             return self.typed(assign, span, ITy::Unit);
@@ -2544,6 +2545,7 @@ impl<'a> BodyLowerer<'a> {
             }
         };
         let (val_expr, val_ty) = self.lower_expr(value, Some(&place_ty));
+        let (val_expr, val_ty) = self.weaken_arg(&place_ty, &[], val_expr, val_ty);
         self.infer.unify(&place_ty, &val_ty);
         if let ExprKind::Var(x) = &place_expr.kind {
             self.caps.mark_reinit(x);

@@ -10,7 +10,8 @@ use std::cmp::{Ordinal};
 use std::string::{Display, Fmt, put_char, put_str};
 use ast::{InlineHint};
 use native::mir::{Mir, Fun, FunId, Inst, Rep, Run, Val, Bin, Un, Test, Cast, Trap, Rt, Reg, param};
-use native::mir::{Static, Rmw, each_use};
+use native::mir::{Static, Rmw, bytes, each_use, lane};
+use native::cpu::{Feature, Features, NONE};
 
 // How an operation on two operands is written.
 enum Form: forget copy {
@@ -23,6 +24,8 @@ enum Form: forget copy {
     // The high half of a product twice as wide, its operands widened so.
     High(Str),
     Lookup,
+    // The sums of neighbour lanes' products, the first operand's lanes widened by this.
+    Pairs(Str),
 }
 
 fn form(o: Bin) -> Form {
@@ -61,7 +64,10 @@ fn form(o: Bin) -> Form {
         RotateRight => Funnel("fshr"),
         MulHighS => High("sext"),
         MulHighU => High("zext"),
-        Lookup16 => Lookup,
+        Lookup16 | LookupWide => Lookup,
+        CarrylessMul => Call("clmul"),
+        Madd => Pairs("sext"),
+        MaddSat => Pairs("zext"),
     }
 }
 
@@ -126,6 +132,7 @@ impl Display for Mangled {
             F64 => put_str("f64"),
             Lanes(n, w) => f"v{n}i{w}".fmt(),
             Truths(n, _) => f"v{n}i1".fmt(),
+            Reals(n, w) => f"v{n}f{w}".fmt(),
             I1 | I8 | I16 | I32 | I64 | Rep::Ptr | View | Memory => self.0.fmt(),
         }
     }
@@ -143,7 +150,7 @@ impl Display for Wide {
             I32 => f"i{32 *% times}".fmt(),
             I64 => f"i{64 *% times}".fmt(),
             Lanes(n, w) => f"<{n} x i{w *% times}>".fmt(),
-            I1 | F32 | F64 | Rep::Ptr | View | Truths(_, _) | Memory => self.0.fmt(),
+            I1 | F32 | F64 | Rep::Ptr | View | Truths(_, _) | Memory | Reals(_, _) => self.0.fmt(),
         }
     }
 }
@@ -167,8 +174,69 @@ fn bits(r: Rep) -> u32 {
         I8 => 8,
         I16 => 16,
         I32 | F32 => 32,
-        Lanes(_, w) => w,
+        Lanes(_, w) | Reals(_, w) => w,
         I64 | F64 | Rep::Ptr | View | Memory => 64,
+    }
+}
+
+// Whether a value held as `r` crosses a call in memory: LLVM passes a vector in the registers the
+// function's own features have, on which a caller without them would not agree.
+fn apart(m: &Mir, r: Rep) -> Bool {
+    m.featured && r is Lanes(_, _) | Truths(_, _) | Reals(_, _)
+}
+
+fn answers_apart(m: &Mir, f: Fun) -> Bool {
+    if let Some(r) = f.ret { apart(m, r) } else { false }
+}
+
+// A name an access uses: a value's, or one written for an instruction of the function alone.
+enum Name: forget copy {
+    Of(Val),
+    // What instruction `.0` needs beside its register.
+    Extra(usize),
+    // Where argument `.1` of the call at `.0` crosses, and that argument widened to be stored.
+    Room(usize, usize),
+    Widened(usize, usize),
+    // Where the value of the call at `.0` crosses, and where this function's own does.
+    Answer(usize),
+    Out,
+    // Where parameter `.0` crossed.
+    Given(usize),
+}
+
+impl Display for Name {
+    fn fmt(&self) with Fmt {
+        match *self {
+            Of(v) => v.fmt(),
+            Extra(k) => f"%i{k}".fmt(),
+            Room(k, j) => f"%i{k}v{j}".fmt(),
+            Widened(k, j) => f"%i{k}w{j}".fmt(),
+            Name::Answer(k) => f"%i{k}r".fmt(),
+            Out => put_str("%r"),
+            Given(k) => f"%p{k}m".fmt(),
+        }
+    }
+}
+
+// Reads `d`, a value held as `r`, at address `p`.
+fn fetch(d: Val, r: Rep, p: Name, align: u64) with Fmt {
+    match r {
+        Truths(n, w) => {
+            f"  {d}a = load <{n} x i{w}>, ptr {p}, align {align}\n".fmt();
+            f"  {d} = trunc <{n} x i{w}> {d}a to <{n} x i1>\n".fmt()
+        },
+        _ => f"  {d} = load {r}, ptr {p}, align {align}\n".fmt(),
+    }
+}
+
+// Writes `v`, held as `r`, at address `p`, by way of `t` where it is truths.
+fn leave(t: Name, r: Rep, v: Val, p: Name, align: u64) with Fmt {
+    match r {
+        Truths(n, w) => {
+            f"  {t} = sext <{n} x i1> {v} to <{n} x i{w}>\n".fmt();
+            f"  store <{n} x i{w}> {t}, ptr {p}, align {align}\n".fmt()
+        },
+        _ => f"  store {r} {v}, ptr {p}, align {align}\n".fmt(),
     }
 }
 
@@ -190,7 +258,7 @@ pub fn module(m: &Mir, start: FunId) with Fmt, Panic {
 fn declarations(m: &Mir) with Fmt, Panic {
     put_str("declare void @weir_rt_init(i32, ptr)\n");
     // By each one's place in `Rt`.
-    let named = [false; 64];
+    let named = [false; 128];
     for f in &m.funs {
         for k in f.code.at..f.code.at + f.code.len {
             if let Inst::Runtime(_, g, _) = m.code[k] { named[g.ordinal()] = true };
@@ -202,19 +270,45 @@ fn declarations(m: &Mir) with Fmt, Panic {
             })
         }
     }
-    comptime for v in variants::<Rt>() { if named[v.index] { declare([v] {}) } }
+    comptime for v in variants::<Rt>() { if named[v.index] { declare([v] {}) } };
+    for c in &m.imports {
+        put_str("declare ");
+        result(c.ret);
+        f" @{m.texts[usize::from(c.symbol.0)].as_bytes()}".fmt();
+        letters(m.texts[usize::from(c.params.0)].as_bytes());
+        put_str("\n")
+    }
 }
 
 fn declare(g: Rt) with Fmt, Panic {
     let s = g.sig();
+    // Its one variable.
+    if g is Rt::Cpu { return f"@weir_rt_{s.name} = external global i64\n".fmt() };
     put_str("declare ");
     result(s.ret);
-    f" @weir_rt_{s.name}(".fmt();
-    for &c in s.params, i in 0.. {
+    f" @{g.prefix()}{s.name}".fmt();
+    letters(s.params);
+    f"{g.attributes()}\n".fmt()
+}
+
+// The parameters `ps` says, by `param`'s letters.
+fn letters(ps: &[u8]) with Fmt, Panic {
+    put_str("(");
+    for &c in ps, i in 0.. {
         let (r, more) = param(c);
         f"{if i == 0 { "" } else { ", " }}{r}{more}".fmt()
     }
-    f"){g.attributes()}\n".fmt()
+    put_str(")")
+}
+
+// The operands `args` of a call that takes `ps`.
+fn operands(m: &Mir, ps: &[u8], args: Run) with Fmt, Panic {
+    put_str("(");
+    for &c in ps, j in 0.. {
+        let (r, _) = param(c);
+        f"{if j == 0 { "" } else { ", " }}{r} {m.args[args.at + j]}".fmt()
+    }
+    put_str(")\n")
 }
 
 fn result(r: Option<Rep>) with Fmt {
@@ -274,21 +368,61 @@ fn zeros(n: u64, value: Bool) with Fmt {
     f"[{n} x i8]{if value { " zeroinitializer" } else { "" }}, ".fmt()
 }
 
-// What a function answers: the unwind word, and its value beside it.
-fn answer(ret: Option<Rep>) with Fmt {
+// What a function answers: the unwind word, and its value beside it, but for one that crosses in
+// memory, at the address it takes first.
+fn answer(m: &Mir, ret: Option<Rep>) with Fmt {
     match ret {
-        Some(r) => f"{{ ptr, {r} }}".fmt(),
-        None => put_str("ptr"),
+        Some(r) if !apart(m, r) => f"{{ ptr, {r} }}".fmt(),
+        _ => put_str("ptr"),
     }
 }
 
+// The instructions of `f` past the baseline's, as an attribute.
+fn features(f: Fun) with Fmt {
+    if f.features == NONE { return };
+    put_str(" \"target-features\"=\"");
+    let first = true;
+    comptime for v in variants::<Feature>() {
+        if f.features.has([v] {}) {
+            f"{if first { "" } else { "," }}{Features::named([v] {})}".fmt();
+            first = false
+        }
+    };
+    put_str("\"")
+}
+
+// The room the calls of `f` pass vectors in, where they cross in memory.
+fn rooms(m: &Mir, f: Fun) with Fmt, Panic {
+    for k in f.code.at..f.code.at + f.code.len {
+        let Inst::Call(_, _, g, args) = m.code[k] else { continue };
+        let callee = m.funs[usize::from(g.0)];
+        for j in 0..args.len {
+            let r = m.reps[callee.params.at + j];
+            if apart(m, r) { room(Room(k, j), r) }
+        };
+        if let Some(r) = callee.ret { if apart(m, r) { room(Name::Answer(k), r) } }
+    }
+}
+
+fn room(n: Name, r: Rep) with Fmt {
+    f"  {n} = alloca [{bytes(r)} x i8], align {bytes(r)}\n".fmt()
+}
+
+// From this alignment on a slot is aligned by code: clang 23 moves the prologue that would align an
+// `alloca` and probe the stack into a `switch` arm, past which its jump table goes.
+const PAGE: u64 = 4096;
+
 fn function(m: &Mir, f: Fun, i: usize) with Fmt, Panic {
     put_str("\ndefine internal ");
-    answer(f.ret);
+    answer(m, f.ret);
     f" @f{i}(".fmt();
+    let first = !answers_apart(m, f);
+    if !first { f"ptr noundef {Out}".fmt() };
     for k in 0..f.params.len {
-        if 0 < k { put_str(", ") };
-        f"{m.reps[f.params.at + k]} noundef %p{k}".fmt()
+        if !first { put_str(", ") };
+        first = false;
+        let r = m.reps[f.params.at + k];
+        if apart(m, r) { f"ptr noundef {Given(k)}".fmt() } else { f"{r} noundef %p{k}".fmt() }
     }
     let hint = match f.inline {
         Some(Inline) => " inlinehint",
@@ -296,10 +430,25 @@ fn function(m: &Mir, f: Fun, i: usize) with Fmt, Panic {
         Some(InlineHint::Never) => " noinline",
         None => "",
     };
-    f") nounwind \"probe-stack\"=\"inline-asm\"{hint} {{ ; {m.texts[usize::from(f.label.0)].as_bytes()}\n".fmt();
+    f") nounwind \"probe-stack\"=\"inline-asm\"{hint}".fmt();
+    features(f);
+    f" {{ ; {m.texts[usize::from(f.label.0)].as_bytes()}\n".fmt();
     for k in 0..f.slots.len {
         let s = m.slots[f.slots.at + k];
-        f"  %s{k} = alloca [{s.size} x i8], align {s.align}\n".fmt()
+        if s.align < PAGE {
+            f"  %s{k} = alloca [{s.size} x i8], align {s.align}\n".fmt();
+            continue
+        };
+        let more = s.align - 16;
+        f"  %s{k}.at = alloca [{s.size + more} x i8], align 16\n".fmt();
+        f"  %s{k}.up = getelementptr inbounds i8, ptr %s{k}.at, i64 {more}\n".fmt();
+        f"  %s{k} = call ptr @llvm.ptrmask.p0.i64(ptr %s{k}.up, i64 -{s.align})\n".fmt()
+    }
+    if m.featured {
+        rooms(m, f);
+        for r in &m.reps[f.params.at..f.params.at + f.params.len], k in 0.., i in 0u32.. {
+            if apart(m, *r) { fetch(Param(i), *r, Given(k), bytes(*r)) }
+        }
     }
     for k in f.code.at..f.code.at + f.code.len { inst(m, f, k, m.code[k]) }
     put_str("}\n")
@@ -309,29 +458,21 @@ fn function(m: &Mir, f: Fun, i: usize) with Fmt, Panic {
 fn inst(m: &Mir, f: Fun, k: usize, i: Inst) with Fmt, Panic {
     match i {
         Inst::Label(l) => f"{l}:\n".fmt(),
-        Load(d, Truths(n, w), p, a) => {
-            f"  {d}a = load <{n} x i{w}>, ptr {p}, align {a}\n".fmt();
-            f"  {d} = trunc <{n} x i{w}> {d}a to <{n} x i1>\n".fmt()
-        },
-        Load(d, r, p, a) => f"  {d} = load {r}, ptr {p}, align {a}\n".fmt(),
-        Store(Truths(n, w), v, p, a) => {
-            f"  %i{k} = sext <{n} x i1> {v} to <{n} x i{w}>\n".fmt();
-            f"  store <{n} x i{w}> %i{k}, ptr {p}, align {a}\n".fmt()
-        },
-        Store(r, v, p, a) => f"  store {r} {v}, ptr {p}, align {a}\n".fmt(),
+        Load(d, r, p, a) => fetch(Val::Reg(d), r, Of(p), a),
+        Store(r, v, p, a) => leave(Extra(k), r, v, Of(p), a),
         Copy(to, from, n) => f"  call void @llvm.memcpy.p0.p0.i64(ptr {to}, ptr {from}, i64 {n}, i1 false)\n".fmt(),
         Move(to, from, n) => f"  call void @llvm.memmove.p0.p0.i64(ptr {to}, ptr {from}, i64 {n}, i1 false)\n".fmt(),
         Fill(to, b, n) => f"  call void @llvm.memset.p0.i64(ptr {to}, i8 {b}, i64 {n}, i1 false)\n".fmt(),
         Offset(d, p, n, s) => f"  {d} = getelementptr [{s} x i8], ptr {p}, i64 {n}\n".fmt(),
         Within(d, p, n, s) => f"  {d} = getelementptr inbounds [{s} x i8], ptr {p}, i64 {n}\n".fmt(),
-        Inst::Bin(d, o, r, a, b) => binary(d, o, r, a, b),
+        Inst::Bin(d, o, r, a, b) => binary(f, d, o, r, a, b),
         Inst::Un(d, o, r, a) => unary(d, o, r, a),
         Inst::Test(d, o, r, a, b) => f"  {d} = {test(o)} {r} {a}, {b}\n".fmt(),
         Inst::Cast(d, o, from, to, v) => convert(d, o, from, to, v),
         Inst::Select(d, r, c, a, b) => {
             f"  {d} = select ".fmt();
             match r {
-                Lanes(n, _) | Truths(n, _) => f"<{n} x i1>".fmt(),
+                Lanes(n, _) | Truths(n, _) | Reals(n, _) => f"<{n} x i1>".fmt(),
                 _ => put_str("i1"),
             };
             f" {c}, {r} {a}, {r} {b}\n".fmt()
@@ -366,19 +507,36 @@ fn inst(m: &Mir, f: Fun, k: usize, i: Inst) with Fmt, Panic {
         Second(d, v) => f"  {d} = extractvalue {{ ptr, i64 }} {v}, 1\n".fmt(),
         Inst::Call(value, u, g, args) => {
             let callee = m.funs[usize::from(g.0)];
+            for j in 0..args.len {
+                let r = m.reps[callee.params.at + j];
+                if apart(m, r) {
+                    leave(Widened(k, j), r, m.args[args.at + j], Room(k, j), bytes(r))
+                }
+            };
+            let elsewhere = answers_apart(m, callee);
             // The pair a call with a value answers is named after its unwind word.
             match callee.ret {
-                Some(_) => f"  {u}a = call ".fmt(),
-                None => f"  {u} = call ".fmt(),
+                Some(_) if !elsewhere => f"  {u}a = call ".fmt(),
+                _ => f"  {u} = call ".fmt(),
             };
-            answer(callee.ret);
+            answer(m, callee.ret);
             f" @f{g.0}(".fmt();
+            if elsewhere { f"ptr {Name::Answer(k)}{if args.len == 0 { "" } else { ", " }}".fmt() };
             for j in 0..args.len {
                 if 0 < j { put_str(", ") };
-                f"{m.reps[callee.params.at + j]} {m.args[args.at + j]}".fmt()
+                let r = m.reps[callee.params.at + j];
+                if apart(m, r) {
+                    f"ptr {Room(k, j)}".fmt()
+                } else {
+                    f"{r} {m.args[args.at + j]}".fmt()
+                }
             }
             put_str(")\n");
-            if let Some(r) = callee.ret {
+            if elsewhere {
+                if let (Some(r), Some(v)) = (callee.ret, value) {
+                    fetch(Val::Reg(v), r, Name::Answer(k), bytes(r))
+                }
+            } else if let Some(r) = callee.ret {
                 f"  {u} = extractvalue {{ ptr, {r} }} {u}a, 0\n".fmt();
                 if let Some(v) = value { f"  {v} = extractvalue {{ ptr, {r} }} {u}a, 1\n".fmt() }
             }
@@ -390,12 +548,26 @@ fn inst(m: &Mir, f: Fun, k: usize, i: Inst) with Fmt, Panic {
                 None => put_str("  call "),
             };
             result(s.ret);
-            f" @weir_rt_{s.name}(".fmt();
-            for &c in s.params, j in 0.. {
-                let (r, _) = param(c);
-                f"{if j == 0 { "" } else { ", " }}{r} {m.args[args.at + j]}".fmt()
-            }
-            put_str(")\n")
+            f" @{g.prefix()}{s.name}".fmt();
+            operands(m, s.params, args)
+        },
+        Inst::Foreign(value, g, args) => {
+            let c = m.imports[usize::from(g.0)];
+            match value {
+                Some(v) => f"  {v} = call ".fmt(),
+                None => put_str("  call "),
+            };
+            result(c.ret);
+            f" @{m.texts[usize::from(c.symbol.0)].as_bytes()}".fmt();
+            operands(m, m.texts[usize::from(c.params.0)].as_bytes(), args)
+        },
+        CallAt(u, g, a, how) => f"  {u} = call ptr {g}(ptr {a}, i8 {how})\n".fmt(),
+        Open(_, _) | Close | Step(_, _, _, _, _) | Suspend(_, _, _) | Cancelled(_) | Left(_) => {
+            Panic.panic("`native::step` splits what suspends")
+        },
+        Past(_, _, _) => Panic.panic("`native::step` splits what suspends"),
+        Shield(_) | Seat(_, _, _) | StepFun(_, _, _, _) | Inst::Frame(_, _, _) | Chunk(_, _) => {
+            Panic.panic("`native::step` splits what suspends")
         },
         Jump(l) => f"  br label %{l}\n".fmt(),
         Branch(c, a, b) => f"  br i1 {c}, label %{a}, label %{b}\n".fmt(),
@@ -414,6 +586,10 @@ fn inst(m: &Mir, f: Fun, k: usize, i: Inst) with Fmt, Panic {
         Return(u, v) => {
             let Some(r) = f.ret else { return f"  ret ptr {u}\n".fmt() };
             let Some(v) = v else { Panic.panic("a function with a result returns one") };
+            if apart(m, r) {
+                leave(Extra(k), r, v, Out, bytes(r));
+                return f"  ret ptr {u}\n".fmt()
+            };
             f"  %i{k}a = insertvalue {{ ptr, {r} }} poison, ptr {u}, 0\n".fmt();
             f"  %i{k} = insertvalue {{ ptr, {r} }} %i{k}a, {r} {v}, 1\n".fmt();
             f"  ret {{ ptr, {r} }} %i{k}\n".fmt()
@@ -422,7 +598,7 @@ fn inst(m: &Mir, f: Fun, k: usize, i: Inst) with Fmt, Panic {
     }
 }
 
-fn binary(d: Reg, o: Bin, r: Rep, a: Val, b: Val) with Fmt, Panic {
+fn binary(f: Fun, d: Reg, o: Bin, r: Rep, a: Val, b: Val) with Fmt, Panic {
     match form(o) {
         Plain(name) => f"  {d} = {name} {r} {a}, {b}\n".fmt(),
         Call(name) => f"  {d} = call {r} @llvm.{name}.{Mangled(r)}({r} {a}, {r} {b})\n".fmt(),
@@ -439,17 +615,58 @@ fn binary(d: Reg, o: Bin, r: Rep, a: Val, b: Val) with Fmt, Panic {
             };
             f"  {d} = trunc {w} {d}d to {r}\n".fmt()
         },
-        Lookup => lookup(d, r, a, b),
+        Lookup if f.features.has(Feature::Sse42) => shuffled(d, o, r, a, b),
+        Lookup => lookup(d, o, r, a, b),
+        Pairs(ext) => pairs(d, ext, r, a, b),
     }
 }
 
-// Lane `k` of `d` is byte `v[k] & 15` of the 16 of `t`. The baseline has no byte shuffle whose
-// indices are not constant, so it is a tree of selects over the table's bytes, each in every
-// lane: by bit 0 of the indices the 16 become 8, by bit 1 they become 4, then 2, then 1.
-fn lookup(d: Reg, r: Rep, v: Val, t: Val) with Fmt, Panic {
+// The lanes `first`, `first + step`… of a vector, `n` of them; the greatest `u32` steps back by 1.
+struct Every(u32, u32, u32): copy;
+
+impl Display for Every {
+    fn fmt(&self) with Fmt {
+        let Every(first, step, n) = *self;
+        f"<{n} x i32> <".fmt();
+        for k in 0..n { f"{if k == 0 { "" } else { ", " }}i32 {first +% k *% step}".fmt() };
+        put_str(">")
+    }
+}
+
+// The even lanes of `a` and `b` multiplied, and the odd ones, twice as wide, and the products added.
+fn pairs(d: Reg, ext: Str, r: Rep, a: Val, b: Val) with Fmt, Panic {
+    let Lanes(n, w) = r else { Panic.panic("neighbours are a vector's lanes") };
+    let half = Lanes(n / 2, w);
+    let wide = Lanes(n / 2, w * 2);
+    for odd in 0u32..2 {
+        let at = Every(odd, 2, n / 2);
+        f"  {d}a{odd} = shufflevector {r} {a}, {r} poison, {at}\n".fmt();
+        f"  {d}b{odd} = shufflevector {r} {b}, {r} poison, {at}\n".fmt();
+        f"  {d}c{odd} = {ext} {half} {d}a{odd} to {wide}\n".fmt();
+        f"  {d}d{odd} = sext {half} {d}b{odd} to {wide}\n".fmt();
+        f"  {d}p{odd} = mul {wide} {d}c{odd}, {d}d{odd}\n".fmt()
+    }
+    if ext == "zext" {
+        f"  {d} = call {wide} @llvm.sadd.sat.{Mangled(wide)}({wide} {d}p0, {wide} {d}p1)\n".fmt()
+    } else {
+        f"  {d} = add {wide} {d}p0, {d}p1\n".fmt()
+    }
+}
+
+// Lane `k` of `d` is byte `v[k] & 15` of the 16 of `t`, or of the 16 of `t` that lane `k` is among.
+// The baseline has no byte shuffle whose indices are not constant, so it is a tree of selects over
+// the table's bytes, each in every lane: by bit 0 of the indices the 16 become 8, by bit 1 they
+// become 4, then 2, then 1.
+fn lookup(d: Reg, o: Bin, r: Rep, v: Val, t: Val) with Fmt, Panic {
     let Lanes(n, _) = r else { Panic.panic("a table is read by a vector") };
     for j in 0..16 {
-        f"  {d}t0.{j} = shufflevector <16 x i8> {t}, <16 x i8> poison, <{n} x i32> splat (i32 {j})\n".fmt()
+        if o is LookupWide {
+            f"  {d}t0.{j} = shufflevector {r} {t}, {r} poison, <{n} x i32> <".fmt();
+            for k in 0..n { f"{if k == 0 { "" } else { ", " }}i32 {k / 16 * 16 + j}".fmt() };
+            put_str(">\n")
+        } else {
+            f"  {d}t0.{j} = shufflevector <16 x i8> {t}, <16 x i8> poison, <{n} x i32> splat (i32 {j})\n".fmt()
+        }
     }
     let left: u32 = 16;
     for bit in 0u32..4 {
@@ -462,6 +679,35 @@ fn lookup(d: Reg, r: Rep, v: Val, t: Val) with Fmt, Panic {
         }
     }
     f"  {d} = bitcast {r} {d}t4.0 to {r}\n".fmt()
+}
+
+// `lookup` lane by lane, which LLVM makes one byte shuffle of for each 16 lanes, or 32, where the
+// function's instructions have one.
+fn shuffled(d: Reg, o: Bin, r: Rep, v: Val, t: Val) with Fmt, Panic {
+    let Lanes(n, _) = r else { Panic.panic("a table is read by a vector") };
+    f"  {d}m = and {r} {v}, splat (i8 15)\n".fmt();
+    if o is LookupWide {
+        for c in 0..n / 16 {
+            f"  {d}s{c} = shufflevector {r} {t}, {r} poison, {Every(16 * c, 1, 16)}\n".fmt()
+        }
+    };
+    let part = Lanes(if n < 32 { n } else { 32 }, 8);
+    let count = if n < 32 { n } else { 32 };
+    for k in 0..n {
+        let at = k % count;
+        f"  {d}i{k} = extractelement {r} {d}m, i64 {k}\n".fmt();
+        f"  {d}x{k} = extractelement <16 x i8> ".fmt();
+        if o is LookupWide { f"{d}s{k / 16}".fmt() } else { t.fmt() };
+        f", i8 {d}i{k}\n".fmt();
+        f"  {d}y{k} = insertelement {part} ".fmt();
+        if at == 0 { put_str("poison") } else { f"{d}y{k - 1}".fmt() };
+        f", i8 {d}x{k}, i64 {at}\n".fmt()
+    }
+    if count == n {
+        f"  {d} = bitcast {r} {d}y{n - 1} to {r}\n".fmt()
+    } else {
+        f"  {d} = shufflevector {part} {d}y31, {part} {d}y63, {Every(0, 1, 64)}\n".fmt()
+    }
 }
 
 fn unary(d: Reg, o: Un, r: Rep, a: Val) with Fmt, Panic {
@@ -491,8 +737,8 @@ fn unary(d: Reg, o: Un, r: Rep, a: Val) with Fmt, Panic {
         Un::FTrunc => call("trunc", ""),
         FRound => call("round", ""),
         Splat => {
-            let Lanes(n, w) = r else { Panic.panic("a splat is a vector") };
-            f"  {d}a = insertelement {r} poison, i{w} {a}, i64 0\n".fmt();
+            let (Lanes(n, _) | Reals(n, _)) = r else { Panic.panic("a splat is a vector") };
+            f"  {d}a = insertelement {r} poison, {lane(r)} {a}, i64 0\n".fmt();
             f"  {d} = shufflevector {r} {d}a, {r} poison, <{n} x i32> zeroinitializer\n".fmt()
         },
         AnyLane | ReduceOr => reduce(d, "or", r, a),
@@ -503,6 +749,13 @@ fn unary(d: Reg, o: Un, r: Rep, a: Val) with Fmt, Panic {
         ReduceMinU => reduce(d, "umin", r, a),
         ReduceMaxS => reduce(d, "smax", r, a),
         ReduceMaxU => reduce(d, "umax", r, a),
+        Reverse => {
+            let (Lanes(n, _) | Reals(n, _)) = r else { Panic.panic("only a vector has lanes") };
+            f"  {d} = shufflevector {r} {a}, {r} poison, {Every(n - 1, 0xFFFF_FFFF, n)}\n".fmt()
+        },
+        ReduceFAdd => halved(d, None, r, a),
+        ReduceFMin => halved(d, Some("minimumnum"), r, a),
+        ReduceFMax => halved(d, Some("maximumnum"), r, a),
         LaneBits => {
             let Truths(n, _) = r else { Panic.panic("a mask's bits are of a mask") };
             if n == 64 { return f"  {d} = bitcast {r} {a} to i64\n".fmt() };
@@ -510,6 +763,26 @@ fn unary(d: Reg, o: Un, r: Rep, a: Val) with Fmt, Panic {
             f"  {d} = zext i{n} {d}a to i64\n".fmt()
         },
     }
+}
+
+// The lanes of floats of `a` combined by the intrinsic `by`, or added, each half with the other
+// until one is left: the order the interpreter adds them in.
+fn halved(d: Reg, by: Option<Str>, r: Rep, a: Val) with Fmt, Panic {
+    let Reals(n, w) = r else { Panic.panic("a vector of floats") };
+    // Each round's vector is named after its lanes.
+    f"  {d}v{n} = bitcast {r} {a} to {r}\n".fmt();
+    while 1 < n {
+        let whole = Reals(n, w);
+        let half = Reals(n / 2, w);
+        f"  {d}l{n} = shufflevector {whole} {d}v{n}, {whole} poison, {Every(0, 1, n / 2)}\n".fmt();
+        f"  {d}h{n} = shufflevector {whole} {d}v{n}, {whole} poison, {Every(n / 2, 1, n / 2)}\n".fmt();
+        match by {
+            Some(name) => f"  {d}v{n / 2} = call {half} @llvm.{name}.{Mangled(half)}({half} {d}l{n}, {half} {d}h{n})\n".fmt(),
+            None => f"  {d}v{n / 2} = fadd {half} {d}l{n}, {d}h{n}\n".fmt(),
+        };
+        n /= 2
+    }
+    f"  {d} = extractelement {Reals(1, w)} {d}v1, i64 0\n".fmt()
 }
 
 // The lanes of `a` combined by `name`.
@@ -528,6 +801,7 @@ fn convert(d: Reg, o: Cast, from: Rep, to: Rep, v: Val) with Fmt {
         FExt => "fpext",
         Same => "bitcast",
         PtrToInt => "ptrtoint",
+        IntToPtr => "inttoptr",
         FToS => return saturated(d, "fptosi", from, to, v),
         FToU => return saturated(d, "fptoui", from, to, v),
     };

@@ -160,6 +160,14 @@ fn idiom_blocks_are_canonical() {
     doc_blocks_are_canonical("docs/idioms.md");
 }
 
+/// The agent skill's pages likewise.
+#[test]
+fn skill_blocks_are_canonical() {
+    for page in common::SKILL_PAGES {
+        doc_blocks_are_canonical(page);
+    }
+}
+
 fn doc_blocks_are_canonical(doc: &str) {
     let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(doc))
         .unwrap_or_else(|e| panic!("read {doc}: {e}"));

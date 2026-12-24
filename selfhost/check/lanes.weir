@@ -1,0 +1,170 @@
+// The vector built-ins whose operands are not of one type (docs/core.md R-IntLit clauses 4 to 6).
+use ast::{Call, Lane, Mutability};
+use builtin::{Lanes};
+use check::builtin::{lane_ty, plain, supplied, typed};
+use check::cx::{Cx};
+use check::expr::{line_of};
+use check::formed::{formed};
+use check::place::{operand};
+use check::report::{Report, Rule};
+use check::same::{as_long};
+use check::sig::{Sig, Targs};
+use check::types::{ERROR, Len, Ty, TyId, UNIT};
+use check::written::{written};
+use refuse::{Refuse};
+use token::{IntTy};
+
+pub fn call(cx: &mut Cx, l: Lanes, s: Sig, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+    match l {
+        Select => select(cx, c),
+        Lookup16 => lookup(cx, s, c),
+        Madd => pairs(cx, s, c, (IntTy::I16, IntTy::I16), IntTy::I32),
+        SaturatingMadd => pairs(cx, s, c, (IntTy::U8, IntTy::I8), IntTy::I16),
+        FromArray => from_array(cx, c),
+        Bitcast => bitcast(cx, c),
+        Load | Store => moved(cx, l, s, c),
+        Splat | Eq | Lt | Le | Gt | Ge | Any | All | Bits | Count | First => plain(cx, s, c, None),
+        ToArray | Lane | WithLane | Reverse => plain(cx, s, c, None),
+    }
+}
+
+// The bytes of a lane.
+fn bytes(l: Lane) -> u64 {
+    match l {
+        Int(I8 | IntTy::U8) => 1,
+        Int(I16 | U16) => 2,
+        Int(I32 | U32) | Float(F32) => 4,
+        Int(I64 | U64 | Isize | Usize) | Float(F64) => 8,
+    }
+}
+
+// Whether a vector may have `n` lanes `l`: a power of two of them, at most 64 bytes.
+pub fn is_vector(n: u64, l: Lane) -> Bool {
+    n is 1 | 2 | 4 | 8 | 16 | 32 | 64 && n *% bytes(l) <= 64
+}
+
+// Reports operand `i` of `c`.
+fn refused(cx: &Cx, c: &Call, i: usize) -> TyId with Panic, Report {
+    wrong(Rule::Type, line_of(cx, &c.args[i]));
+    ERROR
+}
+
+// `simd_select(m, a, b)`: the mask is of the vectors' lanes.
+fn select(cx: &mut Cx, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+    let m = operand(cx, &c.args[0], None);
+    let a = operand(cx, &c.args[1], None);
+    let vector = cx.ty(a) is Ty::Simd(_, _);
+    let b = operand(cx, &c.args[2], if vector { Some(a) } else { None });
+    if vector { check::expr::expect_at(cx, line_of(cx, &c.args[2]), a, b) };
+    if m == ERROR || a == ERROR || b == ERROR { return ERROR };
+    match (cx.ty(m), cx.ty(a)) {
+        (Ty::Mask(n, l), Ty::Simd(o, k)) => if as_long(n, o) && l == k {
+            a
+        } else {
+            refused(cx, c, 0)
+        },
+        _ => refused(cx, c, 0),
+    }
+}
+
+// The types of two operands.
+fn two(cx: &mut Cx, s: Sig, c: &Call) -> (TyId, TyId) with Alloc, Panic, Report, Refuse {
+    let got = typed(cx, s, c, None).got;
+    let got = cx.types.tys(got);
+    (got[0], got[1])
+}
+
+fn is_literal(n: Len) -> Option<u64> {
+    if let Len::Lit(n) = n { Some(n) } else { None }
+}
+
+// The lane count of `t`, a vector of `lane`s; `None` inside where it is a `const` not known.
+fn lanes_of(cx: &Cx, t: TyId, lane: IntTy) -> Option<Option<u64>> with Panic {
+    let Ty::Simd(n, Lane::Int(i)) = cx.ty(t) else { return None };
+    if i == lane { Some(is_literal(n)) } else { None }
+}
+
+// `simd_lookup16(v, t)`: a table for every 16 lanes, or one for all of them.
+fn lookup(cx: &mut Cx, s: Sig, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+    let (v, t) = two(cx, s, c);
+    if v == ERROR || t == ERROR { return ERROR };
+    let Some(n) = lanes_of(cx, v, IntTy::U8) else { return refused(cx, c, 0) };
+    if let Some(n) = n { if n < 16 { return refused(cx, c, 0) } };
+    let fits = match (lanes_of(cx, t, IntTy::U8), n) {
+        (Some(Some(m)), Some(n)) => m == 16 || m == n,
+        (Some(_), _) => true,
+        (None, _) => false,
+    };
+    if fits { v } else { refused(cx, c, 1) }
+}
+
+// `simd_madd(a, b)` of lanes `of.0` and `of.1`, pairs of which add up to one of `wide`.
+fn pairs(cx: &mut Cx, s: Sig, c: &Call, of: (IntTy, IntTy), wide: IntTy) -> TyId with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
+    let (a, b) = two(cx, s, c);
+    if a == ERROR || b == ERROR { return ERROR };
+    let Some(Some(n)) = lanes_of(cx, a, of.0) else { return refused(cx, c, 0) };
+    if n < 2 { return refused(cx, c, 0) };
+    if lanes_of(cx, b, of.1) != Some(Some(n)) { return refused(cx, c, 1) };
+    cx.types.of(Ty::Simd(Len::Lit(n / 2), Lane::Int(wide)))
+}
+
+fn from_array(cx: &mut Cx, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+    let a = operand(cx, &c.args[0], None);
+    if a == ERROR { return ERROR };
+    let Ty::Array(n, t) = cx.ty(a) else { return refused(cx, c, 0) };
+    let lane = match cx.ty(t) {
+        Ty::Fixed(i) => Lane::Int(i),
+        Ty::Float(f) => Lane::Float(f),
+        Ty::Error => return ERROR,
+        _ => return refused(cx, c, 0),
+    };
+    let v = cx.types.of(Ty::Simd(n, lane));
+    let at = replace(&mut cx.at, line_of(cx, &c.args[0]));
+    let v = if formed(cx, v) { v } else { ERROR };
+    cx.at = at;
+    v
+}
+
+// `simd_bitcast<W>(v)`: `W` is as many bytes.
+fn bitcast(cx: &mut Cx, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+    let v = operand(cx, &c.args[0], None);
+    let w = if c.targs.len() == 1 { written(cx, &c.targs[0]) } else { ERROR };
+    if v == ERROR { return ERROR };
+    let Ty::Simd(n, l) = cx.ty(v) else { return refused(cx, c, 0) };
+    if w == ERROR { return ERROR };
+    let Ty::Simd(m, k) = cx.ty(w) else { return cx.wrong(Rule::Type) };
+    match (is_literal(n), is_literal(m)) {
+        (Some(n), Some(m)) if is_vector(n, l) && is_vector(m, k) => {
+            if n *% bytes(l) != m *% bytes(k) { return cx.wrong(Rule::Type) };
+            w
+        },
+        _ => w,
+    }
+}
+
+// `simd_load<V>[p](s, i)`, `simd_store[p](s, i, v)`: the view is of the vector's lanes.
+fn moved(cx: &mut Cx, l: Lanes, s: Sig, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+    let writes = l is Store;
+    let named = if writes || c.targs.len() != 1 { ERROR } else { written(cx, &c.targs[0]) };
+    supplied(cx, s.caps, c);
+    // The vector `simd_load` names is no operand's type.
+    let got = typed(cx, Sig { targs: Targs::Exactly(0), ..s }, c, None).got;
+    let got = cx.types.tys(got);
+    if got.contains(&ERROR) { return ERROR };
+    let v = if writes { got[2] } else { named };
+    let from = got[0];
+    if v == ERROR { return ERROR };
+    let Ty::Simd(_, lane) = cx.ty(v) else {
+        return if writes { refused(cx, c, 2) } else { cx.wrong(Rule::Type) }
+    };
+    let Some((m, e)) = cx.types.viewed(from) else { return refused(cx, c, 0) };
+    if writes && !(m is Mutability::Mut) { return refused(cx, c, 0) };
+    let lane = cx.types.of(lane_ty(lane));
+    if e != lane && !cx.types.has_error(e) { return refused(cx, c, 0) };
+    if writes { UNIT } else { v }
+}

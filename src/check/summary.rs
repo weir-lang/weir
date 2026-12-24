@@ -299,6 +299,9 @@ pub(super) struct InstSummary {
     /// (entered, receiving) capability parameters, by index: the caller checks that the first
     /// is not, and does not reach through Δ_inst, the second (R-NoReentry).
     pub(super) cap_reenters: BTreeSet<(usize, usize)>,
+    /// Code taking edges the body hands to a suspending op of a capability parameter (by index),
+    /// whose `with` the handlers it takes them to must enclose (R-Envelope clause 13).
+    pub(super) kept: BTreeSet<Kept>,
     /// Capability parameters, by index, whose suspending clauses (or Δ_inst's) the body's
     /// cleanup on an abort may run (`Eff::cleanup_on`, R-FrameAlloc clause 8).
     pub(super) cleanup_on: BTreeSet<usize>,
@@ -368,6 +371,7 @@ impl PartialEq for InstSummary {
             borrows_caps,
             holds_caps,
             cap_reenters,
+            kept,
             cleanup_on,
             gets,
             puts,
@@ -394,6 +398,7 @@ impl PartialEq for InstSummary {
             && *borrows_caps == o.borrows_caps
             && *holds_caps == o.holds_caps
             && *cap_reenters == o.cap_reenters
+            && *kept == o.kept
             && *cleanup_on == o.cleanup_on
             && *gets == o.gets
             && *puts == o.puts
@@ -719,6 +724,7 @@ pub(super) fn optimistic(idx: &Index<'_>, params: &[Param], bounds: Vec<CapBound
         borrows_caps: BTreeSet::new(),
         holds_caps: BTreeSet::new(),
         cap_reenters: BTreeSet::new(),
+        kept: BTreeSet::new(),
         cleanup_on: BTreeSet::new(),
         gets: BTreeSet::new(),
         puts: BTreeSet::new(),

@@ -195,7 +195,7 @@ impl Fuel {
 }
 
 /// The number of type constructors in `t`, if at most `cap`.
-fn ty_size_upto(t: &Ty, cap: usize) -> Option<usize> {
+pub(super) fn ty_size_upto(t: &Ty, cap: usize) -> Option<usize> {
     let mut n = 1usize;
     for c in t.children() {
         n += ty_size_upto(c, cap.checked_sub(n)?)?;

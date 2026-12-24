@@ -265,12 +265,7 @@ impl<'a> Emitter<'a> {
             self.call_rt(s, None, RtFn::Confine, &[&prog.authority.bits()]);
         }
         if inline {
-            ir!(
-                s,
-                "  %out = alloca {}, align {}",
-                self.ir(prog.main_ret),
-                self.alloca_align(prog.main_ret)
-            );
+            self.emit_alloca(s, "%out", prog.main_ret);
         }
         ir!(s, "  %res = call {ret_ty} @{}({args})", prog.entry);
         ir!(s, "  %unw = extractvalue {ret_ty} %res, 0");

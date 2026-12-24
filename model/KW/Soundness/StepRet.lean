@@ -228,7 +228,7 @@ theorem ret_let {x : String} {body : Expr} {env' : Env} (hwf : WfState p C s) (h
       exact ⟨h1, h4, h3, fun _ => ⟨h5, ⟨u, rfl, h7⟩, h6⟩⟩
   simp only [retFrame]
   rw [wp_bind]; refine wp_newCell _ _ ?_
-  rw [wp_bind, noteOwnerDecl_eq (vty_ne_box hv.vty), wp_pure]
+  rw [wp_bind, noteOwnerDecl_eq (vty_ne_box hv.vty) (holdsBox_of_vty hv.vty), wp_pure]
   rw [wp_bind]; refine wp_push _ ?_
   rw [wp_pure]
   have hagree : StoreAgree (· < s.cells.length) (s.store g)
@@ -424,8 +424,8 @@ theorem ret_seq {b : Expr} {env' : Env} (hwf : WfState p C s) (hm : s.mode = .re
   obtain ⟨hco, hsus, hcc⟩ := hcode (vty_ne_never hv.vty)
   obtain ⟨hmd, ob, hchk, rfl, hab, habok, hle⟩ := hb (vty_ne_never hv.vty)
   simp only [retFrame]
-  rw [wp_bind, droppedAt_eq (vty_ne_box hv.vty)]
-  refine wp_dropped p _ _ hwf.prog (dropOK_of_vty hv.vty hmd) ?_
+  rw [wp_bind, droppedAt_eq (vty_ne_box hv.vty) (holdsBox_of_vty hv.vty)]
+  refine wp_droppedOwn p _ _ hwf.prog (dropOK_of_vty hv.vty hmd).1 ?_
   rw [wp_pure]
   refine ⟨hwf.prog, hwf.checked, hwf.frag, ⟨g, ?_⟩, ?_, inv_pop (s := s) (push := []) (by rfl) hm hk (by rfl) (by simp [liveFree]) (by simp [frameInst]) (by rintro x (hx | ⟨g, hg, hx⟩) <;> simp_all [modeCaps, frameCaps]) (Kept.of_eq rfl rfl) (fun _ _ _ h => nomatch h) (by simp) hwf.scope, hwf.frozen,
       hwf.noalias, hwf.acts, hwf.nabnd.pop0 hk rfl (NaFw.of_eq rfl rfl rfl) rfl fun a h => h,
@@ -693,7 +693,7 @@ theorem ret_dropBody {o : Nat} (hwf : WfState p C s) (hm : s.mode = .ret v)
   subst hvu
   simp only [retFrame]
   rw [wp_bind]
-  refine wp_dropped (g := g) p _ _ hwf.prog trivial ?_
+  refine wp_dropped (g := g) p _ _ hwf.prog ⟨trivial, by simp [holdsBox]⟩ ?_
   rw [wp_bind]; refine wp_modifyObj _ _ ?_
   rw [wp_pure]
   have hagree : ∀ S, StoreAgree S (s.store g)
@@ -763,7 +763,7 @@ theorem ret_cleanup {u : Unwind} (hwf : WfState p C s) (hm : s.mode = .ret v)
   subst hvu
   simp only [retFrame]
   rw [wp_bind]
-  refine wp_dropped (g := g) p _ _ hwf.prog trivial ?_
+  refine wp_dropped (g := g) p _ _ hwf.prog ⟨trivial, by simp [holdsBox]⟩ ?_
   rw [wp_pure]
   refine ⟨hwf.prog, hwf.checked, hwf.frag, ⟨g, hpay, Γ, env, w, n, hreal, henv, hw, hn,
     hfb, hu⟩, ?_,

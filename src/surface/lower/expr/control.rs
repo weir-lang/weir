@@ -965,6 +965,40 @@ impl BodyLowerer<'_> {
         let (place, borrowed) = loop_source(iter);
         let view = self.view_of(place);
         let array = view.is_array();
+        if let Shape::Range { inclusive } = view.shape {
+            if borrowed.is_some() {
+                let msg = "a range is a `copy` value, which a `for` counts through as it is: `for x in r`, without the borrow";
+                self.err(SRule::Type, iter.span, msg);
+                return self.error_node(span);
+            }
+            let counted = |r: &ast::Expr| {
+                let end = |f: &str| {
+                    let field = ast::ExprKind::Field(Box::new(r.clone()), ident(f, iter.span));
+                    Box::new(mk(field, iter.span))
+                };
+                let each = ast::ExprKind::For {
+                    label: label.cloned(),
+                    var: var.clone(),
+                    lo: end("start"),
+                    hi: end("end"),
+                    inclusive,
+                    body: body.clone(),
+                };
+                mk(each, span)
+            };
+            if stable_path(iter) {
+                return self.lower_expr(&counted(iter), expected);
+            }
+            self.next_b += 1;
+            let c = format!("__c{}", self.next_b);
+            self.made.push(Made::Temp {
+                name: c.clone(),
+                of: iter.span,
+            });
+            let each = counted(&name(&c, iter.span));
+            let whole = block(vec![let_(&c, iter.clone(), iter.span)], Some(each), span);
+            return self.lower_expr(&mk(ast::ExprKind::Block(whole), span), expected);
+        }
         if !view.is_view() && !array {
             if let Some(mutable) = borrowed
                 && self.indexable(place, mutable)
@@ -1014,9 +1048,9 @@ impl BodyLowerer<'_> {
             return self.lower_expr(&pull, expected);
         }
         // An index can change in the body; read the source once, even for `&rows[i]`. A `Panic`
-        // checks each read of a field of a handler's state, so the body may write it, as it may
-        // a local it loops over.
-        let unnamed = !array && self.under_state(place) && !self.caps.has(RootEffect::Panic);
+        // checks each read of a path no fact names, so the body may write it, as it may a local
+        // it loops over.
+        let unnamed = !array && !self.caps.has(RootEffect::Panic) && self.nameless(place);
         if (borrowed.is_some() || view.borrow.is_some()) && (!stable_path(place) || unnamed) {
             // A place that is a borrow is reborrowed: a borrow of it would be no view.
             let source = match (borrowed, view.borrow) {
@@ -1172,9 +1206,30 @@ impl BodyLowerer<'_> {
         Some((let_(&c, held, base.span), lent))
     }
 
+    /// Whether no fact names the length of the path `place`: it is `under_state`, or a field
+    /// reached through a `Box`.
+    fn nameless(&mut self, place: &ast::Expr) -> bool {
+        self.under_state(place) || self.boxed(place)
+    }
+
+    /// Whether the path `place` passes through a `Box`.
+    fn boxed(&mut self, place: &ast::Expr) -> bool {
+        let ast::ExprKind::Field(base, _) = &place.kind else {
+            return false;
+        };
+        let here = self.peek(base, |s, t| {
+            let mut t = s.infer.shallow_resolve(t);
+            while let ITy::Borrow(_, inner, _) = t {
+                t = s.infer.shallow_resolve(inner);
+            }
+            matches!(t, ITy::Boxed(..))
+        });
+        here || self.boxed(base)
+    }
+
     /// Whether a length fact can name `place`.
-    fn named(&self, place: &ast::Expr) -> bool {
-        stable_path(place) && !self.under_state(place)
+    fn named(&mut self, place: &ast::Expr) -> bool {
+        stable_path(place) && !self.nameless(place)
     }
 
     /// One counted loop. Bind all its elements before introducing any pattern names: a
@@ -1218,11 +1273,11 @@ impl BodyLowerer<'_> {
             let local = format!("__z{b}_{k}");
             let init = match &c.source {
                 ast::ZipSource::Range { hi: Some(hi), .. } => {
-                    let msg = "a counter of a lockstep `for` is `lo..`, with no end: the loop runs as long as its other sources, whose lengths must be equal";
+                    let msg = "a range with an end stands beside counters `lo..` alone in a lockstep `for`: beside a source with a length, write the counter `lo..`, which the loop runs as long as that source";
                     self.err(SRule::Type, hi.span, msg);
                     return self.error_node(span);
                 }
-                ast::ZipSource::Range { lo, hi: None } => {
+                ast::ZipSource::Range { lo, hi: None, .. } => {
                     let Some(value) = self.counter(lo, &local, &i, &mut lets) else {
                         return self.error_node(span);
                     };
@@ -1314,7 +1369,7 @@ impl BodyLowerer<'_> {
             patterns.push(bind_item(&c.pattern, &temp));
         }
         let Some(((first, first_len, .., first_place), rest)) = sized.split_first() else {
-            let msg = "a lockstep `for` of counters alone has no end: give it a source with a length, a borrow of a `Buf<T>`, a `[T]` or an array";
+            let msg = "a lockstep `for` of counters alone has no end: give one of them its end, `lo..hi`, or give the loop a source with a length, a borrow of a `Buf<T>`, a `[T]` or an array";
             self.err(SRule::Type, span, msg);
             return self.error_node(span);
         };
@@ -1444,8 +1499,8 @@ impl BodyLowerer<'_> {
         Some(value)
     }
 
-    /// The one clause of `clauses` that is no counter, where it is of what a `for` pulls: an
-    /// iterator, or a borrow of a type that makes one.
+    /// The one clause of `clauses` that is no counter, where it is a range with an end or of what
+    /// a `for` pulls: an iterator, or a borrow of a type that makes one.
     fn lone_iterator(&mut self, clauses: &[ast::ZipClause]) -> Option<usize> {
         let mut items = (clauses.iter().enumerate())
             .filter(|(_, c)| !matches!(c.source, ast::ZipSource::Range { hi: None, .. }));
@@ -1453,15 +1508,15 @@ impl BodyLowerer<'_> {
             return None;
         };
         let ast::ZipSource::Items(e) = &c.source else {
-            return None;
+            return Some(k);
         };
         let view = self.view_of(loop_source(e).0);
         (!view.is_view() && !view.is_array()).then_some(k)
     }
 
-    /// `for x in it, i in lo.. { body }`, `it` (clause `k`) an iterator and every other clause a
-    /// counter: `{ let n = 0usize; for x in it { let i = lo + n; n = n +% 1; body } }`, the
-    /// sources evaluated once, left to right.
+    /// `for x in it, i in lo.. { body }`, `it` (clause `k`) an iterator or a range with an end
+    /// and every other clause a counter: `{ let n = 0usize; for x in it { let i = lo + n;
+    /// n = n +% 1; body } }`, the sources evaluated once, left to right.
     fn lower_for_counted(
         &mut self,
         k: usize,
@@ -1484,18 +1539,38 @@ impl BodyLowerer<'_> {
         let zero = mk(ast::ExprKind::Int(0, Some(IntTy::Usize)), span);
         let mut lets = vec![let_(&n, zero, span)];
         let (mut binds, mut patterns) = (Vec::new(), Vec::new());
+        // The loop evaluates its source after `lets`, so one written before a counter's start
+        // that runs code is evaluated there, a borrow as the borrow.
+        let held = clauses[k + 1..].iter().any(|c| {
+            matches!(&c.source, ast::ZipSource::Range { lo, .. }
+                if !matches!(lo.kind, ast::ExprKind::Int(..)))
+        });
         let mut pulled = None;
         for (j, c) in clauses.iter().enumerate() {
             let local = format!("__z{b}_{j}");
             let temp = self.item_temp(b, j, &c.pattern);
             match &c.source {
+                ast::ZipSource::Range {
+                    lo,
+                    hi: Some(hi),
+                    inclusive,
+                } => {
+                    let mut end = |e: &ast::Expr, local: String| {
+                        if !held {
+                            return e.clone();
+                        }
+                        lets.push(let_(&local, e.clone(), e.span));
+                        self.made.push(Made::Temp {
+                            name: local.clone(),
+                            of: e.span,
+                        });
+                        name(&local, e.span)
+                    };
+                    let ends = (end(lo, local.clone()), end(hi, format!("{local}_end")));
+                    let source = Pulled::Range(Box::new(ends.0), Box::new(ends.1), *inclusive);
+                    pulled = Some((source, ident(&temp, c.pattern.span())));
+                }
                 ast::ZipSource::Items(e) => {
-                    // The loop evaluates its source after `lets`, so one written before a
-                    // counter's start that runs code is evaluated here, a borrow as the borrow.
-                    let held = clauses[k + 1..].iter().any(|c| {
-                        matches!(&c.source, ast::ZipSource::Range { lo, .. }
-                            if !matches!(lo.kind, ast::ExprKind::Int(..)))
-                    });
                     let source = match held {
                         true => {
                             lets.push(let_(&local, (**e).clone(), e.span));
@@ -1516,9 +1591,10 @@ impl BodyLowerer<'_> {
                         }
                         false => (**e).clone(),
                     };
+                    let source = Pulled::Items(Box::new(source));
                     pulled = Some((source, ident(&temp, c.pattern.span())));
                 }
-                ast::ZipSource::Range { lo, .. } => {
+                ast::ZipSource::Range { lo, hi: None, .. } => {
                     let Some(value) = self.counter(lo, &local, &n, &mut lets) else {
                         return self.error_node(span);
                     };
@@ -1536,11 +1612,23 @@ impl BodyLowerer<'_> {
         binds.push(ast::Stmt::Expr(mk(next, span)));
         binds.extend(patterns);
         let user = mk(ast::ExprKind::Block(body.clone()), body.span);
-        let each = ast::ExprKind::ForEach {
-            label: label.cloned(),
-            var,
-            iter: Box::new(iter),
-            body: block(binds, Some(user), body.span),
+        let label = label.cloned();
+        let body = block(binds, Some(user), body.span);
+        let each = match iter {
+            Pulled::Items(iter) => ast::ExprKind::ForEach {
+                label,
+                var,
+                iter,
+                body,
+            },
+            Pulled::Range(lo, hi, inclusive) => ast::ExprKind::For {
+                label,
+                var,
+                lo,
+                hi,
+                inclusive,
+                body,
+            },
         };
         let whole = block(lets, Some(mk(each, span)), span);
         self.lower_expr(&mk(ast::ExprKind::Block(whole), span), expected)
@@ -2034,6 +2122,14 @@ fn same_path(a: &ast::Expr, b: &ast::Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// What the counters of a lockstep `for` count beside.
+enum Pulled {
+    /// What a `for` pulls items from.
+    Items(Box<ast::Expr>),
+    /// `lo..hi`, or `lo..=hi`.
+    Range(Box<ast::Expr>, Box<ast::Expr>, bool),
 }
 
 fn stable_path(e: &ast::Expr) -> bool {

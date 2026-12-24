@@ -15,7 +15,7 @@ use elab::build_ty::{ty};
 use elab::cx::{Cx};
 use elab::hir::{Arm, BinOp, Block, Call, Cap, Closure, Count, Domain, Expr, ExprId};
 use elab::hir::{Form, Guard, Index, Init, Inits, Input, Match, Method, Moved, New, NewExpr};
-use elab::hir::{Pat, PatId, Piece, Stmt, StructLit, Type, TypeId, UnOp, With};
+use elab::hir::{Pat, PatId, Piece, Source, Stmt, StructLit, Type, TypeId, UnOp, With};
 use elab::name::{Fresh, Name, NONE, WILD};
 use refuse::{Refuse};
 use surface::token::{Sym, Tok};
@@ -647,24 +647,32 @@ fn lockstep(cx: &mut Cx, a: &At, i: Id) -> Expr with Alloc, Panic, Refuse {
     let label = a.label(cx, i);
     let inputs: Buf<Input> = Buf::new();
     let binds: Option<PatId> = None;
+    let inclusive = false;
     for c in a.tree.parts(i) {
         match a.tree.tok(c) {
             Some(Tok::Ident(_)) => {
                 let n = a.name(cx, c);
                 binds = Some(cx.hir.pat(Pat::Bind(n)))
             },
-            Some(Tok::Sym(Sym::DotDot | Sym::DotDotEq)) => {
+            Some(Tok::Sym(s @ (Sym::DotDot | Sym::DotDotEq))) => {
                 let last = inputs.last_mut().expect("a counter has its start");
-                last.counts = true
+                if let Source::Items(lo) = last.source { last.source = Source::From(lo) };
+                inclusive = s == Sym::DotDotEq
             },
             Some(_) => (),
             None if a.tree.is(c, Kind::Pattern) => binds = Some(pattern(cx, a, c)),
             None if a.tree.is(c, Kind::Block) => (),
             None => {
-                let source = expr(cx, a, c);
-                let p = binds.expect("a lockstep counter has no end");
-                binds = None;
-                inputs.push(Input { pattern: p, source, counts: false })
+                let e = expr(cx, a, c);
+                if let Some(pattern) = binds {
+                    binds = None;
+                    inputs.push(Input { pattern, source: Source::Items(e) });
+                    continue
+                };
+                let last = inputs.last_mut().expect("a range has its start");
+                if let Source::From(lo) = last.source {
+                    last.source = Source::Range { lo, hi: e, inclusive }
+                }
             },
         }
     };

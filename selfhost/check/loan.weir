@@ -1,0 +1,973 @@
+// Judges what a unit's values borrow, over the acts check::origin kept (docs/core.md R-Escape,
+// R-Loan *Exclusivity*). Forwards from the unit's start, each holder has the loans it may hold, one
+// that a write, a borrow or a move ended is marked, and a later use of its holder is the fault: no
+// liveness is asked for. Nodes are gone over until none learns more, and then once to report.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use ast::{Mutability};
+use check::canon::{is_trait};
+use check::cx::{Cap, Cx, LocalId, Self_, Shared, Source};
+use check::decl::{ALL, Lends, Op, Param};
+use check::kind::{parts};
+use check::origin;
+use check::origin::{Act, Answer, Covers, InstId, Loan, NONE, NodeId, Row, ValId};
+use check::path::{SELF, Step, is_frozen, is_inline, leads};
+use check::report::{Quiet, Report, Rule};
+use check::same::{alike};
+use check::types::{Region, Ty, TyId, UNIT};
+use elab::name::{Name};
+use table::{Span, rows};
+
+// A loan is named by the row that takes it.
+struct LoanId: forget copy {
+    row: usize,
+    // Whether it is lent on through a value that holds no `&mut`: shared, whatever it was taken as
+    // (R-Loan clause 21).
+    shared: Bool,
+    // Whether a loop's pass before took it: its next pass takes another, which ends it as any does.
+    past: Bool,
+}
+
+enum Holder: forget copy {
+    Local(LocalId),
+    Val(ValId),
+    // What an `&mut` parameter points to, storage that outlives the unit.
+    Behind(LocalId),
+    // An instance, by its fields.
+    Inst(InstId),
+}
+
+struct Held: forget copy {
+    by: Holder,
+    loan: LoanId,
+    // Whether the holder is the borrow itself, or holds it inline: not one behind it.
+    own: Bool,
+    // Where the holder got it.
+    line: u32,
+    // What ended it, which a later use of the holder is a fault for.
+    fate: Option<Fate>,
+    // Whether its place names other storage by now: a pointer on the way there was written.
+    loose: Bool,
+    // Whether the holder has some elements of the place alone.
+    part: Bool,
+    // Whether the holder borrows what a pointer in the place leads to, or may.
+    deep: Bool,
+}
+
+enum How: forget copy {
+    // By a write, or another borrow.
+    Written,
+    // By a use that may enter the instance whose state it borrows, on this line: that use is the
+    // fault, where the borrow is live after it.
+    Entered(u32),
+    // With the value it borrows, moved or ended.
+    Moved,
+}
+
+// What ended a loan, in row `at`.
+struct Fate: forget copy {
+    how: How,
+    // Whether what it borrows was moved or ended before that.
+    moved: Bool,
+    at: usize,
+}
+
+impl Eq for LoanId = DeriveEq;
+impl Eq for Holder = DeriveEq;
+impl Eq for How = DeriveEq;
+impl Eq for Fate = DeriveEq;
+impl Eq for Held = DeriveEq;
+
+// What of a holder's loans goes on to another.
+enum Part: forget copy {
+    All,
+    // Those of a value read through it: the holder's own are its way there.
+    Behind,
+    // Those behind it alone.
+    Inner,
+    // All, behind the other.
+    Deep,
+}
+
+// The state of one path.
+struct State {
+    held: Buf<Held>,
+    // The regions whose owner is gone, and the row it went in.
+    dead: Buf<(Region, usize)>,
+    // The regions whose owner was moved into a value, or on into a local.
+    carried: Buf<(Holder, Region)>,
+}
+
+// The most rows a unit is judged with.
+const MOST: usize = 20_000;
+
+// The most borrows a write is followed through.
+const HOPS: usize = 8;
+
+// The most rounds the nodes are gone over.
+const ROUNDS: usize = 24;
+
+impl State {
+    fn new() -> State with Alloc {
+        State { held: Buf::new(), dead: Buf::new(), carried: Buf::new() }
+    }
+
+    fn copied(&self) -> State with Alloc {
+        State {
+            held: Buf::from_slice(&self.held),
+            dead: Buf::from_slice(&self.dead),
+            carried: Buf::from_slice(&self.carried),
+        }
+    }
+
+    // Adds what `o` knows; whether any was new.
+    fn learns(&mut self, o: &State) -> Bool with Alloc {
+        let news = false;
+        for &h in &o.held { if self.holds(h) { news = true } };
+        for &(r, at) in &o.dead {
+            if self.died(r).is_none() {
+                self.dead.push((r, at));
+                news = true
+            }
+        };
+        for &c in &o.carried {
+            if !self.carried.contains(&c) {
+                self.carried.push(c);
+                news = true
+            }
+        };
+        news
+    }
+
+    // Adds `h`, unless its holder has that loan; whether it was new.
+    fn holds(&mut self, h: Held) -> Bool with Alloc {
+        for o in &self.held {
+            let same = o.by == h.by && o.loan == h.loan && o.own == h.own;
+            let state = o.loose == h.loose && o.deep == h.deep;
+            if same && state && o.fate.is_some() == h.fate.is_some() { return false }
+        };
+        self.held.push(h);
+        true
+    }
+
+    fn of(&self, by: Holder) -> Buf<Held> with Alloc {
+        let hs: Buf<Held> = Buf::new();
+        for &h in &self.held { if h.by == by { hs.push(h) } };
+        hs
+    }
+
+    // `to` gets, at `line`, the part of what `from` holds that is `what`.
+    fn gives(&mut self, from: Holder, to: Holder, what: Part, line: u32) with Alloc {
+        for h in &self.of(from) {
+            let own = match what {
+                All => h.own,
+                Behind => !h.own,
+                Deep => false,
+                Inner => if h.own { continue } else { true },
+            };
+            let deep = h.deep || !(what is Part::All);
+            self.holds(Held { by: to, own, deep, line, ..*h });
+        }
+    }
+
+    fn clears(&mut self, by: Holder) with Free {
+        self.held.retain(|h| h.by != by)
+    }
+
+    // The values from the `n`th on are over.
+    fn forgets(&mut self, n: usize) with Free {
+        self.held.retain(|h| if let Holder::Val(v) = h.by { usize::from(v.0) < n } else { true })
+    }
+
+    // The owners in `v` are in `to` instead.
+    fn passes(&mut self, v: ValId, to: Holder) {
+        for c in &mut self.carried { if c.0 == Holder::Val(v) { c.0 = to } }
+    }
+
+    // The owners in `k` whose regions, `named`, the type of the value `v` made of it names are in
+    // `v` (R-Home clause 15).
+    fn wraps(&mut self, k: ValId, v: ValId, named: &Buf<Region>) with Panic {
+        for c in &mut self.carried {
+            if c.0 == Holder::Val(k) && named.contains(&c.1) { c.0 = Holder::Val(v) }
+        }
+    }
+
+    // The regions of the owners in `by`, which has them no more.
+    fn regions(&mut self, by: Holder) -> Buf<Region> with Alloc {
+        let out: Buf<Region> = Buf::new();
+        for c in &self.carried { if c.0 == by { out.push(c.1) } };
+        self.carried.retain(|c| c.0 != by);
+        out
+    }
+
+    // `v` is over, and the regions of the owners in it with it.
+    fn drops(&mut self, v: ValId, at: usize) with Alloc {
+        self.clears(Holder::Val(v));
+        for &r in &self.regions(Holder::Val(v)) {
+            if self.died(r).is_none() { self.dead.push((r, at)) }
+        }
+    }
+
+    fn died(&self, r: Region) -> Option<usize> {
+        for &(d, at) in &self.dead { if d == r { return Some(at) } };
+        None
+    }
+}
+
+// Judges the unit, whose forms were all judged.
+pub fn judge(cx: &mut Cx) with Alloc, Panic, Report {
+    origin::closes(cx);
+    if cx.here.trace.rows.len() > MOST { return };
+    let holders: Buf<Bool> = Buf::new();
+    for i in 0..cx.locals.len() { holders.push(cx.borrows(cx.locals[i].ty)) };
+    cx.here.trace.holders = holders;
+    let n = cx.here.trace.nodes.len();
+    let next: Buf<Buf<NodeId>> = Buf::new();
+    let before: Buf<Option<State>> = Buf::new();
+    // Whether a node knows something it was not gone over with.
+    let news: Buf<Bool> = Buf::new();
+    for i in 0..n {
+        next.push(Buf::new());
+        before.push(None);
+        news.push(i == 0)
+    };
+    for &(a, b) in &cx.here.trace.edges { next[usize::from(a.0)].push(b) };
+    before[0] = Some(State::new());
+    let settled = false;
+    for _ in 0..ROUNDS {
+        with Quiet;
+        let told: Buf<Told> = Buf::new();
+        settled = true;
+        for i in 0..n {
+            if !replace(&mut news[i], false) { continue };
+            let Some(s) = &before[i] else { continue };
+            let s = s.copied();
+            run(cx, i, &mut s, &mut told);
+            for &to in &next[i] {
+                let to = usize::from(to.0);
+                // A loop's next pass makes its values anew.
+                let s = s.copied();
+                if to <= i { s.forgets(cx.here.trace.nodes[to].vals) };
+                let learnt = match &mut before[to] {
+                    Some(t) => t.learns(&s),
+                    None => true,
+                };
+                if before[to].is_none() { before[to] = Some(s.copied()) };
+                if learnt { news[to] = true };
+                if learnt && to <= i { settled = false }
+            }
+        };
+        if settled { break }
+    };
+    if !settled { return };
+    let told: Buf<Told> = Buf::new();
+    for i in 0..n {
+        let Some(s) = &before[i] else { continue };
+        let s = s.copied();
+        run(cx, i, &mut s, &mut told)
+    }
+}
+
+// A mistake reported: the loan or the region, and the row that ended it (R-Loan clause 22).
+enum Told: forget copy {
+    Loan(usize, usize),
+    Region(usize),
+    // A loan a reported use ended: a use of it is that report's other borrow.
+    Other(usize),
+}
+
+impl Eq for Told = DeriveEq;
+
+// Takes `s` through the rows of node `i`, reporting what `told` does not have.
+fn run(cx: &mut Cx, i: usize, s: &mut State, told: &mut Buf<Told>) with Alloc, Panic, Report {
+    let n = cx.here.trace.nodes[i];
+    for at in n.lo..n.hi { step(cx, at, s, told) }
+}
+
+fn step(cx: &mut Cx, at: usize, s: &mut State, told: &mut Buf<Told>) with Alloc, Panic, Report {
+    let Row { act, line, guarded } = cx.here.trace.rows[at];
+    if let Act::Keeps(vs) = act { return keeps(cx, s, vs, line) };
+    let lists = &cx.here.trace.lists;
+    match act {
+        Names(l) => { used(cx, s, Holder::Local(l), cx.local_of(l).ty, line, told) },
+        Replaces(l, covers) => {
+            let left = s.of(Holder::Local(l));
+            left.retain(|h| !replaced(cx, h, covers));
+            uses(cx, s, left, cx.local_of(l).ty, line, told)
+        },
+        // The use of an owner that is gone is the mistake, and no later one of its region is.
+        Misses(l) => if let Some(r) = cx.local_of(l).region {
+            if let Some(at) = s.died(r) { told.push(Told::Region(at)) }
+        },
+        Gone(l, v) => gone(cx, s, l, v, at),
+        Takes(v, loan) => takes(cx, s, v, loan, at, line),
+        Reads(v, p) => {
+            let inline = is_inline(rows(&cx.here.trace.steps, p.steps)) && !p.past;
+            let what = if inline { Part::All } else { Part::Behind };
+            s.gives(Holder::Local(p.root), Holder::Val(v), what, line)
+        },
+        Joins(v, vs) => {
+            if v == NONE { return };
+            for &k in rows(lists, vs) {
+                s.passes(k, Holder::Val(v));
+                if cx.here.trace.borrows(v) {
+                    s.gives(Holder::Val(k), Holder::Val(v), Part::All, line)
+                }
+            }
+        },
+        Answers(v, vs, how) => {
+            if v == NONE { return };
+            let named = named_by(cx, v);
+            for &k in rows(lists, vs) { s.wraps(k, v, &named) };
+            if !cx.here.trace.borrows(v) { return };
+            for &k in rows(lists, vs) { answers(cx, s, k, v, how, line) }
+        },
+        Inner(v, vs) => if cx.here.trace.borrows(v) {
+            for &k in rows(lists, vs) { s.gives(Holder::Val(k), Holder::Val(v), Part::Inner, line) }
+        },
+        Hands(vs) => for &v in rows(lists, vs) {
+            if v == NONE { continue };
+            let (ty, line) = cx.here.trace.val(v);
+            used(cx, s, Holder::Val(v), ty, line, told)
+        },
+        Drops(vs) => for &k in rows(lists, vs) { s.drops(k, at) },
+        Through(v, f, vs) => through(cx, s, v, f, vs, at),
+        Keeps(_) => (),
+        Binds(l, v) => {
+            s.clears(Holder::Local(l));
+            owned(cx, s, l);
+            s.passes(v, Holder::Local(l));
+            s.gives(Holder::Val(v), Holder::Local(l), Part::All, line)
+        },
+        Stores(p, v, covers) => {
+            let on = rows(&cx.here.trace.steps, p.steps);
+            if !p.past {
+                // The value holds its loans across the write: one of this place ends there too.
+                let kept = s.of(Holder::Val(v));
+                s.clears(Holder::Val(v));
+                ends(cx, s, p.root, on, Reach::Written, false, None, at);
+                for h in &kept {
+                    let again = !h.loose
+                        && h.fate.is_none()
+                        && met(cx, p.root, on, Reach::Written, h.loan) is Met::Ends;
+                    let fate = if again {
+                        Some(Fate { how: How::Written, moved: false, at })
+                    } else {
+                        h.fate
+                    };
+                    s.holds(Held { fate, ..*h });
+                }
+            };
+            s.passes(v, Holder::Local(p.root));
+            if p.past { return };
+            if !is_inline(on) {
+                reaches(cx, s, p.root, on, at);
+                // A write through what holds a loan it ends uses that loan (R-Loan clause 22).
+                if origin::is_local(p.root) {
+                    let to = Buf::from_slice(on);
+                    overlays(cx, s, p.root, &to);
+                    used(cx, s, Holder::Local(p.root), cx.local_of(p.root).ty, line, told)
+                };
+                let on = rows(&cx.here.trace.steps, p.steps);
+                if let Some((to, _)) = lands(cx, s, p.root, on) {
+                    s.gives(Holder::Val(v), to, Part::All, line)
+                };
+                return
+            };
+            let whole = on.is_empty();
+            let to = Holder::Local(p.root);
+            s.held.retain(|h| h.by != to || !replaced(cx, h, covers));
+            if whole { owned(cx, s, p.root) };
+            s.gives(Holder::Val(v), to, Part::All, line)
+        },
+        Leaves(ls, v) => leaves(cx, s, ls, v, guarded),
+        Installs(i, vs) => installs(cx, s, i, vs, line, at),
+        Enters(i, vs) => enters(cx, s, i, vs, line, told),
+        Finishes(i) => {
+            used(cx, s, Holder::Inst(i), UNIT, line, told);
+            let given = cx.here.trace.insts[usize::from(i.0)].given;
+            for &d in rows(&cx.here.trace.deps, given) {
+                enters(cx, s, d, Span::none(), line, told)
+            }
+        },
+        Writes(p) => if !p.past {
+            let on = rows(&cx.here.trace.steps, p.steps);
+            ends(cx, s, p.root, on, Reach::Written, false, None, at)
+        },
+        Lent(v, i, writes) => if cx.here.trace.borrows(v) {
+            for h in &s.of(Holder::Inst(i)) {
+                let loan = LoanId { shared: h.loan.shared || !writes, ..h.loan };
+                s.holds(Held { by: Holder::Val(v), loan, own: false, deep: true, line, ..*h });
+            }
+        },
+    }
+}
+
+// Instance `i` holds what its fields `vs` do, each `&mut` among them taken now (R-Loan clause 16).
+fn installs(cx: &Cx, s: &mut State, i: InstId, vs: Span<ValId>, line: u32, at: usize) with
+    Alloc,
+    Panic,
+{
+    s.clears(Holder::Inst(i));
+    for &v in rows(&cx.here.trace.lists, vs) {
+        if v == NONE { continue };
+        if let Some(Held { loan: l, part, .. }) = own(s, Holder::Val(v)) {
+            let p = loan_of(cx, l).place;
+            let on = rows(&cx.here.trace.steps, p.steps);
+            if loan_of(cx, l).mode is Mutability::Mut && !l.shared {
+                ends(cx, s, p.root, on, Reach::Taken(Mutability::Mut), part, Some(l), at)
+            }
+        };
+        s.passes(v, Holder::Inst(i));
+        s.gives(Holder::Val(v), Holder::Inst(i), Part::All, line)
+    }
+}
+
+// Code that may run a clause of instance `i`, or of one its clauses are given, is handed `vs`: what
+// the fields borrow must be there, and no borrow of its state is live after (R-Escape clause 9,
+// R-Loan).
+fn enters(cx: &Cx, s: &mut State, i: InstId, vs: Span<ValId>, line: u32, told: &mut Buf<Told>) with
+    Alloc,
+    Panic,
+    Report,
+{
+    let reached: Buf<InstId> = Buf::new();
+    reached.push(i);
+    let k = 0usize;
+    while k < reached.len() {
+        let j = reached[k];
+        k += 1;
+        for &d in rows(&cx.here.trace.deps, cx.here.trace.insts[usize::from(j.0)].given) {
+            if !reached.contains(&d) { reached.push(d) }
+        };
+        used(cx, s, Holder::Inst(j), UNIT, line, told);
+        lends(cx, s, j, vs, line)
+    }
+}
+
+// Ends the loans of the state of instance `j`, which a use on `line` that is handed `vs` enters.
+fn lends(cx: &Cx, s: &mut State, j: InstId, vs: Span<ValId>, line: u32) with Panic, Report {
+    let shared = cx.here.trace.insts[usize::from(j.0)].shared;
+    for h in &mut s.held {
+        let l = loan_of(cx, h.loan);
+        if l.place.root != origin::state(j) || l.capture || h.loose || h.fate.is_some() {
+            continue
+        };
+        if shared && (h.loan.shared || l.mode is Mutability::Shared) { continue };
+        if let Holder::Val(v) = h.by {
+            if rows(&cx.here.trace.lists, vs).contains(&v) { wrong(Rule::Loan, line) }
+        };
+        h.fate = Some(Fate { how: How::Entered(line), moved: false, at: usize::from(line) })
+    }
+}
+
+// `l` holds a value: the region it names has its owner.
+fn owned(cx: &Cx, s: &mut State, l: LocalId) with Free, Panic {
+    let r = cx.local_of(l).region ?? return;
+    s.dead.retain(|d| d.0 != r)
+}
+
+fn named_by(cx: &Cx, v: ValId) -> Buf<Region> with Alloc, Panic {
+    let rs: Buf<Region> = Buf::new();
+    cx.types.regions(cx.here.trace.val(v).0, &mut rs);
+    rs
+}
+
+// `v`, a call's answer, holds what its operand `k` does.
+fn answers(cx: &Cx, s: &mut State, k: ValId, v: ValId, how: Answer, line: u32) with Alloc, Panic {
+    if how is Answer::Whole | Answer::Ranged {
+        if let Some(Held { loan: l, part, .. }) = own(s, Holder::Val(k)) {
+            let o = loan_of(cx, l);
+            let on = rows(&cx.here.trace.steps, o.place.steps);
+            if o.mode is Mutability::Mut && !l.shared && may_borrow(cx, v, l) {
+                let part = part || how is Answer::Ranged;
+                ends(cx, s, o.place.root, on, Reach::Taken(Mutability::Mut), part, Some(l), l.row)
+            }
+        }
+    };
+    for h in &s.of(Holder::Val(k)) {
+        if !may_borrow(cx, v, h.loan) { continue };
+        let shared = h.loan.shared || how is Answer::Shared | Answer::SharedRange;
+        let loan = LoanId { shared, ..h.loan };
+        let part = h.part || how is Answer::Ranged | Answer::SharedRange;
+        s.holds(Held { by: Holder::Val(v), loan, part, deep: true, line, ..*h });
+    }
+}
+
+// The one loan that `by` is a borrow by: none where it may be one of several, or leads elsewhere now.
+fn own(s: &State, by: Holder) -> Option<Held> with Alloc {
+    let own: Option<Held> = None;
+    for h in &s.of(by) {
+        if !h.own { continue };
+        if own.is_some() { return None };
+        own = Some(*h)
+    };
+    let h = own ?? return None;
+    if h.loose { None } else { Some(h) }
+}
+
+// What `v` points to, or field `f` of it, is written by code handed `vs`: what another of them
+// borrows there is not distinct storage (R-Loan clause 17).
+fn through(cx: &Cx, s: &mut State, v: ValId, f: Option<Name>, vs: Span<ValId>, at: usize) with
+    Alloc,
+    Panic,
+    Report,
+{
+    let Held { loan: l, part, .. } = own(s, Holder::Val(v)) ?? return;
+    let p = loan_of(cx, l).place;
+    let on = Buf::from_slice(rows(&cx.here.trace.steps, p.steps));
+    if let Some(f) = f { on.push(Step::Field(f)) };
+    let reach = if f.is_some() { Reach::Written } else { Reach::Taken(Mutability::Mut) };
+    for h in &s.held {
+        let Holder::Val(o) = h.by else { continue };
+        let apart = h.loose || part && h.part;
+        let beside = o != v && h.own && !apart && rows(&cx.here.trace.lists, vs).contains(&o);
+        if beside && h.loan != l && met(cx, p.root, &on, reach, h.loan) is Met::Ends {
+            wrong(Rule::Loan, cx.here.trace.rows[at].line)
+        }
+    };
+    ends(cx, s, p.root, &on, reach, part, Some(l), at)
+}
+
+// Ends the loans of the place that the one borrow `root` is by leads a write at `on` to.
+fn reaches(cx: &Cx, s: &mut State, root: LocalId, on: &[Step], at: usize) with Alloc, Panic {
+    if on.is_empty() || !(on[0] is Step::Star) { return };
+    let Held { loan: l, part, fate, .. } = own(s, Holder::Local(root)) ?? return;
+    // Through an ended loan it is that one's report (clause 22).
+    if fate.is_some() { return };
+    let p = loan_of(cx, l).place;
+    let to = Buf::from_slice(rows(&cx.here.trace.steps, p.steps));
+    to.extend_from_slice(&on[1..]);
+    ends(cx, s, p.root, &to, Reach::Written, part, Some(l), at)
+}
+
+// The storage a write at the place `on` of `root` lands in, a local's or what a parameter points to,
+// where it is one and may hold a borrow (R-Store clauses 1 and 9), and the fields of it.
+fn lands(cx: &Cx, s: &State, root: LocalId, on: &[Step]) -> Option<(Holder, Buf<Step>)> with
+    Alloc,
+    Panic,
+{
+    let root = root;
+    let on = Buf::from_slice(on);
+    for _ in 0..HOPS {
+        let i = on.position(|p| !(p is Step::Field(_))) ?? break;
+        if on[i] is Step::Frozen { return None };
+        let Some(Held { loan: l, .. }) = own(s, Holder::Local(root)) else {
+            let param = i == 0 && on.len() == 1 && s.of(Holder::Local(root)).is_empty();
+            let known = cx.here.trace.params.contains(&root);
+            return if param && known { Some((Holder::Behind(root), Buf::new())) } else { None }
+        };
+        let p = loan_of(cx, l).place;
+        let to = Buf::from_slice(rows(&cx.here.trace.steps, p.steps));
+        to.extend_from_slice(&on[i + 1..]);
+        on = to;
+        root = p.root
+    };
+    if !origin::is_local(root) || !is_inline(&on) { return None };
+    if !cx.here.trace.holders[usize::from(root.0)] { return None };
+    Some((Holder::Local(root), on))
+}
+
+// Whether a store that replaces what `covers` says replaces `h`, its local's.
+fn replaced(cx: &Cx, h: &Held, covers: Covers) -> Bool with Panic {
+    match covers {
+        All => true,
+        Muts => h.own && !h.loan.shared && loan_of(cx, h.loan).mode is Mutability::Mut,
+        Unknown => false,
+    }
+}
+
+// A store through `by` at `on` replaces the ended loans that lie where it lands, and is no use of
+// them (R-Loan clause 28).
+fn overlays(cx: &mut Cx, s: &mut State, by: LocalId, on: &[Step]) with Alloc, Panic {
+    let (to, at) = lands(cx, s, by, on) ?? return;
+    let Holder::Local(l) = to else { return };
+    let (covers, there) = origin::covered(cx, cx.local_of(l).ty, &at);
+    // What a call answers may lend a part of the place its loan names.
+    let Ty::Borrow(_, t) = cx.ty(cx.local_of(by).ty) else { return };
+    let (_, t) = origin::covered(cx, t, &on[1..]);
+    if !alike(&mut cx.types, t, there) { return };
+    let over = s.of(to);
+    over.retain(|h| h.fate.is_some() && replaced(cx, h, covers));
+    s.held.retain(|h| {
+        let here = h.by == to || h.by == Holder::Local(by);
+        !(here && h.fate.is_some() && over.iter().any(|o| o.loan == h.loan))
+    })
+}
+
+// Code handed `vs` may store what each of them borrows where another, an `&mut`, points (R-Store
+// clause 4).
+fn keeps(cx: &mut Cx, s: &mut State, vs: Span<ValId>, line: u32) with Alloc, Panic {
+    let vs = Buf::from_slice(rows(&cx.here.trace.lists, vs));
+    // They hold what they did at the call.
+    let gained: Buf<Held> = Buf::new();
+    for &v in &vs {
+        let Ty::Borrow(Mutability::Mut, to) = cx.ty(cx.here.trace.val(v).0) else { continue };
+        if !cx.borrows(to) { continue };
+        let h = own(s, Holder::Val(v)) ?? continue;
+        let p = loan_of(cx, h.loan).place;
+        let (by, _) = lands(cx, s, p.root, rows(&cx.here.trace.steps, p.steps)) ?? continue;
+        for &o in &vs {
+            if o == v { continue };
+            for h in &s.of(Holder::Val(o)) {
+                let Act::Takes(of, _) = cx.here.trace.rows[h.loan.row].act else { continue };
+                let Ty::Borrow(_, at) = cx.ty(cx.here.trace.val(of).0) else { continue };
+                if points(cx, to, at) { gained.push(Held { by, line, ..*h }) }
+            }
+        }
+    };
+    for &h in &gained {
+        s.holds(h);
+    }
+}
+
+// Whether a value of type `t` may borrow storage of type `at`, by a borrow it holds or one that is
+// behind it (R-Store clause 1).
+fn points(cx: &mut Cx, t: TyId, at: TyId) -> Bool with Alloc, Panic {
+    let (there, held): (Buf<TyId>, Buf<TyId>) = (Buf::new(), Buf::new());
+    if !stored(cx, at, &mut there) || !stored(cx, t, &mut held) { return true };
+    let i = 0usize;
+    while i < held.len() {
+        let u = held[i];
+        i += 1;
+        let Ty::Borrow(_, u) = cx.ty(u) else { continue };
+        for j in 0..there.len() { if alike(&mut cx.types, u, there[j]) { return true } };
+        if !stored(cx, u, &mut held) { return true }
+    };
+    false
+}
+
+// Whether the result `t` of op `o` of `c` may borrow its state: storage of a type a field holds, or
+// reaches through an `&mut` (R-HandOut clauses 5 to 7).
+pub fn lends_state(cx: &mut Cx, c: Cap, o: Op, t: TyId) -> Bool with Alloc, Panic {
+    let Source::Installed(h) = c.from else { return false };
+    let of = c.of ?? return false;
+    if !cx.borrows(t) || is_trait(cx, of.effect) { return false };
+    if let Some(named) = o.state { return named };
+    let there: Buf<TyId> = Buf::new();
+    for i in 0..cx.prog.handler(h).fields.count() {
+        let f = rows(&cx.prog.params, cx.prog.handler(h).fields)[i];
+        if !stored(cx, f.ty, &mut there) { return false }
+    };
+    let i = 0usize;
+    while i < there.len() {
+        if let Ty::Borrow(Mutability::Mut, u) = cx.ty(there[i]) {
+            if !stored(cx, u, &mut there) { return false }
+        };
+        i += 1
+    };
+    let held: Buf<TyId> = Buf::new();
+    if !stored(cx, t, &mut held) { return false };
+    for i in 0..held.len() {
+        let Ty::Borrow(_, u) = cx.ty(held[i]) else { continue };
+        for j in 0..there.len() { if alike(&mut cx.types, u, there[j]) { return true } }
+    };
+    false
+}
+
+// What a result of type `ret` may borrow of the arguments for `ps`, where `l` is what it declares.
+// One that holds a borrow through its type parameters alone was in what an argument points to, and
+// never borrows that place (R-HandOut clause 7 has it of an op).
+pub fn result_lends(cx: &mut Cx, ret: TyId, ps: Span<Param>, l: Lends) -> Lends with Alloc, Panic {
+    if l.whole != ALL.whole { return l };
+    let held: Buf<TyId> = Buf::new();
+    stored(cx, ret, &mut held);
+    for &t in &held {
+        match cx.ty(t) {
+            // Raw storage borrows nothing itself.
+            Param(_) | Named(_, _, _) | Boxed(_, _) | Array(_, _) | Ptr(_, _) => (),
+            _ => {
+                let plain: Buf<TyId> = Buf::new();
+                if cx.ty(t) is Ty::Borrow(_, _) || !stored(cx, t, &mut plain) { return l }
+            },
+        }
+    };
+    let l = l;
+    for p in rows(&cx.prog.params, ps), i in 0u32.. {
+        if i >= 64 { break };
+        if cx.ty(p.ty) is Ty::Borrow(_, _) {
+            l.whole &= !(1u64 << i);
+            l.inner |= 1u64 << i
+        }
+    };
+    l
+}
+
+// Adds `t` and the types of what a value of it stores; false where some of that is not known, which
+// may borrow anything.
+fn stored(cx: &mut Cx, t: TyId, out: &mut Buf<TyId>) -> Bool with Alloc, Panic {
+    if out.contains(&t) { return true };
+    out.push(t);
+    match cx.ty(t) {
+        Unit | Int | Bool | Char | Str | Never | Fixed(_) | Float(_) | Borrow(_, _) => true,
+        Simd(_, _) | Mask(_, _) | Waker | Group => true,
+        Boxed(_, u) | Mutex(u) | Atomic(u) | Array(_, u) | Slice(u) => stored(cx, u, out),
+        // A store lands past a raw pointer too (R-Store clause 14).
+        Ptr(_, u) => stored(cx, u, out),
+        Named(d, home, args) => {
+            let fs: Buf<TyId> = Buf::new();
+            parts(&cx.prog, &mut cx.types, d, home, args, &mut fs);
+            let known = true;
+            for &f in &fs { known &= stored(cx, f, out) };
+            known
+        },
+        _ => false,
+    }
+}
+
+fn loan_of(cx: &Cx, l: LoanId) -> Loan with Panic {
+    let Act::Takes(_, loan) = cx.here.trace.rows[l.row].act else {
+        panic("a loan is a borrow's row")
+    };
+    loan
+}
+
+// Whether `v`, a call's answer, may hold loan `l`: a borrow of one number is none of another type.
+fn may_borrow(cx: &Cx, v: ValId, l: LoanId) -> Bool with Panic {
+    fits(cx, cx.here.trace.val(v).0, l)
+}
+
+fn fits(cx: &Cx, t: TyId, l: LoanId) -> Bool with Panic {
+    let Act::Takes(of, _) = cx.here.trace.rows[l.row].act else { return true };
+    let Ty::Borrow(_, a) = cx.ty(t) else { return true };
+    let Ty::Borrow(_, b) = cx.ty(cx.here.trace.val(of).0) else { return true };
+    a == b || !(is_plain(cx.ty(a)) && is_plain(cx.ty(b)))
+}
+
+fn is_plain(t: Ty) -> Bool {
+    t is Ty::Int | Ty::Bool | Ty::Char | Ty::Fixed(_) | Ty::Float(_) | Ty::Unit
+}
+
+// Judges a use of `by`, of type `ty`, at `line`: what it holds, and the regions `ty` names, must be
+// there (R-Escape clause 9, R-Loan *Exclusivity*).
+fn used(cx: &Cx, s: &State, by: Holder, ty: TyId, line: u32, told: &mut Buf<Told>) with
+    Alloc,
+    Panic,
+    Report,
+{
+    uses(cx, s, s.of(by), ty, line, told)
+}
+
+// Judges a use, at `line`, of the loans `reached` that something of type `ty` holds.
+fn uses(cx: &Cx, s: &State, reached: Buf<Held>, ty: TyId, line: u32, told: &mut Buf<Told>) with
+    Alloc,
+    Panic,
+    Report,
+{
+    // What a closure captured is used with it.
+    let i = 0usize;
+    while i < reached.len() {
+        let l = loan_of(cx, reached[i].loan);
+        i += 1;
+        if !l.capture || !origin::is_local(l.place.root) { continue };
+        for h in &s.of(Holder::Local(l.place.root)) { if !reached.contains(h) { reached.push(*h) } }
+    };
+    // Where a write ended one, that is the use's cause, whatever else is gone.
+    let written = reached.position(|h| h.fate.is_some_and(|f| !(f.how is How::Moved))).is_some();
+    for h in &reached {
+        let Some(f) = h.fate else { continue };
+        let t = Told::Loan(h.loan.row, f.at);
+        if told.contains(&t) || told.contains(&Told::Other(h.loan.row)) { continue };
+        told.push(t);
+        if written && f.how is How::Moved { continue };
+        if f.how is How::Written && cx.here.trace.rows[f.at].act is Act::Takes(_, _) {
+            told.push(Told::Other(f.at))
+        };
+        match f.how {
+            Written => wrong(Rule::Loan, line),
+            Entered(line) => wrong(Rule::Loan, line),
+            Moved => wrong(Rule::Escape, line),
+        }
+    };
+    if s.dead.is_empty() || !cx.types.has_regions(ty) { return };
+    let rs: Buf<Region> = Buf::new();
+    cx.types.regions(ty, &mut rs);
+    for &r in &rs {
+        let Some(at) = s.died(r) else { continue };
+        if told.contains(&Told::Region(at)) { continue };
+        told.push(Told::Region(at));
+        wrong(Rule::Escape, line)
+    }
+}
+
+// `l` is moved into `v`, or ended: what borrows its storage depends on what is gone (R-Escape clause
+// 8), and the region it owned ends unless a local takes it on (`Binds`).
+fn gone(cx: &Cx, s: &mut State, l: LocalId, v: ValId, at: usize) with Alloc, Panic {
+    if v != NONE {
+        for h in &s.of(Holder::Local(l)) {
+            s.holds(Held { by: Holder::Val(v), ..*h });
+        }
+    };
+    s.clears(Holder::Local(l));
+    for h in &mut s.held {
+        let p = loan_of(cx, h.loan).place;
+        if p.root != l { continue };
+        if !is_inline(rows(&cx.here.trace.steps, p.steps)) {
+            h.loose = true
+        } else if h.fate.is_none() {
+            h.fate = Some(Fate { how: How::Moved, moved: true, at })
+        }
+    };
+    let rs = s.regions(Holder::Local(l));
+    if let Some(r) = cx.local_of(l).region { if owns(cx, l) && !rs.contains(&r) { rs.push(r) } };
+    for &r in &rs {
+        if v != NONE {
+            s.carried.push((Holder::Val(v), r))
+        } else if s.died(r).is_none() {
+            s.dead.push((r, at))
+        }
+    }
+}
+
+// How a place is reached by what may end a loan.
+enum Reach: forget copy {
+    // By a borrow, in its mode.
+    Taken(Mutability),
+    Written,
+}
+
+fn takes(cx: &Cx, s: &mut State, v: ValId, l: Loan, at: usize, line: u32) with Alloc, Panic {
+    for h in &mut s.held { if h.loan.row == at { h.loan.past = true } };
+    if !l.reserved && !l.place.past {
+        let on = rows(&cx.here.trace.steps, l.place.steps);
+        ends(cx, s, l.place.root, on, Reach::Taken(l.mode), false, None, at)
+    };
+    let by = Holder::Val(v);
+    // A capture is read when the closure runs, by what it holds then (`used`).
+    if !l.capture {
+        for h in &s.of(Holder::Local(l.place.root)) {
+            let deep = h.deep || !is_inline(rows(&cx.here.trace.steps, l.place.steps));
+            s.holds(Held { by, own: false, deep, line, ..*h });
+        }
+    };
+    if !l.place.past {
+        let loan = LoanId { row: at, shared: false, past: false };
+        let own = !l.capture;
+        let h = Held { by, loan, own, line, fate: None, loose: false, part: false, deep: false };
+        s.holds(h);
+    }
+}
+
+// Ends the loans that `reach` at the place `on` of `root` does, but `but` (R-Loan clauses 14 and 15).
+fn ends(
+    cx: &Cx,
+    s: &mut State,
+    root: LocalId,
+    on: &[Step],
+    reach: Reach,
+    // Whether it is of some elements there alone, which may be apart from others': whether they are
+    // is R-Disjoint's, not judged.
+    part: Bool,
+    but: Option<LoanId>,
+    at: usize,
+) with Alloc, Panic {
+    // An operand another waits for is taken when its call runs (clause 16), and what the storage
+    // holds of itself is no other's (clause 14).
+    let spared: Buf<LoanId> = Buf::new();
+    for h in &s.held {
+        // A write spares only the `&mut`s among those, which it may go through (clause 15).
+        let shared = h.loan.shared || loan_of(cx, h.loan).mode is Mutability::Shared;
+        let own = h.by == Holder::Local(root) && !(reach is Reach::Written && shared);
+        if h.by is Holder::Val(_) || own { spared.push(h.loan) }
+    };
+    for h in &mut s.held {
+        if h.loose || part && h.part || Some(h.loan) == but { continue };
+        if !h.deep && is_past(cx, root, on, h.loan) { continue };
+        match met(cx, root, on, reach, h.loan) {
+            Clear => (),
+            Loosens => h.loose = true,
+            // What the storage held is gone, and now something else is there.
+            Ends => {
+                let ended = h.fate.is_some_and(|f| f.how is How::Written);
+                if ended || spared.contains(&h.loan) { continue };
+                h.fate = Some(Fate { how: How::Written, moved: h.fate.is_some(), at })
+            },
+        }
+    }
+}
+
+// Whether `on` is behind an `&mut` in the place that `l` lends exclusively: other storage than the
+// place itself (R-Loan clause 28), where what `l` lends too meets no borrow taken there.
+fn is_past(cx: &Cx, root: LocalId, on: &[Step], l: LoanId) -> Bool with Panic {
+    let o = loan_of(cx, l);
+    if o.place.root != root || l.shared || o.mode is Mutability::Shared { return false };
+    let to = rows(&cx.here.trace.steps, o.place.steps);
+    leads(to, on) && !is_inline(&on[to.len..])
+}
+
+// What an access does to a loan.
+enum Met: forget copy {
+    Clear,
+    // It writes a pointer the loan was taken through, which leads elsewhere now.
+    Loosens,
+    Ends,
+}
+
+// What `reach` at the place `on` of `root` does to loan `l`.
+fn met(cx: &Cx, root: LocalId, on: &[Step], reach: Reach, l: LoanId) -> Met with Panic {
+    let o = loan_of(cx, l);
+    if o.place.root != root || o.capture { return Met::Clear };
+    let to = rows(&cx.here.trace.steps, o.place.steps);
+    let below = leads(on, to);
+    if !below && !leads(to, on) { return Met::Clear };
+    match reach {
+        Written => if below && !is_inline(&to[on.len..]) { Met::Loosens } else { Met::Ends },
+        // It lends what the `&mut`s there point to, and nothing past a shared borrow.
+        Taken(m) => {
+            // A shared borrow of a `shared` receiver's state is beside any other (clause 4).
+            let beside = root == SELF && cx.here.self_ is Self_::State(_, Shared::Yes);
+            let shared = beside || l.shared || o.mode is Mutability::Shared;
+            let both = m is Mutability::Shared && shared;
+            if both || below && is_frozen(&to[on.len..]) { Met::Clear } else { Met::Ends }
+        },
+    }
+}
+
+// The scope of `ls` ends: neither `v`, which leaves it, nor a local that outlives it may hold a
+// borrow of one (R-Escape clause 10). The regions `v` names are check::expr `kept`'s.
+fn leaves(cx: &Cx, s: &mut State, ls: Span<LocalId>, v: ValId, guarded: Bool) with
+    Alloc,
+    Panic,
+    Report,
+{
+    let ended = Buf::from_slice(rows(&cx.here.trace.ended, ls));
+    for l in &ended { s.clears(Holder::Local(*l)) };
+    let kept: Buf<Held> = Buf::new();
+    for i in 0..s.held.len() {
+        let h = s.held[i];
+        let p = loan_of(cx, h.loan).place;
+        if !ended.contains(&p.root) {
+            kept.push(h);
+            continue
+        };
+        if !is_inline(rows(&cx.here.trace.steps, p.steps)) {
+            // What it borrows lies past the pointer that ends.
+            kept.push(Held { loose: true, ..h });
+            continue
+        };
+        if h.fate.is_some_and(|f| f.moved) { continue };
+        match h.by {
+            // A clause's state outlives it too.
+            Holder::Local(l) => wrong(if l == SELF { Rule::Store } else { Rule::Escape }, h.line),
+            // What a guard leaves there is its supplier's (R-Store clause 7), and what a closure
+            // does its own block's.
+            Holder::Behind(l) => if !guarded {
+                let own = cx.local_of(l).depth == 0;
+                wrong(if own { Rule::Store } else { Rule::Escape }, h.line)
+            },
+            // It ends no later than what it was made of.
+            Holder::Inst(_) => (),
+            Holder::Val(o) => if o == v { wrong(Rule::Escape, cx.here.trace.val(v).1) },
+        };
+        // A use of what outlives an instance is a fault of its own.
+        if !origin::is_local(p.root) {
+            kept.push(Held { fate: Some(Fate { how: How::Moved, moved: true, at: 0 }), ..h })
+        }
+    };
+    s.held = kept
+}
+
+// Whether `l` owns the region it names, rather than borrowing its owner.
+fn owns(cx: &Cx, l: LocalId) -> Bool with Panic {
+    !(cx.ty(cx.local_of(l).ty) is Ty::Borrow(_, _))
+}

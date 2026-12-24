@@ -1,0 +1,728 @@
+// Suspension: ops whose clause takes the continuation of the code that performs them, the `with`s
+// whose body runs as one, and what `resume`, `cancel` and a queue do with it.
+//
+// A continuation is the address of its header (`native::mir`), a slot of the function whose `with`
+// it ends at. An op that suspends leaves its arguments in an ask, a slot of the function that
+// performs it, and answers its address; every function between hands it on, and `drive`, the
+// one function that steps a continuation of the handler, runs the clause the ask is for. A
+// `resume` stores its value in the ask and drives on, one that ends its clause by telling the
+// `drive` that ran the clause to. What a call from the body to the `with` holds, its frames and
+// asks, belongs to no one else, so several threads may drive continuations of one handler.
+use std::buf::{Buf};
+use table::{List, rows};
+use native::types::{TyId, Ty, UNIT, NEVER, ROOT};
+use native::index::{Index, With, Handler, ExprId, VarId, Block, Body, Call, Then};
+use native::lower::{Cx, Bound, Part, Way, is_callback, result_rep};
+use native::layout::{Part as Placed, up};
+use native::insts::{Inst, What, Caller, HandlerAt, ClosureAt, NO_CAPS, NO_FNS};
+use native::expr::{Out, To, DEAD, expr, block, join, arm, joined, deliver, read_at};
+use native::call::{invoke};
+use native::chunk::{mark};
+use native::task::{over};
+use native::value::{arg, store, unit, room_for};
+use native::with::{caught, clause_of, ended_by, enter, laid_from, run_finally, suspends};
+use native::pool::{begin_unit, hand_cells, moved, take_cells};
+use native::slots::{completed, holds, holds_table, ran_in, runs, task_of};
+use native::mir::{Mir, Build, Code, Val, Rep, Rt, Test, Case, Label, Slot, Delim};
+use native::mir::{FunId, Inst as Do};
+use native::mir::{LINK, ASK, EXIT, VALUE, HEADER, ASKED, SHIELDED, ANSWER};
+use native::mir::{RESUME, CANCEL, ask_of, is_ask, load, past, select, test};
+use refuse::{Refuse};
+
+// What `EXIT` holds of a continuation being cancelled: no exit's number.
+const CANCELLED: u64 = 18446744073709551615;
+
+// The type of the `with` handler `h` is installed by.
+pub fn answer_of(cx: &Cx, h: HandlerAt) -> TyId with Panic {
+    let t = cx.answers.get(&h).copied().expect("a clause runs for a `with` lowered before it");
+    // One that never ends is left with nothing.
+    if t == NEVER { UNIT } else { t }
+}
+
+// Where an ask holds the value of type `t` it is resumed with.
+fn answer_at(cx: &mut Cx, idx: &Index, t: TyId) -> u64 with Alloc, Panic, Refuse {
+    up(ANSWER, cx.layout(idx, t).align)
+}
+
+// Where an ask of op `n` of `h`, answered with a `ret`, holds its arguments, and its extent and
+// alignment.
+fn asked(cx: &mut Cx, idx: &Index, h: HandlerAt, n: u32, ret: TyId) -> (Buf<Placed>, u64, u64) with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let l = cx.layout(idx, ret);
+    let at = answer_at(cx, idx, ret) + l.size;
+    laid_from(cx, idx, h, n, at, if l.align < 8 { 8 } else { l.align })
+}
+
+// The literals `fns` a perform of op `n` of `h` handed its clause. The clause runs in the handler's
+// `drive`, which finds its instance by this row's number: an ask of it holds that, past the ops'.
+pub struct Handed: forget copy {
+    h: HandlerAt,
+    n: u32,
+    fns: List<ClosureAt>,
+}
+
+pub struct Drives: forget copy {
+    pub h: HandlerAt,
+    pub by: Caller,
+    pub known: usize,
+}
+
+// What an ask says of an op `n` of `h` performed with the literals `fns`.
+fn number(cx: &mut Cx, idx: &Index, h: HandlerAt, n: u32, fns: List<ClosureAt>) -> u64 with
+    Alloc,
+    Panic,
+{
+    if fns == NO_FNS { return u64::from(n) };
+    let ops = u64::from(idx.handler(cx.insts.handler_of(h).handler).clauses.len);
+    for x in &cx.handed, i in 0u64.. { if x.h == h && x.n == n && x.fns == fns { return ops + i } };
+    cx.handed.push(Handed { h, n, fns });
+    ops + u64::from(cx.handed.len()) - 1
+}
+
+// Writes again each `drive` whose handler was handed a callback since. Whether there was one.
+pub fn redrive(cx: &mut Cx, idx: &Index, m: &mut Mir) -> Bool with
+    Alloc {alloc: tail},
+    Panic,
+    Refuse,
+{
+    let wrote = false;
+    for i in 0..cx.drives.len() {
+        let d = cx.drives[i];
+        let late = false;
+        for x in &cx.handed[d.known..] { late |= x.h == d.h };
+        cx.drives[i].known = cx.handed.len();
+        if !late { continue };
+        wrote = true;
+        let what = What::Drive(d.h, d.by);
+        let f = cx.insts.want(Inst { what, env: ROOT, caps: NO_CAPS, fns: NO_FNS });
+        drive(cx, idx, d.h, d.by, Some(f), m)
+    }
+    wrote
+}
+
+// Performs op `n` of `h`, whose frame is `word`, on `args`, their callbacks the literals `fns`:
+// suspends to its `with`, and goes on with the value it is resumed with, or unwinds where it is
+// cancelled.
+pub fn ask(
+    cx: &mut Cx,
+    idx: &Index,
+    h: HandlerAt,
+    word: Val,
+    n: u32,
+    fns: List<ClosureAt>,
+    args: &[Val],
+    ret: TyId,
+    to: To,
+) -> Out with Alloc, Panic, Code, Refuse {
+    let (parts, size, align) = asked(cx, idx, h, n, ret);
+    let a = Val::Slot(slot(size, align));
+    put(Do::Store(Rep::Ptr, word, a, 8));
+    put(Do::Store(Rep::I64, Val::Bits(number(cx, idx, h, n, fns)), past(a, ASKED), 8));
+    put(Do::Store(Rep::I8, Val::Bits(0), past(a, SHIELDED), 1));
+    for i in 0..parts.len() { store(cx, idx, parts[i].ty, args[i], past(a, parts[i].at)) };
+    let (on, gone, back) = (label(), label(), label());
+    put(Do::Suspend(a, Delim(h.0), on));
+    put(Do::Label(on));
+    let c = reg();
+    put(Do::Cancelled(c));
+    put(Do::Branch(Val::Reg(c), gone, back));
+    put(Do::Label(gone));
+    cx.unwind(word);
+    put(Do::Label(back));
+    if ret == NEVER {
+        put(Do::Unreachable);
+        return DEAD
+    };
+    if ret == UNIT { return unit(cx, idx, to) };
+    let at = past(a, answer_at(cx, idx, ret));
+    read_at(cx, idx, ret, at, to)
+}
+
+// The code of a continuation, being written: what leaves it ends the step.
+#[on_abort = unended]
+pub struct Stepped: linear {}
+
+fn unended(s: Stepped) {
+    discard s
+}
+
+// Starts the code of the continuation of `h` headed at `k`.
+pub fn opened(cx: &mut Cx, k: Slot, h: HandlerAt) -> Stepped with Alloc, Code {
+    open(k, Delim(h.0));
+    cx.push(Part::Driven);
+    Stepped {}
+}
+
+pub fn closed(cx: &mut Cx, code: Stepped) with Panic, Code {
+    discard code;
+    put(Do::Return(Val::Null, None));
+    let s = cx.here.scopes.pop().expect("the continuation's scope is open");
+    if s.entered {
+        put(Do::Label(s.pad));
+        put(Do::Return(load(Rep::Ptr, Val::Slot(cx.here.word), 8), None))
+    };
+    close()
+}
+
+// The body of `w` under capability `b` of handler `h`, which drives it.
+pub fn driven(
+    cx: &mut Cx,
+    idx: &Index,
+    w: With,
+    h: HandlerAt,
+    b: Bound,
+    want: Option<TyId>,
+    to: To,
+) -> Out with Alloc, Panic, Code, Refuse {
+    if !live() { return DEAD };
+    let j = join(to);
+    // The body leaves its value in a place of its own: `finally` may run it to its end once a
+    // clause answered for the `with`.
+    let own = slot(1, 1);
+    put(Do::Store(Rep::Ptr, Val::Slot(own), b.word, 8));
+    let k = slot(HEADER, 8);
+    let depth = cx.here.scopes.len();
+    cx.bind_cap(w.cap, b);
+    let code = opened(cx, k, h);
+    let o = block(cx, idx, w.body, want, To::At(Val::Slot(own)));
+    j = arm(cx, idx, j, o);
+    cx.here.caps[usize::from(w.cap.0)] = None;
+    closed(cx, code);
+    put(Do::Store(Rep::Ptr, Val::Slot(own), past(Val::Slot(k), VALUE), 8));
+    let ty = if j.ty != NEVER { j.ty } else { want ?? NEVER };
+    // While that is asked, a clause that drives the body on by ending never answers.
+    cx.answers.insert(h, ty);
+    let ty = if ty == NEVER { ended_by(cx, idx, h, false) } else { ty };
+    cx.answers.insert(h, ty);
+    if ty != NEVER {
+        cx.ended.push((h, ty));
+        let l = cx.layout(idx, ty);
+        size_slot(own, l.size, l.align)
+    };
+    let ways: Buf<Way> = Buf::new();
+    while let Some(&y) = cx.here.ways.last() {
+        if y.scope != depth { break };
+        cx.here.ways.pop();
+        ways.push(y)
+    }
+    // A jump out of the body unwinds to the `with`, `finally` run on its way as on any other's.
+    if !ways.is_empty() { cx.push(Part::Exits(k, b.word)) };
+    // What unwinds past the `with` runs `finally` on its way.
+    cx.push(Part::With(h, b.word));
+    let i = Inst { what: What::Drive(h, Caller::With), env: ROOT, caps: NO_CAPS, fns: NO_FNS };
+    let f = cx.insts.want(i);
+    let args: Buf<Val> = Buf::from_slice(&[b.word, Val::Slot(k), Val::Bits(RESUME), j.at]);
+    hand_cells(cx, idx, f, &mut args);
+    let u = reg();
+    Code.call(f, &args, u, None);
+    cx.check(Val::Reg(u));
+    cx.pop(idx);
+    if ty == NEVER { put(Do::Unreachable) } else { run_finally(cx, idx, h, b.word) };
+    if !ways.is_empty() { cx.pop(idx) };
+    j = arm(cx, idx, j, Out { ty, val: Val::Undef });
+    let o = joined(cx, idx, j);
+    // `drive` moved the value there.
+    if o.ty != NEVER { moved(cx, idx, o.ty, o.val) };
+    if !ways.is_empty() {
+        let on = label();
+        let goes_on = live();
+        if goes_on { put(Do::Jump(on)) };
+        for y in &ways {
+            put(Do::Label(y.from));
+            cx.leave(idx, y.goal)
+        };
+        if goes_on { put(Do::Label(on)) }
+    };
+    o
+}
+
+// The function that runs a continuation of handler `h` on, `(word, k, how, out)`: until its code
+// ends, whose value it leaves at `out`, or unwinds past the `with`, whose word it answers; where it
+// asks, the clause runs, which drives the continuation on by ending or answers for it. `known` is
+// its number where it is written again.
+pub fn drive(
+    cx: &mut Cx,
+    idx: &Index,
+    h: HandlerAt,
+    by: Caller,
+    known: Option<FunId>,
+    m: &mut Mir,
+) with Alloc {alloc: tail}, Panic, Refuse {
+    let i = cx.insts.handler_of(h);
+    let decl = idx.handler(i.handler);
+    cx.here.unit = decl.name;
+    let ty = answer_of(cx, h);
+    begin_unit(cx, Inst { what: What::Drive(h, by), env: ROOT, caps: NO_CAPS, fns: NO_FNS });
+    let params: Buf<Rep> = Buf::from_slice(&[Rep::Ptr, Rep::Ptr, Rep::I8, Rep::Ptr]);
+    take_cells(cx, &mut params);
+    match known {
+        Some(f) => m.again(f),
+        None => {
+            m.start(b"drive", &params, None);
+            m.within()
+        },
+    };
+    {
+        with Build(m);
+        let none = Block { stmts: table::Span::none(), tail: None };
+        cx.enter(
+            decl.name,
+            i.env,
+            Body { block: none, vars: 0, caps: decl.caps.len, loops: 0 },
+            UNIT,
+        );
+        let word = Val::Param(0);
+        enter(cx, idx, h, word);
+        let d = Driver {
+            h,
+            decl,
+            ty,
+            word,
+            out: Val::Param(3),
+            k: Val::Slot(slot(8, 8)),
+            how: Val::Slot(slot(1, 1)),
+            next: Val::Slot(slot(16, 8)),
+            stops: if decl.executor { Some(Val::Slot(slot(1, 1))) } else { None },
+            again: label(),
+            by,
+            was: None,
+        };
+        put(Do::Store(Rep::Ptr, Val::Param(1), d.k, 8));
+        put(Do::Store(Rep::I8, Val::Param(2), d.how, 1));
+        if let Some(s) = d.stops { put(Do::Store(Rep::I8, Val::Bits(0), s, 1)) };
+        d.was = match ran_in(cx, idx, h, word, Val::Param(1)) {
+            None => None,
+            Some(t) => {
+                let at = Val::Slot(slot(8, 8));
+                put(Do::Store(Rep::Ptr, t, at, 8));
+                Some(at)
+            },
+        };
+        steps(cx, idx, d);
+        cx.close()
+    };
+    m.finish()
+}
+
+// What the parts of a `drive` share.
+struct Driver: forget copy {
+    h: HandlerAt,
+    decl: Handler,
+    // The type of the `with`, and where its value goes.
+    ty: TyId,
+    word: Val,
+    out: Val,
+    // The continuation, how it goes on, and where a clause leaves both when it ends by driving.
+    k: Val,
+    how: Val,
+    next: Val,
+    // Whether the executor cancelled it, which ends the run once that is done.
+    stops: Option<Val>,
+    again: Label,
+    by: Caller,
+    // Where the task this is run in is kept, where the handler asks (`native::slots::ran_in`).
+    was: Option<Val>,
+}
+
+// Ends the `drive` with word `u`.
+fn end(cx: &mut Cx, idx: &Index, d: Driver, u: Val) with Alloc, Panic, Code, Refuse {
+    if let Some(at) = d.was { runs(cx, idx, d.h, d.word, load(Rep::Ptr, at, 8)) };
+    put(Do::Return(u, None))
+}
+
+fn steps(cx: &mut Cx, idx: &Index, d: Driver) with Alloc, Panic, Code, Refuse {
+    put(Do::Jump(d.again));
+    put(Do::Label(d.again));
+    let k = load(Rep::Ptr, d.k, 8);
+    let how = load(Rep::I8, d.how, 1);
+    let (cancels, step) = (label(), label());
+    put(Do::Branch(test(Test::Eq, Rep::I8, how, Val::Bits(CANCEL)), cancels, step));
+    put(Do::Label(cancels));
+    put(Do::Store(Rep::I64, Val::Bits(CANCELLED), past(k, EXIT), 8));
+    put(Do::Jump(step));
+    put(Do::Label(step));
+    let to = match d.was {
+        None => d.word,
+        Some(at) => {
+            let task = task_of(k, load(Rep::Ptr, at, 8));
+            runs(cx, idx, d.h, d.word, task);
+            // What it asks past the `with` is handed on below.
+            Val::Null
+        },
+    };
+    let u = reg();
+    put(Do::Step(u, k, load(Rep::I8, d.how, 1), Delim(d.h.0), to));
+    let u = Val::Reg(u);
+    let (left, done, asks, gone) = (label(), label(), label(), label());
+    put(Do::Unwinds(u, left, done));
+    put(Do::Label(left));
+    put(Do::Branch(is_ask(u), asks, gone));
+    put(Do::Label(done));
+    let e = load(Rep::I64, past(k, EXIT), 8);
+    let (whole, out) = (label(), label());
+    put(Do::Branch(test(Test::Eq, Rep::I64, e, Val::Bits(0)), whole, out));
+    // The body jumped out of the `with`: this unwinds to it.
+    put(Do::Label(out));
+    end(cx, idx, d, d.word);
+    put(Do::Label(whole));
+    taken(cx, idx, d, load(Rep::Ptr, past(k, VALUE), 8));
+    over(cx, idx, k, true);
+    stopped(d);
+    end(cx, idx, d, Val::Null);
+    put(Do::Label(gone));
+    let e = load(Rep::I64, past(k, EXIT), 8);
+    let (mine, past_it) = (label(), label());
+    put(Do::Branch(test(Test::Eq, Rep::Ptr, u, d.word), mine, past_it));
+    put(Do::Label(past_it));
+    over(cx, idx, k, false);
+    stopped(d);
+    end(cx, idx, d, u);
+    put(Do::Label(mine));
+    over(cx, idx, k, true);
+    stopped(d);
+    let (cancelled, thrown) = (label(), label());
+    put(Do::Branch(test(Test::Eq, Rep::I64, e, Val::Bits(CANCELLED)), cancelled, thrown));
+    put(Do::Label(cancelled));
+    // One a table held may be cancelled where it is resumed, which has a value.
+    if d.ty != UNIT && holds_table(cx, idx, d.h) {
+        let size = cx.layout(idx, d.ty).size;
+        put(Do::Fill(d.out, Val::Bits(0), Val::Bits(size)))
+    };
+    end(cx, idx, d, Val::Null);
+    put(Do::Label(thrown));
+    let (aborted, ended) = (label(), label());
+    caught(cx, idx, d.h, d.decl, d.word, d.ty, d.out, aborted, ended);
+    put(Do::Label(aborted));
+    stopped(d);
+    taken(cx, idx, d, load(Rep::Ptr, d.word, 8));
+    end(cx, idx, d, Val::Null);
+    put(Do::Label(ended));
+    end(cx, idx, d, Val::Null);
+    put(Do::Label(asks));
+    let a = ask_of(u);
+    if let Some(at) = d.was {
+        let (mine, past_it) = (label(), label());
+        put(Do::Branch(test(Test::Eq, Rep::Ptr, load(Rep::Ptr, a, 8), d.word), mine, past_it));
+        put(Do::Label(past_it));
+        handed_on(cx, idx, d, k, a, at, step);
+        put(Do::Label(mine));
+        // The clause runs in the task that asks, and in none where the body does.
+        runs(cx, idx, d.h, d.word, task_of(k, Val::Null))
+    };
+    asked_of(cx, idx, d, k, a)
+}
+
+// Hands on ask `a` of continuation `k`, past the `with`, and steps `k` again at `step`, on whichever
+// thread goes on: this one runs again what it did before, kept at `was`, and that one `k`.
+fn handed_on(cx: &mut Cx, idx: &Index, d: Driver, k: Val, a: Val, was: Val, step: Label) with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    runs(cx, idx, d.h, d.word, load(Rep::Ptr, was, 8));
+    let on = label();
+    put(Do::Past(a, Delim(d.h.0), on));
+    put(Do::Label(on));
+    let c = reg();
+    put(Do::Cancelled(c));
+    let how = select(Rep::I8, Val::Reg(c), Val::Bits(CANCEL), Val::Bits(RESUME));
+    put(Do::Store(Rep::I8, how, d.how, 1));
+    if let Some(t) = ran_in(cx, idx, d.h, d.word, k) { put(Do::Store(Rep::Ptr, t, was, 8)) };
+    put(Do::Jump(step))
+}
+
+// An executor that cancelled what it suspended halts the run once that is unwound.
+fn stopped(d: Driver) with Code {
+    let Some(s) = d.stops else { return };
+    let (halts, on) = (label(), label());
+    put(Do::Branch(test(Test::Ne, Rep::I8, load(Rep::I8, s, 1), Val::Bits(0)), halts, on));
+    put(Do::Label(halts));
+    runtime(Rt::Halt, &[Val::Text(text(b"the executor cancelled the task"))], None);
+    put(Do::Unreachable);
+    put(Do::Label(on))
+}
+
+// Moves the value a continuation, or an `abort`, left at `from` to where the `with`'s goes.
+fn taken(cx: &mut Cx, idx: &Index, d: Driver, from: Val) with Alloc, Panic, Code, Refuse {
+    if d.ty != UNIT { put(Do::Move(d.out, from, Val::Bits(cx.layout(idx, d.ty).size))) }
+}
+
+// Continuation `k` waits on ask `a`: runs the clause it is for.
+fn asked_of(cx: &mut Cx, idx: &Index, d: Driver, k: Val, a: Val) with Alloc, Panic, Code, Refuse {
+    put(Do::Store(Rep::Ptr, a, past(k, ASK), 8));
+    let cases: Buf<Case> = Buf::new();
+    let asks: Buf<Handed> = Buf::new();
+    for c in rows(&idx.clauses, d.decl.clauses), value in 0u64.., n in 0u32.. {
+        if !suspends(c.kind) { continue };
+        cases.push(Case { value, to: label() });
+        asks.push(Handed { h: d.h, n, fns: NO_FNS })
+    };
+    for x in &cx.handed, i in 0u64.. {
+        if x.h != d.h { continue };
+        cases.push(Case { value: u64::from(d.decl.clauses.len) + i, to: label() });
+        asks.push(*x)
+    };
+    let none = label();
+    switch(Rep::I64, load(Rep::I64, past(a, ASKED), 8), &cases[..], none);
+    put(Do::Label(none));
+    put(Do::Unreachable);
+    for c in &cases, x in &asks {
+        put(Do::Label(c.to));
+        let n = x.n;
+        let of = clause_of(idx, d.h, cx, n);
+        let called = false;
+        for t in rows(&idx.tys, of.params) { called |= is_callback(cx, *t) };
+        if called && x.fns == NO_FNS {
+            // Each perform of it says which.
+            put(Do::Unreachable);
+            continue
+        };
+        if let (Some(s), Kind::Once) = (d.stops, of.kind) {
+            let (flips, stops, runs) = (label(), label(), label());
+            let shielded = load(Rep::I8, past(a, SHIELDED), 1);
+            put(Do::Branch(test(Test::Eq, Rep::I8, shielded, Val::Bits(0)), flips, runs));
+            put(Do::Label(flips));
+            let coin = reg();
+            runtime(Rt::Coin, &[], Some(coin));
+            put(Do::Branch(test(Test::Ne, Rep::I8, Val::Reg(coin), Val::Bits(0)), stops, runs));
+            put(Do::Label(stops));
+            put(Do::Store(Rep::I8, Val::Bits(1), s, 1));
+            put(Do::Store(Rep::I8, Val::Bits(CANCEL), d.how, 1));
+            put(Do::Jump(d.again));
+            put(Do::Label(runs))
+        };
+        let ret = answered_with(cx, idx, d.h, n);
+        let (parts, _, _) = asked(cx, idx, d.h, n, ret);
+        let args: Buf<Val> = Buf::new();
+        args.push(d.word);
+        // The clause owns them, and the ask goes with the code that made it.
+        for p in &parts { args.push(read_at(cx, idx, p.ty, past(a, p.at), To::Value).val) };
+        args.push(k);
+        args.push(d.next);
+        put(Do::Store(Rep::Ptr, Val::Null, d.next, 8));
+        let i = Inst { what: What::Clause(d.h, n), env: ROOT, caps: NO_CAPS, fns: x.fns };
+        let f = cx.insts.want(i);
+        if let (Clause, Some(c)) = (d.by, d.decl.frames) { mark(cx, cx.cap(c)) };
+        let o = invoke(cx, idx, f, &args[..], d.ty, To::Value);
+        let (on, ends) = (label(), label());
+        let to = load(Rep::Ptr, d.next, 8);
+        put(Do::Branch(test(Test::Ne, Rep::Ptr, to, Val::Null), on, ends));
+        put(Do::Label(on));
+        put(Do::Store(Rep::Ptr, to, d.k, 8));
+        put(Do::Store(Rep::I8, load(Rep::I8, past(d.next, 8), 1), d.how, 1));
+        put(Do::Jump(d.again));
+        put(Do::Label(ends));
+        stopped(d);
+        if d.ty != UNIT { store(cx, idx, d.ty, o.val, d.out) };
+        end(cx, idx, d, Val::Null)
+    }
+}
+
+// The type op `n` of `h` answers its performer with.
+fn answered_with(cx: &mut Cx, idx: &Index, h: HandlerAt, n: u32) -> TyId with Alloc, Panic {
+    let b = native::with::answered(cx, idx, h, Val::Undef);
+    let env = native::with::op_env(cx, b);
+    let ret = rows(&idx.op_decls, idx.effect(b.effect.effect).ops)[usize::from(n)].ret;
+    cx.types.subst(ret, env)
+}
+
+// The handler whose clause or `finally` this is and its frame, where it drives a continuation;
+// one of a handler that never does holds none, so a `pop` halts before.
+fn driver(cx: &Cx, idx: &Index, what: Str) -> Option<(HandlerAt, Val)> with Panic, Code {
+    let (h, word) = cx.here.frame.expect("a continuation is driven by its handler's code");
+    if idx.handler(cx.insts.handler_of(h).handler).drives { return Some((h, word)) };
+    runtime(Rt::Halt, &[Val::Text(text(what.as_bytes()))], None);
+    put(Do::Unreachable);
+    None
+}
+
+// Drives continuation `k` of `h` on as `how` says: here, or where its clause ends by the `drive`
+// that ran the clause.
+fn go_on(
+    cx: &mut Cx,
+    idx: &Index,
+    h: HandlerAt,
+    word: Val,
+    k: Val,
+    how: Val,
+    then: Then,
+    to: To,
+) -> Out with Alloc, Panic, Code, Refuse {
+    if let (Some(next), Ends) = (cx.here.next, then) {
+        put(Do::Store(Rep::Ptr, k, next, 8));
+        put(Do::Store(Rep::I8, how, past(next, 8), 1));
+        cx.leave(idx, native::lower::Goal::Return(Val::Undef));
+        return DEAD
+    };
+    let ty = answer_of(cx, h);
+    let at = if ty == UNIT { Val::Null } else { room_for(cx, idx, ty, to) };
+    let by = if cx.here.clause.is_some() { Caller::Clause } else { Caller::With };
+    let i = Inst { what: What::Drive(h, by), env: ROOT, caps: NO_CAPS, fns: NO_FNS };
+    let f = cx.insts.want(i);
+    let args: Buf<Val> = Buf::from_slice(&[word, k, how, at]);
+    hand_cells(cx, idx, f, &mut args);
+    let u = reg();
+    Code.call(f, &args, u, None);
+    cx.check(Val::Reg(u));
+    if cx.answers.get(&h).copied() == Some(NEVER) && how == Val::Bits(RESUME) {
+        put(Do::Unreachable);
+        return DEAD
+    };
+    if ty == UNIT { return deliver(cx, idx, UNIT, Val::Bits(0), to) };
+    match (result_rep(cx, idx, ty), to) {
+        (Some(_), To::Value) => read_at(cx, idx, ty, at, To::Value),
+        _ => Out { ty, val: at },
+    }
+}
+
+// `resume k(v)`.
+pub fn resume_with(cx: &mut Cx, idx: &Index, k: VarId, v: ExprId, then: Then, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let what = "`resume` of a continuation a non-suspending handler holds";
+    let Some((h, word)) = driver(cx, idx, what) else { return DEAD };
+    let l = cx.local(k);
+    let Ty::Cont(t) = cx.types.get(l.ty) else { Panic.panic("a `resume` of no continuation") };
+    let o = expr(cx, idx, v, Some(t), To::Value);
+    if o.ty == NEVER || !live() { return DEAD };
+    let k = load(Rep::Ptr, l.at, 8);
+    if t != UNIT {
+        let at = past(load(Rep::Ptr, past(k, ASK), 8), answer_at(cx, idx, t));
+        store(cx, idx, t, o.val, at)
+    };
+    // What a table holds takes a `()`.
+    let how = if t == UNIT && holds_table(cx, idx, h) { completed(k) } else { Val::Bits(RESUME) };
+    go_on(cx, idx, h, word, k, how, then, to)
+}
+
+// `cancel k`.
+pub fn cancel_it(cx: &mut Cx, idx: &Index, k: VarId, then: Then, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let what = "`cancel` of a continuation a non-suspending handler holds";
+    let Some((h, word)) = driver(cx, idx, what) else { return DEAD };
+    let k = load(Rep::Ptr, cx.local(k).at, 8);
+    if holds_table(cx, idx, h) {
+        let (held, on) = (label(), label());
+        put(Do::Branch(holds(k), held, on));
+        put(Do::Label(held));
+        // What it waited for has happened: the runtime halts.
+        runtime(Rt::SlotDrive, &[k, Val::Bits(1)], None);
+        put(Do::Unreachable);
+        put(Do::Label(on))
+    };
+    // One not started asks nothing.
+    let a = load(Rep::Ptr, past(k, ASK), 8);
+    let (waits, halts, on) = (label(), label(), label());
+    put(Do::Branch(test(Test::Eq, Rep::Ptr, a, Val::Null), on, waits));
+    put(Do::Label(waits));
+    let shielded = load(Rep::I8, past(a, SHIELDED), 1);
+    put(Do::Branch(test(Test::Eq, Rep::I8, shielded, Val::Bits(0)), on, halts));
+    put(Do::Label(halts));
+    let why = b"cancel of a suspension inside `shield`";
+    runtime(Rt::Halt, &[Val::Text(text(why))], None);
+    put(Do::Unreachable);
+    put(Do::Label(on));
+    let o = go_on(cx, idx, h, word, k, Val::Bits(CANCEL), then, To::Value);
+    if o.ty == NEVER { return DEAD };
+    unit(cx, idx, to)
+}
+
+// `queue()`: two addresses, its first continuation and its last, each linked to the next.
+pub fn queue(cx: &mut Cx, idx: &Index, want: Option<TyId>, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let ty = want ?? cx.types.of(Ty::Queue(NEVER));
+    let at = room_for(cx, idx, ty, to);
+    put(Do::Fill(at, Val::Bits(0), Val::Bits(16)));
+    Out { ty, val: at }
+}
+
+// The address of the queue operand `i` of `c` names.
+fn queue_at(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Out with Alloc, Panic, Code, Refuse {
+    let p = native::expr::place(cx, idx, native::value::arg_id(idx, c, i));
+    native::expr::through(cx, p)
+}
+
+// `push(q, k)`.
+pub fn pushed(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let k = arg(cx, idx, c, 1, None)?.val;
+    let q = queue_at(cx, idx, c, 0).val;
+    put(Do::Store(Rep::Ptr, Val::Null, past(k, LINK), 8));
+    let last = load(Rep::Ptr, past(q, 8), 8);
+    let (some, none, done) = (label(), label(), label());
+    put(Do::Branch(test(Test::Ne, Rep::Ptr, last, Val::Null), some, none));
+    put(Do::Label(some));
+    put(Do::Store(Rep::Ptr, k, past(last, LINK), 8));
+    put(Do::Jump(done));
+    put(Do::Label(none));
+    put(Do::Store(Rep::Ptr, k, q, 8));
+    put(Do::Jump(done));
+    put(Do::Label(done));
+    put(Do::Store(Rep::Ptr, k, past(q, 8), 8));
+    Some(unit(cx, idx, to))
+}
+
+// Halts with `m` where `bad` holds.
+fn halt_if(bad: Val, m: &[u8]) with Code {
+    let (halts, on) = (label(), label());
+    put(Do::Branch(bad, halts, on));
+    put(Do::Label(halts));
+    runtime(Rt::Halt, &[Val::Text(text(m))], None);
+    put(Do::Unreachable);
+    put(Do::Label(on))
+}
+
+// `pop(q)`: its first, which it holds no more.
+pub fn popped(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let q = queue_at(cx, idx, c, 0);
+    let Ty::Queue(t) = cx.types.get(q.ty) else { Panic.panic("a `pop` of no queue") };
+    let k = load(Rep::Ptr, q.val, 8);
+    halt_if(test(Test::Eq, Rep::Ptr, k, Val::Null), b"pop from an empty queue");
+    let next = load(Rep::Ptr, past(k, LINK), 8);
+    put(Do::Store(Rep::Ptr, next, q.val, 8));
+    let (last, done) = (label(), label());
+    put(Do::Branch(test(Test::Eq, Rep::Ptr, next, Val::Null), last, done));
+    put(Do::Label(last));
+    put(Do::Store(Rep::Ptr, Val::Null, past(q.val, 8), 8));
+    put(Do::Jump(done));
+    put(Do::Label(done));
+    let ty = cx.types.of(Ty::Cont(t));
+    Some(deliver(cx, idx, ty, k, to))
+}
+
+// `drop_empty(q)`.
+pub fn emptied(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Option<Out> with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let q = queue_at(cx, idx, c, 0).val;
+    let k = load(Rep::Ptr, q, 8);
+    halt_if(test(Test::Ne, Rep::Ptr, k, Val::Null), b"drop_empty on a non-empty queue");
+    Some(unit(cx, idx, to))
+}

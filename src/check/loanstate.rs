@@ -21,6 +21,9 @@ pub(super) struct Loan {
     pub(super) path: Vec<Step>,
     /// The loans the place was reached through, which this one refines; never itself.
     pub(super) via: BTreeSet<usize>,
+    /// Where it lends instead if a pointer it was taken through holds an `&mut` it may
+    /// (`repoint`): `p.v` of `&mut p.v`, wherever `p` points.
+    pub(super) may: BTreeMap<Way, Spot>,
     /// The borrow as written, for diagnostics.
     pub(super) what: String,
     pub(super) span: Span,
@@ -31,6 +34,10 @@ pub(super) struct Loan {
     /// points past, which says nothing of where the borrow points (`own_loans`, `target_of`)
     /// and freezes nothing past the handle (`frozen_storage`, `freezes`).
     pub(super) holder: bool,
+    /// An `&mut` a pointer may hold, and may not (`Repoint`): no value's own (`own_loans`), and
+    /// borrows and writes end none. A write through the pointer may land on its place
+    /// (`ended_by`), which only shared loans lending does not freeze (`frozen_storage`).
+    pub(super) repoint: Option<Repoint>,
     /// Taken by a method call of its receiver, which the text borrows without an `&`
     /// (`t.get(&k)`): its report names it by that call, at the call (`Receiver`).
     pub(super) recv: Option<Receiver>,
@@ -66,7 +73,41 @@ pub(super) struct LoanPlace {
     /// The part of `base` behind the `&mut`s held at the place (`Loan::behind`).
     pub(super) behind: BTreeSet<usize>,
     pub(super) path: Vec<Step>,
+    /// How much of `path` the borrow it was reached through lends, where `target_of` says: the
+    /// steps past it are below that borrow's place, wherever that is.
+    pub(super) depth: Option<usize>,
     pub(super) through: BTreeSet<usize>,
+    /// Where the borrow it was reached through may lend instead (`Loan::may`), each without the
+    /// steps past `depth` (`spots`).
+    pub(super) may: BTreeMap<Way, Spot>,
+}
+
+/// How a borrow may come to lend another place than its own (`Loan::may`): the node of the
+/// loan a pointer on the way may hold, and the borrow's loan that says so, or that node again
+/// for the pointer itself. Two re-points in a row leave a pointer on the first node or a step
+/// below it, by two ways; a loop's passes find the same ones again.
+pub(super) type Way = (usize, usize);
+
+/// Storage and a path below it: where a loan may lend (`Loan::may`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Spot {
+    pub(super) base: BTreeSet<usize>,
+    pub(super) path: Vec<Step>,
+}
+
+/// Joins `spot` into what `may` says of `way`, which then covers both. Whether it grew.
+pub(super) fn join_spot(may: &mut BTreeMap<Way, Spot>, way: Way, spot: Spot) -> bool {
+    match may.get_mut(&way) {
+        Some(s) => {
+            let more = !spot.base.is_subset(&s.base);
+            s.base.extend(spot.base);
+            join_into(&mut s.path, &spot.path) || more
+        }
+        None => {
+            may.insert(way, spot);
+            true
+        }
+    }
 }
 
 impl LoanPlace {
@@ -75,9 +116,19 @@ impl LoanPlace {
     pub(super) fn of_static(&self) -> bool {
         self.base.is_empty() && self.behind.is_empty() && self.through.is_empty()
     }
+    /// The places this one is instead (`may`), each with its steps below the borrow's own.
+    pub(super) fn spots(&self) -> impl Iterator<Item = (Way, Spot)> {
+        self.may.iter().map(|(&g, s)| {
+            let mut s = s.clone();
+            s.path
+                .extend_from_slice(self.depth.map_or(&[], |n| &self.path[n..]));
+            (g, s)
+        })
+    }
     /// A loan of this place, refining the loans it is reached through.
     pub(super) fn loan(self, excl: bool, what: String, span: Span, lent: Option<Span>) -> Loan {
         Loan {
+            may: self.spots().collect(),
             excl,
             base: self.base,
             behind: self.behind,
@@ -87,6 +138,7 @@ impl LoanPlace {
             span,
             lent,
             holder: false,
+            repoint: None,
             recv: None,
         }
     }
@@ -153,12 +205,14 @@ pub(super) enum LoanEnd {
         at: Span,
     },
     /// A shared borrow of an overlapping place, which ends an exclusive loan (R-Loan clause 14,
-    /// both ways): the borrow and its place, as written, and where a method call takes it of
-    /// its receiver, that call's span (`Receiver`), the borrow then the call.
+    /// both ways): the borrow and its place, as written, where a method call takes it of its
+    /// receiver, that call's span (`Receiver`), the borrow then the call, and whether it is a
+    /// closure's capture (`Checker::closure_captures`).
     Shared {
         borrow: String,
         place: String,
         call: Option<Span>,
+        closure: bool,
     },
     /// A use of the value holding the `&mut` a reborrow was taken through (R-Loan clause 14):
     /// the value as written.
@@ -176,6 +230,29 @@ pub(super) enum LoanEnd {
     },
 }
 
+/// Why a pointer may hold an `&mut` its own loans do not say it does (`Loan::repoint`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Repoint {
+    /// A closure's capture may have been given it before the body runs (W-ClosureBorrow
+    /// clause 6): the loan's own place.
+    Given,
+    /// A path re-pointed the pointer with an `&mut` taken through this loan, and one it joins
+    /// did not (`Ctx::held_past`): that loan's place, as it is now.
+    Past(usize),
+}
+
+/// The `&mut` a pointer may hold (`Loan::repoint`) that a loan ended for: the capture that may
+/// have been given it, if one, the borrow and where the code takes it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Given {
+    pub(super) capture: Option<String>,
+    pub(super) borrow: String,
+    pub(super) at: Span,
+}
+
+/// What ended a loan, where, and the re-point it met the loan at, if only there.
+pub(super) type LoanEnded = (LoanEnd, Span, Option<Given>);
+
 impl LoanEnd {
     /// The end as the subject of "which … ended".
     pub(super) fn cause(&self) -> String {
@@ -188,6 +265,7 @@ impl LoanEnd {
                 borrow,
                 place,
                 call: Some(_),
+                ..
             } => format!("the shared borrow of `{place}` that `{borrow}` takes"),
             LoanEnd::Shared { borrow, .. } => format!("the shared borrow `{borrow}`"),
             LoanEnd::Use(v) => format!("the use of `{v}`"),
@@ -207,7 +285,8 @@ impl LoanEnd {
 /// `&mut`s held there point to too), or a shared borrow expression of handler state, which no
 /// loan of its place freezes, of what the `&mut`s held there point to (`behind_loan`), or a
 /// shared borrow expression of storage in an `Rc` or `Arc` payload, of the place holding the
-/// handle (`holder_loan`).
+/// handle (`holder_loan`), or a closure's capture `capture`, re-pointed before the body runs, of
+/// its `nth` place there, or loan `Past(l)` where a pointer may still hold it (`Loan::repoint`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum LoanAt {
     Borrow(ExprId),
@@ -219,6 +298,12 @@ pub(super) enum LoanAt {
     Result(ExprId),
     Behind(ExprId),
     Holder(ExprId),
+    Repoint {
+        capture: usize,
+        nth: usize,
+    },
+    Past(usize),
+    Kept(ExprId),
 }
 
 impl Loan {

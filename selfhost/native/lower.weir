@@ -12,11 +12,13 @@
 // `with`'s `finally`, an arena's release. A call that may unwind branches to the innermost
 // scope's pad (`unwound`), which runs that scope's part once and jumps to the next one's; a pad is
 // written where its scope ends, so its code reads the names that scope could see. A `return`,
-// `break` or `continue` runs the same parts, guards apart, where it stands (`leave_to`).
+// `break` or `continue` runs the same parts, guards apart, where it stands (`leave`), up to a body
+// run as a continuation, which it jumps out of: whatever resumed the body unwinds first, and the
+// rest of the way is run where the `with` ends (`Way`).
 use std::buf::{Buf};
 use std::map::{HashMap};
 use std::string::{String};
-use ast::{InlineHint};
+use ast::{InlineHint, Kind};
 use builtin::{Op};
 use table::{List, Span, rows};
 use native::types::{Types, Ty, TyId, EnvId, Region, ROOT, UNIT, NEVER};
@@ -24,17 +26,23 @@ use native::index::{Index, FnId, VarId, CapVar, LoopId, ConstId, EffectAt, CapPa
 use native::index::{Block, CapUse};
 use native::insts::{Insts, Inst, What, Cap, ClosureAt, HandlerAt, NO_FNS};
 use native::layout::{Layouts, Layout};
-use native::mir::{Mir, Build, Code, Rep, Val, Slot, Label, Global, Inst as Do, Rt, FunId};
-use native::mir::{load};
+use native::mir::{Mir, Build, Code, Rep, Val, Slot, Label, Global, Inst as Do, Rt, FunId, Test};
+use native::mir::{bytes, load, test};
 use refuse::{Refuse, refuse_name};
 use native::expr::{block, To};
 use native::drop::{Drops, glue, release_held, discarded};
-use native::tracked::{Owners, backing};
+use native::tracked::{Owners, backing, reserve_release, write_releases};
 use native::with::{carries, Frame, finally, clause, run_finally};
-use native::closure::{closure_body};
+use native::closure::{closure_body, start_guards};
+use native::task::{run};
+use native::par::{fork};
 use native::constant::{initialiser, stores};
 use native::reflect::{Reflected, drop_field};
 use native::boxed::{Boxes, boxed_body, reserve, settle};
+use native::foreign::{supplied, root_finallies};
+use native::length::{measure};
+use native::suspend::{Handed, Drives, drive, redrive};
+use native::pool::{Pools, begin_unit, owned_by, take_cells};
 
 // A local in scope: its type, the address of its storage, and which literal it is, when it is a
 // callback.
@@ -58,9 +66,16 @@ pub enum Part: forget copy {
     Guard(Span<Block>),
     // A `with`: its handler's `finally` runs, and an unwind to its frame ends here.
     With(HandlerAt, Val),
-    // A value that holds an arena, by its type and address: a local, or an operand nothing has
-    // received yet.
+    // The body of a `with` run as a continuation: what leaves it leaves the function it is run by.
+    Driven,
+    // The `with` of such a body, by its header and the `with`'s frame: an unwind to that is one of
+    // the body's jumps out of it, wherever the body was run on from.
+    Exits(Slot, Val),
+    // A local that holds an arena, by its type and address.
     Owner(TyId, Val),
+    // Values made here that nothing has received yet, of those that hold one: rows `.0..` of
+    // `Here::waiting`, `.1` of them.
+    Waiting(usize, usize),
     // A field of a reflected literal not whole yet, by its type and address, destroyed with the
     // first of these capabilities that serve.
     Field(TyId, Val, Span<CapUse>),
@@ -73,6 +88,23 @@ pub struct Scope: forget copy {
     // Where an unwind enters it, and whether one does.
     pub pad: Label,
     pub entered: Bool,
+}
+
+// Where a structured exit goes once the scopes on its way have run their parts.
+pub enum Goal: forget copy {
+    // To this label, outside all but the first scopes.
+    Jump(usize, Label),
+    // Out of the function, with this value, or the one kept at this address.
+    Return(Val),
+    Kept(Val),
+}
+
+// The rest of an exit out of the driven body that is scope `.scope`: from label `.from`, once its
+// `with` has ended.
+pub struct Way: forget copy {
+    pub scope: usize,
+    pub from: Label,
+    pub goal: Goal,
 }
 
 pub struct Loop: forget copy {
@@ -100,6 +132,15 @@ pub struct Here {
     pub out: Val,
     // The frame `self` is in a clause or `finally`, and which handler's.
     pub frame: Option<(HandlerAt, Val)>,
+    // The clause's kind in one; and in one that suspends, where it leaves the continuation it ends
+    // by driving and how that goes on.
+    pub clause: Option<Kind>,
+    pub next: Option<Val>,
+    // In the body of a `par`, whose branches wait for one another by turns.
+    pub in_branch: Bool,
+    // The literal a perform hands over as a task, by its row.
+    pub held: Option<u32>,
+    pub ways: Buf<Way>,
     // The unwind word on its way through the pads.
     pub word: Slot,
     // The pad that returns it.
@@ -112,8 +153,15 @@ pub struct Here {
     pub whole: Buf<Option<Val>>,
     // The region the literal lowered next is placed in, where a `new` or an `alloc_ref` says.
     pub placed: Option<Region>,
+    // The closure literal last made, or named, for no callback parameter: a value of `fn` type is
+    // it.
+    pub made: Option<ClosureAt>,
     // What each `comptime` binder around stands for.
     pub binders: Buf<Reflected>,
+    // The operands that hold an arena, by type and address (`Cx::wait`).
+    pub waiting: Buf<(TyId, Val)>,
+    // The frame of each handler installed here as an allocator over an arena, and that arena.
+    pub over: Buf<(Val, Val)>,
 }
 
 // A `const`'s global and its initialiser's function.
@@ -129,6 +177,7 @@ pub struct Cx {
     pub boxes: Boxes,
     pub drops: Drops,
     pub owners: Owners,
+    pub pools: Pools,
     pub consts: HashMap<ConstId, Global>,
     // The frames laid out, and their offsets (`native::with::Frame`).
     pub frames: HashMap<HandlerAt, Frame>,
@@ -137,10 +186,15 @@ pub struct Cx {
     // could have been read at another type than its `with`'s (`agree`).
     pub ended: Buf<(HandlerAt, TyId)>,
     pub aborted: Buf<(HandlerAt, TyId)>,
-    // Whether an arena is over a user allocator, and a function with a local that holds one in a
-    // struct (`agree`).
-    pub over_user: Bool,
-    pub held_in: Option<Name>,
+    // The type of each `with` whose body its handler drives, and how many are installed.
+    pub answers: HashMap<HandlerAt, TyId>,
+    pub sites: u32,
+    // The `finally`s of the handlers the root installs around `main`, the innermost first.
+    pub finallies: Buf<FunId>,
+    // The callbacks handed to clauses that suspend, and the `drive`s, each with how many of those
+    // it was written for (`redrive`).
+    pub handed: Buf<Handed>,
+    pub drives: Buf<Drives>,
     // Where a root `Throw`'s and `Exit`'s payload go and their unwinds, once one is performed.
     pub thrown: Option<Global>,
     pub exited: Option<Global>,
@@ -161,13 +215,21 @@ impl Here {
             ret: UNIT,
             out: Val::Undef,
             frame: None,
+            clause: None,
+            next: None,
+            in_branch: false,
+            held: None,
+            ways: Buf::new(),
             word: Slot(0),
             leave: Scope { part: Part::Owner(UNIT, Val::Undef), pad: Label(0), entered: false },
             outer: Buf::new(),
             after: None,
             whole: Buf::new(),
             placed: None,
+            made: None,
             binders: Buf::new(),
+            waiting: Buf::new(),
+            over: Buf::new(),
         }
     }
 }
@@ -181,13 +243,17 @@ impl Cx {
             boxes: Boxes::new(),
             drops: Drops::new(),
             owners: Owners::new(),
+            pools: Pools::new(),
             consts: HashMap::new(),
             frames: HashMap::new(),
             offsets: Buf::new(),
             ended: Buf::new(),
             aborted: Buf::new(),
-            over_user: false,
-            held_in: None,
+            answers: HashMap::new(),
+            sites: 0,
+            finallies: Buf::new(),
+            handed: Buf::new(),
+            drives: Buf::new(),
             thrown: None,
             exited: None,
             inits: Buf::new(),
@@ -287,6 +353,14 @@ impl Cx {
         for _ in 0..body.loops { self.here.loops.push(None) };
         self.here.ret = ret;
         self.here.frame = None;
+        self.here.made = None;
+        self.here.clause = None;
+        self.here.next = None;
+        self.here.in_branch = false;
+        self.here.held = None;
+        self.here.ways.clear();
+        self.here.waiting.clear();
+        self.here.over.clear();
         self.here.outer.clear();
         self.here.after = None;
         self.here.whole.clear();
@@ -297,6 +371,12 @@ impl Cx {
             pad: label(),
             entered: false,
         }
+    }
+
+    // The arena whose storage `b` gives, where this body made or installed it.
+    pub fn arena_of(&self, b: Bound) -> Option<Val> {
+        if b.cap == Cap::Arena { return Some(b.word) };
+        self.here.over.iter().find(|o| o.0 == b.word).map(|o| o.1)
     }
 
     // The pad an unwind met here goes to.
@@ -315,15 +395,26 @@ impl Cx {
         if t != NEVER && self.layout(idx, t).owns { self.push(Part::Owner(t, p)) }
     }
 
-    // `hold` for a local, noting one that holds an arena in a struct (`agree`).
-    pub fn hold_local(&mut self, idx: &Index, t: TyId, p: Val) with Alloc, Panic, Code, Refuse {
-        self.hold(idx, t, p);
-        match self.types.get(t) {
-            Ty::Arena | Ty::Tracked(_) => (),
-            _ => {
-                if t != NEVER && self.layout(idx, t).owns { self.held_in = Some(self.here.unit) }
-            },
-        }
+    // Has the operand of type `t` at `p` released with those of its list, which opened no scope
+    // past the first `outside`, in the order they were made (R-Owner clause 10), if it holds an
+    // arena, until `handed`.
+    pub fn wait(&mut self, idx: &Index, outside: usize, t: TyId, p: Val) with
+        Alloc,
+        Panic,
+        Code,
+        Refuse,
+    {
+        if t == NEVER || !self.layout(idx, t).owns { return };
+        let from = self.here.waiting.len();
+        if outside < self.here.scopes.len() {
+            let Part::Waiting(at, n) = self.here.scopes[outside].part else {
+                Panic.panic("a list of operands opens one scope")
+            };
+            for i in at..at + n { self.here.waiting.push(self.here.waiting[i]) };
+            self.pop(idx)
+        };
+        self.here.waiting.push((t, p));
+        self.push(Part::Waiting(from, self.here.waiting.len() - from))
     }
 
     // The operands held past the first `outside` scopes are another's to release from here on.
@@ -389,30 +480,85 @@ impl Cx {
         match p {
             Guard(b) => {
                 if unwinding {
+                    let made = self.here.made;
                     let b = rows(&idx.blocks, b)[0];
                     let o = block(self, idx, b, None, To::Value);
-                    discarded(self, idx, o)
+                    discarded(self, idx, o);
+                    self.here.made = made
                 }
             },
             With(h, frame) => run_finally(self, idx, h, frame),
+            Driven => (),
+            Exits(k, word) => { if unwinding { self.exits(k, word) } },
             Owner(t, at) => release_held(self, idx, t, at),
+            Waiting(from, n) => {
+                for i in from..from + n {
+                    let (t, at) = self.here.waiting[i];
+                    release_held(self, idx, t, at)
+                }
+            },
             Part::Field(t, at, caps) => drop_field(self, idx, t, at, caps),
             Part::Lock(word) => runtime(Rt::LockRelease, &[word], None),
         }
     }
 
-    // Runs what a `return`, `break` or `continue` out of the scopes past `depth` runs, innermost
-    // first, leaving them open for the code after it.
-    pub fn leave_to(&mut self, idx: &Index, depth: usize) with Alloc, Panic, Code, Refuse {
+    // Goes on where the body `k` of the `with` of frame `word` jumped to, if it did.
+    fn exits(&mut self, k: Slot, word: Val) with Code {
+        let (out, on) = (label(), label());
+        let u = load(Rep::Ptr, Val::Slot(self.here.word), 8);
+        put(Do::Branch(test(Test::Eq, Rep::Ptr, u, word), out, on));
+        put(Do::Label(out));
+        put(Do::Left(k));
+        put(Do::Label(on))
+    }
+
+    // Runs what a `return`, `break` or `continue` to `goal` runs, innermost scope first, leaving
+    // them open for the code after it, and goes there.
+    pub fn leave(&mut self, idx: &Index, goal: Goal) with Alloc, Panic, Code, Refuse {
+        let depth = match goal {
+            Goal::Jump(depth, _) => depth,
+            Goal::Return(_) | Kept(_) => 0,
+        };
         let n = self.here.scopes.len();
         let kept: Buf<Scope> = Buf::new();
-        while depth < self.here.scopes.len() {
+        let driven = false;
+        while depth < self.here.scopes.len() && !driven {
             let s = self.here.scopes.pop().expect("a scope is open");
+            driven = s.part is Driven;
             self.run(idx, s.part, false);
             kept.push(s)
         }
+        if driven {
+            let goal = self.keep(idx, goal);
+            let from = label();
+            self.here.ways.push(Way { scope: self.here.scopes.len(), from, goal });
+            put(Do::Jump(from))
+        } else {
+            self.arrive(idx, goal)
+        };
         while let Some(s) = kept.pop() { self.here.scopes.push(s) };
         if self.here.scopes.len() != n { Panic.panic("a scope was lost") }
+    }
+
+    // `goal`, the value a `return` gives back put where code run later finds it.
+    fn keep(&mut self, idx: &Index, goal: Goal) -> Goal with Alloc, Panic, Code, Refuse {
+        let Goal::Return(v) = goal else { return goal };
+        let Some(r) = result_rep(self, idx, self.here.ret) else { return goal };
+        let l = self.layout(idx, self.here.ret);
+        let s = Val::Slot(slot(l.size, l.align));
+        put(Do::Store(r, v, s, l.align));
+        Kept(s)
+    }
+
+    fn arrive(&mut self, idx: &Index, goal: Goal) with Alloc, Panic, Code, Refuse {
+        match goal {
+            Goal::Jump(_, l) => put(Do::Jump(l)),
+            Goal::Return(v) => self.give_back(idx, v),
+            Kept(s) => {
+                let l = self.layout(idx, self.here.ret);
+                self.give_back(idx, load(l.rep, s, l.align))
+            },
+        }
     }
 
     // Returns `v`, its result stored already when it is `Memory`; the scopes are left.
@@ -515,7 +661,7 @@ pub fn bind_params(
         let home = match l.rep {
             Rep::Memory => v,
             r => {
-                let s = Val::Slot(slot(l.size, l.align));
+                let s = Val::Slot(slot(bytes(r), l.align));
                 put(Do::Store(r, v, s, l.align));
                 s
             },
@@ -526,9 +672,11 @@ pub fn bind_params(
         } else {
             None
         };
-        cx.bind(VarId(first.0 + i), Local { ty: *t, at: home, closure });
+        let v = VarId(first.0 + i);
+        let ty = owned_by(cx, idx, v, *t, home);
+        cx.bind(v, Local { ty, at: home, closure });
         // Handed over, so it ends here unless the code moves it on.
-        cx.hold_local(idx, *t, home)
+        cx.hold(idx, *t, home)
     }
 }
 
@@ -542,36 +690,46 @@ pub fn program(cx: &mut Cx, idx: &Index, main: FnId, m: &mut Mir) with
     Panic,
     Refuse,
 {
+    measure(cx, idx);
     let caps: Buf<Cap> = Buf::new();
     let decl = idx.fun(main);
     for p in rows(&idx.cap_params, decl.caps) {
-        let Some(r) = idx.effect(p.effect.effect).root else {
-            refuse_name(
-                "`main` given an effect the root does not handle:",
-                idx.text(idx.effect(p.effect.effect).name),
-                idx.text(decl.name),
-            )
-        };
-        caps.push(Cap::Root(r))
+        caps.push(supplied(cx, idx, p.effect.effect, idx.text(decl.name)))
     };
-    let caps = cx.insts.cap_list(&caps[..]);
-    cx.insts.want(Inst { what: What::Fn(main), env: ROOT, caps, fns: NO_FNS });
+    let given = cx.insts.cap_list(&caps[..]);
+    cx.insts.want(Inst { what: What::Fn(main), env: ROOT, caps: given, fns: NO_FNS });
+    root_finallies(cx, idx, &caps);
     loop {
-        let Some(i) = cx.insts.next() else { if settle(cx, idx, m) { continue } else { break } };
+        let Some(i) = cx.insts.next() else {
+            if redrive(cx, idx, m) || settle(cx, idx, m) || write_releases(cx, idx, m) { continue };
+            break
+        };
+        begin_unit(cx, i);
         match i.what {
             What::Fn(f) => function(cx, idx, i, f, m),
             What::Clause(h, n) => clause(cx, idx, h, n, i.fns, None, m),
             What::Raise(h, n, t) => clause(cx, idx, h, n, NO_FNS, Some(t), m),
             What::Finally(h) => finally(cx, idx, h, m),
-            What::Closure(c) => closure_body(cx, idx, c, i.caps, m),
+            What::Drive(h, by) => {
+                cx.drives.push(Drives { h, by, known: cx.handed.len() });
+                drive(cx, idx, h, by, None, m)
+            },
+            What::Closure(c) if cx.insts.closure_of(c).any => reserve(cx, idx, i, m),
+            What::Closure(c) => closure_body(cx, idx, c, i, None, m),
+            What::Branch(c, t) => closure_body(cx, idx, c, i, Some(t), m),
+            What::Fork(c, t) => fork(cx, idx, c, t, m),
+            What::Task(c, h) => run(cx, idx, c, h, m),
+            What::Start(c) => start_guards(cx, idx, c, m),
             What::Glue(t) => glue(cx, idx, t, i.caps, m),
-            What::Backing(h) => backing(cx, idx, h, m),
+            What::Backing(c) => backing(cx, idx, c, m),
             What::Const(c) => initialiser(cx, idx, c, m),
             What::Static(e, t, unit) => stores(cx, idx, i, e, t, unit, m),
             What::Boxed(n) => boxed_body(cx, idx, n, i.caps, m),
             What::Dispatch(_) | What::Release(_) => reserve(cx, idx, i, m),
+            What::Emptied(n) => reserve_release(cx, idx, n, i.caps, m),
         };
-        m.mark(inlined(cx, idx, i.what))
+        m.mark(inlined(cx, idx, i.what));
+        m.compiled_with(cx.insts.features(i))
     };
     agree(cx, idx)
 }
@@ -591,6 +749,7 @@ fn inlined(cx: &Cx, idx: &Index, w: What) -> Option<InlineHint> with Panic {
                 _ => c.inline,
             }
         },
+        What::Closure(c) if cx.insts.closure_of(c).any => None,
         What::Closure(_) | What::Glue(_) => Some(Always),
         _ => None,
     }
@@ -598,16 +757,7 @@ fn inlined(cx: &Cx, idx: &Index, w: What) -> Option<InlineHint> with Panic {
 
 // Refuses a program where an `abort`'s value was written at another size than its `with` reads: an
 // unsuffixed literal, the one thing an accepted program leaves to say.
-//
-// And one where core.md and `weir run` part: R-Owner clause 10 releases an arena held in a struct
-// where the local's scope ends, `weir run` and `weir build` never do, and only a user allocator's
-// `free` can tell.
 fn agree(cx: &mut Cx, idx: &Index) with Alloc, Panic, Refuse {
-    if let Some(f) = cx.held_in {
-        if cx.over_user {
-            cx.refuse(idx, "a local that holds an arena, over a user allocator, in", f)
-        }
-    };
     for i in 0..cx.aborted.len() {
         let (h, t) = cx.aborted[i];
         for k in 0..cx.ended.len() {
@@ -634,6 +784,7 @@ fn function(cx: &mut Cx, idx: &Index, i: Inst, f: FnId, m: &mut Mir) with
     let tys: Buf<TyId> = Buf::new();
     for t in rows(&idx.tys, decl.params) { tys.push(cx.types.subst(*t, i.env)) };
     let params = signature(cx, idx, ret, false, i.caps, &tys[..]);
+    take_cells(cx, &mut params);
     let r = result_rep(cx, idx, ret);
     m.start(idx.text(decl.name), &params[..], r);
     {

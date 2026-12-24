@@ -1,0 +1,18 @@
+// corpus.md §5.K.184 R-store-referent-type-nested ❌ R-Store clause 4: the boundary of A-store-referent-type-apart, the store made by a callee's callee
+// As R-store-referent-type-direct, one call down.
+//~ ERROR R-Store @11
+//~ UNCHECKED violation borrow-liveness
+struct Tok: forget { b: Bool, x: Int }
+struct P: forget { src: &Bool, n: Int }
+fn put(p: &mut P, b: &Bool) -> Unit { (*p).src = b; }
+fn touch(p: &mut P, t: &Tok) -> Unit { put(p, &(*t).b); }
+fn go(p: &mut P) -> Unit {
+    let t = Tok { b: false, x: 4 };
+    touch(p, &t);
+}
+fn main() -> Int {
+    let z = true;
+    let p = P { src: &z, n: 0 };
+    go(&mut p);
+    if *p.src { 1 } else { 0 }
+}

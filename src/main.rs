@@ -9,6 +9,7 @@ use weir::cli::{self, BuildArgs, Command, CostFormat, FmtMode, Gate, IfaceMode, 
 use weir::coins::CoinPath;
 use weir::diagnostics::{Layout, Scope};
 use weir::doc::Target as DocTarget;
+use weir::doc::lookup::Query as DocQuery;
 use weir::exit::Exit;
 use weir::interp::{ExploreBudget, Host, Limits, Progress, Rare, Snapshot, Steer, StopOn, Watch};
 use weir::native::{ClaimMode, DebugInfo, Feature, OptLevel, Remarks, Sanitizer};
@@ -508,9 +509,19 @@ const COMMANDS: &[Help] = &[
     },
     Help {
         name: "doc",
-        about: "write the API reference of a file, a package or std",
-        usage: "usage: weir doc [--out <dir>] [--format human|short] [--std | <file.weir> | <dir>]",
+        about: "look up an item of std or a section of the guides, or write an API reference",
+        usage: "usage: weir doc <name>
+       weir doc --search <word>..
+       weir doc [--out <dir>] [--format human|short] [--std | <file.weir> | <dir>]",
         options: &[
+            (
+                "<name>",
+                "one module, item or method of std (`std::map`, `HashMap::insert`), the sections of a guide (`reference`, `idioms`) or one of them (`reference:3.8`)",
+            ),
+            (
+                "--search <word>..",
+                "the names of the std items and guide sections the words are about",
+            ),
             (
                 "--out <dir>",
                 "write Markdown and HTML pages to <dir> (default: Markdown on stdout)",
@@ -620,6 +631,8 @@ enum Invocation {
     Explain(cli::Explain),
     /// `weir doc`: what to document and the directory its pages go to (stdout without one).
     Doc(DocTarget, Option<String>, Layout),
+    /// `weir doc` with a name or words to look up.
+    Lookup(DocQuery),
     /// `weir fmt` (surface.md §14): prints one file, or checks or rewrites the files and
     /// directories named, a file's errors in the layout given.
     Fmt(FmtMode, Vec<String>, Layout),
@@ -814,6 +827,12 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                 layout,
             ));
         }
+        "doc" if rest.first().is_some_and(|a| a == "--search") => {
+            return match &rest[1..] {
+                [] => Err("`--search` takes the words to look for".into()),
+                words => Ok(Invocation::Lookup(DocQuery::Words(words.to_vec()))),
+            };
+        }
         "doc" => {
             let mut std = false;
             let mut out = None;
@@ -837,6 +856,12 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                 (true, Some(_)) => return Err("`--std` takes no file or package".into()),
                 (true, None) => DocTarget::Std,
                 (false, Some(p)) if p.ends_with(".weir") => DocTarget::File(p.into()),
+                (false, Some(p)) if DocQuery::is_name(p) && !std::path::Path::new(p).exists() => {
+                    return match out {
+                        Some(_) => Err(format!("`--out` takes no name to look up, `{p}`")),
+                        None => Ok(Invocation::Lookup(DocQuery::Name(p.clone()))),
+                    };
+                }
                 (false, Some(p)) => DocTarget::Package(p.into()),
                 (false, None) => DocTarget::Package(".".into()),
             };
@@ -1438,7 +1463,7 @@ fn main() -> ExitCode {
             let (out, err) = (&mut std::io::stdout().lock(), &mut std::io::stderr().lock());
             return cli::explain(&what, out, err).into();
         }
-        Ok(Invocation::Doc(..)) if !program.is_empty() => {
+        Ok(Invocation::Doc(..) | Invocation::Lookup(_)) if !program.is_empty() => {
             return refuse("`weir doc` takes no program arguments", name);
         }
         Ok(Invocation::Doc(target, dir, layout)) => {
@@ -1450,6 +1475,18 @@ fn main() -> ExitCode {
                     let (out, err) = (&mut std::io::stdout().lock(), &mut std::io::stderr().lock());
                     let dir = dir.as_deref().map(std::path::Path::new);
                     cli::doc(&target, dir, &FsLoader, layout, out, err)
+                })
+                .expect("spawn worker thread");
+            return worker.join().unwrap_or(Exit::Internal).into();
+        }
+        Ok(Invocation::Lookup(query)) => {
+            // The parser recurses as deep as a module nests: the worker's stack.
+            let worker = std::thread::Builder::new()
+                .name("weir".into())
+                .stack_size(weir::STACK_BYTES)
+                .spawn(move || {
+                    let (out, err) = (&mut std::io::stdout().lock(), &mut std::io::stderr().lock());
+                    cli::doc_lookup(&query, out, err)
                 })
                 .expect("spawn worker thread");
             return worker.join().unwrap_or(Exit::Internal).into();

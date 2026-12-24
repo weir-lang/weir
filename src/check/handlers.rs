@@ -1237,6 +1237,7 @@ impl<'p> Checker<'p> {
             .collect();
         let my_level = ctx.level;
         let bound = Binding::Cap(Box::new(info.clone()));
+        ctx.seats.insert(info.uid, Seat::With(my_level));
         ctx.scopes.push(vec![(cap.to_string(), bound)].into());
         ctx.with_scopes.push(ctx.scopes.len());
         ctx.level = ctx.level.inner();
@@ -1258,6 +1259,8 @@ impl<'p> Checker<'p> {
         // stopped here are the body's aborts past it, which run the `with`'s exit on their way.
         let earlier = std::mem::take(&mut flow.aborted);
         let earlier_unwinding = std::mem::take(&mut flow.unwinding);
+        // Nor did the structured exits taken before it, which never entered the instance.
+        let earlier_exits = std::mem::take(&mut flow.exits);
         // An abort to this `with` from a `fallible` clause carries its `abort` value, at the type
         // the clauses fix, borrowing what the fields borrow where a clause's value may.
         if let Some(t) = &fixed_ty {
@@ -1268,13 +1271,11 @@ impl<'p> Checker<'p> {
         if fixed_ty.is_some() {
             ctx.answers.pop();
         }
-        // The body's structured exits past the `with`, those its block recorded: one may leave a
-        // body a clause or `finally` resumed only if the body may suspend on this handler.
-        let inside =
-            |s: Span| s.item == body.span.item && body.span.lo <= s.lo && s.hi <= body.span.hi;
+        // The body's structured exits past the `with`: one may leave a body a clause or
+        // `finally` resumed only if the body may suspend on this handler.
         let body_exit = (flow.exits.values().flat_map(|(_, vals)| vals))
             .map(|v| v.span)
-            .find(|&s| inside(s))
+            .next()
             .filter(|_| body_info.eff.susp.contains(&my_level));
         if h.finally.is_some() {
             ctx.cleanups.pop();
@@ -1315,6 +1316,7 @@ impl<'p> Checker<'p> {
         // edges, which moves nothing below the `with` (R-Migrate clause 3).
         let mut handled = beff.without_level(my_level);
         handled.settle(info.uid);
+        handled.takes.retain(|t| t.cap != info.uid);
         // R-FrameAlloc clause 8: a clause that cancels outside its tail position holds its frame
         // while the cancelled body unwinds; cleanup that suspends on this instance runs a clause
         // again above it, and with no `Alloc` in Δ_inst that frame has nowhere to come from.
@@ -1629,6 +1631,9 @@ impl<'p> Checker<'p> {
                 self.join_unwinding(ctx, &mut flow.unwinding, stop, key, u, span);
             }
         }
+        for (t, (ef, vals)) in earlier_exits.into_inner() {
+            self.join_exit(ctx, &mut flow.exits, t, ef, vals, span);
+        }
         // What the instance runs past its Δ_inst: an op on each capability it was given or its
         // state carries, and what its clauses run with none. A capability's own clause row is
         // its installer's, charged at that `with` or bounded where it is supplied
@@ -1699,6 +1704,7 @@ impl<'p> Checker<'p> {
         }
         flow.set(node, false);
         flow.set(state, false);
+        ctx.seats.remove(&info.uid);
         self.with_exit(ctx, flow, &end, (&out.ty, &out.origins));
         out
     }
@@ -2587,6 +2593,7 @@ impl<'p> Checker<'p> {
         let (kind, roots) = (LocalKind::Referent, BTreeSet::new());
         let a = ctx.declare_node(&mut flow, kind, "resume", OUTER, true, roots);
         ctx.locals[a].set_ty(answer_ty);
+        ctx.locals[a].whole = true;
         ctx.answer = Some(a);
         (ctx, flow)
     }
@@ -2639,7 +2646,7 @@ impl<'p> Checker<'p> {
             .exits
             .remove(&(OUTER, false))
             .map(|(rf, vs)| {
-                self.absorb(&inner, &mut iflow, rf, fb.span);
+                self.absorb(&mut inner, &mut iflow, rf, fb.span);
                 vs
             })
             .unwrap_or_default();
@@ -3878,6 +3885,7 @@ impl<'p> Checker<'p> {
             left = (self.handed_value(&inner, &iflow, handed, allow, &value, tail_at)).1;
         }
         if let Some((rf, vals)) = iflow.exits.remove(&(OUTER, false)) {
+            self.release_at_returns(&mut inner, &rf, &vals);
             let tied = inner.reach_shapes(&rf, &lends_from);
             for v in &vals {
                 let o = before_body(&v.origins);
@@ -3888,7 +3896,7 @@ impl<'p> Checker<'p> {
                 ty = join_ty(&ty, &v.ty).unwrap_or(ty);
                 origins.extend(v.origins.iter().copied());
             }
-            self.absorb(&inner, &mut iflow, rf, cl.span);
+            self.absorb(&mut inner, &mut iflow, rf, cl.span);
         }
         // A value naming a region that ends here is not typed against the `with`'s again.
         if left {
@@ -4314,6 +4322,9 @@ impl<'p> Checker<'p> {
                     c.run_finally(ctx, ab, (run, tasks), &values, &carrying, end.span)
                         .0,
                 );
+                for &g in &end.gone {
+                    ab.set(g, false);
+                }
                 c.carried_unknown(ctx, carried, run.eff, (&fin_what, end.span), at);
                 if end.moved {
                     let what = ("the value the abort carries", handler.as_str());

@@ -1,0 +1,323 @@
+// The order of types (docs/core.md W-Type clauses 7 to 12): which type stands where another is
+// expected, and the least one that admits both of two.
+//
+// The base is a release list, which admits every list it covers, and a brand, which may be
+// forgotten; the order lifts through each constructor by the variance of the position.
+use std::buf::{Buf};
+use ast::{Mutability};
+use check::types::{ERROR, FnTy, FnTyId, Len, NEVER, Region, Ty, TyId, Types};
+use table::{List};
+
+// How the order of a type argument lifts to the type's own: with it where the value is read through,
+// against it where it is consumed, and only equal ones where a copy can write it.
+pub enum Variance: forget copy {
+    Co,
+    Contra,
+    Inv,
+}
+
+impl Variance {
+    fn then(self, inner: Variance) -> Variance {
+        match self {
+            Co => inner,
+            Inv => Inv,
+            Contra => match inner {
+                Co => Contra,
+                Contra => Co,
+                Inv => Inv,
+            },
+        }
+    }
+}
+
+// A type argument: its position's variance, and the type.
+pub struct Arg: forget copy {
+    pub of: Variance,
+    pub ty: TyId,
+}
+
+// Whether a value of type `got` may stand where `want` is expected.
+pub fn admits(ts: &Types, want: TyId, got: TyId) -> Bool with Alloc, Panic {
+    match ts.get(got) {
+        Ty::NewQueue => if ts.get(want) is Ty::Queue(_, _) { return true },
+        Ty::NewSlots => if ts.get(want) is Ty::Slots(_, _) { return true },
+        _ => (),
+    };
+    admits_at(ts, Co, want, got)
+}
+
+// Whether `got` may stand for `want` at a position of variance `v` of a larger type: a clause's
+// parameter for its op's, say. `!` stands for any type where the value is read.
+pub fn admits_at(ts: &Types, v: Variance, want: TyId, got: TyId) -> Bool with Alloc, Panic {
+    if want == got || ts.has_error(want) || ts.has_error(got) { return true };
+    match v {
+        Co => got == NEVER || covers(ts, want, got, false),
+        Contra => want == NEVER || covers(ts, got, want, false),
+        Inv => equal(ts, want, got),
+    }
+}
+
+// Whether `a` admits `b` and `b` admits `a`.
+fn equal(ts: &Types, a: TyId, b: TyId) -> Bool with Alloc, Panic {
+    a == b || covers(ts, a, b, false) && covers(ts, b, a, false)
+}
+
+// Whether `a` admits `b`, no `!` or fault in either. `written`: a position above may be written
+// through (`&mut`, `Ptr`), where an unbranded owner admits only itself and no brand is forgotten.
+fn covers(ts: &Types, a: TyId, b: TyId, written: Bool) -> Bool with Alloc, Panic {
+    if a == b { return true };
+    if let (Ty::Owner(c, r, xs), Ty::Owner(d, q, ys)) = (ts.get(a), ts.get(b)) {
+        return c == d
+            && lists(ts, xs, ys)
+            && (r == q && !(written && r.is_none() && !lists(ts, ys, xs))
+                || r.is_none() && !written)
+    };
+    if !same_head(ts, a, b) { return false };
+    let written = written || writes_through(ts, a);
+    let (xs, ys): (Buf<Arg>, Buf<Arg>) = (Buf::new(), Buf::new());
+    args_of(ts, a, &mut xs);
+    args_of(ts, b, &mut ys);
+    if xs.len() != ys.len() { return false };
+    for x in &xs, y in &ys {
+        let ok = match x.of {
+            Co => covers(ts, x.ty, y.ty, written),
+            Contra => covers(ts, y.ty, x.ty, written),
+            Inv => equal(ts, x.ty, y.ty),
+        };
+        if !ok { return false }
+    };
+    true
+}
+
+// Whether release list `xs` admits every type of `ys`.
+fn lists(ts: &Types, xs: List<TyId>, ys: List<TyId>) -> Bool with Alloc, Panic {
+    for &y in ts.tys(ys) {
+        let found = false;
+        for &x in ts.tys(xs) { found |= covers(ts, x, y, false) };
+        if !found { return false }
+    };
+    true
+}
+
+fn writes_through(ts: &Types, t: TyId) -> Bool with Panic {
+    ts.get(t) is Ty::Borrow(Mutability::Mut, _) | Ty::Ptr(_, _)
+}
+
+// Whether `a` and `b` have one constructor and agree on everything but their type arguments.
+pub fn same_head(ts: &Types, a: TyId, b: TyId) -> Bool with Panic {
+    match (ts.get(a), ts.get(b)) {
+        (Ty::Named(d, r, _), Ty::Named(e, q, _)) => d == e && r == q,
+        (Ty::Boxed(r, _), Ty::Boxed(q, _)) => r == q,
+        (Ty::Borrow(m, _), Ty::Borrow(n, _)) => m == n,
+        (Ty::Ref(r, _), Ty::Ref(q, _)) => r == q,
+        (Ty::Ptr(r, _), Ty::Ptr(q, _)) => r == q,
+        (Ty::Gen(r, _), Ty::Gen(q, _)) => r == q,
+        (Ty::Rc(c, r, _), Ty::Rc(d, q, _)) => c == d && r == q,
+        (Ty::Slice(_), Ty::Slice(_)) => true,
+        (Ty::Atomic(_), Ty::Atomic(_)) => true,
+        (Ty::Mutex(_), Ty::Mutex(_)) => true,
+        (Ty::Cont(_, k), Ty::Cont(_, l)) => k == l,
+        (Ty::Queue(_, k), Ty::Queue(_, l)) => k == l,
+        (Ty::Slots(_, k), Ty::Slots(_, l)) => k == l,
+        (Ty::Array(n, _), Ty::Array(m, _)) => as_long(n, m),
+        (Ty::Simd(n, l), Ty::Simd(m, k)) | (Ty::Mask(n, l), Ty::Mask(m, k)) => {
+            as_long(n, m) && l == k
+        },
+        (Ty::Fn(f), Ty::Fn(g)) => same_sig(ts, f, g),
+        (Ty::Dyn(r, m, h, f), Ty::Dyn(q, n, i, g)) => {
+            r == q && m == n && h == i && same_sig(ts, f, g)
+        },
+        _ => a == b,
+    }
+}
+
+// Whether two lengths may be one: a `const`'s is not always known.
+pub fn as_long(n: Len, m: Len) -> Bool {
+    n == m || n is Len::Const(_) || m is Len::Const(_)
+}
+
+// `same_head` of two `fn` types; that one is `portable` is R-Spawn's to read.
+fn same_sig(ts: &Types, f: FnTyId, g: FnTyId) -> Bool with Panic {
+    let (f, g) = (ts.fn_of(f), ts.fn_of(g));
+    let (cs, ds) = (ts.caps.get(f.caps), ts.caps.get(g.caps));
+    if f.regions != g.regions || cs.len() != ds.len() { return false };
+    if ts.tys(f.params).len() != ts.tys(g.params).len() { return false };
+    for c in cs, d in ds {
+        if c.effect != d.effect || c.region != d.region || c.bound != d.bound { return false }
+    };
+    true
+}
+
+// The type arguments of the outermost constructor of `t`. A release list is not among them: it is
+// the order's base.
+pub fn args_of(ts: &Types, t: TyId, out: &mut Buf<Arg>) with Alloc, Panic {
+    match ts.get(t) {
+        Ty::Boxed(_, u) | Ty::Ref(_, u) | Ty::Ptr(_, u) | Ty::Slice(u) | Ty::Array(_, u) => {
+            out.push(Arg { of: Co, ty: u })
+        },
+        Ty::Borrow(_, u) | Ty::Rc(_, _, u) => out.push(Arg { of: Co, ty: u }),
+        Ty::Cont(u, _) | Ty::Queue(u, _) | Ty::Slots(u, _) => out.push(Arg { of: Contra, ty: u }),
+        // `gen_set` swaps the owner in a slot every copy of the handle reaches.
+        Ty::Gen(_, u) | Ty::Atomic(u) | Ty::Mutex(u) => out.push(Arg { of: Inv, ty: u }),
+        // A field may be such a slot.
+        Ty::Named(_, _, us) => for &u in ts.tys(us) { out.push(Arg { of: Inv, ty: u }) },
+        Ty::Fn(f) | Ty::Dyn(_, _, _, f) => {
+            let f = ts.fn_of(f);
+            for c in ts.caps.get(f.caps) {
+                for &u in ts.tys(c.args) { out.push(Arg { of: Inv, ty: u }) }
+            };
+            for &u in ts.tys(f.params) { out.push(Arg { of: Contra, ty: u }) };
+            out.push(Arg { of: Co, ty: f.ret })
+        },
+        _ => (),
+    }
+}
+
+// The type of a value that comes from either of two places: the least that admits both.
+pub fn join(ts: &mut Types, a: TyId, b: TyId) -> Option<TyId> with Alloc, Panic {
+    if a == b || b == NEVER { return Some(a) };
+    if a == NEVER { return Some(b) };
+    if a == ERROR || b == ERROR { return Some(ERROR) };
+    match (ts.get(a), ts.get(b)) {
+        (Ty::NewQueue, Ty::Queue(_, _)) | (Ty::NewSlots, Ty::Slots(_, _)) => Some(b),
+        (Ty::Queue(_, _), Ty::NewQueue) | (Ty::Slots(_, _), Ty::NewSlots) => Some(a),
+        _ => {
+            if ts.has_error(a) { return Some(a) };
+            if ts.has_error(b) { return Some(b) };
+            meet(ts, Co, a, b, false)
+        },
+    }
+}
+
+// At a covariant position the least type admitting both, at a contravariant one the greatest both
+// admit, at an invariant one either where they are equal. Below a position written through two
+// brands, or two lists of unbranded owners, have none.
+fn meet(ts: &mut Types, v: Variance, a: TyId, b: TyId, written: Bool) -> Option<TyId> with
+    Alloc,
+    Panic,
+{
+    match v {
+        Inv => return if equal(ts, a, b) { Some(a) } else { None },
+        Co => {
+            if covers(ts, a, b, written) { return Some(a) };
+            if covers(ts, b, a, written) { return Some(b) }
+        },
+        Contra => {
+            if covers(ts, b, a, written) { return Some(a) };
+            if covers(ts, a, b, written) { return Some(b) }
+        },
+    };
+    if let (Ty::Owner(c, r, xs), Ty::Owner(d, q, ys)) = (ts.get(a), ts.get(b)) {
+        if c != d { return None };
+        let brand = if r == q {
+            r
+        } else if written || v is Contra && r.is_some() && q.is_some() {
+            return None
+        } else if v is Co {
+            None
+        } else {
+            r.or(q)
+        };
+        if written && brand.is_none() { return None };
+        let list = joined(ts, v, xs, ys);
+        return Some(ts.of(Ty::Owner(c, brand, list)))
+    };
+    if !same_head(ts, a, b) { return None };
+    let written = written || writes_through(ts, a);
+    let (xs, ys): (Buf<Arg>, Buf<Arg>) = (Buf::new(), Buf::new());
+    args_of(ts, a, &mut xs);
+    args_of(ts, b, &mut ys);
+    if xs.len() != ys.len() { return None };
+    let out: Buf<TyId> = Buf::new();
+    for x in &xs, y in &ys { out.push(meet(ts, v.then(x.of), x.ty, y.ty, written)?) };
+    Some(with_args(ts, a, &out))
+}
+
+// Two release lists: all of both at a covariant position, what both admit at another.
+fn joined(ts: &mut Types, v: Variance, xs: List<TyId>, ys: List<TyId>) -> List<TyId> with
+    Alloc,
+    Panic,
+{
+    let out: Buf<TyId> = Buf::new();
+    let either = v is Co;
+    for &x in ts.tys(xs) { if either || listed(ts, ys, x) { out.push(x) } };
+    for &y in ts.tys(ys) { if !out.contains(&y) && (either || listed(ts, xs, y)) { out.push(y) } };
+    ts.list(&out)
+}
+
+fn listed(ts: &Types, l: List<TyId>, t: TyId) -> Bool with Alloc, Panic {
+    for &u in ts.tys(l) { if covers(ts, u, t, false) { return true } };
+    false
+}
+
+// `t`, given for a type parameter, with each owner of no region that a brand may stand on, at its
+// top (`own`) or behind a borrow, in the region `from` has there (R-Owner).
+pub fn filled(ts: &mut Types, t: TyId, from: TyId, own: Bool) -> TyId with Alloc, Panic {
+    if t == from { return t };
+    if let (Ty::Owner(_, None, _), Ty::Owner(_, r, _)) = (ts.get(t), ts.get(from)) {
+        return if own && r.is_some() { ts.branded(t, r) } else { t }
+    };
+    if ts.get(t) is Ty::Owner(_, _, _) || !same_head(ts, t, from) { return t };
+    let behind = ts.get(t) is Ty::Borrow(_, _) | Ty::Ptr(_, _);
+    let (xs, ys): (Buf<Arg>, Buf<Arg>) = (Buf::new(), Buf::new());
+    args_of(ts, t, &mut xs);
+    args_of(ts, from, &mut ys);
+    if xs.is_empty() || xs.len() != ys.len() { return t };
+    let out: Buf<TyId> = Buf::new();
+    for x in &xs, y in &ys { out.push(filled(ts, x.ty, y.ty, behind)) };
+    with_args(ts, t, &out)
+}
+
+// `t` with its type arguments replaced by `us`, in `args_of`'s order.
+fn with_args(ts: &mut Types, t: TyId, us: &[TyId]) -> TyId with Alloc, Panic {
+    let made = match ts.get(t) {
+        Ty::Boxed(r, _) => Ty::Boxed(r, us[0]),
+        Ty::Ref(r, _) => Ty::Ref(r, us[0]),
+        Ty::Ptr(r, _) => Ty::Ptr(r, us[0]),
+        Ty::Slice(_) => Ty::Slice(us[0]),
+        Ty::Array(n, _) => Ty::Array(n, us[0]),
+        Ty::Borrow(m, _) => Ty::Borrow(m, us[0]),
+        Ty::Rc(c, r, _) => Ty::Rc(c, r, us[0]),
+        Ty::Cont(_, k) => Ty::Cont(us[0], k),
+        Ty::Queue(_, k) => Ty::Queue(us[0], k),
+        Ty::Slots(_, k) => Ty::Slots(us[0], k),
+        Ty::Gen(r, _) => Ty::Gen(r, us[0]),
+        Ty::Atomic(_) => Ty::Atomic(us[0]),
+        Ty::Mutex(_) => Ty::Mutex(us[0]),
+        Ty::Named(d, r, _) => Ty::Named(d, r, ts.list(us)),
+        Ty::Fn(f) => Ty::Fn(sig_with(ts, f, us)),
+        Ty::Dyn(r, m, holds, f) => Ty::Dyn(r, m, holds, sig_with(ts, f, us)),
+        t => t,
+    };
+    ts.of(made)
+}
+
+fn sig_with(ts: &mut Types, f: FnTyId, us: &[TyId]) -> FnTyId with Alloc, Panic {
+    let f = ts.fn_of(f);
+    let at = 0usize;
+    let caps = Buf::from_slice(ts.caps.get(f.caps));
+    for i in 0..caps.len() {
+        let c = caps[i];
+        let n = ts.tys(c.args).len();
+        c.args = ts.list(&us[at..at + n]);
+        caps[i] = c;
+        at += n
+    };
+    let caps = ts.caps.list(&caps);
+    let params = ts.list(&us[at..us.len() - 1]);
+    ts.fn_id(FnTy { caps, params, ret: us[us.len() - 1], ..f })
+}
+
+// Whether two types are one, their regions aside.
+pub fn alike(ts: &mut Types, a: TyId, b: TyId) -> Bool with Alloc, Panic {
+    if a == b { return true };
+    let (a, b) = (ts.bare(a), ts.bare(b));
+    a == b
+}
+
+// `got`, an unbranded owner moved where `want` names the region it is to own, opens it.
+pub fn opened(ts: &mut Types, want: TyId, got: TyId) -> TyId with Alloc, Panic {
+    let Ty::Owner(_, None, _) = ts.get(got) else { return got };
+    let r: Option<Region> = ts.brand(want);
+    if r.is_some() { ts.branded(got, r) } else { got }
+}

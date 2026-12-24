@@ -1,0 +1,270 @@
+// What each item reaches by name (docs/core.md W-Const clauses 2 and 3, R-Comptime clauses 2 and 9):
+// which `const`s need their own value, and what the code that runs at compile time calls.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use ast;
+use ast::{Evaluable, Program};
+use check::cx::{Cx};
+use check::cycles::{Edge, components};
+use check::decl::{Item, count};
+use check::parts::{Naming, names_of};
+use check::report::{Report, Rule};
+use check::types::{INT, Ty};
+use elab::name;
+use elab::name::{Name};
+use table::{Span, put, rows};
+
+// What an item names at a line.
+struct Use: forget copy {
+    name: Name,
+    line: u32,
+    as_: As,
+}
+
+enum As: forget copy {
+    Item,
+    // A trait at a type of this head.
+    Trait(Name),
+    // A name a local may have too.
+    Value,
+    // A `const`, read as a value or a length.
+    Const,
+}
+
+pub fn reach(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
+    let uses: Buf<Use> = Buf::new();
+    let of: Buf<Span<Use>> = Buf::new();
+    // The first item of each name, a variant's its enum.
+    let first: HashMap<Name, u32> = HashMap::new();
+    let names: Buf<Name> = Buf::new();
+    for i in &p.items, k in 0u32.. {
+        let named: Buf<Use> = Buf::new();
+        let n = named_by(cx, i);
+        unit(cx.names.text(n));
+        {
+            with Listed(cx, &mut named, 0);
+            names_of(i)
+        };
+        of.push(put(&mut uses, &named));
+        names.push(n);
+        if n != name::NONE {
+            first.get_or_insert(n, k);
+        };
+        if let ast::Item::Enum(d) = i {
+            for v in &d.variants {
+                first.get_or_insert(cx.names.of(v.name.as_bytes()), k);
+            }
+        }
+    };
+    // The `canon` declarations, by their trait and the head of the type they serve.
+    let canons: HashMap<(Name, Name), Buf<u32>> = HashMap::new();
+    let edges: Buf<Edge> = Buf::new();
+    // Installing a trait's handler at a type whose head is not written may enter any of them.
+    for i in &p.items, to in 0u32.. {
+        let ast::Item::Canon(d) = i else { continue };
+        let e = cx.names.of(d.effect.as_bytes());
+        if let Some(&from) = first.get(&e) { edges.push(Edge { from, to }) };
+        let head = head(cx, &d.effect_args) ?? name::NONE;
+        canons.get_or_insert_with((e, head), || Buf::new()).push(to)
+    };
+    for s in &of, from in 0u32.. {
+        for u in rows(&uses, *s) {
+            if let As::Trait(head) = u.as_ {
+                for h in [head, name::NONE] {
+                    let Some(served) = canons.get(&(u.name, h)) else { continue };
+                    for &to in served { edges.push(Edge { from, to }) }
+                }
+            } else if let Some(&to) = first.get(&u.name) {
+                edges.push(Edge { from, to })
+            }
+        }
+    };
+    valueless(cx, p, &names, &edges);
+    cx.reads = (names, edges);
+    run(p, &uses, &of, &first)
+}
+
+// What the type a trait is taken at, the first of `args`, is: none where only an instance tells.
+fn head(cx: &mut Cx, args: &[ast::Ty]) -> Option<Name> with Alloc, Panic {
+    if args.is_empty() { return None };
+    match &args[0] {
+        Named(n, _, _) => Some(cx.names.of(n.as_bytes())),
+        Str => Some(cx.names.of(b"Str")),
+        Int => Some(name::INT),
+        _ => None,
+    }
+}
+
+// The name an item declares; a `canon` has none.
+pub fn named_by(cx: &mut Cx, i: &ast::Item) -> Name with Alloc, Panic {
+    let n = match i {
+        ast::Item::Fn(d) => &d.name,
+        ast::Item::Extern(d) => &d.name,
+        ast::Item::Struct(d) => &d.name,
+        ast::Item::Enum(d) => &d.name,
+        ast::Item::Effect(d) => &d.name,
+        ast::Item::Handler(d) => &d.name,
+        ast::Item::Const(d) => &d.name,
+        ast::Item::Limit(d) => &d.name,
+        ast::Item::Canon(_) => return name::NONE,
+    };
+    cx.names.of(n.as_bytes())
+}
+
+// Lists the names of an item, and judges those of limits, effects and `const`s that only a list
+// writes (W-Name clause 8, W-Const clause 3).
+handler Listed(mut cx: &mut Cx, out: &mut Buf<Use>, mut line: u32) for Naming with
+    Alloc,
+    Panic,
+    Report,
+{
+    fallible fn at(line) {
+        self.line = line
+    }
+    fallible fn item(n, args) {
+        let name = self.cx.names.of(n.as_bytes());
+        let of = if self.cx.item(name) is Some(Item::Effect(_)) {
+            head(&mut *self.cx, args)
+        } else {
+            None
+        };
+        let as_ = if let Some(h) = of { As::Trait(h) } else { As::Item };
+        self.out.push(Use { name, line: self.line, as_ })
+    }
+    fallible fn bare(n) {
+        let name = self.cx.names.of(n.as_bytes());
+        self.out.push(Use { name, line: self.line, as_: As::Item })
+    }
+    fallible fn cap(c) {
+        let name = self.cx.names.of(c.effect.as_bytes());
+        self.out.push(Use { name, line: self.line, as_: As::Item })
+    }
+    fallible fn param(_n) {}
+    fallible fn value(n) {
+        let name = self.cx.names.of(n.as_bytes());
+        self.out.push(Use { name, line: self.line, as_: As::Value })
+    }
+    fallible fn constant(n) {
+        let name = self.cx.names.of(n.as_bytes());
+        self.out.push(Use { name, line: self.line, as_: As::Const })
+    }
+    fallible fn term(n) {
+        let name = self.cx.names.of(n.as_bytes());
+        self.out.push(Use { name, line: self.line, as_: As::Const });
+        let Some(Item::Const(c)) = self.cx.item(name) else { return };
+        let t = self.cx.prog.constant(c).ty;
+        let whole = t == INT || self.cx.ty(t) is Ty::Fixed(_) | Ty::Error;
+        if !whole { wrong(Rule::Const, self.line) }
+    }
+    fallible fn limit(n) {
+        let name = self.cx.names.of(n.as_bytes());
+        self.out.push(Use { name, line: self.line, as_: As::Item });
+        if !(self.cx.item(name) is Some(Item::Limit(_))) { wrong(Rule::Name, self.line) }
+    }
+    fallible fn listed(n) {
+        let name = self.cx.names.of(n.as_bytes());
+        self.out.push(Use { name, line: self.line, as_: As::Item });
+        if !(self.cx.item(name) is Some(Item::Effect(_))) { wrong(Rule::Name, self.line) }
+    }
+}
+
+// Reports each `const` and limit that leads back to itself; what reaches such a `const` is silent.
+fn valueless(cx: &mut Cx, p: &Program, names: &[Name], edges: &[Edge]) with Alloc, Panic, Report {
+    let of = components(p.items.len(), edges);
+    let cyclic: Buf<Bool> = Buf::new();
+    cyclic.resize(p.items.len(), false);
+    for e in edges {
+        let from = usize::from(e.from);
+        if of[from] == of[usize::from(e.to)] { cyclic[from] = true }
+    };
+    let left: Buf<u32> = Buf::new();
+    // The first item of each name.
+    let firsts: HashMap<Name, usize> = HashMap::new();
+    for &n in names, k in 0.. {
+        firsts.get_or_insert(n, k);
+    };
+    for i in &p.items, k in 0.. {
+        unit(cx.names.text(names[k]));
+        match i {
+            ast::Item::Const(d) if cyclic[k]
+                || reads(edges, k, firsts.get(&names[k]).copied() ?? k) => {
+                wrong(Rule::Const, d.line);
+                left.push(count(k))
+            },
+            ast::Item::Limit(d) if cyclic[k] => wrong(Rule::Name, d.line),
+            _ => (),
+        }
+    };
+    silences(cx, left, names, edges)
+}
+
+// Nothing is reported of the items that reach one of `left`, `const`s without a value.
+fn silences(cx: &mut Cx, left: Buf<u32>, names: &[Name], edges: &[Edge]) with Alloc, Panic {
+    if left.is_empty() { return };
+    let left = left;
+    let silent: Buf<Bool> = Buf::new();
+    silent.resize(names.len(), false);
+    while let Some(to) = left.pop() {
+        if silent[usize::from(to)] { continue };
+        silent[usize::from(to)] = true;
+        for e in edges { if e.to == to { left.push(e.from) } }
+    };
+    for s in &silent, n in names {
+        if *s {
+            cx.silent.insert(*n);
+        }
+    }
+}
+
+// `silences`, once the bodies of `const`s are judged.
+pub fn faulty(cx: &mut Cx, left: Buf<u32>) with Alloc, Panic {
+    let (names, edges) = replace(&mut cx.reads, (Buf::new(), Buf::new()));
+    silences(cx, left, &names, &edges)
+}
+
+// Whether item `k`, declared again under a name, reads that name: no edge leads to it, since every
+// use of the name leads to the `first`.
+fn reads(edges: &[Edge], k: usize, first: usize) -> Bool with Alloc, Panic {
+    if first == k { return false };
+    let met: Buf<u32> = Buf::new();
+    let left: Buf<u32> = Buf::new();
+    left.push(count(k));
+    while let Some(from) = left.pop() {
+        for e in edges {
+            if e.from != from || met.contains(&e.to) { continue };
+            met.push(e.to);
+            left.push(e.to)
+        }
+    };
+    met.contains(&count(first))
+}
+
+// Judges what each `const fn` runs: no `extern`, wherever its code leads (R-Comptime clause 9). A
+// `canon` declaration is not entered.
+fn run(p: &Program, uses: &Buf<Use>, of: &[Span<Use>], first: &HashMap<Name, u32>) with
+    Alloc,
+    Panic,
+    Report,
+{
+    let entered: Buf<Bool> = Buf::new();
+    entered.resize(p.items.len(), false);
+    let left: Buf<u32> = Buf::new();
+    for i in &p.items, k in 0u32.. {
+        if let ast::Item::Fn(d) = i { if d.evaluable is Evaluable::Declared { left.push(k) } }
+    };
+    while let Some(k) = left.pop() {
+        if entered[usize::from(k)] { continue };
+        entered[usize::from(k)] = true;
+        let told: Buf<Name> = Buf::new();
+        for u in rows(uses, of[usize::from(k)]) {
+            let Some(&to) = first.get(&u.name) else { continue };
+            if u.as_ is As::Value { continue };
+            left.push(to);
+            if !(&p.items[usize::from(to)] is ast::Item::Extern(_)) || told.contains(&u.name) {
+                continue
+            };
+            told.push(u.name);
+            wrong(Rule::Comptime, u.line)
+        }
+    }
+}

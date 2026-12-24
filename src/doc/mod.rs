@@ -6,6 +6,7 @@
 
 pub mod doctest;
 pub mod html;
+pub mod lookup;
 pub mod markdown;
 mod search;
 
@@ -799,14 +800,18 @@ impl Builder<'_> {
         }
     }
 
-    /// An `impl`: its header, and the `pub` methods of an inherent one.
+    /// An `impl`: its header, and the `pub` constants and methods of an inherent one.
     fn impl_entry(&self, n: &Node, head: &ImplHead) -> Entry {
         let inherent = head.trait_.is_none() && head.name.is_none();
         let outer = self.tparams(n);
-        let methods = (n.child_nodes_of(K::ImplMethod))
-            .filter(|m| inherent && self.public(m))
+        let members = (n.child_nodes())
+            .filter(|m| inherent && matches!(m.kind, K::Const | K::ImplMethod) && self.public(m))
             .map(|m| {
                 let name = self.name(m);
+                if m.kind == K::Const {
+                    let anchor = format!("const.{}.{name}", head.ty);
+                    return self.entry(m, Kind::Const, &name, anchor, true);
+                }
                 let anchor = format!("method.{}.{name}", head.ty);
                 let mut e = self.entry(m, Kind::Method, &name, anchor, true);
                 e.facts = match m.has_attr(self.src, ItemAttr::Builtin) {
@@ -826,7 +831,7 @@ impl Builder<'_> {
             control: None,
             facts: Facts::None,
             sig: None,
-            members: methods,
+            members,
             required: false,
         }
     }

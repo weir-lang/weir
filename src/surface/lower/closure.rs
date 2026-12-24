@@ -55,10 +55,12 @@ pub const PLACEHOLDER: &str = "__cap_";
 pub const NOTE: &str = "a stored closure is supplied its row per call, by effect, where it is pulled: it names no capability, its `Alloc` or `Free` serves the region its puller's serves, and its row holds no effect that lends";
 
 /// How a captured local is held by the closure's struct (decision 4078): a `copy` local the
-/// body only reads is copied, any other local only read is borrowed `&`, a written one `&mut`.
+/// body only reads is copied, any other local only read is borrowed `&`, a written one `&mut`;
+/// what an `&mut` local points to is lent `&` where the body only reads through it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Copy,
+    Lent,
     Shared,
     Mut,
 }
@@ -78,6 +80,8 @@ pub enum Taken {
 #[derive(Clone, Debug, Default)]
 pub struct Use {
     pub written: bool,
+    /// Named other than as the base of a field or a dereference.
+    pub whole: bool,
     /// The first by-value use of a non-`copy` place under it.
     pub moved: Option<Span>,
 }
@@ -168,6 +172,7 @@ impl UseWalk<'_> {
                 let span = e.span;
                 let u = self.entry(x);
                 u.written |= at == At::Write;
+                u.whole = true;
                 if moves {
                     u.moved.get_or_insert(span);
                 }
@@ -181,7 +186,12 @@ impl UseWalk<'_> {
                     self.entry(x).moved.get_or_insert(span);
                 }
                 let base = if at == At::Value { At::Read } else { at };
-                self.expr(b, base);
+                match &b.kind {
+                    ExprKind::Var(x) if (self.captured)(x) => {
+                        self.entry(x).written |= base == At::Write;
+                    }
+                    _ => self.expr(b, base),
+                }
             }
             ExprKind::Borrow(m, b) => self.expr(b, Self::place(*m)),
             ExprKind::Assign(l, r) => {
@@ -250,6 +260,10 @@ impl Capture {
     fn field_ty(&self) -> Ty {
         match self.mode {
             Mode::Copy => self.ty.clone(),
+            Mode::Lent => match &self.ty {
+                Ty::Borrow(_, t, _) => Ty::Borrow(Mutability::Shared, t.clone(), None),
+                t => t.clone(),
+            },
             Mode::Shared => Ty::Borrow(Mutability::Shared, Box::new(self.ty.clone()), None),
             Mode::Mut => Ty::Borrow(Mutability::Mut, Box::new(self.ty.clone()), None),
         }
@@ -558,6 +572,10 @@ impl Renumber<'_> {
         let field = ExprKind::Field(Box::new(this), c.field.clone());
         e.kind = match c.mode {
             Mode::Copy => field,
+            Mode::Lent => {
+                e.id = self.id(c.field_ty().subst_region(HOME, AMBIENT));
+                field
+            }
             Mode::Shared | Mode::Mut => {
                 let f = self.node(field, e.span, c.field_ty().subst_region(HOME, AMBIENT));
                 ExprKind::Deref(Box::new(f), Vec::new())

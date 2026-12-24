@@ -11,7 +11,7 @@ use native::insts::{Cap};
 use native::layout::{Layout};
 use native::drop::{allocate, release, destroy_at, align_gap};
 use native::expr::{Out, To, DEAD, deliver, place, read_at, through};
-use native::bytes::{constant_of};
+use native::length::{length_of};
 use native::tracked::{track};
 use native::value::{arg, arg_id, type_arg, given, store, room_for, unit, prelude_ty, perform};
 use native::mir::{Code, Val, Rep, Rt, Bin, Cast, Test, Trap, Label, Inst as Do};
@@ -60,10 +60,10 @@ fn tagged(p: Val, align: u64) -> (Val, Val) with Panic, Code {
 }
 
 // The alignment of a block of `T` slots: `T`'s, or operand `i`, a literal, where that is larger.
-fn aligned(cx: &Cx, idx: &Index, c: Call, i: usize, own: u64) -> u64 with Alloc, Panic, Refuse {
+fn aligned(cx: &mut Cx, idx: &Index, c: Call, i: usize, own: u64) -> u64 with Alloc, Panic, Refuse {
     let es: &[ExprId] = rows(&idx.args, c.args);
     if es.len() <= i { return own };
-    let n = constant_of(cx, idx, es[i]);
+    let n = length_of(cx, idx, es[i]);
     if own < n { n } else { own }
 }
 
@@ -217,7 +217,7 @@ fn raw_op(cx: &mut Cx, idx: &Index, o: Raw, c: Call, want: Option<TyId>, to: To)
             let t = type_arg(cx, idx, c, 0);
             let a = count(cx, idx, c, 0)?;
             let ty = cx.types.of(Ty::Ptr(Region::Elsewhere, t));
-            let p = offset(Val::Null, a, 1);
+            let p = cast(Cast::IntToPtr, Rep::I64, Rep::Ptr, a);
             deliver(cx, idx, ty, p, to)
         },
         // The owner is the place named, never a copy of it.
@@ -231,6 +231,10 @@ fn raw_op(cx: &mut Cx, idx: &Index, o: Raw, c: Call, want: Option<TyId>, to: To)
             let v = arg(cx, idx, c, 1, inner)?;
             let a = place(cx, idx, arg_id(idx, c, 0));
             let a = through(cx, a);
+            // R-GenCheck clause 2 rejects it, which not every checker does.
+            if cx.types.get(a.ty) is Ty::Pool(_, _) {
+                cx.refuse(idx, "a reference to a pool's storage, in", cx.here.unit)
+            };
             let l = cx.layout(idx, v.ty);
             let r = reg();
             runtime(Rt::ArenaAlloc, &[a.val, Val::Bits(l.size), Val::Bits(l.align)], Some(r));
@@ -326,8 +330,8 @@ fn resized(cx: &mut Cx, idx: &Index, c: Bound, p: Val, old: Val, next: Val, alig
             runtime(Rt::ArenaResize, &[c.word, p, old, next], Some(r));
             test(Test::Ne, Rep::I8, Val::Reg(r), Val::Bits(0))
         },
-        // The heap leaves the block as it is.
-        Cap::Root(_) => test(Test::LeU, Rep::I64, next, old),
+        // The heap and a pool leave the block as it is.
+        Cap::Root(_) | Cap::Pool(_) => test(Test::LeU, Rep::I64, next, old),
         Cap::Handler(_) => {
             let (m, l) = (Val::Slot(slot(16, 8)), Val::Slot(slot(16, 8)));
             put(Do::Store(Rep::Ptr, p, m, 8));
@@ -354,7 +358,7 @@ fn moved(cx: &mut Cx, idx: &Index, c: Bound, p: Val, old: Val, next: Val, align:
     Code,
     Refuse,
 {
-    if let Cap::Root(_) = c.cap {
+    if c.cap is Cap::Root(Root::Alloc) {
         let r = reg();
         runtime(Rt::HeapRealloc, &[p, old, next, Val::Bits(align)], Some(r));
         return Val::Reg(r)

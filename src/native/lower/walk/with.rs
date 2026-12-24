@@ -512,7 +512,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         } else {
             for f in &hdecl.fields {
                 let fty = f.ty.subst_ty(&h_tsub);
-                if let Some(s) = self.state_release(frame_ptr, frame_sname, f, &fty)? {
+                for s in self.state_release(frame_ptr, frame_sname, f, &fty)? {
                     self.push_stmt(s);
                 }
             }

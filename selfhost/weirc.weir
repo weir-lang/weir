@@ -4,14 +4,18 @@
 //
 //   weir build -O selfhost/weirc.weir -o weirc && ./weirc p.weir > p.ll
 //
-// `--core` prints the Core W instead, as `weir elaborate` does. `--check` checks the mid-level code
-// first (native/check.weir): what it finds is a fault of this compiler, printed on stderr, and
-// exits 3. A program with a form either half does not have is refused, naming what and in which
-// item, and exits 2; nothing is then printed on stdout.
+// `--core` prints the Core W instead, as `weir elaborate` does. A program with a form either half does
+// not have is refused, naming what and in which item, and exits 2; nothing is then printed on stdout.
 //
-// It checks nothing: run `weir check` first. What that refuses is its to refuse, for the surface as
-// for the borrow checker: given a wrong type, a missing capability, a name out of scope or a `match`
-// that is not exhaustive, this may print IR for it, refuse it with another message, or halt.
+// `--check` checks both forms the program takes on the way. Of the Core W, each rule an item breaks
+// (check/program.weir) is printed on stderr with the item, and exits 1; that checker judges some of
+// the rules, and says nothing of what it does not judge. Of the mid-level code (native/check.weir),
+// what it finds is a fault of this compiler, printed on stderr, and exits 3.
+//
+// `weir check` alone says whether a program is accepted: run it first, with `--check` as without. What
+// it refuses is its to refuse, for the surface as for the borrow checker: given a wrong type, a missing
+// capability, a name out of scope or a `match` that is not exhaustive, this may print IR for it, refuse
+// it with another message, or halt.
 //
 // The Core W goes from one half to the other as a tree. Everything is on the heap: the elaborator's
 // tables are freed before the backend starts, and the tree once it is flattened.
@@ -19,6 +23,9 @@ use std::buf::{Buf};
 use std::env::{arg};
 use std::fs::{Blocking, cwd};
 use std::string::{eprintln};
+use check::program::{check};
+use check::report;
+use check::report::{Rule};
 use elab::cx;
 use elab::emit::{emit};
 use elab::load::{Source};
@@ -76,6 +83,37 @@ fn told(what: &[u8], unit: &[u8]) with Stderr {
     }
 }
 
+// What the Core W checker does not judge, which hides nothing else.
+handler Unjudged for Refuse -> Bool {
+    fn outside(_what, _unit) {}
+    fn stop() {
+        true
+    }
+}
+
+// Prints each rule an item breaks, once: its tree has no lines.
+handler Broken(
+    mut count: &mut usize,
+    mut item: Buf<u8>,
+    mut told: Buf<Rule>,
+) for report::Report with Alloc, Free, Stderr {
+    fallible fn wrong(rule, _line) {
+        if self.told.contains(&rule) { return };
+        self.told.push(rule);
+        *self.count +%= 1;
+        if self.item.is_empty() {
+            eprintln(f"weirc: {rule.name()}")
+        } else {
+            eprintln(f"weirc: {rule.name()} in `{self.item}`")
+        }
+    }
+    fallible fn unit(name) {
+        self.item.clear();
+        self.item.extend_from_slice(name);
+        self.told.clear()
+    }
+}
+
 // The prelude is this compiler's own text, so what does not parse of it is a fault here.
 handler Report for Diag -> ExitCode with Stderr {
     tail fn error(lo, hi, msg) {
@@ -129,6 +167,16 @@ fn main() -> ExitCode with Sys, Env, Alloc, Panic, Stdout, Stderr {
             print::program(&mut out, &prog);
             Stdout.write_bytes(&out);
             return ExitCode::SUCCESS
+        };
+        if checked {
+            let broken: usize = 0;
+            {
+                with Unjudged;
+                with Broken(&mut broken, Buf::new(), Buf::new());
+                check(&mut prog);
+                true
+            };
+            if broken != 0 { return ExitCode::FAILURE }
         };
         index(&mut prog)
     };

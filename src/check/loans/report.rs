@@ -180,7 +180,7 @@ impl Ctx {
         {
             Some((l, loan)) => {
                 let cause = (self.nodes.loan_ends.get(&l))
-                    .map_or_else(|| "a later write".into(), |(c, _)| c.cause());
+                    .map_or_else(|| "a later write".into(), |(c, ..)| c.cause());
                 (
                     Rule::Loan,
                     format!("the loan {}, ended by {cause}", loan.named()),
@@ -195,11 +195,11 @@ impl Ctx {
         (self.nodes.loans[&l].span, self.loan_end(l).1)
     }
 
-    /// What ended loan `l`, and where.
-    fn loan_end(&self, l: usize) -> (LoanEnd, Span) {
+    /// What ended loan `l`, where, and at which re-point if only there.
+    fn loan_end(&self, l: usize) -> LoanEnded {
         let span = self.nodes.loans[&l].span;
         (self.nodes.loan_ends.get(&l).cloned())
-            .unwrap_or_else(|| (LoanEnd::Write("a later write".into()), span))
+            .unwrap_or_else(|| (LoanEnd::Write("a later write".into()), span, None))
     }
 
     /// `report_ended_loan`'s message and notes for ended loan `l`, for a report made elsewhere
@@ -210,7 +210,12 @@ impl Ctx {
         l: usize,
     ) -> (String, Vec<Note>) {
         let loan = &self.nodes.loans[&l];
-        let (end, mut at) = self.loan_end(l);
+        let (end, mut at, given) = self.loan_end(l);
+        let end = match end {
+            // Met at a re-point alone, it is no loan taken through the value used.
+            LoanEnd::Use(v) if given.is_some() => LoanEnd::Write(format!("the use of `{v}`")),
+            end => end,
+        };
         let what = &loan.what;
         let named = loan.named();
         let (msg, mut taken, ended) = match end {
@@ -244,6 +249,7 @@ impl Ctx {
                 borrow,
                 place,
                 call: Some(shown),
+                ..
             } => {
                 let msg = format!(
                     "{who} holds the exclusive borrow {named}, which the shared borrow of `{place}` that `{borrow}` takes ended: a shared borrow and a mutable one of the same place cannot both be used; call `{borrow}` after the last use of {who}, or read `{place}` through {who}"
@@ -256,9 +262,18 @@ impl Ctx {
                 borrow,
                 place,
                 call: None,
+                closure,
             } => {
+                let advice = match closure {
+                    true => format!(
+                        "the closure reads `{place}` wherever it is handed on; take the borrow inside the closure's body, or after the last use of the closure"
+                    ),
+                    false => format!(
+                        "a shared borrow and a mutable one of the same place cannot both be used; take `{borrow}` after the last use of {who}, or read `{place}` through {who}"
+                    ),
+                };
                 let msg = format!(
-                    "{who} holds the {}, which the shared borrow `{borrow}` ended: a shared borrow and a mutable one of the same place cannot both be used; take `{borrow}` after the last use of {who}, or read `{place}` through {who}",
+                    "{who} holds the {}, which the shared borrow `{borrow}` ended: {advice}",
                     match loan.recv {
                         Some(_) => format!("exclusive borrow {named}"),
                         None => format!("{named} borrow"),
@@ -328,7 +343,7 @@ impl Ctx {
                 r.recv_text(what)
             );
         }
-        let notes = vec![
+        let mut notes = vec![
             Note {
                 span: loan.taken_at(),
                 msg: taken,
@@ -340,6 +355,20 @@ impl Ctx {
                 surface: None,
             },
         ];
+        notes.extend(given.map(|g| Note {
+            span: g.at,
+            msg: match &g.capture {
+                Some(c) => format!(
+                    "`{c}` may have been given `{}`, taken here, before the closure runs",
+                    g.borrow
+                ),
+                None => format!(
+                    "a path here leaves the borrow it goes through where `{}`, taken here, points",
+                    g.borrow
+                ),
+            },
+            surface: None,
+        }));
         (msg, notes)
     }
 }

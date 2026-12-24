@@ -12,7 +12,7 @@ use testing::test;
 use crate::Analysis;
 use crate::check::Index;
 use crate::coins::CoinPath;
-use crate::diagnostics::{self, Code, Diagnostic, Layout, PackageRule, Scope};
+use crate::diagnostics::{self, Diagnostic, Layout, Scope};
 use crate::exit::Exit;
 use crate::interp::{self, Exploration, ExploreBudget, Forced, Limits, Step, StopOn};
 use crate::kept;
@@ -710,10 +710,9 @@ fn command(
             }
             // Blessing is what clears R-Interface diagnostics; any other error refuses it.
             let ds = diagnostics::reported(an, Scope::Check, &pkg);
-            let blocks =
-                |d: &Diagnostic| d.is_error() && d.code != Code::Package(PackageRule::Interface);
-            if ds.iter().any(blocks) {
-                return Err(ds);
+            let stale = diagnostics::is_interface;
+            if ds.iter().any(|d| d.is_error() && !stale(d)) {
+                return Err(ds.into_iter().filter(|d| !stale(d)).collect());
             }
             print(
                 &ds.into_iter().filter(|d| !d.is_error()).collect::<Vec<_>>(),
@@ -1703,6 +1702,25 @@ pub fn fmt(
                     Exit::Refused
                 }
             }
+        }
+    }
+}
+
+/// `weir doc <name>` and `weir doc --search <word>..` (`doc::lookup`): one item of std or one
+/// section of a guide, or the names of those the words are about; exit 2 when there is none.
+pub fn doc_lookup(
+    query: &crate::doc::lookup::Query,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Exit {
+    match crate::doc::lookup::answer(query) {
+        Ok(text) => {
+            let _ = write!(out, "{text}");
+            Exit::Ok
+        }
+        Err(why) => {
+            let _ = writeln!(err, "weir: {why}");
+            Exit::Refused
         }
     }
 }

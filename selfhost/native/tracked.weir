@@ -1,44 +1,63 @@
-// Tracked arenas: an arena that runs the glue of what it stores when it is destroyed, newest first.
+// What owners take their storage from, and what tracked arenas and pools store: each runs the glue
+// of what it holds when it is destroyed, newest first.
 //
 // The runtime keeps the list, a node a value, which names the value's type by its number among
 // those the program stores (`Owners::kinds`). A release walks it and branches on that number to
 // each type its owner may hold: those its type writes, or, for an owner bound where it was made,
-// those the code lowered so far put in it, directly or through a borrow it lent.
+// those the program's code puts in it, directly or through a borrow it lent. That code may be
+// lowered after the release, so such an owner's is a function of its own, written once nothing
+// else is left to lower, and again where that stored more.
 use std::buf::{Buf};
-use table::{Interned, Span};
-use native::types::{TyId, Ty, Stored, ROOT, UNIT};
-use native::index::{Index, Call, Block, Body};
-use native::lower::{Cx, Bound};
-use native::with::{answered};
+use table::{Interned, List, Span};
+use native::types::{TyId, Ty, Region, Stored, ROOT, UNIT};
+use native::index::{Index, Name, Call, Block, Body, Root};
+use native::lower::{Cx, Bound, signature};
+use native::call::{invoke};
+use native::pool::{begin_unit, reaching, retake_cells, take_cells};
+use native::with::{answer};
 use native::drop::{dropped, destroy_at, allocate_aligned, release};
 use native::expr::{Out, To};
 use native::value::{given, room_for};
-use native::insts::{Cap, Inst, What, HandlerAt, NO_CAPS, NO_FNS};
-use native::mir::{Mir, Build, Code, Val, Rep, Rt, Test, Case, Label, Inst as Do, load, test};
+use native::insts::{Cap, Inst, What, NO_CAPS, NO_FNS};
+use native::mir::{Mir, Build, Code, FunId, Val, Rep, Rt, Test, Case, Label, Inst as Do, load, test};
 use refuse::{Refuse};
 
 const MISSING: Str = "a tracked value of a type its owner does not list";
 
 // The number of type `t` among those stored, regions apart: a type an owner lists names none.
-fn kind_of(cx: &mut Cx, t: TyId) -> u64 with Alloc, Panic {
+pub fn kind_of(cx: &mut Cx, t: TyId) -> u64 with Alloc, Panic {
     let bare = cx.types.bare(t);
     u64::from(cx.owners.kinds.id(bare)) + 1
 }
 
-// An owner bound where it was made: what it stores, and whether a release of it is lowered.
+// An owner bound where it was made: what it stores, itself and as any of the owners it may be,
+// how often either grew, and whether the glue of a type that holds it is lowered, which reads
+// that at once.
 struct Made {
     stores: Buf<TyId>,
-    released: Bool,
+    parts: Buf<u32>,
+    grown: usize,
+    glued: Bool,
+}
+
+// The release of owner `of`, in `unit`: its function, and how often what it stores had grown when
+// that was written.
+struct Emptied: forget copy {
+    fun: FunId,
+    of: u32,
+    unit: Name,
+    known: Option<usize>,
 }
 
 pub struct Owners {
     kinds: Interned<TyId>,
     made: Buf<Made>,
+    releases: Buf<Emptied>,
 }
 
 impl Owners {
     pub fn new() -> Owners with Alloc {
-        Owners { kinds: Interned::new(), made: Buf::new() }
+        Owners { kinds: Interned::new(), made: Buf::new(), releases: Buf::new() }
     }
 }
 
@@ -50,18 +69,9 @@ pub fn owner(cx: &mut Cx, idx: &Index, tracked: Bool, c: Call, to: To) -> Option
     Refuse,
 {
     let b = given(cx, idx, c)[0];
-    let (backing, of) = match b.cap {
-        Cap::Root(_) => (Val::Runtime(Rt::RootBacking), Val::Null),
-        Cap::Arena => (Val::Runtime(Rt::ArenaBacking), b.word),
-        Cap::Handler(h) => {
-            let i = Inst { what: What::Backing(h), env: ROOT, caps: NO_CAPS, fns: NO_FNS };
-            cx.over_user = true;
-            (Val::Fun(cx.insts.want(i)), b.word)
-        },
-    };
+    let (backing, of) = backing_of(cx, b);
     let t = if tracked {
-        let n = u32::try_from(cx.owners.made.len()).expect("a table's rows fit 32 bits");
-        cx.owners.made.push(Made { stores: Buf::new(), released: false });
+        let n = opened(cx);
         cx.types.of(Ty::Tracked(Stored::Here(n)))
     } else {
         cx.types.of(Ty::Arena)
@@ -71,21 +81,89 @@ pub fn owner(cx: &mut Cx, idx: &Index, tracked: Bool, c: Call, to: To) -> Option
     Some(Out { ty: t, val: at })
 }
 
+// The number of an owner made here, which stores nothing yet.
+pub fn opened(cx: &mut Cx) -> u32 with Alloc, Panic {
+    let n = u32::try_from(cx.owners.made.len()).expect("a table's rows fit 32 bits");
+    cx.owners.made.push(Made { stores: Buf::new(), parts: Buf::new(), grown: 0, glued: false });
+    n
+}
+
+// What an owner that is one storing `a` or one storing `b` does.
+pub fn joined(cx: &mut Cx, idx: &Index, a: Stored, b: Stored) -> Stored with Alloc, Panic, Refuse {
+    let n = opened(cx);
+    holds(cx, idx, n, a);
+    holds(cx, idx, n, b);
+    Stored::Here(n)
+}
+
+// Notes that the owner made as `n` may be one that stores `s`.
+fn holds(cx: &mut Cx, idx: &Index, n: u32, s: Stored) with Alloc, Panic, Refuse {
+    match s {
+        Stored::Written(ts) => {
+            for i in 0..cx.types.tys(ts).len() {
+                let t = cx.types.tys(ts)[i];
+                noted(cx, idx, n, t)
+            }
+        },
+        Stored::Here(m) => {
+            if whole(cx, n).contains(&m) { return };
+            cx.owners.made[usize::from(n)].parts.push(m);
+            grew(cx, idx, n)
+        },
+    }
+}
+
+// The owner `n`, and every one it may be.
+fn whole(cx: &Cx, n: u32) -> Buf<u32> with Alloc, Panic {
+    let all: Buf<u32> = Buf::new();
+    all.push(n);
+    let i = 0;
+    while i < all.len() {
+        for &p in &cx.owners.made[usize::from(all[i])].parts {
+            if !all.contains(&p) { all.push(p) }
+        };
+        i += 1
+    }
+    all
+}
+
+// Notes that more is stored in the owner `n` than was.
+fn grew(cx: &mut Cx, idx: &Index, n: u32) with Alloc, Panic, Refuse {
+    let m = &mut cx.owners.made[usize::from(n)];
+    m.grown += 1;
+    if m.glued { cx.refuse(idx, "an owner filled after its glue is lowered, in", cx.here.unit) }
+}
+
+// How the runtime asks the allocator `b` for blocks: a function (`backing`) and what it is handed.
+pub fn backing_of(cx: &mut Cx, b: Bound) -> (Val, Val) with Alloc, Panic {
+    match b.cap {
+        Cap::Root(r) if r != Root::Comptime => (Val::Runtime(Rt::RootBacking), Val::Null),
+        Cap::Arena => (Val::Runtime(Rt::ArenaBacking), b.word),
+        Cap::Root(_) | Cap::Handler(_) => {
+            let i = Inst { what: What::Backing(b.cap), env: ROOT, caps: NO_CAPS, fns: NO_FNS };
+            (Val::Fun(cx.insts.want(i)), if cx.insts.held(b.cap) { b.word } else { Val::Null })
+        },
+        Cap::Pool(_) => (Val::Runtime(Rt::PoolBacking), b.word),
+    }
+}
+
 // `fn(env, p, size, align)`: a new block for a null `p`, else gives the block `p` back. An owner's
 // allocator never unwinds (R-Owner), so what an unwind would answer is free to be the block.
-pub fn backing(cx: &mut Cx, idx: &Index, h: HandlerAt, m: &mut Mir) with
+pub fn backing(cx: &mut Cx, idx: &Index, c: Cap, m: &mut Mir) with
     Alloc {alloc: tail},
     Panic,
     Refuse,
 {
-    let unit = idx.handler(cx.insts.handler_of(h).handler).name;
+    let unit = match c {
+        Cap::Handler(h) => idx.handler(cx.insts.handler_of(h).handler).name,
+        Cap::Root(_) | Cap::Arena | Cap::Pool(_) => cx.here.unit,
+    };
     m.start(b"backing", &[Rep::Ptr, Rep::Ptr, Rep::I64, Rep::I64], None);
     {
         with Build(m);
         let none = Block { stmts: Span { at: 0, len: 0 }, tail: None };
         cx.enter(unit, ROOT, Body { block: none, vars: 0, caps: 0, loops: 0 }, UNIT);
-        let word = if cx.insts.held(Cap::Handler(h)) { Val::Param(0) } else { Val::Null };
-        let c = answered(cx, idx, h, word);
+        let c = answer(cx, idx, c, if cx.insts.held(c) { Val::Param(0) } else { Val::Null });
         let (take, give) = (label(), label());
         put(Do::Branch(test(Test::Eq, Rep::Ptr, Val::Param(1), Val::Null), take, give));
         put(Do::Label(take));
@@ -99,15 +177,52 @@ pub fn backing(cx: &mut Cx, idx: &Index, h: HandlerAt, m: &mut Mir) with
     m.finish()
 }
 
-// Notes that the owner made as `n` may store a `t`.
-fn note(cx: &mut Cx, idx: &Index, n: u32, t: TyId) with Alloc, Panic, Refuse {
-    let m = &mut cx.owners.made[usize::from(n)];
-    if m.stores.contains(&t) { return };
-    let late = m.released;
-    m.stores.push(t);
-    if late {
-        cx.refuse(idx, "a tracked arena filled after its release is lowered, in", cx.here.unit)
+// Notes that the owner of type `of` stores a `t`.
+pub fn note(cx: &mut Cx, idx: &Index, of: TyId, t: TyId) with Alloc, Panic, Refuse {
+    match cx.types.get(of) {
+        Ty::Tracked(Stored::Here(n)) => noted(cx, idx, n, t),
+        // A pool is itself where its nodes are at home.
+        Ty::Pool(r, Stored::Here(n)) => {
+            let t = cx.types.renamed(t, r, Region::Home);
+            noted(cx, idx, n, t)
+        },
+        _ => (),
     }
+}
+
+// Whether an owner that stores `a` is known to be one that stores `b`.
+fn covers(cx: &Cx, a: Stored, b: Stored) -> Bool with Alloc, Panic {
+    match (a, b) {
+        (Stored::Here(n), Stored::Here(m)) => whole(cx, n).contains(&m),
+        _ => {
+            let have = listed(cx, a);
+            listed(cx, b).iter().all(|t| have.contains(t))
+        },
+    }
+}
+
+// Notes that the owner made as `n` may store a `t`.
+fn noted(cx: &mut Cx, idx: &Index, n: u32, t: TyId) with Alloc, Panic, Refuse {
+    if cx.owners.made[usize::from(n)].stores.contains(&t) { return };
+    // Two owners stored are of one kind, whatever each stores: the one kept is either.
+    for k in 0..cx.owners.made[usize::from(n)].stores.len() {
+        let u = cx.owners.made[usize::from(n)].stores[k];
+        let either = match (cx.types.get(u), cx.types.get(t)) {
+            (Ty::Tracked(a), Ty::Tracked(b)) => {
+                if covers(cx, a, b) { return };
+                Ty::Tracked(joined(cx, idx, a, b))
+            },
+            (Ty::Pool(r, a), Ty::Pool(_, b)) => {
+                if covers(cx, a, b) { return };
+                Ty::Pool(r, joined(cx, idx, a, b))
+            },
+            _ => continue,
+        };
+        cx.owners.made[usize::from(n)].stores[k] = cx.types.of(either);
+        return grew(cx, idx, n)
+    };
+    cx.owners.made[usize::from(n)].stores.push(t);
+    grew(cx, idx, n)
 }
 
 // Registers by `how` the value of type `t` at `p`, or a counted cell's, in the tracked arena `a`.
@@ -117,7 +232,7 @@ pub fn track(cx: &mut Cx, idx: &Index, how: Rt, a: Out, t: TyId, p: Val) with
     Code,
     Refuse,
 {
-    if let Ty::Tracked(Stored::Here(n)) = cx.types.get(a.ty) { note(cx, idx, n, t) };
+    note(cx, idx, a.ty, t);
     // A value with no glue has a node too, whose number is 0.
     let kind = if dropped(cx, idx, t).runs { kind_of(cx, t) } else { 0 };
     runtime(how, &[a.val, Val::Bits(kind), p], None)
@@ -130,30 +245,164 @@ pub fn lend(cx: &mut Cx, idx: &Index, from: TyId, to: TyId) with Alloc, Panic, R
         from = f;
         to = t
     }
-    let Ty::Tracked(Stored::Here(n)) = cx.types.get(from) else { return };
-    let Ty::Tracked(Stored::Written(ts)) = cx.types.get(to) else { return };
-    for i in 0..cx.types.tys(ts).len() {
-        let t = cx.types.tys(ts)[i];
-        note(cx, idx, n, t)
+    may_hold(cx, idx, from, to)
+}
+
+// Notes that an owner in what is held as an `into` may be one of what is stored there, a `from`:
+// one type but for what their owners store.
+pub fn may_hold(cx: &mut Cx, idx: &Index, into: TyId, from: TyId) with Alloc, Panic, Refuse {
+    if into == from { return };
+    let owned = match (cx.types.get(into), cx.types.get(from)) {
+        (Ty::Tracked(_), Ty::Tracked(s)) | (Ty::Pool(_, _), Ty::Pool(_, s)) => s,
+        (Ty::Named(d, _, ts), Ty::Named(e, _, us)) if d == e => {
+            for i in 0..cx.types.tys(ts).len() {
+                let (t, u) = (cx.types.tys(ts)[i], cx.types.tys(us)[i]);
+                may_hold(cx, idx, t, u)
+            };
+            return
+        },
+        (Ty::Boxed(_, t), Ty::Boxed(_, u))
+        | (Ty::Mutex(t), Ty::Mutex(u))
+        | (Ty::Array(_, t), Ty::Array(_, u)) => return may_hold(cx, idx, t, u),
+        _ => return,
+    };
+    if let (Ty::Tracked(Stored::Here(n)) | Ty::Pool(_, Stored::Here(n))) = cx.types.get(into) {
+        holds(cx, idx, n, owned)
     }
 }
 
-// The types an owner `s` may store.
-pub fn stored(cx: &mut Cx, s: Stored) -> Buf<TyId> with Alloc, Panic {
-    let out: Buf<TyId> = Buf::new();
-    match s {
-        Stored::Written(ts) => out.extend_from_slice(cx.types.tys(ts)),
-        Stored::Here(n) => {
-            let m = &mut cx.owners.made[usize::from(n)];
-            m.released = true;
-            out.extend_from_slice(&m.stores[..])
-        },
-    };
-    out
+// Notes that the glue of a type that holds an owner that stores `s` is lowered: more would be
+// none of what it destroys.
+pub fn filled(cx: &mut Cx, s: Stored) with Alloc, Panic {
+    if let Stored::Here(n) = s {
+        for &m in &whole(cx, n) { cx.owners.made[usize::from(m)].glued = true }
+    }
 }
 
-// Destroys what the tracked arena `s` at `p` stores, then gives its chunks back.
-pub fn release_tracked(cx: &mut Cx, idx: &Index, s: Stored, p: Val, given: &[Bound]) with
+// The types the tracked arena or pool of type `of` may store.
+pub fn stored(cx: &mut Cx, of: TyId) -> Buf<TyId> with Alloc, Panic {
+    match cx.types.get(of) {
+        Ty::Tracked(s) => listed(cx, s),
+        Ty::Pool(r, s) => {
+            let ts = listed(cx, s);
+            for t in &mut ts { *t = cx.types.renamed(*t, Region::Home, r) };
+            ts
+        },
+        _ => Panic.panic("an owner that lists what it stores"),
+    }
+}
+
+// The types of `s`, a pool's own region in them `Region::Home`.
+fn listed(cx: &Cx, s: Stored) -> Buf<TyId> with Alloc, Panic {
+    match s {
+        Stored::Written(ts) => Buf::from_slice(cx.types.tys(ts)),
+        Stored::Here(n) => {
+            let out: Buf<TyId> = Buf::new();
+            for &m in &whole(cx, n) {
+                for &t in &cx.owners.made[usize::from(m)].stores {
+                    if !out.contains(&t) { out.push(t) }
+                }
+            };
+            out
+        },
+    }
+}
+
+// Destroys what the tracked arena or pool of type `of` at `p` stores, then gives its storage back.
+pub fn release_stored(cx: &mut Cx, idx: &Index, of: TyId, p: Val, given: &[Bound]) with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let home = match cx.types.get(of) {
+        Ty::Pool(r, _) => Some(r),
+        _ => None,
+    };
+    let (Ty::Tracked(Stored::Here(n)) | Ty::Pool(_, Stored::Here(n))) = cx.types.get(of) else {
+        let types = stored(cx, of);
+        return empty(cx, idx, home is Some(_), &types, p, given)
+    };
+    // Which of them it needs is not known yet.
+    let caps: Buf<Cap> = Buf::new();
+    let words: Buf<Val> = Buf::new();
+    words.push(p);
+    let all: Buf<Bound> = Buf::from_slice(given);
+    all.extend_from_slice(&cx.here.outer);
+    for b in &all, i in 0.. {
+        if all[..i].iter().any(|c| c.cap == b.cap && c.word == b.word) { continue };
+        caps.push(b.cap);
+        if cx.insts.held(b.cap) { words.push(b.word) }
+    };
+    let caps = cx.insts.cap_list(&caps);
+    let env = reaching(cx, home);
+    let f = cx.insts.want(Inst { what: What::Emptied(n), env, caps, fns: NO_FNS });
+    invoke(cx, idx, f, &words, UNIT, To::Value);
+}
+
+// Numbers the release of owner `n` on capabilities `caps` as the next function of `m`.
+pub fn reserve_release(cx: &mut Cx, idx: &Index, n: u32, caps: List<Cap>, m: &mut Mir) with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let params = signature(cx, idx, UNIT, true, caps, &[]);
+    take_cells(cx, &mut params);
+    let fun = m.reserve(b"emptied", &params, None);
+    let unit = cx.here.unit;
+    cx.owners.releases.push(Emptied { fun, of: n, unit, known: None })
+}
+
+// Writes each release of an owner that stores more than when it was. Whether there was one.
+pub fn write_releases(cx: &mut Cx, idx: &Index, m: &mut Mir) -> Bool with
+    Alloc {alloc: tail},
+    Panic,
+    Refuse,
+{
+    let wrote = false;
+    for i in 0..cx.owners.releases.len() {
+        let e = cx.owners.releases[i];
+        let grown: usize = 0;
+        for &n in &whole(cx, e.of) { grown += 1 + cx.owners.made[usize::from(n)].grown };
+        if e.known == Some(grown) { continue };
+        cx.owners.releases[i].known = Some(grown);
+        wrote = true;
+        let at = cx.insts.inst(e.fun);
+        begin_unit(cx, at);
+        retake_cells(cx, m.funs[usize::from(e.fun.0)].params.len);
+        // The pool's own region, which an arena has none of.
+        let home = cx.types.regions_of(cx.types.env_of(at.env).regions).first().copied();
+        let (pooled, of) = match home {
+            Some(r) if r != Region::Arena => (true, Ty::Pool(r, Stored::Here(e.of))),
+            _ => (false, Ty::Tracked(Stored::Here(e.of))),
+        };
+        let of = cx.types.of(of);
+        let types = stored(cx, of);
+        m.again(e.fun);
+        {
+            with Build(m);
+            let none = Block { stmts: Span::none(), tail: None };
+            cx.enter(e.unit, ROOT, Body { block: none, vars: 0, caps: 0, loops: 0 }, UNIT);
+            let given: Buf<Bound> = Buf::new();
+            let next = 1u32;
+            for k in 0..cx.insts.caps_of(at.caps).len() {
+                let cap = cx.insts.caps_of(at.caps)[k];
+                let held = cx.insts.held(cap);
+                given.push(answer(cx, idx, cap, if held { Val::Param(next) } else { Val::Null }));
+                if held { next += 1 }
+            };
+            empty(cx, idx, pooled, &types, Val::Param(0), &given);
+            if live() { cx.give_back(idx, Val::Bits(0)) };
+            cx.close()
+        };
+        m.finish()
+    }
+    wrote
+}
+
+// Destroys the values in the tracked arena or pool at `p`, each of one of `types`, then gives its
+// storage back.
+fn empty(cx: &mut Cx, idx: &Index, pooled: Bool, types: &Buf<TyId>, p: Val, given: &[Bound]) with
     Alloc,
     Panic,
     Code,
@@ -161,23 +410,29 @@ pub fn release_tracked(cx: &mut Cx, idx: &Index, s: Stored, p: Val, given: &[Bou
 {
     let (cur, kind) = (Val::Slot(slot(8, 8)), Val::Slot(slot(8, 8)));
     let head = reg();
-    runtime(Rt::TrackedTake, &[p], Some(head));
-    put(Do::Store(Rep::Ptr, Val::Reg(head), cur, 8));
+    runtime(if pooled { Rt::PoolTake } else { Rt::TrackedTake }, &[p], Some(head));
+    put(Do::Store(if pooled { Rep::I64 } else { Rep::Ptr }, Val::Reg(head), cur, 8));
     let (again, found, missing, done) = (label(), label(), label(), label());
     put(Do::Jump(again));
     put(Do::Label(again));
     let q = reg();
-    runtime(Rt::TrackedNext, &[cur, kind], Some(q));
+    if pooled {
+        runtime(Rt::PoolNext, &[p, cur, kind], Some(q))
+    } else {
+        runtime(Rt::TrackedNext, &[cur, kind], Some(q))
+    };
     put(Do::Branch(test(Test::Eq, Rep::Ptr, Val::Reg(q), Val::Null), done, found));
     put(Do::Label(found));
     let cases: Buf<Case> = Buf::new();
     let owning: Buf<(TyId, Label)> = Buf::new();
-    for &t in &stored(cx, s) {
+    for &t in types {
         if !dropped(cx, idx, t).runs { continue };
         let value = kind_of(cx, t);
         let known = false;
         for c in &cases { if c.value == value { known = true } };
-        if known { cx.refuse(idx, "a tracked arena of one type in two regions, in", cx.here.unit) };
+        if known {
+            cx.refuse(idx, "an owner that stores one type in two regions, in", cx.here.unit)
+        };
         let l = label();
         cases.push(Case { value, to: l });
         owning.push((t, l))
@@ -192,5 +447,5 @@ pub fn release_tracked(cx: &mut Cx, idx: &Index, s: Stored, p: Val, given: &[Bou
     runtime(Rt::Halt, &[Val::Text(text(MISSING.as_bytes()))], None);
     put(Do::Unreachable);
     put(Do::Label(done));
-    runtime(Rt::ArenaDestroy, &[p], None)
+    runtime(if pooled { Rt::PoolRelease } else { Rt::ArenaDestroy }, &[p], None)
 }

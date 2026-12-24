@@ -500,7 +500,7 @@ impl<'p> Checker<'p> {
     /// type naming a non-`copy` type parameter (`lost_dep`).
     fn dep_binders(&self, ctx: &Ctx, home: Option<&RegionId>, ty: &Ty) -> Vec<usize> {
         let mut regions = Vec::new();
-        ty.held_regions(&mut regions);
+        self.idx.held_regions(ty, &mut regions);
         if let Some(h) = home
             && self.opaque_storage(ty)
         {
@@ -880,14 +880,13 @@ impl<'p> Checker<'p> {
     }
 
     /// Whether local `id` (a `let` or a pending operand) is an owner, or holds one, that may be
-    /// released without a `destroy` where its scope ends or an exit or abort leaves it: owned on
-    /// some path into here (`may_own`), since the release runs on each path that still owns it.
+    /// released without a `destroy` where its scope ends or an exit or abort leaves it: held on
+    /// some path into here (`may_release`), since the release runs on each path that holds it.
     pub(super) fn released_owner(&self, ctx: &Ctx, flow: &Flow, id: usize) -> bool {
         let l = &ctx.locals[id];
-        flow.may_own(id)
-            && !l.captured
+        !l.captured
             && matches!(l.kind, LocalKind::Var(_) | LocalKind::Pending)
-            && self.local_releases(l)
+            && self.may_release(ctx, flow, id)
     }
 
     /// Whether implicitly dropping a value of type `ty` releases an owner, giving its storage
@@ -895,12 +894,7 @@ impl<'p> Checker<'p> {
     /// `destroy`, or a clause's answer type `R` under a bound that lets the clause drop it, which
     /// a `with` may make an owner (R-Owner clause 8).
     pub(super) fn releases(&self, ty: &Ty) -> bool {
-        let held = match ty {
-            Ty::Mutex(t) => &**t,
-            t => t,
-        };
-        let answer = matches!(held, Ty::Answer(k) if !k.copy);
-        (answer || self.idx.home_owner(ty).is_some()) && !self.must_destroy(ty)
+        self.idx.drop_releases(ty) && !self.must_destroy(ty)
     }
 
     /// R-Escape's scope-end check, one for every scope (core.md R-Escape clause 10): the value
@@ -1175,12 +1169,28 @@ pub(super) enum Released {
 
 impl Ctx {
     /// An ended loan (R-Loan) among what `origins` reach, which explains a lost dependency
-    /// before any other: the write that ended it is the cause.
+    /// before any other: the write that ended it is the cause. Of those one write ended at a
+    /// re-point (`Loan::repoint`), it is one taken through the others (`&*t` over `t`'s
+    /// `&mut b`), which is what the code wrote for the value.
     pub(super) fn lost_loan(&self, flow: &Flow, origins: &BTreeSet<usize>) -> Option<usize> {
         if self.nodes.loan_ends.is_empty() {
             return None;
         }
-        (flow.reach(origins).into_iter()).find(|&o| self.ended_loan(o).is_some())
+        let reach = flow.reach(origins);
+        let ended = |o: usize| Some((o, self.ended_loan(o)?));
+        let (mut at, mut l) = reach.iter().find_map(|&o| ended(o))?;
+        let end = |l: usize| {
+            (self.nodes.loan_ends.get(&l))
+                .and_then(|(_, span, given)| given.as_ref().map(|_| *span))
+        };
+        if let Some(span) = end(l) {
+            for (o, m) in reach.iter().filter_map(|&o| ended(o)) {
+                if self.nodes.loans[&m].via.contains(&l) && end(m) == Some(span) {
+                    (at, l) = (o, m);
+                }
+            }
+        }
+        Some(at)
     }
 
     /// Whether `u` is a stand-in here: it names no instance a loan or a summary can.

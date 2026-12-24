@@ -46,6 +46,7 @@ use publish::{explain, graph};
 mod ifacetext;
 mod index;
 mod init;
+mod kept;
 impl<'p> UnitScope<'p> {
     /// The scope of `s`'s drop glue `d`: the struct's type parameters, each at most `destruct`
     /// (an instance with a linear argument is linear and runs no glue, R-Kinds clause 5) and
@@ -208,6 +209,7 @@ pub use index::{
     Index, LAYOUT, Literals, ReflField, ReflVariant, Relation, Resolved, Role, TParams,
     growing_supplies, match_pattern, never_null,
 };
+use kept::*;
 use live::*;
 pub(crate) use memo::disk::{Certificates, Persisted, certificate_key};
 pub use memo::{Prior, Read, UnitName};
@@ -786,14 +788,18 @@ impl Report {
 /// Every name W-Name keeps unique, with its declaration: the named items but bounds (checked
 /// on their own), each enum followed by its variants.
 pub(crate) fn namespace(prog: &Program) -> impl Iterator<Item = (&str, Span)> {
-    (prog.items().filter(|i| !matches!(i, ItemRef::Limit(_)))).flat_map(|i| {
-        let variants = match i {
-            ItemRef::Enum(e) => &e.variants[..],
-            _ => &[],
-        };
-        (i.name().map(|n| (n, i.span())).into_iter())
-            .chain(variants.iter().map(|v| (v.name.as_str(), v.span)))
-    })
+    prog.items().flat_map(item_namespace)
+}
+
+/// The names `item` declares there: its own and its variants', none for a limit.
+fn item_namespace(item: ItemRef<'_>) -> impl Iterator<Item = (&str, Span)> {
+    let variants = match item {
+        ItemRef::Enum(e) => &e.variants[..],
+        _ => &[],
+    };
+    let name = (item.name()).filter(|_| !matches!(item, ItemRef::Limit(_)));
+    (name.map(|n| (n, item.span())).into_iter())
+        .chain(variants.iter().map(|v| (v.name.as_str(), v.span)))
 }
 
 /// Whether `ty` mentions `Ty::Error`: a reported mistake, which matches every type.
@@ -1404,16 +1410,12 @@ impl<'p> Checker<'p> {
             i.has_mut_borrow_with(ty, tps)
         })
     }
-    /// `releases` of local `l`'s type, kept in `l`.
+    /// `releases` of local `l`'s type, kept in `l`, or of what its `move(…)` list moved into the
+    /// task literal it holds, dropped with a literal that never becomes a task.
     pub(super) fn local_releases(&self, l: &LocalInfo) -> bool {
         self.local_answer(l, TyQuery::Releases, |i, ty, tps| {
-            let held = match ty {
-                Ty::Mutex(t) => &**t,
-                t => t,
-            };
-            let answer = matches!(held, Ty::Answer(k) if !k.copy);
-            (answer || i.home_owner(ty).is_some()) && !i.must_destroy_with(ty, tps)
-        })
+            i.drop_releases(ty) && !i.must_destroy_with(ty, tps)
+        }) || (l.closure.as_ref()).is_some_and(|c| c.moved.iter().any(|(_, t)| self.releases(t)))
     }
     /// Whether a value of `ty` reaches an `&mut` on no shared-reached path
     /// (`Index::exclusive_mut_with`): a copy of it is a writer (W-Type clause 15).

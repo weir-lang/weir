@@ -1,0 +1,197 @@
+// The strict parts of what a clause's first parameter borrows, where its op takes it `&T`: a field, a
+// payload field, a box's contents, never past another dereference, which may reach what holds the
+// value again (docs/core.md R-Canon clause 9). A shared borrow freezes the value, so a clause that
+// performs its own op on such a part alone descends a finite tree.
+//
+// A name is followed where it holds a shared borrow of a part, unless the clause assigns it or lends
+// it `&mut` anywhere, which is known once its body is judged: a part is kept by the name it is read
+// through (`Parts::is_followed`).
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{Expr, Mutability};
+use check::cx::{Bound, Cx, LocalId};
+use check::decl::{Op};
+use check::expr::{bare};
+use check::types::{Ty, TyId};
+use table::{rows};
+
+// What a part is, as far as it is followed.
+enum Of: forget copy {
+    Ty(TyId),
+    // A variant view, usable as `p.[f]` alone.
+    View,
+    // A reflected field, or a payload field.
+    Opaque,
+}
+
+pub struct Part: forget copy {
+    of: Of,
+    // Whether it is less than the whole of what the parameter borrows.
+    strict: Bool,
+    // The name it is read through.
+    by: LocalId,
+}
+
+// What a name stands for: a borrow of `part`, or, for a view, the part itself.
+struct Named: forget copy {
+    name: LocalId,
+    part: Part,
+}
+
+pub struct Parts {
+    // The clause's first parameter first, whose part is by itself.
+    names: Buf<Named>,
+    written: Buf<LocalId>,
+}
+
+impl Parts {
+    pub fn met(&self) -> (usize, usize) {
+        (self.names.len(), self.written.len())
+    }
+
+    // Goes back to what was met by then.
+    pub fn leave(&mut self, met: (usize, usize)) with Free {
+        self.names.truncate(met.0);
+        self.written.truncate(met.1)
+    }
+
+    pub fn new() -> Parts with Alloc {
+        Parts { names: Buf::new(), written: Buf::new() }
+    }
+
+    pub fn clear(&mut self) with Free {
+        self.names.clear();
+        self.written.clear()
+    }
+
+    fn get(&self, l: LocalId) -> Option<Part> {
+        for n in &self.names { if n.name == l { return Some(n.part) } };
+        None
+    }
+
+    // Whether no name on the way to `l` is written.
+    pub fn is_followed(&self, l: LocalId) -> Bool with Panic {
+        for _ in 0..self.names.len() + 1 {
+            if self.written.contains(&l) { return false };
+            let p = self.get(l) ?? return false;
+            if p.by == l { return true };
+            l = p.by
+        };
+        false
+    }
+}
+
+// Follows `l`, the first parameter of a clause for `o`.
+pub fn receives(cx: &mut Cx, l: LocalId, o: Op) with Alloc, Panic {
+    if !borrows_first(cx, o) { return };
+    let Ty::Borrow(Mutability::Shared, t) = cx.ty(cx.local_of(l).ty) else { return };
+    let part = Part { of: Of::Ty(t), strict: false, by: l };
+    cx.row.parts.names.push(Named { name: l, part })
+}
+
+// Whether `o` takes a shared borrow first.
+pub fn borrows_first(cx: &Cx, o: Op) -> Bool with Panic {
+    let Some(p) = rows(&cx.prog.params, o.params).first() else { return false };
+    cx.ty(p.ty) is Ty::Borrow(Mutability::Shared, _)
+}
+
+// Follows `l`, bound to `init`.
+pub fn binds(cx: &mut Cx, l: LocalId, init: &Expr) with Alloc, Panic {
+    let Expr::Borrow(Mutability::Shared, p) = bare(init) else { return };
+    if let Some(part) = place(cx, p) { cx.row.parts.names.push(Named { name: l, part }) }
+}
+
+// Follows `l`, a binder of an arm of a `match` that borrows what is at `of`.
+pub fn payload(cx: &mut Cx, l: LocalId, of: Option<Part>) with Alloc {
+    let Some(p) = of else { return };
+    let part = Part { of: Of::Opaque, strict: true, by: p.by };
+    cx.row.parts.names.push(Named { name: l, part })
+}
+
+// Follows `l`, a view of the variant at `of`.
+pub fn view(cx: &mut Cx, l: LocalId, of: Option<Part>) with Alloc {
+    let Some(p) = of else { return };
+    cx.row.parts.names.push(Named { name: l, part: Part { of: Of::View, ..p } })
+}
+
+// Notes that `e`, a name, is assigned or lent `&mut`.
+pub fn writes(cx: &mut Cx, e: &Expr) with Alloc, Panic {
+    if let Some(l) = local(cx, e) { cx.row.parts.written.push(l) }
+}
+
+fn local(cx: &mut Cx, e: &Expr) -> Option<LocalId> with Alloc, Panic {
+    let Expr::Var(n) = bare(e) else { return None };
+    let n = cx.names.of(n.as_bytes());
+    let Some(Bound::Local(l)) = cx.lookup(n) else { return None };
+    Some(l)
+}
+
+// The name through which argument `e` borrows a strict part, if it does.
+pub fn descends(cx: &mut Cx, e: &Expr) -> Option<LocalId> with Alloc, Panic {
+    let p = match bare(e) {
+        Expr::Borrow(Mutability::Shared, p) => place(cx, p)?,
+        Expr::Var(_) => borrowed(cx, e)?,
+        _ => return None,
+    };
+    if p.strict { Some(p.by) } else { None }
+}
+
+// The part that `e`, a name, borrows; read through that name.
+fn borrowed(cx: &mut Cx, e: &Expr) -> Option<Part> with Alloc, Panic {
+    let l = local(cx, e)?;
+    let p = cx.row.parts.get(l)?;
+    if p.of is Of::View { None } else { Some(Part { by: l, ..p }) }
+}
+
+// The part `e` is the place of.
+pub fn place(cx: &mut Cx, e: &Expr) -> Option<Part> with Alloc, Panic {
+    match bare(e) {
+        Expr::Deref(b, caps) => {
+            if !caps.is_empty() { return None };
+            if bare(b) is Expr::Var(_) { return borrowed(cx, b) };
+            let p = place(cx, b)?;
+            let Of::Ty(t) = p.of else { return None };
+            let Ty::Boxed(_, u) = cx.ty(t) else { return None };
+            Some(Part { of: Of::Ty(u), strict: true, ..p })
+        },
+        Expr::Var(_) => {
+            let l = local(cx, e)?;
+            let p = cx.row.parts.get(l)?;
+            if p.of is Of::View { Some(Part { by: l, ..p }) } else { None }
+        },
+        Expr::Field(b, f) => {
+            let p = base(cx, b)?;
+            let Of::Ty(t) = p.of else { return None };
+            Some(Part { of: Of::Ty(field(cx, t, f)?), strict: true, ..p })
+        },
+        Expr::ReflectField(b, _) => {
+            let p = base(cx, b)?;
+            let is_whole = match p.of {
+                View => true,
+                Ty(t) => cx.ty(t) is Ty::Named(_, _, _) | Ty::Param(_),
+                Opaque => false,
+            };
+            if is_whole { Some(Part { of: Of::Opaque, strict: true, ..p }) } else { None }
+        },
+        _ => None,
+    }
+}
+
+// What a projection reads through: a place, or a name that borrows one, past the boxes it is.
+fn base(cx: &mut Cx, b: &Expr) -> Option<Part> with Alloc, Panic {
+    let p = borrowed(cx, b).or(place(cx, b))?;
+    while let Of::Ty(t) = p.of {
+        let Ty::Boxed(_, u) = cx.ty(t) else { break };
+        p.of = Of::Ty(u)
+    };
+    Some(p)
+}
+
+fn field(cx: &mut Cx, t: TyId, f: &String) -> Option<TyId> with Alloc, Panic {
+    let Ty::Named(d, home, args) = cx.ty(t) else { return None };
+    let f = cx.names.of(f.as_bytes());
+    let i = cx.prog.inst(&cx.types, cx.prog.data(d).tparams, args);
+    if let Some(r) = home { i.home = r };
+    let q = cx.prog.fields(d).iter().find(|q| q.name == f).copied()?;
+    Some(cx.types.at(q.ty, &i))
+}

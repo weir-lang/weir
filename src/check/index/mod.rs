@@ -2,7 +2,8 @@
 //! (`decls`), and over them the type walks (`answers`: destruction kinds, portability, what a
 //! value owns and reaches), homes, the divergence call graph (`callgraph`), the `canon`
 //! resolution (`canon`), what a type carries (`shape`), the W-Type expansive uses
-//! (`expansive`), the `const` graph (`constgraph`), layouts (`layout`), and what an accepted
+//! (`expansive`), the `const` graph (`constgraph`), the `canon` declarations each item enters
+//! (`installs`), layouts (`layout`), and what an accepted
 //! check gave the nodes a run reads. `Index::new` assembles them.
 
 mod answers;
@@ -13,6 +14,7 @@ mod constant;
 mod constgraph;
 mod decls;
 mod expansive;
+mod installs;
 mod layout;
 mod shape;
 
@@ -935,6 +937,12 @@ impl<'p> Index<'p> {
     pub(super) fn holds_owner(&self, ty: &Ty) -> bool {
         self.carrier_shape(ty).owner
     }
+    /// Whether a value of `ty` that needs no `destroy` releases an owner when it is dropped
+    /// (R-Owner clause 13): it is one, or holds one in a field, a payload, an element or a
+    /// mutex.
+    pub(super) fn drop_releases(&self, ty: &Ty) -> bool {
+        self.carrier_shape(ty).releases
+    }
     /// Whether struct `n` holds a raw pointer: its fields carry the invariants its `unsafe` code
     /// relies on (a `Buf`'s `len ≤ cap`), and its elements live in storage a write may move.
     /// Whether struct `n`'s fields hold an invariant only `unsafe` code may establish: it holds
@@ -959,6 +967,19 @@ impl<'p> Index<'p> {
                 .find(|p| p.name == f)
                 .map(|p| p.ty.subst_ty(&sub))
         })
+    }
+    /// Whether the place `fields` below a value of type `t` lies in that value's own storage:
+    /// each step reads a field of a struct, none one behind a borrow, box or handle.
+    pub(super) fn inline_path(&self, t: &Ty, fields: &[String]) -> bool {
+        let Some((f, rest)) = fields.split_first() else {
+            return true;
+        };
+        match t {
+            Ty::Named(n, _, args) => {
+                (self.field_ty(n, args, f)).is_some_and(|t| self.inline_path(&t, rest))
+            }
+            _ => false,
+        }
     }
     /// `field_ty` of a value whose home is `home` (R-Home): the field's home-relative regions
     /// are that home.
@@ -1014,6 +1035,20 @@ impl<'p> Index<'p> {
             | Ty::Fn(_)
             | Ty::Dyn(..)
             | Ty::Param(_) => None,
+        }
+    }
+    /// The regions a value of type `ty` depends on (`Ty::held_regions`), but those only owned
+    /// structs it holds name (R-Home clause 15): those move and end with that part of it.
+    pub(super) fn held_regions(&self, ty: &Ty, out: &mut Vec<String>) {
+        let from = out.len();
+        ty.held_regions(out);
+        if out.len() == from || matches!(ty, Ty::Borrow(..) | Ty::Owner(..)) {
+            return;
+        }
+        let own = &self.carrier_shape(ty).homes;
+        if !own.is_empty() {
+            let named = out.split_off(from);
+            out.extend(named.into_iter().filter(|r| !own.contains(r)));
         }
     }
     /// The fields of `s` that hold its home's owner (`syntax::owner_field`); none unless `s` is

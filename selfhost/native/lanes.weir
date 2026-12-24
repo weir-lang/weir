@@ -1,26 +1,28 @@
-// The vector built-ins std's scans and tables run on. A vector is a register of integer lanes and
-// a mask one truth for each; the operations a scalar has too are in native/arith.weir.
+// The vector built-ins no scalar has. A vector is a register of integers or floats and a mask one
+// truth for each lane; the operations a scalar has too are in native/arith.weir.
 use native::types::{TyId, Ty, BOOL, U64, USIZE};
 use native::index::{Index, Call};
-use builtin::{Lanes, Fold, Op};
+use token::{IntTy};
+use builtin::{Lanes, Fold};
 use native::lower::{Cx};
 use native::expr::{Out, To, DEAD, deliver, signed};
 use native::value::{arg, type_arg, view_arg, panic_of, trap_if, if_some, some, room_for, unit};
-use native::mir::{Code, Val, Rep, Bin, Un, Test, Inst as Do, load, within, bin, un, test, select};
+use native::mir::{Code, Val, Rep, Bin, Un, Test, Cast, Inst as Do, load, within, bin, un, test};
+use native::mir::{cast, select};
 use refuse::{Refuse};
 
 const OOB: Str = "vector out of bounds";
 
-// The lane type of vector or mask type `t`; lanes of floats are outside the slice.
-fn lane(cx: &Cx, idx: &Index, t: TyId) -> (u32, TyId) with Alloc, Panic, Refuse {
-    let (n, e) = match cx.types.get(t) {
+// The lane count and lane type of vector or mask type `t`.
+fn lane(cx: &Cx, t: TyId) -> (u32, TyId) with Panic {
+    match cx.types.get(t) {
         Ty::Simd(n, e) | Ty::Mask(n, e) => (n, e),
         _ => Panic.panic("a vector built-in takes a vector"),
-    };
-    if let Ty::Float(_) = cx.types.get(e) {
-        cx.refuse(idx, "a vector of floats, in", cx.here.unit)
-    };
-    (n, e)
+    }
+}
+
+fn is_float(cx: &Cx, t: TyId) -> Bool with Panic {
+    cx.types.get(t) is Ty::Float(_)
 }
 
 pub fn reduce(cx: &mut Cx, idx: &Index, f: Fold, c: Call, to: To) -> Option<Out> with
@@ -30,9 +32,12 @@ pub fn reduce(cx: &mut Cx, idx: &Index, f: Fold, c: Call, to: To) -> Option<Out>
     Refuse,
 {
     let v = arg(cx, idx, c, 0, None)?;
-    let (_, e) = lane(cx, idx, v.ty);
+    let (_, e) = lane(cx, v.ty);
     let s = signed(cx, e);
     let k = match f {
+        Fold::Add if is_float(cx, e) => Un::ReduceFAdd,
+        Fold::Min if is_float(cx, e) => Un::ReduceFMin,
+        Fold::Max if is_float(cx, e) => Un::ReduceFMax,
         Fold::Add => Un::ReduceAdd,
         Fold::And => Un::ReduceAnd,
         Fold::Or => Un::ReduceOr,
@@ -62,7 +67,7 @@ fn lanes_op(cx: &mut Cx, idx: &Index, o: Lanes, c: Call, to: To) -> Option<Out> 
     Some(match o {
         Lanes::Splat => {
             let t = type_arg(cx, idx, c, 0);
-            let (_, e) = lane(cx, idx, t);
+            let (_, e) = lane(cx, t);
             let x = arg(cx, idx, c, 0, Some(e))?.val;
             let v = un(Un::Splat, cx.layout(idx, t).rep, x);
             deliver(cx, idx, t, v, to)
@@ -70,15 +75,21 @@ fn lanes_op(cx: &mut Cx, idx: &Index, o: Lanes, c: Call, to: To) -> Option<Out> 
         Lanes::Eq | Lanes::Lt | Lanes::Le | Lanes::Gt | Lanes::Ge => {
             let a = arg(cx, idx, c, 0, None)?;
             let b = arg(cx, idx, c, 1, Some(a.ty))?;
-            let (n, e) = lane(cx, idx, a.ty);
-            let s = signed(cx, e);
+            let (n, e) = lane(cx, a.ty);
+            let (eq, lt, le) = if is_float(cx, e) {
+                (Test::FEq, Test::FLt, Test::FLe)
+            } else if signed(cx, e) {
+                (Test::Eq, Test::LtS, Test::LeS)
+            } else {
+                (Test::Eq, Test::LtU, Test::LeU)
+            };
             let (k, x, y) = match o {
-                Lanes::Eq => (Test::Eq, a.val, b.val),
-                Lanes::Lt => (if s { Test::LtS } else { Test::LtU }, a.val, b.val),
-                Lanes::Le => (if s { Test::LeS } else { Test::LeU }, a.val, b.val),
+                Lanes::Eq => (eq, a.val, b.val),
+                Lanes::Lt => (lt, a.val, b.val),
+                Lanes::Le => (le, a.val, b.val),
                 // `a > b` is `b < a`.
-                Lanes::Gt => (if s { Test::LtS } else { Test::LtU }, b.val, a.val),
-                _ => (if s { Test::LeS } else { Test::LeU }, b.val, a.val),
+                Lanes::Gt => (lt, b.val, a.val),
+                _ => (le, b.val, a.val),
             };
             let v = test(k, cx.layout(idx, a.ty).rep, x, y);
             let t = cx.types.of(Ty::Mask(n, e));
@@ -120,10 +131,8 @@ fn lanes_op(cx: &mut Cx, idx: &Index, o: Lanes, c: Call, to: To) -> Option<Out> 
             let v = arg(cx, idx, c, 0, None)?;
             let t = arg(cx, idx, c, 1, None)?;
             // A longer table is one of 16 bytes for each 16 lanes.
-            if lane(cx, idx, t.ty).0 != 16 {
-                cx.refuse(idx, "a lookup in a table over 16 lanes, in", cx.here.unit)
-            };
-            let r = bin(Bin::Lookup16, cx.layout(idx, v.ty).rep, v.val, t.val);
+            let k = if lane(cx, t.ty).0 == 16 { Bin::Lookup16 } else { Bin::LookupWide };
+            let r = bin(k, cx.layout(idx, v.ty).rep, v.val, t.val);
             deliver(cx, idx, v.ty, r, to)
         },
         Lanes::FromArray => {
@@ -147,13 +156,34 @@ fn lanes_op(cx: &mut Cx, idx: &Index, o: Lanes, c: Call, to: To) -> Option<Out> 
             put(Do::Store(cx.layout(idx, v.ty).rep, v.val, at, cx.layout(idx, t).align));
             Out { ty: t, val: at }
         },
-        Lanes::Bitcast | Lanes::Reverse | Lanes::Madd | Lanes::SaturatingMadd => {
-            cx.unlowered(idx, Op::Lanes(o))
+        // The bytes in memory at another shape, which a little-endian target's `bitcast` is.
+        Lanes::Bitcast => {
+            let v = arg(cx, idx, c, 0, None)?;
+            let t = type_arg(cx, idx, c, 0);
+            let r = cast(Cast::Same, cx.layout(idx, v.ty).rep, cx.layout(idx, t).rep, v.val);
+            deliver(cx, idx, t, r, to)
+        },
+        Lanes::Reverse => {
+            let v = arg(cx, idx, c, 0, None)?;
+            let r = un(Un::Reverse, cx.layout(idx, v.ty).rep, v.val);
+            deliver(cx, idx, v.ty, r, to)
+        },
+        Lanes::Madd | Lanes::SaturatingMadd => {
+            let a = arg(cx, idx, c, 0, None)?;
+            let b = arg(cx, idx, c, 1, None)?;
+            let (k, wide) = match o {
+                Lanes::Madd => (Bin::Madd, IntTy::I32),
+                _ => (Bin::MaddSat, IntTy::I16),
+            };
+            let r = bin(k, cx.layout(idx, a.ty).rep, a.val, b.val);
+            let e = cx.types.of(Ty::Fixed(wide));
+            let t = cx.types.of(Ty::Simd(lane(cx, a.ty).0 / 2, e));
+            deliver(cx, idx, t, r, to)
         },
         // One lane through memory, which LLVM keeps in the register.
         Lanes::Lane | Lanes::WithLane => {
             let v = arg(cx, idx, c, 0, None)?;
-            let (_, e) = lane(cx, idx, v.ty);
+            let (_, e) = lane(cx, v.ty);
             let k = arg(cx, idx, c, 1, Some(USIZE))?.val;
             let (whole, one) = (cx.layout(idx, v.ty), cx.layout(idx, e));
             let s = Val::Slot(slot(whole.size, whole.align));
@@ -185,7 +215,7 @@ fn lanes_op(cx: &mut Cx, idx: &Index, o: Lanes, c: Call, to: To) -> Option<Out> 
                 Some(v) => v.ty,
                 None => type_arg(cx, idx, c, 0),
             };
-            let (n, e) = lane(cx, idx, t);
+            let (n, e) = lane(cx, t);
             let n = Val::Bits(u64::from(n));
             trap_if(cx, idx, p, test(Test::LtU, Rep::I64, len, n), OOB);
             let room = bin(Bin::Sub, Rep::I64, len, n);

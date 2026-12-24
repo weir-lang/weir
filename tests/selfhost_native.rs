@@ -27,10 +27,44 @@ use weir::Analysis;
 use weir::native::{self, BuildOpts, EmitOpts, OptLevel, compile_llvm};
 
 /// How many of `programs` the backend compiles.
-const COMPILED: usize = 1846;
+const COMPILED: usize = 2711;
 
 /// How many of `surface_programs` the whole compiler, `selfhost/weirc.weir`, compiles.
-const COMPILED_WHOLE: usize = 1603;
+const COMPILED_WHOLE: usize = 1979;
+
+/// The programs whose arena, in a struct a `with`'s state holds over a user allocator, the backend
+/// releases as R-Owner clause 10 says and `weir run` and `weir build` do not: a block fewer is left.
+const HELD: [&str; 2] = [
+    "tests/corpus/accept/A-bound-carrier-state-shared-owned-struct-quiet.w",
+    "tests/corpus/accept/A-migrate-state-owner-forget-struct.w",
+];
+
+/// The programs that take fewer blocks from the root's heap than `weir build`'s: a frame on a cycle
+/// of suspending calls comes from there, and which calls are on one is the compiler's (decision
+/// 16073).
+const FEWER: [&str; 1] = ["tests/corpus/accept/A-cancel-cleanup-read-before.w"];
+
+/// The tracked programs `weir run` takes another way than the two compilers past the default coins:
+/// it numbers its scheduler's choices among a program's, and answers a linked handler as its model
+/// may (W-Root clause 6).
+const OTHER_WAY: [&str; 8] = [
+    "examples/ffi/sqlite/sqlite.weir",
+    "tests/corpus/accept/A-exec-held-hop-moves-continuation.w",
+    "tests/corpus/accept/A-exec-held-inline-stays.w",
+    "tests/corpus/accept/A-exit-serve-nursery.w",
+    "tests/corpus/accept/A-foreign-effect.w",
+    "tests/surface/accept/A-exit-serve-nursery.weir",
+    "tests/surface/accept/A-foreign-effect.weir",
+    "tests/surface/accept/A-foreign-mock.weir",
+];
+
+/// The programs whose value or trace on threads is the schedule's.
+const SCHEDULED: [&str; 4] = [
+    "examples/http/blocking_selftest.weir",
+    "tests/corpus/accept/A-par-backing-clause-above-ends-first.w",
+    "tests/corpus/accept/A-par-handover-last-runnable.w",
+    "tests/corpus/accept/A-slots-store-take-before-new.w",
+];
 
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -86,9 +120,10 @@ struct Ran {
 }
 
 /// How long a run may take, and the kilobytes it may map: a generated program may loop for ever
-/// where its coins say so, tracing at every turn.
+/// where its coins say so, tracing at every turn. A thread's stack is 8 MB and its malloc arena 64:
+/// the 256 threads of playground/landing/runtimes.weir map 4,029 MB, one arena short of 4 GB.
 const RUN_LIMIT: Duration = Duration::from_secs(5);
-const RUN_MEMORY: &str = "4194304";
+const RUN_MEMORY: &str = "8388608";
 
 /// What a run printed, the site of a halt cut.
 fn without_sites(out: &[u8]) -> String {
@@ -131,17 +166,47 @@ fn interpreted(dir: &Path, p: &Program, coins: &str) -> Option<String> {
     said.lines().any(ended).then_some(said)
 }
 
+/// How the branches of a `par` run.
+#[derive(Clone, Copy)]
+enum Branches {
+    /// In turns, as `weir run`'s do.
+    Turns,
+    Threads,
+}
+
 /// Runs program `which` of the batch `exe`, its `coin()`s answering as `coins` says
 /// (`WEIR_RT=--coins`), on the simulated device, so that it finds nothing an earlier run left;
 /// `None` when a limit ended it.
-fn ran(exe: &Path, which: &str, coins: &str) -> Option<Ran> {
+fn ran(exe: &Path, which: &str, coins: &str, par: Branches) -> Option<Ran> {
+    // The host may be out of threads for a moment.
+    let starts = |r: &Option<Ran>| {
+        !(r.as_ref()).is_some_and(|r| r.said.contains("halt \"thread start failed\""))
+    };
+    for _ in 0..5 {
+        let r = ran_once(exe, which, coins, par);
+        if starts(&r) {
+            return r;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    ran_once(exe, which, coins, par)
+}
+
+fn ran_once(exe: &Path, which: &str, coins: &str, par: Branches) -> Option<Ran> {
     let counts = exe.with_extension("heap");
     let _ = std::fs::remove_file(&counts);
     let coins = match coins {
         "" => String::new(),
         c => format!("--coins {c} "),
     };
-    let rt = format!("--report {coins}--alloc-count-file {}", utf8(&counts));
+    let turns = match par {
+        Branches::Turns => "--sequential-par ",
+        Branches::Threads => "",
+    };
+    let rt = format!(
+        "{turns}--report {coins}--alloc-count-file {}",
+        utf8(&counts)
+    );
     let out = Command::new("sh")
         .args(["-c", &format!("ulimit -v {RUN_MEMORY}; exec \"$0\"")])
         .arg(exe)
@@ -162,6 +227,25 @@ fn ran(exe: &Path, which: &str, coins: &str) -> Option<Ran> {
     })
 }
 
+impl Ran {
+    /// How many blocks it took from the root's heap, and how many it never freed.
+    fn blocks(&self) -> Option<(u64, u64)> {
+        let (taken, left) = self.heap.trim().split_once(' ')?;
+        Some((taken.parse().ok()?, left.parse().ok()?))
+    }
+
+    /// Whether this run of the program `name` did what `weir build`'s, `want`, did: one of `FEWER`
+    /// may take fewer blocks, one of `HELD` leave fewer.
+    fn as_built(&self, want: &Ran, name: &str) -> bool {
+        let blocks = self.blocks().zip(want.blocks());
+        let same = blocks.is_some_and(|((taken, left), (took, kept))| {
+            (taken == took || FEWER.contains(&name) && taken < took)
+                && (left == kept || HELD.contains(&name) && left < kept)
+        });
+        self.said == want.said && self.code == want.code && same
+    }
+}
+
 /// What the backend made of a program.
 enum Verdict {
     /// Compiled, and the binary did what `weir build`'s does.
@@ -175,13 +259,25 @@ enum Verdict {
     Endless,
 }
 
+/// Programs `weir check` accepts that weirc's `--check` refuses as docs/core.md does.
+const CORE_REFUSED: [&str; 3] = [
+    // Its `const end` is a name std's locals have (W-Name): `weir check` refuses its Core W too.
+    "tests/selfhost_elab/const_patterns.weir",
+    // `weir check` is to refuse these two: spikes/r15753-round/findings.md 45, an element of a
+    // call's result that lends nothing (R-Loan clauses 21 and 28), and 25, an `&mut` re-pointed in
+    // one arm alone (clause 15).
+    "tests/rust-oracle/borrowck/issue-81365-6.weir",
+    "tests/surface/accept/A-surface-loan-repoint-cursor-field.weir",
+];
+
 /// The IR the backend `exe` makes of the Core W file `file` of directory `dir`, its mid-level code
-/// checked; or its verdict, of the program `name`.
+/// checked, and by weirc its Core W; or its verdict, of the program `name`.
 fn emitted(exe: &Path, name: &str, dir: &Path, file: &str) -> Result<String, Verdict> {
     // One that never ends takes memory until the host has none.
     let ended = Command::new(exe)
         .current_dir(dir)
-        .args(["--check", file])
+        .args((!CORE_REFUSED.contains(&name)).then_some("--check"))
+        .arg(file)
         .output_within(Duration::from_secs(300));
     let out = match ended {
         Ok(out) => out,
@@ -238,6 +334,9 @@ fn object(dir: &Path, sym: &str, ir: &str) -> Result<(), String> {
     clang(dir, &["-O0", "-Wno-override-module", "-c", &file])
 }
 
+/// The path of a program that has no file.
+const GENERATED: &str = "p.w";
+
 /// A program both backends compile.
 struct Program {
     name: String,
@@ -286,7 +385,8 @@ fn oracle(p: &Program) -> Option<Result<String, String>> {
 }
 
 /// Compares, for each of `programs` and the IR the backend made of it, the backend's binary with
-/// `weir build`'s; `rt` holds the runtime's objects.
+/// `weir build`'s, or with `weir run` alone where `weir build` refuses the program; `rt` holds the
+/// runtime's objects.
 fn compared(rt: &Path, programs: &[(&Program, &String)]) -> Vec<Verdict> {
     let dir = Scratch::new("selfhost-native");
     let mut objects = Vec::new();
@@ -297,19 +397,19 @@ fn compared(rt: &Path, programs: &[(&Program, &String)]) -> Vec<Verdict> {
                 verdicts.push(Some(Verdict::Rejected));
                 continue;
             }
-            Some(Err(e)) => Err(format!("only the backend compiles it: {e}")),
+            Some(Err(_)) => Ok(false),
             Some(Ok(want)) => object(dir.path(), &format!("t{k}"), &want)
+                .map(|()| true)
                 .map_err(|e| format!("clang refuses `weir build`'s IR: {e}")),
         };
         let got = object(dir.path(), &format!("m{k}"), ir);
         let got = got.map_err(|e| format!("clang refuses the IR: {e}"));
-        verdicts.push(
-            want.and(got)
-                .err()
-                .map(|e| Verdict::Wrong(format!("{}: {e}", p.name))),
-        );
-        if verdicts[k].is_none() {
-            objects.push(k);
+        match want.and_then(|built| got.map(|()| built)) {
+            Ok(built) => {
+                objects.push((k, built));
+                verdicts.push(None);
+            }
+            Err(e) => verdicts.push(Some(Verdict::Wrong(format!("{}: {e}", p.name)))),
         }
     }
     let mut c = String::from("#include <stdlib.h>\n#include <string.h>\n");
@@ -320,10 +420,10 @@ fn compared(rt: &Path, programs: &[(&Program, &String)]) -> Vec<Verdict> {
         "-o".into(),
         "all".into(),
     ];
-    for sym in objects
-        .iter()
-        .flat_map(|k| [format!("m{k}"), format!("t{k}")])
-    {
+    for sym in objects.iter().flat_map(|(k, built)| {
+        let theirs = built.then(|| format!("t{k}"));
+        [format!("m{k}")].into_iter().chain(theirs)
+    }) {
         _ = writeln!(c, "int {sym}(int, char **);");
         _ = writeln!(pick, "    if (!strcmp(p, \"{sym}\")) return {sym}(n, a);");
         args.push(format!("{sym}.o"));
@@ -335,32 +435,74 @@ fn compared(rt: &Path, programs: &[(&Program, &String)]) -> Vec<Verdict> {
     std::fs::write(dir.join("pick.c"), c).expect("write the batch's main");
     args.extend(["rt.o", "rt_dev.o"].map(|o| utf8(&rt.join(o)).to_string()));
     args.push("-lm".into());
+    // What `--link-lib` gives `weir build` for the one example over a library.
+    if (programs.iter()).any(|(p, _)| p.core.contains("link \"sqlite3_")) {
+        args.push("-lsqlite3".into());
+    }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     clang(dir.path(), &args).expect("link a batch");
     let exe = dir.join("all");
-    (verdicts.into_iter().enumerate())
-        .map(|(k, v)| v.unwrap_or_else(|| agree(&exe, k, programs[k].0)))
+    for (k, built) in objects {
+        let p = programs[k].0;
+        verdicts[k] = Some(match built {
+            true => agree(&exe, k, p),
+            false => agree_alone(&exe, k, p),
+        });
+    }
+    (verdicts.into_iter())
+        .map(|v| v.expect("every program is judged"))
         .collect()
+}
+
+/// Whether program `k` of the batch `exe`, which `weir build` refuses, does what `weir run` says,
+/// exits as that outcome does and leaves no block.
+fn agree_alone(exe: &Path, k: usize, p: &Program) -> Verdict {
+    let said = interpreted(exe.parent().expect("a directory"), p, "");
+    let got = ran(exe, &format!("m{k}"), "", Branches::Turns);
+    match (&got, said) {
+        (Some(g), Some(said))
+            if g.said == said
+                && g.code == native::report_status(&said)
+                && g.blocks().is_some_and(|(_, left)| left == 0) =>
+        {
+            Verdict::Same
+        }
+        (_, said) => Verdict::Wrong(format!("{}: got {got:?}, `weir run` {said:?}", p.name)),
+    }
 }
 
 /// The answers the programs with a choice run under: the indices of the `true` ones.
 const COINS: [&str; 5] = ["", "0", "1", "0,1", "0,1,2,3,4,5,6,7"];
 
-/// Whether both sides of program `k` of the batch `exe` do the same, whatever its coins.
+/// Whether both sides of program `k` of the batch `exe` do the same, whatever its coins, and by the
+/// default ones on threads too.
 fn agree(exe: &Path, k: usize, p: &Program) -> Verdict {
-    let chooses = p.core.contains("coin()") || p.core.contains("choice(");
+    // The prelude's executors flip one at each suspension.
+    let executes = ["LocalExecutor", "WorkStealing"]
+        .iter()
+        .any(|e| p.core.contains(e));
+    let chooses = executes || p.core.contains("coin()") || p.core.contains("choice(");
+    let name = p.name.as_str();
     let mut ended = false;
     for coins in &COINS[..if chooses { COINS.len() } else { 1 }] {
-        let Some(want) = ran(exe, &format!("t{k}"), coins) else {
+        let Some(want) = ran(exe, &format!("t{k}"), coins, Branches::Turns) else {
             continue;
         };
+        // Out of stack, which ends a run before it reports: `weir run` counts no frame's bytes.
+        if want.code == Some(9) && want.said.is_empty() {
+            continue;
+        }
         ended = true;
         let at = format!("{} (coins {coins:?})", p.name);
         // Two runs that never started would agree.
         if !want.said.contains("outcome: ") || want.heap.is_empty() {
             return Verdict::Wrong(format!("{at}: `weir build`'s binary did not run: {want:?}"));
         }
-        let got = ran(exe, &format!("m{k}"), coins);
+        let got = ran(exe, &format!("m{k}"), coins, Branches::Turns);
+        let same = got.as_ref().is_some_and(|g| g.as_built(&want, name));
+        if !coins.is_empty() && (OTHER_WAY.contains(&name) || p.path == GENERATED) && same {
+            continue;
+        }
         // `weir run` has the say: a fault both compilers share is one of the backend's too, and one
         // of `weir build` alone is not the backend's.
         if let Some(said) = interpreted(exe.parent().expect("a directory"), p, coins) {
@@ -372,8 +514,22 @@ fn agree(exe: &Path, k: usize, p: &Program) -> Verdict {
                 continue;
             }
         }
-        if got.as_ref() != Some(&want) {
+        if !same {
             return Verdict::Wrong(format!("{at}: got {got:?}, `weir build` {want:?}"));
+        }
+        if !coins.is_empty() || !p.core.contains("par[") {
+            continue;
+        }
+        let got = ran(exe, &format!("m{k}"), coins, Branches::Threads);
+        // How many blocks it takes there may be the schedule's, `weir build`'s too.
+        let left = |r: &Ran| r.blocks().map(|(_, left)| left);
+        let same = got.as_ref().is_some_and(|g| {
+            (g.said == want.said || SCHEDULED.contains(&name))
+                && g.code == want.code
+                && left(g) == left(&want)
+        });
+        if !same {
+            return Verdict::Wrong(format!("{at}, on threads: got {got:?}, in turns {want:?}"));
         }
     }
     match ended {
@@ -485,7 +641,9 @@ fn sorted(programs: &[Program], verdicts: Vec<Verdict>) -> (usize, Vec<String>, 
             Verdict::Same => compiled += 1,
             Verdict::Refused(why) => refused.push(format!("{}\t{}", why.trim_end(), p.name)),
             Verdict::Wrong(w) => wrong.push(w),
-            Verdict::Rejected | Verdict::Endless => {}
+            Verdict::Rejected => {}
+            // One that ends just in time moves the count with the host's load.
+            Verdict::Endless => eprintln!("{}: ended under no coins in {RUN_LIMIT:?}", p.name),
         }
     }
     (compiled, refused, wrong)
@@ -528,9 +686,19 @@ fn the_compiler_compiles_or_refuses_every_program() {
     let verdicts = judge_ir(&programs, |p| {
         // It is run at the root, where `std/` is.
         match emitted(&exe, &p.name, root(), &p.name) {
-            Err(Verdict::Refused(why)) if !why.contains("outside the slice: ") => Err(
-                Verdict::Wrong(format!("{}: refused without a name: {why}", p.name)),
-            ),
+            Err(Verdict::Refused(why)) if !why.contains("outside the slice: ") => {
+                let an = Analysis::load(
+                    &p.path,
+                    &p.src,
+                    &weir::package::FsLoader,
+                    Default::default(),
+                );
+                Err(match an.accepted() {
+                    Some(_) => Verdict::Wrong(format!("{}: refused without a name: {why}", p.name)),
+                    // What its `--check` says of a program `weir check` rejects too.
+                    None => Verdict::Rejected,
+                })
+            }
             v => v,
         }
     });
@@ -561,11 +729,16 @@ fn generated_programs_run_the_same() {
             false => ("seed", generate(SplitMix::new(seed))),
             true => ("io seed", generate_io(SplitMix::new(seed))),
         };
-        let accepted = Analysis::load("p.w", &src, &weir::package::FsLoader, Default::default())
-            .accepted()
-            .is_some();
+        let accepted = Analysis::load(
+            GENERATED,
+            &src,
+            &weir::package::FsLoader,
+            Default::default(),
+        )
+        .accepted()
+        .is_some();
         let name = format!("{kind} {seed}");
-        (accepted.then(|| Program::load(name, "p.w".into(), src))).flatten()
+        (accepted.then(|| Program::load(name, GENERATED.into(), src))).flatten()
     });
     let programs: Vec<Program> = programs.into_iter().flatten().collect();
     let (compiled, refused, wrong) = sorted(&programs, judge(&programs));
@@ -594,7 +767,7 @@ fn compiles_the_first_programs() {
             if q.y == 4 { q.x +% pick<Int>(false, 1, 39) } else { 0 }\n\
         }\n";
     let programs = [("sum", "fn main() -> Int { 40 +% 2 }\n"), ("pick", pick)];
-    let load = |(name, src): (&str, &str)| Program::load(name.into(), "p.w".into(), src.into());
+    let load = |(name, src): (&str, &str)| Program::load(name.into(), GENERATED.into(), src.into());
     all_same(&programs.map(|p| load(p).expect("it has a `main`")));
 }
 
@@ -608,6 +781,28 @@ fn compiles_the_named_programs() {
         .map(|f| Program::file(f).expect("it has a `main`"))
         .collect();
     all_same(&programs);
+}
+
+/// A slot aligned to a page is one after the optimiser too: clang 23 moves the prologue that would
+/// align an `alloca` to 4,096 bytes into a `switch` arm, past which the jump table goes.
+#[test]
+fn page_aligned_slots_survive_the_optimiser() {
+    let files = common::case_files(root(), "tests/selfhost_native");
+    let programs: Vec<Program> = (files.iter())
+        .map(|f| Program::file(f).expect("it has a `main`"))
+        .filter(|p| p.core.contains("align(4096)"))
+        .collect();
+    assert!(programs.len() >= 3, "only {} programs", programs.len());
+    let bad = par_map(&programs, |p| {
+        let dir = Scratch::new("selfhost-native-page");
+        let exe = dir.join("page");
+        link(&ir_of(&backend().exe, &dir, &p.name, &p.core), &exe);
+        let said = interpreted(dir.path(), p, "").expect("it ends");
+        let got = ran(&exe, "", "", Branches::Turns);
+        let same = got.as_ref().is_some_and(|g| g.said == said);
+        (!same).then(|| format!("{}: got {got:?}, `weir run` {said:?}", p.name))
+    });
+    no_drift(&bad.into_iter().flatten().collect::<Vec<_>>());
 }
 
 /// Links `ir` into `exe` as `weir build -O` links a program.

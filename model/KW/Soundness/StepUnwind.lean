@@ -2779,7 +2779,7 @@ theorem post_tag {s : State} {X : List Cell} {P : List Nat} {A : List Act} {e : 
         refine ⟨y, hy, ?_⟩
         rcases hxy with rfl | ⟨l, a, w', t, -, rfl⟩
         · exact .inl rfl
-        · exact .inr (.inr ⟨_, rfl, trivial, fun _ h => nomatch h⟩),
+        · exact .inr (.inr ⟨_, rfl, ⟨trivial, by simp [holdsBox]⟩, fun _ h => nomatch h⟩),
       fun _ ob h => ⟨ob, h, id, id⟩, rfl, fun _ _ => ⟨fun _ _ h => h, fun _ _ _ h => h⟩,
       ⟨[], rfl, fun _ h => nomatch h⟩⟩, InstsAgreeE.of_eq rfl⟩
   have hP : PresKeep p (fun _ => False) (s.store g) σ' := PresKeep.of_insts rfl
@@ -3037,10 +3037,11 @@ theorem wp_enterClause {s0 ss sx : State} {i : Nat} {inst : Inst} {h : HandlerDe
   -- the clause's parameters, as `.loc` entries (W₂'s binding)
   let PL : Ctx := cl.params.reverse.map (fun q => (q.name, Entry.loc q.ty true))
   let X : Ctx := ("self", selfE p h false) :: capsCtx h.caps ce.sigs
-  have hnbox : ∀ v ∈ vs, ∀ o, v ≠ .box o := fun v hv o => by
-    obtain ⟨j, hj⟩ := List.mem_iff_getElem?.mp hv
-    obtain ⟨tj, -, hty⟩ := hvs j v hj
-    exact vty_ne_box hty o
+  have hnbox : (∀ v ∈ vs, ∀ o, v ≠ .box o) ∧ ∀ v ∈ vs, holdsBox v = false := by
+    constructor <;> intro v hv <;> obtain ⟨j, hj⟩ := List.mem_iff_getElem?.mp hv <;>
+      obtain ⟨tj, -, hty⟩ := hvs j v hj
+    · exact vty_ne_box hty
+    · exact holdsBox_of_vty hty
   refine wp_callClause (inst := inst) hi hkind
     (fun hsh => loan_free hsc hssk htop htopR hit (hssi ▸ hi) hkind hsh) hplen hnbox ?_
   have hcc := clauseCtx_of_kindS (p := p) (h := h) (sigs := ce.sigs) hns
@@ -3512,7 +3513,7 @@ theorem not_freshAt_inert {s : State} {i : Nat} {op : String} {cs : List Nat} {e
   obtain ⟨⟨cell', h1, h2⟩, -⟩ := h b (List.mem_of_getLast? hb)
   change s.cells[b]? = some cell' at h1
   rw [hc] at h1; cases h1
-  exact h2 _ hv
+  exact (h2 _ hv).1
 
 /-- The frame of a clause that does not suspend holds no continuation. -/
 theorem not_freshAt_notSusp {s : State} {i : Nat} {op : String} {cs : List Nat} {ex : Bool}

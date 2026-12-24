@@ -314,12 +314,13 @@ private theorem needsDropT_false {p : Program} {ty : String} (h1 : needsDrop p t
     rw [e1, e2, h1, h2] at hx
     exact absurd hx (by decide)
 
-theorem wp_dropped (p : Program) (name : String) (v : Value) {Q : Unit → State → Prop} {g : Ghost}
-    (hp : s.prog = p) (hv : DropOK p (s.store g) v) (h : Q () s) : WP (dropped name v) s Q := by
+theorem wp_droppedOwn (p : Program) (name : String) (v : Value) {Q : Unit → State → Prop}
+    {g : Ghost} (hp : s.prog = p) (hv : DropOwnOK p (s.store g) v) (h : Q () s) :
+    WP (droppedOwn name v) s Q := by
   cases v with
   | obj o =>
     obtain ⟨ob, hob, hok⟩ := hv
-    unfold dropped
+    unfold droppedOwn
     rw [wp_bind, wp_get, wp_bind]
     refine wp_objAt o fun ob' hob' => ?_
     have : ob' = ob := by simp [State.store] at hob; rw [hob] at hob'; exact (Option.some.inj hob').symm
@@ -341,7 +342,7 @@ theorem wp_dropped (p : Program) (name : String) (v : Value) {Q : Unit → State
         exact h
   | fobj o _ =>
     obtain ⟨ob, hob, hok⟩ := hv
-    unfold dropped
+    unfold droppedOwn
     rw [wp_bind, wp_get, wp_bind]
     refine wp_objAt o fun ob' hob' => ?_
     have : ob' = ob := by simp [State.store] at hob; rw [hob] at hob'; exact (Option.some.inj hob').symm
@@ -368,11 +369,17 @@ theorem wp_dropped (p : Program) (name : String) (v : Value) {Q : Unit → State
   | gen _ _ _ => exact absurd hv id
   | enum ty _ _ =>
     obtain ⟨h1, h2⟩ := hv
-    unfold dropped
+    unfold droppedOwn
     rw [wp_bind, wp_get]
     simp only [hp, h1, h2, Bool.false_eq_true, ite_false]
     exact h
   | unit | int _ | bool _ | str _ | ref _ _ => exact h
+
+theorem wp_dropped (p : Program) (name : String) (v : Value) {Q : Unit → State → Prop} {g : Ghost}
+    (hp : s.prog = p) (hv : DropOK p (s.store g) v) (h : Q () s) : WP (dropped name v) s Q := by
+  unfold dropped
+  rw [droppedAt_eq (fun o ho => by subst ho; exact hv.1) hv.2]
+  exact wp_droppedOwn p name v hp hv.1 h
 
 end
 

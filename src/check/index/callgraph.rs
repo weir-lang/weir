@@ -203,9 +203,9 @@ fn builtin_destroys(b: Builtin) -> bool {
 /// (whose abort destroys its operand), a reflected literal (whose abort or exit destroys the
 /// fields it evaluated) and canonical guards
 /// dispatch by type: a unit that destroys reaches the drop glue (a canonical guard, the
-/// canonical consumer) of every struct its item names, transitively (`ConstGraph::names`), the
+/// canonical consumer) of every struct its item names, transitively (`ConstGraph::structs`), the
 /// types its values may have; drop glue, which runs for `self`, its own struct only through what
-/// that names (`names_within`). A value of a type parameter is the instantiating code's: a call of
+/// that names (`structs_within`). A value of a type parameter is the instantiating code's: a call of
 /// a generic unit that destroys one destroys there too (`destroys`).
 fn call_graph<'p>(idx: &Decls<'p>) -> CallGraph<'p> {
     let prog = idx.program();
@@ -418,8 +418,6 @@ fn call_graph<'p>(idx: &Decls<'p>) -> CallGraph<'p> {
     }
     // What a unit destroys runs the glue (or consumers) of the structs its item names.
     let names = ConstGraph::sharing(prog, idx.canon_table());
-    let structs: HashMap<ItemId, &'p StructDecl> =
-        (prog.structs.iter()).map(|s| (s.span.item, s)).collect();
     let frame_calls = to_edges(&frame_succ);
     for m in 0..units.len() {
         let all = ByType {
@@ -434,13 +432,10 @@ fn call_graph<'p>(idx: &Decls<'p>) -> CallGraph<'p> {
                 || (frame_calls[m].iter()).any(|&n| destroys_params(n, &destroys)),
             consumers: frame_by_type[m].consumers,
         };
-        let named = match units[m] {
-            Unit::Drop(_) => names.names_within(items[m]),
-            _ => names.names(items[m]),
+        let mut held: Vec<&'p StructDecl> = match units[m] {
+            Unit::Drop(_) => names.structs_within(items[m]),
+            _ => names.structs(items[m]),
         };
-        let mut held: Vec<&'p StructDecl> = (named.iter())
-            .filter_map(|i| structs.get(i).copied())
-            .collect();
         held.sort_by(|a, b| a.name.cmp(&b.name));
         let runs = |b: ByType| {
             (held.iter()).flat_map(move |s| {

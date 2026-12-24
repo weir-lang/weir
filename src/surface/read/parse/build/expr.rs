@@ -898,25 +898,48 @@ impl<'s> Builder<'s> {
 
     /// Commas inside a pattern or source belong to its own node.
     fn for_zip(&self, n: &Node) -> ExprKind {
-        let clauses = n.children.split(|c| matches!(c, Child::Token(t) if t.kind == TokenKind::Sym(Sym::Comma)))
+        let clauses = n
+            .children
+            .split(|c| matches!(c, Child::Token(t) if t.kind == TokenKind::Sym(Sym::Comma)))
             .map(|part| {
-                let pattern = part.iter().find_map(|c| match c {
-                    Child::Token(t) if t.kind == TokenKind::Ident => Some(Pattern::Binder(self.const_name(self.ident_tok(t)))),
-                    Child::Node(p) if p.kind == SyntaxKind::Pattern => Some(self.pattern(p)),
-                    _ => None,
-                }).expect("a parsed loop binding");
+                let pattern = part
+                    .iter()
+                    .find_map(|c| match c {
+                        Child::Token(t) if t.kind == TokenKind::Ident => {
+                            Some(Pattern::Binder(self.const_name(self.ident_tok(t))))
+                        }
+                        Child::Node(p) if p.kind == SyntaxKind::Pattern => Some(self.pattern(p)),
+                        _ => None,
+                    })
+                    .expect("a parsed loop binding");
                 let mut operands = part.iter().filter_map(|c| match c {
-                    Child::Node(e) if !matches!(e.kind, SyntaxKind::Pattern | SyntaxKind::Block | SyntaxKind::Skipped) => Some(Box::new(self.expr(e))),
+                    Child::Node(e)
+                        if !matches!(
+                            e.kind,
+                            SyntaxKind::Pattern | SyntaxKind::Block | SyntaxKind::Skipped
+                        ) =>
+                    {
+                        Some(Box::new(self.expr(e)))
+                    }
                     _ => None,
                 });
                 let lo = operands.next().expect("a parsed loop source");
-                let source = if part.iter().any(|c| matches!(c, Child::Token(t) if matches!(t.kind, TokenKind::Sym(Sym::DotDot | Sym::DotDotEq)))) {
-                    ZipSource::Range { lo, hi: operands.next() }
-                } else {
-                    ZipSource::Items(lo)
+                let dots = part.iter().find_map(|c| match c {
+                    Child::Token(t) if t.kind == TokenKind::Sym(Sym::DotDot) => Some(false),
+                    Child::Token(t) if t.kind == TokenKind::Sym(Sym::DotDotEq) => Some(true),
+                    _ => None,
+                });
+                let source = match dots {
+                    Some(inclusive) => ZipSource::Range {
+                        lo,
+                        hi: operands.next(),
+                        inclusive,
+                    },
+                    None => ZipSource::Items(lo),
                 };
                 ZipClause { pattern, source }
-            }).collect();
+            })
+            .collect();
         ExprKind::ForZip {
             label: self.label_in(n),
             clauses,
@@ -1153,14 +1176,16 @@ impl<'s> Builder<'s> {
         if let Some(rest) = n.child_node(SyntaxKind::PatRest) {
             return Self::rest_pattern(Some(self.first_ident(n)), rest, span);
         }
-        if let Some(dots) = n
-            .tokens()
-            .position(|t| matches!(t.kind, TokenKind::Sym(Sym::DotDot | Sym::DotDotEq)))
-            && first.kind != TokenKind::Ident
+        // A struct pattern's `..` is after its `{`.
+        if let Some(dots) = n.tokens().position(|t| {
+            matches!(
+                t.kind,
+                TokenKind::Sym(Sym::DotDot | Sym::DotDotEq | Sym::LBrace)
+            )
+        }) && n.tokens().nth(dots).map(|t| t.kind) != Some(TokenKind::Sym(Sym::LBrace))
         {
             let toks: Vec<_> = n.tokens().collect();
-            let end =
-                |ts: &[&Token]| (!ts.is_empty()).then(|| Box::new(self.literal_pattern(ts, span)));
+            let end = |ts: &[&Token]| (!ts.is_empty()).then(|| Box::new(self.range_end(ts, span)));
             return Pattern::Range {
                 lo: end(&toks[..dots]),
                 hi: end(&toks[dots + 1..]),
@@ -1230,6 +1255,30 @@ impl<'s> Builder<'s> {
             path: ids,
             args,
             span,
+        }
+    }
+
+    /// A range's end from its tokens: a literal, or the path of a `const`.
+    fn range_end(&self, toks: &[&Token], span: Span) -> Pattern {
+        let path: Vec<Ident> = (toks.iter())
+            .filter(|t| t.kind == TokenKind::Ident)
+            .map(|t| self.ident_tok(t))
+            .collect();
+        // A name alone may be a `const` of the block around it.
+        let path = match <[Ident; 1]>::try_from(path) {
+            Ok([one]) => vec![self.const_name(one)],
+            Err(path) => path,
+        };
+        let (Some(first), Some(last)) = (path.first(), path.last()) else {
+            return self.literal_pattern(toks, span);
+        };
+        Pattern::Variant {
+            span: Span {
+                hi: last.span.hi,
+                ..first.span
+            },
+            path,
+            args: None,
         }
     }
 

@@ -98,7 +98,7 @@ fn sig(s: &Sig) -> Json {
 
 /// A declaration on one line, cut before a body of members (`pub struct Buf<T>`), without a
 /// trailing `;` and with a parameter list broken over lines joined back.
-fn head(decl: &str) -> String {
+pub(super) fn head(decl: &str) -> String {
     let mut words = Vec::new();
     for line in decl.lines() {
         let line = line.trim();
@@ -115,7 +115,7 @@ fn head(decl: &str) -> String {
 
 /// Doc text with its links' brackets and its `**` removed: `[text](href)` is `text`, ``[`p`]``
 /// is `` `p` ``, `[p]` is `p`; code spans are kept whole.
-fn plain(s: &str) -> String {
+pub(super) fn plain(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(at) = rest.find(['[', '`', '*']) {

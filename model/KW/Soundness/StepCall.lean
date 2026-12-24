@@ -761,10 +761,11 @@ theorem wp_thenDo {s s0 : State} {t : Then} {ts : List Ty} {R : Ty} {vs : List V
     obtain ⟨Γu, hleU, hkill, hab, hR⟩ := hthen
     obtain ⟨hmem, rfl, rfl, hids, -, hcaps⟩ := hth
     have hplen : fd.params.length = vs.length := by simpa using hlen.symm
-    have hnbox : ∀ v ∈ vs, ∀ o, v ≠ .box o := fun v hv o => by
-      obtain ⟨j, hj⟩ := List.mem_iff_getElem?.mp hv
-      obtain ⟨tj, -, hty⟩ := hvs j v hj
-      exact vty_ne_box hty o
+    have hnbox : (∀ v ∈ vs, ∀ o, v ≠ .box o) ∧ ∀ v ∈ vs, holdsBox v = false := by
+      constructor <;> intro v hv <;> obtain ⟨j, hj⟩ := List.mem_iff_getElem?.mp hv <;>
+        obtain ⟨tj, -, hty⟩ := hvs j v hj
+      · exact vty_ne_box hty
+      · exact holdsBox_of_vty hty
     refine wp_thenDo_fn fd ids vs env hids.symm hplen hnbox ?_
     intro cenv r
     obtain ⟨hsl, hcl, o, ho, hoty, hofree, harr, hfos⟩ := fnOk_spec (hck.1 fd hmem)

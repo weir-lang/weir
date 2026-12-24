@@ -1388,7 +1388,7 @@ impl<'a> Fmt<'a> {
     ) -> (Doc<'a>, Doc<'a>) {
         // Nothing follows a literal's `..base`, a comma included.
         let base = matches!(els, [El::Node(n)] if n.kind == K::StructBase);
-        let added = comma.is_none() && last && trailing && !base;
+        let added = comma.is_none() && trailing && !base;
         let moved = if added {
             self.take_trailing(els, parent)
         } else {
@@ -1545,13 +1545,17 @@ fn overflows(e: El<'_>) -> bool {
     }
 }
 
-/// `els` split at its commas: each item with the comma after it, if any.
+/// `els` split at its commas: each item with the comma after it, if any. An arm ends the one
+/// before it, whose block needs none.
 fn split_commas<'a>(els: &[El<'a>]) -> Vec<(Vec<El<'a>>, Option<&'a Token>)> {
     let mut items = Vec::new();
     let mut cur = Vec::new();
     for &e in els {
         match e {
             El::Tok(t) if is_sym(t, Sym::Comma) => items.push((std::mem::take(&mut cur), Some(t))),
+            El::Node(n) if n.kind == K::Arm && !cur.is_empty() => {
+                items.push((std::mem::replace(&mut cur, vec![e]), None));
+            }
             _ => cur.push(e),
         }
     }

@@ -1,0 +1,131 @@
+// What a function's body writes through its `&mut` parameters, read off its assignments (docs/core.md
+// R-Footprint clause 2). A write it makes otherwise, through a call or another borrow, is not here:
+// each one here is one its summary has.
+use std::buf::{Buf};
+use ast::{Block, Expr, Mutability};
+use check::cx::{Cx};
+use check::decl::{Param};
+use check::expr::{bare};
+use check::parts::{Part, Visit, walk};
+use check::types::{Ty};
+use elab::name::{Name};
+use table::{Span, put, rows};
+
+// `*p`, or a field of it, is assigned.
+pub struct Write: forget copy {
+    pub param: u32,
+    pub field: Option<Name>,
+    // Whether all of that place is written: through another borrow, some of it may be.
+    pub whole: Bool,
+}
+
+// Keeps the names assigned below, and those bound again, which may not be the parameter's.
+handler Assigned(
+    mut cx: &mut Cx,
+    out: &mut Buf<(Name, Option<Name>)>,
+    bound: &mut Buf<Name>,
+    // The names bound to a borrow of what another reaches.
+    alias: &mut Buf<(Name, Name)>,
+) for Visit with Alloc, Panic {
+    fallible fn part(p, _line, _depth) {
+        match p {
+            Part::Let(l) => {
+                let x = self.cx.names.of(l.name.as_bytes());
+                self.bound.push(x);
+                let of = match bare(&l.init) {
+                    Expr::Borrow(Mutability::Mut, p) => through(p),
+                    e => if e is Expr::Var(_) { Some(e) } else { None },
+                };
+                if let Some(Expr::Var(p)) = of {
+                    let p = self.cx.names.of(p.as_bytes());
+                    self.alias.push((x, p))
+                }
+            },
+            Part::Expr(Expr::Assign(p, _)) => match bare(p) {
+                Expr::Deref(b, _) => if let Expr::Var(x) = bare(b) {
+                    let x = self.cx.names.of(x.as_bytes());
+                    self.out.push((x, None))
+                },
+                Expr::Field(b, f) => {
+                    let b = match bare(b) {
+                        Expr::Deref(b, _) => bare(b),
+                        b => b,
+                    };
+                    if let Expr::Var(x) = b {
+                        let x = self.cx.names.of(x.as_bytes());
+                        let f = self.cx.names.of(f.as_bytes());
+                        self.out.push((x, Some(f)))
+                    }
+                },
+                Expr::Var(x) => {
+                    let x = self.cx.names.of(x.as_bytes());
+                    self.bound.push(x)
+                },
+                _ => (),
+            },
+            Part::Expr(Expr::For(f)) => {
+                let x = self.cx.names.of(f.var.as_bytes());
+                self.bound.push(x)
+            },
+            Part::Expr(Expr::Par(f)) => {
+                let x = self.cx.names.of(f.var.as_bytes());
+                self.bound.push(x)
+            },
+            Part::Expr(Expr::Closure(c)) => {
+                for q in &c.params {
+                    let x = self.cx.names.of(q.name.as_bytes());
+                    self.bound.push(x)
+                }
+            },
+            Part::Expr(Expr::Match(_, _, arms)) => {
+                for a in arms {
+                    for q in &a.pats {
+                        for b in &q.binders {
+                            let x = self.cx.names.of(b.as_bytes());
+                            self.bound.push(x)
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+// The local that `p` is a place behind.
+fn through(p: &Expr) -> Option<&Expr> {
+    match bare(p) {
+        Expr::Field(b, _) => if let Some(e) = through(b) { Some(e) } else { Some(bare(b)) },
+        Expr::Deref(b, _) => if let Some(e) = through(b) { Some(e) } else { Some(bare(b)) },
+        _ => None,
+    }
+}
+
+// The writes `b` makes for certain through the parameters `ps`.
+pub fn footprint(cx: &mut Cx, ps: Span<Param>, b: &Block) -> Span<Write> with Alloc, Panic {
+    let borrowed: Buf<(Name, u32)> = Buf::new();
+    for p in rows(&cx.prog.params, ps), i in 0u32.. {
+        if cx.ty(p.ty) is Ty::Borrow(Mutability::Mut, _) { borrowed.push((p.name, i)) }
+    };
+    if borrowed.is_empty() { return Span::none() };
+    let (met, bound): (Buf<(Name, Option<Name>)>, Buf<Name>) = (Buf::new(), Buf::new());
+    let alias: Buf<(Name, Name)> = Buf::new();
+    {
+        with Assigned(cx, &mut met, &mut bound, &mut alias);
+        walk(Part::Block(b), 0, 0)
+    };
+    let out: Buf<Write> = Buf::new();
+    for &(x, field) in &met {
+        // Through another borrow of it, a write is of everything.
+        for &(y, of) in &alias {
+            if y != x || bound.contains(&of) { continue };
+            if bound.iter().filter(|&&z| z == x).count() != 1 { continue };
+            for &(p, param) in &borrowed {
+                if p == of { out.push(Write { param, field: None, whole: false }) }
+            }
+        };
+        if bound.contains(&x) { continue };
+        for &(p, param) in &borrowed { if p == x { out.push(Write { param, field, whole: true }) } }
+    };
+    put(&mut cx.prog.writes, &out)
+}

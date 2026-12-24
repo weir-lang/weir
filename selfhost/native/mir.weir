@@ -4,14 +4,16 @@
 // source lowers in the order it is written, so nothing is ever inserted. A value is a register
 // (written once), a constant or an address. What is not here, on purpose: Weir types (an access
 // names a `Rep`), fields and enums (an address and a byte offset), places, handlers, capabilities
-// and drop glue (calls), source positions. What a later pass needs is: every branch is explicit
-// and every call that may unwind says so, so a pass that splits functions at their calls can be
-// added between lowering and `emit`, which reads these tables and nothing else.
+// and drop glue (calls), source positions. Every branch is explicit and every call that may unwind
+// says so. The forms that suspend (`Open` to `Frame`) are lowering's, which knows which code a
+// `with` runs as a continuation and where an op suspends; `native::step` splits the functions they
+// reach and writes them away, so `check` and `emit` read none.
 use std::buf::{Buf};
 use std::map::{HashMap};
 use std::cmp::{DeriveEq, DeriveOrdinal, Eq, Ordinal};
 use ast::{InlineHint};
 use std::string::{Display, Fmt, put_str};
+use native::cpu::{Features, NONE};
 
 // How a value is held in a register; `Memory` is not: it is handled by address and copied.
 pub enum Rep: forget copy {
@@ -30,6 +32,8 @@ pub enum Rep: forget copy {
     // One truth for each of `n` lanes `bits` wide; in memory each lane is all ones or zero.
     Truths(u32, u32),
     Memory,
+    // `n` lanes of floats `bits` wide.
+    Reals(u32, u32),
 }
 
 impl Eq for Rep = DeriveEq;
@@ -42,6 +46,12 @@ pub struct Label(pub u32): forget copy;
 
 // A function: the number of the instance it was lowered for.
 pub struct FunId(pub u32): forget copy;
+
+// The `with` a continuation ends at, by its handler instance: a handler that drives its body has
+// one instance for each installation. `BRANCH` is where a `par` runs its branches.
+pub struct Delim(pub u32): forget copy;
+
+pub const BRANCH: Delim = Delim(4294967295);
 
 // Bytes in the binary: a `Str`'s, with its length before them and a NUL after.
 pub struct Text(pub u32): forget copy;
@@ -72,6 +82,7 @@ impl Eq for Reg = DeriveEq;
 impl Eq for Slot = DeriveEq;
 impl Eq for Label = DeriveEq;
 impl Eq for FunId = DeriveEq;
+impl Eq for Delim = DeriveEq;
 impl Eq for Text = DeriveEq;
 impl Eq for Global = DeriveEq;
 impl Eq for Rt = DeriveEq;
@@ -120,6 +131,15 @@ pub enum Bin: forget copy {
     // The bytes of the second operand, always 16 of them, picked by the low 4 bits of each lane
     // of the first.
     Lookup16,
+    // The same where the second operand has as many lanes as the first: each 16 of the first pick
+    // among the 16 in their place.
+    LookupWide,
+    // The low half of the product without carries.
+    CarrylessMul,
+    // Each two neighbour lanes' products added, in lanes twice as wide: signed 16-bit ones, the sum
+    // wrapping, and unsigned bytes by signed ones, the sum saturating.
+    Madd,
+    MaddSat,
 }
 
 pub enum Un: forget copy {
@@ -151,6 +171,13 @@ pub enum Un: forget copy {
     ReduceMinU,
     ReduceMaxS,
     ReduceMaxU,
+    // The lanes from the last to the first.
+    Reverse,
+    // Lanes of floats combined into one: lane `k` with lane `k + n / 2`, then so on in the half
+    // that leaves.
+    ReduceFAdd,
+    ReduceFMin,
+    ReduceFMax,
 }
 
 // Of two scalars, an `I1`; of two vectors, `Truths`.
@@ -183,6 +210,8 @@ pub enum Cast: forget copy {
     // The same bits.
     Same,
     PtrToInt,
+    // An address, which memory of anyone's may be at: an offset from `Val::Null` is at no object.
+    IntToPtr,
 }
 
 pub enum Trap: forget copy {
@@ -244,6 +273,11 @@ pub enum Rt: forget copy {
     IsTerminal,
     Coin,
     Choice,
+    FrameAlloc,
+    FrameFree,
+    FrameChunk,
+    FrameChunkOver,
+    FrameChunkFree,
     LockAcquire,
     LockRelease,
     Unwind,
@@ -257,6 +291,70 @@ pub enum Rt: forget copy {
     OutStr,
     OutTag,
     OutArray,
+    Deadlock,
+    SlotsInit,
+    SlotNew,
+    SlotPark,
+    SlotParkGroup,
+    SlotMark,
+    SlotPushReady,
+    SlotNext,
+    SlotTake,
+    SlotTakeParked,
+    SlotTakeJoinedParked,
+    SlotWake,
+    SlotParked,
+    SlotJoinedParked,
+    SlotDrop,
+    SlotDone,
+    SlotLabel,
+    SlotLabelAt,
+    SlotReap,
+    SlotReapAt,
+    SlotFailAt,
+    SlotShortAt,
+    SlotBytesAt,
+    SlotEnabled,
+    SlotInflight,
+    SlotCancel,
+    SlotCancelAll,
+    SlotKill,
+    SlotKilled,
+    SlotGroup,
+    SlotGroupJoin,
+    SlotGroupClose,
+    SlotGroupCancel,
+    SlotGroupCancelled,
+    SlotSubmit,
+    SlotDrive,
+    SlotCancelled,
+    SlotCompletion,
+    SlotCompletionBool,
+    SysRunIn,
+    Comm,
+    DiskUnsynced,
+    DiskSettle,
+    DiskLose,
+    GroupEnter,
+    GroupLeave,
+    Par,
+    ParEscape,
+    MapBytes,
+    // No function but a word: what the CPU has, a bit each (`cpu::Feature`).
+    Cpu,
+    // C's `aligned_alloc` and `free`, which no count of the run's sees.
+    Malloc,
+    MallocFree,
+    PoolInit,
+    PoolBacking,
+    PoolAlloc,
+    PoolBox,
+    PoolFree,
+    PoolNodeFree,
+    PoolRegister,
+    PoolTake,
+    PoolNext,
+    PoolRelease,
 }
 
 impl Ordinal for Rt = DeriveOrdinal;
@@ -279,6 +377,10 @@ pub fn param(letter: u8) -> (Rep, Str) with Panic {
         b'i' => (I32, ""),
         b'u' => (I8, " zeroext"),
         b's' => (I8, " signext"),
+        b'w' => (I16, " zeroext"),
+        b'h' => (I16, " signext"),
+        b'f' => (F32, ""),
+        b'd' => (F64, ""),
         _ => Panic.panic("a parameter's letter"),
     }
 }
@@ -320,6 +422,15 @@ impl Rt {
             IsTerminal => Sig { name: "is_terminal", ret: Some(I8), params: b"s" },
             Coin => Sig { name: "coin", ret: Some(I8), params: b"" },
             Choice => Sig { name: "choice", ret: Some(I64), params: b"l" },
+            FrameAlloc => Sig { name: "frame_alloc", ret: Some(Rep::Ptr), params: b"ll" },
+            FrameFree => Sig { name: "frame_free", ret: None, params: b"pl" },
+            FrameChunk => Sig { name: "frame_chunk", ret: Some(Rep::Ptr), params: b"ppll" },
+            FrameChunkOver => Sig {
+                name: "frame_chunk_over",
+                ret: Some(Rep::Ptr),
+                params: b"ppllll",
+            },
+            FrameChunkFree => Sig { name: "frame_chunk_free", ret: None, params: b"pppll" },
             LockAcquire => Sig { name: "lock_acquire", ret: None, params: b"p" },
             LockRelease => Sig { name: "lock_release", ret: None, params: b"p" },
             Unwind => Sig { name: "unwind", ret: None, params: b"p" },
@@ -333,17 +444,107 @@ impl Rt {
             OutStr => Sig { name: "out_str", ret: None, params: b"p" },
             OutTag => Sig { name: "out_tag", ret: None, params: b"p" },
             OutArray => Sig { name: "out_array", ret: None, params: b"pplup" },
+            Deadlock => Sig { name: "deadlock", ret: None, params: b"" },
+            SlotsInit => Sig { name: "slots_init", ret: None, params: b"p" },
+            SlotNew => Sig { name: "slot_new", ret: None, params: b"pp" },
+            SlotPark => Sig { name: "slot_park", ret: None, params: b"ppp" },
+            SlotParkGroup => Sig { name: "slot_park_group", ret: None, params: b"ppppl" },
+            SlotMark => Sig { name: "slot_mark", ret: None, params: b"ppppl" },
+            SlotPushReady => Sig { name: "slot_push_ready", ret: None, params: b"pp" },
+            SlotNext => Sig { name: "slot_next", ret: Some(I64), params: b"p" },
+            SlotTake => Sig { name: "slot_take", ret: Some(Rep::Ptr), params: b"p" },
+            SlotTakeParked => Sig { name: "slot_take_parked", ret: Some(Rep::Ptr), params: b"p" },
+            SlotTakeJoinedParked => Sig {
+                name: "slot_take_joined_parked",
+                ret: Some(Rep::Ptr),
+                params: b"p",
+            },
+            SlotWake => Sig { name: "slot_wake", ret: Some(I8), params: b"pp" },
+            SlotParked => Sig { name: "slot_parked", ret: Some(I8), params: b"p" },
+            SlotJoinedParked => Sig { name: "slot_joined_parked", ret: Some(I8), params: b"p" },
+            SlotDrop => Sig { name: "slot_drop", ret: None, params: b"p" },
+            SlotDone => Sig { name: "slot_done", ret: None, params: b"p" },
+            SlotLabel => Sig { name: "slot_label", ret: Some(I64), params: b"pl" },
+            SlotLabelAt => Sig { name: "slot_label_at", ret: Some(I64), params: b"plu" },
+            SlotReap => Sig { name: "slot_reap", ret: Some(I64), params: b"p" },
+            SlotReapAt => Sig { name: "slot_reap_at", ret: Some(I64), params: b"pl" },
+            SlotFailAt => Sig { name: "slot_fail_at", ret: Some(I64), params: b"pll" },
+            SlotShortAt => Sig { name: "slot_short_at", ret: Some(I64), params: b"pll" },
+            SlotBytesAt => Sig { name: "slot_bytes_at", ret: Some(I64), params: b"pl" },
+            SlotEnabled => Sig { name: "slot_enabled", ret: Some(I64), params: b"p" },
+            SlotInflight => Sig { name: "slot_inflight", ret: Some(I64), params: b"p" },
+            SlotCancel => Sig { name: "slot_cancel", ret: None, params: b"pp" },
+            SlotCancelAll => Sig { name: "slot_cancel_all", ret: None, params: b"p" },
+            SlotKill => Sig { name: "slot_kill", ret: None, params: b"pl" },
+            SlotKilled => Sig { name: "slot_killed", ret: Some(I8), params: b"p" },
+            SlotGroup => Sig { name: "slot_group", ret: None, params: b"pp" },
+            SlotGroupJoin => Sig { name: "slot_group_join", ret: None, params: b"ppppl" },
+            SlotGroupClose => Sig { name: "slot_group_close", ret: None, params: b"pp" },
+            SlotGroupCancel => Sig { name: "slot_group_cancel", ret: None, params: b"pp" },
+            SlotGroupCancelled => Sig {
+                name: "slot_group_cancelled",
+                ret: Some(I8),
+                params: b"ppl",
+            },
+            SlotSubmit => Sig { name: "slot_submit", ret: None, params: b"ppplpplplllll" },
+            SlotDrive => Sig { name: "slot_drive", ret: None, params: b"pu" },
+            SlotCancelled => Sig { name: "slot_cancelled", ret: Some(I8), params: b"" },
+            SlotCompletion => Sig { name: "slot_completion", ret: None, params: b"p" },
+            SlotCompletionBool => Sig { name: "slot_completion_bool", ret: Some(I8), params: b"" },
+            SysRunIn => Sig { name: "sys_run_in", ret: Some(I8), params: b"plpplplllp" },
+            Comm => Sig { name: "comm", ret: Some(Rep::Ptr), params: b"pll" },
+            DiskUnsynced => Sig { name: "disk_unsynced", ret: Some(I64), params: b"l" },
+            DiskSettle => Sig { name: "disk_settle", ret: Some(I64), params: b"ll" },
+            DiskLose => Sig { name: "disk_lose", ret: Some(I64), params: b"pl" },
+            Rt::Cpu => Sig { name: "cpu", ret: None, params: b"" },
+            GroupEnter => Sig { name: "group_enter", ret: Some(I64), params: b"pp" },
+            GroupLeave => Sig { name: "group_leave", ret: None, params: b"pl" },
+            Rt::Par => Sig { name: "par", ret: Some(Rep::Ptr), params: b"lppllu" },
+            ParEscape => Sig { name: "par_escape", ret: None, params: b"" },
+            MapBytes => Sig { name: "map_bytes", ret: Some(Rep::Ptr), params: b"pp" },
+            Malloc => Sig { name: "aligned_alloc", ret: Some(Rep::Ptr), params: b"ll" },
+            MallocFree => Sig { name: "free", ret: None, params: b"p" },
+            PoolInit => Sig { name: "pool_init", ret: None, params: b"ppp" },
+            PoolBacking => Sig { name: "pool_backing", ret: Some(Rep::Ptr), params: b"ppll" },
+            PoolAlloc => Sig { name: "pool_alloc", ret: Some(I64), params: b"nll" },
+            PoolBox => Sig { name: "pool_box", ret: Some(Rep::Ptr), params: b"nll" },
+            PoolFree => Sig { name: "pool_free", ret: Some(Rep::Ptr), params: b"nl" },
+            PoolNodeFree => Sig { name: "pool_node_free", ret: None, params: b"npll" },
+            PoolRegister => Sig { name: "pool_register", ret: None, params: b"nll" },
+            PoolTake => Sig { name: "pool_take", ret: Some(I64), params: b"n" },
+            PoolNext => Sig { name: "pool_next", ret: Some(Rep::Ptr), params: b"nnn" },
+            PoolRelease => Sig { name: "pool_release", ret: None, params: b"n" },
+        }
+    }
+
+    // What its symbol begins with, before its `Sig::name`.
+    pub fn prefix(self) -> Str {
+        match self {
+            Malloc | MallocFree => "",
+            _ => "weir_rt_",
         }
     }
 
     // What its declaration says besides: it does not return, or is rare.
     pub fn attributes(self) -> Str {
         match self {
-            Fatal | FatalBounds | FatalDetail | Halt | Unwind | Rt::Exit => " noreturn",
+            Fatal | FatalBounds | FatalDetail | Halt | Unwind | Rt::Exit | Deadlock | ParEscape => {
+                " noreturn"
+            },
             HeapRealloc => " cold",
             _ => "",
         }
     }
+}
+
+// A C function an `extern` links, by its row in `Mir::imports`.
+pub struct Import(pub u32): forget copy;
+
+// Its symbol, its parameters by `param`'s letters, and what it answers.
+pub struct Imported: forget copy {
+    pub symbol: Text,
+    pub params: Text,
+    pub ret: Option<Rep>,
 }
 
 pub struct Case: forget copy {
@@ -355,6 +556,13 @@ pub struct Case: forget copy {
 pub struct Run: forget copy {
     pub at: usize,
     pub len: usize,
+}
+
+impl Run {
+    // Its rows of `t`.
+    pub fn of<T>(self, t: &[T]) -> &[T] with Panic {
+        &t[self.at..self.at + self.len]
+    }
 }
 
 pub enum Inst: forget copy {
@@ -413,6 +621,34 @@ pub enum Inst: forget copy {
     // the result where it is no `Memory` or `Unit`, the unwind's target or null, callee, arguments
     Call(Option<Reg>, Reg, FunId, Run),
     Runtime(Option<Reg>, Rt, Run),
+    // A step of a continuation whose function only its header says: the word, the function, the
+    // continuation, how it goes on (`RESUME`, `CANCEL`).
+    CallAt(Reg, Val, Val, Val),
+    // The code up to its `Close` is not run here but by each `Step` of the continuation whose
+    // header is this slot, until it `Return`s its word or jumps out: it reads and writes the
+    // slots of the function it stands in. It suspends to the second, or past it.
+    Open(Slot, Delim),
+    Close,
+    // the word: null where the continuation came to its end, the address of a `with`'s frame it
+    // unwinds to, or that of an ask, plus one; the continuation; how it goes on; what it ends at,
+    // and that `with`'s frame: an ask of another suspends the function this is in.
+    Step(Reg, Val, Val, Delim, Val),
+    // Suspends to a `with` with the ask at this address, whose first word is that `with`'s frame.
+    Suspend(Val, Delim, Label),
+    // Whether the code goes on, or starts, to be cancelled: an `I1`.
+    Cancelled(Reg),
+    // Goes where the code that ran as the continuation of this slot jumped out of it.
+    Left(Slot),
+    // What suspends from here to the matching end cannot be cancelled.
+    Shield(Bool),
+    // Puts in the frame at an address a call of a function with these arguments, its first
+    // `Open` a continuation whose header is the frame's start; a step of one that has none.
+    Seat(Val, FunId, Run),
+    StepFun(Reg, FunId, Val, Val),
+    // the size and alignment of a function's frame
+    Frame(Reg, Reg, FunId),
+    // The next call's frame is a chunk of this backing, a function and what it is handed.
+    Chunk(Val, Val),
     Jump(Label),
     // `then`, `otherwise`
     Branch(Val, Label, Label),
@@ -422,6 +658,29 @@ pub enum Inst: forget copy {
     // the unwind word, the value
     Return(Val, Option<Val>),
     Unreachable,
+    // Hands on the ask at this address, which a `Step` up to this `with` answered though it is of
+    // one past it: a `Step` whose `with`'s frame is given as null, for the code after to do so.
+    Past(Val, Delim, Label),
+    // a C function's result, the function, its arguments
+    Foreign(Option<Reg>, Import, Run),
+}
+
+// How far the function being built was: what a trial wrote past it is taken back. It is `linear`
+// until `undo` does, so no trial's code stays.
+#[on_abort = kept]
+pub struct Trial: linear {
+    code: usize,
+    args: usize,
+    cases: usize,
+    slots: usize,
+    regs: u32,
+    labels: u32,
+    live: Bool,
+    suspends: Bool,
+}
+
+fn kept(t: Trial) {
+    discard t
 }
 
 pub struct Storage: forget copy {
@@ -450,7 +709,46 @@ pub struct Fun: forget copy {
     pub code: Run,
     pub slots: Run,
     pub inline: Option<InlineHint>,
+    // Whether its frame is always part of its caller's: what it calls takes its own.
+    pub inner: Bool,
+    // Whether its one piece is a task, whose frame starts with its header.
+    pub task: Bool,
+    // The CPU features it is compiled with past the baseline: it runs where they were found alone.
+    pub features: Features,
 }
+
+// Where a continuation's header, the start of a task's frame, holds what: where it goes on (an
+// `I32`), rt.c's slot number (an `I32`) and link, its step function, the ask it waits on, where it
+// left its `with` to, of a task alone what its frame came from, that one's environment, its size
+// (0 for a `with`'s body) and its group, and where it leaves its value.
+pub const STATE: u64 = 0;
+pub const SLOT: u64 = 4;
+pub const LINK: u64 = 8;
+pub const STEP: u64 = 16;
+pub const ASK: u64 = 24;
+pub const EXIT: u64 = 32;
+pub const BACKING: u64 = 40;
+pub const BACKED: u64 = 48;
+pub const SIZE: u64 = 56;
+pub const GROUP: u64 = 64;
+pub const VALUE: u64 = 72;
+pub const HEADER: u64 = 80;
+
+// An ask: the `with`'s frame, the op's place among its effect's, whether a `shield` is around it,
+// how a device op submitted for it completes (`native::slots`); then the value it is resumed with,
+// at the first multiple of its alignment, and the arguments.
+pub const ASKED: u64 = 8;
+pub const SHIELDED: u64 = 16;
+pub const COMPLETES: u64 = 17;
+pub const ANSWER: u64 = 24;
+
+// The frame an allocator is asked for (core.md R-FrameAlloc): a larger one is a request of its own.
+pub const CHUNK: u64 = 2048;
+pub const CHUNK_ALIGN: u64 = 16;
+
+// How a continuation goes on.
+pub const RESUME: u64 = 0;
+pub const CANCEL: u64 = 1;
 
 pub struct Mir {
     pub funs: Buf<Fun>,
@@ -463,6 +761,11 @@ pub struct Mir {
     // The globals' scalars, by offset within each.
     pub held: Buf<Held>,
     pub texts: Buf<Buf<u8>>,
+    pub imports: Buf<Imported>,
+    // Whether any function is compiled with CPU features of its own.
+    pub featured: Bool,
+    // Whether any code names a continuation or shields one: `native::step` has work.
+    pub suspends: Bool,
     text_at: HashMap<Buf<u8>, u32>,
     // The function being built: its number, how many registers and labels it has, and whether the
     // code written now can be reached.
@@ -492,7 +795,22 @@ pub effect Code {
     // A call and a runtime call, each with the register its result goes in, if it has one.
     fn call(f: FunId, args: &[Val], unwind: Reg, value: Option<Reg>);
     fn runtime(f: Rt, args: &[Val], value: Option<Reg>);
+    // The C function `symbol`, its parameters by `param`'s letters, and a call of it.
+    fn import(symbol: &[u8], params: &[u8], ret: Option<Rep>) -> Import;
+    fn imported(f: Import, args: &[Val], value: Option<Reg>);
+    fn seat(frame: Val, f: FunId, args: &[Val]);
+    // `Open`, its `Close`, and `Shield`, which stand where they are written whether that is
+    // reached or not.
+    fn open(k: Slot, to: Delim);
+    fn close();
+    fn shielding(on: Bool);
+    // Has the next call's frame be a chunk of this backing.
+    fn chunk(backing: Val, given: Val);
     fn switch(r: Rep, on: Val, cases: &[Case], otherwise: Label);
+    // Code written to learn what lowering says of it alone, from `trial` to `undo`: globals, texts
+    // and imports it made stay, since lowering keeps their numbers.
+    fn trial() -> Trial;
+    fn undo(t: Trial);
 }
 
 // Whether an instruction ends its block.
@@ -502,6 +820,9 @@ pub fn ends(i: Inst) -> Bool {
         | Inst::Switch(_, _, _, _)
         | Inst::Return(_, _)
         | Inst::Unwinds(_, _, _)
+        | Inst::Suspend(_, _, _)
+        | Inst::Past(_, _, _)
+        | Inst::Left(_)
         | Inst::Unreachable
 }
 
@@ -517,6 +838,9 @@ impl Mir {
             globals: Buf::new(),
             held: Buf::new(),
             texts: Buf::new(),
+            imports: Buf::new(),
+            featured: false,
+            suspends: false,
             text_at: HashMap::new(),
             at: 0,
             regs: 0,
@@ -542,7 +866,8 @@ impl Mir {
         let code = Run { at: self.code.len(), len: 0 };
         let slots = Run { at: self.slots.len(), len: 0 };
         self.at = self.funs.len();
-        self.funs.push(Fun { label, params: run, ret, code, slots, inline: None });
+        let (inline, inner, task, features) = (None, false, false, NONE);
+        self.funs.push(Fun { label, params: run, ret, code, slots, inline, inner, task, features });
         self.regs = 0;
         self.labels = 0;
         self.live = true
@@ -551,6 +876,12 @@ impl Mir {
     // Asks for the calls of the function last started to be inlined as `how`.
     pub fn mark(&mut self, how: Option<InlineHint>) with Panic {
         self.funs[self.at].inline = how
+    }
+
+    // Has the function last started compiled with `f`.
+    pub fn compiled_with(&mut self, f: Features) with Panic {
+        self.funs[self.at].features = f;
+        self.featured |= f != NONE
     }
 
     // The next function's number, its code to be written by `again`.
@@ -563,7 +894,35 @@ impl Mir {
         FunId(u32::try_from(self.at).expect("a table's rows fit 32 bits"))
     }
 
-    // Starts the code of function `f` afresh, any it had forgotten.
+    // Has the frame of the function last started be part of its caller's.
+    pub fn within(&mut self) with Panic {
+        self.funs[self.at].inner = true
+    }
+
+    // Has the function last started run only as the task its one piece is.
+    pub fn as_task(&mut self) with Panic {
+        self.funs[self.at].task = true
+    }
+
+    // Starts the code of function `f` afresh as one that takes `params` and answers a word alone,
+    // its registers and labels numbered past the first `regs` and `labels`.
+    pub fn split(&mut self, f: FunId, params: &[Rep], regs: u32, labels: u32) with Alloc, Panic {
+        self.again(f);
+        self.funs[self.at].params = Run { at: self.reps.len(), len: params.len() };
+        self.reps.extend_from_slice(params);
+        self.funs[self.at].ret = None;
+        self.regs = regs;
+        self.labels = labels
+    }
+
+    // `split` for one that keeps its parameters and its result.
+    pub fn resplit(&mut self, f: FunId, regs: u32, labels: u32) with Panic {
+        self.again(f);
+        self.regs = regs;
+        self.labels = labels
+    }
+
+    // Starts the code of function `f` afresh.
     pub fn again(&mut self, f: FunId) with Panic {
         self.at = usize::from(f.0);
         self.funs[self.at].code = Run { at: self.code.len(), len: 0 };
@@ -640,6 +999,48 @@ pub handler Build(mut m: &mut Mir) for Code with Alloc, Panic {
             self.m.code.push(Inst::Runtime(value, f, run))
         }
     }
+    fn import(symbol, params, ret) {
+        let symbol = self.m.text(symbol);
+        // No two `extern`s link one symbol.
+        for c in &self.m.imports, n in 0u32.. { if c.symbol == symbol { return Import(n) } };
+        let n = u32::try_from(self.m.imports.len()).expect("a table's rows fit 32 bits");
+        let params = self.m.text(params);
+        self.m.imports.push(Imported { symbol, params, ret });
+        Import(n)
+    }
+    fn imported(f, args, value) {
+        if self.m.live {
+            let run = Run { at: self.m.args.len(), len: args.len() };
+            self.m.args.extend_from_slice(args);
+            self.m.code.push(Inst::Foreign(value, f, run))
+        }
+    }
+    fn open(k, to) {
+        self.m.suspends = true;
+        self.m.code.push(Inst::Open(k, to))
+    }
+    fn close() {
+        self.m.code.push(Inst::Close);
+        self.m.live = true
+    }
+    fn chunk(backing, given) {
+        if self.m.live {
+            self.m.suspends = true;
+            self.m.code.push(Inst::Chunk(backing, given))
+        }
+    }
+    fn shielding(on) {
+        self.m.suspends = true;
+        self.m.code.push(Inst::Shield(on))
+    }
+    fn seat(frame, f, args) {
+        if self.m.live {
+            let run = Run { at: self.m.args.len(), len: args.len() };
+            self.m.args.extend_from_slice(args);
+            self.m.suspends = true;
+            self.m.code.push(Inst::Seat(frame, f, run))
+        }
+    }
     fn switch(r, on, cases, otherwise) {
         if self.m.live {
             let run = Run { at: self.m.cases.len(), len: cases.len() };
@@ -648,6 +1049,29 @@ pub handler Build(mut m: &mut Mir) for Code with Alloc, Panic {
             self.m.live = false
         }
     }
+    fn trial() {
+        Trial {
+            code: self.m.code.len(),
+            args: self.m.args.len(),
+            cases: self.m.cases.len(),
+            slots: self.m.slots.len(),
+            regs: self.m.regs,
+            labels: self.m.labels,
+            live: self.m.live,
+            suspends: self.m.suspends,
+        }
+    }
+    fn undo(t) {
+        let Trial { code, args, cases, slots, regs, labels, live, suspends } = t;
+        self.m.code.truncate(code);
+        self.m.args.truncate(args);
+        self.m.cases.truncate(cases);
+        self.m.slots.truncate(slots);
+        self.m.regs = regs;
+        self.m.labels = labels;
+        self.m.live = live;
+        self.m.suspends = suspends
+    }
 }
 
 // The value at address `p`.
@@ -655,6 +1079,17 @@ pub fn load(r: Rep, p: Val, align: u64) -> Val with Code {
     let d = reg();
     put(Inst::Load(d, r, p, align));
     Val::Reg(d)
+}
+
+// Whether `u`, a word a stepped function answered, is an ask's: its lowest bit says.
+pub fn is_ask(u: Val) -> Val with Code {
+    let bits = cast(Cast::PtrToInt, Rep::Ptr, Rep::I64, u);
+    test(Test::Ne, Rep::I64, bin(Bin::And, Rep::I64, bits, Val::Bits(1)), Val::Bits(0))
+}
+
+// The ask whose word is `u`.
+pub fn ask_of(u: Val) -> Val with Code {
+    offset(u, Val::Bits(0 -% 1), 1)
 }
 
 // The address `n` bytes past `p`, in the same object.
@@ -756,13 +1191,33 @@ fn reduces(o: Un) -> Bool {
         | ReduceMinU
         | ReduceMaxS
         | ReduceMaxU
+        | ReduceFAdd
+        | ReduceFMin
+        | ReduceFMax
 }
 
 // What a comparison at `r` answers.
-fn truth(r: Rep) -> Rep {
+pub fn truth(r: Rep) -> Rep {
     match r {
-        Lanes(n, w) | Truths(n, w) => Truths(n, w),
+        Lanes(n, w) | Truths(n, w) | Reals(n, w) => Truths(n, w),
         _ => I1,
+    }
+}
+
+// How one lane of the vector `r` is held; `r` itself where it is none.
+pub fn lane(r: Rep) -> Rep with Panic {
+    match r {
+        Lanes(_, w) => int(w),
+        Reals(_, w) => if w == 32 { F32 } else { F64 },
+        _ => r,
+    }
+}
+
+// What `o` of operands of `r` answers.
+fn made(o: Bin, r: Rep) -> Rep {
+    match r {
+        Lanes(n, w) if o is Madd | MaddSat => Lanes(n / 2, w *% 2),
+        _ => r,
     }
 }
 
@@ -797,7 +1252,7 @@ pub fn each_use<F: Fn(Val, Rep)>(m: &Mir, of: Fun, i: Inst, f: F) with F::E, Pan
             f(a, r);
             f(b, r)
         },
-        Inst::Un(_, Splat, Lanes(_, w), a) => f(a, int(w)),
+        Inst::Un(_, Splat, r, a) => f(a, lane(r)),
         Inst::Un(_, _, r, a) | Inst::Cast(_, _, r, _, a) => f(a, r),
         Inst::Select(_, r, c, a, b) => {
             f(c, truth(r));
@@ -841,6 +1296,42 @@ pub fn each_use<F: Fn(Val, Rep)>(m: &Mir, of: Fun, i: Inst, f: F) with F::E, Pan
                 }
             }
         },
+        Inst::Foreign(_, g, args) => {
+            let letters = m.texts[usize::from(m.imports[usize::from(g.0)].params.0)].as_bytes();
+            for k in 0..args.len {
+                if k < letters.len() {
+                    let (r, _) = param(letters[k]);
+                    f(m.args[args.at + k], r)
+                }
+            }
+        },
+        CallAt(_, g, k, how) => {
+            f(g, Rep::Ptr);
+            f(k, Rep::Ptr);
+            f(how, I8)
+        },
+        Step(_, k, how, _, w) => {
+            f(k, Rep::Ptr);
+            f(how, I8);
+            f(w, Rep::Ptr)
+        },
+        Suspend(p, _, _) | Past(p, _, _) => f(p, Rep::Ptr),
+        Open(_, _) | Close | Cancelled(_) | Left(_) | Shield(_) | Inst::Frame(_, _, _) => (),
+        Seat(p, g, args) => {
+            let callee = m.funs[usize::from(g.0)];
+            f(p, Rep::Ptr);
+            for k in 0..args.len {
+                if k < callee.params.len { f(m.args[args.at + k], m.reps[callee.params.at + k]) }
+            }
+        },
+        StepFun(_, _, p, how) => {
+            f(p, Rep::Ptr);
+            f(how, I8)
+        },
+        Chunk(g, e) => {
+            f(g, Rep::Ptr);
+            f(e, Rep::Ptr)
+        },
         Branch(c, _, _) => f(c, I1),
         Unwinds(u, _, _) => f(u, Rep::Ptr),
         Switch(r, v, _, _) => f(v, r),
@@ -855,10 +1346,111 @@ pub fn each_use<F: Fn(Val, Rep)>(m: &Mir, of: Fun, i: Inst, f: F) with F::E, Pan
     }
 }
 
+// The registers `i` writes.
+pub fn written(i: Inst) -> (Option<Reg>, Option<Reg>) {
+    match i {
+        Inst::Trap(a, b, _, _, _, _) | Inst::Frame(a, b, _) => (Some(a), Some(b)),
+        Inst::Trade { was, ok, .. } => (Some(was), Some(ok)),
+        Inst::Call(v, u, _, _) => (Some(u), v),
+        Inst::Runtime(v, _, _) | Inst::Foreign(v, _, _) => (v, None),
+        Load(d, _, _, _) | Offset(d, _, _, _) | Within(d, _, _, _) => (Some(d), None),
+        Inst::Bin(d, _, _, _, _) | Inst::Un(d, _, _, _) | Inst::Test(d, _, _, _, _) => (Some(
+            d,
+        ), None),
+        Inst::Cast(d, _, _, _, _) | Inst::Select(d, _, _, _, _) => (Some(d), None),
+        MulAdd(d, _, _, _, _) | LoadAtomic(d, _, _, _) => (Some(d), None),
+        Exchange(d, _, _, _, _, _) | Pair(d, _, _) | First(d, _) | Second(d, _) => (Some(d), None),
+        CallAt(d, _, _, _) | Step(d, _, _, _, _) | StepFun(d, _, _, _) => (Some(d), None),
+        Cancelled(d) => (Some(d), None),
+        Inst::Label(_) | Store(_, _, _, _) | Copy(_, _, _) | Move(_, _, _) | Fill(_, _, _) => {
+            (None, None)
+        },
+        StoreAtomic(_, _, _, _) | Inst::Fence(_, _) | Prefetch(_, _) => (None, None),
+        Open(_, _) | Close | Suspend(_, _, _) | Left(_) | Shield(_) => (None, None),
+        Seat(_, _, _) | Chunk(_, _) | Past(_, _, _) => (None, None),
+        Jump(_) | Branch(_, _, _) | Unwinds(_, _, _) | Switch(_, _, _, _) => (None, None),
+        Return(_, _) | Unreachable => (None, None),
+    }
+}
+
+// `i`, which names no row of arguments or cases, with each operand what `f` makes of it.
+pub fn mapped<F: Fn(Val) -> Val>(i: Inst, f: F) -> Inst with F::E, Panic {
+    match i {
+        Load(d, r, p, a) => Load(d, r, f(p), a),
+        Store(r, v, p, a) => Store(r, f(v), f(p), a),
+        Copy(a, b, n) => Copy(f(a), f(b), f(n)),
+        Move(a, b, n) => Move(f(a), f(b), f(n)),
+        Fill(a, b, n) => Fill(f(a), f(b), f(n)),
+        Offset(d, p, k, s) => Offset(d, f(p), f(k), s),
+        Within(d, p, k, s) => Within(d, f(p), f(k), s),
+        Inst::Bin(d, o, r, a, b) => Inst::Bin(d, o, r, f(a), f(b)),
+        Inst::Un(d, o, r, a) => Inst::Un(d, o, r, f(a)),
+        Inst::Test(d, o, r, a, b) => Inst::Test(d, o, r, f(a), f(b)),
+        Inst::Cast(d, o, r, s, a) => Inst::Cast(d, o, r, s, f(a)),
+        Inst::Select(d, r, c, a, b) => Inst::Select(d, r, f(c), f(a), f(b)),
+        MulAdd(d, r, a, b, c) => MulAdd(d, r, f(a), f(b), f(c)),
+        Inst::Trap(d, o, t, r, a, b) => Inst::Trap(d, o, t, r, f(a), f(b)),
+        LoadAtomic(d, r, p, o) => LoadAtomic(d, r, f(p), o),
+        StoreAtomic(r, v, p, o) => StoreAtomic(r, f(v), f(p), o),
+        Exchange(d, how, r, p, v, o) => Exchange(d, how, r, f(p), f(v), o),
+        Inst::Trade { was, ok, rep, cell, old, next, order, failed, weak } => Inst::Trade {
+            was,
+            ok,
+            rep,
+            cell: f(cell),
+            old: f(old),
+            next: f(next),
+            order,
+            failed,
+            weak,
+        },
+        Prefetch(p, w) => Prefetch(f(p), w),
+        Pair(d, p, n) => Pair(d, f(p), f(n)),
+        First(d, v) => First(d, f(v)),
+        Second(d, v) => Second(d, f(v)),
+        CallAt(d, g, k, how) => CallAt(d, f(g), f(k), f(how)),
+        Branch(c, a, b) => Branch(f(c), a, b),
+        Unwinds(u, a, b) => Unwinds(f(u), a, b),
+        Return(u, v) => {
+            let u = f(u);
+            Return(u, match v {
+                Some(v) => Some(f(v)),
+                None => None,
+            })
+        },
+        Inst::Label(_) | Jump(_) | Inst::Fence(_, _) | Unreachable => i,
+        Inst::Call(_, _, _, _) | Inst::Runtime(_, _, _) | Switch(_, _, _, _) | Seat(_, _, _) => {
+            Panic.panic("an instruction with rows of its own")
+        },
+        Inst::Foreign(_, _, _) => Panic.panic("an instruction with rows of its own"),
+        Open(_, _) | Close | Step(_, _, _, _, _) | Suspend(_, _, _) | Cancelled(_) | Left(_) => {
+            Panic.panic("a form `native::step` writes away")
+        },
+        Shield(_) | StepFun(_, _, _, _) | Inst::Frame(_, _, _) | Chunk(_, _) | Past(_, _, _) => {
+            Panic.panic("a form `native::step` writes away")
+        },
+    }
+}
+
+// How many bytes a value of `r` takes.
+pub fn bytes(r: Rep) -> u64 {
+    match r {
+        I1 | I8 => 1,
+        I16 => 2,
+        I32 | F32 => 4,
+        I64 | F64 | Rep::Ptr => 8,
+        View => 16,
+        Lanes(n, w) | Truths(n, w) | Reals(n, w) => u64::from(n *% w / 8),
+        // Of no access.
+        Memory => 0,
+    }
+}
+
 // Hands `f` each register `i` writes and its representation.
 pub fn each_def<F: Fn(Reg, Rep)>(m: &Mir, i: Inst, f: F) with F::E, Panic {
     match i {
-        Load(d, r, _, _) | Inst::Bin(d, _, r, _, _) | MulAdd(d, r, _, _, _) => f(d, r),
+        Load(d, r, _, _) | MulAdd(d, r, _, _, _) => f(d, r),
+        Inst::Bin(d, o, r, _, _) => f(d, made(o, r)),
         Inst::Select(d, r, _, _, _) | Inst::Cast(d, _, _, r, _) => f(d, r),
         LoadAtomic(d, r, _, _) | Exchange(d, _, r, _, _, _) => f(d, r),
         Inst::Trade { was, ok, rep, .. } => {
@@ -869,7 +1461,7 @@ pub fn each_def<F: Fn(Reg, Rep)>(m: &Mir, i: Inst, f: F) with F::E, Panic {
         Offset(d, _, _, _) | Within(d, _, _, _) | First(d, _) => f(d, Rep::Ptr),
         Inst::Un(d, AnyLane, _, _) | Inst::Un(d, AllLanes, _, _) => f(d, I1),
         Inst::Un(d, LaneBits, _, _) | Second(d, _) => f(d, I64),
-        Inst::Un(d, o, Lanes(_, w), _) if reduces(o) => f(d, int(w)),
+        Inst::Un(d, o, r, _) if reduces(o) => f(d, lane(r)),
         Inst::Un(d, _, r, _) => f(d, r),
         Inst::Test(d, _, r, _, _) => f(d, truth(r)),
         Inst::Trap(d, o, _, r, _, _) => {
@@ -882,6 +1474,17 @@ pub fn each_def<F: Fn(Reg, Rep)>(m: &Mir, i: Inst, f: F) with F::E, Panic {
             if let Some(v) = v { f(v, m.funs[usize::from(g.0)].ret ?? Memory) }
         },
         Inst::Runtime(v, g, _) => { if let Some(v) = v { f(v, g.sig().ret ?? Memory) } },
+        Inst::Foreign(v, g, _) => {
+            if let Some(v) = v { f(v, m.imports[usize::from(g.0)].ret ?? Memory) }
+        },
+        CallAt(u, _, _, _) | Step(u, _, _, _, _) | StepFun(u, _, _, _) => f(u, Rep::Ptr),
+        Cancelled(d) => f(d, I1),
+        Inst::Frame(n, a, _) => {
+            f(n, I64);
+            f(a, I64)
+        },
+        Open(_, _) | Close | Suspend(_, _, _) | Left(_) | Shield(_) => (),
+        Seat(_, _, _) | Chunk(_, _) | Past(_, _, _) => (),
         Inst::Label(_) | Store(_, _, _, _) | Copy(_, _, _) | Move(_, _, _) | Fill(_, _, _) => (),
         Jump(_) | Branch(_, _, _) | Unwinds(_, _, _) | Switch(_, _, _, _) | Return(_, _) => (),
         Unreachable => (),
@@ -903,6 +1506,7 @@ impl Display for Rep {
             View => put_str("{ ptr, i64 }"),
             Lanes(n, w) => f"<{n} x i{w}>".fmt(),
             Truths(n, _) => f"<{n} x i1>".fmt(),
+            Reals(n, w) => f"<{n} x {if w == 32 { "float" } else { "double" }}>".fmt(),
         }
     }
 }

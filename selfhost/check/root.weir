@@ -1,0 +1,113 @@
+// What a program asks of the root (docs/core.md W-Root): the shape of `main` and of each test, the
+// effects only the root handles, and a foreign effect's linked handler and its model.
+use std::buf::{Buf};
+use std::string::{String};
+use ast;
+use ast::{Expr, Foreign, Kind, Program};
+use check::cx::{Cx};
+use check::decl::{Effect, Fn, Handler, HandlerId, Item};
+use check::known::{is_handled, root};
+use check::parts::{Part, Visit, bodies};
+use check::report::{Report, Rule};
+use check::types::{STR, UNIT};
+use elab::name;
+use elab::name::{Name};
+use table::{rows};
+
+// Judges `f`, the root's to run: `main`, or a test. Whether the root gives each capability it takes.
+pub fn entered(cx: &Cx, f: Fn, d: &ast::FnDecl) -> Bool with Panic, Report {
+    if let Some(p) = d.tparams.first() { wrong(Rule::Root, p.line) };
+    if let Some(p) = d.params.first() { wrong(Rule::Root, p.line) };
+    if f.test && f.ret != UNIT { wrong(Rule::Root, d.ret_line) };
+    if f.test && !d.requires.is_empty() { wrong(Rule::Root, d.ret_line) };
+    for &c in rows(&cx.prog.caps, f.caps) {
+        // One of no effect is reported where it is read.
+        let Some(t) = c.ty else { continue };
+        let e = cx.prog.effect(t.effect);
+        let args = cx.types.tys(t.args);
+        let given = root(cx, e.name).is_some()
+            && (args.is_empty() || e.name == name::THROW && args == &[STR][..]);
+        let foreign = !f.test && args.is_empty() && of_kind(cx, e.name, Foreign::Link).is_some();
+        if !given && !foreign {
+            wrong(Rule::Root, c.line);
+            return false
+        }
+    };
+    true
+}
+
+// The first handler of effect `e` that is its `link` or its `model`.
+fn of_kind(cx: &Cx, e: Name, k: Foreign) -> Option<HandlerId> with Panic {
+    for h in &cx.prog.handlers, i in 0u32.. {
+        let Some(a) = h.effect else { continue };
+        if h.foreign == Some(k) && cx.prog.effect(a.effect).name == e { return Some(HandlerId(i)) }
+    };
+    None
+}
+
+// Judges that handler `h`, row `id`, is one a program may declare.
+pub fn handled(cx: &Cx, id: HandlerId, d: &ast::HandlerDecl) with Panic, Report {
+    let h = cx.prog.handler(id);
+    let Some(at) = h.effect else { return };
+    if !is_handled(cx, at.effect) { wrong(Rule::Root, d.line) };
+    if let Some(k) = h.foreign { foreign(cx, id, h, cx.prog.effect(at.effect), k, d) }
+}
+
+// Judges foreign handler `h` of `e`: one the root can install, and a model of what is linked.
+fn foreign(cx: &Cx, id: HandlerId, h: Handler, e: Effect, k: Foreign, d: &ast::HandlerDecl) with
+    Panic,
+    Report,
+{
+    let shaped = d.tparams.is_empty()
+        && d.effect_args.is_empty()
+        && d.fields.is_empty()
+        && of_kind(cx, e.name, k) == Some(id);
+    // Calls of C, which come back to where they were made or end the program.
+    let called = rows(&cx.prog.ops, e.ops).iter().all(|o| o.kind is Kind::Tail | Kind::Terminal);
+    let models = match (k, of_kind(cx, e.name, Foreign::Link)) {
+        (Foreign::Link, _) => true,
+        (Foreign::Model, None) => false,
+        (Foreign::Model, Some(l)) => alike(cx.prog.handler(l), h),
+    };
+    if !shaped || !called || !models { wrong(Rule::Root, d.line) };
+    for c in rows(&cx.prog.caps, h.caps) {
+        let Some(t) = c.ty else { continue };
+        let given = root(cx, cx.prog.effect(t.effect).name).is_some_and(|r| !r.only && !r.leaves);
+        if !given { wrong(Rule::Root, c.line) }
+    }
+}
+
+// Whether two handlers declare the same attributes, so that either makes one capability.
+fn alike(a: Handler, b: Handler) -> Bool {
+    a.recv == b.recv
+        && a.policy == b.policy
+        && a.dispatch == b.dispatch
+        && a.fix == b.fix
+        && a.destr == b.destr
+        && a.serves == b.serves
+}
+
+// Judges that no code of `p` installs a linked handler, nor a `canon` names one (clause 6).
+pub fn uninstalled(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
+    if cx.prog.handlers.iter().all(|h| h.foreign != Some(Foreign::Link)) { return };
+    for i in &p.items {
+        if let ast::Item::Canon(d) = i {
+            if is_linked(cx, &d.handler) { wrong(Rule::Root, d.line) }
+        };
+        with Installs(cx);
+        bodies(i)
+    }
+}
+
+handler Installs(cx: &mut Cx) for Visit with Alloc, Panic, Report {
+    fallible fn part(p, line, _depth) {
+        let Part::Expr(Expr::With(w)) = p else { return };
+        if is_linked(self.cx, &w.handler) { wrong(Rule::Root, line) }
+    }
+}
+
+fn is_linked(cx: &mut Cx, n: &String) -> Bool with Alloc, Panic {
+    let n = cx.names.of(n.as_bytes());
+    let Some(Item::Handler(h)) = cx.item(n) else { return false };
+    cx.prog.handler(h).foreign == Some(Foreign::Link)
+}

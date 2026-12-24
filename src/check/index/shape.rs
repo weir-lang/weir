@@ -20,6 +20,16 @@ pub(in crate::check) struct Shape {
     /// under its lock, R-SharedState clause 3): storage whose allocator state an allocation
     /// through it writes (`Index::holds_owner`, R-Owner clause 12).
     pub(in crate::check) owner: bool,
+    /// Whether destroying it destroys a region owner it holds, by value or through an owning
+    /// pointer, not one behind a handle, or a value of a clause's answer type `R`, which a
+    /// `with` may make an owner (R-Owner clause 8): what dropping a value with no `destroy`
+    /// releases (R-Owner clause 10).
+    pub(in crate::check) releases: bool,
+    /// The homes it names only in owned structs it holds, at any depth, by value or through an
+    /// owning pointer (R-Home clause 15): regions that move and end with that part. One a part
+    /// outside such a struct names too is not among them: that part outlives the struct where
+    /// it is overwritten, moved out or never there (`Index::held_regions`).
+    pub(in crate::check) homes: Vec<String>,
     /// Whether it can hold or borrow a backed instance (an owner or `Slots` table) by its own
     /// making or through any number of borrows, a borrow field's among them (R-Owner clause 8:
     /// a value that "is, holds or borrows one"): what `Index::carry` reads, so every question of
@@ -71,6 +81,23 @@ struct At {
     lent: bool,
 }
 
+/// The regions a value's parts name (`Index::homes_in`): the homes of the owned structs it
+/// holds, and those named outside every owned struct of that home.
+#[derive(Default)]
+struct Homes {
+    own: Vec<String>,
+    named: Vec<String>,
+    /// The instances walked, each with the homes of the owned structs around it: a part named
+    /// inside one owned struct is walked again beside it, where its regions count.
+    seen: FxSet<(Ty, Vec<String>)>,
+}
+
+impl Homes {
+    fn name(&mut self, regions: Vec<String>, within: &[String]) {
+        (self.named).extend(regions.into_iter().filter(|r| !within.contains(r)));
+    }
+}
+
 impl Index<'_> {
     /// The shape of `ty` (`Shape`), memoised by type. A recursive type is walked once per
     /// instance, or once per declaration in a program with an expansive cycle (W-Type), whose
@@ -87,9 +114,65 @@ impl Index<'_> {
             lent: false,
         };
         self.shape_in(ty, at, &mut out, &mut FxSet::default());
+        // An expansive program's instances never repeat: its values own no home.
+        if self.finite() {
+            let mut homes = Homes::default();
+            self.homes_in(ty, &[], &mut homes);
+            let Homes { mut own, named, .. } = homes;
+            own.retain(|r| !named.contains(r));
+            out.homes = own;
+        }
         let s = Arc::new(out);
         (self.shapes.write().expect("shape memo")).insert(ty.clone(), s.clone());
         s
+    }
+
+    /// The regions the parts of a value of type `ty` name (`Shape::homes`), `ty` inside owned
+    /// structs of the homes `within`.
+    fn homes_in(&self, ty: &Ty, within: &[String], out: &mut Homes) {
+        match ty {
+            Ty::Mutex(t) | Ty::Array(_, t) => self.homes_in(t, within, out),
+            Ty::Boxed(r, t) => {
+                out.name(vec![r.clone()], within);
+                self.homes_in(t, within, out);
+            }
+            Ty::Named(n, home, args) if home.is_some() || !args.is_empty() => {
+                let home = home.as_deref().unwrap_or(HOME);
+                // An argument's `home` is the enclosing declaration's, not this one's.
+                let clash = home != HOME && {
+                    let mut named = Vec::new();
+                    args.iter().for_each(|a| a.regions(&mut named));
+                    named.iter().any(|r| r == HOME)
+                };
+                if clash {
+                    let mut held = Vec::new();
+                    ty.held_regions(&mut held);
+                    return out.name(held, within);
+                }
+                let mut within = Cow::Borrowed(within);
+                if self.owned(n) {
+                    out.own.push(home.to_string());
+                    // A field of a parameter's type names no home, so its value may leave.
+                    for a in args {
+                        self.homes_in(a, &within, out);
+                    }
+                    if let Err(at) = within.binary_search_by(|r| r.as_str().cmp(home)) {
+                        within.to_mut().insert(at, home.to_string());
+                    }
+                }
+                if !out.seen.insert((ty.clone(), within.to_vec())) {
+                    return;
+                }
+                for f in self.fields_homed(n, Some(home), args).unwrap_or_default() {
+                    self.homes_in(&f, &within, out);
+                }
+            }
+            _ => {
+                let mut held = Vec::new();
+                ty.held_regions(&mut held);
+                out.name(held, within);
+            }
+        }
     }
 
     fn shape_in(&self, ty: &Ty, at: At, out: &mut Shape, seen: &mut FxSet<(String, Vec<Ty>, At)>) {
@@ -125,6 +208,7 @@ impl Index<'_> {
                 out.instance |= at.made;
                 out.handed |= at.made || at.lent;
                 out.owner |= at.made && at.unlocked;
+                out.releases |= at.made && at.owned;
                 if matches!(class, RegionClass::Tracked | RegionClass::Pool) {
                     for t in ts {
                         self.shape_in(t, at, out, seen);
@@ -166,7 +250,8 @@ impl Index<'_> {
             | Ty::Dyn(..) => {}
             // What an instantiation makes it is its instantiating code's: out of view here
             // (R-BoundSupply clause 4), carried where that code destroys it (`destroyed_tparams`).
-            Ty::Param(_) | Ty::Answer(_) => {}
+            Ty::Answer(k) => out.releases |= at.made && at.owned && !k.copy,
+            Ty::Param(_) => {}
         }
     }
 }

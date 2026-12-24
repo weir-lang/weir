@@ -147,6 +147,17 @@ pub fn header_fields(task: bool, group: bool) -> Vec<MirTy> {
 /// A `Bytes` local's alignment, its `alloca`'s (`llvm.rs` `local_align`), in a frame too.
 pub const BYTES_ALIGN: usize = 16;
 
+/// From this alignment, a stack page's, no stack storage states its own: an `alloca` is rounded
+/// up by hand (`llvm.rs` `emit_alloca`), an argument is copied by its callee into one, and a
+/// result is written through `%out`, where LLVM would make aligned slots of its own. LLVM
+/// (clang 23.1.7, x86-64) miscompiles a frame it realigns to a page under
+/// `"probe-stack"="inline-asm"`: where shrink-wrapping sinks the prologue into a case of a jump
+/// table, the probe loop splits that block, and the table keeps the address of its last part, so
+/// the case runs without its saved registers and realigned stack (`tests/native/page_match.w`, a
+/// signal at `-O1` and `-O2`). This goes when the oldest clang `Clang::usable` takes compiles
+/// that program with the alignment stated.
+pub const PAGE_ALIGN: usize = 4096;
+
 /// How a value moves: through registers or through memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pass {
@@ -601,6 +612,11 @@ impl Layouts {
             MirTy::Struct(id) => self[id].pass,
             _ => Pass::Reg,
         }
+    }
+
+    /// Whether `ty` is aligned to a stack page or more (`PAGE_ALIGN`).
+    pub fn page_aligned(&self, ty: MirTy) -> bool {
+        self.type_layout(ty).1 >= PAGE_ALIGN
     }
 
     /// Whether a value of `ty` holds a vector in its IR type, which LLVM passes in registers

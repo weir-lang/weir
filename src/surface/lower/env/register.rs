@@ -456,8 +456,13 @@ impl Env {
                 }
             }
             None => {
-                let mod_name = (self.scope.module(target_file)).map_or("?", |tm| tm.stem.as_str());
-                let msg = format!("module `{mod_name}` has no item `{}`", id.name);
+                let msg = if id.name == "self" {
+                    let module = self.scope.module_display(target_file);
+                    format!("a `use` of a module itself is its path alone: write `use {module};`")
+                } else {
+                    let stem = (self.scope.module(target_file)).map_or("?", |tm| tm.stem.as_str());
+                    format!("module `{stem}` has no item `{}`", id.name)
+                };
                 self.err(SRule::Name, id.span, msg);
                 return;
             }

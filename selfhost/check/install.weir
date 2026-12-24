@@ -1,0 +1,681 @@
+// Handlers: where one is installed, and its clauses, its `finally` and what only they write
+// (docs/core.md R-With, R-Clause, R-Conform clauses 5 and 6, R-Canon clause 4, R-Home clauses 14 and
+// 15).
+//
+// A handler's code is judged once, its answer type abstract unless a clause fixes it, which
+// `answers` finds before any unit is judged: a `with` may be written above its handler.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{ActivateExpr, CapArg, Expr, HandlerDecl, Kind, OnAbortExpr, Program, Recv, WithCanon, WithExpr};
+use ast;
+use check::closure::{guard};
+use check::cx::{Answer, Bound, Cap, CapId, Code, Cx, InClause, LocalId, Self_, Shared, Source};
+use check::decl::{EffectAt, Handler, HandlerId, Item, count};
+use check::expr::{Handed, bare, block, block_to, expect_at, expr, line_of, unless_group};
+use check::canon::{is_nested, is_trait, resolve_in, row_of};
+use check::droprow::{pooled};
+use check::fix::{Given, Use, given_all, installed, serving, signature, taken};
+use check::edge;
+use check::flow;
+use check::kind::{Owns};
+use check::held::{code_for};
+use check::origin;
+use check::origin::{Mark};
+use check::descend;
+use check::par;
+use check::report::{Quiet, Report, Rule};
+use check::row;
+use check::row::{Did, Unit_};
+use check::same::{admits, admits_at, join};
+use check::types::{CapTy, EffectId, ERROR, GROUP, NEVER, NO_BOUND, NO_TYS, Region, Ty, TyId};
+use check::types::{UNIT};
+use check::unit::{begin, cap_params};
+use check::written::{effect_at, written_all};
+use elab::name;
+use elab::name::{Name};
+use refuse::{Refuse};
+use table::{List, Span, rows};
+
+// `with c = H<…>[…](…) { … }`.
+pub fn with_(cx: &mut Cx, w: &WithExpr, want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
+    let made = origin::mark(cx);
+    let n = cx.names.of(w.handler.as_bytes());
+    let Some(Item::Handler(id)) = cx.item(n) else { return cx.wrong(Rule::Name) };
+    let h = cx.prog.handler(id);
+    let Some(of) = h.effect else { return ERROR };
+    // Its clauses take them as canonical installations, which no `with` supplies (R-Canon clause 10).
+    if is_nested(cx, id) { return cx.wrong(Rule::Canon) };
+    // Its capabilities are given before it is one (R-NoReentry).
+    let own = cx.names.of(w.cap.as_bytes());
+    if cx.lookup(own).is_none() && w.caps.iter().any(|c| names(c, &w.cap)) {
+        return cx.wrong(Rule::NoReentry)
+    };
+    let Some(got) = given_all(cx, &w.caps) else { return ERROR };
+    let targs = written_all(cx, &w.targs);
+    let caps = taken(cx, h.caps);
+    let ambient = serving(cx, &caps, &got);
+    let s = installed(cx, h.tparams, targs, ambient);
+    s.caps(cx, &caps, &got);
+    if !s.holds() { return ERROR };
+    pooled(cx, h.tparams, targs, h.caps, &got);
+    let allocates = allocator(cx, of.effect);
+    let fields: Buf<TyId> = Buf::new();
+    for f in rows(&cx.prog.params, h.fields) { fields.push(f.ty) };
+    // The one owner field owns the instance's `_`, which no capability may fix (R-Home clause 15).
+    if !allocates && s.fixed(Region::Ambient).is_some() {
+        for &t in &fields {
+            if cx.ty(t) is Ty::Owner(_, _, _) {
+                cx.wrong(Rule::Home);
+            }
+        }
+    };
+    s.groups = true;
+    s.args(cx, &fields, &w.args, &[]);
+    for (&f, a) in fields.iter().zip(w.args.iter()) {
+        let t = s.read(cx, f);
+        // The state that would own a continuation does not exist yet.
+        if cx.owns(t).any(Owns::CONT) && holds_cont(cx, a) {
+            wrong(Rule::ContCapture, line_of(cx, a))
+        }
+    };
+    let installed = if h.finally { Some(cx.row.next_act()) } else { None };
+    row::installs(cx, id, &w.caps);
+    let own = if !allocates || h.serves.is_some() {
+        None
+    } else {
+        Some(cx.prog.region(cx.names.of(w.cap.as_bytes())))
+    };
+    let region = if own.is_some() {
+        own
+    } else if let Some(c) = h.serves {
+        served(cx, h, c, &got)
+    } else if cx.prog.effect(of.effect).regional {
+        Some(s.fixed(Region::Ambient) ?? cx.here.ambient)
+    } else {
+        None
+    };
+    let args = read_all(cx, &s, of.args);
+    let answer = match cx.answers[usize::from(id.0)] {
+        Fixed(t) => Answer::Fixed(s.read(cx, t)),
+        a => a,
+    };
+    let c = Cap {
+        name: cx.names.of(w.cap.as_bytes()),
+        of: Some(EffectAt { effect: of.effect, args }),
+        region,
+        from: Source::Installed(id),
+        depth: cx.here.depth,
+    };
+    // The region the instance owns ends with it: its own, or its owner field's (R-Escape).
+    let keeps = false;
+    for &t in &fields { keeps |= cx.ty(t) is Ty::Owner(_, _, _) };
+    let ends = if keeps && !allocates { region } else { own };
+    let fields = Some((made, h.recv is Recv::Shared));
+    let t = under(cx, c, fields, installed, &w.body, answer, want);
+    if h.finally {
+        // Its result is pending while its `finally` runs (R-Edge clause 2).
+        cx.here.body.pending.push(t);
+        let act = cx.row.next_act();
+        row::leaves(cx, id, &w.caps);
+        edge::follows(cx, act, &[]);
+        cx.here.body.pending.pop();
+    };
+    let Some(r) = ends else { return t };
+    let rs: Buf<Region> = Buf::new();
+    cx.types.regions(t, &mut rs);
+    if rs.contains(&r) { cx.wrong(Rule::Escape) } else { t }
+}
+
+// Whether `e`, of a type that may own a continuation, is seen to hold one: a continuation, a queue
+// one was pushed into, what a function answers, or what is built of such.
+fn holds_cont(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic {
+    match bare(e) {
+        Expr::Var(n) => {
+            let n = cx.names.of(n.as_bytes());
+            let Some(Bound::Local(l)) = cx.lookup(n) else { return false };
+            let l = cx.local_of(l);
+            l.fed || cx.ty(l.ty) is Ty::Cont(_, _)
+        },
+        Expr::Call(c) => {
+            let n = cx.names.of(c.callee.as_bytes());
+            if cx.names.op(n).is_some() { return false };
+            match cx.item(n) {
+                Some(Item::Fn(_)) => true,
+                Some(Item::Variant(_, _)) => {
+                    for a in &c.args { if holds_cont(cx, a) { return true } };
+                    false
+                },
+                _ => false,
+            }
+        },
+        Expr::StructLit(s) => {
+            for i in &s.fields { if holds_cont(cx, &i.value) { return true } };
+            false
+        },
+        _ => false,
+    }
+}
+
+fn names(c: &CapArg, n: &String) -> Bool {
+    let CapArg::Name(m) = c else { return false };
+    *m == *n
+}
+
+// The region of the capability `region c` names.
+fn served(cx: &Cx, h: Handler, c: Name, got: &Buf<Given>) -> Option<Region> with Panic {
+    for p in rows(&cx.prog.caps, h.caps), g in got { if p.name == c { return g.region } };
+    None
+}
+
+fn read_all(cx: &mut Cx, s: &Use, l: List<TyId>) -> List<TyId> with Alloc, Panic {
+    let out: Buf<TyId> = Buf::new();
+    for i in 0..cx.types.tys(l).len() {
+        let t = cx.types.tys(l)[i];
+        out.push(s.read(cx, t))
+    };
+    cx.types.list(&out)
+}
+
+// Whether the handler of `c` has one clause that may answer its `with`.
+fn answers_once(cx: &Cx, c: CapId) -> Bool with Panic {
+    let Source::Installed(h) = cx.cap_of(c).from else { return false };
+    let n = 0;
+    for k in rows(&cx.prog.clauses, cx.prog.handler(h).clauses) {
+        if k.kind is Kind::Raise | Kind::Linear | Kind::Once { n += 1 }
+    };
+    n == 1
+}
+
+// The type of a `with` that installs `c` around `b`, whose clauses make `answer` of it.
+fn under(
+    cx: &mut Cx,
+    c: Cap,
+    // Where what its fields are made of starts, and whether its receiver is `shared`: none for one
+    // whose handler is not known.
+    fields: Option<(Mark, Bool)>,
+    ends: Option<usize>,
+    b: &ast::Block,
+    answer: Answer,
+    want: Option<TyId>,
+) -> TyId with Alloc, Panic, Report, Refuse {
+    let open = cx.open();
+    let c = cx.cap(c);
+    let inst = if let Some((from, shared)) = fields {
+        Some(origin::installs(cx, c, shared, from))
+    } else {
+        None
+    };
+    edge::enters(cx, c, ends);
+    let start = flow::fork(cx);
+    let fixed = if let Fixed(t) = answer { Some(t) } else { None };
+    let before = cx.here.raised.len();
+    let got = block(cx, b, if let Some(t) = fixed.or(want) { unless_group(cx, t) } else { None });
+    // The acts that a clause of its own answers, whatever the body's effects are.
+    let sure: Buf<usize> = Buf::new();
+    if fixed.is_some() && answers_once(cx, c) {
+        for &(on, act) in &cx.here.raised[before..] { if on == c { sure.push(act) } }
+    };
+    cx.here.raised.truncate(before);
+    edge::exits(cx, &sure);
+    if let Some(i) = inst { origin::exits(cx, i, ends.is_some(), origin::top(cx, origin::START)) };
+    cx.close(open);
+    if answer is Open { return got };
+    let Some(t) = fixed else {
+        if got != NEVER { return got };
+        flow::resumes(cx, start);
+        return ERROR
+    };
+    // A clause may answer for the body. Whether one that no `raise` of its own enters does, or an exit
+    // left the `with`, is the body's effects' to say, so what comes next is then taken as not reached.
+    if got == NEVER { return t };
+    if cx.ty(got) is Ty::NewQueue { if let Some(j) = join(&mut cx.types, got, t) { return j } };
+    if !admits(&cx.types, t, got) {
+        cx.wrong(Rule::Type);
+    };
+    got
+}
+
+// Whether a capability of `e` serves a region of its own (W-Cap clause 8).
+fn allocator(cx: &Cx, e: EffectId) -> Bool with Panic {
+    let n = cx.prog.effect(e).name;
+    n == name::ALLOC || n == name::FREE
+}
+
+// `with c = canon E<…>[…] { … }`: a `with` of the trait bound's handler, which takes one capability
+// for each effect of the trait's row and answers with its body's type.
+pub fn canonical(cx: &mut Cx, w: &WithCanon, want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
+    let n = cx.names.of(w.effect.as_bytes());
+    // Its capabilities are given before it is one (R-NoReentry).
+    let own = cx.names.of(w.cap.as_bytes());
+    if cx.lookup(own).is_none() && w.caps.iter().any(|c| names(c, &w.cap)) {
+        return cx.wrong(Rule::NoReentry)
+    };
+    let args = written_all(cx, &w.targs);
+    let Some(e) = cx.effect_named(n) else { return cx.wrong(Rule::Canon) };
+    if !is_trait(cx, e) { return cx.wrong(Rule::Canon) };
+    let Some(of) = effect_at(cx, e, args) else { return ERROR };
+    let Some(got) = given_all(cx, &w.caps) else { return ERROR };
+    // What serves its instance is held to the region the capabilities given serve.
+    let ambient = got.iter().find_map(|g| g.region) ?? cx.here.ambient;
+    resolve_in(cx, of, ambient);
+    cx.row.note(Did::Canon(e), cx.at);
+    let caps = row_caps(cx, e);
+    let s = signature(cx, Span::none(), NO_TYS, ambient);
+    s.caps(cx, &caps, &got);
+    if !s.holds() { return ERROR };
+    let region = if cx.prog.effect(e).regional {
+        Some(s.fixed(Region::Ambient) ?? cx.here.ambient)
+    } else {
+        None
+    };
+    let name = cx.names.of(w.cap.as_bytes());
+    let c = Cap { name, of: Some(of), region, from: Source::Canonical, depth: cx.here.depth };
+    under(cx, c, None, None, &w.body, Answer::Open, want)
+}
+
+// The capabilities the canonical handlers of `e` take: one of each effect its ops' rows name, in the
+// order written, at the effect's defaults.
+fn row_caps(cx: &mut Cx, e: EffectId) -> Buf<Option<CapTy>> with Alloc, Panic, Report {
+    let out: Buf<Option<CapTy>> = Buf::new();
+    for &effect in &row_of(cx, e) {
+        // One with a parameter that has no default is R-Canon's, at the trait.
+        let Some(at) = effect_at(cx, effect, NO_TYS) else {
+            out.push(None);
+            continue
+        };
+        let region = if cx.prog.effect(effect).regional { Some(Region::Ambient) } else { None };
+        out.push(Some(CapTy { effect, args: at.args, region, bound: NO_BOUND }))
+    };
+    out
+}
+
+// `with r { … }`.
+pub fn activate(cx: &mut Cx, a: &ActivateExpr, _want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
+    let n = cx.names.of(a.region.as_bytes());
+    // An owned struct binds its home and is no owner (W-Name clause 3).
+    let owner = if let Some(Bound::Local(l)) = cx.lookup(n) {
+        let t = cx.local_of(l).ty;
+        cx.types.has_error(t) || cx.ty(cx.types.stripped(t)) is Ty::Owner(_, _, _)
+    } else {
+        false
+    };
+    if !owner {
+        cx.wrong(Rule::Name);
+    };
+    block(cx, &a.body, None)
+}
+
+// The continuation `k` names: what it is resumed with, and its kind. `None` where it is none, which
+// is reported.
+fn continuation(cx: &mut Cx, k: &String) -> Option<(TyId, Kind)> with Alloc, Panic, Report {
+    let k = cx.names.of(k.as_bytes());
+    let Some(Bound::Local(l)) = cx.lookup(k) else {
+        cx.wrong(Rule::Name);
+        return None
+    };
+    flow::consumes(cx, l);
+    match cx.ty(cx.local_of(l).ty) {
+        Ty::Cont(t, kind) => Some((t, kind)),
+        Ty::Error => None,
+        _ => {
+            cx.wrong(Rule::Type);
+            None
+        },
+    }
+}
+
+// `resume k(v)`.
+pub fn resume_(cx: &mut Cx, k: &String, v: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
+    let t = expr(cx, v, None);
+    par::resumes(cx);
+    let Some((want, _)) = continuation(cx, k) else { return ERROR };
+    expect_at(cx, line_of(cx, v), want, t);
+    if let Some(c) = cx.here.clause { c.with_ty } else { UNIT }
+}
+
+// `cancel k`.
+pub fn cancel_(cx: &mut Cx, k: &String) -> TyId with Alloc, Panic, Report {
+    par::resumes(cx);
+    // The body a `linear` op suspended was judged as one that never unwinds (R-Clause clause 3).
+    if continuation(cx, k) is Some((_, Kind::Linear)) {
+        cx.wrong(Rule::Conform);
+    };
+    UNIT
+}
+
+// `abort(v)`.
+pub fn abort_(cx: &mut Cx, v: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
+    let Some(c) = cx.here.clause else { return cx.wrong(Rule::Abort) };
+    if !(c.kind is Kind::Fallible) {
+        cx.wrong(Rule::Abort);
+    };
+    let t = expr(cx, v, unless_group(cx, c.with_ty));
+    if let Some(b) = &mut cx.here.boxing { b.reaches = true };
+    if c.kind is Kind::Fallible {
+        if cx.here.depth != 0 { cx.row.note(Did::Aborts, cx.at) };
+        edge::leaves(cx);
+        if ends_here(cx, t) {
+            wrong(Rule::HandOut, line_of(cx, v));
+            return NEVER
+        }
+    };
+    // A fresh queue fixes the answer here, where it is the clause's own value.
+    if cx.ty(c.with_ty) is Ty::Answer && cx.met.is_none() && concrete(cx, t) { cx.met = Some(t) };
+    expect_at(cx, line_of(cx, v), c.with_ty, t);
+    NEVER
+}
+
+// Whether `t` names the region of an owner the clause binds, which ends with it (R-HandOut).
+fn ends_here(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    // An owner handed out takes its region along.
+    let t = if let Ty::Owner(_, _, _) = cx.ty(t) { cx.types.branded(t, None) } else { t };
+    let rs: Buf<Region> = Buf::new();
+    cx.types.regions(t, &mut rs);
+    for l in &cx.locals {
+        if !(cx.ty(l.ty) is Ty::Owner(_, _, _)) { continue };
+        if let Some(r) = l.region { if rs.contains(&r) { return true } }
+    };
+    false
+}
+
+// `e on_abort g`.
+pub fn guarded(cx: &mut Cx, o: &OnAbortExpr, want: Option<TyId>) -> TyId with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
+    let g = guard(cx, &o.guard);
+    edge::guards(cx, g);
+    let t = expr(cx, &o.body, want);
+    edge::unguards(cx);
+    t
+}
+
+// Finds the answer types that a clause fixes, by judging the clauses that may with it abstract. One
+// whose value is another's `with` waits for that handler's.
+pub fn answers(cx: &mut Cx, p: &Program) with Alloc, Panic, Refuse {
+    // The prelude's `raise` and `terminal` clauses fix none, and its schedulers resume.
+    for _ in 0..cx.prog.handlers.len() { cx.answers.push(Answer::Open) };
+    for i in &p.items {
+        let ast::Item::Handler(d) = i else { continue };
+        let id = declared(cx, d) ?? continue;
+        cx.answers[usize::from(id.0)] = Answer::Unknown
+    };
+    with Quiet;
+    let more = true;
+    while more {
+        more = false;
+        for i in &p.items {
+            let ast::Item::Handler(d) = i else { continue };
+            let id = declared(cx, d) ?? continue;
+            if !(cx.answers[usize::from(id.0)] is Unknown) { continue };
+            let a = answer(cx, id, d);
+            cx.answers[usize::from(id.0)] = a;
+            more = more || !(a is Unknown)
+        }
+    };
+    cx.row.clear();
+    cx.edged.clear();
+    cx.joins.clear();
+    cx.dyns.clear()
+}
+
+fn declared(cx: &mut Cx, d: &HandlerDecl) -> Option<HandlerId> with Alloc, Panic {
+    let n = cx.names.of(d.name.as_bytes());
+    let Some(Item::Handler(id)) = cx.item(n) else { return None };
+    Some(id)
+}
+
+// The first clause's, in the order written, then `finally`'s (R-Clause clause 7).
+fn answer(cx: &mut Cx, id: HandlerId, d: &HandlerDecl) -> Answer with Alloc, Panic, Report, Refuse {
+    let r = cx.types.of(Ty::Answer);
+    let known = true;
+    for c in &d.clauses, i in 0.. {
+        cx.met = None;
+        let t = clause(cx, id, i, c, r);
+        if c.kind is Kind::Raise | Kind::Linear | Kind::Once {
+            if concrete(cx, t) { return Answer::Fixed(t) };
+            known = known && !(cx.ty(t) is Ty::Error)
+        };
+        if let Some(t) = cx.met { return Answer::Fixed(t) }
+    };
+    if let Some(b) = &d.finally {
+        cx.met = None;
+        finally_(cx, id, d, b, r);
+        if let Some(t) = cx.met { return Answer::Fixed(t) }
+    };
+    if known { Answer::Open } else { Answer::Unknown }
+}
+
+// Whether `t` says what an answer is.
+fn concrete(cx: &Cx, t: TyId) -> Bool with Panic {
+    !(cx.ty(t) is Ty::Never | Ty::Answer) && !cx.types.has_error(t)
+}
+
+// Judges the clauses and the `finally` of handler `id`.
+pub fn handler(cx: &mut Cx, id: HandlerId, d: &HandlerDecl) with Alloc, Panic, Report, Refuse {
+    let with_ty = match cx.answers[usize::from(id.0)] {
+        Open => cx.types.of(Ty::Answer),
+        Fixed(t) => t,
+        Unknown => ERROR,
+    };
+    let forwards = false;
+    for c in &d.clauses, i in 0.. {
+        clause(cx, id, i, c, with_ty);
+        forwards |= cx.here.forwards;
+    };
+    // A task it passed on may perform on it where none of its `with`s is (R-Held clause 8).
+    if forwards {
+        for c in &d.clauses { if !(c.kind is Kind::Tail) { wrong(Rule::Held, c.line) } }
+    };
+    match &d.finally {
+        Some(b) => finally_(cx, id, d, b, with_ty),
+        None => unended(cx, cx.prog.handler(id)),
+    };
+    conforms(cx, id)
+}
+
+// Whether each op has a clause, of its kind or a stricter one (R-Conform clauses 1 and 8).
+fn conforms(cx: &mut Cx, id: HandlerId) with Alloc, Panic, Report {
+    let h = cx.prog.handler(id);
+    let Some(of) = h.effect else { return };
+    for e in Buf::from_slice(rows(&cx.prog.effect_ids, cx.prog.effect(of.effect).includes)).iter() {
+        for o in rows(&cx.prog.ops, cx.prog.effect(*e).ops) {
+            let cs = rows(&cx.prog.clauses, h.clauses);
+            match cs.iter().find(|c| c.op == o.name) {
+                None => wrong(Rule::Conform, h.site.line),
+                Some(c) => if !within(o.kind, c.kind) { wrong(Rule::Conform, c.line) },
+            }
+        }
+    }
+}
+
+// Whether a clause of kind `k` may stand for an op of kind `of`.
+pub fn within(of: Kind, k: Kind) -> Bool {
+    match of {
+        Tail => k is Tail,
+        Fallible => k is Fallible | Tail,
+        Raise => k is Raise | Terminal,
+        Terminal => k is Terminal,
+        Linear => k is Linear | Tail,
+        Once => k is Once | Linear | Tail,
+    }
+}
+
+// Starts a clause or the `finally` of handler `id`, written at `line`.
+fn starts(cx: &mut Cx, id: HandlerId, line: u32) with Alloc, Panic, Report {
+    let h = cx.prog.handler(id);
+    begin(cx, h.name, line, h.tparams);
+    cap_params(cx, h.caps)
+}
+
+// The region an allocator's own ops name `_`: one no capability of its own serves, or `region c`'s
+// (R-Home clause 14).
+fn instance(cx: &mut Cx, h: Handler, e: EffectId) -> (Region, Option<Region>) with Alloc, Panic {
+    if !allocator(cx, e) { return (Region::Ambient, None) };
+    let Some(c) = h.serves else {
+        let r = cx.prog.region(h.name);
+        return (r, Some(r))
+    };
+    let p = rows(&cx.prog.caps, h.caps).iter().find(|p| p.name == c);
+    let served = if let Some(p) = p {
+        if let Some(t) = p.ty { t.region } else { None }
+    } else {
+        None
+    };
+    (served ?? Region::Ambient, None)
+}
+
+// The type of clause `i` of handler `id`, whose `with`s have type `with_ty`.
+fn clause(cx: &mut Cx, id: HandlerId, i: usize, c: &ast::Clause, with_ty: TyId) -> TyId with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
+    let h = cx.prog.handler(id);
+    let row = rows(&cx.prog.clauses, h.clauses)[i];
+    let Some(at) = h.effect else { return ERROR };
+    let Some(op) = cx.prog.op(at.effect, row.op) else { return ERROR };
+    starts(cx, id, row.line);
+    cx.row.begin(Unit_::Clause(id, count(i)));
+    let (region, own) = instance(cx, h, at.effect);
+    cx.here.self_ = Self_::State(id, if h.recv is Recv::Shared { Shared::Yes } else { Shared::No });
+    // Regions from here on are the clause's: none leaves it.
+    let first = cx.prog.regions.len();
+    let sig = cx.prog.inst(&cx.types, cx.prog.effect(at.effect).tparams, at.args);
+    sig.ambient = region;
+    if row.params.len != op.params.len {
+        cx.wrong(Rule::Arity);
+    };
+    if row.cont.is_some() != (row.kind is Kind::Linear | Kind::Once) {
+        cx.wrong(Rule::Cont);
+    };
+    let line = cx.at;
+    let resizes = row.op == name::RESIZE && allocator(cx, at.effect);
+    let start = LocalId(count(cx.locals.len()));
+    for k in 0..row.params.count() {
+        let p = rows(&cx.prog.params, row.params)[k];
+        let t = cx.types.moved(p.ty, Region::Ambient, region);
+        let code = if k < op.params.count() {
+            // It binds what the perform passed (W-Type clause 8).
+            let q = rows(&cx.prog.params, op.params)[k];
+            let want = cx.types.at(q.ty, &sig);
+            if !admits_at(&cx.types, Contra, want, t) {
+                cx.wrong(Rule::Type);
+            };
+            // One it calls may be called from any thread where the op takes no other.
+            if let (Ty::Fn(f), Ty::Fn(g)) = (cx.ty(want), cx.ty(t)) {
+                if cx.types.fn_of(f).portable && !cx.types.fn_of(g).portable { t = want }
+            };
+            code_for(cx, rows(&cx.prog.params, op.params), q, t, start)
+        } else {
+            Code::None
+        };
+        cx.at = p.line;
+        let l = cx.local(p.name, t, code);
+        if k == 0 { descend::receives(cx, l, op) };
+        cx.at = line
+    };
+    let ret = cx.types.at(op.ret, &sig);
+    let cont = None;
+    if let Some(k) = row.cont {
+        // W-Cont's on another kind.
+        let t = if row.kind is Kind::Linear | Kind::Once {
+            cx.types.of(Ty::Cont(ret, row.kind))
+        } else {
+            ERROR
+        };
+        cont = Some(cx.local(k, t, Code::None))
+    };
+    let want = match row.kind {
+        Tail | Fallible => ret,
+        Raise | Linear | Once => with_ty,
+        Terminal => NEVER,
+    };
+    cx.here.body.ret = want;
+    let lent = if resizes { Some(start) } else { None };
+    cx.here.clause = Some(InClause { kind: row.kind, with_ty, own, cont, lent });
+    let to = if ret == GROUP { Handed::Group } else { Handed::Plain };
+    let t = block_to(cx, &c.body, Some(want), to);
+    flow::ends(cx, line, c.body.end);
+    flow::settle(cx);
+    if ends_here(cx, t) {
+        let at = if let Some(e) = &c.body.tail { line_of(cx, e) } else { c.body.end };
+        wrong(Rule::HandOut, at);
+        return ERROR
+    };
+    // One naming another region of the clause's own is R-Escape's.
+    if names_from(cx, t, first) { return ERROR };
+    if !(row.kind is Terminal) {
+        expect_at(cx, line, want, t)
+    } else if t != NEVER && !(cx.ty(t) is Ty::Error) && cx.here.gaps == 0 {
+        cx.wrong(Rule::Conform);
+    };
+    t
+}
+
+// Whether `t` names a region made since there were `first`.
+fn names_from(cx: &Cx, t: TyId, first: usize) -> Bool with Alloc, Panic {
+    let rs: Buf<Region> = Buf::new();
+    cx.types.regions(t, &mut rs);
+    for r in &rs { if let Region::Of(r) = r { if first <= usize::from(r.0) { return true } } };
+    false
+}
+
+fn finally_(cx: &mut Cx, id: HandlerId, d: &HandlerDecl, b: &ast::Block, with_ty: TyId) with
+    Alloc,
+    Panic,
+    Report,
+    Refuse,
+{
+    let h = cx.prog.handler(id);
+    starts(cx, id, if d.finally_line == 0 { d.line } else { d.finally_line });
+    cx.row.begin(Unit_::Finally(id));
+    cx.here.self_ = Self_::State(id, Shared::No);
+    if let (Some(c), Some(of)) = (&d.finally_cap, h.effect) {
+        let (r, _) = instance(cx, h, of.effect);
+        let region = if cx.prog.effect(of.effect).regional { Some(r) } else { None };
+        let name = cx.names.of(c.as_bytes());
+        cx.cap(Cap { name, of: Some(of), region, from: Source::Own, depth: 0 });
+    };
+    // Nothing receives its value (R-With clause 9).
+    cx.here.body.ret = ERROR;
+    cx.here.clause = Some(InClause { kind: Kind::Tail, ends: true, with_ty, own: None });
+    flow::owns_fields(cx, h.fields);
+    let line = cx.at;
+    let t = block(cx, b, None);
+    flow::dropped(cx, t, if let Some(e) = &b.tail { line_of(cx, e) } else { line });
+    flow::ends(cx, line, b.end);
+    flow::settle(cx)
+}
+
+// Judges that `h`, which has no `finally`, holds nothing that must be ended (W-ExplicitDrop clause 5):
+// the first `linear` field, and the first other that is owed.
+fn unended(cx: &mut Cx, h: Handler) with Alloc, Panic, Report {
+    let met: Buf<Rule> = Buf::new();
+    for i in 0..h.fields.count() {
+        let p = rows(&cx.prog.params, h.fields)[i];
+        if !flow::owes(cx, p.ty) { continue };
+        let rule = flow::owed_rule(cx, p.ty);
+        if met.contains(&rule) { continue };
+        met.push(rule);
+        wrong(rule, p.line)
+    }
+}

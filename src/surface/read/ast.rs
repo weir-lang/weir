@@ -1414,10 +1414,11 @@ pub struct ZipClause {
 pub enum ZipSource {
     /// A `Buf<T>`, `[T]` or array borrow: each element's borrow.
     Items(Box<Expr>),
-    /// `lo..` counts from `lo`; a bounded range (`hi`) is refused when lowered.
+    /// `lo..` counts from `lo`; `lo..hi` (`lo..=hi`, `inclusive`) is the integers between.
     Range {
         lo: Box<Expr>,
         hi: Option<Box<Expr>>,
+        inclusive: bool,
     },
 }
 

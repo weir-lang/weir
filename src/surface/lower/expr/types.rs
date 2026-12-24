@@ -46,11 +46,19 @@ pub(super) enum Shape {
     Str,
     Atomic,
     Mutex,
+    /// std's `Range<T>` or `RangeInclusive<T>` (`inclusive`) of an integer type.
+    Range {
+        inclusive: bool,
+    },
     Other,
 }
 
 /// The Core W name of `std::buf::Buf` (decision 2320).
 pub(crate) const BUF: &str = "Buf__std__buf";
+
+/// The Core W names of `std::iter`'s `Range` and `RangeInclusive`.
+const RANGE: &str = "Range__std__iter";
+const RANGE_INCLUSIVE: &str = "RangeInclusive__std__iter";
 
 impl View {
     /// A `Buf<T>` or `[T]`: elements and ranges go through `std::buf`'s methods or
@@ -222,6 +230,18 @@ impl BodyLowerer<'_> {
                     len: n.clone(),
                 }
             }
+            ITy::Named(n, _, args) if matches!(&**n, RANGE | RANGE_INCLUSIVE) => {
+                let counts = args.first().is_some_and(|t| {
+                    let t = self.infer.shallow_resolve(t);
+                    matches!(t, ITy::Int | ITy::Fixed(_)) || self.infer.is_literal(t)
+                });
+                match counts {
+                    true => Shape::Range {
+                        inclusive: &**n == RANGE_INCLUSIVE,
+                    },
+                    false => Shape::Other,
+                }
+            }
             ITy::Str => Shape::Str,
             ITy::Atomic(_) => Shape::Atomic,
             ITy::Mutex(_) => Shape::Mutex,
@@ -277,7 +297,12 @@ impl BodyLowerer<'_> {
             base = self.infer.shallow_resolve(inner);
         }
         let read = |b| Some((MethodBuiltin::Call(b), Some(ast::RecvKind::Value)));
+        let lent = matches!(self.infer.shallow_resolve(ty), ITy::Borrow(..));
         if let Some(b) = receiver_builtin(m, base) {
+            // A conversion reads its number through every `&`, as the integer methods do.
+            if lent && matches!(b, Builtin::Convert(_)) {
+                return read(b);
+            }
             return Some((MethodBuiltin::Call(b), None));
         }
         if let Some(b) = int_method(m)

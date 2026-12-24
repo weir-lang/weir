@@ -345,6 +345,21 @@ impl<'p> Checker<'p> {
         } else if let Some(r) = l.strip_prefix("hands a closure entering ") {
             let (x, u) = r.split_once(" to ").ok_or("no receiving capability")?;
             s.cap_reenters.insert((n.cap(x)?, n.cap(u)?));
+        } else if let Some(r) = l.strip_prefix("hands to ") {
+            let edges = r.split_once(" code taking the edges of ");
+            let (to, who) = match (edges, r.split_once(" callback ")) {
+                (Some((to, x)), _) => {
+                    let (x, by) = cap_op(n, x)?;
+                    (to, Taker::Cap(x, by.to_string()))
+                }
+                (None, Some((to, g))) => {
+                    n.param(g)?;
+                    (to, Taker::Callback(g.to_string()))
+                }
+                (None, None) => return Err(format!("`{l}` is no interface line")),
+            };
+            let (u, op) = cap_op(n, to)?;
+            s.kept.insert((who, u, op.to_string()));
         } else if let Some(r) = l.strip_prefix("cleanup on an abort suspends on ") {
             s.cleanup_on = n.caps(r)?;
         } else if let Some(r) = l.strip_prefix("reads regions ") {
@@ -405,6 +420,7 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
         borrows_caps,
         holds_caps,
         cap_reenters,
+        kept,
         cleanup_on,
         gets,
         puts,
@@ -499,6 +515,7 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
         && borrows_caps.is_subset(&y.borrows_caps)
         && holds_caps.is_subset(&y.holds_caps)
         && cap_reenters.is_subset(&y.cap_reenters)
+        && kept.is_subset(&y.kept)
         && cleanup_on.is_subset(&y.cleanup_on)
         && gets.is_subset(&y.gets)
         && puts.is_subset(&y.puts)
@@ -692,6 +709,7 @@ mod tests {
             borrows_caps,
             holds_caps,
             cap_reenters,
+            kept,
             cleanup_on,
             gets,
             puts,
@@ -752,6 +770,7 @@ mod tests {
             borrows_caps,
             holds_caps,
             cap_reenters,
+            kept,
             cleanup_on,
             gets,
             puts,

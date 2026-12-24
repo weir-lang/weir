@@ -493,6 +493,9 @@ impl BodyLowerer<'_> {
                 n.name
             );
             self.err(SRule::Match, n.span, msg);
+            // A later use of the name is this error's.
+            self.bind_local(&n.name, Some(n.span), ITy::Error);
+            self.use_local(n);
         }
         !names.is_empty()
     }

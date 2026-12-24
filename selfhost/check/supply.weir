@@ -1,0 +1,252 @@
+// Whether the capabilities a call, a `with` or a destruction supplies meet the bounds of the code they
+// are given to (docs/core.md R-Bound), as far as what every unit does decides them (check::row): the
+// kinds of its ops, whether its clauses end, and what a bound declares of its handler.
+//
+// A bound is what its parameter declares, narrowed by what the unit's code needs of it (clause 4) and
+// by what the units it hands it to need. Not judged: what turns on a value held across an abort or a
+// suspension, which is most of what narrows one, and where a capability's `with` stands.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use ast::{BoundAttr, Kind, Recv};
+use check::conform::{halts_well};
+use check::cx::{CapId, Cx};
+use check::decl::{CapParam, HandlerId, count};
+use check::install::{within};
+use check::report::{Report, Rule};
+use check::row::{Act, By, Did, Follow, Given_, Unit_, aborts, cap_at, kind_of, root_aborts};
+use elab::name;
+use elab::name::{Name};
+use table::{Span, rows};
+
+enum What: forget copy {
+    // The op does not abort.
+    Steady(Name),
+    // The op is of this kind or a stricter one.
+    Kind(Name, Kind),
+    // Its clauses end.
+    Terminates,
+    Shared,
+    Forget,
+}
+
+// What a unit needs of its capability parameter `of`.
+struct Need: forget copy {
+    of: u32,
+    is: What,
+}
+
+impl Eq for What = DeriveEq;
+impl Eq for Need = DeriveEq;
+
+// Judges what every unit supplies.
+pub fn supplies(cx: &mut Cx, f: &Follow) with Alloc, Panic, Report {
+    let needs: Buf<Buf<Need>> = Buf::new();
+    for u in 0..f.units.len() {
+        let ns = declared(cx, f, u);
+        needed(cx, f, u, &mut ns);
+        needs.push(ns)
+    };
+    let more = true;
+    while more {
+        more = false;
+        for u in 0..f.units.len() {
+            for &a in &f.acts(cx, u) {
+                for &(b, n) in &asked(cx, f, u, a, &needs) {
+                    let By::Param(of) = b else { continue };
+                    let n = Need { of, is: n };
+                    if declares(cx, f.caps_of(cx, u), n) || needs[u].contains(&n) { continue };
+                    needs[u].push(n);
+                    more = true
+                }
+            }
+        }
+    };
+    for u in 0..f.units.len() {
+        undeclared(cx, f, u, &needs[u]);
+        let at_root = f.is_root(cx, u);
+        for &a in &f.acts(cx, u) {
+            for &(b, n) in &asked(cx, f, u, a, &needs) {
+                let ok = match b {
+                    Installed(h, _, _) => meets(cx, f, h, n),
+                    Param(of) => !at_root || root_meets(cx, f.caps_of(cx, u), of, n),
+                    _ => true,
+                };
+                if ok { continue };
+                cx.at = a.line;
+                cx.wrong(Rule::Bound);
+                break
+            }
+        }
+    }
+}
+
+// What `a` of unit `u` supplies, and each thing the unit it goes to needs of it. A handler whose
+// clauses must end needs as much of what they perform on.
+fn asked(cx: &Cx, f: &Follow, u: usize, a: Act, needs: &Buf<Buf<Need>>) -> Buf<(By, What)> with
+    Alloc,
+    Panic,
+{
+    let out: Buf<(By, What)> = Buf::new();
+    for (v, caps) in &f.supplied(cx, a) {
+        for &n in &needs[*v] {
+            if usize::from(n.of) < caps.len() { out.push((caps[usize::from(n.of)], n.is)) }
+        }
+    };
+    let met: Buf<CapId> = Buf::new();
+    let k = 0usize;
+    while k < out.len() {
+        let (b, n) = out[k];
+        k += 1;
+        let By::Installed(h, c, _) = b else { continue };
+        // One whose own clause does not end does not end whatever it is given.
+        if !(n is What::Terminates) || met.contains(&c) || f.has_endless(h) { continue };
+        met.push(c);
+        for &i in &f.acts(cx, u) {
+            let Did::Install(_, d, _) = i.did else { continue };
+            if d != c { continue };
+            for &(b, _) in &f.ops_of(cx, i, false) { out.push((b, What::Terminates)) }
+        }
+    };
+    out
+}
+
+// What the bounds of unit `u`'s parameters declare; a `pub` function's `Panic` is `terminal` where it
+// does not say.
+fn declared(cx: &Cx, f: &Follow, u: usize) -> Buf<Need> with Alloc, Panic {
+    let out: Buf<Need> = Buf::new();
+    let public = if let Unit_::Fn(g) = f.units[u].is { cx.prog.fun(g).public } else { false };
+    for c in rows(&cx.prog.caps, f.caps_of(cx, u)), of in 0u32.. {
+        let Some(t) = c.ty else { continue };
+        let b = cx.types.bound_of(t.bound);
+        let panics = public && cx.prog.op(t.effect, name::PANIC_OP).is_some();
+        for k in cx.types.kinds.get(b.kinds) {
+            out.push(Need { of, is: What::Kind(k.op, k.kind) });
+            if k.op == name::PANIC_OP { panics = false }
+        };
+        if panics && cx.prog.effect(t.effect).name == name::PANIC {
+            out.push(Need { of, is: What::Steady(name::PANIC_OP) })
+        };
+        for &x in cx.types.attrs.get(b.attrs) {
+            let is = match x {
+                Shared => What::Shared,
+                Terminates => What::Terminates,
+                Forget => What::Forget,
+                Any | Unpinned | Portable | Local | Quiet | Movable => continue,
+            };
+            out.push(Need { of, is })
+        }
+    };
+    out
+}
+
+// What the code of unit `u` needs of its own parameters: no abort leaves a `tail` or a `terminal`
+// clause, drop glue, or code a halting op runs, and a `terminal` clause and such code end.
+fn needed(cx: &mut Cx, f: &Follow, u: usize, out: &mut Buf<Need>) with Alloc, Panic {
+    let (steady, ends) = match f.units[u].is {
+        Clause(h, k) => {
+            let k = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)].kind;
+            (k is Kind::Tail | Kind::Terminal, k is Kind::Terminal)
+        },
+        Glue(_) => (true, false),
+        Fn(_) | Finally(_) | Other => (false, false),
+    };
+    for &a in &f.acts(cx, u) {
+        if steady { needs_of(cx, f, u, a, ends, out) };
+        let Did::Halts(Given_::Literal(c)) = a.did else { continue };
+        // What no bound could make right is reported where it is handed (check::conform).
+        if !halts_well(cx, f, u, c) { continue };
+        for &b in &f.acts_of(cx, u, c) { needs_of(cx, f, u, b, true, out) }
+    }
+}
+
+fn needs_of(cx: &Cx, f: &Follow, u: usize, a: Act, ends: Bool, out: &mut Buf<Need>) with
+    Alloc,
+    Panic,
+{
+    let caps = f.caps_of(cx, u);
+    for &(b, op) in &f.entered(cx, u, a) {
+        let By::Param(of) = b else { continue };
+        let Some(k) = f.kind_of(cx, caps, b, op) else { continue };
+        // A `shield` keeps a cancellation out (R-OnAbort).
+        if k is Kind::Once && a.shielded { continue };
+        if aborts(k) { add(cx, caps, Need { of, is: What::Steady(op) }, out) }
+    };
+    if !ends { return };
+    for &r in &f.performed(cx, a, false) {
+        if let Some(of) = r.of { add(cx, caps, Need { of, is: What::Terminates }, out) }
+    }
+}
+
+fn add(cx: &Cx, caps: Span<CapParam>, n: Need, out: &mut Buf<Need>) with Alloc, Panic {
+    if !out.contains(&n) && !declares(cx, caps, n) { out.push(n) }
+}
+
+// Whether what `caps` declare already gives `n`.
+fn declares(cx: &Cx, caps: Span<CapParam>, n: Need) -> Bool with Panic {
+    let Some(t) = cap_at(cx, caps, n.of) else { return true };
+    let b = cx.types.bound_of(t.bound);
+    let attrs = cx.types.attrs.get(b.attrs);
+    match n.is {
+        Steady(op) => match kind_of(cx, caps, n.of, op) {
+            Some(k) => !aborts(k),
+            None => true,
+        },
+        Kind(op, of) => match kind_of(cx, caps, n.of, op) {
+            Some(k) => within(of, k),
+            None => true,
+        },
+        // A row it declares says whether `diverge` is in it, which is not read here.
+        Terminates => b.row.is_some() || attrs.iter().any(|x| *x is BoundAttr::Terminates),
+        Shared => attrs.iter().any(|x| *x is BoundAttr::Shared | BoundAttr::Portable),
+        Forget => attrs.iter().any(|x| *x is BoundAttr::Forget),
+    }
+}
+
+// A `pub` function's bound is what it declares: what else its code needs is reported there (clause 5).
+fn undeclared(cx: &mut Cx, f: &Follow, u: usize, needs: &Buf<Need>) with Alloc, Panic, Report {
+    let Unit_::Fn(g) = f.units[u].is else { return };
+    let g = cx.prog.fun(g);
+    if !g.public { return };
+    let own = declared(cx, f, u);
+    for i in 0..count(g.caps.count()) {
+        if needs.iter().any(|n| n.of == i && !own.contains(n) && !is_default(n.is)) {
+            cx.at = rows(&cx.prog.caps, g.caps)[usize::from(i)].line;
+            cx.wrong(Rule::Bound);
+        }
+    }
+}
+
+// Whether a `pub` function's parameter gives `n` unless it says: its `Panic` is `terminal`.
+fn is_default(n: What) -> Bool {
+    match n {
+        Steady(op) | Kind(op, _) => op == name::PANIC_OP,
+        Terminates | Shared | Forget => false,
+    }
+}
+
+// Whether handler `h` gives what `n` asks.
+fn meets(cx: &Cx, f: &Follow, h: HandlerId, n: What) -> Bool with Panic {
+    let row = cx.prog.handler(h);
+    match n {
+        Steady(op) => match f.clause_kind(cx, h, op) {
+            Some(k) => !aborts(k),
+            None => true,
+        },
+        Kind(op, of) => match f.clause_kind(cx, h, op) {
+            Some(k) => within(of, k),
+            None => true,
+        },
+        Terminates => !f.has_endless(h),
+        Shared => row.recv is Recv::Shared,
+        Forget => !row.finally,
+    }
+}
+
+// Whether the root's capability for parameter `of` gives what `n` asks: its clauses end, and none
+// aborts but `Throw`'s, its `Panic` being `terminal` (W-Root).
+fn root_meets(cx: &Cx, caps: Span<CapParam>, of: u32, n: What) -> Bool with Panic {
+    let Some(t) = cap_at(cx, caps, of) else { return true };
+    let What::Steady(op) = n else { return true };
+    let Some(o) = cx.prog.op(t.effect, op) else { return true };
+    !root_aborts(o.kind, op)
+}

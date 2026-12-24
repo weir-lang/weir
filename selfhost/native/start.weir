@@ -10,7 +10,7 @@ use native::lower::{Cx, Filled, in_memory, result_rep};
 use native::layout::{Tag};
 use native::expr::{signed};
 use native::mir::{Mir, Build, Code, FunId, Rep, Val, Cast, Test, Rt, Case, Inst as Do};
-use native::mir::{cast, load, past, test, each_use};
+use native::mir::{cast, load, past, select, test, each_use};
 use refuse::{Refuse, refuse};
 
 // How a value that is no enum or array is reported.
@@ -50,10 +50,11 @@ pub fn start(cx: &mut Cx, idx: &Index, main: FnId, m: &mut Mir) -> FunId with
         let value = if result_rep(cx, idx, ret).is_some() { Some(reg()) } else { None };
         let u = reg();
         if big { Code.call(FunId(0), &[v], u, value) } else { Code.call(FunId(0), &[], u, value) };
+        let u = ended(Val::Reg(u), &cx.finallies);
         let (left, back) = (label(), label());
-        put(Do::Unwinds(Val::Reg(u), left, back));
+        put(Do::Unwinds(u, left, back));
         put(Do::Label(left));
-        unwound(cx, Val::Reg(u));
+        unwound(cx, u);
         put(Do::Label(back));
         let v = match value {
             Some(r) => Val::Reg(r),
@@ -64,6 +65,19 @@ pub fn start(cx: &mut Cx, idx: &Index, main: FnId, m: &mut Mir) -> FunId with
     };
     m.finish();
     f
+}
+
+// Runs `finallies`, the root's around `main`, which left with the word `u`, unwinding or not: the
+// word they leave with, their own where one unwinds.
+fn ended(u: Val, finallies: &[FunId]) -> Val with Code {
+    let u = u;
+    for f in finallies {
+        let own = reg();
+        Code.call(*f, &[], own, None);
+        let unwinds = test(Test::Ne, Rep::Ptr, Val::Reg(own), Val::Null);
+        u = select(Rep::Ptr, unwinds, Val::Reg(own), u)
+    }
+    u
 }
 
 // Ends the run by what `main` unwound with: the word `u` is the address its payload is at.
@@ -108,13 +122,14 @@ fn visit(m: &Mir, w: &mut Walk, f: FunId, fills: Bool) with Alloc, Panic, Refuse
         let i = m.code[k];
         match i {
             Do::Call(_, _, g, _) => visit(m, w, g, false),
-            // `weir build` ran it while it compiled, and the program's own count is the same.
-            Do::Runtime(_, Rt::HeapAlloc, _) | Do::Runtime(_, Rt::ArenaInit, _) => refuse(
-                "a `const` that allocates while it is evaluated",
-                m.texts[usize::from(fun.label.0)].as_bytes(),
-            ),
+            // An allocation `weir build` made while it compiled: the run's count has none of it.
+            Do::Runtime(_, Rt::Malloc, _) | Do::Runtime(_, Rt::MallocFree, _) => (),
+            Do::Runtime(_, Rt::ArenaInit, _) | Do::Runtime(_, Rt::ArenaAlloc, _) => (),
+            Do::Runtime(_, Rt::ArenaResize, _) | Do::Runtime(_, Rt::ArenaDestroy, _) => (),
+            Do::Runtime(_, TrackedRegister, _) | Do::Runtime(_, RcRegister, _) => (),
+            Do::Runtime(_, TrackedTake, _) | Do::Runtime(_, TrackedNext, _) => (),
             // What only computes, or ends a run the checker's evaluation did not.
-            Do::Runtime(_, Rt::HeapFree, _) | Do::Runtime(_, Rt::Halt, _) => (),
+            Do::Runtime(_, Rt::Halt, _) => (),
             Do::Runtime(_, Rt::Fatal, _) | Do::Runtime(_, Rt::FatalBounds, _) => (),
             Do::Runtime(_, Rt::FatalDetail, _) => (),
             // The checker's evaluation traced nothing, and took none of the run's coins.
@@ -159,7 +174,7 @@ fn shown(cx: &mut Cx, idx: &Index, t: TyId) -> Shown with Panic, Refuse {
         Ty::Mutex(_) => Words("<mutex>"),
         Ty::Ptr(_, _) => Words("<ptr>"),
         Ty::Fn(_, _) => Words("<closure>"),
-        Ty::Arena | Ty::Tracked(_) => Words("<region>"),
+        Ty::Arena | Ty::Tracked(_) | Ty::Pool(_, _) => Words("<region>"),
         _ => refuse("the value of a `main` of this type", b"main"),
     }
 }

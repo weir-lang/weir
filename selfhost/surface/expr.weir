@@ -813,7 +813,15 @@ fn word_expr(p: &mut Parser, w: Word) with Alloc, Panic, Syntax, Fail {
         }),
         Word::New => form(p, Kind::ExprNew, new_rest),
         Word::Wrapping => form(p, Kind::ExprWrapping, body_rest),
-        Word::Shield => form(p, Kind::ExprShield, body_rest),
+        Word::Shield => form(p, Kind::ExprShield, |p| {
+            p.bump_kw();
+            if p.is_sym(Sym::LParen) {
+                p.fail_str(
+                    "`shield` starts a block, `shield { … }`: an op of that name is performed on its capability, `c.shield(…)`",
+                )
+            };
+            body(p)
+        }),
         Word::Unsafe => form(p, Kind::ExprUnsafe, body_rest),
         Word::Within if next.is_ident() => form(p, Kind::ExprWithin, |p| {
             p.bump_kw();
@@ -1121,20 +1129,56 @@ fn match_rest(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     p.bump_kw();
     scrutinee(p);
     let was = p.read_brace(Brace::Literal);
-    comma_list(p, Sym::LBrace, Sym::RBrace, |p| {
-        let n = p.open(Kind::Arm);
-        pattern(p);
-        if p.is_kw(Word::If) {
-            let n = p.open(Kind::ArmGuard);
-            p.bump_kw();
-            expr(p);
-            p.close(n)
+    p.expect_sym(Sym::LBrace);
+    while !p.is_sym(Sym::RBrace) && !p.is_eof() {
+        let ended = arm(p);
+        if p.eat_sym(Sym::Comma) || (ended && pattern_at(p)) { continue };
+        if p.is_sym(Sym::RBrace) { break };
+        if ended {
+            p.fail_str(
+                "a `match` arm whose body starts with a block ends at its `}`: to go on with an operator, write the block in parentheses, `(if c { a } else { b }) + 1`",
+            )
         };
-        p.expect_sym(Sym::FatArrow);
-        expr_or_assign(p);
-        p.close(n)
-    });
+        p.expected("`,` before the next arm, or `}`")
+    };
+    p.expect_sym(Sym::RBrace);
     p.reading = was
+}
+
+// A `match` arm, and whether its body is a block, which ends it as it ends a statement: only `.` and
+// `?` continue it, for `[`, `(`, `-` and `&` start the next arm's pattern.
+fn arm(p: &mut Parser) -> Bool with Alloc, Panic, Syntax, Fail {
+    let n = p.open(Kind::Arm);
+    pattern(p);
+    if p.is_kw(Word::If) {
+        let n = p.open(Kind::ArmGuard);
+        p.bump_kw();
+        expr(p);
+        p.close(n)
+    };
+    p.expect_sym(Sym::FatArrow);
+    if !starts_blocklike(p) {
+        expr_or_assign(p);
+        p.close(n);
+        return false
+    };
+    let m = p.mark();
+    primary_expr(p);
+    if !p.is_sym(Sym::LBracket) { postfix_tail(p, m) };
+    on_abort_tail(p, m);
+    let ended = match p.tree.last() {
+        Some(Form::Node(k)) => k.is_blocklike(),
+        _ => false,
+    };
+    p.close(n);
+    ended
+}
+
+// Whether a pattern may start here.
+fn pattern_at(p: &Parser) -> Bool with Panic {
+    range_end_at(p, 0)
+        || p.tok() is Tok::Ident(_) | Tok::Str | Tok::ByteStr | Tok::Sym(Sym::Amp | Sym::AndAnd)
+        || p.tok() is Tok::Sym(Sym::LParen | Sym::LBracket | Sym::DotDot | Sym::DotDotEq)
 }
 
 fn loop_rest(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
@@ -1284,17 +1328,9 @@ fn pattern_alt(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
             p.bump();
             range_end(p)
         },
-        _ if range_end_at(p, 0) => {
+        _ if literal_at(p, 0) => {
             range_end(p);
-            if p.eat_sym(Sym::DotDotEq) {
-                if !range_end_at(p, 0) {
-                    p.expected("an integer, byte or `char` literal: `a..=b`, or `a..`")
-                };
-                range_end(p)
-            } else if p.eat_sym(Sym::DotDot) && range_end_at(p, 0) {
-                // `a..b`; `a..` alone is open above.
-                range_end(p)
-            }
+            range_tail(p)
         },
         // A string literal, tested by equality.
         Tok::Str | Tok::ByteStr => p.bump(),
@@ -1322,7 +1358,10 @@ fn path_pattern(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     while p.eat_sym(Sym::ColonColon) {
         p.ident();
     };
-    if p.is_sym(Sym::LParen) {
+    if p.is_sym(Sym::DotDot) || p.is_sym(Sym::DotDotEq) {
+        // `A..=b`, `A..b` or `A..`, `A` a `const`.
+        range_tail(p)
+    } else if p.is_sym(Sym::LParen) {
         pattern_list(p, Sym::LParen, Sym::RParen, pattern)
     } else if p.is_sym(Sym::LBrace) {
         if !p.reading.bare { return struct_pattern_fields(p) };
@@ -1361,7 +1400,7 @@ fn bracket_pattern(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // An element of an array pattern: a pattern; the rest, `..` or `x @ ..`, which the element's `,` or
-// the closing `]` ends; or a segment `..[n]` or `x @ ..[n]`. A `..` before a literal is a range
+// the closing `]` ends; or a segment `..[n]` or `x @ ..[n]`. A `..` before a range's end is a range
 // open below, and `a..` one open above.
 fn array_elem(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     let named = p.is_ident() && p.is_sym_at(1, Sym::At);
@@ -1409,9 +1448,8 @@ fn segment_width(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     p.bump()
 }
 
-// Whether a literal pattern or a range's end starts `k` tokens on: an integer, byte or `char`
-// literal, or `-` and an integer.
-fn range_end_at(p: &Parser, k: usize) -> Bool with Panic {
+// Whether an integer, byte or `char` literal, or `-` and an integer, starts `k` tokens on.
+fn literal_at(p: &Parser, k: usize) -> Bool with Panic {
     match p.at(k).tok {
         Tok::Int(_) | Tok::Char => true,
         Tok::Sym(Sym::Minus) => p.at(k + 1).tok is Tok::Int(_),
@@ -1419,9 +1457,32 @@ fn range_end_at(p: &Parser, k: usize) -> Bool with Panic {
     }
 }
 
-fn range_end(p: &mut Parser) with Alloc, Panic {
-    p.eat_sym(Sym::Minus);
-    p.bump()
+// Whether a range pattern's end starts `k` tokens on: a literal, or a `const`'s path.
+fn range_end_at(p: &Parser, k: usize) -> Bool with Panic {
+    literal_at(p, k) || p.is_ident_at(k)
+}
+
+fn range_end(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    if !p.is_ident() {
+        p.eat_sym(Sym::Minus);
+        return p.bump()
+    };
+    p.ident();
+    while p.eat_sym(Sym::ColonColon) {
+        p.ident();
+    }
+}
+
+// What may follow the first end of a range: `..=b`, `..b` or `..`, open above.
+fn range_tail(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
+    if p.eat_sym(Sym::DotDotEq) {
+        if !range_end_at(p, 0) {
+            p.expected("an integer, byte or `char` literal, or a `const`: `a..=b`, or `a..`")
+        };
+        range_end(p)
+    } else if p.eat_sym(Sym::DotDot) && range_end_at(p, 0) {
+        range_end(p)
+    }
 }
 
 // `{ f: p, g, .. }`: `g` alone is `g: g`, and `..`, last, every field not named.

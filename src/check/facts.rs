@@ -763,7 +763,7 @@ impl<'p> Checker<'p> {
     ) {
         let lasting = when == WriteSpan::FromNow;
         let kept = |i: usize| keep != Some(Term::Field(i));
-        if ctx.in_elements(flow, place) {
+        if ctx.in_elements(flow, place) && !self.past_held_pointer(ctx, place) {
             // Fields of elements are read only through borrows lent from element storage.
             let fields = ctx.fields.borrow();
             let into = |o: &usize| ctx.is_element(*o);
@@ -797,7 +797,12 @@ impl<'p> Checker<'p> {
                 kept(i) && q.deref && named(q) && !self.handle_free(ctx, flow, q, &mut unique)
             });
         }
-        let storage = self.place_storage(ctx, flow, place);
+        let mut storage = self.place_storage(ctx, flow, place);
+        // And where a pointer on the way may point (`Loan::repoint`).
+        let may: Vec<usize> = (ctx.given(&storage))
+            .flat_map(|(_, l)| l.base.iter().copied())
+            .collect();
+        storage.extend(may);
         let lent = self.field_path(ctx, place).map(|(p, _)| p);
         if let Some(p) = &lent
             && !p.deref
@@ -875,7 +880,8 @@ impl<'p> Checker<'p> {
     /// what its footprint covers (`forget_handed`, `Footprint::All` where `foots` names none);
     /// any other field read through a borrow dies only where what the borrow reaches meets what
     /// that code writes (`held_writes`, `value_writes`), as R-Loan's handing check compares
-    /// them. Region storage written through handles, a callback parameter passed on and any
+    /// them, what it writes through the `&mut`s that place holds included (`**p = 5`, handed
+    /// `&mut c`). Region storage written through handles, a callback parameter passed on and any
     /// other value code may write through write what is unknown (`forget_unknown_writes`). An
     /// argument `opaque` says the callee sees only at its own type parameters, which no
     /// capability's effect names and no callback writes through, forgets nothing.
@@ -900,9 +906,23 @@ impl<'p> Checker<'p> {
             if !self.idx.may_write_through(ty) || opaque.get(i).copied().unwrap_or(false) {
                 continue;
             }
-            if lent(arg, ty).is_some() {
+            if let Some(l) = lent(arg, ty) {
                 let foot = foots.get(i).copied().unwrap_or(&Footprint::All);
                 self.forget_handed(ctx, flow, (arg, ty), foot);
+                // Its footprint says what it writes of the place, not what it does past it.
+                if matches!(ty, Ty::Borrow(_, held, _) if self.has_mut_borrow(held))
+                    && let Some(at) = self.loan_place(ctx, flow, &l.place())
+                {
+                    // Nor is the storage an element lies in, which its nodes reach, past it.
+                    let around: BTreeSet<usize> = (at.base.iter())
+                        .flat_map(|&e| ctx.element_ancestors(e))
+                        .flat_map(|e| {
+                            let of = &ctx.nodes.elements[&e].of;
+                            of - &ctx.contents(flow, of)
+                        })
+                        .collect();
+                    writes.extend(&self.behind_mut(ctx, flow, &at.base) - &around);
+                }
                 continue;
             }
             match c {

@@ -1,7 +1,11 @@
-// Core W's abstract syntax, as src/syntax/ast.rs has it, less what printing never reads (spans,
-// node ids, the checker's tables). A variant is written with its enum, `Ty::Named`, `Expr::New`,
-// `Kind::Tail`: many share their name with another enum's (`Ty::Unit`, `Expr::Unit`) or with a
-// built-in type (`Ty::Int`), which a bare name stays (reference.md §5.3).
+// Core W's abstract syntax, as src/syntax/ast.rs has it, less what printing never reads (byte
+// spans, node ids, the checker's tables). The line a declaration starts at is its `line`, 0 where
+// its builder says none, and an expression's an `Expr::At` around it, which the parser writes only
+// for a reader that asks (parse.weir `Parser::with_lines`).
+//
+// A variant is written with its enum, `Ty::Named`, `Expr::New`, `Kind::Tail`: many share their name
+// with another enum's (`Ty::Unit`, `Expr::Unit`) or with a built-in type (`Ty::Int`), which a bare
+// name stays (reference.md §5.3).
 //
 // No type here names a region: a tree is in the region of the `Alloc` its builder is handed,
 // which selfhost/roundtrip.weir makes an arena.
@@ -194,6 +198,7 @@ pub struct TypeParam {
     pub name: String,
     pub bound: TypeBoundDecl,
     pub default: Option<Ty>,
+    pub line: u32 = 0,
 }
 
 // Whether an op's clause may keep a `fn` parameter past the perform (R-Held).
@@ -214,6 +219,7 @@ pub struct Param {
     pub keep: Bool,
     pub mutable: Bool,
     pub out: Bool,
+    pub line: u32 = 0,
 }
 
 // A capability parameter.
@@ -226,6 +232,7 @@ pub struct CapParam {
     pub binder: Bool,
     pub effect_args: Buf<Ty>,
     pub reserve: Bool,
+    pub line: u32 = 0,
 }
 
 // `op: kind` in a bound.
@@ -294,20 +301,25 @@ pub struct OpDecl {
     pub row: Option<Buf<String>>,
     pub terminates: Bool,
     pub ensures: Buf<Ensure>,
+    pub line: u32 = 0,
 }
 
 // `ops` are the ones the effect declares itself; its capabilities also have its parents'.
 pub struct EffectDecl {
     pub name: String,
     pub parents: Buf<String>,
+    // The line of each parent; empty where the builder says none.
+    pub parent_lines: Buf<u32>,
     pub ops: Buf<OpDecl>,
     pub tparams: Buf<TypeParam>,
+    pub line: u32 = 0,
 }
 
 // `limit name = e;`.
 pub struct LimitItem {
     pub name: String,
     pub expr: BoundExpr,
+    pub line: u32 = 0,
 }
 
 // A bound expression: terms joined by `+`.
@@ -352,6 +364,8 @@ pub struct Edges: forget copy {
 pub struct DropDecl {
     pub caps: Buf<CapParam>,
     pub body: Block,
+    // Where the body starts.
+    pub line: u32 = 0,
 }
 
 pub struct StructDecl {
@@ -369,6 +383,7 @@ pub struct StructDecl {
     pub on_abort: Option<String>,
     pub drop: Option<DropDecl>,
     pub tparams: Buf<TypeParam>,
+    pub line: u32 = 0,
 }
 
 pub struct VariantDecl {
@@ -377,6 +392,7 @@ pub struct VariantDecl {
     pub fields: Buf<Ty>,
     // Each field's name, which reflection yields; empty where the fields have none.
     pub names: Buf<String>,
+    pub line: u32 = 0,
 }
 
 pub struct EnumDecl {
@@ -389,6 +405,7 @@ pub struct EnumDecl {
     pub align: Option<u64>,
     pub variants: Buf<VariantDecl>,
     pub tparams: Buf<TypeParam>,
+    pub line: u32 = 0,
 }
 
 pub enum FactOp: forget copy {
@@ -463,6 +480,9 @@ pub struct FnDecl {
     pub ensures: Buf<Ensure>,
     pub body: Block,
     pub tparams: Buf<TypeParam>,
+    pub line: u32 = 0,
+    // Its result type's.
+    pub ret_line: u32 = 0,
 }
 
 pub struct ExternDecl {
@@ -474,6 +494,8 @@ pub struct ExternDecl {
     // The `link` symbol, decoded.
     pub link: Option<Buf<u8>>,
     pub body: Option<Block>,
+    pub line: u32 = 0,
+    pub ret_line: u32 = 0,
 }
 
 pub struct ConstDecl {
@@ -481,6 +503,7 @@ pub struct ConstDecl {
     pub name: String,
     pub ty: Ty,
     pub body: Block,
+    pub line: u32 = 0,
 }
 
 // `canon<σ̄> E<τ̄> = H<ā>;`.
@@ -490,6 +513,7 @@ pub struct CanonDecl {
     pub effect_args: Buf<Ty>,
     pub handler: String,
     pub targs: Buf<Ty>,
+    pub line: u32 = 0,
 }
 
 // A handler's clause.
@@ -500,6 +524,7 @@ pub struct Clause {
     pub params: Buf<Param>,
     pub cont: Option<String>,
     pub body: Block,
+    pub line: u32 = 0,
 }
 
 pub enum Recv: forget copy {
@@ -543,6 +568,9 @@ pub struct HandlerDecl {
     pub finally_cap: Option<String>,
     pub tparams: Buf<TypeParam>,
     pub effect_args: Buf<Ty>,
+    pub line: u32 = 0,
+    // Its `finally`'s.
+    pub finally_line: u32 = 0,
 }
 
 // One name a `use` line imports: its path, the name it is bound to, whether only `r#name` reads
@@ -581,6 +609,8 @@ pub struct Program {
 pub struct Block {
     pub stmts: Buf<Stmt>,
     pub tail: Option<Box<Expr>>,
+    // The line of its `}`.
+    pub end: u32 = 0,
 }
 
 // `let name: ty = init;`.
@@ -588,6 +618,7 @@ pub struct LetStmt {
     pub name: String,
     pub ty: Option<Box<Ty>>,
     pub init: Expr,
+    pub line: u32 = 0,
 }
 
 // A statement: a `let`, boxed so that a statement is an expression's size.
@@ -622,6 +653,7 @@ pub struct Moved {
 pub struct FieldInit {
     pub name: String,
     pub value: Expr,
+    pub line: u32 = 0,
 }
 
 // What `new` builds.
@@ -641,6 +673,7 @@ pub struct VariantPat {
 pub struct MatchArm {
     pub pats: Buf<VariantPat>,
     pub body: Expr,
+    pub line: u32 = 0,
 }
 
 pub enum MatchMode: forget copy {
@@ -723,6 +756,8 @@ pub struct VariantMatch {
     pub binder: Option<String>,
     pub then: Box<Expr>,
     pub otherwise: Option<Box<Expr>>,
+    // The variant binder's.
+    pub line: u32 = 0,
 }
 
 // `if cond { then } else { otherwise }`.
@@ -811,6 +846,8 @@ pub struct OnAbortExpr {
 // forms' size, 48 bytes, and not for an `if`'s or a closure's. A boxed form holds its operand
 // expression in its box: boxing `if`, `par`, `dyn` and `on_abort` allocates nothing more.
 pub enum Expr {
+    // `e`, which starts at another line than the expression or item around it.
+    At(u32, Box<Expr>),
     Unit,
     Int(Int),
     Bool(Bool),
@@ -921,6 +958,7 @@ impl Clone for OriginRange = DeriveClone;
 impl Clone for OriginPath = DeriveClone;
 
 // The plain ones key the elaborator's interned types (selfhost/elab/types.weir).
+impl Eq for GroundAtom = DeriveEq;
 impl Eq for Kind = DeriveEq;
 impl Hash for Kind = DeriveHash;
 impl Eq for RegionClass = DeriveEq;
@@ -939,5 +977,9 @@ impl Eq for GroundSpec = DeriveEq;
 impl Hash for GroundSpec = DeriveHash;
 impl Eq for Edges = DeriveEq;
 impl Hash for Edges = DeriveHash;
+impl Eq for Recv = DeriveEq;
+impl Eq for Policy = DeriveEq;
+impl Eq for Dispatch = DeriveEq;
+impl Eq for Foreign = DeriveEq;
 impl Eq for FactOp = DeriveEq;
 impl Hash for FactOp = DeriveHash;

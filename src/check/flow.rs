@@ -1,5 +1,6 @@
 //! Flow-sensitive state: locals, scopes, ownership and origins per path.
 
+use super::loanstate::{Repoint, Spot, join_spot};
 use super::*;
 use factstate::{Affine, ElementRange, Term};
 
@@ -183,6 +184,10 @@ pub(super) struct LocalInfo {
     /// state holds and lend it to this code, out of its view (`Checker::op_results`); `None`:
     /// none.
     pub(super) lent: Option<Rc<[Ty]>>,
+    /// It stands for all it reaches, though typed as one position (what a `resume` value
+    /// borrows, `Ctx::answer`): no stand-in lies below it, so its type says nothing of what a
+    /// borrow of it may be (`Ctx::stood_ty`). A mark of the node, which a closure's copy keeps.
+    pub(super) whole: bool,
 }
 
 /// A local's type query answers (`LocalInfo::answers`): `Checker::type_answer`'s bits, asked
@@ -284,6 +289,7 @@ impl LocalInfo {
             exposed: false,
             decl: None,
             lent: None,
+            whole: false,
             moved_at: std::cell::Cell::new(None),
             answers: std::cell::Cell::default(),
         }
@@ -648,7 +654,7 @@ pub(super) struct HeadState {
     facts: factstate::Facts,
     uninit: BTreeMap<usize, BTreeSet<String>>,
     loans: BTreeMap<usize, super::loanstate::Loan>,
-    loan_ends: BTreeMap<usize, (super::loanstate::LoanEnd, Span)>,
+    loan_ends: BTreeMap<usize, super::loanstate::LoanEnded>,
 }
 
 impl HeadState {
@@ -702,10 +708,12 @@ impl HeadState {
                     behind,
                     path,
                     via,
+                    may,
                     what,
                     span,
                     lent,
                     holder,
+                    repoint,
                     recv,
                 } = loan;
                 let loan = super::loanstate::Loan {
@@ -714,10 +722,21 @@ impl HeadState {
                     behind: outer(behind),
                     path: path.clone(),
                     via: outer(via),
+                    may: (may.iter())
+                        .filter(|&(&(g, by), _)| g < n0 && by < n0)
+                        .map(|(&way, s)| {
+                            let s = Spot {
+                                base: outer(&s.base),
+                                path: s.path.clone(),
+                            };
+                            (way, s)
+                        })
+                        .collect(),
                     what: what.clone(),
                     span: *span,
                     lent: *lent,
                     holder: *holder,
+                    repoint: *repoint,
                     recv: *recv,
                 };
                 (l, loan)
@@ -802,6 +821,9 @@ impl HeadState {
                         changed = true;
                     }
                     changed |= super::loanstate::join_into(&mut b.path, &a.path);
+                    for (&way, s) in &a.may {
+                        changed |= join_spot(&mut b.may, way, s.clone());
+                    }
                 }
                 None => {
                     ctx.nodes.loans.insert(l, a.clone());
@@ -907,7 +929,12 @@ impl Origins {
             loans.remove(&x);
         }
     }
-    fn add(&mut self, locals: &[LocalInfo], id: usize, xs: impl IntoIterator<Item = usize>) {
+    pub(super) fn add(
+        &mut self,
+        locals: &[LocalInfo],
+        id: usize,
+        xs: impl IntoIterator<Item = usize>,
+    ) {
         let s = self.sets.entry(id).or_default();
         let mut added = Vec::new();
         for x in xs {
@@ -934,6 +961,16 @@ impl Origins {
         } else {
             self.sets.insert(id, Rc::new(s));
         }
+    }
+    /// The nodes that may be loans (`held_loans`), each with its holders, that `o` does not say
+    /// the same holders of.
+    pub(super) fn loans_apart<'a>(
+        &'a self,
+        o: &'a Origins,
+    ) -> impl Iterator<Item = (usize, &'a BTreeSet<usize>)> {
+        (self.loans.iter())
+            .filter(|&(l, hs)| o.loans.get(l) != Some(hs))
+            .map(|(&l, hs)| (l, hs))
     }
     /// Each local holds what it holds in either `self` or `o`.
     pub(super) fn join(&mut self, o: &Origins) {
@@ -1013,6 +1050,19 @@ impl Flow {
     /// paths that joined (`maybe`).
     pub(super) fn may_own(&self, id: usize) -> bool {
         self.get(id) || self.maybe.contains(&id)
+    }
+    /// Local `id` is gone; whether it was owned, and on only some paths, for `take_back`.
+    pub(super) fn give_up(&mut self, id: usize) -> (bool, bool) {
+        let was = (self.get(id), self.maybe.contains(&id));
+        self.set(id, false);
+        was
+    }
+    /// Local `id` is owned as `give_up` found it.
+    pub(super) fn take_back(&mut self, id: usize, (owned, maybe): (bool, bool)) {
+        self.set(id, owned);
+        if maybe {
+            self.maybe.insert(id);
+        }
     }
     pub(super) fn origins(&self, id: usize) -> &BTreeSet<usize> {
         self.origins.get(id)
@@ -1556,6 +1606,9 @@ pub(super) struct Ctx {
     /// written there (whose `cap_index` is empty): an executor among them is one a caller
     /// supplies, which the closure a task's callback is supplied with may name (R-Held clause 8).
     pub(super) unit_caps: Rc<BTreeSet<usize>>,
+    /// Each capability in view that is no parameter of the code unit, by uid: where its handler
+    /// is installed (R-Envelope clause 13).
+    pub(super) seats: BTreeMap<usize, Seat>,
     /// The types of the ghost terms facts name (`Term::Ghost`): an element range's bounds as
     /// they were when the call lent it, a parameter's values at entry.
     pub(super) ghosts: Vec<Ty>,
@@ -1700,8 +1753,9 @@ pub(super) struct NodeFacts {
     pub(super) loan_sites: BTreeMap<super::loanstate::LoanAt, usize>,
     /// Per `Loan` node, the place it lends.
     pub(super) loans: BTreeMap<usize, super::loanstate::Loan>,
-    /// Per ended `Loan` node, what last ended it and where, for the diagnostic.
-    pub(super) loan_ends: BTreeMap<usize, (super::loanstate::LoanEnd, Span)>,
+    /// Per ended `Loan` node, what last ended it, where, and the re-point it met it at if only
+    /// there, for the diagnostic.
+    pub(super) loan_ends: BTreeMap<usize, super::loanstate::LoanEnded>,
     /// The dead generation of each `Loan` node that has one, with its loan.
     pub(super) loan_gens: BTreeMap<usize, usize>,
     /// `&out` parameters and the referent each must initialise (R-Init).
@@ -1764,6 +1818,10 @@ impl NodeFacts {
             loan.base.retain(|&x| x < n0);
             loan.behind.retain(|&x| x < n0);
             loan.via.retain(|&x| x < n0);
+            loan.may.retain(|&(g, by), _| g < n0 && by < n0);
+            for s in loan.may.values_mut() {
+                s.base.retain(|&x| x < n0);
+            }
         }
         elements.retain(|&e, _| e < n0);
         *shared = shared.filter(|&s| s < n0);
@@ -1839,10 +1897,31 @@ impl NodeFacts {
             // Loans keep their places inside (R-Loan): a write in the body ends the captured ones.
             loans: (loans.iter())
                 .filter_map(|(l, loan)| {
+                    // One a capture may still hold keeps its place where nothing here holds the
+                    // loan itself.
+                    let (loan, repoint) = match loan.repoint {
+                        Some(Repoint::Past(of)) => match get(&of) {
+                            Some(of) => (loan, Some(Repoint::Past(of))),
+                            None => (loans.get(&of)?, Some(Repoint::Given)),
+                        },
+                        r => (loan, r),
+                    };
                     let loan = super::loanstate::Loan {
                         base: set(&loan.base),
                         behind: set(&loan.behind),
                         via: set(&loan.via),
+                        // One whose loan the body does not reach is told by this one's node.
+                        may: (loan.may.iter())
+                            .filter_map(|((g, by), s)| {
+                                let s = Spot {
+                                    base: set(&s.base),
+                                    path: s.path.clone(),
+                                };
+                                let here = |x| get(x).or_else(|| get(l));
+                                Some(((here(g)?, here(by)?), s))
+                            })
+                            .collect(),
+                        repoint,
                         ..loan.clone()
                     };
                     Some((get(l)?, loan))
@@ -2000,6 +2079,7 @@ impl Ctx {
             referents: _,
             cap_index: _,
             unit_caps: _,
+            seats: _,
             uninit_captures: _,
             closure_stores: _,
             param_foots: _,
@@ -2382,6 +2462,25 @@ impl Ctx {
     pub(super) fn storage_ty(&self, x: usize) -> Option<&Ty> {
         self.locals[x].storage_ty()
     }
+    /// The type of the storage node `x` stands for, as what a borrow may point into or be stored
+    /// in: `storage_ty`'s, or a stand-in's, the pointee of the borrow position it is typed by
+    /// (`receive`). `None` where one type does not say: a by-value parameter's referent stands
+    /// for what several positions point to, and a `resume` value's for all it reaches
+    /// (`LocalInfo::whole`).
+    pub(super) fn stood_ty(&self, x: usize) -> Option<&Ty> {
+        let l = &self.locals[x];
+        match (l.kind, l.ty()) {
+            (LocalKind::Referent, Ty::Borrow(_, t, _)) if !l.whole => Some(t),
+            _ => l.storage_ty(),
+        }
+    }
+    /// The storage node `x` is the current variant node of, if it is one (`variant_node`).
+    pub(super) fn variant_of(&self, x: usize) -> Option<usize> {
+        (self.locals[x].kind == LocalKind::Variant)
+            .then(|| (self.nodes.variants.iter()).find(|&(_, &v)| v == x))
+            .flatten()
+            .map(|(&s, _)| s)
+    }
     /// The name each node an `inside` list may name goes by in this unit: a capability
     /// parameter's instance and state, a borrow parameter's referents, a portable callback
     /// parameter's captures (`NodeFacts::inside_names`); and each capability parameter's
@@ -2489,6 +2588,7 @@ impl Ctx {
             referents: _,
             cap_index: _,
             unit_caps: _,
+            seats: _,
             uninit_captures: _,
             param_foots: _,
             fixed_params: _,
@@ -2795,6 +2895,7 @@ impl GlueUse {
     pub(super) fn absorb(&mut self, nested: GlueUse) {
         self.loans.extend(nested.loans);
         self.reenter_caps.extend(nested.reenter_caps);
+        self.kept.union(nested.kept);
     }
 }
 
@@ -2804,7 +2905,8 @@ impl GlueUse {
 /// per glue the loans it holds on its capability parameters with what was supplied for them
 /// (R-Loan). `own`: per glue, what it does by itself (`Acts::own`). `reenter_caps`: its
 /// R-NoReentry pairs (`InstSummary::cap_reenters`) over the uids supplied, which the
-/// destruction judged (`supply_glue`) and the code around it exports as a call's.
+/// destruction judged (`supply_glue`) and the code around it exports as a call's. `kept`: the
+/// R-Envelope records it could not judge, which that code exports too.
 #[derive(Default)]
 pub(super) struct GlueUse {
     pub(super) used: Vec<CapInfo>,
@@ -2814,6 +2916,7 @@ pub(super) struct GlueUse {
     pub(super) loans: Vec<(Loans, Vec<CapInfo>, String)>,
     pub(super) own: Vec<(String, Acts)>,
     pub(super) reenter_caps: Vec<(usize, usize)>,
+    pub(super) kept: VecSet<Kept>,
 }
 
 /// A drop body's ghost `get` atoms, by region name, and the storage it writes.

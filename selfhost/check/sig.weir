@@ -1,0 +1,475 @@
+// What each built-in takes and answers (docs/syntax.md "Built-ins", docs/core.md R-IntLit clause 4,
+// R-Bytes, R-RawRegion, R-GenCheck): one signature each, over one type `T`, the first operand of that
+// type's or the call's type argument.
+//
+// `Own` is an operand its built-in's function judges: check::builtin says which those are.
+use ast::{Mutability};
+use builtin::{Arith, Array, Bits, Cell, Convert, Device, Disk, Float, Fold, Generational, Lanes, Op};
+use builtin::{Raw, Slot, Sys, Tasks, View, Word};
+use check::types::{Ty};
+use elab::name;
+use elab::name::{Name};
+use token::{IntTy};
+
+// A type of a signature.
+pub enum Term: forget copy {
+    Own,
+    Is(Ty),
+    // `&U`.
+    Lent(Ty),
+    // `&Slice u8`, `&mut Slice u8`.
+    Bytes(Mutability),
+    // A type of the prelude's that takes no arguments.
+    Prelude(Name),
+    OptionOf(Ty),
+    // `Result<U, Int>`, a device op's.
+    ResultOf(Ty),
+    T,
+    OptionT,
+    // The unsigned integer as wide as the float `T`.
+    BitsOfT,
+    // The lane type of the vector `T`; `T` itself on a scalar.
+    Lane,
+    // A shift's: a `Lane`, on a scalar any unsigned width.
+    Amount,
+    // `Amount`, or on a vector one for each lane.
+    Amounts,
+    // `Bool`; of the vector `T`, the `Mask` of its lanes.
+    Truth,
+    // The array of the vector `T`'s lanes.
+    ArrayOfLanes,
+    // What the pointer or the handle `T` reaches, a borrow of it, and a view of several.
+    Target,
+    LentTarget(Mutability),
+    ViewOfTarget(Mutability),
+    // A pointer to what the pointer `T` reaches, in any region.
+    PointerToTarget,
+    // `Ptr[foreign] T`.
+    Foreign,
+    // What the `Slots` table `T` parks.
+    Parked,
+}
+
+// What `T` may be.
+pub enum Class: forget copy {
+    Any,
+    Fixed,
+    Unsigned,
+    // `Int` or a fixed-width integer.
+    Integer,
+    Float,
+    // A number, `Bool` or `char`.
+    Scalar,
+    // What memory holds as so many bytes: a fixed-width integer or a vector.
+    Word,
+    Vector,
+    Integers,
+    Mask,
+    // `Ptr[r] U`.
+    Pointer,
+    // `Gen[r] U`.
+    Handle,
+    Table,
+}
+
+// The capabilities named in `[…]`.
+pub enum Takes: forget copy {
+    None,
+    // One `Panic` (R-PanicSite).
+    Panic,
+    // One `Panic`, or none where the facts prove that it does not (R-Bytes).
+    MayPanic,
+    // One `Panic`, for a node that may be freed (R-GenCheck clause 7).
+    Checked,
+    Alloc,
+    // One of the root's device capabilities: `Reactor` or `Loopback`, `Sys` too, `Loopback` or
+    // `Sys` alone.
+    Device,
+    AnyDevice,
+    Loopback,
+    Sys,
+    // What the built-in's own rule admits.
+    Any,
+}
+
+pub enum Targs: forget copy {
+    Exactly(usize),
+    // The element type of a cell or a mutex, which its operand gives too.
+    AtMostOne,
+}
+
+pub struct Sig: forget copy {
+    pub params: &[Term],
+    pub ret: Term = Term::Own,
+    pub t: Class = Class::Any,
+    // Whether `T` may be a vector of lanes of its class.
+    pub lanes: Bool = false,
+    pub caps: Takes = Takes::None,
+    pub targs: Targs = Targs::Exactly(0),
+    // How many more operands, each a `usize`, may follow.
+    pub optional: usize = 0,
+}
+
+const UNIT: Term = Term::Is(Ty::Unit);
+const BOOL: Term = Term::Is(Ty::Bool);
+const INT: Term = Term::Is(Ty::Int);
+const STR: Term = Term::Is(Ty::Str);
+const U8: Term = Term::Is(Ty::Fixed(IntTy::U8));
+const U16: Term = Term::Is(Ty::Fixed(IntTy::U16));
+const U32: Term = Term::Is(Ty::Fixed(IntTy::U32));
+const USIZE: Term = Term::Is(Ty::Fixed(IntTy::Usize));
+const WAKER: Term = Term::Is(Ty::Waker);
+const VIEW: Term = Term::Bytes(Mutability::Shared);
+const VIEW_MUT: Term = Term::Bytes(Mutability::Mut);
+const FD: Term = Term::Lent(Ty::Fd);
+const GROUP: Term = Term::Lent(Ty::Group);
+const LAYOUT: Term = Term::Prelude(name::LAYOUT);
+const COUNTED: Term = Term::ResultOf(Ty::Fixed(IntTy::Usize));
+const OPENED: Term = Term::ResultOf(Ty::Fd);
+const DONE: Term = Term::ResultOf(Ty::Unit);
+
+pub fn sig(o: Op) -> Sig {
+    match o {
+        Arith(a) => arith(a),
+        Bits(b) => bits(b),
+        Convert(From | TryFrom | Wrap | Sat | Nearest) => {
+            Sig { params: &[Own], targs: Targs::Exactly(2) }
+        },
+        Float(f) => float(f),
+        View(v) => view(v),
+        Array(a) => array(a),
+        Word(w) => word(w),
+        Raw(r) => raw(r),
+        Lanes(l) => lanes(l),
+        Reduce(Add | Min | Max) => Sig { params: &[T], ret: Lane, t: Class::Vector },
+        Reduce(And | Or | Xor) => Sig { params: &[T], ret: Lane, t: Class::Integers },
+        Device(d) => device(d),
+        Cell(c) => cell(c),
+        Gen(g) => generational(g),
+        Slot(s) => slot(s),
+        Tasks(t) => tasks(t),
+        Sys(Run | Try) => Sig { params: &[Own], caps: Takes::Sys },
+        Sys(RunIn) => Sig { params: &[Own, Own], caps: Takes::Sys },
+        Sys(ParkTimeout) => Sig { params: &[INT], ret: BOOL },
+        Sys(MapBytes) => Sig { params: &[FD], ret: VIEW },
+        Disk(Unsynced) => Sig { params: &[INT], ret: INT, caps: Takes::Loopback },
+        Disk(Settle) => Sig { params: &[INT, INT], ret: INT, caps: Takes::Loopback },
+        Disk(Lose) => Sig { params: &[FD, INT], ret: INT, caps: Takes::Loopback },
+        Arena | Tracked | Pool => Sig { params: &[], caps: Takes::Alloc },
+        Replace | Swap => Sig { params: &[Own, Own] },
+        Unbox => Sig { params: &[Own], caps: Takes::Any },
+        Counted(_) => Sig { params: &[Own], caps: Takes::Alloc },
+        Clone(_) => Sig { params: &[Own] },
+        Unwrap => Sig { params: &[OptionT], ret: T, caps: Takes::Panic, targs: Targs::Exactly(1) },
+        Expect => {
+            Sig { params: &[OptionT, STR], ret: T, caps: Takes::Panic, targs: Targs::Exactly(1) }
+        },
+        PanicBounds => Sig { params: &[USIZE, USIZE], ret: Is(Ty::Never), caps: Takes::Panic },
+        PanicDetail => Sig { params: &[STR, VIEW], ret: Is(Ty::Never), caps: Takes::Panic },
+        SelectUnpredictable => Sig { params: &[BOOL, T, T], ret: T, t: Class::Scalar },
+        Coin => Sig { params: &[], ret: BOOL },
+        Choice => Sig { params: &[INT], ret: INT },
+        SpinLoop => Sig { params: &[], ret: UNIT },
+        Mutex => Sig { params: &[Own], targs: Targs::AtMostOne },
+        Fence(_) | Prefetch(_) => Sig { params: &[Own], ret: UNIT },
+    }
+}
+
+fn arith(a: Arith) -> Sig {
+    match a {
+        Add | Sub | Mul => Sig {
+            params: &[T, T],
+            ret: T,
+            t: Class::Integer,
+            lanes: true,
+            caps: Takes::Panic,
+        },
+        Shl | Shr => Sig {
+            params: &[T, Amounts],
+            ret: T,
+            t: Class::Integer,
+            lanes: true,
+            caps: Takes::Panic,
+        },
+        Div | Rem => Sig { params: &[T, T], ret: T, t: Class::Integer, caps: Takes::Panic },
+        AddProved | SubProved | DivProved | RemProved => {
+            Sig { params: &[T, T], ret: T, t: Class::Integer }
+        },
+        // The facts prove one amount, for every lane (R-OverflowFact).
+        ShlProved | ShrProved => {
+            Sig { params: &[T, Amount], ret: T, t: Class::Integer, lanes: true }
+        },
+        CheckedAdd | CheckedSub | CheckedMul | CheckedDiv | CheckedRem => {
+            Sig { params: &[T, T], ret: OptionT, t: Class::Integer }
+        },
+        SaturatingAdd | SaturatingSub | SaturatingMul => {
+            Sig { params: &[T, T], ret: T, t: Class::Integer, lanes: true }
+        },
+    }
+}
+
+fn bits(b: Bits) -> Sig {
+    match b {
+        And | Or | Xor => Sig { params: &[T, T], ret: T, t: Class::Integer, lanes: true },
+        Not => Sig { params: &[T], ret: T, t: Class::Integer, lanes: true },
+        CountOnes | LeadingZeros | TrailingZeros | SwapBytes => {
+            Sig { params: &[T], ret: T, t: Class::Fixed, lanes: true }
+        },
+        RotateLeft | RotateRight | MulHigh => {
+            Sig { params: &[T, T], ret: T, t: Class::Fixed, lanes: true }
+        },
+        CarrylessMul => Sig { params: &[T, T], ret: T, t: Class::Unsigned, lanes: true },
+    }
+}
+
+fn float(f: Float) -> Sig {
+    match f {
+        Add | Sub | Mul | Div | Rem | Min | Max => {
+            Sig { params: &[T, T], ret: T, t: Class::Float, lanes: true }
+        },
+        Neg | Abs | Sqrt | Floor | Ceil | Trunc | Round => {
+            Sig { params: &[T], ret: T, t: Class::Float, lanes: true }
+        },
+        MulAdd => Sig { params: &[T, T, T], ret: T, t: Class::Float, lanes: true },
+        IsNan => Sig { params: &[T], ret: Truth, t: Class::Float, lanes: true },
+        ToBits => Sig { params: &[T], ret: BitsOfT, t: Class::Float },
+        FromBits => Sig { params: &[BitsOfT], ret: T, t: Class::Float, targs: Targs::Exactly(1) },
+    }
+}
+
+fn view(v: View) -> Sig {
+    match v {
+        Len => Sig { params: &[VIEW], ret: USIZE },
+        At => Sig { params: &[VIEW, USIZE], ret: U8, caps: Takes::MayPanic },
+        Set => Sig { params: &[VIEW_MUT, USIZE, U8], ret: UNIT, caps: Takes::MayPanic },
+        Get => Sig { params: &[VIEW, USIZE], ret: OptionOf(Ty::Fixed(IntTy::U8)) },
+        Put => Sig { params: &[VIEW_MUT, USIZE, U8], ret: BOOL },
+        Slice => Sig { params: &[VIEW, USIZE, USIZE], ret: VIEW, caps: Takes::MayPanic },
+        SliceMut => {
+            Sig { params: &[VIEW_MUT, USIZE, USIZE], ret: VIEW_MUT, caps: Takes::MayPanic }
+        },
+        StrLen => Sig { params: &[STR], ret: USIZE },
+        StrByte => Sig { params: &[STR, USIZE], ret: U8, caps: Takes::MayPanic },
+        StrBytes => Sig { params: &[STR], ret: VIEW },
+        PutStr => Sig { params: &[VIEW_MUT, USIZE, STR], ret: USIZE, caps: Takes::Panic },
+        PutBytes => Sig { params: &[VIEW_MUT, USIZE, VIEW], ret: USIZE, caps: Takes::Panic },
+        Copy => Sig { params: &[VIEW_MUT, VIEW], ret: UNIT, caps: Takes::MayPanic },
+        AlignOffset => Sig { params: &[VIEW, USIZE], ret: USIZE },
+    }
+}
+
+fn array(a: Array) -> Sig {
+    match a {
+        Empty => Sig { params: &[], targs: Targs::Exactly(1) },
+        Repeat => Sig { params: &[Own, Own] },
+        Get | Ref | Mut => Sig { params: &[Own, USIZE], caps: Takes::MayPanic },
+        Replace => Sig { params: &[Own, USIZE, Own], caps: Takes::MayPanic },
+        View | ViewMut => Sig { params: &[Own] },
+    }
+}
+
+fn word(w: Word) -> Sig {
+    match w {
+        LoadLe | LoadBe => {
+            Sig {
+                params: &[VIEW, USIZE],
+                ret: T,
+                t: Class::Word,
+                caps: Takes::MayPanic,
+                targs: Targs::Exactly(1),
+            }
+        },
+        StrLoadLe | StrLoadBe => {
+            Sig {
+                params: &[STR, USIZE],
+                ret: T,
+                t: Class::Word,
+                caps: Takes::MayPanic,
+                targs: Targs::Exactly(1),
+            }
+        },
+        // The type it writes is named, or its operand's.
+        StoreLe | StoreBe => {
+            Sig {
+                params: &[VIEW_MUT, USIZE, T],
+                ret: UNIT,
+                t: Class::Word,
+                caps: Takes::MayPanic,
+                targs: Targs::AtMostOne,
+            }
+        },
+    }
+}
+
+fn raw(r: Raw) -> Sig {
+    match r {
+        AllocRaw => {
+            Sig { params: &[USIZE], caps: Takes::Alloc, targs: Targs::Exactly(1), optional: 1 }
+        },
+        ReallocRaw => Sig {
+            params: &[T, USIZE, USIZE],
+            ret: T,
+            t: Class::Pointer,
+            caps: Takes::Alloc,
+            optional: 1,
+        },
+        ResizeRaw => Sig {
+            params: &[T, USIZE, USIZE],
+            ret: BOOL,
+            t: Class::Pointer,
+            caps: Takes::Alloc,
+            optional: 1,
+        },
+        FreeRaw => Sig { params: &[T, USIZE], ret: UNIT, t: Class::Pointer, caps: Takes::Any },
+        DestroyRaw => Sig { params: &[T], ret: UNIT, t: Class::Pointer, caps: Takes::Any },
+        PtrOffset | PtrTag => Sig { params: &[T, USIZE], ret: T, t: Class::Pointer },
+        PtrRead => Sig { params: &[T], ret: Target, t: Class::Pointer },
+        PtrWrite => Sig { params: &[T, Target], ret: UNIT, t: Class::Pointer },
+        PtrRef => Sig { params: &[T], ret: LentTarget(Mutability::Shared), t: Class::Pointer },
+        PtrMut => Sig { params: &[T], ret: LentTarget(Mutability::Mut), t: Class::Pointer },
+        PtrCopy | PtrMove => {
+            Sig { params: &[T, PointerToTarget, USIZE], ret: UNIT, t: Class::Pointer }
+        },
+        PtrSlice => {
+            Sig { params: &[T, USIZE], ret: ViewOfTarget(Mutability::Shared), t: Class::Pointer }
+        },
+        PtrSliceMut => {
+            Sig { params: &[T, USIZE], ret: ViewOfTarget(Mutability::Mut), t: Class::Pointer }
+        },
+        PtrAlignOffset => Sig { params: &[T, USIZE], ret: USIZE, t: Class::Pointer },
+        PtrTagOf => Sig { params: &[T], ret: USIZE, t: Class::Pointer },
+        PtrIsNull => Sig { params: &[T], ret: BOOL, t: Class::Pointer },
+        PtrNull => Sig { params: &[], targs: Targs::Exactly(1) },
+        PtrFromAddr => Sig { params: &[USIZE], ret: Foreign, targs: Targs::Exactly(1) },
+        MemFromPtr => Sig { params: &[T, USIZE], t: Class::Pointer },
+        SlicePtr | BytesStorage | MemPtr | MemIntoPtr => Sig { params: &[Own] },
+        LayoutOf => Sig { params: &[], ret: LAYOUT, targs: Targs::Exactly(1) },
+        LayoutArray => Sig { params: &[USIZE], ret: LAYOUT, targs: Targs::Exactly(1) },
+        LayoutNew => Sig { params: &[USIZE, USIZE], ret: LAYOUT },
+        SizeOf | AlignOf => Sig { params: &[], ret: USIZE, targs: Targs::Exactly(1) },
+        CharFromU32 => Sig { params: &[U32], ret: Is(Ty::Char) },
+        AllocRef | LeakRef => Sig { params: &[Own, Own] },
+    }
+}
+
+fn lanes(l: Lanes) -> Sig {
+    match l {
+        Splat => Sig { params: &[Lane], ret: T, t: Class::Vector, targs: Targs::Exactly(1) },
+        Eq | Lt | Le | Gt | Ge => Sig { params: &[T, T], ret: Truth, t: Class::Vector },
+        Select => Sig { params: &[Own, Own, Own] },
+        Any | All => Sig { params: &[T], ret: BOOL, t: Class::Mask },
+        Bits => Sig { params: &[T], ret: Is(Ty::Fixed(IntTy::U64)), t: Class::Mask },
+        Count => Sig { params: &[T], ret: USIZE, t: Class::Mask },
+        First => Sig { params: &[T], ret: OptionOf(Ty::Fixed(IntTy::Usize)), t: Class::Mask },
+        Lane => Sig { params: &[T, USIZE], ret: Lane, t: Class::Vector },
+        WithLane => Sig { params: &[T, USIZE, Lane], ret: T, t: Class::Vector },
+        ToArray => Sig { params: &[T], ret: ArrayOfLanes, t: Class::Vector },
+        Reverse => Sig { params: &[T], ret: T, t: Class::Vector },
+        FromArray => Sig { params: &[Own] },
+        Lookup16 | Madd | SaturatingMadd => Sig { params: &[Own, Own] },
+        Bitcast => Sig { params: &[Own], targs: Targs::Exactly(1) },
+        Load => Sig { params: &[Own, USIZE], caps: Takes::MayPanic, targs: Targs::Exactly(1) },
+        Store => Sig { params: &[Own, USIZE, Own], caps: Takes::MayPanic },
+    }
+}
+
+fn device(d: Device) -> Sig {
+    match d {
+        Recv => Sig { params: &[FD, VIEW_MUT], ret: COUNTED },
+        Send => Sig { params: &[FD, VIEW], ret: COUNTED },
+        ReadAt | List => Sig { params: &[FD, VIEW_MUT, USIZE], ret: COUNTED },
+        WriteAt => Sig { params: &[FD, VIEW, USIZE], ret: COUNTED },
+        Openat => Sig { params: &[FD, VIEW, INT], ret: OPENED },
+        Close => Sig { params: &[Is(Ty::Fd)], ret: DONE },
+        Cwd => Sig { params: &[], ret: OPENED },
+        Mkdirat | Removeat => Sig { params: &[FD, VIEW], ret: DONE },
+        Renameat | Symlinkat => Sig { params: &[FD, VIEW, VIEW], ret: DONE },
+        Size => Sig { params: &[FD], ret: COUNTED },
+        Sync => Sig { params: &[FD], ret: DONE },
+        Statat => Sig { params: &[FD, VIEW, INT, VIEW_MUT], ret: COUNTED },
+        Fstat => Sig { params: &[FD, VIEW_MUT], ret: COUNTED },
+        Readlinkat => Sig { params: &[FD, VIEW, VIEW_MUT], ret: COUNTED },
+        Now | Realtime => Sig { params: &[], ret: INT },
+        Accept => Sig { params: &[FD], ret: OPENED },
+        Listen => Sig { params: &[U32, U16, INT], ret: OPENED },
+        Poll => Sig { params: &[FD, INT], ret: ResultOf(Ty::Int) },
+        Timeout => Sig { params: &[INT], ret: UNIT },
+        Connect => Sig { params: &[U32, U16], ret: OPENED },
+        Preopen => Sig { params: &[VIEW], ret: OPENED },
+        Getrandom => Sig { params: &[VIEW_MUT], ret: UNIT },
+        Shutdown => Sig { params: &[FD, INT], ret: DONE },
+        Sockname => Sig { params: &[FD, INT, VIEW_MUT], ret: COUNTED },
+    }
+}
+
+fn cell(c: Cell) -> Sig {
+    match c {
+        New | IntoInner => Sig { params: &[Own], targs: Targs::AtMostOne },
+        Load => Sig { params: &[Own, Own], targs: Targs::AtMostOne },
+        Store | Swap | Add | Sub | And | Or | Xor | Max | Min => {
+            Sig { params: &[Own, Own, Own], targs: Targs::AtMostOne }
+        },
+        CompareExchange | CompareExchangeWeak => {
+            Sig { params: &[Own, Own, Own, Own, Own], targs: Targs::AtMostOne }
+        },
+    }
+}
+
+fn generational(g: Generational) -> Sig {
+    match g {
+        New | Live => Sig { params: &[Own, Own] },
+        Free => Sig { params: &[Own, Own], caps: Takes::Checked },
+        Get => Sig { params: &[T], ret: Target, t: Class::Handle, caps: Takes::Checked },
+        Set => Sig { params: &[T, Target], ret: Target, t: Class::Handle, caps: Takes::Checked },
+    }
+}
+
+fn slot(s: Slot) -> Sig {
+    match s {
+        New => Sig { params: &[T], ret: WAKER, t: Class::Table },
+        Park => Sig { params: &[T, WAKER, Parked], ret: UNIT, t: Class::Table },
+        PushReady => Sig { params: &[T, Parked], ret: UNIT, t: Class::Table },
+        Take | TakeParked | TakeJoinedParked => {
+            Sig { params: &[T], ret: Parked, t: Class::Table }
+        },
+        Next | Parked | JoinedParked | Killed | GroupCancelled => {
+            Sig { params: &[T], ret: BOOL, t: Class::Table }
+        },
+        Wake => Sig { params: &[T, WAKER], ret: BOOL, t: Class::Table },
+        Drop | Done => Sig { params: &[T], ret: UNIT, t: Class::Table },
+        Label => Sig { params: &[T, INT], ret: INT, t: Class::Table },
+        LabelAt => {
+            Sig { params: &[T, INT, BOOL], ret: INT, t: Class::Table, caps: Takes::Loopback }
+        },
+        FailAt | ShortAt => {
+            Sig { params: &[T, INT, INT], ret: INT, t: Class::Table, caps: Takes::Loopback }
+        },
+        ReapAt | BytesAt => {
+            Sig { params: &[T, INT], ret: INT, t: Class::Table, caps: Takes::Loopback }
+        },
+        Enabled => Sig { params: &[T], ret: INT, t: Class::Table, caps: Takes::Loopback },
+        Submit => Sig { params: &[Own, WAKER, Own, Own], ret: UNIT, caps: Takes::Device },
+        Reap => Sig { params: &[T], ret: INT, t: Class::Table, caps: Takes::Device },
+        Inflight => Sig { params: &[T], ret: INT, t: Class::Table },
+        Cancel => Sig { params: &[T, WAKER], ret: UNIT, t: Class::Table, caps: Takes::Device },
+        CancelAll => Sig { params: &[T], ret: UNIT, t: Class::Table, caps: Takes::AnyDevice },
+        Kill => Sig { params: &[T, INT], ret: UNIT, t: Class::Table, caps: Takes::Device },
+        Group => Sig { params: &[T], ret: Is(Ty::Group), t: Class::Table },
+        GroupJoin => Sig { params: &[T, GROUP, Own], ret: UNIT, t: Class::Table },
+        GroupClose => Sig { params: &[T, Is(Ty::Group)], ret: UNIT, t: Class::Table },
+        GroupCancel => Sig { params: &[T, GROUP], ret: UNIT, t: Class::Table },
+    }
+}
+
+fn tasks(t: Tasks) -> Sig {
+    match t {
+        Queue => Sig { params: &[], ret: Is(Ty::NewQueue) },
+        Slots => Sig { params: &[], ret: Is(Ty::NewSlots), caps: Takes::Alloc },
+        Push => Sig { params: &[Own, Own], ret: UNIT },
+        Pop => Sig { params: &[Own] },
+        DropEmpty => Sig { params: &[Own], ret: UNIT },
+        Task => Sig { params: &[Own] },
+        TaskIn => Sig { params: &[GROUP, Own] },
+        Migrate => Sig { params: &[], ret: UNIT },
+    }
+}

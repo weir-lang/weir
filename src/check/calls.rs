@@ -75,6 +75,10 @@ pub(super) struct Args {
     /// The storage each borrow argument points to as it is checked (`lent_storage`), where a
     /// place names it: not the borrows its place is reached through, nor what it holds.
     pub(super) lent: Vec<Option<BTreeSet<usize>>>,
+    /// Per argument holding an `&mut` past which others lie, beside another argument or a
+    /// capability a borrow may be stored through, the loan of what a borrow of that stored
+    /// there lends (`Ctx::kept_loan`).
+    pub(super) kept: Vec<Option<usize>>,
     /// Whose continuations each argument holds (R-ContCapture, owners).
     pub(super) owners: Vec<Owner>,
     /// The `&mut` borrow local each argument writes through, whose own shapes a write through
@@ -377,6 +381,7 @@ impl Captures {
             referents: BTreeSet::new(),
             cap_index: BTreeMap::new(),
             unit_caps: ctx.unit_caps.clone(),
+            seats: ctx.seats.clone(),
             param_foots: Vec::new(),
             fixed_params: BTreeMap::new(),
             reentry: BTreeSet::new(),
@@ -1163,10 +1168,14 @@ impl<'p> Checker<'p> {
         // A `fn` value is never stored (W-FnValue clause 3), and its code stores no borrow
         // where it is handed on (W-ClosureBorrow clause 5): what it reaches lands nowhere.
         let (reached, owners): (Vec<BTreeSet<usize>>, Vec<BTreeSet<usize>>) =
-            (out.origins.iter().zip(&out.tys))
-                .map(|(o, t)| match t {
+            (out.origins.iter().zip(&out.tys).zip(&out.kept))
+                .map(|((o, t), kept)| match t {
                     Ty::Fn(..) => Default::default(),
-                    _ => (ctx.reach_atoms(flow, o), self.region_owners(ctx, t)),
+                    _ => {
+                        let mut reached = ctx.reach_atoms(flow, o);
+                        reached.extend(*kept);
+                        (reached, self.region_owners(ctx, t))
+                    }
                 })
                 .unzip();
         let parts = (
@@ -1341,6 +1350,21 @@ impl<'p> Checker<'p> {
                 let msg = "this closure holds a borrow of one capability parameter's state where another may enter that instance; that is checked only where it is called by name, against the capabilities supplied, so it cannot be handed on";
                 self.err(Rule::Loan, a.span, msg);
             }
+            // Nor does its holder see that it hands an op of one parameter code entering another.
+            if let (Some(Ty::Fn(..)), Some(c)) = (params.get(i), &info.closure)
+                && c.reenters_params()
+            {
+                let msg = "this closure hands an op of one of its capability parameters a closure that may enter another: that they are two instances is checked only where it is called by name, against the capabilities supplied, so it cannot be handed on";
+                self.err(Rule::NoReentry, a.span, msg);
+            }
+            // Nor that it hands an op code whose edges go through what the holder supplies
+            // (R-Envelope clause 14).
+            else if let (Some(Ty::Fn(..)), Some(c)) = (params.get(i), &info.closure)
+                && c.keeps_params()
+            {
+                let msg = "this closure hands a `once` or `linear` op a callback that may suspend or abort, one of them through its own capability parameters: which `with` encloses which is checked only where it is called by name, against the capabilities supplied, so it cannot be handed on";
+                self.err(Rule::Envelope, a.span, msg);
+            }
             // R-ShapeStable: the callee takes its borrow parameters' storage for unique.
             if let Some(s) = ctx.nodes.shared
                 && flow.reach(&info.origins).contains(&s)
@@ -1482,7 +1506,34 @@ impl<'p> Checker<'p> {
         self.handed(ctx, flow, (&out, params), given, span);
         // R-Escape: a later argument may move or destroy what an earlier one depends on.
         self.args_deps(ctx, flow, (&out, args), span);
+        for (i, (a, t)) in args.iter().zip(&out.tys).enumerate() {
+            // One lying past an `&mut` the operand is or holds.
+            let past = match t {
+                Ty::Borrow(Mutability::Mut, u, _) => self.has_mut_borrow(u),
+                t => self.has_mut_borrow(t),
+            };
+            let kept = if past {
+                // Asked only of an operand something lies behind: it walks the types beside it,
+                // and what the capabilities handed with it lend.
+                let beside = |ctx: &Ctx| {
+                    (out.tys.iter().enumerate()).any(|(j, t)| j != i && self.stored_through(t))
+                        || (ctx.scoped_caps().map(|(_, c)| c))
+                            .any(|c| c.node.is_some_and(|n| held.contains(&n)) && self.cap_holds(c))
+                };
+                let behind = |ctx: &Ctx, b: &BTreeSet<usize>| self.behind_mut(ctx, flow, b);
+                ctx.kept_loan(flow, a, &out.origins[i], (behind, beside))
+            } else {
+                None
+            };
+            out.kept.push(kept);
+        }
         out
+    }
+
+    /// Whether a callee handed a value of type `t` may store a borrow past it: at a holder
+    /// position whose type can hold one (R-Store clause 14).
+    fn stored_through(&self, t: &Ty) -> bool {
+        (self.holder_positions(t).list.iter()).any(|p| self.carries_borrow(&p.ty))
     }
 
     /// `value_deps` of each evaluated argument of a call at `span`, with what to write where
@@ -1844,7 +1895,8 @@ impl<'p> Checker<'p> {
     /// R-Escape clause 1) at every holder position of each argument's type and of each
     /// capability it is supplied (`caps`), so the storage each position names here gains it:
     /// - an argument's `&mut` pointee, through its holders, typed by the pointee: not the place
-    ///   the argument points to (its `lent` storage) nor the storage its place is reached
+    ///   the argument points to (its `lent` storage, or one a closure's capture may have been
+    ///   given, `Loan::repoint`) nor the storage its place is reached
     ///   through, their loans, nor, for an `&mut`, the shapes that place lies in, when only
     ///   that argument hands them: no callee leaves an `&mut` parameter's referent holding a
     ///   borrow of itself (R-Loan at its exits), and none reaches through its argument the
@@ -1935,7 +1987,7 @@ impl<'p> Checker<'p> {
                     _ => continue,
                 };
                 let held: BTreeSet<usize> = (stored.iter().copied())
-                    .filter(|&o| this.may_hold(ctx, x, o))
+                    .filter(|&o| this.may_hold(ctx, flow, ctx.stood_ty(x), o))
                     .collect();
                 if held.is_empty() {
                     continue;
@@ -1982,8 +2034,9 @@ impl<'p> Checker<'p> {
                 !extra.contains(&o)
                     && (handed.iter().enumerate()).all(|(j, s)| j == i || !s.contains(&o))
             };
+            let given = |o: usize| ctx.may_hold_only(&o);
             let kept: BTreeSet<usize> = (handed.iter().flatten().chain(extra).copied())
-                .filter(|&o| !ctx.points_at((&own, &shapes), o) || !only_here(o))
+                .filter(|&o| !(ctx.points_at((&own, &shapes), o) || given(o)) || !only_here(o))
                 .collect();
             // What the argument's own storage already points at, only it hands: a callee
             // storing it there again stores nothing new (the holder's re-point targets in a
@@ -2061,7 +2114,8 @@ impl<'p> Checker<'p> {
                 };
                 // An opaque value's type says nothing of what an elided payload may hold: its
                 // type does (`takes`).
-                let typed = |x: usize| !elided.is_empty() || self.may_hold(ctx, h, x);
+                let typed =
+                    |x: usize| !elided.is_empty() || self.may_hold(ctx, flow, ctx.stood_ty(h), x);
                 let held: BTreeSet<usize> = (all.iter().copied())
                     .filter(|&x| !has.contains(&x) && !on_way(x) && typed(x))
                     .collect();
@@ -2309,6 +2363,35 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// The places of the unit's state, named `state` (`self`), that `item` borrows `&mut` and a
+    /// value of type `holder` may borrow into, as paths below it (a field, or one inside it),
+    /// each with the borrow.
+    fn state_lent(
+        &self,
+        ctx: &Ctx,
+        item: ItemId,
+        holder: &Ty,
+        state: &str,
+    ) -> Vec<(Vec<Step>, Span)> {
+        let field = |f: &String| match (&ctx.clause, &ctx.self_ty) {
+            (Some(c), _) => (c.fields.iter().find(|p| p.name == *f)).map(|p| p.ty.clone()),
+            (None, Some(Ty::Named(n, _, args))) => self.idx.field_ty(n, args, f),
+            _ => None,
+        };
+        (self.live.lent_mut(item, state).iter())
+            .filter_map(|lent| {
+                let fields = &lent.fields;
+                let Some(t) = fields.first().and_then(field) else {
+                    return Some((vec![Step::Any], lent.span));
+                };
+                let inline = self.idx.inline_path(&t, &fields[1..]);
+                let path = if inline { &fields[..] } else { &fields[..1] };
+                (self.idx.may_borrow_into(holder, &t))
+                    .then(|| (below(path, lent.cut || !inline), lent.span))
+            })
+            .collect()
+    }
+
     /// A closure literal's body, checked against its type `fty` (`closure_ty`); `rparams` are
     /// its `for<…>` binders as written, `fty.rparams` their identities. `moves` are the locals a
     /// `move(…)` list moves into it (outer local and entry; R-Held clause 4) of literal `lit`.
@@ -2415,6 +2498,10 @@ impl<'p> Checker<'p> {
             if let Some(set) = flow.uninit.get(&id) {
                 iflow.uninit.insert(nid, set.clone());
             }
+            // One the code here may still change behind the facts' back changes so in the body.
+            if flow.facts.is_unstable(factstate::Term::Local(id)) {
+                iflow.facts.unsettle(factstate::Term::Local(nid));
+            }
             // And where a store made it borrow a capture, so one a store made depend on itself
             // does in the body too (`Flow::self_store`), and the body's own mark below does not.
             for (&(_, o), &s) in flow.stores.range((id, 0)..=(id, usize::MAX)) {
@@ -2442,20 +2529,19 @@ impl<'p> Checker<'p> {
         // spawned child, a callback), it is judged once, here (W-ClosureBorrow clause 6). A
         // capture is re-pointed by a store into its own storage (`r = &mut b`, `let pr = &mut
         // r`), or by a write through a reference, or a reference handed to a call or handler, of
-        // this item (`*pr = &mut b`, `f(pr)`). So it may hold borrows of the owned captures its
+        // this item (`*pr = &mut b`, `f(pr)`), where storage it points to may hold a borrow: its
+        // own changes by name alone. So it may hold borrows of the owned captures its
         // type may borrow into, of a parameter's referent and what `self`'s fields borrow, and
         // of their shape (`shape_of`, R-ShapeStable clause 3), through a non-unique path where
         // one reaches a shape behind a handle. Which of them a write through it lands on is its
-        // frontier, by its type (`frontier`): they are alternatives, held by no loan.
+        // frontier, by its type (`frontier`): they are alternatives. Those it may hold an `&mut`
+        // of, the places this item borrows so, it holds an exclusive loan of here too, taken by
+        // the time the body runs or not (`Loan::repoint`), and no fact names them.
         let owned: Vec<usize> = (0..cap.len()).filter(|&n| iflow.get(n)).collect();
         for nid in 0..cap.len() {
             let l = &inner.locals[nid];
-            let pointee = match l.ty() {
-                Ty::Borrow(_, t, _) => &**t,
-                t => t,
-            };
             let repointed = (self.live.stored(item, &l.name) && self.carries_borrow(l.ty()))
-                || (self.live.through(item) && self.carries_borrow(pointee));
+                || (self.live.through(item) && self.idx.repointed_unnamed(l.ty()));
             if !(l.captured && matches!(l.kind, LocalKind::Var(_)) && repointed) {
                 continue;
             }
@@ -2470,8 +2556,10 @@ impl<'p> Checker<'p> {
                                 self.idx.may_borrow_into(l.ty(), t.ty())
                             }
                             LocalKind::Referent => true,
-                            LocalKind::SelfState
-                            | LocalKind::Pending
+                            LocalKind::SelfState => {
+                                !self.state_lent(ctx, item, l.ty(), &t.name).is_empty()
+                            }
+                            LocalKind::Pending
                             | LocalKind::Instance
                             | LocalKind::State
                             | LocalKind::Frame
@@ -2500,7 +2588,65 @@ impl<'p> Checker<'p> {
             for &s in &shapes {
                 inner.locals[s].captured = true;
             }
-            iflow.add_origins(&inner.locals, nid, targets.into_iter().chain(shapes));
+            let mut given: Vec<(usize, Vec<Step>, Span)> = Vec::new();
+            if self.has_mut_borrow(inner.locals[nid].ty()) {
+                for &m in &targets {
+                    let t = &inner.locals[m];
+                    match t.kind {
+                        // A received `&mut` lends its storage under its own name and that of
+                        // each copy of it, so all of it stands for a place there; but where the
+                        // item spells each way in, those it borrows of it: below `x`, an `&mut`
+                        // parameter it never re-points nor reads whole.
+                        LocalKind::Referent => {
+                            let x = t.name.trim_start_matches('*');
+                            let lent = self.live.lent_mut(item, x);
+                            let spelled = t.name == x
+                                && !self.live.stored(item, x)
+                                && !self.live.read_bare(item, x);
+                            match t.ty() {
+                                Ty::Borrow(Mutability::Shared, ..) => {}
+                                Ty::Borrow(_, to, _) if spelled => {
+                                    for lent in lent {
+                                        let (f, cut) = (lent.behind.as_ref())
+                                            .map_or((&lent.fields, lent.cut), |(f, cut)| (f, *cut));
+                                        let inline = !f.is_empty() && self.idx.inline_path(to, f);
+                                        let f = if inline { &f[..] } else { &[] };
+                                        given.push((m, below(f, cut || !inline), lent.span));
+                                    }
+                                }
+                                _ => {
+                                    let at = lent.first().map_or(span, |l| l.span);
+                                    given.push((m, below(&[], true), at));
+                                }
+                            }
+                        }
+                        LocalKind::Var(_) => {
+                            for lent in self.live.lent_mut(item, &t.name) {
+                                // One below a borrow or a handle lies in other storage: all of
+                                // `m` stands for it.
+                                let inline = self.idx.inline_path(t.ty(), &lent.fields);
+                                let fields = if inline { &lent.fields[..] } else { &[] };
+                                given.push((m, below(fields, lent.cut || !inline), lent.span));
+                            }
+                        }
+                        LocalKind::SelfState => {
+                            let holder = inner.locals[nid].ty();
+                            let lent = self.state_lent(ctx, item, holder, &t.name);
+                            given.extend(lent.into_iter().map(|(path, at)| (m, path, at)));
+                        }
+                        // A field of its own node, in `finally` or drop glue.
+                        _ => given.push((m, below(&[], true), span)),
+                    }
+                }
+            }
+            let holder = inner.locals[nid].label();
+            let mut loans = Vec::with_capacity(given.len());
+            for (nth, (m, path, at)) in given.into_iter().enumerate() {
+                iflow.facts.unsettle(factstate::Term::Local(m));
+                loans.push(inner.repoint_loan((nid, nth), (m, path), &holder, at));
+            }
+            let to = targets.into_iter().chain(shapes).chain(loans);
+            iflow.add_origins(&inner.locals, nid, to);
         }
         // A captured capability whose `with` is in the enclosing code outlives none of that
         // code's storage bound inside the `with`, and is inside the rest: what the literal
@@ -2547,6 +2693,7 @@ impl<'p> Checker<'p> {
                 }
                 let uid = self.uid();
                 cap_param_uids.push(uid);
+                inner.seats.insert(uid, Seat::Literal(inner.level));
                 let (n, s) = self.bind_cap(&mut inner, &mut iflow, (&cp.name, &sig), None);
                 let mut info = CapInfo::new(sig, own, uid);
                 info.node = Some(n);
@@ -2595,6 +2742,7 @@ impl<'p> Checker<'p> {
             let closure =
                 (ctx.locals[id].closure.as_deref()).map(|c| Rc::new(c.remap(&|x| cap.inner(x))));
             let nid = self.declare(&mut inner, &mut iflow, &m.name, ty, closure, m.span);
+            self.bind_home(&mut inner, nid);
             let o = (flow.origins(id).iter())
                 .filter_map(|x| cap.inner(*x))
                 .collect();
@@ -2652,6 +2800,7 @@ impl<'p> Checker<'p> {
         self.expect_ty(ret, &ty, span);
         self.result_loans(&inner, &iflow, (&ty, &origins), "the closure", tail_at);
         if let Some((rf, vals)) = iflow.exits.remove(&(OUTER, false)) {
+            self.release_at_returns(&mut inner, &rf, &vals);
             for v in vals {
                 ty = join_ty(&ty, &v.ty).unwrap_or(ty);
                 origins.extend(v.origins.iter().copied());
@@ -2667,7 +2816,7 @@ impl<'p> Checker<'p> {
                     &tied,
                 );
             }
-            self.absorb(&inner, &mut iflow, rf, span);
+            self.absorb(&mut inner, &mut iflow, rf, span);
         }
         self.result_escape(
             &inner,
@@ -2695,6 +2844,7 @@ impl<'p> Checker<'p> {
         for &u in &cap_param_uids {
             eff.caps.remove(&u);
             eff.enters.remove(&u);
+            eff.takes.retain(|t| t.cap != u);
             eff.settle(u);
         }
         eff.unmigrate_through(&cap_param_uids);
@@ -3391,8 +3541,10 @@ impl<'p> Checker<'p> {
             ctx.release(flow, mark);
         }
         // A callback's or `dyn` box's body stores no borrow (W-ClosureBorrow clause 5, R-Dyn
-        // clause 4), so none of its arguments stores into another.
+        // clause 4), so none of its arguments stores into another. A closure's runs here, below,
+        // on what the operands lend: a borrow it stores takes its own loan where it is taken.
         if closure.is_some() {
+            a.kept.fill(None);
             a.locks = true;
             self.cross_args(ctx, flow, &a, &[], span);
         }
@@ -3616,6 +3768,7 @@ impl<'p> Checker<'p> {
         ctx.scopes.push(caps);
         ctx.scopes.push(Scope::default());
         let (mut lent, mut brought) = (Vec::new(), BTreeSet::new());
+        let mut given: BTreeSet<usize> = BTreeSet::new();
         for (i, p) in site.params.iter().enumerate() {
             let ty = (site.fty.params.get(i)).map_or(Ty::Error, |t| t.map_regions(inst));
             match params {
@@ -3641,6 +3794,18 @@ impl<'p> Checker<'p> {
                     let first = ctx.locals.len();
                     let (id, _) = self.declare_param(ctx, flow, (&p.name, region), ty, p.span);
                     flow.add_origins(&ctx.locals, id, brought.iter().copied());
+                    // The body writes through its parameter what the holder's `&mut`s point to:
+                    // the parts it is lent hold what a capture may have been given among them.
+                    given = (flow.reach(holder).into_iter())
+                        .filter(|l| ctx.may_hold_only(l))
+                        .collect();
+                    if !given.is_empty() {
+                        for r in first..ctx.locals.len() {
+                            if ctx.locals[r].kind == LocalKind::Referent {
+                                flow.add_origins(&ctx.locals, r, given.iter().copied());
+                            }
+                        }
+                    }
                     lent.extend(first..ctx.locals.len());
                 }
             }
@@ -3683,7 +3848,7 @@ impl<'p> Checker<'p> {
         if let RunParams::Lent(holder, landing) = params {
             let gained: BTreeSet<usize> = (lent.iter())
                 .flat_map(|&r| flow.reach(&(flow.origins(r) - &brought)))
-                .filter(|o| !lent.contains(o))
+                .filter(|o| !lent.contains(o) && !given.contains(o))
                 .collect();
             // A borrow of the payload stored into it: its holder holds a loan of its own storage
             // (R-Escape clause 4), as `s.b = &s.a` leaves `s` (decision 12634). The payload is
@@ -3702,7 +3867,7 @@ impl<'p> Checker<'p> {
             });
             for &x in holder {
                 let mut kept: BTreeSet<usize> = (gained.iter().copied())
-                    .filter(|&o| self.may_hold(ctx, x, o))
+                    .filter(|&o| self.may_hold(ctx, flow, ctx.stood_ty(x), o))
                     .collect();
                 if self_loan {
                     kept.insert(x);
@@ -5304,6 +5469,26 @@ impl<'p> Checker<'p> {
             }
             here.reenter_caps.insert((gx.uid, gu.uid));
         }
+        // Or hands code taking edges to a suspending op, whose `with` the handlers it takes them
+        // to must enclose (R-Envelope clause 13).
+        if !summary.kept.is_empty() {
+            let handed = |g: &str| {
+                let i = f.params.iter().position(|p| p.name == g);
+                let c = i.and_then(|i| closures.get(i)?.as_deref());
+                let mut calls = c.map_or_else(Vec::new, |c| c.opaque.clone());
+                let passed = i.and_then(|i| args.get(i));
+                calls.extend(
+                    passed
+                        .into_iter()
+                        .flat_map(|a| ctx.callback_args(std::slice::from_ref(a))),
+                );
+                (c.map(|c| c.eff.clone()), calls)
+            };
+            let who = format!("`{callee}`");
+            let supplied = |i: usize| got.get(i).cloned();
+            let at = (who.as_str(), span);
+            self.meet_kept(ctx, &summary.kept, supplied, handed, at, &mut here);
+        }
         let cbs = (f.params.iter().zip(&closures)).zip(&summary.callbacks);
         for (((p, c), sum), (a, o)) in cbs.zip(args.iter().zip(&per_arg)) {
             let Some(sum) = sum else { continue };
@@ -6679,6 +6864,11 @@ impl<'p> Checker<'p> {
             if !p.held {
                 let what = format!("an argument of `{cap}.{op}`");
                 self.reentry_arg(ctx, &mut eff, c.as_deref(), a, info.uid, &what, span);
+                let mut calls = c.as_deref().map_or_else(Vec::new, |c| c.opaque.clone());
+                calls.extend(ctx.callback_args(std::slice::from_ref(a)));
+                let code = (c.as_deref().map(|c| &c.eff), &calls[..]);
+                let at = KeptAt { who: &what, span };
+                self.keep_code(ctx, code, (&info, op), &at, &mut eff);
             }
             let Some(c) = c else { continue };
             if p.held {
@@ -8162,6 +8352,13 @@ impl<'p> Checker<'p> {
     }
 }
 
+/// The path of `fields`, then of an unknown step where the place lies somewhere below them
+/// (`Lent::cut`): a write below it meets whatever is there.
+fn below(fields: &[String], cut: bool) -> Vec<Step> {
+    let any = cut.then_some(Step::Any);
+    fields.iter().map(Step::field).chain(any).collect()
+}
+
 /// How a closure body run at its call binds its parameters (`Checker::run_closure_here`).
 #[derive(Clone, Copy)]
 pub(super) enum RunParams<'a> {
@@ -8353,6 +8550,11 @@ pub(super) fn call_eff(
         ed.a = !a_why.is_empty();
         let raise = c.raises_through(ops.as_ref());
         enter_cap(&mut e, c, (ed, raise), || a_why, None);
+        for (op, k) in &c.sig.kinds {
+            let mut ed = op_edges(*k, sh);
+            ed.a &= ops.as_ref().is_none_or(|o| o.contains(op.as_str()));
+            e.take(c, op, ed);
+        }
         // The ops the callee may abort through run their clauses there, escapes and all.
         if ed.a {
             c.escape_into(ops.as_ref(), &mut e);
