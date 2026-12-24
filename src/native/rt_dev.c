@@ -1935,12 +1935,62 @@ int weir_dev_preopen(const char *name, size_t n, const char *path) {
   return 0;
 }
 
-/* PREOPEN: a new descriptor of the directory handed under `name`, or ENOENT. A new open
- * directory, not a `dup` sharing the held one's offset, which LIST rewinds (`g_list_locks`). */
+/* The program's arguments, NULL-terminated (`weir_dev_args`): each hands the directory part of the
+ * path it names. */
+static char **g_args;
+
+void weir_dev_args(char **args) { g_args = args; }
+
+/* The length of path `p`'s directory part, a prefix of it, 0 for a bare name: what precedes its
+ * last component, or the whole path where that is `.` or `..` or the path is slashes alone.
+ * Trailing slashes are no part of it. `std::fs::named` and the driver's `directory_part` split
+ * alike. */
+static size_t directory_part(const char *p) {
+  size_t end = strlen(p);
+  while (end > 1 && p[end - 1] == '/') end--;
+  size_t at = end;
+  while (at > 0 && p[at - 1] != '/') at--;
+  size_t last = end - at;
+  if (last == 0 || (last == 1 && p[at] == '.') || (last == 2 && p[at] == '.' && p[at + 1] == '.')) return end;
+  while (at > 1 && p[at - 1] == '/') at--;
+  return at;
+}
+
+/* The path argument `i` names, or with `value` what follows its first `=` (`--out=/tmp/x`), NULL
+ * when it has none. */
+static const char *arg_path(size_t i, int value) {
+  const char *eq = value ? strchr(g_args[i], '=') : NULL;
+  return value ? (eq ? eq + 1 : NULL) : g_args[i];
+}
+
+/* Opens the first `n` bytes of `p` as a directory: its descriptor, or -1 with `errno`. */
+static int open_directory(const char *p, size_t n, int flags) {
+  char *path = xcalloc(1, n + 1);
+  memcpy(path, p, n);
+  int fd = open(path, flags | O_DIRECTORY | O_CLOEXEC);
+  int err = errno;
+  free(path);
+  errno = err;
+  return fd;
+}
+
+/* PREOPEN: a new descriptor of the directory handed under `name`, by `--dir` or as the directory
+ * part of a path an argument names, or ENOENT. A new open directory, not a `dup` sharing the held
+ * one's offset, which LIST rewinds (`g_list_locks`). */
 static int fs_preopen(const char *name, size_t n, int64_t *val) {
   for (size_t i = 0; i < g_npreopens; i++) {
     if (g_preopens[i].n == n && memcmp(g_preopens[i].name, name, n) == 0) {
       int d = openat(g_preopens[i].fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      if (d < 0) return errno;
+      *val = d;
+      return 0;
+    }
+  }
+  for (size_t i = 0; n && g_args && g_args[i]; i++) {
+    for (int value = 0; value < 2; value++) {
+      const char *p = arg_path(i, value);
+      if (!p || directory_part(p) != n || memcmp(p, name, n) != 0) continue;
+      int d = open_directory(p, n, O_RDONLY);
       if (d < 0) return errno;
       *val = d;
       return 0;
@@ -3795,12 +3845,23 @@ const char *weir_dev_confine(int64_t held) {
     if (rfd < 0) return confine_fail("Landlock refused the ruleset", errno);
     int err = 0;
     if (files) {
-      /* Beneath the working directory and each preopen, every right the ABI has but EXECUTE. */
+      /* Beneath the working directory, each preopen and the directory part of each path an
+       * argument names, every right the ABI has but EXECUTE. */
       uint64_t allow = rs.fs & ~LL_FS_EXECUTE;
       int cwd = open(".", O_PATH | O_DIRECTORY | O_CLOEXEC);
       err = cwd < 0 ? errno : ll_beneath(rfd, cwd, allow);
       if (cwd >= 0) close(cwd);
       for (size_t i = 0; !err && i < g_npreopens; i++) err = ll_beneath(rfd, g_preopens[i].fd, allow);
+      for (size_t i = 0; !err && g_args && g_args[i]; i++) {
+        for (int value = 0; !err && value < 2; value++) {
+          const char *p = arg_path(i, value);
+          size_t n = p ? directory_part(p) : 0;
+          int d = n ? open_directory(p, n, O_PATH) : -1;
+          if (d < 0) continue; /* no path, or a directory PREOPEN answers its errno of */
+          err = ll_beneath(rfd, d, allow);
+          close(d);
+        }
+      }
     }
     if (!err) {
       /* Every thread at once where the ABI has TSYNC; else the main thread, before the runtime

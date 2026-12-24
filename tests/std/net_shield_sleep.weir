@@ -1,0 +1,40 @@
+// A cancel does not reach a sleep under `shield`, by the scope's `cancel_scope()` under `Pool` or
+// by `Evented`'s `stop()`: the sleep runs out and the linear value held across it is consumed. The
+// checker gives the wait no abort edge, so a device that cancelled it left the value unconsumed
+// (`violation[linear]`, a hole; decision 16212). 11 on every path (tests/std.rs
+// `scope_programs_explore_one_outcome`).
+use std::net::{Evented};
+use std::task::{Pool, Scope, Tasks};
+use std::time::{Duration, sleep};
+
+struct Tx: linear {
+    n: Int,
+}
+
+// Holds a `Tx` across a shielded sleep and adds what it holds.
+fn held(n: Int, sum: &Atomic<Int>) with Tasks {
+    let t = Tx { n };
+    shield { sleep(Duration::from_millis(20)) };
+    let Tx { n: m } = t;
+    let _ = sum.fetch_add(m, SeqCst);
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let sum = atomic(0);
+    with Pool(slots(), 1, atomic(false)) {
+        with Scope(open()) {
+            fork(|| held(1, &sum));
+            sleep(Duration::from_millis(2));
+            cancel_scope()
+        }
+    };
+    with Evented(slots(), 1, atomic(false)) {
+        spawn(|| held(10, &sum));
+        sleep(Duration::from_millis(2));
+        stop()
+    };
+    sum.load(SeqCst)
+}
+
+//> outcome: value 11
+//> trace:

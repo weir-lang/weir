@@ -19,6 +19,7 @@ Metres in `k` kilometres, trapping past `Int`'s range.
 Committed interface (`units/len.iface`):
 
 ```text
-bound Panic: Panic { panic: terminal } any
+bound Panic: Panic any
+aborts: Panic.panic
 scheduling point: Panic not quiet
 ```

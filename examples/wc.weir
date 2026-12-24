@@ -8,9 +8,9 @@
 //   weir build -O examples/wc.weir -o wc && ./wc README.md && ./wc < README.md
 //   weir test examples/wc.weir       short reads, a failed read and files made in memory
 //
-// A program reaches only the files beneath the directory it runs in, the one directory the root
-// hands it (`cwd()`): `./wc /etc/hostname` is refused, and the diagnostic says so. The paths are
-// the arguments' bytes, never text: `std::env::arg(i)` answers a `Buf<u8>`. A file it cannot open
+// A program reaches only the files beneath a directory it is handed. `named(path)` opens the one a
+// command line's path lies in, so `./wc /etc/hostname ../a.txt` works: whoever ran it chose them.
+// The paths are the arguments' bytes, never text: `std::env::arg(i)` answers a `Buf<u8>`. A file it cannot open
 // or read is a diagnostic on the root's `Stderr`, `wc: <path>: <error>`, and the others are still
 // counted; `main` then returns status 1. Output that standard output did not take (a full disk,
 // a closed descriptor) is `wc: write error: <error>` and status 1, as coreutils has it; a pipe
@@ -19,7 +19,7 @@
 // (status 9, where coreutils prints its `write error` and exits 1).
 use std::buf::{Buf};
 use std::env::{arg, args_len};
-use std::fs::{Fs, Dir, Blocking, cwd};
+use std::fs::{Fs, Dir, Blocking, named};
 use std::error::{ErrorKind, kinded};
 use std::memfs::{MemFs, root};
 use std::scan::{blocks};
@@ -95,15 +95,15 @@ fn count(dir: &Dir, path: &[u8]) -> Result<Counted, ErrorKind> with Fs {
 }
 
 // Reports the error `e` of the file `path` as coreutils does, `wc: <path>: <error>`, the error in
-// `strerror`'s words (`ErrorKind`'s `Display`). `LeavesDirectory` is how a path that leaves the
-// working directory is refused, and wc names that directory, which the kind's text cannot.
+// `strerror`'s words (`ErrorKind`'s `Display`).
 fn diagnose(path: &[u8], e: ErrorKind) with Stderr {
-    match e {
-        LeavesDirectory => eprintln(
-            f"wc: {path}: outside the working directory (this program is only given the directory it runs in)",
-        ),
-        _ => eprintln(f"wc: {path}: {e}"),
-    }
+    eprintln(f"wc: {path}: {e}")
+}
+
+// The file `path` of the command line, counted, or the error opening it.
+fn count_named(path: &[u8]) -> Result<Counted, ErrorKind> with Fs, Sys {
+    let (dir, rest) = named(path)?;
+    count(&dir, rest)
 }
 
 // The decimal digits of `n`.
@@ -168,16 +168,12 @@ fn main() -> ExitCode with Sys, Env, Alloc, Stdin, Stdout, Stderr {
     let least = 1usize;
     let failed = false;
     with Blocking {
-        let Ok(d) = cwd() else {
-            Stderr.write("wc: cannot open the working directory\n");
-            return ExitCode::FAILURE
-        };
         for i in 0..n {
             let Some(p) = arg(i) else {
                 rows.push(None);
                 continue
             };
-            let row = match count(&d, &p) {
+            let row = match count_named(&p) {
                 Ok(f) => {
                     if let Some(k) = f.size { sizes +%= k } else { least = 7 };
                     if let Some(e) = f.err {

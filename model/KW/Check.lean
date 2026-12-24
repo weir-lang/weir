@@ -3409,18 +3409,18 @@ def UnitBounds.meet (b : UnitBounds) (ns : List Need) : UnitBounds :=
       | some (answer, resume) => { b with answer, resume }
       | none => b) b
 
-/-- Per effect, an op whose undeclared kind in a `pub` bound is stricter than its declared one
-(src/check/driver.rs `PUB_KINDS`). -/
-def PUB_KINDS : List (String × String × Kind) := [("Panic", "panic", .terminal)]
-
 /-- What a `pub` function's bound on `cp` assumes where it declares nothing (`pub_defaults`):
-`any` unless `migrates`, `local_` unless `cross`, and the kinds of `PUB_KINDS`. -/
+`any` unless `migrates`, and `local_` unless `cross`. -/
 def pubDefaults (cp : CapParam) : List Narrowing :=
   let opted := cp.bound.optIn.getD []
   (if opted.contains .migrates then [] else [.attr .any])
   ++ (if opted.contains .cross then [] else [.attr .local_])
-  ++ (PUB_KINDS.filter fun (e, op, _) => cp.effect == e && (cp.bound.kinds.lookup op).isNone).map
-    fun (_, op, k) => .kind op k
+
+/-- Whether bound `got`, inferred for a `pub` function's `cp`, is `declared` but for a `Panic`
+that must halt, which a signature declaring no kind leaves to inference (`infers_halt`). -/
+def haltInferred (cp : CapParam) (got declared : Bound) : Bool :=
+  cp.effect == "Panic" && cp.bound.kinds.isEmpty
+    && got == declared.narrow (.kind "panic" .terminal)
 
 /-- The bounds capability parameters `cps` start from (`start_bounds`): each one's declared
 bound over the default, and for a `pub` function the `pub` defaults. Malformed parts are left
@@ -10933,7 +10933,7 @@ def chkInst (fuel : Nat) (u : Inst) : M Summary := do
           { caps := start }
         if fd.isPub then
           for ((cp, got), declared) in (fd.caps.zip b.caps).zip start do
-            if got != declared then
+            if got != declared && !haltInferred cp got declared then
               errMsg "R-Bound" cp.line s!"`{f}` is `pub`, and its body needs a narrower bound on `{cp.name}`"
         return { s with bounds := b.caps }
   | .handler hn =>

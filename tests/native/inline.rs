@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::common::{self, OutputWithin, RUN_LIMIT, Scratch, TOOL_LIMIT};
 use super::cpu::{host_names, host_set};
-use super::{RtFlags, file_analysis, typed};
+use super::{RtFlags, covered, file_analysis, typed};
 use weir::native::{self, BuildOpts, EmitOpts, HintAll, OptLevel};
 use weir::prelude::Feature;
 use weir::syntax::InlineHint;
@@ -588,7 +588,7 @@ fn the_differentials_hints_reach_the_ir() {
 /// built at `-O2` with every lowered unit `#[inline(never)]`, then every unit `#[inline]`, then
 /// a seeded quarter of its units `#[inline(always)]` (held to the budget, as a user's are),
 /// prints with `--report` what its unhinted `-O2` build prints, on the simulated device with one
-/// thread per `par`.
+/// thread per `par`. A landing builds those of its scope (`Landing`).
 #[test]
 fn hinted_builds_print_what_unhinted_ones_print() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -612,7 +612,7 @@ fn hinted_builds_print_what_unhinted_ones_print() {
             one_in: 4,
         }),
     ];
-    let failures: Vec<String> = common::par_map(&files, |path| {
+    let failures: Vec<String> = common::par_map(&covered(files), |path| {
         let label = path
             .strip_prefix(root)
             .unwrap_or(path)

@@ -814,6 +814,7 @@ fn changed<'p>(old: &'p Program, new: &'p Program) -> Option<Changed<'p>> {
         canon_bounds,
         const_refs: _,
         unsafes: _,
+        unsafe_panics,
         items: _,
         interfaces,
         absent,
@@ -936,6 +937,8 @@ fn changed<'p>(old: &'p Program, new: &'p Program) -> Option<Changed<'p>> {
     ];
     if placed.contains(&false)
         || (interfaces, absent, packages) != (&new.interfaces, &new.absent, &new.packages)
+        // Read by a function's own check and by its callers', off no declaration of theirs.
+        || *unsafe_panics != new.unsafe_panics
     {
         return None;
     }

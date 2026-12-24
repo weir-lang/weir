@@ -1643,6 +1643,10 @@ rt_fns! {
     /// Before a park or submit in a program with groups: table, key, continuation, the
     /// `with` body's frame and the group word's offset; the slot keeps the continuation's group.
     SlotMark = "weir_rt_slot_mark" (Ptr, Ptr, Ptr, Ptr, I64) -> Void;
+    /// Before a suspending clause parks, readies or submits its continuation, in a program with
+    /// groups and some `shield`: the continuation, `SlotMark`'s body frame and offset, and whether
+    /// a `shield` covers the suspension, which its task's group word then says.
+    SlotShield = "weir_rt_slot_shield" (Ptr, Ptr, I64, I8) -> Void;
     SlotCancelled = "weir_rt_slot_cancelled" () -> I8;
     /// Adds to the shielded drives this thread is in, and answers how many it is in.
     ShieldDepth = "weir_rt_shield_depth" (I64) -> I64;

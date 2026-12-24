@@ -182,7 +182,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 payload: Payload::Abort(v),
                 sites: Sites::at(Some(at)),
             })?,
-            K::Complete { k, v: done } => {
+            K::Complete { k, v: done, .. } => {
                 self.dropped(None, "resumed value", v)?;
                 self.resume_cont(k, done)?
             }

@@ -1053,6 +1053,9 @@ enum K<'p> {
     Complete {
         k: Id,
         v: Option<Value<'p>>,
+        /// The op is a `once` `op_timeout`, whose completion a cancel request made before
+        /// `slot_take` takes back (R-Device clause 7).
+        sleep: bool,
     },
 }
 

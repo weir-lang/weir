@@ -43,9 +43,30 @@ impl<'p> FnBuilder<'_, '_, 'p> {
         let Some([a, b, len, b2, len2, x, y]) = self.device_operands(op, oargs)? else {
             return Ok(Lowered::of(None, Ty::Never));
         };
+        // No request reaches a wait a `shield` covers: it takes no A edge.
+        let once = if once {
+            let (d, h) = self.drive_here("slot_submit", span)?;
+            let sh = self.frame_field_place(h, d.frame, HField::Shield)?;
+            let asked = self.new_local(MirTy::Int);
+            let (covered, open, join) = (self.new_block(), self.new_block(), self.new_block());
+            self.branch_cold(Operand::Place(sh), covered, open);
+            for (bb, v) in [(covered, 0), (open, 1)] {
+                self.cur = Some(bb);
+                self.assign(
+                    Place::local(asked, MirTy::Int),
+                    Rvalue::Use(Operand::Int(v)),
+                );
+                self.terminate(Terminator::Goto(join));
+            }
+            self.cur = Some(join);
+            Operand::local(asked, MirTy::Int)
+        } else {
+            Operand::Int(0)
+        };
         let code = op.code();
         let (t, _) = self.table_addr(&args[0])?;
         let wa = self.waker_addr(w);
+        self.note_shield(&args[2], &k, span)?;
         self.slot_mark(&t, &wa, &k, span)?;
         self.rt(
             None,
@@ -62,7 +83,7 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 len2,
                 x,
                 y,
-                Operand::Int(i64::from(once)),
+                once,
                 Operand::Int(i64::from(loopback)),
             ],
         );

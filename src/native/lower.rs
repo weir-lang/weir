@@ -2072,6 +2072,7 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
         fb.enter_clause(self_lid, (frame_sname, decl, inst.ans), inst.site.clone());
         fb.in_clause = true;
         fb.in_shield = inst.in_shield;
+        fb.clause_suspends = fb.cx.kinds.kind(cl).suspends();
 
         fb.bind_frame_caps(self_lid, frame_sname, decl, &inst.caps, &inst.shielded)?;
 
@@ -3057,6 +3058,8 @@ struct FnBuilder<'c, 'a, 'p> {
     in_clause: bool,
     /// Lowering a clause body as run in a drive a `shield` encloses (`HandlerInst::in_shield`).
     in_shield: bool,
+    /// That clause suspends its performer, whose `HField::Shield` is then its perform's.
+    clause_suspends: bool,
     /// The suspending handler installation whose clauses or `finally` this code is in.
     drive_site: Option<String>,
     /// This is a `par` branch's function: a `slot_next` that must wait yields to the next branch.

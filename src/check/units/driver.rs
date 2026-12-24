@@ -487,7 +487,8 @@ impl<'p> Driver<'p> {
     /// way, is checked against the summaries the previous round published, then the round's
     /// summaries are published at once and the instances that used a changed one are queued
     /// for the next round, so the result does not depend on the order of checks. A round that
-    /// repeats an earlier state never ends, and is reported (`no_fixpoint`). Over more than
+    /// repeats an earlier state never ends, and is reported (`no_fixpoint`). An instance that
+    /// another queued one may still change waits for it (`hold_back`). Over more than
     /// one thread (`workers::THREADS`) and with no probe, workers run the checks ahead
     /// (`offer`), each taken back in this order (`check_instance`).
     fn run(&mut self, progress: Option<&dyn Fn(Progress)>) -> Vec<Diag> {
@@ -514,12 +515,13 @@ impl<'p> Driver<'p> {
         mut pool: Option<&mut Pool<'_, '_, 'p>>,
     ) -> Vec<Diag> {
         let mut states: Vec<RoundState> = Vec::new();
-        // Each round's state by its summaries' versions, to its first round.
-        let mut seen: HashMap<Vec<u32>, usize> = HashMap::new();
+        // Each round's state by its summaries' versions and its queue, to its first round.
+        let mut seen: HashMap<(Vec<u32>, BTreeSet<usize>), usize> = HashMap::new();
         let mut checked = 0;
         loop {
             let round = states.len() as u32 + 1;
             let mut done = Vec::new();
+            let held = self.hold_back();
             // The round's view, which the workers fork, made at its first offer.
             let mut base = None;
             loop {
@@ -549,12 +551,15 @@ impl<'p> Driver<'p> {
                     });
                 }
             }
+            self.unoffered.extend(&held);
+            self.work.extend(held);
             self.publish(done);
             if self.work.is_empty() {
                 return Vec::new();
             }
             let state: RoundState = self.view.state();
-            let k = *seen.entry(self.version.clone()).or_insert(states.len());
+            let at = (self.version.clone(), self.work.iter().copied().collect());
+            let k = *seen.entry(at).or_insert(states.len());
             if k < states.len() {
                 for id in &self.work {
                     self.insts[*id].queued = false;
@@ -564,6 +569,40 @@ impl<'p> Driver<'p> {
             }
             states.push(state);
         }
+    }
+
+    /// Takes out of the queue the instances that another queued one may still change, by the
+    /// summary reads found so far, unless the two are on one cycle: checked now, each would be
+    /// checked again once for every call between them. The first round, which has found no read,
+    /// holds none.
+    fn hold_back(&mut self) -> Vec<usize> {
+        if self.work.len() < 2 {
+            return Vec::new();
+        }
+        let callers: Vec<Vec<usize>> = (self.insts.iter())
+            .map(|i| i.callers.iter().copied().collect())
+            .collect();
+        let mut waits = vec![false; self.insts.len()];
+        // Components come callers first, so from the last each is decided before its callers.
+        for comp in tarjan(&callers).iter().rev() {
+            let wait = comp.iter().any(|&m| waits[m]);
+            if !wait && !comp.iter().any(|&m| self.insts[m].queued) {
+                continue;
+            }
+            for &m in comp {
+                for &c in &callers[m] {
+                    waits[c] = true;
+                }
+            }
+            // A cycle's own calls hold none of it back.
+            for &m in comp {
+                waits[m] = wait;
+            }
+        }
+        let held = self.work.iter().copied().filter(|&id| waits[id]).collect();
+        self.work.retain(|&id| !waits[id]);
+        self.unoffered.retain(|&id| !waits[id]);
+        held
     }
 
     /// Publishes a round's summaries; queues the instances that used one that changed.
@@ -1048,6 +1087,39 @@ mod tests {
         let ds = d.no_fixpoint(&[a, b]);
         let got: Vec<(Rule, Span)> = ds.iter().map(|d| (d.rule, d.span)).collect();
         assert_eq!(got, vec![(Rule::Bound, f.span)]);
+    }
+
+    /// A round checks no instance that another queued one may still change (`hold_back`): along a
+    /// chain of calls whose last function needs a `Panic` that halts, each caller is checked in
+    /// the first round and once after its callee's bound settles, not once a call below it. A
+    /// cycle's instances do not wait for each other.
+    #[test]
+    fn a_need_climbs_a_chain_of_calls_in_one_check_each() {
+        let checks = |last: &str| {
+            let mut src = format!("struct Tx: linear {{}}\n{last}\n");
+            for i in 1..40 {
+                src += &format!("fn f{i}[p: Panic](i: Int) -> Int {{ f{}[p](i) }}\n", i - 1);
+            }
+            src += "fn main[p: Panic]() -> Int { f39[p](1) }";
+            let prog = crate::Analysis::new("t.w", &src)
+                .into_program()
+                .expect("parses");
+            let (d, diags) = Driver::check_program(&prog, None);
+            assert!(diags.is_empty(), "{diags:?}");
+            let top = d.view.instance_of(Unit::Fn("f39")).expect("f39");
+            let bound = &d.summary(top).expect("checked").bounds[0];
+            assert!(bound.satisfies(&halts()), "the need did not reach `f39`");
+            d.ran.len()
+        };
+        let f0 = |rest: &str| {
+            checks(&format!(
+                "fn f0[p: Panic](i: Int) -> Int {{ let t = Tx {{}}; let v = if i > 9 {{ p.panic(\"x\") }} else {{ {rest} }}; discard t; v }}"
+            ))
+        };
+        let chain = f0("i");
+        assert!(chain <= 2 * 41, "{chain} checks of 41 functions");
+        // `f0` closes the cycle: every function on it is due with its callee.
+        assert!(f0("f39[p](i)") > chain);
     }
 
     /// A published summary's version is its place among the instance's distinct summaries, which

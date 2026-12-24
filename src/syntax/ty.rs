@@ -1649,6 +1649,12 @@ pub struct CapParam {
 }
 
 impl CapParam {
+    /// Whether a `pub` function's signature leaves to inference whether the `Panic` supplied for
+    /// `self` must halt (R-Bound clause 4): it declares no kind, and its interface entry says.
+    pub fn infers_halt(&self) -> bool {
+        self.effect == "Panic" && self.bound.kinds.is_empty()
+    }
+
     /// `self` with each effect argument mapped by `f`.
     pub fn map_effect_args(&self, mut f: impl FnMut(&Ty) -> Ty) -> CapParam {
         CapParam {

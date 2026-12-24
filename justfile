@@ -191,7 +191,9 @@ check:
 # model-diff builds only `kw`), model-diff, `kw` against weir over the route matrices
 # (`model-matrices-diff`) when the merge changes the model or a matrix, the
 # route matrices the merge adds or changes (and the loan, entry and product ones when src/check/ changed),
-# and the test binaries but scripts/land_dispatch.sh's `later` when src/, std/ or tests/ changed. A blessing that moves a file fails the
+# and the test binaries but scripts/land_dispatch.sh's `later` when src/, std/ or tests/ changed (the
+# native suite at -O0, over every program when the merge changes what they run on, else those it
+# changes and a tenth of the rest: `WEIR_NATIVE_SINCE`, tests/native.rs `Landing`). A blessing that moves a file fails the
 # landing: the branch merges master and blesses in its own worktree, where the moved interface is
 # reviewed. Only a merge that passes every step is fast-forwarded onto the checkout. No mutation
 # pass and no fuzzer runs here: they are `just background`'s, on master, and never block a landing.
@@ -313,7 +315,7 @@ land branch: _host-room
             mmd) set -- just model-matrices-diff $mmd ;;
             mats) set -- env -u WEIR just matrices $mats ;;
             # Builds the binaries and records how cargo runs each (the runner), running none.
-            tests) set -- env RUSTC_WRAPPER= CARGO_INCREMENTAL=0 XDG_CACHE_HOME="$tree/target/test-cache" WEIR_LAND_CAPTURE="$cap/run" cargo test -q --profile gate --no-fail-fast --config "target.$host.runner = ['$logs/runner']" ;;
+            tests) set -- env RUSTC_WRAPPER= CARGO_INCREMENTAL=0 XDG_CACHE_HOME="$tree/target/test-cache" WEIR_NATIVE_SINCE="$start" WEIR_LAND_CAPTURE="$cap/run" cargo test -q --profile gate --no-fail-fast --config "target.$host.runner = ['$logs/runner']" ;;
             t:*) start_bin "$id" "$cpus"; return ;;
         esac
         launch "$id" "$cpus" "$tree" "$log" "$@"
@@ -466,6 +468,8 @@ _deep-steps logs base seed jobs="" *flags:
     step "selfhost_elab" env CARGO_INCREMENTAL=0 XDG_CACHE_HOME={{test_cache}} cargo test -q --profile gate --test selfhost_elab
     step "selfhost_native" env CARGO_INCREMENTAL=0 XDG_CACHE_HOME={{test_cache}} cargo test -q --profile gate --test selfhost_native
     step "selfhost_check" env CARGO_INCREMENTAL=0 XDG_CACHE_HOME={{test_cache}} cargo test -q --profile gate --test selfhost_check
+    # The suites check on one thread (.cargo/config.toml): here on several, to the same verdicts.
+    step "checks on 4 threads" env WEIR_CHECK_THREADS=4 CARGO_INCREMENTAL=0 XDG_CACHE_HOME={{test_cache}} cargo test -q --profile gate --test corpus --test std
     step "mutants-owed" just mutants-owed "{{base}}" "{{jobs}}" --no-defer {{flags}}
     step "gen 100000 6600" just gen 100000 6600
     step "mutate 600 WEIR_MUT_SEED=$seed (replay: WEIR_MUT_SEED=$seed WEIR_MUT_REPLAY=<i> just mutate 600)" env WEIR_MUT_SEED=$seed just mutate 600

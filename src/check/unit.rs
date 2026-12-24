@@ -184,7 +184,7 @@ impl<'p> Checker<'p> {
         iface: bool,
         check: impl Fn(&mut Self, &UnitBounds) -> InstSummary,
     ) -> (UnitBounds, InstSummary) {
-        let mark = self.probe.as_ref().map(|p| p.mark());
+        let mark = self.pass_mark();
         let mut b = start;
         loop {
             self.unit = Some(Vec::new());
@@ -195,12 +195,22 @@ impl<'p> Checker<'p> {
             if !b.meet(cs) {
                 return (b, s);
             }
-            self.diags.clear();
-            self.seen.clear();
-            self.loan_reports.clear();
-            if let (Some(p), Some(m)) = (&mut self.probe, mark) {
-                p.rollback(m);
-            }
+            self.forget_pass(mark);
+        }
+    }
+
+    /// Where the probe stands before a check of the current unit, for `forget_pass`.
+    pub(super) fn pass_mark(&self) -> Option<usize> {
+        self.probe.as_ref().map(|p| p.mark())
+    }
+
+    /// Drops what the checks of the current unit since `mark` reported: another replaces them.
+    pub(super) fn forget_pass(&mut self, mark: Option<usize>) {
+        self.diags.clear();
+        self.seen.clear();
+        self.loan_reports.clear();
+        if let (Some(p), Some(m)) = (&mut self.probe, mark) {
+            p.rollback(m);
         }
     }
 
@@ -435,10 +445,37 @@ impl<'p> Checker<'p> {
     /// The bounds `f`'s capability parameters start from: each declared bound over the top of
     /// its effect, with the `pub` defaults (`pub_defaults`) for a `pub` function and the clause
     /// rows its bound admits as default row, which R-BoundSupply already demands of callers.
-    /// Malformed parts are left out here and reported by `check_declared_bounds`.
+    /// The `unsafe` code a `pub` function reaches declares what its signature leaves to
+    /// inference (`unsafe_halts`); its entry adds nothing to what its body needs. Malformed
+    /// parts are left out here and reported by `check_declared_bounds`.
     pub(super) fn declared_bounds(&self, f: Callee) -> Vec<CapBound> {
+        let own = f.public && self.unsafe_halts(f.name);
+        self.bounds_halting(f, |_| own)
+    }
+
+    /// `f`'s declared bounds, each parameter whose `Panic` the signature leaves to inference
+    /// (`CapParam::infers_halt`) asking for one that halts where `halt` says so.
+    pub(super) fn bounds_halting(
+        &self,
+        f: Callee,
+        halt: impl Fn(&CapParam) -> bool,
+    ) -> Vec<CapBound> {
         let bound = f.bound.and(self.idx.fn_bound(f.name));
-        self.start_bounds(f.caps, bound, f.public)
+        let mut bounds = self.start_bounds(f.caps, bound, f.public);
+        for (p, b) in f.caps.iter().zip(&mut bounds) {
+            if f.public && p.infers_halt() && halt(p) {
+                *b = b.narrow(&halts());
+            }
+        }
+        bounds
+    }
+
+    /// Whether the `unsafe` code `pub` function `f` reaches in its file is why its undeclared
+    /// `Panic` must halt: inference sees no invariant of raw storage that a panic unwinding
+    /// between two of its operations would break, so its author says that none does, by
+    /// `{panic: raise}`.
+    pub(super) fn unsafe_halts(&self, f: &str) -> bool {
+        self.idx.program().unsafe_panics.iter().any(|n| n == f)
     }
 
     /// `declared_bounds` for any capability parameter list, with the bound's rows, if any.

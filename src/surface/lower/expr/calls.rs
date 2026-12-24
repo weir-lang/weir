@@ -271,6 +271,7 @@ impl BodyLowerer<'_> {
             }
         };
 
+        let targs_written = targs;
         let targs = match targs {
             Some(ts) => self.written_targs(ts, &hsig.tparams, span),
             None => {
@@ -279,6 +280,30 @@ impl BodyLowerer<'_> {
             }
         };
         let inst = self.instantiate(&hsig.tparams, targs);
+
+        // `with Pool(…) { v }`: the value leaves through a local, `with_value`. Whether the body
+        // has one is known once it is lowered, which is then undone. A body holding another such
+        // `with` lowers it each time, so what is found is kept: at `n` deep, finding it again at
+        // each would lower the innermost 2ⁿ times.
+        let parks = hsig.parks_its_body();
+        let valued = |this: &mut Self| {
+            let shown = this.env.scope.declared_name(&h_name).to_string();
+            let with = |body| ast::ExprKind::With {
+                binder: binder.cloned(),
+                target: target.to_vec(),
+                targs: targs_written.map(<[_]>::to_vec),
+                caps: caps.map(<[_]>::to_vec),
+                args: args.map(<[_]>::to_vec),
+                body,
+            };
+            this.with_value(&shown, with, body, span, expected)
+        };
+        let found = |s: &Seen| matches!(s, Seen::BodyValue).then_some(());
+        if parks && (body.tail.as_deref()).is_some_and(|v| self.seen(v, found).is_some()) {
+            return valued(self);
+        }
+        let temps = self.temps.last().map_or(0, Vec::len);
+        let start = parks.then(|| self.mark());
 
         let declared_answer = matches!(hsig.answer, HandlerAnswer::Declared(..));
         let handler_answer = hsig.answer.ty().map(|at| inst.ty(at));
@@ -343,6 +368,28 @@ impl BodyLowerer<'_> {
         );
         let (core_body, body_ty) = self.lower_block_in_current_scope(body, body_exp);
         self.pop_scope();
+
+        if let Some(start) = start {
+            let has_value = match self.infer.shallow_resolve(&body_ty) {
+                ITy::Unit | ITy::Never | ITy::Error => false,
+                ITy::Var(_) => {
+                    self.infer.is_literal(&body_ty) || self.infer.is_float_literal(&body_ty)
+                }
+                _ => body.tail.is_some(),
+            };
+            if !has_value {
+                self.infer.commit(start.snap);
+            } else {
+                self.rollback(start);
+                if let Some(pre) = self.temps.last_mut() {
+                    pre.truncate(temps);
+                }
+                if let Some(v) = &body.tail {
+                    self.see(v, Seen::BodyValue);
+                }
+                return valued(self);
+            }
+        }
 
         let with_ty = match (&body_ty, &handler_answer) {
             (ITy::Never, Some(ans)) => ans.clone(),

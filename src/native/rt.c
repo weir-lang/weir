@@ -540,7 +540,8 @@ void weir_rt_signal(const char *s) {
     rt_leave();
 }
 
-// The root `Stderr.write(s)`: to fd 2, or with `--report` a `stderr:` event of `s` without its
+// The root `Stderr.write(s)`: to fd 2 after what the root `Stdout` buffered, so a file or a
+// terminal both go to holds them in the order written (decision 16219), or with `--report` a `stderr:` event of `s` without its
 // final `\n`, which the trace's separator stands for (decision 4212), as the interpreter's.
 void weir_rt_stderr(const char *s) {
     Text t = str_text(s);
@@ -549,6 +550,7 @@ void weir_rt_stderr(const char *s) {
         if (t.n > 0 && t.p[t.n - 1] == '\n') t.n--;
         push_fmt("stderr:", t);
     } else {
+        out_flush_locked();
         stream_put(stderr, &err_failed, t.p, t.n);
     }
     rt_leave();
@@ -602,6 +604,7 @@ void weir_rt_stderr_bytes(const char *b, int64_t n) {
     const unsigned char *p = (const unsigned char *)b;
     size_t len = n > 0 ? (size_t)n : 0;
     if (!report) {
+        out_flush_locked();
         stream_put(stderr, &err_failed, p, len);
         rt_leave();
         return;
@@ -3106,10 +3109,14 @@ static int dev_queue_cancel(DevWorker *dw, int w, int64_t key) {
     return 1;
 }
 
-// Timed parks in flight that reached no worker (`dev_submit_unattached`), changed under the runtime
-// lock, read atomically by a nap: while any is, every thread bounds its waits by the earliest
-// deadline (`park_due`), kernel waits included (`dev_pump`, `dev_pump_idle`).
-static int64_t unattached_parks = 0;
+// Sleeps and timed parks in flight that reached no worker (`dev_submit_unattached`), changed under
+// the runtime lock, read atomically by a nap: while any is, every thread applies those that
+// complete (`unattached_apply`) before it waits and bounds its wait by the earliest deadline
+// (`park_due`), kernel waits included (`dev_pump`, `dev_pump_idle`). No reaper need be waiting:
+// an executor's threads may all be in `slot_next` while tasks block theirs (decision 16224).
+static int64_t unattached_timers = 0;
+
+static int unattached_apply(void);
 
 // Under the runtime lock: a `once` op's cancel (decision 390), for slot `s` seen in flight at
 // generation `gen`. Its owner issues the kernel cancel (`dev_queue_cancel`). The owner completes
@@ -3120,12 +3127,11 @@ static void dev_cancel_slot(WeirSlot *s, int64_t gen) {
     // the state read after it (acquire) is that submit's or later, which the checks below reject.
     int w = __atomic_load_n(&s->dev_worker, __ATOMIC_ACQUIRE);
     if (w < 0) {
-        // An op that reached no worker (`dev_submit_unattached`) has its result: completion wins,
-        // but for a timed park, which the cancel completes now, so its reaper is woken. Its entry
-        // is applied under the runtime lock, held here.
+        // A timer that reached no worker (`dev_submit_unattached`): the cancel completes it now,
+        // under the runtime lock, held here.
         if (slot_tag(s) == tag_of(gen, SLOT_INFLIGHT)) {
             s->cancel |= s->once;
-            if (dev_real && s->pend.op == WEIR_DEV_PARK_TIMEOUT) rt_wake();
+            if (unattached_apply()) rt_wake();
         }
         return;
     }
@@ -3153,7 +3159,7 @@ static uint8_t park_wake(WeirSlot *s, int64_t gen) {
         if (slot_tag(s) == tag_of(gen, SLOT_INFLIGHT) && s->pend.op == WEIR_DEV_PARK_TIMEOUT &&
             !s->woken) {
             s->woken = woke = 1;
-            if (dev_real) rt_wake(); // one that reached no worker completes now: its reaper goes on
+            if (unattached_apply()) rt_wake(); // one that reached no worker completes now
         }
         rt_leave();
         return (uint8_t)woke;
@@ -3258,11 +3264,12 @@ static void dev_drain_apply(const WeirDevCqe *cq, int n, int locked) {
 // Forward, under the runtime lock: the earliest deadline ahead of a timed park that reached no
 // worker, INT64_MAX when none waits.
 static int64_t park_due(void);
+static int dev_timer(int64_t op);
 
-// After a kernel wait bounded by deadline `due`, under the runtime lock: once it has passed, a park
-// fell due, and the reaper waiting on it goes on (`listed_ready`).
+// After a kernel wait bounded by deadline `due`, under the runtime lock: once it has passed, a
+// timer fell due, and whoever waits for what it readies goes on.
 static void park_due_wake(int64_t due) {
-    if (due != INT64_MAX && weir_dev_now() >= due) rt_wake();
+    if (due != INT64_MAX && unattached_apply()) rt_wake();
 }
 
 static void dev_pump(void) {
@@ -3271,8 +3278,12 @@ static void dev_pump(void) {
     // owner sleeps, so none would arrive for them while it does.
     dev_drain_cancels();
     out_flush_locked();
-    // Invariant: a thread's kernel wait ends by the earliest deadline of a timed park that reached
-    // no worker, which nothing else completes (decision 11706).
+    // Invariant: a thread's kernel wait ends by the earliest deadline of a timer that reached no
+    // worker, which nothing else completes (decision 11706).
+    if (unattached_apply()) {
+        rt_wake();
+        return;
+    }
     int64_t due = park_due();
     weir_dev_sleep(dev_w, 1);
     pthread_mutex_unlock(&rt_lock);
@@ -3301,10 +3312,13 @@ static void dev_pump_idle(const WeirShard *me) {
     dev_drain_cancels();
     out_flush();
     int64_t due = INT64_MAX;
-    if (__atomic_load_n(&unattached_parks, __ATOMIC_SEQ_CST)) {
+    if (__atomic_load_n(&unattached_timers, __ATOMIC_SEQ_CST)) {
         rt_enter();
+        int applied = unattached_apply();
+        if (applied) rt_wake();
         due = park_due(); // bounds the wait as `dev_pump`'s is bounded
         rt_leave();
+        if (applied) return;
     }
     weir_dev_sleep(dev_w, 1);
     int n = weir_dev_reap_until(dev_w, cq, 64, nap_woken(me) ? 0 : due);
@@ -3425,18 +3439,18 @@ static int deadlock_check(void) {
     return 0;
 }
 
-// Under the runtime lock, on a real backend: the earliest deadline still ahead (monotonic ns) of
-// a timed park in flight that reached no worker and is neither woken nor cancelled, which only
-// time completes, kept in its `pend.y` (`dev_submit_unattached`); INT64_MAX when none waits.
+// Under the runtime lock, on a real backend: the earliest deadline (monotonic ns) of a timer in
+// flight that reached no worker and is neither woken nor cancelled, which only time completes, kept
+// in its `pend.y` (`dev_submit_unattached`); INT64_MAX when none waits. One already past, reached
+// since the caller applied what was due, ends its wait at once.
 static int64_t park_due(void) {
     int64_t at = INT64_MAX;
-    if (!__atomic_load_n(&unattached_parks, __ATOMIC_SEQ_CST)) return at;
-    int64_t now = weir_dev_now();
+    if (!__atomic_load_n(&unattached_timers, __ATOMIC_SEQ_CST)) return at;
     for (WeirSlotsRt *rt = live_tables; rt; rt = rt->live_next) {
         for (int64_t j = rt->inflight_head; j; j = slot_at(rt, j - 1)->next_free) {
             const WeirSlot *s = slot_at(rt, j - 1);
-            if (s->pend.op == WEIR_DEV_PARK_TIMEOUT && !__atomic_load_n(&s->loopback, __ATOMIC_RELAXED) &&
-                !s->woken && !s->cancel && s->pend.y > now && s->pend.y < at) {
+            if (dev_timer(s->pend.op) && !__atomic_load_n(&s->loopback, __ATOMIC_RELAXED) && !s->woken &&
+                !s->cancel && s->pend.y < at) {
                 at = s->pend.y;
             }
         }
@@ -3486,12 +3500,16 @@ static void block_on(WeirWait kind, void *p, int64_t need) {
             dev_pump(); // a thread with a worker waits in the kernel, and its completions wake it
         } else {
             if (!dev_real && deadlock_check()) continue;
+            if (unattached_apply()) {
+                rt_wake();
+                continue;
+            }
             int64_t due = dev_real ? park_due() : INT64_MAX;
             if (due == INT64_MAX) {
                 rt_wait_on(&me.cond);
             } else {
                 struct timespec at = {(time_t)(due / 1000000000), (long)(due % 1000000000)};
-                if (!rt_wait_until(&me.cond, &at)) rt_wake(); // a park fell due: its reaper goes on
+                (void)rt_wait_until(&me.cond, &at); // a timer that fell due is applied above
             }
         }
     }
@@ -3630,6 +3648,11 @@ uint8_t weir_rt_slot_killed(WeirSlots *t) {
     return dead;
 }
 
+// In a group word, of a task's header and of the slot it waits in: a `shield` covers the task's
+// suspension, so a cancel of the group does not reach it (R-Device clause 16). The cancel's scan
+// compares whole words, so it passes such a slot over.
+#define GROUP_SHIELDED ((int64_t)1 << 30)
+
 // Whether the group whose word is `gw` (0: none, and then no fence) was cancelled, read after a
 // seq_cst fence that follows the park's or submit's publication: `group_cancel_locked` stores a
 // group's flag, then fences, then scans the slots, so of a park or submit racing a cancel of its
@@ -3638,7 +3661,7 @@ uint8_t weir_rt_slot_killed(WeirSlots *t) {
 // and reused, answers some other group's flag, and what the caller then does is guarded by the
 // waker's generation.
 static int group_cancel_seen(WeirSlotsRt *rt, int64_t gw) {
-    if (!gw) return 0;
+    if (!gw || gw & GROUP_SHIELDED) return 0;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return __atomic_load_n(&slot_at(rt, gw - 1)->cancel, __ATOMIC_RELAXED) != 0;
 }
@@ -3881,8 +3904,20 @@ WeirFrame *weir_rt_slot_take(WeirSlots *t) {
             rt_halt("`slot_take` of a continuation whose completion entry is gone");
         }
         WeirCompletion c = s->done;
+        // A sleep's completion carries nothing a cancel would lose, so a request made by now takes
+        // it back: its own, its task's group's, the table's or its label's.
+        int sleep = s->once && s->pend.op == WEIR_DEV_TIMEOUT && !c.cancelled;
+        int64_t gw = sleep ? __atomic_load_n(&s->group, __ATOMIC_RELAXED) & ~GROUP_SHIELDED : 0;
+        if (sleep && (__atomic_load_n(&s->cancel, __ATOMIC_ACQUIRE) || __atomic_load_n(&rt->cancel_all, __ATOMIC_ACQUIRE) ||
+                      (gw && __atomic_load_n(&slot_at(rt, gw - 1)->cancel, __ATOMIC_ACQUIRE)))) {
+            c = (WeirCompletion){0, 0, 1};
+            sleep = 0;
+        }
         slot_free(rt, me, i);
+        label_out(rt, k);
+        if (sleep && weir_rt_slot_killed(t)) c = (WeirCompletion){0, 0, 1};
         held_put(k, c);
+        return k;
     }
     label_out(rt, k);
     return k;
@@ -4008,6 +4043,14 @@ void weir_rt_slot_mark(WeirSlots *t, const WeirWaker *w, WeirFrame *k, WeirFrame
     if (i >= 0) __atomic_store_n(&slot_at(rt, i)->group, (int32_t)group_word(k, body, goff), __ATOMIC_RELAXED);
 }
 
+// In a program with groups and some `shield`, before a suspending clause parks, readies or submits
+// its continuation `k`: its task's group word says whether a `shield` covers the suspension.
+void weir_rt_slot_shield(WeirFrame *k, WeirFrame *body, int64_t goff, uint8_t shielded) {
+    int64_t gw = group_word(k, body, goff), to = shielded ? gw | GROUP_SHIELDED : gw & ~GROUP_SHIELDED;
+    if (!gw || to == gw) return;
+    __atomic_store_n((int64_t *)(void *)((char *)k + goff), to, __ATOMIC_RELAXED);
+}
+
 void weir_rt_slot_group(WeirSlots *t, WeirWaker *out) {
     __atomic_store_n(&groups_made, 1, __ATOMIC_RELAXED);
     slot_make(t, out, SLOT_GROUP);
@@ -4029,7 +4072,7 @@ int64_t weir_rt_group_enter(WeirSlots *t, const WeirWaker *g) {
 // writes.
 void weir_rt_group_leave(WeirSlots *t, int64_t gw) {
     WeirSlotsRt *rt = rt_of(t);
-    WeirSlot *s = slot_at(rt, gw - 1);
+    WeirSlot *s = slot_at(rt, (gw & ~GROUP_SHIELDED) - 1);
     int64_t old = __atomic_load_n(&s->group_live, __ATOMIC_ACQUIRE);
     WeirFrame *k;
     do {
@@ -4053,7 +4096,7 @@ void weir_rt_slot_group_join(WeirSlots *t, const WeirWaker *g, WeirFrame *k, Wei
                              int64_t goff) {
     WeirSlotsRt *rt = rt_of(t);
     WeirSlot *s = group_at(rt, g);
-    int64_t pw = group_word(k, body, goff);
+    int64_t pw = group_word(k, body, goff) & ~GROUP_SHIELDED;
     label_in(rt, k);
     k->slot = SLOT_JOINED;
     rt_enter();
@@ -4120,7 +4163,7 @@ void weir_rt_slot_group_close(WeirSlots *t, const WeirWaker *g) {
 // suspending clause, whose task is its continuation).
 uint8_t weir_rt_slot_group_cancelled(WeirSlots *t, WeirFrame *running, int64_t goff) {
     WeirSlotsRt *rt = rt_of(t);
-    int64_t gw = running ? group_word(running, NULL, goff) : 0;
+    int64_t gw = running ? group_word(running, NULL, goff) & ~GROUP_SHIELDED : 0;
     return gw && __atomic_load_n(&slot_at(rt, gw - 1)->cancel, __ATOMIC_ACQUIRE);
 }
 
@@ -4133,7 +4176,7 @@ static int64_t joined_parked(WeirSlotsRt *rt, int64_t *gen) {
         WeirSlot *s = slot_at(rt, i);
         int64_t tag = slot_tag(s), g = tag_gen(tag);
         if (tag_state(tag) != SLOT_PARKED || (best >= 0 && g >= *gen)) continue;
-        int64_t gw = __atomic_load_n(&s->group, __ATOMIC_RELAXED);
+        int64_t gw = __atomic_load_n(&s->group, __ATOMIC_RELAXED) & ~GROUP_SHIELDED;
         if (!gw || slot_tag(s) != tag) continue;
         if (!(__atomic_load_n(&slot_at(rt, gw - 1)->group_live, __ATOMIC_ACQUIRE) & GROUP_JOINED)) continue;
         best = i;
@@ -4370,41 +4413,40 @@ static int64_t dev_run_unlocked(const WeirPending *p, int64_t *val) {
 }
 
 // Decision 576: in-flight entry `i` of `t`, submitted by a thread that could not attach a worker
-// (`dev_me` gave `err`). LISTEN, CLOSE, SHUTDOWN and SOCKNAME act inside a worker's submit too, a
-// file op is a blocking call on the file pool (decision 4134), and a TIMEOUT only waits, so each
-// runs here as a blocking call with its own result. A timed park does not run here: it waits on
-// other tasks, which this thread may be the one to run, so it is listed with its deadline on the
-// monotonic clock in `pend.y` (a park's operands leave `y` unused) and completes once woken,
-// cancelled or due (`unattached_completes`); every thread bounds its waits, kernel waits included,
-// by that deadline (`park_due`, decision 11706). Decision 11702: run here as a sleep of its whole
-// delay, a park woken meanwhile resumed only at its timer. Any other op waits on a descriptor, and
-// blocking on it could wait for this thread's own tasks, so it fails with `err`. The result waits
-// in `done`, and the entry on the in-flight list beside the `Loopback` entries, until a
-// `slot_reap` of `t` applies it, as a completion waits for its owner's pump.
+// (`dev_me` gave `err`). LISTEN, CLOSE, SHUTDOWN and SOCKNAME act inside a worker's submit too and
+// a file op is a blocking call on the file pool (decision 4134), so each runs here as a blocking
+// call with its own result. A timer, a sleep's or a timed park's, does not run here: a cancel or a
+// wake may end it first, by a task this thread may be the one to run, so it is listed with its
+// deadline on the monotonic clock in `pend.y` (its operands leave `y` unused) and completes once
+// woken, cancelled or due (`unattached_completes`, `unattached_apply`); every thread bounds its
+// waits, kernel waits included, by that deadline (`park_due`, decisions 11702, 11706, 16224). Any
+// other op waits on a descriptor, and blocking on it could wait for this thread's own tasks, so it
+// fails with `err`. An entry that is no timer has its result and is applied at once: a reaper may
+// never look, its executor's threads all waiting in `slot_next`.
 static void dev_submit_unattached(WeirSlotsRt *rt, int64_t i, const WeirPending *p, int err) {
     int64_t ok = 0, val = err;
     WeirSlot *s = slot_at(rt, i);
-    if (p->op == WEIR_DEV_PARK_TIMEOUT) {
+    if (dev_timer(p->op)) {
         int64_t now = weir_dev_now(), d = p->x > 0 ? p->x : 0;
         s->pend.y = d > INT64_MAX - now ? INT64_MAX : now + d;
-        __atomic_add_fetch(&unattached_parks, 1, __ATOMIC_SEQ_CST);
-    } else if (p->op == WEIR_DEV_LISTEN || p->op == WEIR_DEV_CLOSE || p->op == WEIR_DEV_TIMEOUT ||
-               p->op == WEIR_DEV_SHUTDOWN || p->op == WEIR_DEV_SOCKNAME || weir_dev_file_op(p->op)) {
+        s->next_free = 0;
+        if (rt->inflight_tail) slot_at(rt, rt->inflight_tail - 1)->next_free = i + 1;
+        else __atomic_store_n(&rt->inflight_head, i + 1, __ATOMIC_RELAXED);
+        rt->inflight_tail = i + 1;
+        __atomic_add_fetch(&unattached_timers, 1, __ATOMIC_SEQ_CST);
+        // Each thread already waiting goes round to bound its wait by the new deadline.
+        for (WeirWaiter *w = waiters; w; w = w->next) {
+            if (w != my_waiter) waiter_wake(w);
+        }
+        next_notify(rt, 1, NULL, NULL); // and one napping in `slot_reap` (`reap_nap`)
+        return;
+    }
+    if (p->op == WEIR_DEV_LISTEN || p->op == WEIR_DEV_CLOSE || p->op == WEIR_DEV_SHUTDOWN ||
+        p->op == WEIR_DEV_SOCKNAME || weir_dev_file_op(p->op)) {
         ok = dev_run_unlocked(p, &val);
     }
-    s->done = (WeirCompletion){ok ? 0 : 1, val, 0};
-    s->next_free = 0;
-    if (rt->inflight_tail) slot_at(rt, rt->inflight_tail - 1)->next_free = i + 1;
-    else __atomic_store_n(&rt->inflight_head, i + 1, __ATOMIC_RELAXED);
-    rt->inflight_tail = i + 1;
-    rt_wake(); // a reaper of `rt` waiting on its own worker applies it
-    if (p->op == WEIR_DEV_PARK_TIMEOUT) {
-        // Each thread already in a kernel wait goes round to bound it by the new deadline.
-        for (WeirWaiter *w = waiters; w; w = w->next) {
-            if (w != my_waiter && w->worker >= 0) waiter_wake(w);
-        }
-    }
-    next_notify(rt, 1, NULL, NULL); // and one napping in `slot_reap` (`reap_nap`) looks for it
+    slot_ready(rt, i, slot_finish(rt, i, ok, val));
+    rt_wake();
 }
 
 // The simulated host has no address but loopback's, 127.0.0.0/8; 0.0.0.0 is every address of
@@ -5840,11 +5882,10 @@ static inline int listed_sim(const WeirSlot *s) {
     return !dev_real || __atomic_load_n(&s->loopback, __ATOMIC_ACQUIRE);
 }
 
-// Whether listed entry `s`, one that reached no worker, completes now: always, its result
-// decided, but for a timed park, once woken, cancelled or due (`dev_submit_unattached`).
+// Whether listed entry `s`, a timer that reached no worker, completes now: once woken, cancelled
+// or due (`dev_submit_unattached`).
 static int unattached_completes(const WeirSlot *s) {
-    return s->pend.op != WEIR_DEV_PARK_TIMEOUT || s->woken || (s->once && s->cancel) ||
-           weir_dev_now() >= s->pend.y;
+    return s->woken || (s->once && s->cancel) || weir_dev_now() >= s->pend.y;
 }
 
 // Whether listed entry `s` completes now: a simulated one as `slot_completes` says, one that
@@ -5866,13 +5907,12 @@ static int listed_ready(WeirSlotsRt *rt) {
 }
 
 // Whether every op of `rt` in flight waits for a reap alone: each is listed, so none waits on a
-// worker's ring or on a blocking call that reached no worker (`dev_submit_unattached` lists it
-// after the call), and none is a timed park that reached no worker, which time completes.
+// worker's ring, and none is a timer that reached no worker, which time completes.
 static int all_listed(WeirSlotsRt *rt) {
     int64_t n = 0;
     for (int64_t j = rt->inflight_head; j; j = slot_at(rt, j - 1)->next_free) {
         const WeirSlot *s = slot_at(rt, j - 1);
-        if (!listed_sim(s) && s->pend.op == WEIR_DEV_PARK_TIMEOUT) return 0;
+        if (!listed_sim(s)) return 0;
         n++;
     }
     return n == __atomic_load_n(&rt->inflight, __ATOMIC_SEQ_CST);
@@ -5973,10 +6013,10 @@ static void inflight_complete(WeirSlotsRt *rt, int64_t i, int finish, int64_t x)
     int64_t full;
     // A wake that answered `true` is never undone by a cancel (R-Device clause 6).
     if (s->once && s->cancel && !s->woken &&
-        (!device_enabled(&s->pend) ||
+        (s->pend.op == WEIR_DEV_TIMEOUT || !device_enabled(&s->pend) ||
          (!__atomic_load_n(&s->loopback, __ATOMIC_RELAXED) && coin_answer()))) {
-        // A cancelled op is not run; its continuation is cancelled. A close still closes its
-        // descriptor (the interpreter's `device_io` on cancel).
+        // A cancelled op, or any cancelled sleep, is not run; its continuation is cancelled. A close
+        // still closes its descriptor (the interpreter's `device_io` on cancel).
         if (s->pend.op == WEIR_DEV_CLOSE) close_desc(s->pend.x);
         s->done = (WeirCompletion){0, 0, 1};
     } else if (finish == FINISH_FAIL && dev_faultable(s->pend.op)) {
@@ -6037,6 +6077,38 @@ static int64_t listed_take_first(WeirSlotsRt *rt) {
     return best - 1;
 }
 
+// Under the runtime lock: finishes entry `i` of `rt`, unlinked, a timer that reached no worker,
+// woken, cancelled or due, as a worker's timer answers: a cancel's ECANCELED, else a sleep's end
+// or a timed park's ETIME (`slot_finish` answers `true` once woken).
+static void unattached_finish(WeirSlotsRt *rt, int64_t i) {
+    const WeirSlot *s = slot_at(rt, i);
+    int cancelled = s->cancel && !s->woken;
+    __atomic_sub_fetch(&unattached_timers, 1, __ATOMIC_SEQ_CST);
+    slot_ready(rt, i, slot_finish(rt, i, !cancelled && s->pend.op == WEIR_DEV_TIMEOUT, cancelled ? ECANCELED : ETIME));
+}
+
+// Under the runtime lock, on a real backend: applies every timer that reached no worker and
+// completes now, in every table, readying its continuation; how many. The caller wakes who waits
+// for them (`rt_wake`).
+static int unattached_apply(void) {
+    int n = 0;
+    if (!dev_real || !__atomic_load_n(&unattached_timers, __ATOMIC_SEQ_CST)) return 0;
+    for (WeirSlotsRt *rt = live_tables; rt; rt = rt->live_next) {
+        int64_t prev = 0;
+        for (int64_t j = rt->inflight_head, next; j; j = next) {
+            next = slot_at(rt, j - 1)->next_free;
+            if (listed_sim(slot_at(rt, j - 1)) || !unattached_completes(slot_at(rt, j - 1))) {
+                prev = j;
+                continue;
+            }
+            inflight_unlink(rt, prev, j);
+            unattached_finish(rt, j - 1);
+            n++;
+        }
+    }
+    return n;
+}
+
 // Completes the first listed entry that completes now (`listed_take_first`): a simulated one as
 // the device does, one that reached no worker with the result it holds. 0 when none does. Under
 // the runtime lock.
@@ -6047,20 +6119,15 @@ static int listed_reap(WeirSlotsRt *rt) {
     if (listed_sim(s)) {
         inflight_complete(rt, i, FINISH_DEVICE, 0);
     } else {
-        if (s->pend.op == WEIR_DEV_PARK_TIMEOUT) {
-            // A timed park that reached no worker, woken, cancelled or due: as a worker's timer
-            // answers, a cancel's ECANCELED, else ETIME (`slot_finish` answers `true` once woken).
-            s->done = (WeirCompletion){1, s->cancel && !s->woken ? ECANCELED : ETIME, 0};
-            __atomic_sub_fetch(&unattached_parks, 1, __ATOMIC_SEQ_CST);
-        }
-        slot_ready(rt, i, slot_finish(rt, i, s->done.tag == 0, s->done.val));
+        unattached_finish(rt, i);
         listed_wake();
     }
     return 1;
 }
 
 // Under the runtime lock, on the simulator: the device completes the listed timer whose deadline
-// comes before `wake`, a sleep's (the interpreter's `fire_timer`), as a real backend's worker
+// comes before `wake`, a sleep's, or the earliest where no thread sleeps, `wake` negative (the
+// interpreter's `fire_timer`, decision 16214), as a real backend's worker
 // completes an op with no reap: when no thread can run (`deadlock_check`, `serial_pass`), so a
 // thread waiting in `slot_next` takes its task before the sleeper wakes, and off a `par` before a
 // sleep of its own ends (`sleep_until`) (decision 11797). A `Loopback` timer completes only when
@@ -6068,9 +6135,8 @@ static int listed_reap(WeirSlotsRt *rt) {
 // later one wins a tie across tables: the oldest table and entry win, as in the interpreter. 1
 // when one completed.
 static int timer_fire(int64_t wake) {
-    if (wake < 0) return 0;
     WeirSlotsRt *best_rt = NULL;
-    int64_t best = 0, best_prev = 0, best_due = wake;
+    int64_t best = 0, best_prev = 0, best_due = wake < 0 ? INT64_MAX : wake;
     for (WeirSlotsRt *rt = live_tables; rt; rt = rt->live_next) {
         int64_t prev = 0, at = 0, at_prev = 0, at_due = 0;
         for (int64_t j = rt->inflight_head; j; j = slot_at(rt, j - 1)->next_free) {
@@ -6083,7 +6149,7 @@ static int timer_fire(int64_t wake) {
             }
             prev = j;
         }
-        if (at && (at_due < best_due || (best_rt && at_due == best_due))) {
+        if (at && (at_due < best_due || ((best_rt || wake < 0) && at_due == best_due))) {
             best_rt = rt;
             best = at;
             best_prev = at_prev;
@@ -7807,6 +7873,7 @@ void weir_rt_stream_try(const char *b, int64_t n, int8_t err, WeirResult *out) {
     FILE *f = err ? stderr : stdout;
     int *failed = err ? &err_failed : &out_failed;
     rt_enter();
+    if (err) out_flush_locked();
     if (!err && len > 0) out_last = (unsigned char)b[len - 1];
     if (!*failed && len > 0) {
         errno = 0;
@@ -8064,7 +8131,10 @@ void weir_rt_init(int argc, char **argv) {
     }
     env_args = argv + 1;
     env_nargs = argc > 0 ? argc - 1 : 0;
-    if (dev_real && argc > 0) env_prog = argv[0];
+    if (dev_real && argc > 0) {
+        env_prog = argv[0];
+        weir_dev_args(env_args);
+    }
 }
 
 // `weir build --confine` (systems.md §26.4): C `main` calls it after `weir_rt_init`, before

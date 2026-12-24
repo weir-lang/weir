@@ -448,15 +448,15 @@ fn parse_specs<r>(b: &[u8], from: usize, to: usize, out: &mut Buf<Spec> in r) wi
     }
 }
 
-/// A directory a pattern reached whose names could not be read, and why (the crate's
-/// `GlobError`): the walk goes on past it.
+/// A directory a pattern reached whose names could not be read, or a path [`Paths::next_file`]
+/// could not look at, and why (the crate's `GlobError`): the walk goes on past it.
 pub struct GlobError {
     path: PathBuf,
     error: ErrorKind,
 }
 
 impl<r> GlobError in r {
-    /// The directory, as the walk names it.
+    /// The path, as the walk names it.
     pub fn path(&self) -> Path {
         self.path.as_path()
     }
@@ -466,7 +466,7 @@ impl<r> GlobError in r {
         self.error
     }
 
-    /// The directory's path, owned.
+    /// The path, owned.
     pub fn into_path(self) -> PathBuf in r {
         let GlobError { path, error: _error } = self;
         path
@@ -542,7 +542,8 @@ pub fn glob_in<r>(dir: &Dir, pattern: &[u8]) -> Result<Paths in r, PatternError>
 /// The paths beneath `dir` that `pattern` matches, compared as `o` says, relative to `dir` as
 /// written (`src/*.rs` yields `src/a.rs`, `./*` yields `a.rs`): the crate's `glob_with` over a
 /// [`Dir`]. A pattern that does not compile is its [`PatternError`]; nothing is read until the
-/// first pull. A pattern ending in `/` matches only directories. Each component is matched
+/// first pull. What it yields may be a directory or a FIFO; [`Paths::next_file`] yields files
+/// alone. A pattern ending in `/` matches only directories. Each component is matched
 /// against one name, so `require_literal_separator` changes nothing here.
 pub fn glob_in_with<r>(
     dir: &Dir,
@@ -687,6 +688,25 @@ impl<r> Paths in r {
     // Whether component `i` matches `name`.
     fn matches_at(&self, i: usize, name: &[u8]) -> Bool {
         i < self.patterns.len() && self.patterns.get_ref(i).matches_with(name, self.options)
+    }
+
+    /// As [`Paths::next`], passing over every path that is not a regular file once a link is
+    /// followed: what a tool that reads what it finds pulls, since opening a FIFO waits for a
+    /// writer that may never come and a directory cannot be read. One metadata call a path; a
+    /// path whose call fails, a dangling link, is an error at that path.
+    pub fn next_file(&mut self) -> Option<Result<PathBuf in r, GlobError in r>> with
+        Fs,
+        Alloc in r portable,
+    {
+        loop {
+            match self.next() {
+                Some(Ok(path)) => match self.dir.metadata(path.as_bytes()) {
+                    Ok(m) => if m.is_file() { return Some(Ok(path)) },
+                    Err(error) => return Some(Err(GlobError { path, error })),
+                },
+                end => return end,
+            }
+        }
     }
 
     /// The next path the pattern matches, in order, or a directory that could not be read;

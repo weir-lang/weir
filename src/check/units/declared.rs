@@ -6,17 +6,34 @@
 use std::sync::Arc;
 
 use super::ifacetext::{self, Order};
-use super::sigtext::abort_cause;
+use super::sigtext::{abort_cause, cap_eff};
 use super::*;
 
 /// A function interface read back from its lines: the summary callers see, the ambient atoms
 /// it may perform, `diverge` among them (the divergence call graph reads those lines itself,
-/// `ifacetext::entry_ambient`), and its `bound` lines, which the signature fixes.
+/// `ifacetext::entry_ambient`), and its `bound` lines, which the signature fixes but for whether
+/// the `Panic` of a capability parameter it leaves to inference must halt (`halts`, by
+/// parameter).
 #[derive(Clone, Debug)]
 pub(in crate::check) struct Declared {
     pub(in crate::check) summary: InstSummary,
     pub(in crate::check) ambient: BTreeSet<String>,
     bounds: Vec<String>,
+    halts: BTreeMap<usize, bool>,
+}
+
+/// How a `bound` line says so (`Checker::render_bound`).
+const HALTS: &str = " { panic: terminal }";
+
+/// Whether `lines`, a `pub` function's entry, say that the `Panic` supplied for `p` must halt.
+fn states_halt(p: &CapParam, lines: &[&str]) -> bool {
+    lines.iter().any(|l| {
+        (l.strip_prefix("bound "))
+            .and_then(|l| l.strip_prefix(p.name.as_str()))
+            .and_then(|l| l.strip_prefix(": "))
+            .and_then(|l| l.strip_prefix(cap_eff(p).as_str()))
+            .is_some_and(|l| l.starts_with(HALTS))
+    })
 }
 
 /// What a line of interface text failed on: its index among the entry's lines and why.
@@ -192,7 +209,8 @@ impl<'p> Checker<'p> {
 
     /// Function `f`'s interface lines (`weir interface`'s, without the header) read back over
     /// its signature: the summary they state. The `bound` lines are kept as written: the
-    /// signature decides them (`below` compares them), and a caller reads the declared bounds.
+    /// signature decides them but for `halts` (`below` compares them), and a caller reads the
+    /// bounds the two declare.
     pub(in crate::check) fn read_interface(
         &self,
         f: &FnDecl,
@@ -204,12 +222,17 @@ impl<'p> Checker<'p> {
         };
         // Every component starts at its bottom, the declared bounds at the signature's; each
         // callback parameter's is its `callback` line's, which it must have (below).
-        let top = optimistic(&self.idx, &f.params, self.declared_bounds(Callee::of_fn(f)));
+        let bounds = self.bounds_halting(Callee::of_fn(f), |p| states_halt(p, lines));
+        let top = optimistic(&self.idx, &f.params, bounds);
         let mut callbacks = vec![false; f.params.len()];
         let mut d = Declared {
             summary: top.clone(),
             ambient: BTreeSet::new(),
             bounds: Vec::new(),
+            halts: (f.caps.iter().enumerate())
+                .filter(|(_, p)| f.public && p.infers_halt())
+                .map(|(i, p)| (i, states_halt(p, lines)))
+                .collect(),
         };
         let fns = |i: usize| matches!(f.params.get(i).map(|p| &p.ty), Some(Ty::Fn(_)));
         for (at, l) in lines.iter().enumerate() {
@@ -433,7 +456,8 @@ impl<'p> Checker<'p> {
 /// component by component, each in the order in which joining two paths' summaries moves it
 /// (a fact holds where more causes do, `always` above every one; a set or footprint grows; a
 /// callback's envelope shrinks; `may diverge` is above its absence, ambient atoms grow);
-/// the bounds, which the signature fixes, are equal.
+/// the bounds, which the signature fixes, are equal, but that `b` may ask for a `Panic` that
+/// halts where `a` does not. What holds of `a` by an unwinding `Panic` then holds of no call.
 pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
     let InstSummary {
         callbacks,
@@ -469,9 +493,17 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
         destroy_pools: _,
     } = &a.summary;
     let y = &b.summary;
-    let fact = |f: &Fact, g: &Fact| g.contains(&Cause::Fixed) || f.is_subset(g);
+    let halts = halts();
+    let halted =
+        |c: &Cause| matches!(c, Cause::Cap(i, n) if b.halts.get(i) == Some(&true) && *n == halts);
+    let fact = |f: &Fact, g: &Fact| {
+        g.contains(&Cause::Fixed) || f.iter().all(|c| g.contains(c) || halted(c))
+    };
     let facts = |f: &BTreeMap<usize, Fact>, g: &BTreeMap<usize, Fact>| {
-        (f.iter()).all(|(k, f)| g.get(k).is_some_and(|g| fact(f, g)))
+        (f.iter()).all(|(k, f)| match g.get(k) {
+            Some(g) => fact(f, g),
+            None => f.iter().all(halted),
+        })
     };
     let pins = |c: &CallbackSummary| -> Fact {
         (c.pinned.iter())
@@ -530,7 +562,17 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
             || y.loans.calls.contains(&(*p, g.clone(), true))
     });
     let stores = (stores.iter()).all(|(t, rs)| y.stores.get(t).is_some_and(|ss| rs.is_subset(ss)));
-    a.bounds == b.bounds
+    // A bound line per capability parameter, in order, as the signature has it.
+    let signed = |d: &Declared| -> Vec<String> {
+        (d.bounds.iter().enumerate())
+            .map(|(i, l)| match d.halts.contains_key(&i) {
+                true => l.replacen(HALTS, "", 1),
+                false => l.clone(),
+            })
+            .collect()
+    };
+    signed(a) == signed(b)
+        && (a.halts.iter()).all(|(i, halt)| !halt || b.halts.get(i) == Some(&true))
         && a.ambient.is_subset(&b.ambient)
         && fact(migrates, &y.migrates)
         && fact(sched, &y.sched)

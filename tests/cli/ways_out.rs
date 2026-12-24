@@ -54,8 +54,15 @@ fn a_module_is_imported_by_its_path() {
 fn an_error_names_the_form_to_write() {
     for (case, wants) in [
         (
+            "reject/R-held-inside-halting-panic",
+            &[
+                "install `PanicIsFatal` outside `Pool`",
+                "declare `{panic: terminal}` for the `Panic` of the function whose task needs this",
+            ][..],
+        ),
+        (
             "reject/S-parse-lifetime",
-            &["Weir has no lifetime parameters, so drop it"][..],
+            &["Weir has no lifetime parameters, so drop it"],
         ),
         (
             "reject/S-parse-glob-import",

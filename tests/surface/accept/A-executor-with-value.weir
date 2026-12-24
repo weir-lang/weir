@@ -1,0 +1,53 @@
+// surface-only A-executor-with-value ✅ a `with` of an executor, whose `Slots` table holds its body's continuation, answers its body's value (surface.md §5): a literal, a value that owns memory made after the body waited, a `with` inside another, one that holds the rest of its block, `MemFs`'s and a handler of the program's own; a body that is `Unit` answers `Unit` and asks for no `Panic`
+//~ OUTCOME value 1236
+//~ TRACE unit
+use std::memfs::{MemFs, root};
+use std::sched::{slot_done, slot_drop, slot_next, slot_push_ready, slot_take};
+use std::string::{String};
+use std::task::{Pool};
+use std::time::{Duration, sleep};
+
+effect Turn {
+    once fn turn();
+}
+
+handler Turns(s: Slots<Unit, once>): shared for Turn {
+    once fn turn() cont k {
+        slot_push_ready(self.s, k)
+    }
+    finally {
+        while slot_next(self.s) {
+            let k = slot_take(self.s);
+            resume k(());
+            slot_done(self.s)
+        };
+        slot_drop(self.s)
+    }
+}
+
+fn opened() -> Int with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let d = root();
+    if d.is_ok() { 30 } else { 0 }
+}
+
+fn quiet() with Alloc, Reactor, Sys, Threads {
+    with Pool(slots(), 1, atomic(false)) { event("unit") }
+}
+
+fn main() -> Int with Alloc, Loopback, Panic, Reactor, Sys, Threads {
+    let s = with Pool(slots(), 2, atomic(false)) {
+        sleep(Duration::from_millis(1));
+        String::from_str("abcde")
+    };
+    let nested = with Pool(slots(), 1, atomic(false)) {
+        let inner = with Turns(slots()) {
+            turn();
+            100
+        };
+        inner * 2
+    };
+    let seven = with Pool(slots(), 1, atomic(false)) { 1001 };
+    quiet();
+    Int::try_from(s.byte_len()).expect("small") + nested + opened() + seven
+}

@@ -1,17 +1,19 @@
 //! The native-compilability contract: every program of the tree that `weir check` accepts
 //! lowers natively, but those `KNOWN_REFUSALS` lists. The sets: the examples and the landing
-//! page's samples (`common::example_files`), tests/std, the surface accept cases, bench, the
-//! self-hosted front end and the native suite's own fixtures, about 1,700 files. Lowering is
-//! where `weir build` refuses (`native::emit_llvm`, exit 2); clang and the run are the
-//! differential's (tests/native.rs), so each program is checked and lowered once, no binary
-//! built.
+//! page's samples (`common::example_files`), bench, the self-hosted front end and the native
+//! suite's own fixtures; the corpus', tests/std's and the surface cases' programs are lowered,
+//! built and run by their differentials (tests/native.rs). Lowering is where `weir build`
+//! refuses (`native::emit_llvm`, exit 2), so each program is checked and lowered once, no binary
+//! built; a file with no `main` is a module some program loads, and is not loaded alone. A
+//! landing lowers the self-hosted programs, whose checks take minutes, as it runs the other sets
+//! (`Landing`).
 
 use std::path::{Path, PathBuf};
 
 use weir::native::{self, EmitOpts, Target};
 
 use super::common::{self, par_map};
-use super::file_analysis;
+use super::{covered, file_analysis};
 
 /// The programs `weir build` refuses though `weir check` accepts them, by path, each with the
 /// start of its refusal and why lowering cannot do better yet. The list only shrinks: a
@@ -63,15 +65,12 @@ fn checked_programs_lower() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = common::example_files("weir");
     files.extend(common::example_files("w"));
-    for dir in [
-        "tests/std",
-        "tests/surface/accept",
-        "bench",
-        "selfhost",
-        "tests/native",
-    ] {
+    for dir in ["bench", "tests/native"] {
         programs_under(&root.join(dir), &mut files);
     }
+    let mut selfhost = Vec::new();
+    programs_under(&root.join("selfhost"), &mut selfhost);
+    files.extend(covered(selfhost));
     files.sort();
     files.dedup();
     let isa = native::target_isa(Target::HOST).expect("the host's instructions");
@@ -84,13 +83,13 @@ fn checked_programs_lower() {
             .display()
             .to_string();
         let src = std::fs::read_to_string(path).expect("read program");
+        if !(src.lines()).any(|l| l.starts_with("fn main") || l.starts_with("pub fn main")) {
+            return (rel, None, false);
+        }
         let an = file_analysis(path, &src);
         let Some(checked) = an.accepted() else {
             return (rel, None, false);
         };
-        if checked.fn_decl("main").is_none() {
-            return (rel, None, false);
-        }
         let opts = EmitOpts {
             isa,
             ..EmitOpts::new(an.sources())
@@ -100,7 +99,7 @@ fn checked_programs_lower() {
     });
     let lowered = results.iter().filter(|r| r.2 && r.1.is_none()).count();
     assert!(
-        lowered >= 1_500,
+        lowered >= 250,
         "the sets are there: {lowered} programs lowered"
     );
     let mut failures = Vec::new();

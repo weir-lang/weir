@@ -1321,6 +1321,36 @@ fn preopen(spec: &str) -> Result<(Vec<u8>, std::path::PathBuf), String> {
     Ok((name.as_bytes().to_vec(), abs))
 }
 
+/// The directory part of path `p`, a prefix of it, empty for a bare name: what precedes its last
+/// component, or the whole path where that is `.` or `..` or the path is slashes alone. Trailing
+/// slashes are no part of it. `std::fs::named` and rt_dev.c's `directory_part` split alike.
+fn directory_part(p: &[u8]) -> &[u8] {
+    let trim = |p: &[u8]| {
+        p.iter()
+            .rposition(|&b| b != b'/')
+            .map_or(p.len().min(1), |i| i + 1)
+    };
+    let whole = &p[..trim(p)];
+    let at = whole.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+    match &whole[at..] {
+        b"" | b"." | b".." => whole,
+        _ => &whole[..trim(&whole[..at])],
+    }
+}
+
+/// The host path `p`'s bytes name.
+#[cfg(unix)]
+fn os_path(p: &[u8]) -> std::path::PathBuf {
+    let s: &std::ffi::OsStr = std::os::unix::ffi::OsStrExt::from_bytes(p);
+    s.into()
+}
+
+/// Elsewhere a path is text: `p` as UTF-8, a bad sequence replaced.
+#[cfg(not(unix))]
+fn os_path(p: &[u8]) -> std::path::PathBuf {
+    String::from_utf8_lossy(p).into_owned().into()
+}
+
 /// An argument or environment string as the program reads it: its bytes.
 #[cfg(unix)]
 fn os_bytes(s: std::ffi::OsString) -> Vec<u8> {
@@ -1380,6 +1410,21 @@ fn give_host(
             ));
         }
         dirs.push((name, path));
+    }
+    // Each path an argument names, or gives after its first `=`, hands its directory part. One
+    // that is no directory is not handed, so its `op_preopen` is `ENOENT`.
+    for arg in limits.args {
+        let value = arg.iter().position(|&b| b == b'=').map(|i| &arg[i + 1..]);
+        for part in [Some(&arg[..]), value].into_iter().flatten() {
+            let name = directory_part(part);
+            if !name.is_empty()
+                && dirs.iter().all(|(n, _)| n != name)
+                && let Ok(abs) = std::fs::canonicalize(os_path(name))
+                && abs.is_dir()
+            {
+                dirs.push((name.to_vec(), abs));
+            }
+        }
     }
     limits.world = Some(HOST.get_or_init(|| Host {
         vars,

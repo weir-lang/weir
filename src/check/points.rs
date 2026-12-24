@@ -339,7 +339,7 @@ impl<'p> Checker<'p> {
                     "{what} may abort while `{}` is partly initialised, holding fields that need destruction",
                     l.label()
                 );
-                self.err(Rule::Init, span, msg);
+                self.err_blamed(Rule::Init, span, msg, Vec::new(), vec![why.clone()]);
                 continue;
             }
             let (rule, why_owed, how) = match self.owed_rule(l) {
@@ -403,7 +403,7 @@ impl<'p> Checker<'p> {
             (t, state)
         } else {
             state.facts = state.facts.unstable_only();
-            self.init_out_abort(ctx, &state, (span, &what));
+            self.init_out_abort(ctx, &state, (span, &what), &why);
             let exit = Flow {
                 origins: state.origins,
                 stores: state.stores,

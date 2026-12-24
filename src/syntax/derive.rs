@@ -1,14 +1,18 @@
 //! What a program's text leaves implicit, derived from its AST once the AST is final: the
-//! `const` reads (`Program::const_refs`) and a `const` initialiser's capabilities
-//! (`ConstDecl::caps`). The parser and elaboration both build them here, so a parsed and an
-//! elaborated program agree on them.
+//! `const` reads (`Program::const_refs`), a `const` initialiser's capabilities
+//! (`ConstDecl::caps`) and the functions whose `unsafe` code may panic
+//! (`Program::unsafe_panics`). The parser and elaboration both build them here, so a parsed and
+//! an elaborated program agree on them.
 
 use super::*;
 use std::collections::{HashMap, HashSet};
 
-/// Fills `prog.const_refs` and every `const`'s `caps` from the AST.
-pub fn derive_const_tables(prog: &mut Program) {
-    let mut refs = Refs { out: Vec::new() };
+/// Fills `prog.const_refs`, `prog.unsafe_panics` and every `const`'s `caps` from the AST.
+pub fn derive_tables(prog: &mut Program) {
+    let mut refs = Refs {
+        out: Vec::new(),
+        raw: HashSet::new(),
+    };
     for c in &mut prog.consts {
         c.caps = const_caps(&c.body, c.span);
     }
@@ -85,7 +89,127 @@ pub fn derive_const_tables(prog: &mut Program) {
         refs.targs(item, &c.effect_args);
         refs.targs(item, &c.targs);
     }
+    prog.unsafe_panics = unsafe_panics(prog, &refs.raw);
     prog.const_refs = refs.out;
+}
+
+/// Each `pub` function with a `Panic` whose kind it leaves undeclared that writes `unsafe`, or
+/// reaches a private function or a handler of its own file that does, through others such. What
+/// it reaches need not panic: it may free what a panic of the `pub` function's own leaves
+/// dangling. One that declares its `Panic`'s kind answers for the code it runs. `raw`: the items
+/// that write `unsafe`.
+fn unsafe_panics(prog: &Program, raw: &HashSet<ItemId>) -> Vec<String> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut units: Vec<RawUnit> = Vec::new();
+    for f in prog.fns.iter().filter(|f| !answers(&f.caps)) {
+        units.push(RawUnit {
+            code: Code::Fn(&f.name),
+            span: f.span,
+            public: f.public,
+            open: f.caps.iter().any(CapParam::infers_halt),
+            blocks: vec![&f.body],
+        });
+    }
+    for h in prog.handlers.iter().filter(|h| !answers(&h.caps)) {
+        units.push(RawUnit {
+            code: Code::Handler(&h.name),
+            span: h.span,
+            public: false,
+            open: false,
+            blocks: (h.clauses.iter().map(|c| &c.body))
+                .chain(&h.finally)
+                .collect(),
+        });
+    }
+    let mut found: HashSet<Code> = (units.iter())
+        .filter(|u| raw.contains(&u.span.item))
+        .map(|u| u.code)
+        .collect();
+    if found.is_empty() {
+        return Vec::new();
+    }
+    let files: HashSet<FileId> = (units.iter().filter(|u| found.contains(&u.code)))
+        .map(|u| u.span.file)
+        .collect();
+    units.retain(|u| files.contains(&u.span.file));
+    let private: HashMap<Code, FileId> = (units.iter().filter(|u| !u.public))
+        .map(|u| (u.code, u.span.file))
+        .collect();
+    let reads: Vec<(Code, HashSet<Code>)> = (units.iter())
+        .map(|u| {
+            let mut out = HashSet::new();
+            for b in &u.blocks {
+                Child::Block(b).code(&prog.canons, &mut out);
+            }
+            out.retain(|c| private.get(c) == Some(&u.span.file));
+            (u.code, out)
+        })
+        .collect();
+    loop {
+        let before = found.len();
+        for (code, reads) in &reads {
+            if !reads.is_disjoint(&found) {
+                found.insert(*code);
+            }
+        }
+        if found.len() == before {
+            break;
+        }
+    }
+    (units.iter())
+        .filter(|u| u.public && u.open && found.contains(&u.code))
+        .map(|u| match u.code {
+            Code::Fn(n) | Code::Handler(n) => n.to_string(),
+        })
+        .collect()
+}
+
+/// Whether `caps` holds a `Panic`, and each it holds declares its kind.
+fn answers(caps: &[CapParam]) -> bool {
+    let mut panics = caps.iter().filter(|c| c.effect == "Panic").peekable();
+    panics.peek().is_some() && panics.all(|c| !c.infers_halt())
+}
+
+/// Code a body runs by naming it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Code<'a> {
+    Fn(&'a str),
+    Handler(&'a str),
+}
+
+/// A function or handler, as `unsafe_panics` reads it.
+struct RawUnit<'a> {
+    code: Code<'a>,
+    span: Span,
+    public: bool,
+    /// Whether it has a `Panic` whose kind it leaves undeclared.
+    open: bool,
+    blocks: Vec<&'a Block>,
+}
+
+impl<'a> Child<'a> {
+    /// What `self` calls and installs at any depth, closures included, a canonical handler by
+    /// each of `canons` that gives its effect one.
+    fn code(self, canons: &'a [CanonDecl], out: &mut HashSet<Code<'a>>) {
+        if let Child::Expr(e) = self {
+            match &e.kind {
+                ExprKind::Call { callee, .. } => {
+                    out.insert(Code::Fn(callee));
+                }
+                ExprKind::With { handler, .. } => {
+                    out.insert(Code::Handler(handler));
+                }
+                ExprKind::WithCanon { effect, .. } => {
+                    let canons = canons.iter().filter(|c| c.effect == *effect);
+                    out.extend(canons.map(|c| Code::Handler(&c.handler)));
+                }
+                _ => {}
+            }
+        }
+        self.children(|c| c.code(canons, out));
+    }
 }
 
 /// The name of trait effect `effect`'s bound handler (`Program::canon_bounds`).
@@ -323,6 +447,8 @@ impl Synth {
 /// The `const` reads of a program, each at the nearest span that holds it.
 struct Refs {
     out: Vec<ConstRef>,
+    /// The items that write `unsafe`.
+    raw: HashSet<ItemId>,
 }
 
 impl Refs {
@@ -428,6 +554,9 @@ impl Refs {
                 self.caps(item, caps);
                 self.params(item, params);
                 self.ty(item, ret, e.span);
+            }
+            ExprKind::Unsafe(_) => {
+                self.raw.insert(item);
             }
             _ => {}
         }

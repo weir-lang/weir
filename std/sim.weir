@@ -317,6 +317,30 @@ const PREEMPTED: Int = -2;
 // resumes the one this label marks, under `p`, where it would cancel a task.
 const JOINING: Int = -1;
 
+// The labels a sleeper of process `p` carries, less `p`: `SLEEPING` from its `sleep` until
+// `finally` parks it, `ASLEEP` while it waits for its deadline. One that `finally` finds readied
+// under `ASLEEP` was woken by a cancel of its scope, not by its deadline: it ends at its sleep.
+const SLEEPING: Int = -1099511627776;
+const ASLEEP: Int = -2199023255552;
+
+// The process a label is of, whatever its task waits for.
+fn process(l: Int) -> Int {
+    if l >= 0 {
+        l
+    } else if l > SLEEPING {
+        JOINING -% l
+    } else if l > ASLEEP {
+        SLEEPING -% l
+    } else {
+        ASLEEP -% l
+    }
+}
+
+// The label a readied task is parked under again: a sleeper's says from now on that it waits.
+fn parked_as(l: Int) -> Int {
+    if ASLEEP < l <= SLEEPING { ASLEEP -% process(l) } else { l }
+}
+
 // Whether the running task is preempted at a preemption point (`Tasks.preempt()`), with `others`
 // tasks ready at the same time: a draw only where another could run, a function of its own so
 // that `--explain-path` names it (`src/interp/explain.rs`).
@@ -384,7 +408,9 @@ handler World(
             let t = self.now.load(SeqCst);
             let at = if d > 0 { t +% d } else { t };
             self.wake.store(at, SeqCst);
-            slot_push_ready(self.s, k)
+            let _ = slot_label(self.s, SLEEPING);
+            slot_push_ready(self.s, k);
+            let _ = slot_label(self.s, 0);
         }
     }
     // A task spawned between a join and its `close` takes the world's label, not `JOINING`.
@@ -444,30 +470,48 @@ handler World(
         let _ = slot_label(self.s, 0);
         slot_group_close(self.s, g)
     }
-    // The group's parked tasks are readied, and `finally` parks them again due now: each runs
-    // from where it waited, a sleeper before its time, and is cancelled at its next suspension.
+    // The group's parked tasks are readied, and `finally` parks them again due now: a sleeper is
+    // cancelled at its sleep, any other runs from where it waited and is cancelled at its next
+    // suspension.
     fn cancel(g: &Group) {
         slot_group_cancel(self.s, g)
     }
     finally {
         let q: Buf<Sleeper> = Buf::new();
         let behind: Buf<Sleeper> = Buf::new();
+        // Keys of readied sleepers of a cancelled scope, to be cancelled.
+        let doomed: Buf<Waker> = Buf::new();
         loop {
             // What the last run readied, in order: the tasks it spawned, due now, then itself
             // when it slept, yielded or was preempted.
             let t = self.now.load(SeqCst);
+            // A sleeper its scope's cancel readied is set aside.
             while slot_next(self.s) {
                 let k = slot_take(self.s);
+                let l = slot_label(self.s, 0);
+                let _ = slot_label(self.s, parked_as(l));
                 let w = slot_new(self.s);
                 slot_park(self.s, w, k);
                 slot_done(self.s);
-                q.push(Sleeper { w, at: t })
+                if l <= ASLEEP { doomed.push(w) } else { q.push(Sleeper { w, at: t }) }
             };
             let at = self.wake.swap(-1, SeqCst);
             if at != -1 {
                 if let Some(e) = q.pop() {
                     if at == PREEMPTED { behind.push(e) } else { q.push(Sleeper { w: e.w, at }) }
                 }
+            };
+            if 0usize < doomed.len() {
+                // Cancelled where it slept, one a round: what its cleanup readies is parked
+                // before the next is woken.
+                let w = doomed.remove(0usize);
+                if slot_wake(self.s, w) && slot_next(self.s) {
+                    let k = slot_take(self.s);
+                    let _ = slot_label(self.s, 0);
+                    cancel k;
+                    slot_done(self.s)
+                };
+                continue
             };
             if self.stopped.load(SeqCst) {
                 // Stopping: every parked task is cancelled, its deadline with it; what its
@@ -519,6 +563,9 @@ handler World(
             let _b = slot_wake(self.s, e.w);
             if slot_next(self.s) {
                 let k = slot_take(self.s);
+                if slot_label(self.s, 0) == JOINING {
+                    let _ = slot_label(self.s, JOINING);
+                };
                 resume k(());
                 slot_done(self.s)
             }
@@ -670,14 +717,17 @@ handler NetWorld(
             let t = self.now.load(SeqCst);
             let at = if d > 0 { t +% d } else { t };
             self.wake.store(at, SeqCst);
-            slot_push_ready(self.s, k)
+            let p = slot_label(self.s, 0);
+            let _ = slot_label(self.s, SLEEPING -% p);
+            slot_push_ready(self.s, k);
+            let _ = slot_label(self.s, p);
         }
     }
     // A task takes its spawner's process (R-Device clause 14), its own `p` when spawned between
     // a join and its `close`, which run under `JOINING -% p`.
     fn spawn(f: fn()) {
         let l = slot_label(self.s, 0);
-        let _ = slot_label(self.s, if l < 0 { JOINING -% l } else { l });
+        let _ = slot_label(self.s, process(l));
         let _ = self.others.fetch_add(1, SeqCst);
         slot_push_ready(self.s, task(f))
     }
@@ -691,6 +741,7 @@ handler NetWorld(
     fn end_node(parent: Int) {
         let p = slot_label(self.s, parent);
         slot_kill(self.s, p);
+        slot_kill(self.s, ASLEEP -% p);
         self.ended.store(true, SeqCst);
         p
     }
@@ -742,7 +793,7 @@ handler NetWorld(
     // A task of a group takes its spawner's process, as `spawn`'s does (R-Device clause 14).
     fn spawn_in(g: &Group, f: fn()) {
         let l = slot_label(self.s, 0);
-        let _ = slot_label(self.s, if l < 0 { JOINING -% l } else { l });
+        let _ = slot_label(self.s, process(l));
         let _ = self.others.fetch_add(1, SeqCst);
         slot_push_ready(self.s, task_in(g, f))
     }
@@ -757,11 +808,12 @@ handler NetWorld(
     }
     fn close(g: Group) {
         let l = slot_label(self.s, 0);
-        let _ = slot_label(self.s, if l < 0 { JOINING -% l } else { l });
+        let _ = slot_label(self.s, process(l));
         slot_group_close(self.s, g)
     }
-    // As `World`'s: the group's parked tasks run again from where they waited, its ops in
-    // flight are asked to cancel, and each is cancelled at its next suspension.
+    // As `World`'s: a sleeper is cancelled at its sleep, the group's other parked tasks run again
+    // from where they waited, its ops in flight are asked to cancel, and each is cancelled at its
+    // next suspension.
     fn cancel(g: &Group) {
         slot_group_cancel(self.s, g)
     }
@@ -952,7 +1004,8 @@ handler NetWorld(
     finally {
         let q: Buf<Sleeper> = Buf::new();
         let behind: Buf<Sleeper> = Buf::new();
-        // Keys of readied tasks of an ended process, to be cancelled.
+        // Keys of readied tasks of an ended process, and of readied sleepers of a cancelled scope,
+        // to be cancelled.
         let doomed: Buf<Waker> = Buf::new();
         // When the next network completion is due: drawn once an op is enabled, -1 while none is.
         let next = -1;
@@ -972,7 +1025,9 @@ handler NetWorld(
             let readied = false;
             while slot_next(self.s) {
                 let k = slot_take(self.s);
-                let dead = slot_killed(self.s);
+                let l = slot_label(self.s, 0);
+                let _ = slot_label(self.s, parked_as(l));
+                let dead = l <= ASLEEP || slot_killed(self.s);
                 let w = slot_new(self.s);
                 slot_park(self.s, w, k);
                 slot_done(self.s);
@@ -1030,6 +1085,8 @@ handler NetWorld(
                 let w = doomed.remove(0usize);
                 if slot_wake(self.s, w) && slot_next(self.s) {
                     let k = slot_take(self.s);
+                    let l = slot_label(self.s, 0);
+                    let _ = slot_label(self.s, process(l));
                     cancel k;
                     slot_done(self.s)
                 };
@@ -1046,13 +1103,8 @@ handler NetWorld(
                 while slot_parked(self.s) {
                     let k = slot_take_parked(self.s);
                     let l = slot_label(self.s, 0);
-                    if l < 0 {
-                        let _ = slot_label(self.s, JOINING -% l);
-                        resume k(())
-                    } else {
-                        let _ = slot_label(self.s, l);
-                        cancel k
-                    };
+                    let _ = slot_label(self.s, process(l));
+                    if SLEEPING < l < 0 { resume k(()) } else { cancel k };
                     cancelled = true
                 };
                 while q.len() > 0 {
@@ -1202,6 +1254,8 @@ handler NetWorld(
             };
             if !idle && slot_next(self.s) {
                 let k = slot_take(self.s);
+                let l = slot_label(self.s, 0);
+                let _ = slot_label(self.s, if l <= SLEEPING { process(l) } else { l });
                 resume k(());
                 slot_done(self.s)
             }

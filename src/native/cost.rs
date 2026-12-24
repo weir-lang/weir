@@ -261,6 +261,7 @@ pub fn rt_mem(f: RtFn) -> RtMem {
         | RtFn::SlotJoinedParked
         | RtFn::SlotTakeJoinedParked
         | RtFn::SlotMark
+        | RtFn::SlotShield
         | RtFn::SlotCancelled
         | RtFn::ShieldDepth
         | RtFn::SlotDrive

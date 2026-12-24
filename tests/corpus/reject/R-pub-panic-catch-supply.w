@@ -1,6 +1,6 @@
 // corpus.md §5.P.3 R-pub-panic-catch-supply ❌ R-Bound
 
-// A-pub-panic-linear-default's `commit` supplied `CatchPanic` (`raise`): R-Bound at the capability argument, naming the `pub` default and the adapter. Unchecked, the panic unwinds past the live `tx` (linear monitor). A-pub-panic-linear-default's `commit` supplied `CatchPanic` (`raise`): the `pub` default `panic: terminal` excludes it (decision 141). Unchecked, the panic unwinds past the live `tx`.
+// A-pub-panic-linear-default's `commit` supplied `CatchPanic` (`raise`): the `panic: terminal` its body needs, inferred (decision 16320), excludes it, R-Bound at the capability argument naming the value held. Unchecked, the panic unwinds past the live `tx` (linear monitor).
 //~ ERROR R-Bound @10
 //~ UNCHECKED violation linear
 struct Tx: linear { n: Int }

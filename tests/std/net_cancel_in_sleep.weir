@@ -1,0 +1,52 @@
+// A task cancelled while it sleeps ends at that `sleep` on every executor: a loop that calls and
+// then sleeps calls once, by its scope's `cancel_scope()` and by `stop()` alike (decisions 16211,
+// 16213, 16215). One call under each of `Pool`, `Evented`, `Blocking`, `world` and `net_world`:
+// 11111 by each. Run natively on each real backend too (tests/native.rs
+// `std_net_programs_real_backends`).
+use std::net::{Blocking, Evented};
+use std::sim::{Draws, Network, net_world, world};
+use std::task::{Pool, Scope, Tasks};
+use std::time::{Clock, Duration, sleep};
+
+// Calls, then sleeps, five times.
+fn poll(calls: &Atomic<Int>) with Clock {
+    for _ in 0..5 {
+        let _ = calls.fetch_add(1, SeqCst);
+        sleep(Duration::from_millis(300))
+    }
+}
+
+// Runs `poll` as a task and cancels it in its first sleep, by its scope or by the executor's stop.
+fn cancelled(by_stop: Bool, calls: &Atomic<Int>) with Tasks {
+    if by_stop {
+        spawn(|| poll(calls));
+        sleep(Duration::from_millis(20));
+        stop()
+    } else {
+        with Scope(open()) {
+            fork(|| poll(calls));
+            sleep(Duration::from_millis(20));
+            cancel_scope()
+        }
+    }
+}
+
+fn calls_under_each(by_stop: Bool) -> Int with Alloc, Loopback, Panic, Reactor, Sys, Threads {
+    let calls = [atomic(0), atomic(0), atomic(0), atomic(0), atomic(0)];
+    with Pool(slots(), 2, atomic(false)) { cancelled(by_stop, &calls[0]) };
+    with Evented(slots(), 2, atomic(false)) { cancelled(by_stop, &calls[1]) };
+    with Blocking(slots(), atomic(false)) { cancelled(by_stop, &calls[2]) };
+    world(0, Draws::Seed(1), || cancelled(by_stop, &calls[3]));
+    let calm = Network { fail: 0, short: 0, latency: 0, cut: 0 };
+    net_world(0, Draws::Seed(1), calm, || cancelled(by_stop, &calls[4]));
+    let n = 0;
+    for c in &calls { n = n *% 10 +% c.load(SeqCst) };
+    n
+}
+
+fn main() -> Bool with Alloc, Loopback, Panic, Reactor, Sys, Threads {
+    calls_under_each(false) == 11111 && calls_under_each(true) == 11111
+}
+
+//> outcome: value true
+//> trace:

@@ -60,7 +60,7 @@ const CHECKED: &[&str] = &[
 /// What this build does not compute, and how to ask.
 const NOT_COMPUTED: &[&str] = &[
     "certified whether the program is inside the Lean model's certified fragment: `just certify <file>`",
-    "paths the directories a held `files` class reaches are the working directory and the `--dir` preopens the binary starts with, known only then",
+    "paths the directories a held `files` class reaches are the working directory, the `--dir` preopens and the directories of the paths its arguments name, known only then",
 ];
 
 /// The manifest of `prog` built with `opts` into `built`.

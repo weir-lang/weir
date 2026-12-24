@@ -445,7 +445,7 @@ pub struct ConstDecl {
     pub ty_span: Span,
     /// The capabilities the initialiser names after root effects, bound as the compile-time
     /// root supplies them: `Alloc` and `Free` over `ct`, `Panic`, and any other root effect it
-    /// names (R-Bound at the `const`; R-Comptime clause 1). Not written: `derive_const_tables`.
+    /// names (R-Bound at the `const`; R-Comptime clause 1). Not written: `derive_tables`.
     pub caps: Vec<CapParam>,
     /// The initialiser: a block whose tail is the written expression.
     pub body: Block,
@@ -513,7 +513,7 @@ pub enum Fault {
     Checker,
 }
 
-/// A name read as a `const` (`role`) in item `item` (`derive_const_tables`). W-Const, R-Comptime
+/// A name read as a `const` (`role`) in item `item` (`derive_tables`). W-Const, R-Comptime
 /// clause 2 and the order of evaluation read them: a length's or fact term's `const` may have no
 /// value, which neither the type nor the fact shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -700,6 +700,9 @@ pub struct Program {
     pub const_refs: Vec<ConstRef>,
     /// Each `unsafe` keyword's span, in parse order: R-UnsafePackage (package.rs) reads them.
     pub unsafes: Vec<Span>,
+    /// The `pub` functions whose undeclared `Panic` must halt for `unsafe` code they reach in
+    /// their own file (R-Bound clause 4; `derive_tables`).
+    pub unsafe_panics: Vec<String>,
     /// Per `ItemId` (index 0 is `ItemId::FILE`, which has none): the nodes the item numbered.
     pub items: Vec<ItemNodes>,
     /// What the program's packages commit (R-Interface): read from `.iface` files beside the
@@ -889,6 +892,7 @@ impl Program {
             canon_bounds: _,
             const_refs: _,
             unsafes: _,
+            unsafe_panics: _,
             items: _,
             interfaces: _,
             absent: _,

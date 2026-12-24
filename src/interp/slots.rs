@@ -495,7 +495,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 };
                 if p.slots[i].state == SlotState::Used {
                     self.slot_unuse(t);
-                } else if self.in_clause_of(t) && self.cancelled_task(t, c) {
+                } else if self.in_clause_of(t) && self.cancelled_task(t, c) && !self.shielded(c) {
                     // A task of a cancelled group parks in a clause: readied at once, as the
                     // cancel readies one parked before it (R-Device clause 15). A `finally`
                     // parks what it took from the table, after any cancel: parked plainly.
@@ -573,6 +573,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 if let Some(j) = done.iter().position(|&w| w == c) {
                     self.tables.raw_mut(t).store.completed.swap_remove(j);
                     self.slot_unuse(t);
+                    if self.sleep_cancelled(t, c)
+                        && let ContState::Fresh(fs) = &mut self.conts[c].state
+                        && let [K::Complete { v, .. }] = &mut fs[..]
+                    {
+                        *v = None;
+                    }
                 }
                 return Ok(Slotted::Ret(Value::Cont(c)));
             }
@@ -704,7 +710,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             SlotOp::GroupCancelled => {
                 let g = self.running_group(t);
                 let p = self.tables[t].view();
-                Value::Bool(g.is_some_and(|g| p.groups.get()[g].cancelled))
+                let cancelled = g.is_some_and(|g| p.groups.get()[g].cancelled);
+                Value::Bool(cancelled && !self.clause_shielded(t))
             }
             SlotOp::JoinedParked => {
                 let any = self.joined_parked(t).is_some();
@@ -876,7 +883,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let gs = self.cancelled_groups(t, g);
         let parked: Vec<(usize, Id)> = (self.tables[t].view().slots.iter().enumerate())
             .filter_map(|(i, s)| match s.state {
-                SlotState::Parked(c) if self.group_of(t, c).is_some_and(|h| gs.contains(&h)) => {
+                SlotState::Parked(c)
+                    if self.group_of(t, c).is_some_and(|h| gs.contains(&h))
+                        && !self.shielded(c) =>
+                {
                     Some((i, c))
                 }
                 _ => None,
@@ -907,6 +917,27 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 _ => None,
             })
             .unwrap_or(false)
+    }
+
+    /// Whether a `shield` covers the suspension `c` continues: no cancel may reach it.
+    pub(super) fn shielded(&self, c: Id) -> bool {
+        matches!(&self.conts[c].state,
+            ContState::Fresh(fs) if fs.iter().any(|f| matches!(f, K::Shield)))
+    }
+
+    /// Whether `c`, a completion the thread takes from table `t`, is a sleep's whose task was
+    /// asked to cancel by now: the table's request, its label's or its group's (R-Device
+    /// clause 7).
+    fn sleep_cancelled(&self, t: Id, c: Id) -> bool {
+        let ContState::Fresh(fs) = &self.conts[c].state else {
+            return false;
+        };
+        let [K::Complete { k, sleep: true, .. }] = fs[..] else {
+            return false;
+        };
+        self.cancelled_task(t, k)
+            || self.killed_here(t)
+            || self.tables[t].view().blocking.get().cancel
     }
 
     /// Whether continuation `c` continues a task of a cancelled group of table `t`.
@@ -954,6 +985,22 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             } if self.table_of(*inst) == Some(t) => Some(self.group_of(t, *c)),
             _ => None,
         })?
+    }
+
+    /// Whether the running code is a clause of table `t`'s handler over a suspension a `shield`
+    /// covers, which reads its group as not cancelled (R-Device clause 16).
+    fn clause_shielded(&self, t: Id) -> bool {
+        (self.k.iter().rev())
+            .find_map(|f| match f {
+                K::Clause { inst, captured, .. } if self.table_of(*inst) == Some(t) => {
+                    Some(captured.is_some_and(|c| self.shielded(c)))
+                }
+                K::WithBody {
+                    inst, task: true, ..
+                } if self.table_of(*inst) == Some(t) => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false)
     }
 
     /// The first slot of table `t` with a parked task of a group whose join is parked, and the

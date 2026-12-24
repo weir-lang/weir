@@ -107,7 +107,8 @@ static inline void weir_dev_put_le(uint8_t *b, int at, int w, uint64_t v) {
  *   ACCEPT              fd=listener           new fd (nonblocking, cloexec)
  *   CWD                 (none)                the working directory, opened as a directory
  *   PREOPEN             buf/len=name          a new descriptor of the directory handed under
- *                                             `name` (`weir_dev_preopen`); ENOENT for another
+ *                                             `name` (`weir_dev_preopen`, `weir_dev_args`);
+ *                                             ENOENT for another
  *   OPENAT              fd=dir, buf/len=path, x=flags (WEIR_DEV_O_*)  fd (cloexec); with
  *                                             WEIR_DEV_O_MAP a mapping descriptor (`fs_map`)
  *   MKDIRAT, REMOVEAT   fd=dir, buf/len=path  0
@@ -383,6 +384,10 @@ const char *weir_dev_backend(void);
  * 3): opens it now, so PREOPEN answers a new descriptor of it whatever the working directory
  * becomes. Before the first op; 0, EEXIST for a name already handed, or the open's errno. */
 int weir_dev_preopen(const char *name, size_t n, const char *path);
+
+/* Hands the program the directory part of each path its arguments name, under that text (R-Path
+ * clause 9): `args`, NULL-terminated, is kept. Before the first op. */
+void weir_dev_args(char **args);
 
 /* The snapshot a real backend's MAP descriptor `fd` holds (R-Path clause 6): its address, its
  * length in `*len`; an empty one for any other descriptor. */

@@ -2933,10 +2933,11 @@ fn hand_instantiate(orig: &Program) -> Option<Program> {
         consts: Vec::new(),
         canons: Vec::new(),
         canon_bounds: Vec::new(),
-        const_refs: orig.const_refs.clone(),
+        const_refs: Vec::new(),
         items: orig.items.clone(),
         interfaces: orig.interfaces.clone(),
         unsafes: orig.unsafes.clone(),
+        unsafe_panics: Vec::new(),
         absent: orig.absent.clone(),
         unreached: orig.unreached.clone(),
     };
@@ -3091,6 +3092,8 @@ fn hand_instantiate(orig: &Program) -> Option<Program> {
         return None;
     }
     settle_kinds(&mut out);
+    // The copies' names are their own, so what is derived from the items is derived again.
+    weir::syntax::derive_tables(&mut out);
     Some(out)
 }
 

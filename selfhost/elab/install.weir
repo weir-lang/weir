@@ -1,20 +1,22 @@
 // Handlers and suspensions in a body (docs/surface.md §6, §9): `with`, an owner's activation, the
 // guards, the forms that end a value, `resume`, `par`.
 use std::buf::{Buf};
+use std::string::{String};
 use ast::{RegionCap};
 use elab::bounds::{limit};
 use elab::call;
 use elab::cap;
-use elab::cap::{Installed, instance, supplied, wrapped};
+use elab::cap::{Installed, instance, panic_cap, supplied, wrapped};
 use elab::closure::{core_of, guard, owns};
 use elab::core;
 use elab::core::{Cap, HandlerId, Node, NodeId};
 use elab::cx::{Cx, Local};
 use elab::hir;
 use elab::hir::{Block, Expr, ExprId, Guard, Limiting, Stmt};
+use elab::loops::{halt};
 use elab::lower::{block, block_here, expr};
-use elab::name::{ALLOC, Fresh, Name};
-use elab::prog::{Answer, Item};
+use elab::name::{ALLOC, Fresh, NONE_VARIANT, Name, SOME};
+use elab::prog::{Answer, Handler, Item};
 use elab::scope::{Resolved};
 use elab::template;
 use elab::types::{CapParam, Region, Ty, TyId, UNIT};
@@ -68,6 +70,13 @@ fn activate(cx: &mut Cx, s: Name, b: Block, want: Option<TyId>) -> NodeId with
     cx.mk(Node::Activate(s, b), ty)
 }
 
+// A handler being installed: its capability's name and its type arguments.
+struct Installing: forget copy {
+    handler: HandlerId,
+    cap: Name,
+    targs: List<TyId>,
+}
+
 fn install(cx: &mut Cx, h: HandlerId, w: hir::With, want: Option<TyId>) -> NodeId with
     Alloc,
     Panic,
@@ -82,6 +91,75 @@ fn install(cx: &mut Cx, h: HandlerId, w: hir::With, want: Option<TyId>) -> NodeI
         None => cx.handler_name(),
     };
     let targs = call::targs(cx, r.tparams, 0, w.targs);
+    let i = Installing { handler: h, cap, targs };
+    if let (true, Some(v)) = (parks(cx, r), w.body.tail) {
+        let valued = cx.tried(|cx: &mut Cx| {
+            let (_, ty) = installed(cx, i, w, want);
+            has_value(cx, ty)
+        });
+        if valued { return with_value(cx, w, v, want) }
+    };
+    installed(cx, i, w, want).0
+}
+
+// Whether `r` is an executor: its `Slots` table holds the continuation of its body, so its clauses
+// answer, `()`, before the body has a value.
+fn parks(cx: &Cx, r: Handler) -> Bool with Panic {
+    let Answer::Inferred(t) = r.answer else { return false };
+    if t != UNIT { return false };
+    for p in rows(&cx.prog.params, r.fields) {
+        if cx.types.get(p.ty) is Ty::Slots(_, _) { return true }
+    };
+    false
+}
+
+// Whether a body of type `t` that ends in an expression has a value.
+fn has_value(cx: &Cx, t: TyId) -> Bool with Panic {
+    match cx.form_of(t) {
+        Ty::Unit | Ty::Never => false,
+        Ty::Var(_) => cx.infer.lit(&cx.types, t).is_some(),
+        _ => true,
+    }
+}
+
+// `with H(…) { s̄ v }`, `H` an executor: `{ let out = None; with H(…) { s̄ out = Some(v) }; out ??
+// panic }`. A body the executor cancelled, after a `stop()` or in a deadlock, set nothing.
+fn with_value(cx: &mut Cx, w: hir::With, v: ExprId, want: Option<TyId>) -> NodeId with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let t = String::from_fmt(f"__w{cx.numbered()}");
+    let out = cx.names.of(t.as_bytes());
+    let held = cx.hir.expr(Expr::Name(out), 0);
+    let callee = cx.hir.expr(Expr::Name(SOME), 0);
+    let args = put(&mut cx.hir.expr_lists, &[v]);
+    let some = cx.hir.expr(Expr::Call(hir::Call { callee, targs: None, caps: None, args }), 0);
+    let set = cx.hir.expr(Expr::Assign(None, held, some), 0);
+    let body = Block { tail: Some(set), ..w.body };
+    let of = cx.hir.expr(Expr::With(hir::With { body, ..w }), 0);
+    let (last, _) = cx.hir.last(w.target);
+    let c = panic_cap(cx) ?? cx.later_of("the `Panic` of the value of `with`", last);
+    let why = String::from_fmt(
+        f"the body of `with {cx.names.text(last)}` was cancelled before its value",
+    );
+    let past = halt(cx, c, why.as_bytes());
+    let answer = cx.hir.expr(Expr::Coalesce(held, past), 0);
+    let none = cx.hir.expr(Expr::Name(NONE_VARIANT), 0);
+    let stmts = put(&mut cx.hir.stmts, &[Stmt::Let(out, None, none), Stmt::Expr(of)]);
+    let whole = cx.hir.expr(Expr::Block(Block { stmts, tail: Some(answer) }), 0);
+    expr(cx, whole, want)
+}
+
+// The `with`, and the type of its body.
+fn installed(cx: &mut Cx, i: Installing, w: hir::With, want: Option<TyId>) -> (NodeId, TyId) with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let Installing { handler: h, cap, targs } = i;
+    let r = cx.prog.handler(h);
+    let regional = cap::serves_region(cx, r.effect);
     let b = instance(cx, r.tparams, targs);
     let answer = match r.answer {
         Answer::Declared(t) | Answer::Inferred(t) => Some(cx.types.subst(t, &b)),
@@ -114,13 +192,14 @@ fn install(cx: &mut Cx, h: HandlerId, w: hir::With, want: Option<TyId>) -> NodeI
     let d = cx.open();
     cx.bind_handler(cap, w.binder ?? cap, r.effect, of, region);
     if let Some(n) = w.binder { cx.names_cap(n) };
-    let (body, ty) = block_here(cx, w.body, if answer.is_some() { answer } else { want }, false);
+    let expected = if answer.is_some() { answer } else { want };
+    let (body, of_body) = block_here(cx, w.body, expected, false);
     cx.close(d);
     let ty = if let Some(a) = answer {
-        cx.unify(a, ty);
+        cx.unify(a, of_body);
         a
     } else {
-        ty
+        of_body
     };
     if let Some(w) = want {
         cx.unify(w, ty);
@@ -128,7 +207,7 @@ fn install(cx: &mut Cx, h: HandlerId, w: hir::With, want: Option<TyId>) -> NodeI
     let args = cx.list(&given);
     let caps = cx.cap_list(&caps);
     let n = cx.mk(Node::With(core::With { cap, handler: h, targs, caps, args, body }), ty);
-    wrapped(cx, n, &installed)
+    (wrapped(cx, n, &installed), of_body)
 }
 
 // The region the capability given for parameter `from` of a handler's row serves.

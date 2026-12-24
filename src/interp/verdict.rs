@@ -418,8 +418,9 @@ pub struct Host {
     /// wrote it (systems.md §27.8).
     pub program: Vec<u8>,
     pub cwd: std::path::PathBuf,
-    /// The preopened directories (R-Path clause 3): each name and the absolute host path it
-    /// names, names distinct.
+    /// The preopened directories (R-Path clause 3), `--dir`'s and then the directory parts of
+    /// the paths the arguments name: each name and the absolute host path it names, names
+    /// distinct.
     pub dirs: Vec<(Vec<u8>, std::path::PathBuf)>,
     /// `None`: the run's file ops reach the host's files themselves (`weir run`, one path with
     /// real effects). `Some`: they reach an overlay over this snapshot of them, so every path

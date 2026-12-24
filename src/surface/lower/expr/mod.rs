@@ -81,6 +81,8 @@ enum Seen {
     /// The use its method makes of it as a receiver (`recv_use`). A receiver is that of the one
     /// call that writes it, so one fact of each kind answers every look at it.
     Use(PlaceUse),
+    /// It is the value of the body of a `with` of an executor (`with_value`).
+    BodyValue,
 }
 
 /// Whether `e` stands for no expression the program wrote, so neither claims its span nor is

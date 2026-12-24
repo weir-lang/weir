@@ -163,10 +163,55 @@ handler Pieces(mut failed: &mut Option<ErrorKind>) for Fmt with Write {
 }
 
 /// Appends each write to `out`, whole, in `out`'s region, Rust's `Vec<u8>` as an `io::Write`:
-/// a test's capture, or bytes kept for one later write. `flush` does nothing.
+/// a test's capture, or bytes kept for one later write. `flush` does nothing. Beside an effect
+/// whose handler may move the caller to another thread (a bare `Fs`, `Net` or `Tasks` in the row
+/// of the code under test), which an `&mut` may not follow, use [`SharedBufWrite`].
 pub handler BufWrite<r>(out: &mut Buf<u8> in r) for Write with Alloc in r {
     fn write(b) {
         self.out.extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush() {
+        Ok(())
+    }
+}
+
+/// [`BufWrite`] into a buffer behind a `Mutex`: appends each write to `out`, whole, under its lock,
+/// so it serves code that suspends, and tasks that share it. A test of a tool that reads files and
+/// writes what it finds:
+///
+/// ```weir
+/// use std::buf::{Buf};
+/// use std::error::{ErrorKind};
+/// use std::fs::{Dir, Fs};
+/// use std::io::{SharedBufWrite, Write, write_all};
+/// use std::memfs::{MemFs, root};
+///
+/// fn cat(dir: &Dir, path: &[u8]) -> Result<Unit, ErrorKind> with Fs, Write, Alloc {
+///     let b = dir.read_all(path)?;
+///     write_all(&b)
+/// }
+///
+/// fn main() -> Bool with Alloc, Lock, Loopback, Panic {
+///     let empty: Buf<u8> = Buf::new();
+///     let out = mutex(empty);
+///     with MemFs(slots()) {
+///         let dir = root().expect("a root");
+///         dir.write_all(b"a.txt", b"hi\n").expect("a.txt written");
+///         with SharedBufWrite(&out) { cat(&dir, b"a.txt").expect("a.txt read") }
+///     };
+///     out.with_lock(|b| b.as_bytes() == b"hi\n")
+/// }
+///
+/// //> outcome: value true
+/// //> trace:
+/// ```
+pub handler SharedBufWrite<r>(out: &Mutex<Buf<u8> in r>): shared for Write with
+    Alloc in r portable,
+    Lock,
+{
+    fn write(b) {
+        self.out.with_lock(|o| o.extend_from_slice(b));
         Ok(b.len())
     }
     fn flush() {
@@ -223,7 +268,7 @@ pub handler StderrWrite for Write with Stderr {
 /// //> outcome: value true
 /// //> trace:
 /// ```
-pub handler FailingWrite(kind: ErrorKind) for Write {
+pub handler FailingWrite(kind: ErrorKind): shared for Write {
     fn write(_b) {
         Err(self.kind)
     }

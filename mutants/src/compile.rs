@@ -125,7 +125,6 @@ pub const TARGETS: &[Target] = &[
 /// corpus case; `cargo test --test native` still runs these.
 const NATIVE_SLOW: &[&str] = &[
     "base64::base64_programs_at_each_x86_level",
-    "claims::claims_hold_where_checked",
     "corpus_accept_differential",
     "device_operand_edges_real_backends",
     "durable_demo_resumes_natively_and_replays_the_explored_failure",

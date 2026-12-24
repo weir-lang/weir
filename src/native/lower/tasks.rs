@@ -47,6 +47,9 @@ pub(super) struct DriveOut {
 pub(super) struct Groups {
     pub(super) word: bool,
     pub(super) running: bool,
+    /// Some `shield` is written, so a task's group word also says whether one covers its
+    /// suspension (rt.c `GROUP_SHIELDED`).
+    pub(super) shield: bool,
 }
 
 impl Groups {
@@ -65,6 +68,7 @@ impl Groups {
         Groups {
             word,
             running: word && writes(Builtin::Slot(SlotOp::GroupCancelled)),
+            shield: word && program_has(idx, |e| matches!(e.kind, ExprKind::Shield(_))),
         }
     }
 }

@@ -117,7 +117,7 @@ impl CapSig {
     /// Declaring the handler `shared` would make an exclusive token `shared` and portable: its
     /// state and Δ_inst are, and its clauses neither write the state plainly nor keep what may
     /// not change threads (R-ShareCap clause 1, R-SharedState). A diagnostic offers `shared`
-    /// only then.
+    /// only then, and only where no field lends an `&mut` (`Checker::shared_would_port`).
     pub(super) fn shared_would_port(&self) -> bool {
         self.attrs.recv == Recv::Excl
             && self.portable_state

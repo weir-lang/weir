@@ -2596,7 +2596,7 @@ The cases below come from the review after decision 35: programs the checker acc
 
 **R-fnvalue-field-arg** ❌ W-FnValue
 
-**R-out-abort-holds-owner** ❌ R-Init: an abort after an `&out` parameter's arena field is set: the caller takes the storage as unset, and would release it unasked
+**R-out-abort-holds-owner** ❌ R-Bound: an abort after an `&out` parameter's arena field is set: the caller takes the storage as unset, and would release it unasked
 
 **R-out-argument-holds-owner** ❌ W-ExplicitDrop: a local already holding an arena passed for an `&out` parameter: the callee, which takes it as unset, would release it at its first write
 
@@ -3634,7 +3634,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-init-nested-field** ❌ R-Init: a field of a field of uninitialised storage written
 
-**R-init-out-abort-partial** ❌ R-Init: an abort while an `&out` parameter is partly initialised with a field that needs destruction
+**R-init-out-abort-partial** ❌ R-Bound: an abort while an `&out` parameter is partly initialised with a field that needs destruction
 
 **R-init-out-overwrites-destruct** ❌ W-ExplicitDrop: an `&out` argument overwrites a value that needs destruction
 
@@ -8633,7 +8633,21 @@ Every function is checked once, reachable or not, under bounds on its capability
 
 **A-bound-raise-no-migration** ✅ `fn twice[t: Throw, p: Panic](n: Int) -> Int { let x = two[t](n); if x > 100 { p.panic("big") } else { x } }` holds the exclusive `p` across `two[t](n)`, supplied `Catch`, a `Throw` handler declared `strict`
 
+**R-canon-pub-callee-halts-finally** ❌ R-Canon: a canonical clause calls a `pub fn` whose handler's `finally` panics
+
+**R-canon-pub-callee-halts-foreign** ❌ R-Canon: a canonical clause calls a `pub fn` that hands a panicking callback to an `extern "C"` function
+
+**R-canon-pub-callee-halts-limit** ❌ R-Canon: a canonical clause calls a `pub fn` within a limit that admits no edge
+
+**R-canon-pub-callee-halts-linear** ❌ R-Canon: a canonical clause calls a `pub fn` that holds a linear value across its panic
+
+**A-canon-pub-callee-panic** ✅ R-Canon: a canonical clause calls a `pub fn at[p: Panic]` that needs no halt, installed under `CatchPanic` and under the root (value true)
+
 **A-iface-self-named-callback** ✅ R-Interface: a callback parameter named `__self`, a method receiver's name, prints in its `callback` line as `self`, as every other line names the receiver, so the interface reads back
+
+**A-init-abort-panic-halts** ✅ two `pub` functions panic while storage is partly set or an `&out` parameter holds a linear value, and declare no kind
+
+**A-init-abort-pub-callee** ✅ a clause and a private function call a `pub` function that may panic while storage is partly set
 
 **A-pub-async-two-caps** ✅ `pub fn f[io: Io, l: Lg]() -> Unit { l.log("a"); io.readable(); l.log("b") }` keeps two exclusive tokens live across each other's ops; neither op is a migration point under the `pub` default, and `LocalExecutor` satisfies it
 
@@ -8655,11 +8669,19 @@ Every function is checked once, reachable or not, under bounds on its capability
 
 **A-pub-panic-raise-declared** ✅ `pub fn idx[p: Panic { panic: raise }]` opts into recovery
 
+**A-pub-panic-raise-inferred** ✅ `pub fn idx[p: Panic]` declares no kind and holds nothing across its panic, so `CatchPanic` may be supplied
+
 **A-pub-raise-callback-supply** ✅ a callback's `t: Throw<Int> portable`, which by its bound may migrate and dispatch cross-thread, is supplied to `pub fn half[t: Throw<Int>]`, whose `pub` default is `any local`
 
 **R-pub-raise-lends-borrow** ❌ R-Bound
 
 **A-pub-sync-two-caps** ✅ A-bound-raise-no-migration's `two` and `twice` as `pub` functions with no bound written, under the root's capabilities
+
+**R-pub-unsafe-handler-panic-catch-supply** ❌ R-Bound: R-pub-unsafe-panic-catch-supply with the `unsafe` code in a clause of a handler the `pub` function installs
+
+**R-pub-unsafe-helper-panic-catch-supply** ❌ R-Bound: R-pub-unsafe-panic-catch-supply with the `unsafe` code in private functions the `pub` one calls, which cannot panic
+
+**R-pub-unsafe-panic-catch-supply** ❌ R-Bound: a `pub fn` that frees raw storage and writes new storage after a call that may panic is supplied `CatchPanic`
 
 ### Q. Kernel model proofs (§9)
 
@@ -9045,7 +9067,7 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-io-cancel-glue-closes** ✅ A cancelled `once` op on a completion executor unwinds through a guard that destroys a `Sock`, whose glue closes its `Fd` through the same executor (`linear close`): async drop on the executor's own capability, its other ops staying `once`
 
-**A-io-cancel-timeout** ✅ A cancel request races an in-flight `op_timeout`, whose op answers `Unit`: a `-ECANCELED` unwinds through its guard, and a task the same clause resumes or parks after it resumes with no completion of its own
+**A-io-cancel-timeout** ✅ A cancel request on an in-flight `op_timeout`, whose op answers `Unit`, always wins (R-Device clause 7): the task unwinds through its guard, and a task the same clause resumes or parks after it resumes with no completion of its own
 
 **R-io-close-borrowed** ❌ R-Escape, W-Move
 
@@ -9395,7 +9417,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-group-cancel** ✅ R-Device clause 15: a forwarding handler's `finally` cancels its group before it joins (`slot_group_cancel`), and the executor's `park` clause cancels a task of a cancelled group (`slot_group_cancelled`), so a task parked on a key no one wakes ends and the join returns
 
-**A-group-cancel-inflight-op** ✅ R-Device clause 15: `slot_group_cancel` asks the device to cancel the operations in flight of the group's tasks and of no other group's: the other group's sleeping task always wakes and adds 10, and the cancelled group's adds 1 only where its sleep completes before the device takes the cancel
+**A-group-cancel-inflight-op** ✅ R-Device clause 15: `slot_group_cancel` asks the device to cancel the operations in flight of the group's tasks and of no other group's: the other group's sleeping task always wakes and adds 10, and the cancelled group's never adds its 1, since a cancel request on a sleep wins over its timer (clause 7, decision 16211)
 
 **A-group-cancel-nested-join** ✅ R-Device clause 15: `slot_group_cancel` of an outer group reaches the inner group whose join a task of it has parked, and a join a task of a cancelled group parks later cancels its group, so the inner task parked on keys no one wakes ends whichever comes first and both joins return, where a `finally` with no sweep would otherwise drop a table holding it
 
@@ -9407,7 +9429,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-group-cancel-spares-other-group** ✅ R-Device clause 15: `slot_group_cancel` readies the parked tasks of the group cancelled and no other: a task of the cancelled group sees the flag and writes 1, a task of the other group stays parked until the sweep cancels it, so 100 is never added
 
-**A-group-cancel-submit-after** ✅ R-Device clause 16: a task of a cancelled group that submits after the cancel has its own op asked to cancel, and no other: the other group's sleep always completes and adds 10, the cancelled task's adds 1 only where its sleep completes before the device takes the cancel (decision 14671)
+**A-group-cancel-submit-after** ✅ R-Device clause 16: a task of a cancelled group that submits after the cancel has its own op asked to cancel, and no other: the other group's sleep always completes and adds 10, the cancelled task's never adds its 1, since the request wins over its timer (decisions 14671, 16211)
 
 **A-group-cancel-tail-clause** ✅ R-Device clause 15: `slot_group_cancelled` in a `tail` clause, which runs on the performing task's own stack, reads that task's group; a task of the cancelled group sees it and skips its write, one value on every path at two workers
 
@@ -13619,7 +13641,7 @@ Each fact form of the M3 fragment (R-OverflowFact clauses 2–16, R-EntryFact, R
 
 **R-init-guard-whole-past-with** ❌ W-ExplicitDrop: an `on_abort` block initialises an outer local with a box on an abort that crosses a `with` and then ends it
 
-**R-init-in-guard** ❌ R-Init: an `on_abort` block completes an `&out` parameter on an abort that leaves the function
+**R-init-in-guard** ❌ R-Bound: an `on_abort` block completes an `&out` parameter on an abort that leaves the function
 
 **R-init-join-differs** ❌ R-Init: two paths initialising different fields
 
@@ -13627,7 +13649,7 @@ Each fact form of the M3 fragment (R-OverflowFact clauses 2–16, R-EntryFact, R
 
 **R-init-match-borrow** ❌ R-Init: a by-borrow `match` on an uninitialised local
 
-**R-init-out-abort-complete** ❌ R-Init: an abort after an `&out` parameter is fully initialised with a value that needs destruction
+**R-init-out-abort-complete** ❌ R-Bound: an abort after an `&out` parameter is fully initialised with a value that needs destruction
 
 **A-init-out-abort-plain** ✅ R-Init: an `&out` argument set before an abort owes nothing on the abort path when it needs no destruction (`unwind "m"`)
 

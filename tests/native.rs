@@ -87,6 +87,63 @@ const DIFF_MAX_PATHS: usize = 64;
 /// Paths explored for a program with `par`: the native run must land in their outcome set.
 const PAR_MAX_PATHS: usize = common::MAX_PATHS;
 
+/// What the suite covers for `just land`, which sets `WEIR_NATIVE_SINCE` to the commit it lands
+/// on: the differential's -O0 build alone; and of the sets of whole programs (the corpus,
+/// tests/std, the surface cases, the generated seeds), all where the merge changes what every
+/// program runs on (`RUNS_ON`), else what it changed and a tenth that turns with each landing.
+/// Everything otherwise, as in `just background`.
+struct Landing {
+    changed: BTreeSet<PathBuf>,
+    /// The turn of this landing's tenth; none when it covers the sets whole.
+    tenth: Option<u64>,
+}
+
+/// The backend and its runtime, the interpreter each run is held to, and the libraries: a change
+/// to one reaches programs whose own text did not change.
+const RUNS_ON: [&str; 5] = [
+    "src/native/",
+    "src/layout.rs",
+    "src/interp",
+    "src/prelude",
+    "std/",
+];
+
+static LANDING: LazyLock<Option<Landing>> = LazyLock::new(|| {
+    let since = std::env::var("WEIR_NATIVE_SINCE").ok()?;
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args(args)
+            .output_within(RUN_LIMIT)
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).expect("UTF-8 from git")
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let landings = git(&["rev-list", "--count", "--first-parent", &since]);
+    let changed = git(&["diff", "--name-only", &since]);
+    let whole = (changed.lines()).any(|l| RUNS_ON.iter().any(|r| l.starts_with(r)));
+    Some(Landing {
+        changed: changed.lines().map(|l| root.join(l)).collect(),
+        tenth: (!whole).then(|| landings.trim().parse::<u64>().expect("a count") % 10),
+    })
+});
+
+/// The programs of `files` this run covers (`Landing`).
+fn covered(mut files: Vec<PathBuf>) -> Vec<PathBuf> {
+    if let Some(l) = &*LANDING
+        && let Some(tenth) = l.tenth
+    {
+        // By its own name, so a program added beside it moves no other's turn.
+        let turn = |p: &Path| {
+            let name = p.file_name().expect("a file").as_encoded_bytes();
+            (name.iter()).fold(0u64, |h, &b| h.wrapping_mul(31).wrapping_add(b.into())) % 10
+        };
+        files.retain(|p| l.changed.contains(p) || turn(p) == tenth);
+    }
+    files
+}
+
 /// Choices only the interpreter's thread simulation makes: native consumes no coin for them, and
 /// under `--sequential-par` its serialised threads take the default path's (decision 2540). A
 /// weak-memory choice is the hardware's natively: which store a load reads, where a store goes.
@@ -258,8 +315,8 @@ impl Iterator for Paths<'_, '_> {
     }
 }
 
-/// A program the differential ran natively: its IR and each run's runtime allocation count,
-/// the same at -O0 and -O2.
+/// A program the differential ran natively: its -O0 build's IR and each run's runtime allocation
+/// count, the same at -O0 and -O2.
 #[derive(Debug)]
 struct Inside {
     ir: String,
@@ -291,14 +348,30 @@ enum Diff {
 /// be the same at -O0 and -O2 (design.md §10.3). The -O2 build's IR carries line-table locations
 /// (the -O0 build's and `Inside::ir` none), so every program's debug metadata passes LLVM's
 /// verifier through inlining and changes no run.
+///
+/// A landing's differential builds at -O0 alone (`Landing`).
 fn differential(label: &str, an: &weir::Analysis) -> Result<Diff, String> {
-    differential_linked(label, an, &[], Target::HOST, ClaimMode::Stated)
+    differential_linked(label, an, &[], Target::HOST, [ClaimMode::Stated; 2])
+}
+
+/// `differential` of a program of the tree's sets, the regression gate of the checker's claims
+/// too: the -O0 build tests each claim where it would be stated (`--check-claims`), so a run
+/// that ends as interpreted reached no false one, and the -O2 build states them, for LLVM to use.
+fn claims_differential(label: &str, an: &weir::Analysis) -> Result<Diff, String> {
+    let claims = [ClaimMode::Checked, ClaimMode::Stated];
+    differential_linked(label, an, &[], Target::HOST, claims)
+}
+
+/// Whether a build of a program tests a claim (`claims_differential`).
+fn tests_a_claim(inside: &Inside) -> bool {
+    inside.ir.contains("call void @weir.claim(")
 }
 
 /// `differential` with `libs` linked beside libc and libm (`BuildOpts::libs`), built for
 /// `target` (its instructions chosen by `native::target_isa`, as `weir build` does), with the
-/// checker's claims stated or checked as `claims` says. A program whose `main` names a foreign
-/// effect (W-Root clause 6) runs by outcome membership too (research/ffi.md §4.3): natively the
+/// checker's claims stated or checked at -O0 and at -O2 as `claims` says. A program whose `main`
+/// names a foreign effect (W-Root clause 6) runs by outcome membership too (research/ffi.md
+/// §4.3): natively the
 /// root installs the `link` handler, which consumes none of the model's coins, so each native
 /// run (the coins each explored path makes, as above) must print some explored path's output,
 /// not necessarily its own, and no run is held to the default path's; its heap must be freed
@@ -308,7 +381,7 @@ fn differential_linked(
     an: &weir::Analysis,
     libs: &[String],
     target: Target,
-    claims: ClaimMode,
+    claims: [ClaimMode; 2],
 ) -> Result<Diff, String> {
     let sm = an.sources();
     an.program().map_err(|e| sm.show(e).to_string())?;
@@ -319,24 +392,28 @@ fn differential_linked(
     let isa = native::target_isa(target).map_err(|e| format!("{label}: {e:?}"))?;
     let plain = EmitOpts {
         isa,
-        claims,
+        claims: claims[0],
         ..EmitOpts::new(sm)
     };
     let (ir, threaded) = match native::emit_llvm(&checked, plain) {
         Ok(e) => (e.ir, e.pars.iter().all(|p| p.blocker.is_none())),
         Err(o) => return Ok(Diff::Outside(o)),
     };
-    let located = EmitOpts {
-        locations: Some(Locations {
-            sources: sm,
-            kind: LocKind::LineTables,
-            opt: OptLevel::O2,
-        }),
-        ..plain
-    };
-    let located = (native::emit_llvm(&checked, located))
-        .map_err(|o| format!("{label}: lowers without locations, not with: {o:?}"))?
-        .ir;
+    let mut builds = vec![(OptLevel::O0, ir)];
+    if LANDING.is_none() {
+        let located = EmitOpts {
+            claims: claims[1],
+            locations: Some(Locations {
+                sources: sm,
+                kind: LocKind::LineTables,
+                opt: OptLevel::O2,
+            }),
+            ..plain
+        };
+        let located = (native::emit_llvm(&checked, located))
+            .map_err(|o| format!("{label}: lowers without locations, not with: {o:?}"))?;
+        builds.push((OptLevel::O2, located.ir));
+    }
 
     // Each path as the checks below read it, kept as the walk goes: a path's choices and its
     // result's text can each run to megabytes, and one generated program's 1024 paths held
@@ -412,7 +489,8 @@ fn differential_linked(
     // Per run: root-heap blocks left at exit, and whether it ended without unwinding (a halt or
     // the machine's limit), which owes no destruction.
     let (mut live, mut halts): (Vec<i64>, Vec<bool>) = (Vec::new(), Vec::new());
-    for opt in [OptLevel::O0, OptLevel::O2] {
+    for (opt, ir) in &builds {
+        let opt = *opt;
         let bin = dir.join(format!("bin_{opt:?}"));
         let opts = BuildOpts {
             opt,
@@ -420,7 +498,6 @@ fn differential_linked(
             target,
             ..BuildOpts::O0
         };
-        let ir = if opt.optimising() { &located } else { &ir };
         native::compile_llvm(ir, &bin, opts)
             .map_err(|e| format!("{label} ({opt:?}): compile failed: {e:?}\nIR:\n{ir}"))?;
         for (i, (coins, wants, _)) in runs.iter().enumerate() {
@@ -524,6 +601,7 @@ fn differential_linked(
         }
         None => {}
     }
+    let ir = builds.swap_remove(0).1;
     Ok(Diff::In(Inside { ir, counts }))
 }
 
@@ -543,7 +621,7 @@ fn inside(label: &str, an: &weir::Analysis) -> Inside {
 
 /// Runs the differential on `an`, built for `target`, which must be inside the slice.
 fn inside_at(label: &str, an: &weir::Analysis, target: Target) -> Inside {
-    match differential_linked(label, an, &[], target, ClaimMode::Stated) {
+    match differential_linked(label, an, &[], target, [ClaimMode::Stated; 2]) {
         Ok(Diff::In(inside)) => inside,
         Ok(d) => panic!("{label}: not inside the slice: {d:?}"),
         Err(e) => panic!("{e}"),
@@ -577,7 +655,7 @@ fn foreign_differential(path: &Path, libs: &[&str]) -> Inside {
         "{label}: `main` names no foreign effect"
     );
     let libs: Vec<String> = libs.iter().map(|l| l.to_string()).collect();
-    match differential_linked(&label, &an, &libs, Target::HOST, ClaimMode::Stated) {
+    match differential_linked(&label, &an, &libs, Target::HOST, [ClaimMode::Stated; 2]) {
         Ok(Diff::In(inside)) => inside,
         Ok(d) => panic!("{label}: not inside the slice: {d:?}"),
         Err(e) => panic!("{e}"),
@@ -594,34 +672,34 @@ const ALLOC_COUNTS: &[(&str, &[u64])] =
     &[("A-rc-arena", &[1]), ("A-framealloc-pool-backing", &[3])];
 
 /// Every corpus accept case is inside the native slice: it builds, and each run matches the
-/// interpreter at -O0 and -O2 with equal allocation counts.
+/// interpreter at -O0 and -O2 with equal allocation counts, reaching no false claim
+/// (`claims_differential`); and some case tests a claim.
 #[test]
 fn corpus_accept_differential() {
-    let files = common::case_files(Path::new(env!("CARGO_MANIFEST_DIR")), "tests/corpus/accept");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let files = covered(common::case_files(root, "tests/corpus/accept"));
     // Each case's failure, not its `Diff`: an inside case's `Inside` holds its IR.
-    let failures: Vec<String> = common::par_map(&files, |path| {
+    let results: Vec<Result<bool, String>> = common::par_map(&files, |path| {
         let name = path.file_name().unwrap().to_string_lossy();
         let src = std::fs::read_to_string(path).expect("read case");
         let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
-        let diff = differential(&name, &weir::Analysis::new(&name, &src));
-        match diff {
-            Ok(Diff::In(inside)) => (ALLOC_COUNTS.iter())
-                .find(|(n, _)| *n == stem)
-                .filter(|(_, w)| inside.counts != *w)
-                .map(|(_, want)| {
-                    format!(
-                        "{stem}: allocation counts {:?}, want {want:?}",
-                        inside.counts
-                    )
-                }),
-            Ok(Diff::Outside(o)) => Some(format!("{stem}: outside the native slice: {o:?}")),
-            Ok(d @ (Diff::Rejected | Diff::NoOutcome)) => Some(format!("{stem}: {d:?}")),
-            Err(e) => Some(e),
+        match claims_differential(&name, &weir::Analysis::new(&name, &src))? {
+            Diff::In(inside) => match ALLOC_COUNTS.iter().find(|(n, _)| *n == stem) {
+                Some((_, want)) if inside.counts != *want => Err(format!(
+                    "{stem}: allocation counts {:?}, want {want:?}",
+                    inside.counts
+                )),
+                _ => Ok(tests_a_claim(&inside)),
+            },
+            Diff::Outside(o) => Err(format!("{stem}: outside the native slice: {o:?}")),
+            d @ (Diff::Rejected | Diff::NoOutcome) => Err(format!("{stem}: {d:?}")),
         }
-    })
-    .into_iter()
-    .flatten()
-    .collect();
+    });
+    assert!(
+        results.iter().any(|r| *r != Ok(false)),
+        "no case tests a claim"
+    );
+    let failures: Vec<String> = results.into_iter().filter_map(Result::err).collect();
 
     if !failures.is_empty() {
         panic!(
@@ -639,7 +717,7 @@ fn corpus_accept_differential() {
 #[test]
 fn surface_accept_differential() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let files = common::case_files_ext(root, "tests/surface/accept", "weir");
+    let files = covered(common::case_files_ext(root, "tests/surface/accept", "weir"));
     let failures: Vec<String> = common::par_map(&files, |path| {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let src = std::fs::read_to_string(path).expect("read case");
@@ -2026,7 +2104,7 @@ fn examples_differential() {
     let results = common::par_map(&files, |path| {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let src = std::fs::read_to_string(path).expect("read example");
-        let r = differential(&name, &weir::Analysis::new(&name, &src));
+        let r = claims_differential(&name, &weir::Analysis::new(&name, &src));
         (name, r)
     });
     let mut inside = Vec::new();
@@ -2046,21 +2124,26 @@ fn examples_differential() {
 }
 
 /// The programs of `tests/std/`, over the embedded std (decision 825), are inside the native
-/// slice and print the interpreter's outcome, at -O0 and -O2.
+/// slice and print the interpreter's outcome, at -O0 and -O2, reaching no false claim
+/// (`claims_differential`); and some program tests a claim.
 #[test]
 fn std_programs_differential() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let files = common::case_files_ext(root, "tests/std", "weir");
-    assert!(!files.is_empty(), "no programs in tests/std/");
-    common::par_map(&files, |path| {
+    let files = covered(common::case_files_ext(root, "tests/std", "weir"));
+    let tested = common::par_map(&files, |path| {
         let src = std::fs::read_to_string(path).expect("read std program");
         let label = path
             .strip_prefix(root)
             .unwrap_or(path)
             .display()
             .to_string();
-        inside(&label, &file_analysis(path, &src));
+        match claims_differential(&label, &file_analysis(path, &src)) {
+            Ok(Diff::In(inside)) => tests_a_claim(&inside),
+            Ok(d) => panic!("{label}: not inside the slice: {d:?}"),
+            Err(e) => panic!("{e}"),
+        }
     });
+    assert!(tested.contains(&true), "no program tests a claim");
 }
 
 /// Decision 12640: `sum()` traps on overflow as `+` does. Two `u32`s past `u32::MAX`, summed by
@@ -3676,7 +3759,7 @@ fn sys_run_in_cancel_real_backends() {
 /// R-Device clause 7 of an op that answers `Unit`: a cancelled `op_timeout` of three seconds
 /// unwinds its performer on each real backend, whose kernel grants the request at once, and
 /// leaves the cancel to that performer alone (`A-io-cancel-timeout`: the guard's 10, then the
-/// other task's 100). The simulated device's two answers are the corpus differential's.
+/// other task's 100). The simulated device's answer is the corpus differential's.
 #[test]
 fn cancelled_timeout_unwinds_real_backends() {
     let src = include_str!("corpus/accept/A-io-cancel-timeout.w");
@@ -5091,11 +5174,13 @@ fn connect_when_listening(port: u16, server: &Server) -> Result<TcpStream, Strin
 /// keep that from passing vacuously, as fractions so that a change to a generator's stream does
 /// not move them: the full generator accepts about 15% of seeds and the I/O mode about 70%,
 /// and native lowers about 95% of what either accepts. Seeds `WEIR_NATIVE_START` (default 0)
-/// onward, `WEIR_NATIVE_N` (default 1000) of them.
+/// onward, `WEIR_NATIVE_N` (default 1000) of them; a landing's, a tenth of those (`Landing`).
 #[test]
 fn generated_programs_differential() {
-    let start = common::env_num("WEIR_NATIVE_START").unwrap_or(0);
-    let n = common::env_num("WEIR_NATIVE_N").unwrap_or(1000) as usize;
+    let tenth = LANDING.as_ref().and_then(|l| l.tenth);
+    let (first, count) = tenth.map_or((0, 1000), |t| (100 * t, 100));
+    let start = common::env_num("WEIR_NATIVE_START").unwrap_or(first);
+    let n = common::env_num("WEIR_NATIVE_N").unwrap_or(count) as usize;
     let jobs: Vec<(bool, u64)> = [false, true]
         .into_iter()
         .flat_map(|io| (start..start + n as u64).map(move |s| (io, s)))
@@ -9361,7 +9446,7 @@ fn std_tests_native_agree() {
         .filter(|p| (std::fs::read_to_string(p)).is_ok_and(|s| s.contains("#[test]")))
         .collect();
     assert!(files.len() >= 11, "no `#[test]`s in tests/std/");
-    let fails: Vec<String> = common::par_map(&files, |path| {
+    let fails: Vec<String> = common::par_map(&covered(files), |path| {
         let test = |native: bool| {
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_weir"));
             cmd.current_dir(root).env("WEIR_DEVICE", "sim").arg("test");

@@ -196,64 +196,42 @@ impl Narrowing {
     }
 }
 
-/// Per effect, an op whose undeclared kind in a `pub` bound is stricter than the declared
-/// one (decision 141): an undeclared `Panic` aborts, as the root's does (design §5.4).
-const PUB_KINDS: [(&str, &str, Kind); 1] = [("Panic", "panic", Kind::Terminal)];
+/// A `Panic` that halts: what a body needs that an unwinding panic would break.
+pub(super) fn halts() -> Narrowing {
+    Narrowing::Kind("panic".to_string(), Kind::Terminal)
+}
 
 /// What a `pub` function's bound on `p` assumes where it declares nothing (decision 140): no
-/// migration (`any`) unless `migrates`, same-thread dispatch (`local`) unless `cross`, and the
-/// kinds of `PUB_KINDS`.
-pub(super) fn pub_defaults(p: &CapParam) -> Vec<Narrowing> {
-    let attrs = (BoundOptIn::ALL.into_iter())
+/// migration (`any`) unless `migrates`, and same-thread dispatch (`local`) unless `cross`.
+pub(super) fn pub_defaults(p: &CapParam) -> impl Iterator<Item = Narrowing> {
+    (BoundOptIn::ALL.into_iter())
         .filter(|o| !p.bound.opt_in.contains(o))
-        .map(|o| Narrowing::Attr(o.instead_of()));
-    let kinds = (PUB_KINDS.iter())
-        .filter(|(e, op, _)| p.effect == *e && !p.bound.kinds.iter().any(|(o, _)| o == op))
-        .map(|(_, op, k)| Narrowing::Kind(op.to_string(), *k));
-    attrs.chain(kinds).collect()
+        .map(|o| Narrowing::Attr(o.instead_of()))
 }
 
 /// How a caller admits a capability that misses component `n` of `pub` parameter `p`'s bound,
 /// when the component is a `pub` default rather than written.
 pub(super) fn pub_default_hint(p: &CapParam, n: &Narrowing) -> Option<String> {
-    if p.bound.attrs.iter().any(|a| Narrowing::Attr(*a) == *n) || !pub_defaults(p).contains(n) {
+    let Narrowing::Attr(a) = n else { return None };
+    let o = (BoundOptIn::ALL.into_iter()).find(|o| o.instead_of() == *a)?;
+    if p.bound.attrs.contains(a) || p.bound.opt_in.contains(&o) {
         return None;
     }
-    Some(match n {
-        Narrowing::Attr(a) => {
-            let o = BoundOptIn::ALL.into_iter().find(|o| o.instead_of() == *a)?;
-            format!(
-                "the `pub` default; `{}` may declare `{}`",
-                p.name,
-                o.keyword()
-            )
-        }
-        Narrowing::Kind(op, k) => format!(
-            "the `pub` default; install a `{k}` handler around the call (`PanicIsFatal`), or `{}` may declare a more permissive `{op}`",
-            p.name
-        ),
-        _ => return None,
-    })
+    Some(format!(
+        "the `pub` default; `{}` may declare `{}`",
+        p.name,
+        o.keyword()
+    ))
 }
 
 /// Bound `b` with `pub` default `n` written out at its widest (a `pub` function's fix when a
-/// caller relies on its being undeclared): the op at its declared kind `declared`, or the
-/// opt-in that replaces the attribute.
-pub(super) fn widen(b: &mut BoundDecl, n: &Narrowing, declared: Option<Kind>) {
-    match n {
-        Narrowing::Kind(op, _) => {
-            if let Some(k) = declared {
-                declare(b, &Narrowing::Kind(op.clone(), k));
-            }
+/// caller relies on its being undeclared): the opt-in that replaces the attribute.
+pub(super) fn widen(b: &mut BoundDecl, n: &Narrowing) {
+    let Narrowing::Attr(a) = n else { return };
+    for o in BoundOptIn::ALL.into_iter().filter(|o| o.instead_of() == *a) {
+        if !b.opt_in.contains(&o) {
+            b.opt_in.push(o);
         }
-        Narrowing::Attr(a) => {
-            for o in BoundOptIn::ALL.into_iter().filter(|o| o.instead_of() == *a) {
-                if !b.opt_in.contains(&o) {
-                    b.opt_in.push(o);
-                }
-            }
-        }
-        Narrowing::Row(_) | Narrowing::Inside(_) => {}
     }
 }
 

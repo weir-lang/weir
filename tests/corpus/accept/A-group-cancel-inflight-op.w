@@ -1,4 +1,4 @@
-// corpus.md §5.R.9 A-group-cancel-inflight-op ✅ R-Device clause 15: `slot_group_cancel` asks the device to cancel the operations in flight of the group's tasks and of no other group's: the other group's sleeping task always wakes and adds 10, and the cancelled group's adds 1 only where its sleep completes before the device takes the cancel
+// corpus.md §5.R.9 A-group-cancel-inflight-op ✅ R-Device clause 15: `slot_group_cancel` asks the device to cancel the operations in flight of the group's tasks and of no other group's: the other group's sleeping task always wakes and adds 10, and the cancelled group's never adds its 1, since a cancel request on a sleep wins over its timer (clause 7, decision 16211)
 
 // --- shared setup ---
 effect Tasks {
@@ -57,9 +57,8 @@ handler Scope[t: Tasks portable migrates cross](g: Group) for Fork shared cross 
     finally { t.join(&self.g); t.close(self.g) }
 }
 // --- case ---
-// The batch's kill program for `slot_group_cancel`'s in-flight sweep (decision 12990). One worker runs both sleepers, which submit, then the inner scope's second task, which cancels its group with both sleeps in flight; the reap then completes the outer sleep, and the inner one or its cancel, as the device chooses. Value 11 where the completion wins, 10 where the cancel does; 1 never.
-//~ OUTCOME value 11
-//~ OUTCOMES value 10 | value 11
+// The batch's kill program for `slot_group_cancel`'s in-flight sweep (decision 12990). One worker runs both sleepers, which submit, then the inner scope's second task, which cancels its group with both sleeps in flight; the reap then completes the outer sleep and the inner one's cancel. 10; 11 without the sweep, 1 where it asks the other group's.
+//~ OUTCOME value 10
 fn main[rx: Reactor, th: Threads, al: Alloc]() -> Int {
     let out = atomic(0);
     with t = Exec[rx, th](slots[al]()) {

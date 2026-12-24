@@ -398,7 +398,7 @@ A `copy` struct holding a reference (a view) gives its methods `self`, not `&sel
 ## 6. Tests: `expect` for steps, `std::test` for checks
 
 A test's setup steps are `.expect("what failed")`, on an `Option` as on a `Result`; on a `Result` the halt shows the error after the message, by `Debug` as Rust's does (`what failed: NotFound`), so an error type of your own gets `impl Debug for E = DeriveDebug;`. Its checks are `std::test`'s, which show both sides by `Debug` when they fail (`"a b"` quoted, `b"a\n"` escaped): `assert_eq(got, want)`, one per compared value, never one check over an `||`, so a failure names the side that broke; `assert_ok(r)`, `assert_err(r)` and `assert_some(o)`, which check the shape and answer the payload, so the test goes on with it; `assert_contains` and `assert_not_contains` for a byte view inside another or not, and `assert_near` for floats; `assert(c, "m")` for the rest. Bytes that hold text compare as `assert_eq(debug_str(got), debug_str(b"want"))` (`std::debug`), so a failure shows them as strings rather than byte strings. A test helper states its invariants the same way, and a type of your own compared by `assert_eq` gets `impl Debug for T = DeriveDebug;`. `assert_eq` drops its operands, so a function with no `Free` in its row (one generic over a region), or one that uses the values after the check, writes `assert_eq_ref(&got, &want)`. `expect_panic` is for code that must panic. The property a `main` hands to `weir explore` stays a `Panic.panic("…")`: its message is what the search reports.
-`expect_panic` installs a `raise` panic handler, and a `pub fn` with `Panic` in its row publishes `Panic {panic: terminal}` unless it says otherwise, so a test of a `pub` function's panic is `R-Bound` ("the `pub` default") until the function declares `with Panic {panic: raise}`, as `Buf::split_off_checked` does. The callback has `Panic` alone in its row: an `assert_ok`, `assert_err` or `assert_none` inside it gets its `Free` from an arena of its own (`let a = arena(); with a { … }`).
+`expect_panic` installs a `raise` panic handler. A function that an unwinding panic would break, by a linear value held across an index or a `tail` clause that panics, publishes `Panic {panic: terminal}` in its interface, and a test of its panic is `R-Bound`. `with Panic {panic: raise}` promises the opposite, as `Buf::split_off_checked` does, and the body is held to it. A `pub` function that writes `unsafe`, or reaches a private function or a handler of its file that does, publishes `terminal` until it promises `raise`: the checker cannot see storage freed before the panic and written after it, so its author looks for that first. The callback has `Panic` alone in its row: an `assert_ok`, `assert_err` or `assert_none` inside it gets its `Free` from an arena of its own (`let a = arena(); with a { … }`).
 
 ```weir
 use std::test::{assert, assert_eq, assert_err, assert_ok, expect_panic};
@@ -740,6 +740,8 @@ fn main() -> Int with Alloc, Lock {
 //> outcome: value 8
 //> trace:
 ```
+
+A `Mutex`'s payload is taken out with `replace`, which leaves an empty one: `let words = total.with_lock(|t| replace(t, Buf::new()));` after a scope whose tasks filled it.
 
 ## 11. A handler lends the state it writes inward
 
@@ -1755,7 +1757,7 @@ fn main() -> Int with Alloc, Reactor, Sys, Threads {
 
 A ` ```weir ` block in a doc comment is a program `weir test` runs (`cargo test --test std` for std's; surface.md §15), so it is written whole, as a reader would save it to `main.weir`: nothing is added to it. First its `use` lines, the documented item's module among them (a prelude type's methods need none). Then `fn main() -> T`, `T` a type the outcome line prints in full (`Int`, `usize`, `Bool`; an `Option` prints as `Some(..)`), with the row its body uses, exactly: none for pure code, since rows are written, never inferred, and `R-UnusedCap` refuses one capability too many. Then a blank line and the `//> ` lines `weir run` prints for it, `outcome:` and `trace:`. Its run is `weir test`'s, whose wall clock reads one fixed instant on every run, so an example does not print the time it reads: `weir run` would print another.
 Code that touches files runs under `std::memfs::MemFs`, the simulated tree (std/fs.weir's module example), so it shows the same thing under `weir run` as under `weir test`, whose run reads the working directory's files and writes only an overlay; a program that must not run, a server or one whose `weir run` would write the host's files, is ` ```weir no_run `, only checked, with no `//> ` lines; a refusal the reader should see is ` ```weir error R-Loan `, refused by exactly that rule in the block itself (std/option.weir's `as_mut`).
-A `with` of `MemFs`, `Pool` or `Evented` answers `Unit`, so an example computes its result into a local bound before the `with` and answers that (`let n = 0; with MemFs(slots()) { … n = … }; n`); `slots()` takes `Alloc`, which `main`'s row then names, under `Pool` too.
+A `with` of `MemFs`, `Pool` or `Evented` answers its body's value, which takes `Panic` (a body cancelled after a `stop()` has none), so an example's result is the `with`'s (`let n = with MemFs(slots()) { … };`, or `with MemFs(slots());` and the value last); `slots()` takes `Alloc`, which `main`'s row then names, under `Pool` too.
 An example is the reference's, not a test: write one where a run shows what the sentence cannot (the handler or row a call needs, methods used together, an edge's result, a refusal), and none where the sentence already says everything (`is_some`, `len`); the cases belong in tests/std. It shows one value, which `main` answers (`usize` for a length) and the sentence before the block names; several values are `event` or `println` lines, never a `Bool` `&&` chain or digits packed into a number. That sentence ends in ":" and says what the run shows, or is left out where the item's own doc already says it. In the comment each line is written after `/// ` (`//! ` in a module's), the fence included. `Buf::push`'s example, as `weir test` runs it, with the length it answers:
 
 ```weir
@@ -1994,3 +1996,37 @@ fn main() -> Int {
 ```
 
 Where the value itself is to change, assign the field (`s.at = 3`): an update builds a new value, and one that owns something is consumed by it. Give every field by hand where a new field must be thought about at that place, as in a conversion between two forms of one thing.
+
+## 32. A path the command line names is opened with `named`
+
+`std::fs::named(path)` answers the directory a path lies in and the path beneath it, wherever it is, so a tool takes `/abs/file`, `../file` and `--out=/tmp/x` as any other does. `cwd()` is for the files a program chooses itself: its `Dir` refuses a path that leaves it, `LeavesDirectory`. A path no argument names (one read from a config file) takes a `--dir`, since whoever ran the program did not choose it.
+
+```weir
+use std::env::{args};
+use std::error::{ErrorKind};
+use std::fs::{Blocking, named};
+use std::string::{eprintln, println};
+
+fn size(path: &[u8]) -> Result<usize, ErrorKind> with Sys, Alloc {
+    with Blocking;
+    let (dir, rest) = named(path)?;
+    Ok(dir.read_all(rest)?.len())
+}
+
+fn main() -> ExitCode with Sys, Env, Alloc, Stdout, Stderr {
+    let status = ExitCode::SUCCESS;
+    for path in &args() {
+        match size(path) {
+            Ok(n) => println(f"{n} {path}"),
+            Err(e) => {
+                eprintln(f"size: {path}: {e}");
+                status = ExitCode::FAILURE
+            },
+        }
+    };
+    status
+}
+
+//> outcome: exit 0
+//> trace:
+```

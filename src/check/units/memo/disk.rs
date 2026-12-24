@@ -248,6 +248,7 @@ pub(crate) fn certificate_key(prog: &Program) -> String {
         // Declaration checks and package diagnostics read these span tables afresh.
         const_refs: _,
         unsafes: _,
+        unsafe_panics,
         items,
         interfaces,
         absent,
@@ -272,6 +273,7 @@ pub(crate) fn certificate_key(prog: &Program) -> String {
     put(canon_bounds);
     put(interfaces);
     put(absent);
+    put(unsafe_panics);
     let mut names: Vec<&str> = unreached.names.iter().collect();
     names.sort_unstable();
     put(&(names, &unreached.traits));

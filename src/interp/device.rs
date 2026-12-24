@@ -109,7 +109,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         self.slot_release(t, i, Some(k));
         self.tables.parts_mut(t).slots[i].state = now;
         let strand = self.fork()?;
-        let once = self.conts[k].once;
+        // No request reaches a wait a `shield` covers: it takes no A edge.
+        let once = self.conts[k].once && !self.shielded(k);
         self.label_in(t, k);
         let due = match (op.kind(), vals.first()) {
             (DeviceKind::Timer | DeviceKind::Parked, Some(&Value::Int(d))) => {
@@ -212,17 +213,13 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         self.first_timer().map(|(d, ..)| d)
     }
 
-    /// With no thread able to run and one asleep (`reschedule`): the device completes the timer
-    /// in flight with the earliest deadline, which comes before every sleeper's, or a sleeper
-    /// would be due (`due`), as a real backend's worker completes an op with no reap, so a thread
-    /// waiting in `slot_next` takes its task before the sleeper wakes (§4 *Device clock*,
-    /// decision 11797). Whether it completed one.
+    /// With no thread able to run (`reschedule`): the device completes the timer in flight with
+    /// the earliest deadline, which comes before every sleeper's, or a sleeper would be due
+    /// (`due`), as a real backend's worker completes an op with no reap, so a thread waiting in
+    /// `slot_next` takes its task before the sleeper wakes, and while its siblings wait in
+    /// blocking calls (§4 *Device clock*, decisions 11797, 16214). Whether it completed one.
     pub(super) fn fire_timer(&mut self) -> R<bool> {
-        let first = (self.log).unrecorded(|| {
-            self.next_wake()?;
-            self.first_timer()
-        });
-        let Some((_, t, j)) = first else {
+        let Some((_, t, j)) = (self.log).unrecorded(|| self.first_timer()) else {
             return Ok(false);
         };
         self.complete_inflight(t, j, Finish::Device)?;
@@ -361,8 +358,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Some(TimerEnd::Due | TimerEnd::Woken(_)) => false,
             None => e.once && e.cancel,
         };
-        let cancelled =
-            requested && (!enabled || (!e.loopback && self.choose(Choice::DeviceCancel)));
+        // A sleep's completion carries nothing a cancel would lose, so the request wins.
+        let cancelled = requested
+            && (!enabled
+                || e.op == DeviceOp::Timeout
+                || (!e.loopback && self.choose(Choice::DeviceCancel)));
         let fault = match finish {
             _ if cancelled => None,
             Finish::Fail(errno) => e.op.fault().and(Some(errno)),
@@ -417,7 +417,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
         let inst = self.conts[e.k].inst;
         let w = self.conts.push(Cont {
-            state: ContState::Fresh(vec![K::Complete { k: e.k, v: done }]),
+            state: ContState::Fresh(vec![K::Complete {
+                k: e.k,
+                v: done,
+                sleep: e.once && e.op == DeviceOp::Timeout,
+            }]),
             inst,
             clock: Vec::new(),
             // The completion goes on the task its op's continuation runs as.

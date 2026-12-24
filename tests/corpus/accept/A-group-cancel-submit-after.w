@@ -1,4 +1,4 @@
-// corpus.md §5.R.9 A-group-cancel-submit-after ✅ R-Device clause 16: a task of a cancelled group that submits after the cancel has its own op asked to cancel, and no other: the other group's sleep always completes and adds 10, the cancelled task's adds 1 only where its sleep completes before the device takes the cancel (decision 14671)
+// corpus.md §5.R.9 A-group-cancel-submit-after ✅ R-Device clause 16: a task of a cancelled group that submits after the cancel has its own op asked to cancel, and no other: the other group's sleep always completes and adds 10, the cancelled task's never adds its 1, since the request wins over its timer (decisions 14671, 16211)
 
 // --- shared setup ---
 effect Tasks {
@@ -57,9 +57,8 @@ handler Cancelling[t: Tasks portable migrates cross](g: Group) for Fork shared c
     finally { t.cancel_group(&self.g); t.join(&self.g); t.close(self.g) }
 }
 // --- case ---
-// The inner scope cancels its group before its task first runs; the worker then runs the outer task, whose sleep is in flight, then the inner one, whose sleep's submit asks only its own op to cancel. Value 11 where the inner sleep completes, 10 where the cancel wins; 1 never. Pins that the submit's cancel request names the submitted op alone: asked of every op but its own, it cancels the outer sleep and spares the inner, value 1.
-//~ OUTCOME value 11
-//~ OUTCOMES value 10 | value 11
+// The inner scope cancels its group before its task first runs; the worker then runs the outer task, whose sleep is in flight, then the inner one, whose sleep's submit asks only its own op to cancel. 10; 11 where the submit asks nothing. Pins that the submit's cancel request names the submitted op alone: asked of every op but its own, it cancels the outer sleep and spares the inner, value 1.
+//~ OUTCOME value 10
 fn main[rx: Reactor, th: Threads, al: Alloc]() -> Int {
     let out = atomic(0);
     with t = Exec[rx, th](slots[al]()) {

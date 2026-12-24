@@ -12,9 +12,10 @@ use std::buf::{Buf};
 use std::bytes::{count};
 use std::fs::{Writer};
 use std::error::{Error, ErrorKind};
-use std::io::{BufWrite, FailingWrite, StderrWrite, StdoutWrite, Write, write_all, write_fmt};
+use std::io::{BufWrite, FailingWrite, SharedBufWrite, StderrWrite, StdoutWrite, Write, write_all, write_fmt};
 use std::log::{Capture, Info, Log, ToStderr, info};
 use std::string::{Display, Fmt, println, put_str};
+use std::task::{Pool, Tasks};
 use std::test::{assert_eq};
 
 // `std::fs::Writer`, a file handle, in the same scope as the effect `Write`.
@@ -91,6 +92,27 @@ fn logged(n: usize) -> Result<Unit, Error<Str>> with Write, Log {
     report(n)?;
     if n == 0 { return Err(Error::new(ErrorKind::InvalidData, "nothing to write")) };
     Ok(())
+}
+
+// Code that suspends between its writes: the row's bare `Tasks` admits an executor that moves it
+// to another thread, so its `Write` must be one that may go there.
+fn slowly() -> Result<Unit, ErrorKind> with Tasks, Write {
+    write_all(b"a")?;
+    yield_now();
+    write_all(b"b")
+}
+
+#[test]
+fn a_sink_for_code_that_suspends() with Alloc, Lock, Panic, Reactor, Sys, Threads {
+    let empty: Buf<u8> = Buf::new();
+    let out = mutex(empty);
+    let r = with Pool(slots(), 2, atomic(false)) { with SharedBufWrite(&out) { slowly() } };
+    assert_eq(r, Ok(()));
+    let failed = with Pool(slots(), 2, atomic(false)) {
+        with FailingWrite(BrokenPipe) { slowly() }
+    };
+    assert_eq(failed, Err(BrokenPipe));
+    assert_eq(out.with_lock(|b| b.as_bytes() == b"ab"), true)
 }
 
 fn main() -> usize with Alloc, Panic, Stdout, Stderr {

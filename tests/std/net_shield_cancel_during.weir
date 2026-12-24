@@ -1,0 +1,36 @@
+// A scope's cancel that meets a sleep under `shield` under way passes it over on every executor: the
+// sleep runs its length and the code after it runs once (decision 16223). 1 under each of `Pool`,
+// `Evented`, `Blocking`, `world` and `net_world`, whose sleepers are parked and not in flight: the
+// last two halted, "cancel of a suspension inside `shield`". Run natively on each real backend too
+// (tests/native.rs `std_net_programs_real_backends`).
+use std::net::{Blocking, Evented};
+use std::sim::{Draws, Network, net_world, world};
+use std::task::{Pool, Scope, Tasks};
+use std::time::{Duration, sleep};
+
+fn cancelled(ran: &Atomic<Int>) with Tasks {
+    with Scope(open()) {
+        fork(|| {
+            shield { sleep(Duration::from_millis(20)) };
+            let _ = ran.fetch_add(1, SeqCst);
+        });
+        sleep(Duration::from_millis(5));
+        cancel_scope()
+    }
+}
+
+fn main() -> Int with Alloc, Loopback, Panic, Reactor, Sys, Threads {
+    let ran = [atomic(0), atomic(0), atomic(0), atomic(0), atomic(0)];
+    with Pool(slots(), 2, atomic(false)) { cancelled(&ran[0]) };
+    with Evented(slots(), 2, atomic(false)) { cancelled(&ran[1]) };
+    with Blocking(slots(), atomic(false)) { cancelled(&ran[2]) };
+    world(0, Draws::Seed(1), || cancelled(&ran[3]));
+    let calm = Network { fail: 0, short: 0, latency: 0, cut: 0 };
+    net_world(0, Draws::Seed(1), calm, || cancelled(&ran[4]));
+    let n = 0;
+    for c in &ran { n = n *% 10 +% c.load(SeqCst) };
+    n
+}
+
+//> outcome: value 11111
+//> trace:

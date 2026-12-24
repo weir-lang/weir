@@ -1,6 +1,6 @@
-// corpus.md §5.K.7 R-out-abort-holds-owner ❌ R-Init: an abort after an `&out` parameter's arena field is set: the caller takes the storage as unset, and would release it unasked
-// Decision 15985. As a field that must be destroyed, which was refused before. Static only.
-//~ ERROR R-Init @9
+// corpus.md §5.K.7 R-out-abort-holds-owner ❌ R-Bound: an abort after an `&out` parameter's arena field is set: the caller takes the storage as unset, and would release it unasked
+// Decision 15985. As a field that must be destroyed, which was refused before. Static only. R-Init is blamed on the abort's edge (decision 16323), so `init` needs a `boom` that halts and the handler it is given does not.
+//~ ERROR R-Bound @10
 struct Q: forget copy { x: Int }
 struct Op: forget { a: Arena, n: Int }
 effect Ex { raise op boom() -> !; }

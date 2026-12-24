@@ -1644,7 +1644,7 @@ impl Ready<'_> {
             })
             .map(|f| f.id)
             .collect();
-        crate::syntax::derive_const_tables(&mut program);
+        crate::syntax::derive_tables(&mut program);
         crate::syntax::fill_homes(&mut program);
         Ok((program, types.into_values()))
     }

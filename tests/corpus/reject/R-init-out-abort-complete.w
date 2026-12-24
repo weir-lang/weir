@@ -1,6 +1,6 @@
-// corpus.md §5.W.8 R-init-out-abort-complete ❌ R-Init: an abort after an `&out` parameter is fully initialised with a value that needs destruction
-// The caller takes `*p` as unset on an abort path, so a complete `D` there would never be destroyed: R-Init at the throw (mutation fuzzer, decision 427). Run unchecked, `d` is still owned at the end.
-//~ ERROR R-Init @17
+// corpus.md §5.W.8 R-init-out-abort-complete ❌ R-Bound: an abort after an `&out` parameter is fully initialised with a value that needs destruction
+// The caller takes `*p` as unset on an abort path, so a complete `D` there would never be destroyed: R-Init at the throw (mutation fuzzer, decision 427), blamed on the abort (decision 16323), so `init` asks for `t.throw: terminal`, which the root's `Throw` is not. Run unchecked, `d` is still owned at the end.
+//~ ERROR R-Bound @22
 //~ UNCHECKED violation explicit-drop
 struct G: destruct {
     v: Int,

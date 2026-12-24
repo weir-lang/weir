@@ -2677,7 +2677,7 @@ fn pause_points_are_where_the_task_alone_runs() {
         ("unsearched", 1, "value 2: 1 paths\n"),
         ("seeded", 1, "value 2: 1 paths\n"),
         ("in_std_clause", 2, "value 6: 2 paths\n"),
-        ("in_par", 132, "value 2: 86 paths\n  value 1: 46 paths\n"),
+        ("in_par", 148, "value 2: 96 paths\n  value 1: 52 paths\n"),
     ];
     for (entry, paths, outcomes) in cases {
         // `main` takes what its entry uses, no more (R-UnusedCap).
@@ -8674,7 +8674,7 @@ const MANIFEST_TAIL: &str = "checked
   guarantees what each guarantee rests on, proved, model-diffed, monitored or rules only: docs/guarantees.md
 not computed here
   certified whether the program is inside the Lean model's certified fragment: `just certify <file>`
-  paths the directories a held `files` class reaches are the working directory and the `--dir` preopens the binary starts with, known only then
+  paths the directories a held `files` class reaches are the working directory, the `--dir` preopens and the directories of the paths its arguments name, known only then
 ";
 
 /// `weir build <args> <file> --manifest`, run from the repository root on `file` (a path from
@@ -12488,30 +12488,30 @@ fn package_interface_checks_pub_const_values() {
 
 /// A `pub fn` with no entry in its file's committed `.iface` (unpublished) whose caller fails
 /// one of its `pub` defaults: the R-Bound is the function's, at the capability parameter,
-/// declaring the default at its widest (the op's declared kind) and naming what the caller
-/// supplies; a caller failing a bound the function writes keeps it at the call (R-Interface,
-/// `Diag::relocate`), and `--format json` offers the declaration as a fix.
+/// declaring the default at its widest (the opt-in); a caller failing a bound the function
+/// writes keeps it at the call (R-Interface, `Diag::relocate`), and `--format json` offers the
+/// declaration as a fix.
 #[test]
 fn package_unpublished_pub_default_failure_is_the_functions() {
-    let src = "handler CatchPanic for Panic { raise panic(m: Str) { event(\"caught\"); 0 } }\n\
-               pub fn idx[p: Panic](i: Int) -> Int { if i > 9 { p.panic(\"oob\") } else { i } }\n\
-               pub fn fixed[p: Panic { panic: terminal }](i: Int) -> Int { if i > 9 { p.panic(\"oob\") } else { i } }\n\
-               fn main() -> Int { with cp = CatchPanic { idx[cp](10) +% fixed[cp](1) } }\n";
+    let src = "handler Hop for Io shared strict { once readable() cont k { migrate(); resume k(()) } }\n\
+               pub fn idx[io: Io]() -> Unit { io.readable() }\n\
+               pub fn fixed[io: Io any]() -> Unit { io.readable() }\n\
+               fn main() -> Unit { with io = Hop { idx[io](); fixed[io]() } }\n";
     let dir = package("package lib\n", &[("main.w", src), ("main.iface", "")]);
     let (code, _, err) = in_package(dir.path(), &["check", "--format", "short"]);
     assert_eq!(code, 1, "{err}");
     assert_eq!(err.matches("error[R-Bound]").count(), 2, "{err}");
     assert!(
         err.contains(
-            "main.w:2:12: error[R-Bound]: `idx` is `pub` with no entry in `main.iface` yet, and its undeclared `p.panic: terminal` takes the `pub` default, which its callers did not need while it was private (a caller supplies `panic: raise`): declare `p: Panic {panic: raise}`"
+            "main.w:2:12: error[R-Bound]: `idx` is `pub` with no entry in `main.iface` yet, and its undeclared `io: any` takes the `pub` default, which its callers did not need while it was private: declare `io: Io migrates`"
         ),
         "{err}"
     );
-    assert!(err.contains("main.w:4:64: error[R-Bound]: "), "{err}");
+    assert!(err.contains("main.w:4:54: error[R-Bound]: "), "{err}");
     let (code, out, err) = in_package(dir.path(), &["check", "--format", "json"]);
     assert_eq!(code, 1, "{err}");
     assert!(
-        out.contains("\"title\":\"declare `p: Panic {panic: raise}` for `p: Panic`\""),
+        out.contains("\"title\":\"declare `io: Io migrates` for `io: Io`\""),
         "{out}"
     );
 }
@@ -12519,32 +12519,29 @@ fn package_unpublished_pub_default_failure_is_the_functions() {
 /// Each R-Bound at a call cites only the constraints requiring its component (a `shared` one
 /// also `portable`'s), so an unpublished function's `pub` default failure moves to the
 /// function exactly when no constraint requires it (decision 1540). `idx`'s inferred `portable`
-/// (which its `pub` signature must declare) is not why `p.panic: terminal` fails, so that failure
-/// is still `idx`'s; `g`'s failure of `shared`, which `sh` requires, stays at the call though
-/// `g`'s `panic: terminal` constraint carries `idx`'s relocation.
+/// (which its `pub` signature must declare) is not why `io: any` fails, so that failure is
+/// still `idx`'s; `g`'s failure of `shared`, which `sh` requires, stays at the call though
+/// `g`'s `any` constraint carries `idx`'s relocation.
 #[test]
 fn package_relocated_default_failure_cites_its_own_constraints() {
-    let src = "handler CatchPanic for Panic { raise panic(m: Str) { event(\"caught\"); 0 } }\n\
-               fn keep[q: Panic portable]() -> Unit { () }\n\
-               pub fn idx[p: Panic](i: Int) -> Int { keep[p](); if i > 9 { p.panic(\"oob\") } else { i } }\n\
-               fn main() -> Int { with cp = CatchPanic { idx[cp](10) } }\n";
+    let src = "handler Hop for Io shared strict { once readable() cont k { migrate(); resume k(()) } }\n\
+               fn keep[q: Io portable]() -> Unit { () }\n\
+               pub fn idx[io: Io]() -> Unit { keep[io](); io.readable() }\n\
+               fn main() -> Unit { with io = Hop { idx[io]() } }\n";
     let dir = package("package lib\n", &[("main.w", src), ("main.iface", "")]);
     let (code, _, err) = in_package(dir.path(), &["check", "--format", "short"]);
     assert_eq!(code, 1, "{err}");
     assert!(
-        err.contains("main.w:3:12: error[R-Bound]: `idx` is `pub` with no entry in `main.iface` yet, and its undeclared `p.panic: terminal` takes the `pub` default"),
+        err.contains("main.w:3:12: error[R-Bound]: `idx` is `pub` with no entry in `main.iface` yet, and its undeclared `io: any` takes the `pub` default"),
         "{err}"
     );
-    assert!(
-        !err.contains("supplies `panic: raise`; `p.panic: terminal` required"),
-        "{err}"
-    );
+    assert!(!err.contains("`io: any` required"), "{err}");
 
-    let src = "handler CatchPanic for Panic { raise panic(m: Str) { event(\"caught\"); 0 } }\n\
-               pub fn idx[p: Panic](i: Int) -> Int { if i > 9 { p.panic(\"oob\") } else { i } }\n\
-               fn sh[q: Panic shared]() -> Unit { () }\n\
-               fn g[c: Panic](i: Int) -> Int { sh[c](); idx[c](i) }\n\
-               fn main() -> Int { with cp = CatchPanic { g[cp](10) } }\n";
+    let src = "handler Hop(mut n: Int) for Io strict { once readable() cont k { self.n = 1; migrate(); resume k(()) } }\n\
+               pub fn idx[io: Io]() -> Unit { io.readable() }\n\
+               fn sh[q: Io shared]() -> Unit { () }\n\
+               fn g[c: Io]() -> Unit { sh[c](); idx[c]() }\n\
+               fn main() -> Unit { with io = Hop(0) { g[io]() } }\n";
     let dir = package("package lib\n", &[("main.w", src), ("main.iface", "")]);
     let (code, _, err) = in_package(dir.path(), &["check", "--format", "short"]);
     assert_eq!(code, 1, "{err}");
@@ -12555,9 +12552,91 @@ fn package_relocated_default_failure_cites_its_own_constraints() {
         "{err}"
     );
     assert!(
-        err.contains("main.w:5:45: error[R-Bound]: the `Panic` capability supplied for `c` does not satisfy `g`'s bound: `c: shared` required"),
+        err.contains("main.w:5:42: error[R-Bound]: the `Io` capability supplied for `c` does not satisfy `g`'s bound: its token may not change threads") && err.contains("`c: shared` required"),
         "{err}"
     );
+}
+
+/// A `pub fn` whose signature says nothing of its `Panic` publishes whether it must halt
+/// (R-Bound clause 4, R-Interface): `--bless` writes it where the body holds a linear value
+/// across the panic and nowhere else, a caller reads it from the entry, an entry asking for
+/// more than the body needs is accepted and `--check` reports it narrowable, and a body that
+/// comes to need it exceeds its entry. An entry may not contradict a kind the signature writes.
+#[test]
+fn package_publishes_whether_a_panic_must_halt() {
+    let base = "handler CatchPanic for Panic { raise panic(m: Str) { event(\"caught\"); 0 } }\n\
+                struct Tx: linear {}\n\
+                pub fn idx[p: Panic](i: Int) -> Int { if i > 9 { p.panic(\"oob\") } else { i } }\n\
+                pub fn held[p: Panic](i: Int) -> Int { let t = Tx {}; let v = idx[p](i); discard t; v }\n";
+    let main =
+        |f: &str| format!("{base}fn main() -> Int {{ with cp = CatchPanic {{ {f}[cp](1) }} }}\n");
+    let dir = package("package lib\n", &[("main.w", &main("idx"))]);
+    let (code, _, err) = in_package(dir.path(), &["interface", "--format", "short", "--bless"]);
+    assert_eq!(code, 0, "{err}");
+    let raises = "pub fn idx[p: Panic](i: Int) -> Int\n  bound p: Panic any\n  aborts: p.panic\n  scheduling point: p not quiet\n";
+    let halts = |f: &str| {
+        format!(
+            "pub fn {f}[p: Panic](i: Int) -> Int\n  bound p: Panic {{ panic: terminal }} any\n  scheduling point: p not quiet\n"
+        )
+    };
+    let committed = std::fs::read_to_string(dir.join("main.iface")).expect("blessed");
+    assert_eq!(committed, iface(&format!("{}\n{raises}", halts("held"))));
+    let (code, _, err) = in_package(dir.path(), &["check", "--format", "short"]);
+    assert_eq!(code, 0, "{err}");
+
+    std::fs::write(dir.join("main.w"), main("held")).expect("write main.w");
+    let (code, _, err) = in_package(dir.path(), &["check", "--format", "short"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("main.w:5:48: error[R-Bound]: the `Panic` capability supplied for `p` does not satisfy `held`'s bound: it supplies `panic: raise`; `p.panic: terminal`, as its interface says; install a `terminal` handler around the call (`PanicIsFatal`)"),
+        "{err}"
+    );
+
+    let both = iface(&format!("{}\n{}", halts("held"), halts("idx")));
+    std::fs::write(dir.join("main.iface"), &both).expect("write main.iface");
+    std::fs::write(
+        dir.join("main.w"),
+        format!("{base}fn main() -> Int {{ 0 }}\n"),
+    )
+    .expect("write");
+    let (code, _, err) = in_package(dir.path(), &["check", "--format", "short"]);
+    assert_eq!(code, 0, "{err}");
+
+    let checked = ["interface", "--check", "main.iface"];
+    let (_, out, err) = in_package(dir.path(), &checked);
+    assert!(
+        out.contains("narrowable") && out.contains("idx") && !out.contains("held"),
+        "{out}{err}"
+    );
+
+    let neither = committed.replace(" { panic: terminal }", "");
+    let neither = neither.replacen("any\n", "any\n  aborts: p.panic\n", 1);
+    std::fs::write(dir.join("main.iface"), neither).expect("write main.iface");
+    let (code, _, err) = in_package(dir.path(), &["check", "--format", "short"]);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(err.matches("error[").count(), 1, "{err}");
+    assert!(
+        err.contains(
+            "main.w:4:1: error[R-Interface]: `held`'s body exceeds its declaration in `main.iface`"
+        ),
+        "{err}"
+    );
+
+    for (kind, entry) in [("terminal", ""), ("raise", " { panic: terminal }")] {
+        let src = format!(
+            "pub fn f[p: Panic {{panic: {kind}}}](i: Int) -> Int {{ if i > 9 {{ p.panic(\"x\") }} else {{ i }} }}\n"
+        );
+        let text = format!(
+            "pub fn f[p: Panic](i: Int) -> Int\n  bound p: Panic{entry} any\n  scheduling point: p not quiet\n"
+        );
+        let dir = package(
+            "package lib\n",
+            &[("main.w", &src), ("main.iface", &iface(&text))],
+        );
+        let (code, _, err) = in_package(dir.path(), &["check", "--lib", "--format", "short"]);
+        assert_eq!(code, 1, "{kind}: {err}");
+        assert!(err.contains("error[R-Interface]: `f`"), "{kind}: {err}");
+    }
 }
 
 /// A committed entry may say a function holds its capability's token across that capability's
@@ -16008,6 +16087,108 @@ fn main() -> Int with Sys, Alloc, Panic {
     }
 }
 
+/// The program `std::fs::named` tests run: each argument's text after its first `=`, or the whole of
+/// it, opened and its bytes printed, then `/etc/passwd`, which no argument names.
+const NAMED: &str = "use std::env::{args};
+use std::error::{ErrorKind};
+use std::fs::{Blocking, named};
+use std::string::{println};
+
+fn show(path: &[u8]) -> Result<Unit, ErrorKind> with Sys, Alloc, Stdout {
+    with Blocking;
+    let (dir, rest) = named(path)?;
+    let b = dir.read_all(rest)?;
+    Stdout.write_bytes(&b[..]);
+    Ok(())
+}
+
+fn main() with Sys, Env, Alloc, Stdout {
+    for a in &args() {
+        let p = a.as_bytes().strip_prefix(b\"--in=\") ?? a.as_bytes();
+        if let Err(e) = show(p) { println(&e) }
+    };
+    if show(b\"/etc/passwd\") == Err(NotFound) { println(\"not named\") }
+}
+";
+
+/// A path a command line names is opened wherever it is (R-Path clause 9): beneath the working
+/// directory, absolute, through `..`, after an argument's first `=`, and its parent where it ends
+/// in a `/`; one no argument names stays refused. `weir run`, `weir explore` over its overlay and
+/// a native binary alike.
+#[test]
+fn named_opens_what_the_command_line_names() {
+    let dir = Scratch::new("cli-named");
+    std::fs::create_dir_all(dir.join("work/sub")).expect("mkdir");
+    std::fs::write(dir.join("far.txt"), "far\n").expect("write far.txt");
+    std::fs::write(dir.join("work/near.txt"), "near\n").expect("write near.txt");
+    std::fs::write(dir.join("work/p.weir"), NAMED).expect("write p.weir");
+    let work = dir.join("work");
+    let far = dir.join("far.txt");
+    let far = far.to_str().expect("utf-8 path");
+    let valued = format!("--in={far}");
+    let args = [
+        "near.txt",
+        far,
+        "../far.txt",
+        &valued,
+        "../sub/",
+        "/",
+        "../none/x",
+    ];
+    let want = "near\nfar\nfar\nfar\nNo such file or directory\nIs a directory\n\
+                No such file or directory\nnot named\n";
+    let run = |cmd: &str| {
+        let mut all = vec![cmd, "p.weir", "--"];
+        all.extend_from_slice(&args);
+        weir_in(&work, &all)
+    };
+    let (code, out, err) = run("run");
+    assert_eq!(
+        (code, out.as_str()),
+        (0, format!("{want}outcome: value ()\ntrace: \n").as_str()),
+        "{err}"
+    );
+    let (code, out, err) = run("explore");
+    assert!(code == 0 && out.contains("value ()"), "{out}{err}");
+    let (code, _, err) = weir_in(&work, &["build", "p.weir", "-o", "p"]);
+    assert_eq!(code, 0, "{err}");
+    let native = (std::process::Command::new(work.join("p")).current_dir(&work))
+        .args(args)
+        .output()
+        .expect("run p");
+    assert_eq!(String::from_utf8_lossy(&native.stdout), want, "{native:?}");
+}
+
+/// What a program writes to standard error follows what it printed before it, where one file takes
+/// both (decision 16219): stdout to a file is buffered, and is pushed first.
+#[test]
+fn stderr_follows_the_stdout_written_before_it() {
+    let dir = Scratch::new("cli-stderr-order");
+    let src = "use std::string::{eprintln, println};
+
+fn main() with Stdout, Stderr {
+    println(1);
+    eprintln(2);
+    println(3);
+    Stderr.write(\"4\\n\");
+    println(5);
+    let _ = Stderr.try_write(b\"6\\n\");
+}
+";
+    std::fs::write(dir.join("p.weir"), src).expect("write p.weir");
+    let (code, _, err) = weir_in(dir.path(), &["build", "p.weir", "-o", "p"]);
+    assert_eq!(code, 0, "{err}");
+    let log = std::fs::File::create(dir.join("log")).expect("log");
+    let status = (std::process::Command::new(dir.join("p")))
+        .stdout(log.try_clone().expect("one more handle"))
+        .stderr(log)
+        .status()
+        .expect("run p");
+    assert!(status.success());
+    let got = std::fs::read_to_string(dir.join("log")).expect("read log");
+    assert_eq!(got, "1\n2\n3\n4\n5\n6\n");
+}
+
 /// `weir run` reads a 1.1 MB file with `Dir::read_all` and drops the result within the
 /// default fuel: 64 KiB per `read_at`, each chunk appended in one copy (decision 4504), and the
 /// `Buf<u8>`'s drop loop at one unit (decision 4541). Before, the drop alone spent 1.1 M units.
@@ -16457,12 +16638,11 @@ fn where_on_a_non_parameter_says_what_it_names() {
 }
 
 /// `weir run examples/wc.weir -- <files>` (systems.md §11.13): the arguments after `--` reach the
-/// program's `Env` as bytes and are its paths (`Buf<u8>::as_bytes`), which resolve beneath the
-/// working directory. It prints what GNU `wc` prints for them: lines, words and bytes per file and
+/// program's `Env` as bytes and are its paths (`Buf<u8>::as_bytes`), which `std::fs::named` opens
+/// beneath the working directory or, an absolute one, the directory it lies in. It prints what GNU `wc` prints for them: lines, words and bytes per file and
 /// a total, right-aligned to the width of the files' combined size (7 with a directory among
 /// them). Status 0 when every file is read; a diagnostic per file it cannot open or read and
-/// status 1 otherwise, a path outside the directory (`EXDEV`, worded as what it means) among
-/// them; with no file, standard input's counts (empty here). `weir test` also exercises short
+/// status 1 otherwise; with no file, standard input's counts (empty here). `weir test` also exercises short
 /// reads and partial counts on failure.
 #[test]
 fn wc_counts_files_and_exits_with_their_status() {
@@ -16472,6 +16652,14 @@ fn wc_counts_files_and_exits_with_their_status() {
     std::fs::write(dir.join("a.txt"), "one\ntwo\n").expect("write a.txt");
     std::fs::write(dir.join("b.txt"), "three  four\tfive\n").expect("write b.txt");
     std::fs::create_dir(dir.join("sub")).expect("mkdir sub");
+    let far = Scratch::new("cli-wc-far");
+    std::fs::write(far.join("c.txt"), "x\n").expect("write c.txt");
+    let far_file = far.join("c.txt");
+    let far_file = far_file.to_str().expect("utf-8 path");
+    let out_of_dir = format!(
+        " 2  2  8 a.txt\n 1  1  2 {far_file}\n 3  3 10 total\noutcome: exit 1\n\
+         trace: stderr:wc: missing.txt: No such file or directory\n"
+    );
     let cases: [(&[&str], i32, &str); 5] = [
         (
             &["a.txt", "b.txt"],
@@ -16479,14 +16667,7 @@ fn wc_counts_files_and_exits_with_their_status() {
             " 2  2  8 a.txt\n 1  3 17 b.txt\n 3  5 25 total\noutcome: exit 0\ntrace: \n",
         ),
         (&["b.txt"], 0, " 1  3 17 b.txt\noutcome: exit 0\ntrace: \n"),
-        (
-            &["a.txt", "missing.txt", "/etc/hostname"],
-            1,
-            "2 2 8 a.txt\n2 2 8 total\noutcome: exit 1\n\
-             trace: stderr:wc: missing.txt: No such file or directory, \
-             stderr:wc: /etc/hostname: outside the working directory \
-             (this program is only given the directory it runs in)\n",
-        ),
+        (&["a.txt", "missing.txt", far_file], 1, &out_of_dir),
         (
             &["sub"],
             1,
@@ -20310,6 +20491,22 @@ fn holder_pair_refusal_names_no_closure() {
         "{err}"
     );
     assert!(!err.contains("beside"), "{err}");
+}
+
+/// A `with` of an executor whose body has a value lowers its body twice, but one inside it is
+/// not lowered twice more for each around it: at this depth that was 2^24 times, past any limit.
+#[test]
+fn nested_executors_with_values_check_in_time() {
+    let mut body = "1".to_string();
+    for _ in 0..24 {
+        body = format!("with Pool(slots(), 1, atomic(false)) {{ {body} }}");
+    }
+    let src = format!(
+        "use std::task::{{Pool}};\n\
+         fn main() -> Int with Alloc, Panic, Reactor, Sys, Threads {{ {body} }}\n"
+    );
+    let (code, _, err) = run("nested.weir", &src, &["check", "--format", "short"]);
+    assert_eq!(code, 0, "{err}");
 }
 
 /// A generic callee that writes nothing through an `&mut` it may hand back is named as handing

@@ -5963,10 +5963,8 @@ impl<'p> Checker<'p> {
                 });
                 // A kind an inferred bound narrowed only for values the callee's body leaves
                 // unguarded at an abort: the cause leads, and the guards are its fixes there.
-                let held = match (&need, &placed, public) {
-                    (Narrowing::Kind(op, _), None, None) => {
-                        unguarded_across(&why).map(|vals| (op, vals))
-                    }
+                let held = match (&need, &placed) {
+                    (Narrowing::Kind(op, _), None) => unguarded_across(&why).map(|vals| (op, vals)),
                     _ => None,
                 };
                 let (tail, notes) = match &root {
@@ -5997,6 +5995,18 @@ impl<'p> Checker<'p> {
                     ),
                     None => match pub_default_hint(p, &need).filter(|_| public.is_some()) {
                         Some(h) => (format!("{req}, {h}"), Vec::new()),
+                        None if public.is_some() && p.infers_halt() && need == halts() => {
+                            let own = match public.is_some_and(|f| self.unsafe_halts(f)) {
+                                true => {
+                                    ", or, where the `unsafe` code it reaches stands a panic that unwinds, declare `{panic: raise}`"
+                                }
+                                false => "",
+                            };
+                            let msg = format!(
+                                "{req}, as its interface says; install a `terminal` handler around the call (`PanicIsFatal`){own}"
+                            );
+                            (msg, Vec::new())
+                        }
                         None => {
                             // Sharing is the supplier's to declare: the row of the parameter
                             // it was passed in, or its handler where `shared` would do;
@@ -6005,7 +6015,7 @@ impl<'p> Checker<'p> {
                                 Narrowing::Attr(a @ (BoundAttr::Shared | BoundAttr::Portable))
                                     if placed.is_none() =>
                                 {
-                                    (share_fix(scope.map(|(ctx, _)| ctx), c, *a))
+                                    (self.share_fix(scope.map(|(ctx, _)| ctx), c, *a))
                                         .map_or(String::new(), |f| format!(": {f}"))
                                 }
                                 _ => String::new(),
@@ -6016,7 +6026,7 @@ impl<'p> Checker<'p> {
                 };
                 let default = pub_default_hint(p, &need).is_some();
                 let relocate = match why.is_empty() && default {
-                    true => self.unpublished_default(public, p, &need, c),
+                    true => self.unpublished_default(public, p, &need),
                     false => None,
                 };
                 // A kind it misses: name the one supplied beside the one admitted; a component
@@ -6027,9 +6037,9 @@ impl<'p> Checker<'p> {
                     (Narrowing::Attr(a @ (BoundAttr::Shared | BoundAttr::Portable)), None)
                         if root.is_some()
                             && !c.sig.portable_token()
-                            && !c.sig.shared_would_port() =>
+                            && !self.shared_would_port(c) =>
                     {
-                        (share_fix(scope.map(|(ctx, _)| ctx), c, *a))
+                        (self.share_fix(scope.map(|(ctx, _)| ctx), c, *a))
                             .filter(|_| c.handler.is_some())
                             .map_or(String::new(), |f| format!("{f}; "))
                     }
@@ -6049,7 +6059,7 @@ impl<'p> Checker<'p> {
                 let supply = Some(SupplyFix {
                     catch: (c.sig.effect == "Throw").then_some(span),
                     handler: (c.handler.as_deref())
-                        .filter(|_| c.sig.shared_would_port())
+                        .filter(|_| self.shared_would_port(c))
                         .map(|h| (h.to_string(), c.sig.key())),
                 })
                 .filter(|s| migrated && (s.catch.is_some() || s.handler.is_some()));
@@ -6082,8 +6092,8 @@ impl<'p> Checker<'p> {
                             )
                         }
                         None => format!(
-                            "the `{}` capability supplied for `{}` does not satisfy {callee}'s bound: {has}{tail}",
-                            c.sig.key(), p.name,
+                            "the `{}` capability supplied for `{}` does not satisfy {callee}'s bound: {has}{tail}{}",
+                            c.sig.key(), p.name, halting_inside(&need, public, (params, got), c),
                         ),
                     },
                     notes,
@@ -6124,7 +6134,7 @@ impl<'p> Checker<'p> {
     }
 
     /// Where a caller's failure to supply `pub` default `need` of capability parameter `p` of
-    /// `pub` function `public`, with capability `c`, is blamed when `public` is unpublished (a
+    /// `pub` function `public` is blamed when `public` is unpublished (a
     /// package's `pub fn` with no committed entry, as a helper just made `pub`): at `p`,
     /// declaring the default at its widest, which keeps every verdict its callers had while it
     /// was private (R-Interface, Modularity F5). `None` for a published function.
@@ -6133,29 +6143,14 @@ impl<'p> Checker<'p> {
         public: Option<&str>,
         p: &CapParam,
         need: &Narrowing,
-        c: &CapInfo,
     ) -> Option<Box<Declare>> {
         let interfaces = &self.idx.program().interfaces;
         let (f, iface) = public.and_then(|f| Some((f, interfaces.unpublished.get(f)?)))?;
-        let declared = match need {
-            Narrowing::Kind(op, _) => self
-                .effect_sig(&p.effect, Vec::new())
-                .kinds
-                .get(op)
-                .copied(),
-            _ => None,
-        };
         let mut whole = p.clone();
-        widen(&mut whole.bound, need, declared);
-        let has = match need {
-            Narrowing::Kind(op, _) => (c.sig.kinds.get(op)).map_or(String::new(), |k| {
-                format!(" (a caller supplies `{op}: {k}`)")
-            }),
-            _ => String::new(),
-        };
+        widen(&mut whole.bound, need);
         Some(Box::new(Declare {
             before: format!(
-                "`{f}` is `pub` with no entry in `{iface}` yet, and its undeclared {} takes the `pub` default, which its callers did not need while it was private{has}: declare `",
+                "`{f}` is `pub` with no entry in `{iface}` yet, and its undeclared {} takes the `pub` default, which its callers did not need while it was private: declare `",
                 need.on(&p.name)
             ),
             param: whole,
@@ -8515,6 +8510,55 @@ impl<'p> Checker<'p> {
         eff.join(here);
         ExprInfo::new(ret_ty, eff)
     }
+
+    /// Whether declaring `c`'s handler `shared` would make its token portable
+    /// (`CapSig::shared_would_port`) and leave its clauses legal: one holding an `&mut` writes
+    /// through it, which a `shared` receiver's may not (W-Type clause 15).
+    fn shared_would_port(&self, c: &CapInfo) -> bool {
+        let lends = |h: &str| {
+            (self.idx.handler(h))
+                .is_some_and(|h| h.fields.iter().any(|f| self.exclusive_mut(&f.ty)))
+        };
+        c.sig.shared_would_port() && !c.handler.as_deref().is_some_and(lends)
+    }
+
+    /// R-Bound's fix for capability `c`, supplied where `need` (`shared` or `portable`) is
+    /// declared: a capability parameter of the supplying code (`ctx`'s) takes it in its row;
+    /// a handler that `shared` would make portable is named; else why its token may not move,
+    /// naming a token it is given that may not (R-ShareCap clause 1), never `shared` for a
+    /// handler with no fields or one whose cause `shared` leaves.
+    fn share_fix(&self, ctx: Option<&Ctx>, c: &CapInfo, need: BoundAttr) -> Option<String> {
+        let kw = if need == BoundAttr::Shared {
+            "shared"
+        } else {
+            "portable"
+        };
+        if ctx.is_some_and(|ctx| ctx.cap_index.contains_key(&c.uid)) {
+            return Some(format!(
+                "write `{kw}` in the row of the capability parameter it is passed in"
+            ));
+        }
+        if self.shared_would_port(c) {
+            return Some(match c.handler.as_deref() {
+                Some(h) => format!("declare `{h}` `shared`"),
+                None => "declare the handler that serves it `shared`".to_string(),
+            });
+        }
+        if let Some(h) = c.handler.as_deref().filter(|_| c.sig.shared_would_port()) {
+            return Some(format!(
+                "`{h}` writes through an `&mut` it holds, which no `shared` handler may: one that lends a `&Mutex` can be"
+            ));
+        }
+        if !c.sig.portable_token() {
+            let why = match ctx {
+                Some(ctx) => ctx.token_why(c),
+                None => c.sig.unportable_why(None),
+            };
+            return Some(format!("its token may not change threads ({why})"));
+        }
+        (!c.sig.inst_shared)
+            .then(|| "a token its handler is given is not `shared` and portable".to_string())
+    }
 }
 
 /// The path of `fields`, then of an unknown step where the place lies somewhere below them
@@ -8751,37 +8795,34 @@ fn literal_value(e: &Expr) -> bool {
     }
 }
 
-/// R-Bound's fix for capability `c`, supplied where `need` (`shared` or `portable`) is
-/// declared: a capability parameter of the supplying code (`ctx`'s) takes it in its row;
-/// a handler that `shared` would make portable is named; else why its token may not move,
-/// naming a token it is given that may not (R-ShareCap clause 1), never `shared` for a
-/// handler with no fields or one whose cause `shared` leaves.
-fn share_fix(ctx: Option<&Ctx>, c: &CapInfo, need: BoundAttr) -> Option<String> {
-    let kw = if need == BoundAttr::Shared {
-        "shared"
-    } else {
-        "portable"
+/// The ways out where private code is supplied `c` installed outside a `Panic` that halts, and
+/// an abort through that `Panic` is why `need` wants `c` inside it: a task that may panic, which
+/// needs no such order once its `Panic` is known to halt. `public`: the callee, where it is
+/// `pub` (whose own `Panic` is judged so already, R-Bound clause 4).
+fn halting_inside(
+    need: &Narrowing,
+    public: Option<&str>,
+    (params, got): (&[CapParam], &[CapInfo]),
+    c: &CapInfo,
+) -> String {
+    let Narrowing::Inside(Inside::Name(n)) = need else {
+        return String::new();
     };
-    if ctx.is_some_and(|ctx| ctx.cap_index.contains_key(&c.uid)) {
-        return Some(format!(
-            "write `{kw}` in the row of the capability parameter it is passed in"
-        ));
+    let panic = (params.iter().zip(got)).find(|(p, d)| {
+        p.name == *n && p.infers_halt() && d.sig.kinds.get("panic") == Some(&Kind::Terminal)
+    });
+    match (panic, public) {
+        (Some((p, d)), None) => {
+            let name = |c: &CapInfo| c.handler.as_deref().map_or(c.sig.key(), str::to_string);
+            format!(
+                "; install `{}` outside `{}`, or declare `{{panic: terminal}}` for the `{}` of the function whose task needs this",
+                name(d),
+                name(c),
+                p.effect,
+            )
+        }
+        _ => String::new(),
     }
-    if c.sig.shared_would_port() {
-        return Some(match c.handler.as_deref() {
-            Some(h) => format!("declare `{h}` `shared`"),
-            None => "declare the handler that serves it `shared`".to_string(),
-        });
-    }
-    if !c.sig.portable_token() {
-        let why = match ctx {
-            Some(ctx) => ctx.token_why(c),
-            None => c.sig.unportable_why(None),
-        };
-        return Some(format!("its token may not change threads ({why})"));
-    }
-    (!c.sig.inst_shared)
-        .then(|| "a token its handler is given is not `shared` and portable".to_string())
 }
 
 /// The values the constraints `why` leave unguarded at an abort (R-Edge, W-ExplicitDrop),

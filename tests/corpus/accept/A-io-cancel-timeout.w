@@ -1,8 +1,8 @@
-// corpus.md §5.R.6 A-io-cancel-timeout ✅ A cancel request races an in-flight `op_timeout`, whose op answers `Unit`: a `-ECANCELED` unwinds through its guard, and a task the same clause resumes or parks after it resumes with no completion of its own
+// corpus.md §5.R.6 A-io-cancel-timeout ✅ A cancel request on an in-flight `op_timeout`, whose op answers `Unit`, always wins (R-Device clause 7): the task unwinds through its guard, and a task the same clause resumes or parks after it resumes with no completion of its own
 
 // The guard wakes the other task, so its continuation is the next one the thread resumes after the cancelled one: it holds no completion and must not take the cancel for its own.
-//~ OUTCOMES value 101 | value 110
-//~ TRACE resumed, slept, parked
+//~ OUTCOME value 110
+//~ TRACE resumed, guard, parked
 effect Nap {
     tail op waker() -> Waker;
     tail op wake(w: Waker) -> Unit;

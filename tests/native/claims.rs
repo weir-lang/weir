@@ -1,8 +1,8 @@
 //! What the checker proved, stated to LLVM (design decision 94; src/native/llvm/claims.rs): a
 //! `range` on a parameter or result its facts bound, `!range` on a `Bool`'s load, and under
 //! `--assume-claims` an `llvm.assume` of a relation between two values a call holds; and the
-//! trap-checked build that tests each claim where it would be stated, the regression gate of the
-//! whole class.
+//! trap-checked build that tests each claim where it would be stated, which the differentials over
+//! the corpus, tests/std and examples/core make of every program (`claims_differential`).
 
 use super::*;
 
@@ -236,7 +236,8 @@ fn a_parameter_range_folds_a_bounds_test_llvm_kept() {
 #[test]
 fn checked_claims_run_and_a_false_one_halts() {
     for (label, src) in [("sites.weir", SITES), ("walk.weir", WALK)] {
-        match differential_linked(label, &surface(src), &[], Target::HOST, ClaimMode::Checked) {
+        let checked = [ClaimMode::Checked; 2];
+        match differential_linked(label, &surface(src), &[], Target::HOST, checked) {
             Ok(Diff::In(inside)) => {
                 let ir = &inside.ir;
                 assert!(
@@ -289,52 +290,5 @@ fn checked_claims_run_and_a_false_one_halts() {
     assert!(
         out.contains("a native claim failed") && out.contains("w.fn_walk."),
         "{out}"
-    );
-}
-
-/// The claims' regression gate (`--check-claims`): every corpus accept case, `tests/std`
-/// program and `examples/core` program inside the slice, built to test each claim where it
-/// would be stated, matches the interpreter at -O0 and -O2, so no claim it reaches is false;
-/// and some claim is tested in corpus cases and in std programs.
-#[test]
-fn claims_hold_where_checked() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let corpus = common::case_files(root, "tests/corpus/accept");
-    let std = common::case_files_ext(root, "tests/std", "weir");
-    let examples = common::example_files("w");
-    let all: Vec<(usize, &PathBuf)> = [&corpus, &std, &examples]
-        .into_iter()
-        .enumerate()
-        .flat_map(|(kind, files)| files.iter().map(move |f| (kind, f)))
-        .collect();
-    let results = common::par_map(&all, |&(kind, path)| {
-        let label = path
-            .strip_prefix(root)
-            .unwrap_or(path)
-            .display()
-            .to_string();
-        let src = std::fs::read_to_string(path).expect("read program");
-        let an = file_analysis(path, &src);
-        let r = match differential_linked(&label, &an, &[], Target::HOST, ClaimMode::Checked) {
-            Ok(Diff::In(inside)) => Ok(inside.ir.contains("call void @weir.claim(")),
-            // An example outside the slice is `examples_differential`'s to judge.
-            Ok(_) if kind == 2 => Ok(false),
-            Ok(d) => Err(format!("{label}: {d:?}")),
-            Err(e) => Err(e),
-        };
-        (kind, r)
-    });
-    let mut failures = Vec::new();
-    let mut tested = [0usize; 3];
-    for (kind, r) in results {
-        match r {
-            Ok(any) => tested[kind] += usize::from(any),
-            Err(e) => failures.push(e),
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
-    assert!(
-        tested[0] > 0 && tested[1] > 0,
-        "programs testing a claim (corpus, std, examples): {tested:?}"
     );
 }

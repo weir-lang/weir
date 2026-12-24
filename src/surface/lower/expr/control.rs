@@ -1708,6 +1708,67 @@ impl BodyLowerer<'_> {
         })
     }
 
+    /// `with H(…) { s̄ v }`, `H` an executor (`HandlerSig::parks_its_body`) and `v` no `Unit`:
+    /// `{ let out = None; with H(…) { s̄ out = Some(v) }; out ?? panic }`. A body the executor
+    /// cancelled, after a `stop()` or in a deadlock, set nothing.
+    pub(super) fn with_value(
+        &mut self,
+        handler: &str,
+        with: impl FnOnce(ast::Block) -> ast::ExprKind,
+        body: &ast::Block,
+        span: Span,
+        expected: Option<&ITy>,
+    ) -> (Expr, ITy) {
+        if let Err(mut e) = self.resolve_panic_cap_quiet(span) {
+            e.msg = format!(
+                "the value of this `with` needs `Panic`, and none is in scope: `{handler}` may cancel its body before it ends, after a `stop()` or in a deadlock, and there is no value then; without `Panic`, set an `Option` declared before the `with`"
+            );
+            self.push_missing(e, RootEffect::Panic.name(), None, &[], None);
+            return self.error_node(span);
+        }
+        self.next_b += 1;
+        let out = format!("__w{}", self.next_b);
+        self.made.push(Made::Temp {
+            name: out.clone(),
+            of: span,
+        });
+        let value = body.tail.as_deref().expect("a body with a value");
+        let at = value.span;
+        let some = ast::ExprKind::Call {
+            callee: Box::new(name("Some", at)),
+            targs: None,
+            caps: None,
+            args: vec![value.clone()],
+        };
+        let set = ast::ExprKind::Assign {
+            op: ast::AssignOp::Set,
+            place: Box::new(name(&out, at)),
+            value: Box::new(mk(some, at)),
+        };
+        let inner = ast::Block {
+            tail: Some(Box::new(mk(set, at))),
+            ..body.clone()
+        };
+        let msg = format!("the body of `with {handler}` was cancelled before its value");
+        let missing = self.panic_node(&msg, span);
+        let missing = Box::new(self.lowered_ast(missing));
+        let answer = ast::ExprKind::Coalesce {
+            lhs: Box::new(name(&out, span)),
+            rhs: missing,
+            op: span,
+            grouped: false,
+        };
+        let whole = block(
+            vec![
+                let_(&out, name("None", span), span),
+                ast::Stmt::Expr(mk(with(inner), span)),
+            ],
+            Some(mk(answer, span)),
+            span,
+        );
+        self.lower_expr(&mk(ast::ExprKind::Block(whole), span), expected)
+    }
+
     /// `Panic.panic(msg)`, through the capability in scope: no local or function named `panic`
     /// intercepts it.
     fn panic_node(&mut self, msg: &str, at: Span) -> Expr {

@@ -316,6 +316,7 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 let w = ops.next().expect("waker");
                 let k = ops.next().expect("continuation");
                 let wa = self.waker_addr(w);
+                self.note_shield(&args[2], &k, span)?;
                 // In a program with groups, a clause's park marks the slot and readies a task of a
                 // cancelled group at once; a `finally`'s marks it and parks what it took from the
                 // table plainly (rt.c). With no group, the plain park.
@@ -336,6 +337,7 @@ impl<'p> FnBuilder<'_, '_, 'p> {
             }
             SlotOp::PushReady => {
                 let k = ops.next().expect("continuation");
+                self.note_shield(&args[1], &k, span)?;
                 self.rt(None, RtFn::SlotPushReady, vec![t, k]);
                 (Operand::Unit, Ty::Unit)
             }
@@ -491,7 +493,22 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                     })?;
                     let running = self.frame_field_place(h, frame, HField::Running)?;
                     let args = vec![t, Operand::Place(running), self.cx.group_offset()];
-                    self.rt_value(MirTy::Bool, RtFn::SlotGroupCancelled, args)
+                    let cancelled = self.rt_value(MirTy::Bool, RtFn::SlotGroupCancelled, args);
+                    if self.cx.groups.shield && self.clause_suspends {
+                        // A suspension a `shield` covers reads its group as not cancelled.
+                        let sh = self.frame_field_place(h, frame, HField::Shield)?;
+                        let answer = Place::local(self.new_local(MirTy::Bool), MirTy::Bool);
+                        self.assign(answer.clone(), Rvalue::Use(cancelled));
+                        let (covered, join) = (self.new_block(), self.new_block());
+                        self.branch_cold(Operand::Place(sh), covered, join);
+                        self.cur = Some(covered);
+                        self.assign(answer.clone(), Rvalue::Use(Operand::Bool(false)));
+                        self.terminate(Terminator::Goto(join));
+                        self.cur = Some(join);
+                        Operand::Place(answer)
+                    } else {
+                        cancelled
+                    }
                 } else {
                     // No task has a group: none's is cancelled.
                     Operand::Bool(false)
@@ -529,6 +546,26 @@ impl<'p> FnBuilder<'_, '_, 'p> {
             None,
             RtFn::SlotMark,
             vec![t.clone(), wa.clone(), k.clone(), body, goff],
+        );
+        Ok(())
+    }
+
+    /// Before the clause's own continuation `e`, at `k`, is parked, readied or submitted, in a
+    /// program with groups and some `shield`: its task's group word says whether a `shield` covers
+    /// the suspension, so a cancel of the group passes it over (rt.c `weir_rt_slot_shield`). A
+    /// new task's frame (`task(f)`) suspends nowhere yet.
+    pub(super) fn note_shield(&mut self, e: &Expr, k: &Operand, span: Span) -> Res<()> {
+        if !(self.cx.groups.shield && self.clause_suspends && matches!(e.kind, ExprKind::Var(_))) {
+            return Ok(());
+        }
+        let (h, frame, _, _) =
+            (self.clause_self).ok_or_else(|| Outside::at("a park outside a clause", span))?;
+        let sh = self.frame_field_place(h, frame, HField::Shield)?;
+        let (body, goff) = self.mark_operands(span)?;
+        self.rt(
+            None,
+            RtFn::SlotShield,
+            vec![k.clone(), body, goff, Operand::Place(sh)],
         );
         Ok(())
     }

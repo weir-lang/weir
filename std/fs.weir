@@ -1,7 +1,8 @@
 //! Files as an effect: code reaches the file system only through an `Fs` capability in its row,
 //! and only beneath the directories it is handed: every path is resolved beneath a [`Dir`], and
 //! an absolute one or a `..` that would leave it fails `LeavesDirectory`. The root hands a program
-//! its first directory, [`cwd`] (or [`preopen`]), and the program hands it on. Paths are bytes
+//! its first directory, [`cwd`] ([`named`] for a path of the command line's, or [`preopen`]), and
+//! the program hands it on. Paths are bytes
 //! (`&[u8]`). Each method answers an [`std::error::ErrorKind`] on failure, so `?` returns it from a
 //! function returning `Result` or throws it through a `Throw<ErrorKind>`. Under
 //! [`std::memfs::MemFs`], the simulated tree, the same code runs with no host file touched:
@@ -806,7 +807,7 @@ fn abandon(w: Writer) with Fs {
 
 /// The process's working directory: the root's first directory, from which a program reaches
 /// every file it may. Needs the root's `Sys`, so `main` calls it, or a function `main` hands
-/// `Sys` to.
+/// `Sys` to. A path the command line names may lie outside it: open that with [`named`].
 ///
 /// A program that writes where it runs, through the root's file system (`Blocking`), answering
 /// whether the write took; it is only checked, since `weir run` of it leaves `note.txt` behind:
@@ -827,9 +828,63 @@ pub fn cwd() -> Result<Dir, ErrorKind> with Sys {
     Ok(Dir { fd: kinded(sys_run(op_cwd()))? })
 }
 
+/// The directory and the path beneath it that reach what a command line names, wherever it is:
+/// `let (dir, rest) = named(&arg)?` in place of [`cwd`], whose `Dir` refuses `/etc/hostname` and
+/// `../a` with `LeavesDirectory`. A path beneath the working directory answers that directory and
+/// the path itself; one that leaves it answers its parent directory and its last component (`.`
+/// for one that ends in `..`, and for `/`).
+///
+/// The parent is handed because an argument of the program names it, whole or after its first `=`
+/// (`--out=/tmp/x`): whoever ran the program chose it. Any other path that leaves the working
+/// directory, one read from a file say, is `NotFound`, as every one is in the simulated world; it
+/// takes a `--dir` ([`preopen`]). A last component that is a symbolic link out of its own
+/// directory is still `LeavesDirectory`. Needs the root's `Sys`, as [`cwd`] does.
+///
+/// A tool that prints the size of each file its arguments name; it is only checked, since what
+/// it prints is the host's:
+///
+/// ```weir no_run
+/// use std::env::{args};
+/// use std::error::{ErrorKind};
+/// use std::fs::{Blocking, named};
+/// use std::string::{eprintln, println};
+///
+/// fn size(path: &[u8]) -> Result<usize, ErrorKind> with Sys, Alloc {
+///     with Blocking;
+///     let (dir, rest) = named(path)?;
+///     Ok(dir.read_all(rest)?.len())
+/// }
+///
+/// fn main() with Sys, Env, Alloc, Stdout, Stderr {
+///     for a in &args() {
+///         match size(a) {
+///             Ok(n) => println(&n),
+///             Err(e) => eprintln(f"{a}: {e}"),
+///         }
+///     }
+/// }
+/// ```
+pub fn named(path: &[u8]) -> Result<(Dir, &[u8]), ErrorKind> with Sys {
+    if !climbs(path) { return Ok((cwd()?, path)) };
+    let whole = trimmed(path);
+    let at = 0usize;
+    for i in 0..whole.len() { if whole[i] == b'/' { at = i + 1 } };
+    if whole.len() < at || path.len() < at { return Err(NotFound) };
+    let last = &whole[at..];
+    if last.is_empty() || last == b"." || last == b".." { return Ok((preopen(whole)?, b".")) };
+    Ok((preopen(trimmed(&whole[..at]))?, &path[at..]))
+}
+
+// `p` without its trailing slashes, a path of slashes alone being one.
+fn trimmed(p: &[u8]) -> &[u8] {
+    let n = 1usize;
+    for i in 0..p.len() { if p[i] != b'/' { n = i + 1 } };
+    if p.len() < n { p } else { &p[..n] }
+}
+
 /// The directory the root was handed under `name` (`weir run --dir <path>:<name>`, a native
 /// binary's `--dir`), opened anew. A name it was not handed is `NotFound`, as is every name in the
-/// simulated world.
+/// simulated world. A path of the command line's needs no `--dir`: [`named`] opens it.
 pub fn preopen(name: &[u8]) -> Result<Dir, ErrorKind> with Sys {
     Ok(Dir { fd: kinded(sys_run(op_preopen(name)))? })
 }
@@ -1175,7 +1230,9 @@ impl Dir {
         beneath(symlink_errno(&self.fd, original, link))
     }
 
-    /// The whole of the file `path`, in the region the caller names.
+    /// The whole of the file `path`, in the region the caller names. A FIFO is read as Rust's
+    /// `fs::read` reads one: it waits for a writer and then for its end, so a walk keeps what
+    /// `metadata(path)` or [`std::glob::Paths::next_file`] says is a file.
     pub fn read_all<r>(&self, path: &[u8]) -> Result<Buf<u8> in r, ErrorKind> with
         Fs,
         Alloc in r portable,

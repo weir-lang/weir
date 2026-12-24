@@ -208,18 +208,19 @@ pub effect Tasks : Clock default portable migrates cross {
     fn close(g: Group);
     /// Cancels the tasks of `g`, each at its next suspension, as `stop()` cancels the
     /// executor's: one parked under a key is readied as by a wake (its `park` returns) and is
-    /// cancelled where it next suspends, one sleeping or in a device operation has the operation
-    /// asked to cancel (one already complete wins: the task gets its result), and one running or
-    /// ready runs to its next suspension. A task of `g` that waits at the exit of a scope of its
-    /// own cancels that scope's tasks too, whether it waits there already or comes there later.
-    /// Never waits; [`Tasks::join`] then waits for the tasks' ends. What [`Scope`]'s
-    /// `cancel_scope()` performs. Under `std::net::Blocking`, whose `sleep` and I/O operations
-    /// are `tail` ops and no suspension, less: an operation already in its system call runs to its
-    /// end, a later one answers `Cancelled` and a `sleep` returns at once, so a task that only
-    /// sleeps and computes (`loop { sleep(d); work() }`) spins and is never cancelled; its
-    /// `yield_now`, `park` and timed park are. No cancel lands while a `Mutex` is held
-    /// (R-LockEnvelope refuses a suspension under `with_lock`); a task waiting on its executor
-    /// inside `shield` when its group is cancelled stops the run, as under `stop()`. A consumer
+    /// cancelled where it next suspends, one sleeping is cancelled at its `sleep`, which never
+    /// returns, one in a device operation has the operation asked to cancel (one already complete
+    /// wins: the task gets its result), and one running or ready runs to its next suspension. A
+    /// task of `g` that waits at the exit of a scope of its own cancels that scope's tasks too,
+    /// whether it waits there already or comes there later. Never waits; [`Tasks::join`] then
+    /// waits for the tasks' ends. What [`Scope`]'s
+    /// `cancel_scope()` performs. Under `std::net::Blocking`, whose I/O operations are `tail` ops
+    /// and no suspension, less: an operation already in its system call runs to its end and a
+    /// later one answers `Cancelled`; its `sleep`, `yield_now`, `park` and timed park cancel as
+    /// everywhere. No cancel lands while a `Mutex` is held (R-LockEnvelope refuses
+    /// a suspension under `with_lock`). A wait inside `shield` is passed over: it ends as it would
+    /// have, and the task is cancelled at its next suspension outside; `stop()` during a sleep
+    /// there does the same, but under `std::sim::world` it halts the run. A consumer
     /// that nothing would stop, cancelled once it has taken the one value sent:
     ///
     /// ```weir
@@ -293,7 +294,6 @@ pub effect Fork default cross {
     ///         with Scope(open()) {
     ///             fork(|| {
     ///                 sleep(Duration::from_secs(60));
-    ///                 yield_now();
     ///                 let _ = done.fetch_add(1, SeqCst);
     ///             });
     ///             cancel_scope()
@@ -708,6 +708,15 @@ fn first_within<T: owned + portable>(d: Duration, js: &[Join<T>]) -> Option<(usi
     }
 }
 
+// The most threads that hold a device worker at once (systems.md §11.12 "Limits").
+const MOST_THREADS: usize = 256;
+
+/// The threads an executor asked for `workers` runs: that many, at most 256, the most the runtime
+/// lets hold a device worker at once.
+pub fn threads_of(workers: usize) -> usize {
+    if workers < MOST_THREADS { workers } else { MOST_THREADS }
+}
+
 // Built-in table (systems.md §16.5): per-thread queues natively, work stealing, timers reaped by
 // idle workers; with no workers the table's drop halts.
 /// The work-stealing executor, for a program's tasks.
@@ -716,8 +725,10 @@ fn first_within<T: owned + portable>(d: Duration, js: &[Join<T>]) -> Option<(usi
 /// another when idle; a task costs its frame, not a thread. Install it as
 /// `with Pool(slots(), 4, atomic(false)) { … }` (needs the root's `Reactor`, `Sys` and
 /// `Threads`): `slots()` is its task table, `workers` must be at least 1 (with none a spawned
-/// task never runs), and `stopped` must start unset. `now` reads the monotonic clock and `sleep`
-/// parks the task on the reactor's timer, both in nanoseconds. The `with` ends once the body
+/// task never runs) and counts threads, not tasks: more than 256 is 256, the most the runtime
+/// holds, and any number of tasks run on them, so a limit on what is open or in flight at once is
+/// a [`std::sync::Semaphore`]'s; `stopped` must start unset. `now` reads the monotonic clock and
+/// `sleep` parks the task on the reactor's timer, both in nanoseconds. The `with` ends once the body
 /// and every task have ended.
 ///
 /// The `with` waits for every task, those still asleep when the body ends too; the body answers
@@ -752,10 +763,8 @@ fn first_within<T: owned + portable>(d: Duration, js: &[Join<T>]) -> Option<(usi
 /// Cancellation: once a task or the `with` body calls `stop()`, the pool cancels each task at its
 /// next suspension. A task spawned from then on is cancelled before it starts (its `move(…
 /// on_abort …)` entries run), a task that sleeps, yields or parks is cancelled from there (its
-/// drop glue and `on_abort` blocks run), and a sleep in flight is asked to cancel, which the
-/// device may decline: a timer that completes first wins, and its task is cancelled at its next
-/// sleep. On `weir run`'s and `weir test`'s default path the simulated device lets a timer
-/// already in flight complete; `weir explore` also runs the cancel. A task already running,
+/// drop glue and `on_abort` blocks run), and one asleep is cancelled at that `sleep`, which never
+/// returns, so a loop that sleeps runs nothing after the cancel. A task already running,
 /// or ready, runs to its next suspension. A [`Scope`]'s wait is never cancelled: its tasks are,
 /// each at its next suspension, and the wait answers once they have ended. A scope's
 /// `cancel_scope()` ([`Tasks::cancel`]) cancels its tasks the same way, each at its next sleep,
@@ -859,7 +868,7 @@ pub handler Pool(
     }
     finally {
         loop {
-            par[th] _i in 0..self.workers {
+            par[th] _i in 0..threads_of(self.workers) {
                 loop {
                     if slot_next(self.s) {
                         let k = slot_take(self.s);

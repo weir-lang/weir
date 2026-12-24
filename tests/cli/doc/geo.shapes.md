@@ -135,7 +135,8 @@ The area of `s`, rounded down, in the units of its size.
 Committed interface (`shapes.iface`):
 
 ```text
-bound Panic: Panic { panic: terminal } any
+bound Panic: Panic any
+aborts: Panic.panic
 scheduling point: Panic not quiet
 ```
 

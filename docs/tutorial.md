@@ -3905,7 +3905,8 @@ fn util::twice[Panic: Panic](n: Int) -> Int
 pub fn util::origin() -> util::Point
 
 pub fn util::shift[Panic: Panic](p: util::Point, by: Int) -> util::Point
-  bound Panic: Panic { panic: terminal } any
+  bound Panic: Panic any
+  aborts: Panic.panic
   scheduling point: Panic not quiet
 ```
 
@@ -3924,7 +3925,7 @@ error[R-Interface]: `demo::util::origin`'s signature differs from its entry in `
   | ^
   = `- pub fn demo::util::origin() -> demo::util::Point`,
     `+ pub fn demo::util::origin[Panic: Panic]() -> demo::util::Point`,
-    `+   bound Panic: Panic { panic: terminal } any`; `weir interface --bless main.weir` rewrites it
+    `+   bound Panic: Panic any`; `weir interface --bless main.weir` rewrites it
 ```
 
 `weir check` and `weir run` both stop at the item (R-Interface) until `weir interface --bless` rewrites `util.iface` to the new signature, which then goes into review with the edit.
@@ -3940,7 +3941,7 @@ A package uses another package by naming it in its `weir.pkg`, one `dep` line ea
 ```
 package shop
 dep geo path ../geometry with { Panic }
-dep units git https://example.com/units.git rev 6a07fbe8240ce03451b22f7e70eceb863c6ea7bf with { Panic }
+dep units git https://example.com/units.git rev c7aeedb394135fa70097bc47b6390e3319f350ca with { Panic }
 ```
 
 A dependency is identified by where it comes from: a directory, relative to `shop`'s, or one commit of a repository, written in full. There are no version ranges and no registry, so nothing is chosen for you and nothing moves until you edit the line. The first word after `dep` is `shop`'s own name for the dependency, and its `use` paths start with it:
@@ -3959,13 +3960,13 @@ fn main() -> Int with Panic {
 `weir fetch`, run in `shop`, clones each git dependency at its commit into a cache (`$WEIR_HOME`, else `$XDG_CACHE_HOME/weir/deps`, else `~/.cache/weir/deps`) and writes `weir.lock`, which pins each one by a hash of its files:
 
 ```
-fetched units https://example.com/units.git rev 6a07fbe8240ce03451b22f7e70eceb863c6ea7bf
+fetched units https://example.com/units.git rev c7aeedb394135fa70097bc47b6390e3319f350ca
 wrote weir.lock
 ```
 
 ```
 # weir.lock: the git packages of this package's dependency graph, written by `weir fetch`
-units git https://example.com/units.git rev 6a07fbe8240ce03451b22f7e70eceb863c6ea7bf hash sha256:59feea46da10b78e802eb4fecab1fd54d5bde7cece96549250e092006753361c
+units git https://example.com/units.git rev c7aeedb394135fa70097bc47b6390e3319f350ca hash sha256:6d912a027ec62ae42733a01ea234f821442a7440982a151251cf34339fabd926
 ```
 
 Commit the lockfile, in a library as in an application. `weir fetch` is the only command that touches the network: `check`, `run` and `build` read the cache and the lockfile, and a dependency that is not fetched or not pinned is an error (R-Lock: a git dependency is read only as the lockfile pins it) until `weir fetch` runs again. `weir fetch --locked` fetches only what the lockfile pins and fails, writing nothing, when the manifest has moved; it is what CI runs. A package is pure source: nothing a dependency wrote runs while you check or build. `weir run main.weir` then prints:
@@ -4820,7 +4821,7 @@ Both handlers are ordinary Weir in `std/net.weir`, written without `unsafe`: the
 |---|---|---|
 | a connection holds | one of 256 OS threads | a task frame |
 | `listen_errno`, `accept_errno`, `connect_errno` | `tail`: `sys_run_in(self.s, op_accept(l))` (`listen_errno`: `sys_run`) | `once`, `cont k`: `cancel k` once `self.stopped`, else `let w = slot_new(self.s); slot_submit(self.s, w, k, op_accept(l))` |
-| `sleep` | `tail`: `sys_run_in(self.s, op_timeout(d))`, the thread sleeps | `once`, `cont k`: `slot_submit(self.s, w, k, op_timeout(d))`, the task parks |
+| `sleep` | `once`, `cont k`: `slot_submit(self.s, w, k, op_timeout(d))`, the task parks and its thread runs another | the same |
 | `recv_errno`, `close_errno` | `tail`: `sys_run_in(self.s, op_recv(fd, b))` (`close_errno`: `sys_run`) | `once` (`close_errno`: `linear`, without the `stopped` test), `cont k`: `cancel k` once `self.stopped`, else `let w = slot_new(self.s); slot_submit(self.s, w, k, op_recv(fd, b))` |
 | `send_errno` | `tail`: `sys_run_in(self.s, op_send(fd, b))` | `once`, `cont k`: `sys_try(op_send(fd, b))`, then `resume k(r)` on `Some(r)` or `slot_submit` on `None` |
 | `spawn` | the same | the same |
@@ -5802,18 +5803,19 @@ The tree holds one name, and `notes.txt` has three lines (`b.lines()` cuts the b
 
 Try it: delete `save`'s last line, `f.close()`, and end it `Ok(())`. Nothing closes `f` on the normal path, and its close could have failed: ``error[R-Linear]: linear value `f: std::fs::Writer` is not consumed before its scope ends`` (at `main.weir:8:5`).
 
-A real program gets its first directory from the root: `cwd()`, `with Sys`, opens the working directory, and `std::fs`'s `Blocking` serves `Fs` with one system call per op (`Evented` submits each op to the reactor instead, as lesson 20's executors do for `Net`). The root also supplies two effects of the prelude. `Env.arg(i, &mut b)` copies the `i`th argument (0 is the first after the program's name) into `b` as far as it fits and answers its whole length, `Err(2)` past the last; `Env.var(name, &mut b)` reads an environment variable the same way; `std::env` wraps both into `Buf<u8>`s, `arg(i)` and `var(name)`, and `args_len()` counts the arguments. A `Buf<u8>` `p` lends its bytes as `&p[..]`, a `&[u8]`, so an argument goes straight where a path is taken. `main` may return the prelude's `ExitCode { code }`, and the run ends with that status: `ExitCode::SUCCESS` is 0 and `ExitCode::FAILURE` 1, as in Rust; deeper down, `Exit.exit(code)` unwinds all of `main`, running its guards, and ends the run so too. Here is a small `wc`, which prints the lines of each file its arguments name:
+A real program gets its first directory from the root: `cwd()`, `with Sys`, opens the working directory, `named(path)` the one a path of the command line's lies in, wherever that is, and `std::fs`'s `Blocking` serves `Fs` with one system call per op (`Evented` submits each op to the reactor instead, as lesson 20's executors do for `Net`). The root also supplies two effects of the prelude. `Env.arg(i, &mut b)` copies the `i`th argument (0 is the first after the program's name) into `b` as far as it fits and answers its whole length, `Err(2)` past the last; `Env.var(name, &mut b)` reads an environment variable the same way; `std::env` wraps both into `Buf<u8>`s, `arg(i)` and `var(name)`, and `args_len()` counts the arguments. A `Buf<u8>` `p` lends its bytes as `&p[..]`, a `&[u8]`, so an argument goes straight where a path is taken. `main` may return the prelude's `ExitCode { code }`, and the run ends with that status: `ExitCode::SUCCESS` is 0 and `ExitCode::FAILURE` 1, as in Rust; deeper down, `Exit.exit(code)` unwinds all of `main`, running its guards, and ends the run so too. Here is a small `wc`, which prints the lines of each file its arguments name:
 
 ```weir
 use std::env::{arg, args_len};
-use std::fs::{Blocking, Dir, Fs, cwd};
+use std::fs::{Blocking, Fs, named};
 use std::error::{ErrorKind};
 use std::scan::{count};
 use std::string::{print};
 
-// The newlines in the file `path` beneath `dir`.
-fn lines(dir: &Dir, path: &[u8]) -> Result<usize, ErrorKind> with Fs {
-    let f = dir.open(path)?;
+// The newlines in the file `path` of the command line.
+fn lines(path: &[u8]) -> Result<usize, ErrorKind> with Fs, Sys {
+    let (dir, rest) = named(path)?;
+    let f = dir.open(rest)?;
     let chunk = [0u8; 4096];
     let at = 0usize;
     let n = 0usize;
@@ -5833,22 +5835,19 @@ fn main() -> ExitCode with Sys, Env, Alloc, Stdout, Stderr {
     };
     let failed = false;
     with Blocking {
-        match cwd() {
-            Ok(d) => for i in 0..n {
-                let Some(p) = arg(i) else { continue };
-                match lines(&d, &p[..]) {
-                    Ok(k) => {
-                        print(f"{k} ");
-                        Stdout.write_bytes(&p[..]);
-                        Stdout.write("\n")
-                    },
-                    Err(_) => {
-                        Stderr.write("wc: cannot read a file\n");
-                        failed = true
-                    },
-                }
-            },
-            Err(_) => failed = true,
+        for i in 0..n {
+            let Some(p) = arg(i) else { continue };
+            match lines(&p[..]) {
+                Ok(k) => {
+                    print(f"{k} ");
+                    Stdout.write_bytes(&p[..]);
+                    Stdout.write("\n")
+                },
+                Err(_) => {
+                    Stderr.write("wc: cannot read a file\n");
+                    failed = true
+                },
+            }
         }
     };
     if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
@@ -5860,7 +5859,7 @@ outcome: exit 2
 trace: stderr:usage: wc file...
 ```
 
-The examples run in the simulated world and are given no arguments, so this one writes its usage to the root's `Stderr` and ends `exit 2`. `weir run` reports each `Stderr` write as a `stderr:` trace event, its line's final `\n` left to the trace's `, `. On the command line, `weir run wc.weir -- a.txt b.txt` passes the arguments after `--` and resolves the paths beneath the directory you run it in: for two files of two lines and one it prints `2 a.txt` and `1 b.txt` and ends `outcome: exit 0`, and a missing file writes its diagnostic, the others are still counted, and the run ends `outcome: exit 1`, which is also `weir run`'s exit status. `weir build wc.weir -o wc` makes it a plain program: `./wc a.txt b.txt` prints only the two lines, the diagnostic goes to stderr, and the exit status is the `ExitCode`, as for any Unix tool. Every argument is the program's, `--report` included; the runtime's own flags come from the environment variable `WEIR_RT`, so `WEIR_RT=--report ./wc a.txt b.txt` adds the outcome and trace lines `weir run` prints. `p.as_bytes()` borrows `p`, so `p` cannot change while the view lives: a `push` onto it in between is an error. `examples/wc.weir` is the full tool, which counts lines, words and bytes and prints them as GNU `wc` does, a total line included, and a `#[test]` that runs its counting function under `MemFs` against files it makes: `weir test examples/wc.weir`.
+The examples run in the simulated world and are given no arguments, so this one writes its usage to the root's `Stderr` and ends `exit 2`. `weir run` reports each `Stderr` write as a `stderr:` trace event, its line's final `\n` left to the trace's `, `. On the command line, `weir run wc.weir -- a.txt b.txt` passes the arguments after `--`, relative to the directory you run it in, absolute or through `..`: for two files of two lines and one it prints `2 a.txt` and `1 b.txt` and ends `outcome: exit 0`, and a missing file writes its diagnostic, the others are still counted, and the run ends `outcome: exit 1`, which is also `weir run`'s exit status. `weir build wc.weir -o wc` makes it a plain program: `./wc a.txt b.txt` prints only the two lines, the diagnostic goes to stderr, and the exit status is the `ExitCode`, as for any Unix tool. Every argument is the program's, `--report` included; the runtime's own flags come from the environment variable `WEIR_RT`, so `WEIR_RT=--report ./wc a.txt b.txt` adds the outcome and trace lines `weir run` prints. `p.as_bytes()` borrows `p`, so `p` cannot change while the view lives: a `push` onto it in between is an error. `examples/wc.weir` is the full tool, which counts lines, words and bytes and prints them as GNU `wc` does, a total line included, and a `#[test]` that runs its counting function under `MemFs` against files it makes: `weir test examples/wc.weir`.
 
 A filter reads standard input instead. The root supplies `Stdin`, a prelude effect beside `Stdout` and `Stderr`: `Stdin.read(&mut b)` copies the next bytes there are into `b`, `Stdin.read_line(&mut b)` those up to and including the next `\n`, and each answers the count, 0 at the end of the input. `std::io`'s `read_line(&mut buf)` appends the next line to a `Buf<u8>` and answers `Ok(true)`, or `Ok(false)` at the end, and `read_to_end(&mut buf)` appends the rest. The input is bytes, as given; `String::from_utf8` validates a line that should be text. `weir run` reads the process's stdin, and the simulated world sees an input at its end; `std::sim`'s `SimStdin(input, 0)` serves `Stdin` from bytes, so a test scripts what a filter reads:
 

@@ -576,6 +576,6 @@ fn parse_items(
     let toks = lex(src, file)?;
     let consts = const_names(&toks);
     let parsed = Parser::new(toks, items, names, consts, imports).file(prog);
-    derive_const_tables(prog);
+    derive_tables(prog);
     Ok(parsed)
 }

@@ -1289,7 +1289,8 @@ fn stopping_programs_explore_one_outcome() {
 /// (`tests/std/pool_scope.weir`), an abort crossing a scope whose task parks forever
 /// (`pool_scope_abort.weir`), the sweep sparing a task outside every scope
 /// (`pool_scope_unrelated.weir`), `stop()` inside a scope (`pool_scope_stop.weir`) and the sweep's
-/// pick with two scopes waiting (`pool_scope_two_waits.weir`); on `std::net::Evented`'s, the body
+/// pick with two scopes waiting (`pool_scope_two_waits.weir`), a cancel and a `stop()` reaching a
+/// task asleep under `shield`, whose sleep runs out (`net_shield_sleep.weir`); on `std::net::Evented`'s, the body
 /// running on after the sweep cancelled its scope's task (`net_scope_sleep_after_join.weir`) and
 /// `U` (`net_scope_unrelated.weir`). Each ends in its one outcome on every interleaving
 /// `weir explore` runs, all of them.
@@ -1300,6 +1301,7 @@ fn scope_programs_explore_one_outcome() {
         "tests/std/pool_scope_unrelated.weir",
         "tests/std/pool_scope_stop.weir",
         "tests/std/pool_scope_two_waits.weir",
+        "tests/std/net_shield_sleep.weir",
         "tests/std/net_scope_sleep_after_join.weir",
         "tests/std/net_scope_unrelated.weir",
     ];
@@ -1383,7 +1385,7 @@ const TIMED_WAITS: [Timed; 4] = [
         path: "tests/std/timed_race_paths.weir",
         counted: true,
         want: &[
-            "value 1100: 323 paths",
+            "value 1100: 325 paths",
             "value 110: 361 paths",
             "value 11: 229 paths",
         ],

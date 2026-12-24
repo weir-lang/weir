@@ -578,15 +578,38 @@ impl<'p> Checker<'p> {
         if f.caps.is_empty() {
             return self.check_fn_body(f, &[]);
         }
+        let from = |c: &mut Self, start: &[CapBound]| {
+            c.infer(
+                UnitBounds::new(start.to_vec()),
+                f.caps,
+                false,
+                |c: &mut Self, b| {
+                    c.token_holds = Some(BTreeMap::new());
+                    c.frame_holds = Some(BTreeMap::new());
+                    c.abort_holds = Some(BTreeMap::new());
+                    c.check_fn_body(f, &b.caps)
+                },
+            )
+        };
+        let mark = self.pass_mark();
         let start = self.declared_bounds(f);
-        let unit = UnitBounds::new(start.clone());
-        let (b, s) = self.infer(unit, f.caps, false, |c, b| {
-            c.token_holds = Some(BTreeMap::new());
-            c.frame_holds = Some(BTreeMap::new());
-            c.abort_holds = Some(BTreeMap::new());
-            c.check_fn_body(f, &b.caps)
-        });
+        let (mut b, mut s) = from(self, &start);
         if f.public {
+            // An undeclared `Panic` may unwind only where that costs the body nothing: one that
+            // then fails, or needs a component its author would have to declare, is checked as
+            // needing the halt, which removes both where the unwinding panic was their cause.
+            let halting = self.bounds_halting(f, |_| true);
+            let costs = (b.caps.iter().zip(start.iter().zip(&halting)))
+                .any(|(b, (start, halting))| b != start && b != halting);
+            if halting != start && (costs || !self.diags.is_empty()) {
+                self.forget_pass(mark);
+                let halt = halts();
+                let why = b.why.into_iter();
+                let why = why.filter(|c| matches!(&c.need, Need::Cap(_, n) if *n == halt));
+                let why: Vec<Constraint> = why.collect();
+                (b, s) = from(self, &halting);
+                b.why.splice(0..0, why);
+            }
             self.pub_bounds(f, &start, &b);
         }
         InstSummary { why: b.why, ..s }
@@ -594,14 +617,19 @@ impl<'p> Checker<'p> {
 
     /// R-Bound at each capability parameter of `pub` `f` whose inferred bound `b` is narrower
     /// than it declares: the parameter to declare, whole, and each component's provenance. When
-    /// every constraint is an unguarded linear value's R-Edge, guarding it comes first.
+    /// every constraint is an unguarded linear value's R-Edge, guarding it comes first. A
+    /// `Panic` that must halt is no such component where the signature says nothing of it
+    /// (`CapParam::infers_halt`): the interface publishes it.
     fn pub_bounds(&mut self, f: Callee, start: &[CapBound], b: &UnitBounds) {
         for (i, (p, (got, declared))) in f.caps.iter().zip(b.caps.iter().zip(start)).enumerate() {
-            if got == declared {
+            let published = halts();
+            let inferred = p.infers_halt() && got.satisfies(&published);
+            if got == declared || (inferred && *got == declared.narrow(&published)) {
                 continue;
             }
             let why: Vec<(&Narrowing, &Constraint)> = (b.why.iter())
                 .filter_map(|c| match &c.need {
+                    Need::Cap(_, n) if inferred && *n == published => None,
                     Need::Cap(j, n) if *j == i => Some((n, c)),
                     Need::Cap(..) | Need::Iface(_) => None,
                 })

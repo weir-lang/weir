@@ -147,6 +147,15 @@ pub enum HandlerAnswer {
     Declared(Ty),
 }
 
+impl HandlerSig {
+    /// Whether it is an executor whose `with` answers `Unit`: its `Slots` table holds the
+    /// continuation of its body, so its clauses answer before the body has a value.
+    pub fn parks_its_body(&self) -> bool {
+        matches!(self.answer, HandlerAnswer::Inferred(Ty::Unit))
+            && self.fields.iter().any(|f| matches!(f.ty, Ty::Slots(..)))
+    }
+}
+
 impl HandlerAnswer {
     pub fn ty(&self) -> Option<&Ty> {
         match self {

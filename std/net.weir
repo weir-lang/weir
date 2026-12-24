@@ -18,7 +18,7 @@
 //! A bare `with Net` is `Net portable migrates cross`, the bound under which a function runs
 //! under either executor and under the simulated world; a written bound replaces it.
 use bytes::{is_ascii_digit};
-use task::{Tasks};
+use task::{Tasks, threads_of};
 use time::{Duration};
 use fs::{Fs};
 use error::{ErrorKind, InputOutputError, kinded, kinded_count};
@@ -451,12 +451,14 @@ fn addr_of(r: Result<usize, Int>, b: &[u8; ADDR_LEN]) -> Result<Addr, ErrorKind>
 /// and parks only when the socket cannot take the bytes at once), so a connection costs a task
 /// frame, not a thread. Install it as
 /// `with Evented(slots(), 4, atomic(false)) { … }`: `slots()` is its table, `workers` threads run
-/// ready tasks and reap completions, and `stopped` must start unset. The `with` ends once the
+/// ready tasks and reap completions (more than 256 is 256, the most the runtime holds: tasks are
+/// not limited by it), and `stopped` must start unset. The `with` ends once the
 /// body and every task have ended (with `workers` 0 every task runs on the installing thread).
 /// `now` and `sleep` are in nanoseconds.
 ///
 /// Stopping, as [`std::task::Pool`] does: once a task or the `with` body calls `stop()`, each task
-/// is cancelled at its next suspension. Every operation in flight is asked to cancel (one already
+/// is cancelled at its next suspension, one asleep at that `sleep`, which never returns. Every
+/// other operation in flight is asked to cancel (one already
 /// complete wins: its task gets the result and is cancelled at its next operation), a task that
 /// performs an operation, sleeps, yields or parks from then on is cancelled from it, and one
 /// spawned from then on is cancelled before it starts (its `move(… on_abort …)` entries run). A
@@ -758,7 +760,7 @@ pub handler Evented(
                     }
                 }
             };
-            par[th] _i in 0..self.workers {
+            par[th] _i in 0..threads_of(self.workers) {
                 loop {
                     if slot_next(self.s) {
                         let k = slot_take(self.s);
@@ -799,9 +801,9 @@ pub handler Evented(
 /// The blocking executor: each operation is one blocking system call on the calling thread.
 ///
 /// A task waiting on the network pins its thread; 256 threads run spawned tasks, each to its end
-/// or its next `yield_now`, `park` or `park_timeout`, which frees the thread for another until
-/// the task is ready again (a thread with no task ready reaps a timed park's completion, the one
-/// op it submits to the root's reactor). Install it as `with Blocking(slots(), atomic(false)) {
+/// or its next `sleep`, `yield_now`, `park` or `park_timeout`, which frees the thread for another
+/// until the task is ready again (a thread with no task ready reaps the timers of a `sleep` and a
+/// timed park, the ops it submits to the root's reactor). Install it as `with Blocking(slots(), atomic(false)) {
 /// … }` (`stopped` starts unset; needs the root's `Reactor`, `Sys` and `Threads`). `now` and
 /// `sleep` are in nanoseconds.
 ///
@@ -810,14 +812,13 @@ pub handler Evented(
 /// unless the kernel completed the call first, `listen` and the file operations
 /// answer it from then on (a file operation already in its system call finishes), so a task
 /// observes the stop at its current or next operation and runs its error path, and its `Socket`s
-/// close as it ends; a `sleep` ends early, `close` still runs, a task that yields or parks is
-/// cancelled from there, and a task spawned from then on is cancelled before it starts. A
+/// close as it ends; `close` still runs, a task that sleeps, yields or parks is cancelled from
+/// there, and a task spawned from then on is cancelled before it starts. A
 /// [`std::task::Scope`]'s wait is never cancelled: it answers once the scope's tasks have ended.
 /// A scope's `cancel_scope()` cancels its tasks as `stop()` does all, but only at an operation
-/// that starts after it: a network call or a `sleep` already waiting in its system call runs its
-/// full length. A `sleep` is a `tail` op, no cancel point: after the cancel it returns at once,
-/// so a task that only sleeps and computes (`loop { sleep(d); work() }`) spins and is never
-/// cancelled, and its scope's exit waits for it; `yield_now`, `park` and a timed park cancel it.
+/// that starts after it: a network call already waiting in its system call runs its full length.
+/// A `sleep` takes no thread: it parks its task on the reactor's timer, as under [`Evented`], and
+/// a cancel ends the task there; so do `yield_now`, `park` and a timed park.
 ///
 /// Once every task waits, the executor cancels one parked task and runs again, until nothing is
 /// parked: the one whose key was made first among the tasks of a [`std::task::Scope`] whose wait
@@ -831,12 +832,17 @@ pub handler Blocking(s: Slots<Unit, once>, stopped: Atomic<Bool>): shared strict
     fn now() {
         sys_run(op_now())
     }
-    tail fn sleep(d: Int) {
-        if !slot_group_cancelled(self.s) {
-            match sys_run_in(self.s, op_timeout(d)) {
-                Some(_) => (),
-                None => (),
-            }
+    // The one wait that takes no thread: a cancel ends the task at its sleep, as under `Pool`, which
+    // a `tail` clause could not.
+    once fn sleep(d: Int) cont k {
+        if slot_group_cancelled(self.s) {
+            cancel k
+        } else if self.stopped.load(SeqCst) {
+            let w = slot_new(self.s);
+            slot_park(self.s, w, k)
+        } else {
+            let w = slot_new(self.s);
+            slot_submit(self.s, w, k, op_timeout(d))
         }
     }
     fn spawn(f: fn()) {

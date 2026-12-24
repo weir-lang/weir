@@ -80,8 +80,14 @@ impl Checker<'_> {
 
     /// R-Init where an abort leaves the function, on the state it leaves with: the caller takes
     /// each `&out` parameter's referent as unset, so it may hold no value that needs
-    /// destruction and no owner to release, whole or in part.
-    pub(super) fn init_out_abort(&mut self, ctx: &Ctx, flow: &Flow, (span, what): (Span, &str)) {
+    /// destruction and no owner to release, whole or in part. The abort is taken for `why`.
+    pub(super) fn init_out_abort(
+        &mut self,
+        ctx: &Ctx,
+        flow: &Flow,
+        (span, what): (Span, &str),
+        why: &Fact,
+    ) {
         for (&p, &r) in &ctx.nodes.out_refs {
             let owed = self.holds_owed(ctx, flow, r);
             if owed.is_some() || self.may_release(ctx, flow, r) {
@@ -97,7 +103,7 @@ impl Checker<'_> {
                     "{what} may abort while `*{}` is {how}, holding {held}: the caller takes it as unset",
                     ctx.locals[p].label()
                 );
-                self.err(Rule::Init, span, msg);
+                self.err_blamed(Rule::Init, span, msg, Vec::new(), vec![why.clone()]);
             }
         }
     }

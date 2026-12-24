@@ -163,6 +163,8 @@ impl<'p> W<'p> {
             canon_bounds: _,
             const_refs: _,
             unsafes: _,
+            // `unsafe` is outside Kernel W.
+            unsafe_panics: _,
             items: _,
             interfaces,
             // Only a rejected surface program's check reads it: no kernel run gets one.
