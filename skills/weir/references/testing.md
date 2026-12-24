@@ -16,7 +16,7 @@ The code names the effect; the test installs a handler that answers from memory.
 
 - `main` installs handlers and calls one function, `run(…) -> ExitCode`, which does the rest. The tests call `run` as well: a loop or a wiring written again in a test proves only the copy. `run(…).code` is the exit status.
 - A test's row lists what the test itself needs, `Alloc` and `Panic` nearly always.
-- `with MemFs(slots());` as a statement holds to the end of the test. It answers `Unit`, so the test ends in a statement, not in a value.
+- `with MemFs(slots());` as a statement holds to the end of the test. The value the block ends in is its answer, which takes `Panic`.
 - Compare a `Buf<u8>` as `assert_eq(&out[..], b"…")`. A type of your own needs `Debug` and `Eq` for `assert_eq`; `assert(x is Err(NotNumber(2)), "…")` needs neither.
 - `assert_ok(r)` answers the value of an `Ok`; it takes an error that owns memory, which `expect` does not.
 - Code that must panic: `expect_panic(|| f(0))` answers the message.

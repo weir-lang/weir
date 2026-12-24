@@ -2422,7 +2422,7 @@ A channel's values may own memory: a `Channel<Buf<u8>>` carries messages, each d
 
 ### A task's result
 
-A task's closure returns `Unit`. To get a value back, the spawner declares a `std::task::Join<T>` before the `with`, the task ends by setting it, and `join()` waits for the value and takes it, as Rust's `JoinHandle::join` does. Here eight tasks each sum the squares of a slice, and the body collects their results in order with `join_all`, which joins each `Join` of a slice in turn into a new `Buf`:
+A task's closure returns `Unit`. To get a value back, the spawner declares a `std::task::Join<T>` before the `with`, the task ends by setting it, and `join()` waits for the value and takes it, as Rust's `JoinHandle::join` does. Here eight tasks each sum the squares of a slice, and the body collects their results in order with `join_all`, which joins each `Join` of a slice in turn into a new `Buf`, and answers their sum, which is the `with`'s value:
 
 ```weir
 use std::task::{Pool, Join, join_all};
@@ -2437,15 +2437,13 @@ fn squares(lo: Int, hi: Int) -> Int with Panic {
 fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads, Panic {
     let parts: Buf<Join<Int>> = Buf::new();
     for _ in 0..8 { parts.push(Join::new()) };
-    let total = 0;
     with Pool(slots(), 4, atomic(false)) {
         for k in 0..8 {
             let part = &parts[k.wrap::<usize>()];
             spawn(|| part.set(squares(k * 100, k * 100 + 100)))
         };
-        total = join_all(&parts[..]).iter().copied().sum()
-    };
-    total
+        join_all(&parts[..]).iter().copied().sum()
+    }
 }
 ```
 
@@ -4750,19 +4748,18 @@ use clients::{admissions, spawn_clients};
 
 const PORT: u16 = 18080;
 
-fn main() -> Int with Alloc, Reactor, Sys, Threads {
+fn main() -> Int with Alloc, Panic, Reactor, Sys, Threads {
     let left = atomic(admissions());
-    let failed = atomic(false);
     with Blocking(slots(), atomic(false)) {
         match Listener::bind(Addr::loopback(PORT), 128) {
             Ok(l) => {
                 spawn(move(l) || acceptor(&l, &left));
-                spawn_clients(PORT)
+                spawn_clients(PORT);
+                0
             },
-            Err(_) => failed.store(true, SeqCst),
+            Err(_) => 1,
         }
-    };
-    if failed.load(SeqCst) { 1 } else { 0 }
+    }
 }
 
 //> outcome: value 0
@@ -4790,19 +4787,18 @@ use clients::{admissions, spawn_clients};
 
 const PORT: u16 = 18080;
 
-fn main() -> Int with Alloc, Reactor, Sys, Threads {
+fn main() -> Int with Alloc, Panic, Reactor, Sys, Threads {
     let left = atomic(admissions());
-    let failed = atomic(false);
     with Evented(slots(), 2, atomic(false)) {
         match Listener::bind(Addr::loopback(PORT), 128) {
             Ok(l) => {
                 spawn(move(l) || acceptor(&l, &left));
-                spawn_clients(PORT)
+                spawn_clients(PORT);
+                0
             },
-            Err(_) => failed.store(true, SeqCst),
+            Err(_) => 1,
         }
-    };
-    if failed.load(SeqCst) { 1 } else { 0 }
+    }
 }
 
 //> outcome: value 0
@@ -5771,26 +5767,20 @@ fn line_count(dir: &Dir, path: &[u8]) -> Result<Int, ErrorKind> with Fs, Alloc p
 }
 
 fn main() -> Int with Alloc, Loopback, Panic {
-    let out = 0;
-    with MemFs(slots()) {
-        match root() {
-            Ok(d) => {
-                match save(&d) {
-                    Ok(_) => event("written"),
-                    Err(_) => event("write failed"),
-                };
-                if let Ok(ns) = d.names() { out = ns.len.wrap::<Int>() * 100 };
-                if let Ok(n) = line_count(&d, b"notes.txt") { out += n };
-                match line_count(&d, b"gone.txt") {
-                    Ok(_) => (),
-                    Err(NotFound) => event("gone.txt: NotFound"),
-                    Err(_) => event("other error"),
-                }
-            },
-            Err(_) => event("no root"),
-        }
+    with MemFs(slots());
+    let d = root().expect("a root");
+    match save(&d) {
+        Ok(_) => event("written"),
+        Err(_) => event("write failed"),
     };
-    out
+    let names = d.names().expect("the names");
+    let lines = line_count(&d, b"notes.txt").expect("the lines");
+    match line_count(&d, b"gone.txt") {
+        Ok(_) => (),
+        Err(NotFound) => event("gone.txt: NotFound"),
+        Err(_) => event("other error"),
+    };
+    names.len().wrap::<Int>() * 100 + lines
 }
 ```
 
@@ -5799,7 +5789,7 @@ outcome: value 103
 trace: written, gone.txt: NotFound
 ```
 
-The tree holds one name, and `notes.txt` has three lines (`b.lines()` cuts the bytes at each `\n`, and a last line needs none); the missing file is `Err(NotFound)`, Linux's `ENOENT`. `line_count` is written `with Fs` and reaches only `dir`: nothing in it could name another directory. Paths are byte strings, `b"notes.txt"`. `?` on a `Result` in a function that returns one returns its `Err`. `d` closes itself where `match root()` ends, and each `Fs` op may abort (a handler may cancel it) without anything to guard: a `Dir` is dropped on that path too. `f` in `save` is the one handle whose close matters, so `save` closes it last and answers what the close said. A `Writer` is abandoned automatically on every path that aborts or leaves by a `?` while it is open (`#[on_abort = abandon]`, lesson 8's canonical consumer): closed, its answer dropped, since an error is already on its way out.
+The tree holds one name, and `notes.txt` has three lines (`b.lines()` cuts the bytes at each `\n`, and a last line needs none); the missing file is `Err(NotFound)`, Linux's `ENOENT`. `line_count` is written `with Fs` and reaches only `dir`: nothing in it could name another directory. Paths are byte strings, `b"notes.txt"`. `?` on a `Result` in a function that returns one returns its `Err`. `d` closes itself where `main` ends, under `MemFs` still, and each `Fs` op may abort (a handler may cancel it) without anything to guard: a `Dir` is dropped on that path too. `f` in `save` is the one handle whose close matters, so `save` closes it last and answers what the close said. A `Writer` is abandoned automatically on every path that aborts or leaves by a `?` while it is open (`#[on_abort = abandon]`, lesson 8's canonical consumer): closed, its answer dropped, since an error is already on its way out.
 
 Try it: delete `save`'s last line, `f.close()`, and end it `Ok(())`. Nothing closes `f` on the normal path, and its close could have failed: ``error[R-Linear]: linear value `f: std::fs::Writer` is not consumed before its scope ends`` (at `main.weir:8:5`).
 

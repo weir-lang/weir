@@ -9553,18 +9553,27 @@ fn pinning_clause_against_an_any_bound_names_any() {
     );
 }
 
+/// Two columns of one struct are apart, one read while the other is written; one column twice is
+/// R-Loan, naming what the header writes and no name the desugaring made.
 #[test]
 fn lockstep_loan_names_the_written_binding() {
-    let src = "use std::buf::{Buf};
-struct Pair { keys: Buf<u64>, vals: Buf<u64> }
-fn main() with Alloc, Panic {
-    let r = Pair { keys: Buf::new(), vals: Buf::new() };
-    for key in &r.keys, value in &mut r.vals { *value += *key }
-}";
-    let (code, _, err) = run("columns.weir", src, &["check", "--format", "short"]);
+    let src = |written: &str| {
+        format!(
+            "use std::buf::{{Buf}};
+struct Pair {{ keys: Buf<u64>, vals: Buf<u64> }}
+fn main() with Alloc, Panic {{
+    let r = Pair {{ keys: Buf::new(), vals: Buf::new() }};
+    for key in &r.keys, value in &mut r.{written} {{ *value += *key }}
+}}"
+        )
+    };
+    let check = |src: &str| run("columns.weir", src, &["check", "--format", "short"]);
+    let (code, _, err) = check(&src("vals"));
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = check(&src("keys"));
     assert_eq!(code, 1, "{err}");
     assert!(
-        err.contains("the temporary holding `key` holds the shared loan `&r.keys`")
+        err.contains("the temporary holding `&r.keys` holds the shared loan `&r.keys`")
             && !err.contains("__item"),
         "{err}"
     );

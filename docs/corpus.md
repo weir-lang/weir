@@ -12747,6 +12747,10 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 
 **R-root-throw-generic** ❌ W-Root
 
+**A-shape-fields-apart** ✅ R-ShapeStable clause 11: a borrow of a payload of one field stands while another field of the same storage is written, whole, through a box's own local, or by a callee through its `&mut`: a parameter, a local, a field two levels down
+
+**R-shape-fields-meet** ❌ R-Loan: A-shape-fields-apart's neighbour: the write is of the field borrowed from, whole or through a callee, or of what encloses both
+
 **A-shared-lock-before-resume** ✅ R-Envelope, R-SharedState
 
 **A-shared-mutex-cross** ✅ R-SharedState

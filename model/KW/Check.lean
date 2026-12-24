@@ -5010,27 +5010,51 @@ def writerKeep (c : Ctx) (f : Flow) (ws : List Nat) : List Nat :=
       let held := loansOf h
       h != w && !selfish h && !held.isEmpty && held.all own.contains && held.any excl
 
+/-- Whether all holder `h` borrows of storage `t` lies apart from the places `at_` (`base` nodes, a
+path), by the loans it was taken through (`borrowed_spots`, `shape_spots`, R-ShapeStable clause 11):
+a write there moves no shape `h` borrows into. Not where one of them lends `t` only behind an
+`&mut`, where `h` reaches a node that depends on itself (R-Escape clause 4), nor in storage of no
+type of its own (handler state). -/
+def shapeApart (c : Ctx) (f : Flow) (at_ : List (List Nat × List String)) (h t : Nat) : Bool :=
+  let reached := f.reach (f.orig h)
+  let loans := reached.filterMap fun l => (c.loans.lookup l).map (l, ·)
+  let held := loans.filter fun (l, x) => !(x.excl && loans.any (·.2.via.contains l))
+  let on := held.filter (·.2.base.contains t)
+  let there := at_.filter (·.1.contains t)
+  (c.stoodTy t).isSome && !(h :: reached).any (fun n => (f.orig n).contains n)
+    && !held.any (·.2.behind.contains t) && !on.isEmpty && !there.isEmpty
+    && on.all fun (_, x) => there.all fun (_, path) => !pathsMeet x.path path
+
 /-- `retireVariants` for a write through the `&mut` locals `keep` (`retire_variants_but`,
 R-ShapeStable clause 9): the write lands inside what they point to, so they keep their variant
-nodes; a caller passing writers adds the holders `writerKeep` names. -/
-def retireVariantsBut (targets keep : List Nat) : M Unit := do
+nodes; a caller passing writers adds the holders `writerKeep` names. `at_`, where it lands if known:
+a holder borrowing apart from there keeps them too (`shapeApart`). -/
+def retireVariantsBut (targets keep : List Nat) (at_ : List (List Nat × List String) := []) :
+    M Unit := do
   noteShapeWrite targets
   for t in targets do
-    if let some v := (← getCtx).variants.lookup t then
+    let c ← getCtx
+    if let some v := c.variants.lookup t then
+      let f ← getFlow
+      let apart := if at_.isEmpty then [] else
+        (List.range c.locals.size).filter fun h => (f.orig h).contains v && shapeApart c f at_ h t
       let g ← replacedNode v
-      modifyFlow (renameOriginBut v g keep)
+      modifyFlow (renameOriginBut v g (keep ++ apart))
 
 /-- `retireVariantsBut` for an assignment of a place of type `written` (`retire_variants_by`,
 R-ShapeStable clauses 4 and 11): it changes the shapes inside that place and no other, so a holder
 whose type can borrow into none of them keeps its variant nodes. -/
-def retireVariantsBy (targets keep : List Nat) (written : CTy) : M Unit := do
+def retireVariantsBy (targets keep : List Nat) (written : CTy) (q : Place) : M Unit := do
   let p ← prog
-  let ls := (← getCtx).locals
+  let c ← getCtx
+  let f ← getFlow
+  let ls := c.locals
   let held := (List.range ls.size).filter fun h =>
     let l := ls.getD h default
     (l.kind == .var || l.kind == .pending || l.kind == .selfField)
       && !mayBorrowIntoShape p l.ty written
   retireVariantsBut targets (keep ++ held)
+    ((loanPlace p c f q).toList.map fun lp => (lp.base, lp.path))
 
 /-- The `&mut` local a store into `*r` goes through, when what it points to holds no borrow
 (`place_writer`, R-ShapeStable clause 9), with the holders `writerKeep` names beside it: what
@@ -6017,7 +6041,7 @@ parameter (`keeps`); a capability's instance writes what it was given an `&mut` 
 shapes there; and no writer may be handed beside a borrow of what it writes, but where two
 handed borrows lend places whose paths are apart. -/
 def handingCheck (args : List Expr) (tys : List CTy) (oss : List (List Nat)) (held : List Nat)
-    (keeps : List Bool) (line : Nat) : M Unit := do
+    (foots : List Footprint) (keeps : List Bool) (line : Nat) : M Unit := do
   let p ← prog
   let mut given : List (List Nat × List Nat) := []
   for (t, o) in tys.zip oss do
@@ -6053,7 +6077,16 @@ def handingCheck (args : List Expr) (tys : List CTy) (oss : List (List Nat)) (he
   for ((t, (w, _)), i) in (tys.zip given).zipIdx do
     let kept := (match t with | .refMut _ => true | _ => false) && keeps.getD i false
     if writesVariant p t && !kept then
-      retireVariantsBut w (← ownWriter (args.getD i (.unit 0)))
+      -- An `&mut` operand writes below the place it lends, at its footprint's paths.
+      let a := args.getD i (.unit 0)
+      let lent ← match t with
+        | .refMut _ => operandTarget a t (oss.getD i [])
+        | _ => pure none
+      let paths := match foots[i]? with
+        | some (.paths ps) => ps
+        | _ => [[]]
+      retireVariantsBut w (← ownWriter a)
+        (lent.toList.flatMap fun lp => paths.map fun q => (lp.base, lp.path ++ q))
   let all := given ++ heldGiven
   if !all.any (!·.1.isEmpty) then return
   let c ← getCtx
@@ -6109,7 +6142,7 @@ def mutOperands (args : List Expr) (tys : List CTy) (pts : Option (List CTy)) (e
     | some e@(.ref _) => e
     | _ => t
   activateOperands args atys foots oss line
-  handingCheck args tys oss held keeps line
+  handingCheck args tys oss held foots keeps line
   let mut holders := []
   let mut lents := []
   for ((a, t), (o, i)) in (args.zip tys).zip oss.zipIdx do
@@ -9713,7 +9746,7 @@ def chkKind : Nat → Expr → M Info
         if !i.origins.isEmpty then err "R-Store" l
         -- A store into the handler's state must be its own (R-Escape).
         if ownsCont p i.ty && c.clause.isSome then ownCheck i.owner rhs.line
-        if holdsVariant p pt then retireVariantsBy (← placeStorage q) [] pt
+        if holdsVariant p pt then retireVariantsBy (← placeStorage q) [] pt q
       | .deref r =>
         noteWrite q .all
         let (pt, _) ← placeTy q l
@@ -9722,7 +9755,7 @@ def chkKind : Nat → Expr → M Info
         asgRelease p true pt q none l
         if !i.origins.isEmpty then storePlace q r pt i.origins l
         -- A store through `w` lands inside `*w` (R-ShapeStable clause 9).
-        if holdsVariant p pt then retireVariantsBy (← placeStorage q) (← placeWriter r) pt
+        if holdsVariant p pt then retireVariantsBy (← placeStorage q) (← placeWriter r) pt q
         let (bt, _) ← placeTy r l
         -- `*r = v` writes through `&mut` only, and not through an `&T` before it nor past a
         -- crossing (`shared_write`, `check_assign`, W-Type clause 15, K1). The check writes a
@@ -9762,7 +9795,7 @@ def chkKind : Nat → Expr → M Info
           modifyFlow fun f => (f.recordStores id held l true).setOrig id held
         | none => if !i.origins.isEmpty then storePlace q r pt i.origins l
         -- A write that may change a variant (R-ShapeStable), inside `*w` through `w`.
-        if holdsVariant p pt then retireVariantsBy (← placeStorage q) (← placeWriter q) pt
+        if holdsVariant p pt then retireVariantsBy (← placeStorage q) (← placeWriter q) pt q
         -- A store into the handler's state must be its own; one into a local's field adds to
         -- what the local holds (R-Escape).
         if ownsCont p i.ty then

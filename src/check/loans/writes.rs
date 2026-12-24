@@ -368,7 +368,7 @@ impl Checker<'_> {
     /// (handler state no loan lends). `None` where it is storage no loan lends: region storage
     /// past a handle, which every copy of the handle reaches (R-Loan clauses 4 and 17), or what
     /// a raw pointer points to. A write there ends no loan.
-    fn operand_target(
+    pub(in crate::check) fn operand_target(
         &self,
         ctx: &Ctx,
         flow: &Flow,

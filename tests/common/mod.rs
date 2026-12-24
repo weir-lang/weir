@@ -309,37 +309,93 @@ pub fn jobs() -> usize {
     }
 }
 
-/// The items every `par_map` of the process may run at once: `jobs()`. libtest runs a binary's
-/// tests on as many threads, so pools of their own ran `jobs()` squared (64 compiles and runs
-/// on a landing's 8 cpus, where a 22 s `weir test --native` passed `TOOL_LIMIT`).
+/// The most items a `par_map` may come to run at once. `just land` hands a running suite the cpus
+/// others free (scripts/land_dispatch.sh) and sets `WEIR_TEST_WIDEST`, the cpus of its own mask:
+/// the suite then runs an item on each cpu it has been given so far. Else `jobs()`, for good.
+static WIDEST: LazyLock<Option<usize>> =
+    LazyLock::new(|| env_num("WEIR_TEST_WIDEST").map(|n| n as usize));
+
+/// The items every `par_map` of the process runs, at most `width` at once. libtest runs a
+/// binary's tests on as many threads, so pools of their own ran `jobs()` squared (64 compiles and
+/// runs on a landing's 8 cpus, where a 22 s `weir test --native` passed `TOOL_LIMIT`).
 struct Slots {
-    free: Mutex<usize>,
-    freed: Condvar,
+    held: usize,
+    width: usize,
+    /// When `width` was last read.
+    read: Instant,
+    /// The longest an item has taken, for the next landing's plan (`WEIR_TEST_LONGEST`).
+    longest: Duration,
 }
 
-static SLOTS: LazyLock<Slots> = LazyLock::new(|| Slots {
-    free: Mutex::new(jobs()),
-    freed: Condvar::new(),
+/// How long a width stands before it is read again.
+const WIDTH_STANDS: Duration = Duration::from_millis(100);
+
+impl Slots {
+    fn width() -> usize {
+        match *WIDEST {
+            Some(n) => std::thread::available_parallelism().map_or(1, |now| now.get().min(n)),
+            None => jobs(),
+        }
+    }
+
+    fn lock() -> std::sync::MutexGuard<'static, Slots> {
+        SLOTS.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+static SLOTS: LazyLock<Mutex<Slots>> = LazyLock::new(|| {
+    Mutex::new(Slots {
+        held: 0,
+        width: Slots::width(),
+        read: Instant::now(),
+        longest: Duration::ZERO,
+    })
 });
+/// A slot was given back, or a `par_map` has no item left.
+static FREED: Condvar = Condvar::new();
 
 /// One of `SLOTS`, held while an item runs and given back when it ends or panics.
-struct Slot;
+struct Slot(Instant);
 
 impl Slot {
-    fn take() -> Slot {
-        let mut free = SLOTS.free.lock().unwrap_or_else(|p| p.into_inner());
-        while *free == 0 {
-            free = SLOTS.freed.wait(free).unwrap_or_else(|p| p.into_inner());
+    /// A slot, or `None` once `over`: no item is left to run in it.
+    fn take(over: impl Fn() -> bool) -> Option<Slot> {
+        let mut slots = Slots::lock();
+        loop {
+            if over() {
+                // The slot this thread was woken for is another's.
+                FREED.notify_one();
+                return None;
+            }
+            if WIDEST.is_some() && slots.read.elapsed() >= WIDTH_STANDS {
+                (slots.width, slots.read) = (Slots::width(), Instant::now());
+            }
+            if slots.held < slots.width {
+                slots.held += 1;
+                return Some(Slot(Instant::now()));
+            }
+            slots = FREED
+                .wait_timeout(slots, WIDTH_STANDS)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
         }
-        *free -= 1;
-        Slot
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        *SLOTS.free.lock().unwrap_or_else(|p| p.into_inner()) += 1;
-        SLOTS.freed.notify_one();
+        let took = self.0.elapsed();
+        let mut slots = Slots::lock();
+        slots.held -= 1;
+        if took > slots.longest {
+            slots.longest = took;
+            if let Some(path) = std::env::var_os("WEIR_TEST_LONGEST") {
+                // A plan without it is a slower landing, no failure.
+                let _ = std::fs::write(path, format!("{:.1}\n", took.as_secs_f64()));
+            }
+        }
+        drop(slots);
+        FREED.notify_one();
     }
 }
 
@@ -349,12 +405,14 @@ thread_local! {
     static WORKER: Cell<bool> = const { Cell::new(false) };
 }
 
-/// `f` over `items` on `jobs()` workers, each on a `STACK` stack; results in `items`' order.
+/// `f` over `items` on as many workers as `SLOTS` has, each on a `STACK` stack; results in
+/// `items`' order.
 /// A panic in `f` propagates once the workers have stopped.
 pub fn par_map<I: Sync, R: Send>(items: &[I], f: impl Fn(&I) -> R + Sync) -> Vec<R> {
     let next = AtomicUsize::new(0);
-    let workers = jobs().min(items.len().max(1));
     let nested = WORKER.get();
+    let most = WIDEST.filter(|_| !nested).unwrap_or_else(jobs);
+    let workers = most.min(items.len().max(1));
     let mut out: Vec<Option<R>> = std::iter::repeat_with(|| None).take(items.len()).collect();
     let done: Vec<Vec<(usize, R)>> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..workers)
@@ -364,10 +422,11 @@ pub fn par_map<I: Sync, R: Send>(items: &[I], f: impl Fn(&I) -> R + Sync) -> Vec
                     .spawn_scoped(s, || {
                         WORKER.set(true);
                         let mut mine = Vec::new();
+                        let over = || next.load(Ordering::Relaxed) >= items.len();
                         loop {
+                            let _slot = if nested { None } else { Slot::take(over) };
                             let i = next.fetch_add(1, Ordering::Relaxed);
                             let Some(item) = items.get(i) else { break mine };
-                            let _slot = (!nested).then(Slot::take);
                             mine.push((i, f(item)));
                         }
                     })

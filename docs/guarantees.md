@@ -34,7 +34,7 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | 8.14 | `ambient` | 163 | 35 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.16 | `data-race` | 245 | 0 | no | none |
 | 8.17 | `generation` | 5 | 4 | yes | none |
-| 8.18 | `shape` | 85 | 48 | yes | `w4_sound` |
+| 8.18 | `shape` | 86 | 49 | yes | `w4_sound` |
 | 8.19 | `fact` | 184 | 0 | no | none |
 | 8.20 | `raw` | 101 | 0 | no | none |
 | 8.21 | `lock-thread` | 4 | 0 | no | none |
@@ -43,7 +43,7 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | 8.24 | `noalias` | 67 | 9 | yes | `w4_sound` |
 | 8.25 | `region-identity` | 70 | 9 | no | none |
 
-Corpus: 7265 cases, 4542 of them reject cases; 3095 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1590 cases, 1044 of them reject cases, 778 with an `UNCHECKED violation` line; 345 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
+Corpus: 7267 cases, 4543 of them reject cases; 3096 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1591 cases, 1045 of them reject cases, 779 with an `UNCHECKED violation` line; 345 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
 
 <!-- guarantees.py: end generated block -->
 

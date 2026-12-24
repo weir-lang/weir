@@ -15,7 +15,7 @@ for r in $(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/self/status | tr 
 declare -A rank=() core=()
 mapfile -t cpus < <(for c in "${cpus[@]}"; do t=/sys/devices/system/cpu/cpu$c/topology; echo "$(cat "$t/physical_package_id" 2>/dev/null || echo 0) $(cat "$t/core_id" 2>/dev/null || echo "$c") $c"; done | sort -k1,1n -k2,2n -k3,3n)
 for i in "${!cpus[@]}"; do read -r p k c <<<"${cpus[$i]}"; cpus[$i]=$c rank[$c]=$i core[$c]=$p:$k; done
-percore=$(( ${#cpus[@]} / $(printf '%s\n' "${core[@]}" | sort -u | wc -l) ))
+widest=${#cpus[@]} percore=$(( ${#cpus[@]} / $(printf '%s\n' "${core[@]}" | sort -u | wc -l) ))
 all=$(IFS=,; echo "${cpus[*]}") free=("${cpus[@]}")
 # `give <list>`: those cpus, free again.
 give() { local c; for c in ${1//,/ }; do free+=("$c"); done; free=($(for c in "${free[@]}"; do echo "${rank[$c]} $c"; done | sort -n | cut -d' ' -f2)); }
@@ -24,12 +24,16 @@ claim() { local c; declare -A t=(); for c in ${1//,/ }; do t[$c]=1; done; free=(
 # The cpus of a step that holds none: those no step holds, else every one.
 loose() { if [ ${#free[@]} -gt 0 ]; then (IFS=,; echo "${free[*]}"); else echo "$all"; fi; }
 
-# What each job that holds cpus spent at the last landing, in CPU-seconds (`costs_read <file>`).
-declare -A cost=()
-costs_read() { [ ! -s "$1" ] || while read -r k v; do cost[$k]=$v; done <"$1"; }
+# What each job that holds cpus spent at the last landing, in CPU-seconds, and its longest case, in
+# seconds, where its cases go through what looks at its cpus (`costs_read <file>`).
+declare -A cost=() long=()
+costs_read() { local k v l; [ ! -s "$1" ] || while read -r k v l; do cost[$k]=$v; [ -z "$l" ] || long[$k]=$l; done <"$1"; }
 # What each job that held cpus spent here replaces it (`costs_write <file>`).
-costs_write() { { for k in "${!spent[@]}"; do cost[$k]=${spent[$k]}; done; for k in "${!cost[@]}"; do echo "$k ${cost[$k]}"; done; } >"$1.new" && mv "$1.new" "$1"; }
+costs_write() { { for k in "${!spent[@]}"; do cost[$k]=${spent[$k]}; done; for k in "${!cost[@]}"; do echo "$k ${cost[$k]} ${long[$k]:-}"; done; } >"$1.new" && mv "$1.new" "$1"; }
 
+# `widening <id>`: what lets a job run a case on each cpu it is given, however late, up to the
+# mask's (tests/common/ `par_map`, scripts/matrices.py), and leave how long its longest one took.
+widening() { echo "WEIR_TEST_WIDEST=$widest WEIR_TEST_LONGEST=$logs/cpu/$1.longest"; }
 # `launch <id> <cpus> <dir> <log> <command…>`: the job in <dir> on those cpus, in its own process
 # group (each job is one, so a signal reaches all of it), its output in <log>; a job holding cpus
 # leaves what its process tree spent, its children's line of `times`.
@@ -37,16 +41,16 @@ declare -A running=() pid_of=() id_of=() held=() rc=() began=() spent=() workers
 launch() {
     local id=$1 cpus=$2 dir=$3 log=$4
     shift 4
-    [ -z "${held[$id]:-}" ] || set -- bash -c '"${@:2}"; c=$?; times >"$1"; exit $c' times "$logs/cpu/$id" "$@"
+    [ -z "${held[$id]:-}" ] || set -- env $(widening "$id") bash -c '"${@:2}"; c=$?; times >"$1"; exit $c' times "$logs/cpu/$id" "$@"
     (cd "$dir" && exec taskset -c "$cpus" setsid "$@") >"$log" 2>&1 &
     pid_of[$id]=$! id_of[$!]=$id running[$!]=1 began[$id]=$SECONDS
 }
 # `start_bin <id> <cpus>`: test binary `t:<name>` as cargo would have run it (its directory,
-# environment and arguments, recorded by the runner below), with `workers[<id>]` workers.
+# environment and arguments, recorded by the runner below), its tests on `workers[<id>]` threads.
 start_bin() {
     local d=${capdir[$1]} envs argv
     mapfile -d '' -t envs <"$d/env"; mapfile -d '' -t argv <"$d/argv"
-    launch "$1" "$2" "$(<"$d/cwd")" "$cap/${1#t:}.log" env -i "${envs[@]}" WEIR_TEST_JOBS="${workers[$1]}" RUST_TEST_THREADS="${workers[$1]}" "${argv[@]}"
+    launch "$1" "$2" "$(<"$d/cwd")" "$cap/${1#t:}.log" env -i "${envs[@]}" $(widening "$1") WEIR_TEST_JOBS="${workers[$1]}" RUST_TEST_THREADS="${workers[$1]}" "${argv[@]}"
 }
 # `runner <file>`: the test step's cargo runner (decision 10611). It records how cargo runs a test
 # binary (its directory, environment and arguments) under $WEIR_LAND_CAPTURE, and runs nothing.
@@ -96,12 +100,16 @@ reap() {
     rc[$ended]=$c; unset "running[$p]" "planned[$ended]"
     [ -n "${held[$ended]:-}" ] || return 0
     give "${held[$ended]}"
+    unset "long[$ended]"
+    [ ! -s "$logs/cpu/$ended.longest" ] || long[$ended]=$(<"$logs/cpu/$ended.longest")
     { read -r _; read -r u s; } 2>/dev/null <"$logs/cpu/$ended" &&
         spent[$ended]=$(awk -v u="$u" -v s="$s" 'function t(x) { split(x, a, "m"); return a[1] * 60 + a[2] } BEGIN { printf "%d", t(u) + t(s) + 1 }')
 }
+# `facts <id>`: a job's CPU-seconds, longest case, and whether it takes cpus once it runs, as every
+# one does but `model-matrices-diff`, whose workers are counted at its start.
+facts() { echo "${cost[$1]:--} ${long[$1]:--} $([ "$1" = mmd ] && echo fixed || echo grow)"; }
 # `hand_out`: what `plan` decides for the queued jobs and the running ones it started, `pending`
-# CPU-seconds still to be queued; a test binary takes freed cpus up to its workers, its processes
-# re-pinned. A job starts through the caller's `start <id> <cpus>`. A plan that fails stops this
+# CPU-seconds still to be queued; a job takes freed cpus, its processes re-pinned. A job starts through the caller's `start <id> <cpus>`. A plan that fails stops this
 # shell with SIGTERM (the landing's interruption), not a landing waiting on nothing.
 hand_out() {
     local id k c w p n out
@@ -110,10 +118,10 @@ hand_out() {
         echo "mask ${#cpus[@]} $percore"
         printf 'free'; for c in "${free[@]}"; do [ "${core[$c]}" = "${k:-}" ] && printf ',%s' "$c" || printf ' %s' "$c"; k=${core[$c]}; done; echo
         echo "pending ${pending:-0}"
-        for id in "${queue[@]}"; do echo "queue $id ${cost[$id]:--} $([ "${id#t:}" != "$id" ] && echo grow || echo fixed)"; done
+        for id in "${queue[@]}"; do echo "queue $id $(facts "$id")"; done
         for id in "${!planned[@]}"; do
             n=$(( $(tr -cd , <<<"${held[$id]}" | wc -c) + 1 ))
-            echo "run $id ${cost[$id]:--} $([ "${id#t:}" != "$id" ] && echo grow || echo fixed) $n ${workers[$id]} $(( used[$id] + (SECONDS - since[$id]) * n ))"
+            echo "run $id $(facts "$id") $n ${workers[$id]} $(( used[$id] + (SECONDS - since[$id]) * n ))"
         done
     } | python3 "$sched" plan) || { echo "land: $sched plan failed" >&2; kill -TERM $$; return 1; }
     [ -n "$out" ] || return 0

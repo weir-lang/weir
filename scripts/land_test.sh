@@ -57,6 +57,28 @@ copies 1
 floats 1
 rt_dev 1
 EOF
+# r15753's landing 11 on 32 cpus: native took a quarter of what it had on record, and `examples` ran
+# on alone for 850 s on the 4 cpus its share gave it (decision 16347).
+python3 "$here/scripts/land_sched.py" replay <<'EOF' || { echo "land_test: a cost recorded four times too high idles the cpus" >&2; exit 1; }
+native 41406 100 9370
+examples 3825 58
+std 2725 61
+mats 2494 5
+metamorphic 1936 24
+roundtrip 654
+lib 506
+selfhost 411
+explain 308
+cli 307
+fixes 295
+surface 267
+corpus 176
+trace 147
+lsp 144
+rust_oracle 119
+fmt 101
+generate 90
+EOF
 # On disk, under the checkout's target/: `land` refuses a `TMPDIR` on tmpfs (rule 21).
 mkdir -p "$here/target"
 work=$(mktemp -d "$here/target/land-test.XXXXXX")
@@ -102,7 +124,7 @@ if [ "${0##*/}" = a ]; then
     if grep -rqs MOVEME tests; then b=$(git -C "$LAND_TEST_REPO" rev-parse moving); git -C "$LAND_TEST_REPO" update-ref refs/heads/moving "$(git -C "$LAND_TEST_REPO" commit-tree "$b^{tree}" -p "$b" -m later)"; fi
     ! grep -rqs BADCASE tests && ! grep -rqs BINFAIL tests || exit 101
 else
-    if grep -rqs BINDELAY tests; then sleep 2; touch "$LAND_TEST_B_DONE"; fi
+    if grep -rqs BINDELAY tests; then sleep 2; echo "$(nproc) of $WEIR_TEST_WIDEST" >"$LAND_TEST_B_DONE"; fi
 fi
 EOF
 cp "$work/bins/a" "$work/bins/b"
@@ -272,6 +294,7 @@ grep '^land: ' "$work/out" | tail -n1 | grep -qF "moved to $(git rev-parse --sho
 # runs to its end, and the last line names the log of the one that failed.
 expect_refused concurrent 1 'FAILED: cargo test --profile gate --no-fail-fast (exit 101; log'
 [ -e "$LAND_TEST_B_DONE" ] || fail "concurrent: b did not run to its end once a had failed"
+[ "$(<"$LAND_TEST_B_DONE")" = "$(nproc) of $(nproc)" ] || fail "concurrent: b, running alone, held $(<"$LAND_TEST_B_DONE") cpus"
 grep '^land: ' "$work/out" | tail -n1 | grep -q 'failed: [^ ]*/a\.log' || fail "concurrent: the last line does not name a's log"
 # Killed while the playground check and a test binary run: both stop, and nothing reaches the
 # checkout.

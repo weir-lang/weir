@@ -6,7 +6,7 @@
 use builtin::{Op, Slot, Tasks};
 use table::{rows};
 use native::types::{TyId, Ty, INT, BOOL, UNIT, NEVER};
-use native::index::{Index, Call, Callee, Handler};
+use native::index::{Index, Call, Callee, Expr, Handler};
 use native::lower::{Cx};
 use native::insts::{Cap, HandlerAt};
 use native::with::{frame};
@@ -14,8 +14,8 @@ use native::tracked::{backing_of};
 use native::device::{submit};
 use native::expr::{Out, To, deliver, place, through};
 use native::value::{arg, arg_id, given, room_for, unit};
-use native::mir::{Code, Val, Rep, Rt, Cast, Test, Case, Inst as Do, SLOT, ASK, SIZE, GROUP};
-use native::mir::{ANSWER, COMPLETES, BRANCH, RESUME, cast, load, past, select, test};
+use native::mir::{Code, Val, Rep, Rt, Bin, Cast, Test, Case, Inst as Do, SLOT, ASK, SIZE, GROUP};
+use native::mir::{ANSWER, COMPLETES, SHIELDED, BRANCH, RESUME, bin, cast, load, past, select, test};
 use refuse::{Refuse};
 
 // What `weir_rt_slot_next` answers where a continuation is in hand, and where none is ready while
@@ -35,6 +35,32 @@ const TRUTH: u64 = 3;
 // submits without telling the runtime of one.
 pub fn grouped(idx: &Index) -> Bool {
     idx.calls.iter().any(|c| c.callee is Callee::Op(Op::Tasks(Tasks::TaskIn)))
+}
+
+// Where a clause that takes continuation `k` keeps whether a `shield` covers the code that asked:
+// read as it starts, since once it parks `k` another thread may end it. `None` where the program
+// writes no `shield`.
+pub fn cover(idx: &Index, k: Val) -> Option<Val> with Code {
+    if !idx.exprs.iter().any(|e| e is Expr::Shield(_)) { return None };
+    let at = Val::Slot(slot(1, 1));
+    let ask = load(Rep::Ptr, past(k, ASK), 8);
+    put(Do::Store(Rep::I8, load(Rep::I8, past(ask, SHIELDED), 1), at, 1));
+    Some(at)
+}
+
+// Whether what the clause here answers is outside every `shield`, so that a cancel reaches it.
+pub fn reached(cx: &Cx) -> Option<Val> with Code {
+    cx.here.covered.map(|at| test(Test::Eq, Rep::I8, load(Rep::I8, at, 1), Val::Bits(0)))
+}
+
+// Before the clause here parks, readies or submits its own continuation `k`, operand `i` of `c`:
+// its task's group word says whether a `shield` covers it, which a cancel of the group then passes
+// over. A new task waits nowhere yet.
+pub fn note_shield(cx: &Cx, idx: &Index, c: Call, i: usize, k: Val) with Panic, Code {
+    let Some(at) = cx.here.covered else { return };
+    if !grouped(idx) || !(idx.expr(arg_id(idx, c, i)) is Expr::Var(_)) { return };
+    let args = [k, Val::Null, Val::Bits(GROUP), load(Rep::I8, at, 1)];
+    runtime(Rt::SlotShield, &args, None)
 }
 
 // Whether a handler's code asks for the group of the task it runs in, which its frame then says.
@@ -279,6 +305,7 @@ pub fn on_table(cx: &mut Cx, idx: &Index, s: Slot, c: Call, to: To) -> Option<Ou
         Park => {
             let w = arg(cx, idx, c, 1, None)?.val;
             let k = arg(cx, idx, c, 2, None)?.val;
+            note_shield(cx, idx, c, 2, k);
             // A clause's park readies a task of a cancelled group at once; what a `finally` took
             // from the table it parks as it is.
             if cx.here.clause.is_some() && grouped(idx) {
@@ -291,6 +318,7 @@ pub fn on_table(cx: &mut Cx, idx: &Index, s: Slot, c: Call, to: To) -> Option<Ou
         },
         PushReady => {
             let k = arg(cx, idx, c, 1, None)?.val;
+            note_shield(cx, idx, c, 1, k);
             tell(cx, idx, Rt::SlotPushReady, &[t, k], to)
         },
         Next => next(cx, idx, t, to),
@@ -356,7 +384,13 @@ pub fn on_table(cx: &mut Cx, idx: &Index, s: Slot, c: Call, to: To) -> Option<Ou
             match running(cx, idx, h, word) {
                 Some(at) => {
                     let args = [t, load(Rep::Ptr, at, 8), Val::Bits(GROUP)];
-                    whether(cx, idx, Rt::SlotGroupCancelled, &args, to)
+                    match reached(cx) {
+                        Some(open) => {
+                            let gone = whether(cx, idx, Rt::SlotGroupCancelled, &args, To::Value);
+                            deliver(cx, idx, BOOL, bin(Bin::And, Rep::I1, gone.val, open), to)
+                        },
+                        None => whether(cx, idx, Rt::SlotGroupCancelled, &args, to),
+                    }
                 },
                 // No task has a group: none's is cancelled.
                 None => deliver(cx, idx, BOOL, Val::Bits(0), to),

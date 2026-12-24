@@ -53,11 +53,10 @@ fn sleeping() -> Int with Alloc, Reactor, Sys, Threads {
 
 // A receiver waits in `recv` on a channel no one closes; the body sends one value and cancels:
 // the value is taken by the receiver or left in the channel, never lost. 5.
-fn in_recv() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+fn in_recv() -> Int with Alloc, Lock, Panic, Reactor, Sys, Threads {
     let ch: Channel<Int> = Channel::new(4);
     let got = atomic(0);
-    let left = 0;
-    with Pool(slots(), 2, atomic(false)) {
+    let left = with Pool(slots(), 2, atomic(false)) {
         with Scope(open()) {
             fork(|| {
                 while let Some(v) = ch.recv() {
@@ -67,7 +66,7 @@ fn in_recv() -> Int with Alloc, Lock, Reactor, Sys, Threads {
             let _ = ch.send(5);
             cancel_scope()
         };
-        left = ch.try_recv().unwrap_or(0)
+        ch.try_recv().unwrap_or(0)
     };
     got.load(SeqCst) +% left
 }
@@ -170,9 +169,8 @@ fn nested(late: Bool) -> Int with Alloc, Reactor, Sys, Threads {
 
 // A contender that sets its `Join` at once races one that waits forever: `race` takes the first
 // and cancels the other. 1.
-fn raced() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+fn raced() -> Int with Alloc, Lock, Panic, Reactor, Sys, Threads {
     let js: [Join<Int>; 2] = [Join::new(), Join::new()];
-    let got = 0;
     with Pool(slots(), 2, atomic(false)) {
         let (slow, fast) = (&js[0], &js[1]);
         with Scope(open()) {
@@ -181,36 +179,32 @@ fn raced() -> Int with Alloc, Lock, Reactor, Sys, Threads {
                 slow.set(2)
             });
             fork(|| fast.set(1));
-            if let Some((_, v)) = race(&js[..]) { got = v }
+            race(&js[..]).expect("two contenders").1
         }
-    };
-    got
+    }
 }
 
 // A contender sets its `Join` well within a minute's deadline. Its value, taken by `race_within`
 // or, where the deadline passed first, left in the `Join`: 7.
-fn within_hit() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+fn within_hit() -> Int with Alloc, Lock, Panic, Reactor, Sys, Threads {
     let js: [Join<Int>; 1] = [Join::new()];
-    let got = 0;
     with Pool(slots(), 2, atomic(false)) {
         let j = &js[0];
-        with Scope(open()) {
+        let got = with Scope(open()) {
             fork(|| j.set(7));
-            got = match race_within(Duration::from_secs(60), &js[..]) {
-                Some((_, v)) => v,
-                None => 100,
-            }
+            race_within(Duration::from_secs(60), &js[..])
         };
-        if got == 100 { got = j.join() }
-    };
-    got
+        match got {
+            Some((_, v)) => v,
+            None => j.join(),
+        }
+    }
 }
 
 // A contender parks forever under fresh keys: the 10 ms deadline passes, `race_within` answers
 // `None`, and the contender, readied by the cancel, is cancelled where it parks again. -1.
-fn within_missed() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+fn within_missed() -> Int with Alloc, Lock, Panic, Reactor, Sys, Threads {
     let js: [Join<Int>; 1] = [Join::new()];
-    let got = 0;
     with Pool(slots(), 2, atomic(false)) {
         let j = &js[0];
         with Scope(open()) {
@@ -218,13 +212,12 @@ fn within_missed() -> Int with Alloc, Lock, Reactor, Sys, Threads {
                 loop { park(waker()) };
                 j.set(1)
             });
-            got = match race_within(Duration::from_millis(10), &js[..]) {
+            match race_within(Duration::from_millis(10), &js[..]) {
                 Some((_, v)) => v,
                 None => -1,
             }
         }
-    };
-    got
+    }
 }
 
 // A task parks under fresh keys when the body stops the pool and cancels the scope, in either
@@ -283,7 +276,7 @@ fn two_notify_waiters() -> Int with Alloc, Lock, Reactor, Sys, Threads {
     got.load(SeqCst) *% 10 +% cleaned.load(SeqCst)
 }
 
-fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+fn main() -> Int with Alloc, Lock, Panic, Reactor, Sys, Threads {
     let a = parked_on_a_key() *% 1000 +% sleeping() *% 100 +% in_recv() *% 10;
     let b = semaphore() *% 10 +% finishes_as_cancelled();
     let c = from_a_sibling() *% 100 +% nested(false) *% 10 +% nested(true);

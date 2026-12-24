@@ -1440,10 +1440,10 @@ theorem mut_useEndsReborrows (q t os n) : PS p md (useEndsReborrows q t os n) fu
 mut_register mut_useEndsReborrows
 theorem mut_placeWriter (r) : PS p md (placeWriter r) fun _ => True := by unfold placeWriter; mut_tac
 mut_register mut_placeWriter
-theorem mut_retireVariantsBut (ts k) : PS p md (retireVariantsBut ts k) fun _ => True := by
+theorem mut_retireVariantsBut (ts k a) : PS p md (retireVariantsBut ts k a) fun _ => True := by
   unfold retireVariantsBut; mut_tac
 mut_register mut_retireVariantsBut
-theorem mut_retireVariantsBy (ts k w) : PS p md (retireVariantsBy ts k w) fun _ => True := by
+theorem mut_retireVariantsBy (ts k w q) : PS p md (retireVariantsBy ts k w q) fun _ => True := by
   unfold retireVariantsBy; mut_tac
 mut_register mut_retireVariantsBy
 theorem mut_takeFooting : PS p md takeFooting fun _ => True := by unfold takeFooting; mut_tac
@@ -1546,7 +1546,8 @@ theorem mut_destroyEnds (q t) {os : Check.M (List Nat)} (hos : PS p md os fun _ 
 mut_register mut_destroyEnds
 theorem mut_ownWriter (a) : PS p md (ownWriter a) fun _ => True := by unfold ownWriter; mut_tac
 mut_register mut_ownWriter
-theorem mut_handingCheck (as ts oss h ks l) : PS p md (handingCheck as ts oss h ks l) fun _ => True := by
+theorem mut_handingCheck (as ts oss h fs ks l) :
+    PS p md (handingCheck as ts oss h fs ks l) fun _ => True := by
   unfold handingCheck; mut_tac
 mut_register mut_handingCheck
 /-- What a unit receives binds nothing in a program without `&mut` (`usesMut`), the muted

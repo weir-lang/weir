@@ -39,27 +39,27 @@ fn port_arg() -> Option<u16> with Alloc, Env {
     u16::try_from(p)
 }
 
-fn main() -> ExitCode with Alloc, Env, Stderr, Stdout, Reactor, Sys, Threads {
+fn main() -> ExitCode with Alloc, Env, Panic, Stderr, Stdout, Reactor, Sys, Threads {
     let port = port_arg() ?? 0;
     if port == 0 {
         Stderr.write("usage: echo <port>\n");
         return ExitCode::from(2)
     };
-    let failed = atomic(false);
-    with Blocking(slots(), atomic(false)) {
+    let listened = with Blocking(slots(), atomic(false)) {
         match Listener::bind(Addr::loopback(port), 128) {
             Ok(l) => {
                 println(f"listening on 127.0.0.1:{port}");
-                spawn(move(l) || serve(&l))
+                spawn(move(l) || serve(&l));
+                true
             },
-            Err(_) => failed.store(true, SeqCst),
+            Err(_) => false,
         }
     };
-    if failed.load(SeqCst) {
+    if listened {
+        ExitCode::SUCCESS
+    } else {
         Stderr.write("echo: cannot listen on that port\n");
         ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
     }
 }
 

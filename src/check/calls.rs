@@ -1517,8 +1517,8 @@ impl<'p> Checker<'p> {
         }
         let footed = (args, &tys[..], foots, keeps);
         self.activate_operands(ctx, flow, footed, &out.origins, what, span);
-        let given = (held, keeps);
-        self.handed(ctx, flow, (&out, params), given, span);
+        let given = (held, keeps, foots);
+        self.handed(ctx, flow, (&out, args, params), given, span);
         // R-Escape: a later argument may move or destroy what an earlier one depends on.
         self.args_deps(ctx, flow, (&out, args), span);
         for (i, (a, t)) in args.iter().zip(&out.tys).enumerate() {
@@ -1608,8 +1608,8 @@ impl<'p> Checker<'p> {
         &mut self,
         ctx: &mut Ctx,
         flow: &mut Flow,
-        (a, params): (&Args, &[Ty]),
-        (held, keeps): (&[usize], &[bool]),
+        (a, args, params): (&Args, &[Expr], &[Ty]),
+        (held, keeps, foots): (&[usize], &[bool], &[&Footprint]),
         span: Span,
     ) {
         let mut given: Vec<Foot> = Vec::new();
@@ -1685,7 +1685,24 @@ impl<'p> Checker<'p> {
             if c.is_some() || (variant && !kept) {
                 let writers = a.writers.get(i).and_then(Option::as_ref);
                 let writers = writers.map_or(&[][..], std::slice::from_ref);
-                self.retire_variants_but(ctx, flow, &g.writes, writers);
+                // An operand writes below the place it lends, at its footprint's paths.
+                let borrows = matches!(t, Ty::Borrow(Mutability::Mut, ..));
+                let lent = (args.get(i).filter(|_| borrows))
+                    .and_then(|x| self.operand_target(ctx, flow, x, (t, &a.origins[i])));
+                let at = lent.map_or_else(Vec::new, |lp| {
+                    let paths: Vec<&[Step]> = match foots.get(i) {
+                        None | Some(Footprint::All) => vec![&[]],
+                        Some(Footprint::Paths(ps)) => ps.iter().map(Vec::as_slice).collect(),
+                    };
+                    let below = |p: &&[Step]| {
+                        let mut at = lp.clone();
+                        at.path.extend_from_slice(p);
+                        at.depth = Some(lp.path.len());
+                        ctx.place_spots(&at)
+                    };
+                    paths.iter().flat_map(below).collect()
+                });
+                self.retire_variants_by(ctx, flow, &g.writes, writers, (None, &at));
             }
         }
         // A capability's instance reaches region storage only through its state, which keeps
@@ -3216,35 +3233,59 @@ impl<'p> Checker<'p> {
         }
         allowed.extend(behind);
         let reached = flow.reach(origins);
-        // Elements of storage the result may borrow whole, or lent from a declared referent
+        // Elements `e` of storage `of` the result may borrow whole, or of a declared referent
         // inside the declared range (R-Disjoint): each caller lends that range again.
-        let lent_ok = |o: usize| {
-            let Some(e) = ctx.nodes.elements.get(&o) else {
-                return false;
-            };
-            let within = |a: usize| !ctx.nodes.elements[&a].of.is_disjoint(&allowed);
-            if ctx.element_ancestors(o).into_iter().any(within) {
-                return true;
-            }
-            declared.iter().any(|path| {
-                let Some(r) = path.path.first().and_then(|root| param_refs.get(root)) else {
-                    return false;
-                };
-                if !e.of.contains(r) {
-                    return false;
-                }
-                let Some((lo, hi)) = &path.range else {
-                    return false;
-                };
-                let (Some(lo), Some(hi)) = (self.local_term(ctx, lo), self.local_term(ctx, hi))
-                else {
-                    return false;
-                };
-                let f = self.facts_with_ranges(ctx, flow, &[lo, hi, e.lo, e.hi]);
-                f.entails(lo, e.lo, 0) && f.entails(e.hi, hi, 0)
-            })
+        let lent_from = |e: &factstate::ElementRange, of: usize| {
+            allowed.contains(&of)
+                || declared.iter().any(|path| {
+                    if path.path.first().and_then(|root| param_refs.get(root)) != Some(&of) {
+                        return false;
+                    }
+                    let Some((lo, hi)) = &path.range else {
+                        return false;
+                    };
+                    let (Some(lo), Some(hi)) = (self.local_term(ctx, lo), self.local_term(ctx, hi))
+                    else {
+                        return false;
+                    };
+                    // In the fields the path names, where its callers take it to lie.
+                    let within = self.fields_within(ctx.locals[of].ty(), &path.path[1..]);
+                    if !within.is_empty() {
+                        let mut at = e.at.iter().filter(|s| s.base.contains(&of)).peekable();
+                        if at.peek().is_none() || !at.all(|s| s.path.starts_with(&within)) {
+                            return false;
+                        }
+                    }
+                    let f = self.facts_with_ranges(ctx, flow, &[lo, hi, e.lo, e.hi]);
+                    f.entails(lo, e.lo, 0) && f.entails(e.hi, hi, 0)
+                })
         };
-        let elements: BTreeSet<usize> = (reached.iter().copied()).filter(|&o| lent_ok(o)).collect();
+        // A range may be of any of the views and storages it lends from, so each must do, but
+        // for what another of them holds: those that do not are dropped, and their ranges then.
+        let mut elements: BTreeSet<usize> = (reached.iter().copied())
+            .filter(|&o| ctx.is_element(o))
+            .collect();
+        loop {
+            let lent_ok = |&o: &usize| {
+                let e = &ctx.nodes.elements[&o];
+                let (good, rest): (Vec<usize>, Vec<usize>) = (e.of.iter().copied())
+                    .filter(|&p| !ctx.loan_marker(p) && !ctx.shape_node(p))
+                    .partition(|&p| elements.contains(&p) || lent_from(e, p));
+                !good.is_empty()
+                    && (rest.is_empty() || {
+                        let held: BTreeSet<usize> = (good.iter())
+                            .filter(|&&p| !ctx.is_element(p))
+                            .flat_map(|&p| flow.reach(flow.origins(p)))
+                            .collect();
+                        rest.iter().all(|p| held.contains(p))
+                    })
+            };
+            let kept: BTreeSet<usize> = elements.iter().copied().filter(lent_ok).collect();
+            if kept.len() == elements.len() {
+                break;
+            }
+            elements = kept;
+        }
         let behind: BTreeSet<usize> = (elements.iter())
             .flat_map(|e| flow.reach(flow.origins(*e)))
             .collect();
@@ -5025,7 +5066,12 @@ impl<'p> Checker<'p> {
                     // Elements `lo..hi` of it stand apart from the rest (R-Disjoint). A shared
                     // range of what has no origins, a static's (W-Const clause 7), has none.
                     let free = mutability == Mutability::Shared && ao.is_empty() && deps.is_empty();
-                    let ranged = !free && path.range.is_some();
+                    // Nor has one past a borrow or a handle a field holds: its bounds count from
+                    // wherever that points, so the result borrows all that is reached there.
+                    let past = path.path.len() > 1
+                        && (f.params.get(i))
+                            .is_none_or(|p| self.fields_within(&p.ty, &path.path[1..]).is_empty());
+                    let ranged = !free && !past && path.range.is_some();
                     let lent = ranged.then_some(path).and_then(|path| {
                         // They lie in the storage the argument points to, not in what that
                         // holds borrows of, at the place its own loans say.

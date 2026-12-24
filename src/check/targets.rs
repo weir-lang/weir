@@ -840,7 +840,7 @@ impl Ctx {
         own
     }
     /// The loans those of `own` were taken through, at every depth.
-    fn gone_past(&self, own: &[usize]) -> BTreeSet<usize> {
+    pub(super) fn gone_past(&self, own: &[usize]) -> BTreeSet<usize> {
         let mut out = BTreeSet::new();
         let mut work = own.to_vec();
         while let Some(l) = work.pop() {
@@ -902,6 +902,37 @@ impl Ctx {
             lp.base.insert(d);
             lp.path = vec![Step::Any];
         }
+    }
+
+    /// Where in storage lies what holder `h` borrows, by the loans it was taken through. `None`
+    /// where one of them lends storage `t` only behind an `&mut`, or `h` reaches a node that
+    /// depends on itself (R-Escape clause 4), whose store put its own node where the loans it
+    /// stored were.
+    pub(super) fn borrowed_spots(&self, flow: &Flow, h: usize, t: usize) -> Option<Vec<Spot>> {
+        let own = |n: &usize| flow.origins(*n).contains(n);
+        let mut held: Vec<Spot> = Vec::new();
+        if let Some(r) = self.nodes.elements.get(&h) {
+            held.extend(r.at.iter().cloned());
+        } else {
+            let reached = flow.reach(flow.origins(h));
+            if own(&h) || reached.iter().any(own) {
+                return None;
+            }
+            let loans: BTreeSet<usize> = (reached.iter().copied())
+                .filter(|l| self.nodes.loans.contains_key(l))
+                .collect();
+            for l in self.lent_from(&loans) {
+                let loan = &self.nodes.loans[&l];
+                if loan.behind.contains(&t) {
+                    return None;
+                }
+                held.extend(self.spots_of((&loan.base, &loan.path), loan.may.values()));
+            }
+            for r in reached.iter().filter_map(|x| self.nodes.elements.get(x)) {
+                held.extend(r.at.iter().cloned());
+            }
+        }
+        Some(held)
     }
 
     /// The loans of `own` no other of them is taken through.

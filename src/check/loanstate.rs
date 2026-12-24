@@ -110,6 +110,20 @@ pub(super) fn join_spot(may: &mut BTreeMap<Way, Spot>, way: Way, spot: Spot) -> 
     }
 }
 
+/// Whether places `a` and `b` lie apart in the storage they share, `at` alone if given: some
+/// they do share, and at paths of it that do not meet.
+pub(super) fn spots_apart(a: &[Spot], b: &[Spot], at: Option<usize>) -> bool {
+    let share = |x: &Spot, y: &Spot| match at {
+        Some(s) => x.base.contains(&s) && y.base.contains(&s),
+        None => !x.base.is_disjoint(&y.base),
+    };
+    let mut shared = (a.iter())
+        .flat_map(|x| b.iter().map(move |y| (x, y)))
+        .filter(|(x, y)| share(x, y))
+        .peekable();
+    shared.peek().is_some() && shared.all(|(x, y)| !paths_meet(&x.path, &y.path))
+}
+
 impl LoanPlace {
     /// Whether no storage holds this place: it is reached through a borrow that has no origins,
     /// a static's (W-Const clause 7).

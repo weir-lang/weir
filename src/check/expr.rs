@@ -2506,7 +2506,10 @@ impl<'p> Checker<'p> {
                     // enum place written whole changes its own shapes only (clause 11).
                     let writer = self.place_writer(ctx, place);
                     let written = (!raw).then_some(&pt);
-                    self.retire_variants_by(ctx, flow, &t, writer.as_slice(), written);
+                    let lp = self.loan_place(ctx, flow, place);
+                    let at = lp.map_or_else(Vec::new, |lp| ctx.place_spots(&lp));
+                    let by = (written, &at[..]);
+                    self.retire_variants_by(ctx, flow, &t, writer.as_slice(), by);
                 }
                 // `*p = v` replaces a whole referent or payload, through a borrow (`&T` is
                 // `shared_write`'s, in `write_access`), a `Box` or a handle, whose payload is

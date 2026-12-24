@@ -46,7 +46,7 @@ Where the compiler and this page disagree, believe the compiler.
 - **What was seen** is a `HashSet`, which keeps the order of insertion: no `Buf` and `contains`.
 - **Links** in a list or a graph are `Option<usize>` into one `Buf` that owns the nodes. `Panic` is right for that indexing in private code.
 - **Errors** own nothing: an enum with positions.
-- **What a handler or a task produced** leaves through a local declared outside its `with`: a `&mut` in the handler, an `Atomic`, `Mutex` or `Join` for a task. `with Pool` and `with MemFs` answer `Unit`.
+- **What a handler or a task produced** leaves through a local declared outside its `with`: a `&mut` in the handler, an `Atomic`, `Mutex` or `Join` for a task. What the body itself made is the `with`'s value, `let n = with Pool(…) { … };`; under `Pool`, `Evented` and `MemFs` a value takes `Panic`, since a body that `stop()` cancelled has none.
 
 ## Syntax
 

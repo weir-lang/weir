@@ -9,12 +9,12 @@ use native::types::{TyId, Ty, INT, U32, USIZE, BOOL, UNIT, BYTES, NEVER};
 use native::index::{Index, Call, Expr, Callee, Root};
 use builtin::{Op, Device, Sys, Disk};
 use native::insts::{Cap};
-use native::slots::{awaits, mark, table};
+use native::slots::{awaits, mark, note_shield, reached, table};
 use native::lower::{Cx};
 use native::expr::{Out, To, DEAD, expr, deliver};
 use native::value::{arg, arg_id, given, prelude_ty, room_for, unit, if_some, some};
 use native::mir::{Code, Val, Rep, Rt, Bin, Cast, Test, Inst as Do};
-use native::mir::{first, second, load, bin, cast, test};
+use native::mir::{first, second, load, bin, cast, select, test};
 use refuse::{Refuse};
 
 // `op_park_timeout`'s, as `code`'s.
@@ -189,9 +189,17 @@ pub fn submit(cx: &mut Cx, idx: &Index, c: Call, t: Val, to: To) -> Option<Out> 
     let w = arg(cx, idx, c, 1, None)?.val;
     let k = arg(cx, idx, c, 2, None)?.val;
     let (answers, [op, fd, b, n, b2, n2, x, y]) = operation(cx, idx, c, 3)?;
-    let once = Val::Bits(if cx.here.clause is Some(Kind::Once) { 1 } else { 0 });
+    // No request reaches a wait a `shield` covers.
+    let once = if !(cx.here.clause is Some(Kind::Once)) {
+        Val::Bits(0)
+    } else if let Some(open) = reached(cx) {
+        select(Rep::I64, open, Val::Bits(1), Val::Bits(0))
+    } else {
+        Val::Bits(1)
+    };
     let loopback = Val::Bits(if on == Cap::Root(Root::Loopback) { 1 } else { 0 });
     awaits(k, answers);
+    note_shield(cx, idx, c, 2, k);
     mark(idx, t, w, k);
     runtime(Rt::SlotSubmit, &[t, w, k, op, fd, b, n, b2, n2, x, y, once, loopback], None);
     Some(unit(cx, idx, to))

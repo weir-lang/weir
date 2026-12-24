@@ -1079,8 +1079,10 @@ once the blessing ended, what it moved is read (the pin, in model/, once model-d
 The cpus are the caller's affinity mask, a core's two threads together (decision 10613):
 each test binary, the matrices and `model-matrices-diff` hold whole cores of their own, as `scripts/land_sched.py plan` decides (decision 12350): its width is its share of the mask in proportion to the CPU-seconds it spent at the last landing among all the work left, the binaries still building and what the running jobs have left counted;
 the costs are in `.git/weir-land-costs` (read from `times`, so a new landing tree plans with the old one's; a job never recorded is taken as the costliest), and no job is planned to end the work in under a minute;
-the costliest queued job starts once half its width is free, and behind one that cannot, a job starts only on its whole width;
-a test binary runs as many workers as its width (`WEIR_TEST_JOBS`, `RUST_TEST_THREADS`) and takes the cpus freed later up to that many, its processes re-pinned, before any queued job starts;
+the queued jobs whose longest case outlasted the rest of their work on their width start first, the longest first, then the costliest, each once half its width is free, and behind one that cannot, a job starts only on its whole width;
+a job takes the cpus freed later up to its width, its processes re-pinned, before any queued job starts;
+once none is queued, freed cpus go past a width, to the running job with the most work left a cpu (decision 16347): `par_map` (tests/common/) and `scripts/matrices.py` run a case on each cpu the process holds, read between cases, up to `WEIR_TEST_WIDEST`, and leave their longest case's seconds in `WEIR_TEST_LONGEST`;
+a libtest binary's own threads (`RUST_TEST_THREADS`) are counted at its start;
 the builds and the model's steps run on the cpus no step holds.
 A landing runs the checkout's recipe and scripts, not the merged tree's: a change to `land`, `scripts/land_sched.py` or `scripts/land_dispatch.sh` takes effect at the landing after its own.
 

@@ -51,7 +51,7 @@ command runs under a data-size limit of 8 GiB (the scripts' former `MemoryMax=8G
 `WEIR_KNOWN_HOLES=<file>` reads that list instead of known-holes.txt (a scratch copy, to test that
 an unlisted HOLE fails without editing the real one).
 """
-import hashlib, json, os, random, re, resource, shutil, subprocess, sys, tempfile, time
+import hashlib, json, os, random, re, resource, shutil, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -111,6 +111,36 @@ def emit(name, gen, d):
 
 def jobs():
     return int(os.environ.get("WEIR_TEST_JOBS") or len(os.sched_getaffinity(0)))
+
+
+class Width:
+    """`run` calls a function once fewer than `jobs()` calls run, counted anew at each: under `just
+    land` (WEIR_TEST_WIDEST, the most threads worth starting), this process is given cpus as it
+    runs. Leaves the seconds its longest call took in WEIR_TEST_LONGEST."""
+
+    def __init__(self):
+        self.cv, self.held, self.longest = threading.Condition(), 0, 0.0
+        self.widest = int(os.environ.get("WEIR_TEST_WIDEST") or jobs())
+
+    def run(self, fn, *args):
+        with self.cv:
+            while self.held >= jobs():
+                self.cv.wait(0.1)
+            self.held += 1
+        t = time.time()
+        try:
+            return fn(*args)
+        finally:
+            with self.cv:
+                self.held -= 1
+                self.cv.notify()
+                if time.time() - t > self.longest and "WEIR_TEST_LONGEST" in os.environ:
+                    self.longest = time.time() - t
+                    with open(os.environ["WEIR_TEST_LONGEST"], "w") as f:
+                        f.write(f"{self.longest:.1f}\n")
+
+
+WIDTH = Width()
 
 
 def digest(path):
@@ -203,7 +233,7 @@ class Cache:
 def fill(pool, cache, kind, todo):
     """Runs `cache.<kind>` over `todo` (`[(key, dir, file)]`), recording each result."""
     fn = cache.check if kind == "c" else cache.monitors
-    futs = {pool.submit(fn, d, f): k for k, d, f in todo}
+    futs = {pool.submit(WIDTH.run, fn, d, f): k for k, d, f in todo}
     for fut in as_completed(futs):
         cache.put(kind, futs[fut], fut.result())
     cache.fh.flush()
@@ -289,7 +319,7 @@ def oracle(argv):
     print(f"matrices: oracle {cache.source} ({os.path.basename(cache.path)[:12]}), {jobs()} workers"
           + (", gate samples" if gate else ""))
     failures, total = [], [0, 0, 0.0]
-    with ThreadPoolExecutor(jobs()) as pool:
+    with ThreadPoolExecutor(WIDTH.widest) as pool:
         for name, gen, sample in select(names):
             t, c0 = time.time(), cpu()
             mine = {f: dec for (m, f), dec in listed.items() if m == name}
@@ -340,7 +370,7 @@ def diff(argv):
     print(f"matrices: diff {base.source} -> {new.source}, {jobs()} workers")
     classes = {c: [] for c in ("HOLE", "closed", "PRECISION", "gained", "output-only", "ERROR", "UNPARSED")}
     failing = 0
-    with ThreadPoolExecutor(jobs()) as pool:
+    with ThreadPoolExecutor(WIDTH.widest) as pool:
         for name, gen, _ in select(argv[2:]):
             t, c0 = time.time(), cpu()
             d, progs = programs(name, gen, None, False, set())
@@ -401,7 +431,7 @@ def emit_all(out, names):
     not parse."""
     cache = Cache(os.environ.get("WEIR") or os.path.join(ROOT, "target/release/weir"))
     bad, total = [], 0
-    with ThreadPoolExecutor(jobs()) as pool:
+    with ThreadPoolExecutor(WIDTH.widest) as pool:
         for name, gen, _ in select(names):
             d = os.path.join(out, name)
             progs = keyed(d, emit(name, gen, d))

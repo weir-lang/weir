@@ -1188,21 +1188,22 @@ impl<'p> Checker<'p> {
         targets: &BTreeSet<usize>,
         writers: &[usize],
     ) {
-        self.retire_variants_by(ctx, flow, targets, writers, None);
+        self.retire_variants_by(ctx, flow, targets, writers, (None, &[]));
     }
 
     /// `retire_variants_but` for an assignment of a place of type `written`, which changes the
     /// shapes inside that place and no other (R-ShapeStable clause 11): a holder whose type
     /// can borrow into none of them (a borrow of an element or a payload of other storage, of
     /// the written place whole, of a part outside its shapes) keeps its variant nodes, as do
-    /// the elements a call lent, by their element type.
+    /// the elements a call lent, by their element type. `at`, where the write lands, if known: a
+    /// holder of a borrow of another field of that storage keeps them too (`borrowed_spots`).
     pub(super) fn retire_variants_by(
         &mut self,
         ctx: &mut Ctx,
         flow: &mut Flow,
         targets: &BTreeSet<usize>,
         writers: &[usize],
-        written: Option<&Ty>,
+        (written, at): (Option<&Ty>, &[loanstate::Spot]),
     ) {
         ctx.note_shape_write(targets);
         let hit: Vec<usize> = (targets.iter())
@@ -1338,12 +1339,75 @@ impl<'p> Checker<'p> {
                 ctx.nodes.lent_ties.entry(v).or_insert((span, note));
             }
         }
+        let mut apart: Vec<(usize, usize)> = Vec::new();
+        if !at.is_empty() {
+            let at = self.shape_spots(ctx, at);
+            for &t in targets {
+                let Some(&v) = ctx.nodes.variants.get(&t) else {
+                    continue;
+                };
+                let holders = (0..ctx.locals.len())
+                    .filter(|h| flow.origins(*h).contains(&v) && !keep.contains(h))
+                    .filter(|&h| {
+                        (ctx.borrowed_spots(flow, h, t)).is_some_and(|held| {
+                            loanstate::spots_apart(&self.shape_spots(ctx, &held), &at, Some(t))
+                        })
+                    });
+                apart.extend(holders.map(|h| (v, h)));
+            }
+        }
         for v in hit {
+            let n = keep.len();
+            keep.extend(apart.iter().filter(|&&(w, _)| w == v).map(|&(_, h)| h));
             self.renew_node_but(ctx, flow, v, &keep);
+            keep.truncate(n);
             let g = ctx.generation(v);
             let lost = anyway.iter().filter(|&&(w, _)| w == v);
             (ctx.nodes.retired_anyway).extend(lost.map(|&(_, h)| (g, h)));
         }
+    }
+
+    /// The places holding the shapes of `spots`, each of one node: a write to any field of a
+    /// raw-holding struct may move its elements (R-ShapeStable clause 3), so a path ends above
+    /// one, and where the types no longer say what it steps into.
+    fn shape_spots(&self, ctx: &Ctx, spots: &[loanstate::Spot]) -> Vec<loanstate::Spot> {
+        let cut = |x: usize, path: &[Step]| {
+            let mut t = ctx.stood_ty(x).cloned();
+            let whole = path.iter().position(|s| {
+                match s {
+                    Step::Deref => return false,
+                    Step::Field(f) => {
+                        let Some(Ty::Named(n, home, args)) = t.as_ref().map(strip_pointers) else {
+                            return true;
+                        };
+                        if self.idx.raw_holding(n) {
+                            return true;
+                        }
+                        t = self.idx.field_ty_at(n, home.as_deref(), args, f);
+                    }
+                    Step::Payload(v, k) => {
+                        t = match t.as_ref().map(strip_pointers) {
+                            Some(Ty::Named(n, _, args)) => self.idx.enum_decl(n).and_then(|e| {
+                                let v = e.variants.iter().find(|x| x.name == **v)?;
+                                let (ty, _) = v.fields.get(*k)?;
+                                Some(ty.subst_ty(&subst_for(&e.tparams, args)))
+                            }),
+                            _ => None,
+                        }
+                    }
+                    _ => return true,
+                }
+                false
+            });
+            path[..whole.unwrap_or(path.len())].to_vec()
+        };
+        (spots.iter())
+            .flat_map(|s| s.base.iter().map(move |&x| (x, &s.path)))
+            .map(|(x, path)| loanstate::Spot {
+                base: BTreeSet::from([x]),
+                path: cut(x, path),
+            })
+            .collect()
     }
 
     /// The `&mut` borrow local through which argument `a` writes, when what it points to holds

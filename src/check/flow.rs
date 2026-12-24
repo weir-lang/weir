@@ -1902,6 +1902,12 @@ impl NodeFacts {
                     let r = super::factstate::ElementRange {
                         of: r.of.iter().filter_map(early).collect(),
                         within: r.within.clone(),
+                        at: (r.at.iter())
+                            .map(|s| Spot {
+                                base: s.base.iter().filter_map(early).collect(),
+                                path: s.path.clone(),
+                            })
+                            .collect(),
                         ..*r
                     };
                     Some((early(e)?, r))
@@ -2424,7 +2430,24 @@ impl Ctx {
         };
         let info = LocalInfo::new(&name, LocalKind::Element, ty, self.level, span);
         self.locals.push(info);
-        let range = ElementRange { of, within, lo, hi };
+        // Until its loans say more, at the fields named, or anywhere there.
+        let spot = Spot {
+            base: (of.iter().copied())
+                .filter(|&o| self.locals[o].kind != LocalKind::Loan)
+                .collect(),
+            path: match within.is_empty() {
+                true => vec![Step::Any],
+                false => within.to_vec(),
+            },
+        };
+        let at = [spot].into();
+        let range = ElementRange {
+            of,
+            within,
+            at,
+            lo,
+            hi,
+        };
         self.nodes.elements.insert(id, range);
         id
     }
@@ -3187,18 +3210,18 @@ impl Ctx {
         self.nodes.elements.contains_key(&o)
     }
 
-    /// Element node `e` and the element nodes it lends from, nearest first: a range of a view,
-    /// the view's range, and so on (empty when `e` is no element node).
+    /// Element node `e` and the element nodes it may lend from: a range of a view, the view's
+    /// range, and so on, each view it may be a range of (empty when `e` is no element node).
     pub(super) fn element_ancestors(&self, e: usize) -> Vec<usize> {
         let mut out = Vec::new();
-        let mut at = Some(e);
-        while let Some(x) = at.filter(|&x| self.is_element(x) && !out.contains(&x)) {
-            out.push(x);
-            at = self.nodes.elements[&x]
-                .of
-                .iter()
-                .copied()
-                .find(|&o| self.is_element(o));
+        let mut work = vec![e];
+        while let Some(x) = work.pop() {
+            if let Some(r) = self.nodes.elements.get(&x)
+                && !out.contains(&x)
+            {
+                out.push(x);
+                work.extend(&r.of);
+            }
         }
         out
     }

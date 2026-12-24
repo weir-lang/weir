@@ -34,7 +34,7 @@ def asgDTail (p : Program) (l : Nat) (b : String) (rhs : Expr) (i : Check.Info) 
   if !i.origins.isEmpty then Check.storePlace (.deref (.var b)) (.var b) pt i.origins l
   if Check.holdsVariant p pt then
     Check.retireVariantsBy (← Check.placeStorage (.deref (.var b)))
-      (← Check.placeWriter (.var b)) pt
+      (← Check.placeWriter (.var b)) pt (.deref (.var b))
   let (bt, _) ← Check.placeTy (.var b) l
   match bt with
   | .err => pure ()
@@ -198,11 +198,12 @@ theorem RenewSt.renameBut {s s1 : St} {l g : Nat} {keep : List Nat} (h : RenewSt
 /-- A write's `retireVariantsBut` with no footprint in force (`MutFree`): each target's variant
 node, a variant-kind local (`WInv0.varK`), is renamed to its `replaced` node in every holder but
 the writer (S2b). -/
-theorem qs_retireVariantsBut_renew {ts keep : List Nat} {s s1 : St} (h1 : RenewSt s s1)
+theorem qs_retireVariantsBut_renew {ts keep : List Nat} {at_ : List (List Nat × List String)}
+    {s s1 : St} (h1 : RenewSt s s1)
     (hf : s.ctx.foots = [])
     (hv : ∀ q ∈ s.ctx.variants, (s.ctx.locals.getD q.2 default).kind = .variant ∧
       q.2 < s.ctx.locals.size) :
-    QS (Check.retireVariantsBut ts keep) s1 fun _ s' => RenewSt s s' := by
+    QS (Check.retireVariantsBut ts keep at_) s1 fun _ s' => RenewSt s s' := by
   have hf1 : s1.ctx.foots = [] := by rw [h1.ctx_eq]; exact hf
   unfold Check.retireVariantsBut Check.noteShapeWrite
   qs_bindc
@@ -218,6 +219,7 @@ theorem qs_retireVariantsBut_renew {ts keep : List Nat} {s s1 : St} (h1 : RenewS
   · rename_i v hl
     rw [hvar] at hl
     have hk := (hv _ (asg_lookup_mem hl)).1
+    qs_bindc; apply qs_getFlow; intro _ _
     qs_bindc
     refine qs_mono (qs_replacedNode h2) fun g s3 h3 _ _ => ?_
     qs_bindc; apply qs_modifyFlow; intro _ _
@@ -226,14 +228,16 @@ theorem qs_retireVariantsBut_renew {ts keep : List Nat} {s s1 : St} (h1 : RenewS
 
 /-- `retireVariantsBy` is `retireVariantsBut` keeping, past the writer, the holders that cannot
 borrow into the written type: a renewal as well. -/
-theorem qs_retireVariantsBy_renew {ts keep : List Nat} {w : CTy} {s s1 : St} (h1 : RenewSt s s1)
+theorem qs_retireVariantsBy_renew {ts keep : List Nat} {w : CTy} {q : Place} {s s1 : St}
+    (h1 : RenewSt s s1)
     (hf : s.ctx.foots = [])
     (hv : ∀ q ∈ s.ctx.variants, (s.ctx.locals.getD q.2 default).kind = .variant ∧
       q.2 < s.ctx.locals.size) :
-    QS (Check.retireVariantsBy ts keep w) s1 fun _ s' => RenewSt s s' := by
+    QS (Check.retireVariantsBy ts keep w q) s1 fun _ s' => RenewSt s s' := by
   unfold Check.retireVariantsBy
   qs_bindc; apply qs_prog; intro _ _
   qs_bindc; apply qs_getCtx; intro _ _
+  qs_bindc; apply qs_getFlow; intro _ _
   exact qs_retireVariantsBut_renew h1 hf hv
 
 /-- `regionStore` only adds origins to the region's binder: a renewal stays one. -/

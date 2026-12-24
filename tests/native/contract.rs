@@ -73,6 +73,10 @@ fn checked_programs_lower() {
     files.extend(covered(selfhost));
     files.sort();
     files.dedup();
+    // First what takes longest, the self-hosted compiler's programs: one started last runs on
+    // alone at the suite's end.
+    let selfhost = root.join("selfhost");
+    files.sort_by_key(|f| !f.starts_with(&selfhost));
     let isa = native::target_isa(Target::HOST).expect("the host's instructions");
     // Per file: its path from the root, and its refusal when `weir check` accepts it and
     // lowering refuses it (`None` when it is rejected or lowers).

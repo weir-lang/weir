@@ -1098,6 +1098,12 @@ struct Inputs<'f> {
 fn cases<'p>(i: &'p Inputs<'p>) -> Vec<Case<'p>> {
     let case = |name: String, check| Case { name, check };
     let mut cases = Vec::new();
+    // First what takes longest: a case started last runs on alone at the suite's end, and the
+    // self-hosted compiler is several minutes' check on one thread.
+    for p in &i.programs {
+        let name = format!("{} (warnings)", p.0);
+        cases.push(case(name, Check::Warnings(p, Quiet::Program)));
+    }
     for m in &i.tested {
         let name = format!("{} (native tests)", m.0);
         cases.push(case(name, Check::NativeTests(m)));
@@ -1108,13 +1114,11 @@ fn cases<'p>(i: &'p Inputs<'p>) -> Vec<Case<'p>> {
     for e in &i.examples {
         cases.push(case(format!("{} (footer)", e.0), Check::Footer(e)));
     }
-    let quiet = (i.modules.iter().map(|m| (m, Quiet::Module)))
-        .chain(
-            (i.examples.iter())
-                .filter(|e| e.0.ends_with(".weir"))
-                .map(|e| (e, Quiet::Example)),
-        )
-        .chain(i.programs.iter().map(|p| (p, Quiet::Program)));
+    let quiet = (i.modules.iter().map(|m| (m, Quiet::Module))).chain(
+        (i.examples.iter())
+            .filter(|e| e.0.ends_with(".weir"))
+            .map(|e| (e, Quiet::Example)),
+    );
     for (s, q) in quiet {
         cases.push(case(format!("{} (warnings)", s.0), Check::Warnings(s, q)));
     }

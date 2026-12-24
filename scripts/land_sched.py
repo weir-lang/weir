@@ -1,24 +1,28 @@
 #!/usr/bin/env python3
-"""`just land`'s cpu hand-out (decision 12350): which queued job starts on which cpus, and which
-running test binary takes freed ones, as a pure function over plain data.
+"""`just land`'s cpu hand-out (decisions 12350, 16347): which queued job starts on which cpus, and
+which running one takes freed ones, as a pure function over plain data.
 
 `plan` reads the state on standard input, one fact a line, and prints what to do:
 
     mask <cpus> <cpus per core>       the caller's affinity mask
     free <cpu,cpu> <cpu,cpu> ...      the free cpus, a core's together, in the mask's order
     pending <CPU-s>                   work recorded for jobs not queued yet (unbuilt binaries)
-    queue <id> <CPU-s|-> grow|fixed   a queued job, in the order it was queued
-    run <id> <CPU-s|-> grow|fixed <cpus held> <workers> <CPU-s held so far>
+    queue <id> <CPU-s|-> <longest case, s|-> grow|fixed     a queued job, in the order queued
+    run <id> <CPU-s|-> <longest|-> grow|fixed <cpus held> <workers> <CPU-s held so far>
 
     start <id> <cpu,cpu,...> <workers>
     grow <id> <cpu,cpu,...>
 
-A job's CPU-s is what it spent at the last landing (`-` when unknown: taken as the costliest
-known). A `grow` job (a test binary) runs `workers` workers and takes cpus up to that many.
+What a job spent and its longest case are the last landing's (CPU-s `-` when unknown: taken as the
+costliest known). A `grow` job runs a case on each cpu it holds and takes freed ones, first up to
+the width it was started for (`workers`), then, once nothing is queued, past it. A longest case is
+known of a job whose cases go through `par_map` (tests/common/) or scripts/matrices.py, which look
+at their cpus between cases; what else a binary runs, it runs on `workers` threads.
 
-`replay` reads `<job> <CPU-s> [<its longest case, s>]` lines and prints, for the hand-out before
-this one and this one, the makespan and idle cpu-seconds of those jobs on 12 and 24 cpus and on 24 of which
-other steps hold 8 for the first 300 s; it exits 1 when this one misses its bound.
+`replay` reads `<job> <recorded CPU-s> [<its longest case, s>|- [<CPU-s it takes>]]` lines and
+prints, for widths fixed at the start and for this hand-out, the makespan and idle cpu-seconds of
+those jobs on 12, 24 and 32 cpus and on 24 of which other steps hold 8 for the first 300 s; it
+exits 1 when this one misses its bound.
 """
 
 import math
@@ -30,6 +34,7 @@ from dataclasses import dataclass
 class Job:
     id: str
     cost: float | None
+    longest: float | None
     grows: bool
 
 
@@ -51,14 +56,17 @@ class State:
     running: tuple[Held, ...]
 
 
-def plan(s: State) -> list[tuple]:
+def plan(s: State, widen: bool = True) -> list[tuple]:
     """Each job's width is its share of the mask in proportion to its CPU-s among all the work
     left, whole cores up: jobs started together end together, and a job started while other
     steps hold part of its width takes their cpus once they are freed. Running test
     binaries short of their width are topped up first (the most work left a cpu first); then queued
-    jobs start, costliest first, each once half its width is free, and behind one that cannot,
-    only on its whole width, so no cpu idles while a job waits and none runs two workers for
-    long."""
+    jobs start, first those a single case outlasts the rest of, the longest first (no width
+    shortens it), then the costliest, each once half its width is free, and behind one that
+    cannot, only on its whole width, so no cpu idles while a job waits. With none queued or
+    pending, cpus still free go a core at a time to the running job with the most work left a
+    cpu: a recorded cost can be several times the real one, and the width it gave is then wrong
+    until the job ends."""
     jobs = [j for j in s.queued] + [h.job for h in s.running]
     unknown = max((j.cost for j in jobs if j.cost is not None), default=1.0)
 
@@ -84,38 +92,41 @@ def plan(s: State) -> list[tuple]:
             break
         out.append(("grow", h.job.id, claim(h.workers - h.cpus)))
     blocked = False
-    for j in sorted(s.queued, key=lambda j: -cost(j)):
-        width = s.per_core * max(1, math.ceil(cores * cost(j) / work - 1e-9))
+    started = set()
+
+    def width_of(j: Job) -> int:
+        return s.per_core * max(1, math.ceil(cores * cost(j) / work - 1e-9))
+
+    def alone(j: Job) -> float:
+        """The longest case, where it outlasts all the job's work on its width: it is the job's length."""
+        case = j.longest or 0.0
+        return case if widen and case > cost(j) / width_of(j) else 0.0
+
+    for j in sorted(s.queued, key=lambda j: (-alone(j), -cost(j))):
+        width = width_of(j)
         if sum(map(len, free)) < (width if blocked else s.per_core * math.ceil(width / 2 / s.per_core)):
             blocked = True
             continue
         got = claim(width)
         out.append(("start", j.id, got, width if j.grows else len(got)))
+        started.add(j.id)
+    if not widen or s.pending or len(started) < len(s.queued):
+        return out
+    # One whose cases follow its cpus before one that has not said so.
+    wide = [h for h in s.running if h.job.grows and h.job.longest is not None] or [h for h in s.running if h.job.grows]
+    cpus = {h.job.id: h.cpus + sum(len(o[2]) for o in out if o[:2] == ("grow", h.job.id)) for h in wide}
+    while wide and free:
+        i = min(cpus, key=lambda i: (-left[i] / cpus[i], cpus[i]))
+        got = claim(1)
+        cpus[i] += len(got)
+        out.append(("grow", i, got))
     return out
 
 
-def old_plan(s: State) -> list[tuple]:
-    """The hand-out before decision 12350, the replay's baseline: queued jobs costliest first,
-    each on its share of the cpus free now in proportion to its CPU-s among the queued jobs'
-    (half of them when unknown), at least two, while two are free or nothing else holds any."""
-    free = [c for core in s.free for c in core]
-    holding = len(s.running)
-    queue = sorted(s.queued, key=lambda j: -(j.cost if j.cost is not None else 1e18))
-    out = []
-    while queue and free:
-        if len(free) < 2 and holding:
-            break
-        j = queue.pop(0)
-        if j.cost is None:
-            w = (len(free) + 1) // 2
-        else:
-            total = sum(q.cost if q.cost is not None else j.cost for q in [j] + queue)
-            w = math.ceil(len(free) * j.cost / total - 1e-9)
-        w = min(max(w, 2), len(free))
-        out.append(("start", j.id, tuple(free[:w]), w))
-        free = free[w:]
-        holding += 1
-    return out
+def fixed_plan(s: State) -> list[tuple]:
+    """The hand-out before decision 16347, the replay's baseline: no job runs wider than its start
+    planned, and the costliest starts first."""
+    return plan(s, widen=False)
 
 
 def parse(lines) -> State:
@@ -135,29 +146,31 @@ def parse(lines) -> State:
         elif kind == "pending":
             pending = float(args[0])
         elif kind in ("queue", "run"):
-            job = Job(args[0], None if args[1] == "-" else float(args[1]), args[2] == "grow")
+            job = Job(args[0], *(None if a == "-" else float(a) for a in args[1:3]), args[3] == "grow")
             if kind == "queue":
                 queued.append(job)
             else:
-                running.append(Held(job, int(args[3]), int(args[4]), float(args[5])))
+                running.append(Held(job, int(args[4]), int(args[5]), float(args[6])))
         else:
             raise SystemExit(f"land_sched: unknown line {line!r}")
     return State(mask, per_core, free, pending, tuple(queued), tuple(running))
 
 
 def simulate(policy, jobs, mask: int, holds=()):
-    """`jobs` (id, CPU-s, longest case) all queued at 0 on `mask` cpus (two to a core), of which
+    """`jobs` (job, the CPU-s it takes) all queued at 0 on `mask` cpus (two to a core), of which
     other steps hold some at first, `holds` (cpus, until), the first ones first. A job runs at
-    min(its cpus, its workers, CPU-s over its longest case) cpus' worth. Returns the makespan, the
-    cpu-seconds free while a job was queued, and the cpu-seconds free or held idle in all."""
-    cost = {j: c for j, c, _ in jobs}
-    rate_cap = {j: (c / l if l else math.inf) for j, c, l in jobs}
+    min(its cpus, its workers, CPU-s over its longest case) cpus' worth, past its workers when its
+    longest case is known. Returns the makespan, the cpu-seconds free while a job was queued, and
+    the cpu-seconds free or held idle in all."""
+    cost = {j.id: c for j, c in jobs}
+    job = {j.id: j for j, _ in jobs}
+    rate_cap = {j.id: (c / j.longest if j.longest else math.inf) for j, c in jobs}
     held = sum(n for n, _ in holds)
     free, blocks, at = list(range(held, mask)), [], 0
     for n, until in holds:
         blocks.append((until, list(range(at, at + n))))
         at += n
-    queue = [j for j, _, _ in jobs]
+    queue = list(job)
     run: dict[str, list] = {}  # id -> [cpus, workers, work left, cpu-s held]
     t = wait = 0.0
     while queue or run:
@@ -166,8 +179,8 @@ def simulate(policy, jobs, mask: int, holds=()):
             2,
             tuple((c, c + 1) if c + 1 in free else (c,) for c in free if c % 2 == 0 or c - 1 not in free),
             0.0,
-            tuple(Job(j, cost[j], True) for j in queue),
-            tuple(Held(Job(j, cost[j], True), len(r[0]), r[1], r[3]) for j, r in run.items()),
+            tuple(job[j] for j in queue),
+            tuple(Held(job[j], len(r[0]), r[1], r[3]) for j, r in run.items()),
         )
         for kind, j, cpus, *w in policy(s):
             free = [c for c in free if c not in cpus]
@@ -176,7 +189,9 @@ def simulate(policy, jobs, mask: int, holds=()):
                 run[j] = [list(cpus), w[0], cost[j], 0.0]
             else:
                 run[j][0] += cpus
-        rate = {j: min(len(r[0]), r[1], rate_cap[j]) for j, r in run.items()}
+        rate = {
+            j: min(len(r[0]), r[1] if job[j].longest is None else math.inf, rate_cap[j]) for j, r in run.items()
+        }
         ends = [(t + r[2] / rate[j], j) for j, r in run.items()]
         ends += [(until, None) for until, _ in blocks[:1]]
         end, who = min(ends)
@@ -211,6 +226,7 @@ def bound(total: float, longest: float, mask: int, holds=()) -> float:
 SCENARIOS = (
     (12, (), "12 cpus"),
     (24, (), "24 cpus"),
+    (32, (), "32 cpus"),
     (24, ((8, 300.0),), "24 cpus, 8 held by other steps until 300 s"),
 )
 
@@ -220,14 +236,15 @@ def replay(lines) -> int:
     for line in lines:
         f = line.split()
         if f:
-            jobs.append((f[0], float(f[1]), float(f[2]) if len(f) > 2 else 0.0))
-    total = sum(c for _, c, _ in jobs)
-    longest = max(l for _, _, l in jobs)
+            longest = None if f[2:3] in ([], ["-"]) else float(f[2])
+            jobs.append((Job(f[0], float(f[1]), longest, True), float(f[3] if len(f) > 3 else f[1])))
+    total = sum(c for _, c in jobs)
+    longest = max(j.longest or 0.0 for j, _ in jobs)
     ok = True
     print(f"replay: {len(jobs)} jobs, {total:,.0f} CPU-s, longest case {longest:,.0f} s")
     for mask, holds, where in SCENARIOS:
         b = bound(total, longest, mask, holds)
-        for name, policy in (("old", old_plan), ("new", plan)):
+        for name, policy in (("fixed", fixed_plan), ("widened", plan)):
             t, wait, idle = simulate(policy, jobs, mask, holds)
             print(
                 f"replay: {where}: {name} {t:,.0f} s ({t / b:.2f} of the bound {b:,.0f} s), "

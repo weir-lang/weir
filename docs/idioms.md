@@ -1296,16 +1296,11 @@ fn save(dir: &Dir, n: usize) -> Result<Unit, ErrorKind> with Fs {
     out.close()
 }
 
-fn main() -> usize with Alloc, Loopback {
-    let bytes = 0;
-    with MemFs(slots()) {
-        if let Ok(dir) = root() {
-            if save(&dir, 100).is_ok() {
-                if let Ok(b) = dir.read_all(b"squares.txt") { bytes = b.len() }
-            }
-        }
-    };
-    bytes
+fn main() -> usize with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    save(&dir, 100).expect("saved");
+    dir.read_all(b"squares.txt").expect("read back").len()
 }
 
 //> outcome: value 454

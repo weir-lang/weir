@@ -829,7 +829,9 @@ impl<'p> Checker<'p> {
                         return foot.touches(rel);
                     }
                     let above = p.path.starts_with(&q.path);
-                    if above || !q.deref {
+                    // Two owned fields of what a borrow points to are apart as a local's are.
+                    let beside = |q| self.owned_below(ctx, q);
+                    if above || !q.deref || beside(p) && beside(q) {
                         return above || lasting;
                     }
                 }
@@ -3170,20 +3172,21 @@ impl<'p> Checker<'p> {
         let from = if inert { 0 } else { args.len() };
         let lo = self.call_term(ctx, flow, &params, lo, args, from)?;
         let hi = self.call_term(ctx, flow, &params, hi, args, from)?;
-        let within = self.fields_within(f, origin);
+        let within = match &origin.path[..] {
+            [param, fields @ ..] => (f.params.iter().find(|p| p.name == *param))
+                .map_or_else(|| [].into(), |p| self.fields_within(&p.ty, fields)),
+            [] => [].into(),
+        };
         let id = ctx.element_node(flow, (of, within), (lo, hi), ty, span);
         flow.set(id, true);
         flow.set_origins(&ctx.locals, id, deps);
         Some(id)
     }
 
-    /// The fields `origin` names below what an argument of `f` lends, where each is held in
-    /// that storage: none past a borrow or a handle, whose target is storage of its own.
-    fn fields_within(&self, f: &Callee, origin: &OriginPath) -> Rc<[path::Step]> {
-        let [param, fields @ ..] = &origin.path[..] else {
-            return [].into();
-        };
-        let mut at = (f.params.iter().find(|p| p.name == *param)).map(|p| match &p.ty {
+    /// The fields an origin names below what a parameter of type `param` lends, where each is
+    /// held in that storage: none past a borrow or a handle, whose target is storage of its own.
+    pub(super) fn fields_within(&self, param: &Ty, fields: &[String]) -> Rc<[path::Step]> {
+        let mut at = Some(match param {
             Ty::Borrow(_, t, _) => (**t).clone(),
             t => t.clone(),
         });
@@ -3200,26 +3203,41 @@ impl<'p> Checker<'p> {
         held.collect::<Option<_>>().unwrap_or_else(|| [].into())
     }
 
-    /// Whether element nodes with ancestor chains `a` and `b` (`element_ancestors`) may share
-    /// an element on this path: they lend the same storage and the facts do not separate
-    /// their ranges, one ending before the other starts or both one element at indexes the
-    /// facts make differ (R-Disjoint clause 3). A range of a view lies inside the view's
-    /// range, so the nearest ancestors that lend from one storage are compared (sub-ranges of
-    /// disjoint ranges are disjoint).
+    /// Whether element nodes `a` and `b` may share an element on this path: they lend the same
+    /// storage and the facts do not separate their ranges, one ending before the other starts
+    /// or both one element at indexes the facts make differ (R-Disjoint clause 3). A range of a
+    /// view lies inside the view's range, so the nearest ancestors that lend from one storage
+    /// are compared (sub-ranges of disjoint ranges are disjoint), for each of the views either
+    /// may be a range of. `seen` holds the pairs answered, one being answered as overlapping.
     /// `facts` caches this path's facts with every range bound's type range: bounds are ghost
     /// terms, so one's range says nothing of another's.
     fn elements_overlap(
         &self,
         ctx: &Ctx,
         flow: &Flow,
-        (a, b): (&[usize], &[usize]),
-        facts: &mut Option<Facts>,
+        (a, b): (usize, usize),
+        (seen, facts): (&mut BTreeMap<(usize, usize), bool>, &mut Option<Facts>),
     ) -> bool {
-        for &ax in a {
-            for &ay in b {
-                let (x, y) = (&ctx.nodes.elements[&ax], &ctx.nodes.elements[&ay]);
-                if x.of.is_disjoint(&y.of) {
-                    continue;
+        if let Some(&known) = seen.get(&(a, b)) {
+            return known;
+        }
+        seen.insert((a, b), true);
+        let (x, y) = (&ctx.nodes.elements[&a], &ctx.nodes.elements[&b]);
+        let mut apart = None;
+        let mut overlap = |p: usize, q: usize| {
+            if p != q {
+                // `a` lies in `p` and `b` in `q`, so what they share both views do.
+                let (up, over) = (ctx.is_element(p), ctx.is_element(q));
+                let mut meet = |pair| self.elements_overlap(ctx, flow, pair, (seen, facts));
+                return (up || over)
+                    && (!(up && over) || meet((p, q)))
+                    && (!up || meet((p, b)))
+                    && (!over || meet((a, q)));
+            }
+            !*apart.get_or_insert_with(|| {
+                // Ranges of two fields of one storage share nothing, whatever their bounds.
+                if loanstate::spots_apart(&x.at, &y.at, None) {
+                    return true;
                 }
                 let f = facts.get_or_insert_with(|| {
                     let bounds: Vec<Affine> = (ctx.nodes.elements.values())
@@ -3228,13 +3246,14 @@ impl<'p> Checker<'p> {
                     self.facts_with_ranges(ctx, flow, &bounds)
                 });
                 let one = |r: &ElementRange| f.entails(r.hi, r.lo, 1);
-                let apart = f.entails(x.hi, y.lo, 0)
+                f.entails(x.hi, y.lo, 0)
                     || f.entails(y.hi, x.lo, 0)
-                    || (one(x) && one(y) && f.entails_atom(Atom::Ne(x.lo, y.lo)));
-                return !apart;
-            }
-        }
-        a.is_empty() || b.is_empty()
+                    || (one(x) && one(y) && f.entails_atom(Atom::Ne(x.lo, y.lo)))
+            })
+        };
+        let meet = (x.of.iter()).any(|&p| y.of.iter().any(|&q| overlap(p, q)));
+        seen.insert((a, b), meet);
+        meet
     }
 
     /// Whether what one value reaches meets what another writes, both as `reach_atoms` and
@@ -3265,14 +3284,14 @@ impl<'p> Checker<'p> {
             ctx.locals[y].kind != LocalKind::Frame
                 && (chain(x).iter()).any(|e| ctx.nodes.elements[e].of.contains(&y))
         };
-        let mut facts = None;
+        let (mut seen, mut facts) = (BTreeMap::new(), None);
         a.iter().any(|&x| {
             b.iter().any(|&y| {
                 part(x, y)
                     || part(y, x)
                     || !chain(x).is_empty()
                         && !chain(y).is_empty()
-                        && self.elements_overlap(ctx, flow, (chain(x), chain(y)), &mut facts)
+                        && self.elements_overlap(ctx, flow, (x, y), (&mut seen, &mut facts))
             })
         })
     }

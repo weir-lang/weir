@@ -360,10 +360,10 @@ theorem fr_sharedNode : Fr sharedNode := by unfold sharedNode; fr_tac
 fr_register fr_sharedNode
 theorem fr_shapeOf (ss b) : Fr (shapeOf ss b) := by unfold shapeOf; fr_tac
 fr_register fr_shapeOf
-theorem fr_retireVariantsBut (ts k) : Fr (retireVariantsBut ts k) := by
+theorem fr_retireVariantsBut (ts k a) : Fr (retireVariantsBut ts k a) := by
   unfold retireVariantsBut; fr_tac
 fr_register fr_retireVariantsBut
-theorem fr_retireVariantsBy (ts k w) : Fr (retireVariantsBy ts k w) := by
+theorem fr_retireVariantsBy (ts k w q) : Fr (retireVariantsBy ts k w q) := by
   unfold retireVariantsBy; fr_tac
 fr_register fr_retireVariantsBy
 theorem fr_placeWriter (r) : Fr (placeWriter r) := by unfold placeWriter; fr_tac
@@ -516,7 +516,7 @@ theorem fr_destroyEnds (p t) {os : M (List Nat)} (fr_os : Fr os) (l) : Fr (destr
 fr_register fr_destroyEnds
 theorem fr_ownWriter (a) : Fr (ownWriter a) := by unfold ownWriter; fr_tac
 fr_register fr_ownWriter
-theorem fr_handingCheck (as ts oss h ks l) : Fr (handingCheck as ts oss h ks l) := by
+theorem fr_handingCheck (as ts oss h fs ks l) : Fr (handingCheck as ts oss h fs ks l) := by
   unfold handingCheck; fr_tac
 fr_register fr_handingCheck
 theorem fr_mutOperands (as ts pts es oss h fs ks c l) :

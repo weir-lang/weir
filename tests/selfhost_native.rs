@@ -27,7 +27,7 @@ use weir::Analysis;
 use weir::native::{self, BuildOpts, EmitOpts, OptLevel, compile_llvm};
 
 /// How many of `programs` the backend compiles.
-const COMPILED: usize = 2711;
+const COMPILED: usize = 2770;
 
 /// How many of `surface_programs` the whole compiler, `selfhost/weirc.weir`, compiles.
 const COMPILED_WHOLE: usize = 1979;
@@ -51,7 +51,7 @@ const MORE: [&str; 1] = ["tests/corpus/accept/A-shield-around-resume-clause.w"];
 /// The tracked programs `weir run` takes another way than the two compilers past the default coins:
 /// it numbers its scheduler's choices among a program's, and answers a linked handler as its model
 /// may (W-Root clause 6).
-const OTHER_WAY: [&str; 8] = [
+const OTHER_WAY: [&str; 9] = [
     "examples/ffi/sqlite/sqlite.weir",
     "tests/corpus/accept/A-exec-held-hop-moves-continuation.w",
     "tests/corpus/accept/A-exec-held-inline-stays.w",
@@ -60,6 +60,7 @@ const OTHER_WAY: [&str; 8] = [
     "tests/surface/accept/A-exit-serve-nursery.weir",
     "tests/surface/accept/A-foreign-effect.weir",
     "tests/surface/accept/A-foreign-mock.weir",
+    "tests/std/net_cancel_in_sleep.weir",
 ];
 
 /// The programs whose value or trace on threads is the schedule's.

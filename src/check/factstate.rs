@@ -1799,11 +1799,13 @@ impl Subject {
 }
 
 /// The elements `lo..hi` of the storage nodes `of` an `Element` node stands for, or of the
-/// storage at the fields `within` of each.
+/// storage at the fields `within` of each; `at`, where in that storage they lie, by the loans
+/// they were lent through (`Checker::element_spots`).
 #[derive(Clone, Debug)]
 pub(super) struct ElementRange {
     pub(super) of: BTreeSet<usize>,
     pub(super) within: Rc<[path::Step]>,
+    pub(super) at: Rc<[loanstate::Spot]>,
     pub(super) lo: Affine,
     pub(super) hi: Affine,
 }

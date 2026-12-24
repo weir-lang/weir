@@ -8,7 +8,7 @@ A program chooses one executor in `main` and installs it once. The code under it
 | `Evented(slots(), 2, atomic(false))` of `std::net` | tasks, the clock, files and sockets, many connections on few threads | `Net` |
 | `Blocking(slots(), atomic(false))` of `std::net` | the same, a thread for each task that waits | `Net` |
 
-`main` needs `Alloc, Reactor, Sys, Threads` for each, and `Lock` for a `Mutex`, `Join` or `Channel`. The `with` answers `Unit` and ends once every task has. Read `weir doc std::net` or `weir doc std::task` for what is not here.
+`main` needs `Alloc, Reactor, Sys, Threads` for each, and `Lock` for a `Mutex`, `Join` or `Channel`. The `with` ends once every task has and answers its body's value, which takes `Panic` too. Read `weir doc std::net` or `weir doc std::task` for what is not here.
 
 ## Rules
 
@@ -58,8 +58,7 @@ fn costs(xs: &[u64]) -> Buf<u64> with Alloc, Lock, Panic, Tasks {
 }
 
 fn main() with Alloc, Lock, Panic, Reactor, Stdout, Sys, Threads {
-    let all: Buf<u64> = Buf::new();
-    with Pool(slots(), 4, atomic(false)) { all = costs(&[27, 97, 1]) };
+    let all = with Pool(slots(), 4, atomic(false)) { costs(&[27, 97, 1]) };
     println(f"{all:?}")
 }
 
@@ -135,14 +134,16 @@ impl Server {
     }
 }
 
-// `with Evented` answers `Unit`: a result leaves it by a local declared outside.
-fn main() -> ExitCode with Alloc, Reactor, Stderr, Sys, Threads {
-    let served = Ok(());
+// `with Evented` answers its body's value, which takes `Panic`.
+fn main() -> ExitCode with Alloc, Panic, Reactor, Stderr, Sys, Threads {
     with ToStderr(Info);
-    with Evented(slots(), 2, atomic(false)) {
+    let served = with Evented(slots(), 2, atomic(false)) {
         match Server::bind(Addr::loopback(7000)) {
-            Ok(server) => server.serve(),
-            Err(e) => served = Err(e),
+            Ok(server) => {
+                server.serve();
+                Ok(())
+            },
+            Err(e) => Err(e),
         }
     };
     if let Err(e) = served {
