@@ -1,0 +1,77 @@
+// What `DeriveId` numbers, and a table whose id type has run out: the row that would need the 257th
+// `u8` is destroyed by the panic, and the table and its ids stay as they were.
+use std::id::{BitSet, DeriveId, Id, Interner, Table};
+use std::string::{String};
+use std::test::{assert, assert_eq, expect_panic};
+
+struct Small(u8): forget copy;
+
+impl Id for Small = DeriveId;
+
+// An id over an id, and one with a parameter it does not hold.
+struct Outer(Small): forget copy;
+
+impl Id for Outer = DeriveId;
+
+struct Of<T>(u32): forget copy;
+
+impl<T> Id for Of<T> = DeriveId;
+
+enum Side: forget copy {
+    Left,
+    Middle,
+    Right,
+}
+
+impl Id for Side = DeriveId;
+
+// Of no shape an id has.
+struct Two(u8, u8): forget copy;
+
+impl Id for Two = DeriveId;
+
+fn main() -> usize with Alloc, Panic {
+    assert_eq(Small::of(255).map(|i| i.index()), Some(255));
+    assert(Small::of(256).is_none(), "a `u8` past its last");
+    assert_eq(Outer::of(9).map(|i| i.0.0), Some(9));
+    assert(Outer::of(256).is_none(), "one over it");
+    let i: Of<String> = Of(70000);
+    assert_eq(i.index(), 70000);
+    assert(Side::of(1) is Some(Side::Middle), "a variant by its place");
+    assert(Side::of(3).is_none(), "past the last variant");
+    assert(Two::of(0).is_none(), "two fields name no row");
+
+    let sides: BitSet<Side> = BitSet::new();
+    sides.insert(Side::Right);
+    sides.insert(Side::Left);
+    assert(!sides.contains(Side::Middle), "never added");
+    assert_eq(sides.iter().map(|s: Side| s.index()).sum(), 2);
+
+    let t: Table<Small, String> = Table::new();
+    let met: Interner<Small, usize> = Interner::new();
+    for n in 0..256 {
+        t.push(String::from_fmt(f"{n}"));
+        met.id(n * 3);
+    };
+    let m = expect_panic(|| {
+        t.push(String::from_str("one more"));
+    });
+    assert_eq(m, "a table has no more rows than its id type has numbers");
+    assert_eq(t.len(), 256);
+    assert_eq(t.at(Small(255)).as_bytes(), b"255");
+    // A value met needs no new number.
+    assert_eq(met.id(30).index(), 10);
+    expect_panic(|| {
+        met.id(1);
+    });
+    assert_eq(met.len(), 256);
+    assert(met.id_of(&1).is_none(), "refused");
+    expect_panic(|| {
+        t.truncate(3);
+        t.at(Small(3));
+    });
+    t.len()
+}
+
+//> outcome: value 3
+//> trace:

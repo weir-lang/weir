@@ -9,6 +9,7 @@ use elab::core::{FnId, HandlerId};
 use elab::cx::{Cx};
 use elab::hir;
 use elab::hir::{Atom, Expr, ExprId, FileId, FnRow, Recv, TBound};
+use elab::forward;
 use elab::name::{Name, NONE, SELF_PARAM, SELF_PARAM_TY, SELF_TY};
 use elab::prog::{Answer, Canon, CanonBound, Clause, Effect, Handler, HandlerText, Held, Item, Op};
 use elab::prog::{CanonId, Param, Sort, TParam, Trait};
@@ -403,8 +404,8 @@ fn instance(cx: &mut Cx, e: EffectId, args: List<TyId>) -> Binds with Alloc, Pan
 
 // A handler's effect, row, fields and clauses' heads, and its answer where that is written.
 pub fn handler(cx: &mut Cx, id: HandlerId, text: hir::Item) with Alloc, Panic, Refuse {
-    let hir::Item::Handler(h) = text else { return };
-    let h = cx.hir.handlers[usize::from(h)];
+    let hir::Item::Handler(row_of) = text else { return };
+    let h = cx.hir.handlers[usize::from(row_of)];
     let r = in_signature(h.tparams);
     let b = Binders::new(Site::Clauses);
     for p in rows(&cx.hir.tparams, h.tparams) { b.taken.push(p.name) };
@@ -430,7 +431,12 @@ pub fn handler(cx: &mut Cx, id: HandlerId, text: hir::Item) with Alloc, Panic, R
     } else {
         None
     };
-    let clauses = clause_heads(cx, e, args, h.clauses, r);
+    let written = h.clauses;
+    if let Some(to) = h.forward {
+        written = forward::clauses(cx, h, e, &b, to);
+        cx.hir.handlers[usize::from(row_of)].clauses = written
+    };
+    let clauses = clause_heads(cx, e, args, written, r);
     let caps = cx.types.caps.list(&b.caps);
     let fields = put(&mut cx.prog.params, &fields);
     let to = &mut cx.prog.handlers[usize::from(id.0)];

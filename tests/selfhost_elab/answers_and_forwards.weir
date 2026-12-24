@@ -1,0 +1,133 @@
+// Clauses that answer their op where a `with`, a loop, a closure or what a scope owns stands between
+// an early answer and the clause, and `..c` over a generic effect and a handler with a `finally`.
+use std::result::{catch};
+
+effect Dev {
+    fn step(n: Int) -> Result<Int, Int>;
+}
+
+effect File {
+    once fn read(n: Int) -> Result<Int, Int>;
+    once fn write(n: Int) -> Option<Int>;
+    linear fn close(n: Int);
+    fallible fn need(n: Int) -> Int;
+}
+
+effect Keep<T> {
+    fn get() -> T;
+    once fn put(v: T) -> T;
+}
+
+struct Owned {
+    n: Int,
+} drop {
+    event("dropped")
+}
+
+handler Bench: shared for Dev {
+    fn step(n) {
+        if n < 5 { Ok(n *% 10) } else { Err(n) }
+    }
+}
+
+handler More: shared for Dev with Dev {
+    fn step(n) {
+        step(n -% 1)
+    }
+}
+
+handler Disk: shared for File with Dev, Throw<Int>, Alloc {
+    fn read(n) {
+        let held = Box::new(Owned { n });
+        let got = {
+            with More;
+            let first = step(n)?;
+            if first == 0 { return Err(-1) };
+            first
+        };
+        Ok(got +% held.n)
+    }
+    fn write(n) {
+        let all = 0;
+        'out: loop {
+            for i in 0..n {
+                if i == 7 { return None };
+                if i == 4 { break 'out };
+                let pick = |x: Int| {
+                    if x > 2 { return x };
+                    0
+                };
+                all +%= pick(i)
+            };
+            break
+        };
+        if all == 0 { throw(n) };
+        Some(all)
+    }
+    fn close(n) {
+        if n == 0 { return };
+        event("closed")
+    }
+    fn need(n) {
+        n
+    }
+}
+
+handler Loud: shared for File with File {
+    once fn read(n) {
+        event("read");
+        let r = read(n)?;
+        Ok(r +% 1)
+    }
+    finally {
+        event("done")
+    }
+    ..File
+}
+
+handler Cell(v: Int): shared for Keep<Int> {
+    fn get() {
+        self.v
+    }
+    fn put(v) {
+        v +% self.v
+    }
+}
+
+handler Above: shared for Keep<Int> with up: Keep<Int> {
+    fn get() {
+        up.get() +% 100
+    }
+    ..up
+}
+
+fn main() -> Int with Alloc {
+    with Bench;
+    let r = catch::<Int, Int>(|| {
+        with Disk;
+        with Loud;
+        let a = match read(3) {
+            Ok(n) => n,
+            Err(e) => e,
+        };
+        let b = match read(1) {
+            Ok(n) => n,
+            Err(e) => e,
+        };
+        let c = match read(9) {
+            Ok(n) => n,
+            Err(e) => e,
+        };
+        close(0);
+        close(1);
+        a *% 1000 +% b *% 100 +% c *% 10 +% (write(5) ?? 0) +% need(2)
+    });
+    let thrown = catch::<Int, Int>(|| {
+        with Disk;
+        with Loud;
+        write(2) ?? 0
+    });
+    with Cell(3);
+    with Above;
+    r.unwrap_or(-5) *% 10 +% thrown.unwrap_or(-7) +% get() +% put(4)
+}

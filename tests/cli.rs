@@ -4442,7 +4442,8 @@ fn owned_cause_hand_out_pairs_follow_loops_and_lent_payloads() {
         }\n",
     );
     assert!(
-        line(&lent, "10:5").is_some_and(|l| l.contains("`t` depends on `m`")),
+        line(&lent, "8:27")
+            .is_some_and(|l| l.contains("`t` holds a borrow of `*o`, which ends with the lock")),
         "{lent}"
     );
     assert!(!lent.contains("owned"), "{lent}");
@@ -7597,7 +7598,7 @@ fn peer_borrow_messages_name_the_store_the_glue_and_the_exit() {
         ),
         (
             "tests/corpus/reject/R-escape-self-loan-lock.w",
-            "borrow a value declared outside `m`, which outlives it",
+            "`*p` holds a borrow of `*p`, which ends with the lock",
         ),
     ] {
         let (code, _, err) = weir_in(Path::new(ROOT), &["check", "--format", "short", path]);

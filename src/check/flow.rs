@@ -1516,6 +1516,8 @@ pub(super) struct Ctx {
     pub(super) locals: Vec<LocalInfo>,
     pub(super) level: Level,
     pub(super) guards: Vec<GuardFrame>,
+    /// The `with_lock`s whose callbacks' bodies enclose the current point, innermost last.
+    pub(super) locks: Vec<Rc<LockRun>>,
     /// Levels of the `with` blocks of this function enclosing the current point.
     pub(super) withs: Vec<Level>,
     /// Per enclosing `with` of this code unit whose clauses fix its answer type, innermost
@@ -1982,6 +1984,30 @@ pub(super) struct GuardFrame {
     pub(super) ran: bool,
 }
 
+/// A `with_lock` whose callback's body is being run (`Checker::run_closure_here`): it ends
+/// where the body does, and on an abort out of the body after the guards inside it and before
+/// any guard or `with` exit outside it (`Checker::unwind`; W-ClosureBorrow clause 9).
+pub(super) struct LockRun {
+    /// `Ctx::scopes`'s length and the level at the call: what is inside is the body's.
+    pub(super) scopes: usize,
+    pub(super) level: Level,
+    /// The callback's parameter, then the stand-ins of the payload and of what it borrows.
+    pub(super) lent: Vec<usize>,
+    /// The payload's parts, and what each reached before the body ran.
+    pub(super) before: Vec<(usize, BTreeSet<usize>)>,
+    /// The nodes of the backings the payload's owners brought.
+    pub(super) brought: BTreeSet<usize>,
+    /// The loans a capture may have been given that the holder's `&mut`s may hold, which the
+    /// lent parts hold in the body and the body stored none of.
+    pub(super) given: BTreeSet<usize>,
+    /// The storage lent, and where it may lie past a handle.
+    pub(super) holder: BTreeSet<usize>,
+    pub(super) landings: Vec<super::places::Landing>,
+    /// The body's end, and the call.
+    pub(super) end: Span,
+    pub(super) span: Span,
+}
+
 /// The lexical context of a point (research/run-order.md §4.1): what its names resolve to and
 /// what encloses it, as the length of each of `Ctx`'s lexical stacks and the value of each
 /// lexical scalar there. Code that runs at another point than where it is written (a guard
@@ -1992,6 +2018,7 @@ pub(super) struct LexMark {
     pub(super) scopes: usize,
     layers: usize,
     guards: usize,
+    locks: usize,
     withs: usize,
     answers: usize,
     with_scopes: usize,
@@ -2018,6 +2045,7 @@ pub(super) struct LexTail {
     scopes: Vec<Scope>,
     layers: Vec<NameLayer>,
     guards: Vec<GuardFrame>,
+    locks: Vec<Rc<LockRun>>,
     withs: Vec<Level>,
     answers: Vec<(Level, Ty, Option<usize>)>,
     with_scopes: Vec<usize>,
@@ -2043,6 +2071,7 @@ impl Ctx {
             scopes,
             layers,
             guards,
+            locks,
             withs,
             answers,
             with_scopes,
@@ -2118,6 +2147,7 @@ impl Ctx {
             scopes: scopes.len(),
             layers: layers.len(),
             guards: guards.len(),
+            locks: locks.len(),
             withs: withs.len(),
             answers: answers.len(),
             with_scopes: with_scopes.len(),
@@ -2144,6 +2174,7 @@ impl Ctx {
             scopes,
             layers,
             guards,
+            locks,
             withs,
             answers,
             with_scopes,
@@ -2165,6 +2196,7 @@ impl Ctx {
             scopes: self.scopes.split_off(*scopes),
             layers: self.layers.split_off(*layers),
             guards: self.guards.split_off(*guards),
+            locks: self.locks.split_off(*locks),
             withs: self.withs.split_off(*withs),
             answers: self.answers.split_off(*answers),
             with_scopes: self.with_scopes.split_off(*with_scopes),
@@ -2193,6 +2225,7 @@ impl Ctx {
             scopes,
             layers,
             guards,
+            locks,
             withs,
             answers,
             with_scopes,
@@ -2213,6 +2246,7 @@ impl Ctx {
         self.scopes.extend(scopes);
         self.layers.extend(layers);
         self.guards.extend(guards);
+        self.locks.extend(locks);
         self.withs.extend(withs);
         self.answers.extend(answers);
         self.with_scopes.extend(with_scopes);
@@ -2553,6 +2587,7 @@ impl Ctx {
             has_children: _,
             // Lexical: a pass leaves them as it found them.
             guards: _,
+            locks: _,
             layers: _,
             withs: _,
             answers: _,

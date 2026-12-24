@@ -1,4 +1,5 @@
-//! A hash map, [`HashMap`], keyed by any `K: Hash + Eq` (see `std::cmp`), in any region. Methods
+//! A hash map that keeps its entries in the order their keys were inserted, [`HashMap`], keyed by
+//! any `K: Hash + Eq` (see `std::cmp`), in any region. Methods
 //! that may allocate ask for `Alloc` in the map's region (the constructors, `insert`, the three
 //! `get_or_insert` methods, `extend`, `reserve`, `shrink_to_fit`); those that destroy entries
 //! ask for `Free` there (`remove`, `retain`, `clear`, `into_iter`'s pulls); lookups need none.
@@ -81,12 +82,12 @@ struct Entry<K, V> {
 // `limit` is the number of entries that grows the table (0 with no table). A group is named by
 // its first slot, so the last one's, `tags.len() - 16`, masks a hash into a group. `hasher` is
 // the seeded state every key's hash starts from.
-/// A hash map from `K` to `V`: SwissTable-style open addressing over groups of sixteen slots,
-/// with the entries stored densely in one buffer. Lookup, insert and remove are expected O(1)
-/// (insert amortised: a new key at 3/4 load doubles the table, moving no entry; a key already
-/// present never grows it). Iteration visits entries in insertion order until a
-/// [`HashMap::remove`], which moves the last entry into the hole, and costs O(len), not
-/// O(capacity). Keys are hashed with a [`std::cmp::Hasher`]: fixed secrets for [`HashMap::new`]
+/// A hash map from `K` to `V` that iterates in the order its keys were inserted, until a
+/// [`HashMap::remove`], which moves the last entry into the hole: SwissTable-style open
+/// addressing over groups of sixteen slots, with the entries stored densely in one buffer.
+/// Lookup, insert and remove are expected O(1) (insert amortised: a new key at 3/4 load doubles
+/// the table, moving no entry; a key already present never grows it), and iteration costs O(len),
+/// not O(capacity). Keys are hashed with a [`std::cmp::Hasher`]: fixed secrets for [`HashMap::new`]
 /// (the same layout on every run), a secret seed for [`HashMap::new_randomized`] and
 /// [`HashMap::with_seed`] (for keys an attacker chooses). At most 3 · 2^30 entries; a larger map
 /// fails as an allocation does.
@@ -337,6 +338,18 @@ impl<K, V> HashMap<K, V> {
     /// copies of `copy` keys). It and its items borrow the map.
     pub fn keys(&self) -> MapKeys<K, V> {
         MapKeys { entries: &self.entries, i: 0usize }
+    }
+
+    /// The `n`th entry in the order of [`HashMap::iter`], or `None` past the last: from 0, in the
+    /// order the keys were inserted until a [`HashMap::remove`], which moves the last entry into
+    /// the hole. O(1).
+    pub fn entry_at(&self, n: usize) -> Option<(&{self} K, &V)> {
+        if n < self.entries.len() {
+            let e = &self.entries[n];
+            Some((&e.key, &e.value))
+        } else {
+            None
+        }
     }
 
     /// An iterator over the values as `&V`, in the order of [`HashMap::iter`] (`.copied()` for

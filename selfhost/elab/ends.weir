@@ -6,12 +6,13 @@ use std::map::{HashMap};
 use std::set::{HashSet};
 use ast::{Kind};
 use elab::core;
-use elab::core::{Callee, Cap, HandlerId, Node, NodeId};
+use elab::core::{BlockId, Callee, Cap, HandlerId, Node, NodeId};
 use elab::cx::{Cx};
 use elab::leave::{Deferred};
 use elab::name::{EXIT_OP, Innermost, Name, THROW_OP};
 use elab::owned::{Owned};
 use elab::place::{leaves_owner};
+use elab::prog::{Param};
 use elab::types::{BoundExpr, BoundId, BoundTerm, EffectId, Ty, TyId};
 use elab::walk::{Part, under};
 use table::{Span, rows};
@@ -278,6 +279,9 @@ pub struct Ends {
     pub boxes: Bool,
     pub consumed: Buf<Consumed>,
     pub refills: Buf<Refill>,
+    // Of a clause that answers its op, the block whose value does, until it is entered, and the
+    // clause's parameters, which are its slots.
+    pub answering: Option<(BlockId, Span<Param>)>,
     // The `with`s around the code walked whose exits are written after them, innermost last, and
     // the slots each slot may hold a borrow of (elab::leave).
     pub deferred: Buf<Deferred>,
@@ -310,6 +314,7 @@ impl Ends {
             boxes: false,
             consumed: Buf::new(),
             refills: Buf::new(),
+            answering: None,
             deferred: Buf::new(),
             holds: HashMap::new(),
             tick: 0,
@@ -496,6 +501,14 @@ impl Ends {
         self.outer(cx, Part::Node(n), &mut inner, &mut targets);
         self.slots[i].closure = Some(self.closures.len());
         self.closures.push(targets)
+    }
+
+    // Whether `n` may abort past itself.
+    pub fn may_abort(&self, cx: &Cx, n: NodeId) -> Bool with Alloc, Panic {
+        let inner: Buf<Name> = Buf::new();
+        let out: Buf<Target> = Buf::new();
+        self.outer(cx, Part::Node(n), &mut inner, &mut out);
+        !out.is_empty()
     }
 
     // Where what is under `p` may abort to, by the capabilities bound outside it: `inner` are

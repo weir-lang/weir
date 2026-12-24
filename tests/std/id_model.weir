@@ -1,0 +1,332 @@
+// `std::id`'s five types against the plainest models of them (a `Buf`, scanned): random operations
+// from a fixed-seed generator, most of them under an allocator that refuses at once or after one
+// block and grows none in place. One that is refused must leave the value as its model is, which
+// every step compares whole, by the number of each row, member and value. The texts and the refused
+// arguments are owned, so the monitors see one lost or freed twice. The value is how many
+// operations were refused.
+use std::buf::{Buf};
+use std::id::{BitSet, DeriveId, Id, IdMap, Interner, ListInterner, Table};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+struct Row(u32): forget copy;
+
+impl Id for Row = DeriveId;
+
+struct Lcg {
+    s: u64,
+}
+
+impl Lcg {
+    // A draw below `n` (`n > 0`).
+    fn below(&mut self, n: usize) -> usize with Panic {
+        self.s = self.s *% 6364136223846793005 +% 1442695040888963407;
+        (self.s >> 33).wrap::<usize>() % n
+    }
+
+    // How many allocations the next operation is granted.
+    fn quota(&mut self) -> usize with Panic {
+        match self.below(3) {
+            0 => 0,
+            1 => 1,
+            _ => 1000,
+        }
+    }
+}
+
+// Grants `left` allocations; the next ends the operation, which answers `None`.
+handler Quota<T>(mut left: usize) for Alloc in up -> Option<T> with up: Alloc {
+    fallible fn alloc(l: Layout) {
+        if self.left == 0 {
+            abort(None)
+        } else {
+            self.left -%= 1;
+            up.alloc(l)
+        }
+    }
+    fn free(p: Mem) {
+        up.free(p)
+    }
+    fn resize(_p: &mut Mem, _l: Layout) {}
+}
+
+// A text of its own for each `n` below 26.
+fn text(n: usize) -> String with Alloc {
+    let s = String::new();
+    s.push(char::from(b'a' +% n.wrap::<u8>()));
+    s
+}
+
+// One table from empty: a buffer is grown most while it is small.
+fn table(g: &mut Lcg) -> usize with Alloc, Panic {
+    let refused = 0;
+    let t: Table<Row, String> = Table::new();
+    let model: Buf<usize> = Buf::new();
+    for step in 0..12 {
+        match g.below(8) {
+            0 => {
+                let got = t.pop();
+                match (&got, model.pop()) {
+                    (Some(a), Some(b)) => assert(*a == text(b), "another row popped"),
+                    (None, None) => (),
+                    _ => Panic.panic("one is empty"),
+                }
+            },
+            1 => {
+                let n = g.below(model.len() + 2);
+                t.truncate(n);
+                model.truncate(n)
+            },
+            2 => if !model.is_empty() {
+                let k = g.below(model.len());
+                *t.at_mut(Row::of(k).unwrap()) = text(step);
+                model[k] = step
+            },
+            _ => {
+                let next = t.next_id();
+                let x = text(step);
+                let got = with Quota(g.quota()) { Some(t.push(x)) };
+                match got {
+                    Some(i) => {
+                        assert_eq(i.index(), next.index());
+                        model.push(step)
+                    },
+                    None => refused += 1,
+                }
+            },
+        };
+        assert_eq(t.len(), model.len());
+        assert_eq(t.is_empty(), model.is_empty());
+        let k = 0;
+        for i in t.ids() {
+            assert_eq(i.index(), k);
+            assert(*t.at(i) == text(model[k]), "another row");
+            k += 1
+        };
+        assert_eq(k, model.len());
+        for (i, x) in t.enumerate() { assert(*x == text(model[i.index()]), "another row's id") };
+        for (x, n) in t.iter().zip(model.iter()) { assert(*x == text(*n), "another row in order") };
+        assert(t.clone() == t, "a clone differs")
+    }
+    refused
+}
+
+fn map(g: &mut Lcg) -> usize with Alloc, Panic {
+    let refused = 0;
+    let m: IdMap<Row, String> = IdMap::new();
+    let model: Buf<Option<usize>> = Buf::new();
+    model.resize(20, None);
+    for step in 0..12 {
+        let k = g.below(20);
+        let i = Row::of(k).unwrap();
+        let was = model[k];
+        let old = if g.below(3) == 0 {
+            model[k] = None;
+            m.remove(i)
+        } else {
+            let x = text(step);
+            match with Quota(g.quota()) { Some(m.insert(i, x)) } {
+                Some(old) => {
+                    model[k] = Some(step);
+                    old
+                },
+                None => {
+                    refused += 1;
+                    was.map(text)
+                },
+            }
+        };
+        assert(old == was.map(text), "another value was there");
+        let held = model.iter().filter(|v| v.is_some()).count();
+        assert_eq(m.iter().count(), held);
+        let last = None;
+        for (i, x) in &m {
+            assert(last < Some(i.index()), "out of order");
+            last = Some(i.index());
+            assert(Some(x.clone()) == model[i.index()].map(text), "another value")
+        };
+        for k in 0..22 {
+            let want = if k < 20 { model[k].is_some() } else { false };
+            assert_eq(m.contains_key(Row::of(k).unwrap()), want)
+        };
+        if let Some(x) = m.get_mut(i) { x.push('.') };
+        if let Some(x) = m.get_mut(i) {
+            x.pop();
+        }
+    }
+    refused
+}
+
+const WIDE: usize = 130;
+
+// The set of the numbers `model` marks.
+fn is_model(s: &BitSet<u32>, model: &[Bool; WIDE]) with Alloc, Panic {
+    let next = 0usize;
+    for i in s.iter() {
+        let i = usize::from(i);
+        for k in next..i { assert(!model[k], "a member is missed") };
+        assert(model[i], "no member of the model's");
+        next = i + 1
+    };
+    for k in next..WIDE { assert(!model[k], "a member is missed at the end") };
+    let n = 0;
+    for k in 0..WIDE {
+        assert_eq(s.contains(u32::try_from(k).unwrap()), model[k]);
+        if model[k] { n += 1 }
+    };
+    assert_eq(s.len(), n);
+    assert_eq(s.is_empty(), n == 0);
+    let again: BitSet<u32> = BitSet::new();
+    for i in s.iter() {
+        again.insert(i);
+    };
+    assert(again == *s, "one content is two values")
+}
+
+fn sets(g: &mut Lcg) -> usize with Alloc, Panic {
+    let refused = 0;
+    let a: BitSet<u32> = BitSet::new();
+    let (x, y) = ([false; WIDE], [false; WIDE]);
+    // Each round makes another `b`, of up to 3 words, and moves `a` by it.
+    for round in 0..6 {
+        let b: BitSet<u32> = BitSet::new();
+        y = [false; WIDE];
+        let top = 1 + g.below(WIDE);
+        for _ in 0..g.below(12) {
+            let k = g.below(top);
+            let i = u32::try_from(k).unwrap();
+            if g.below(4) == 0 {
+                assert_eq(b.remove(i), y[k]);
+                y[k] = false
+            } else {
+                match with Quota(g.quota()) { Some(b.insert(i)) } {
+                    Some(fresh) => {
+                        assert_eq(fresh, !y[k]);
+                        y[k] = true
+                    },
+                    None => refused += 1,
+                }
+            }
+        };
+        is_model(&b, &y);
+        let within = true;
+        for k in 0..WIDE { if x[k] && !y[k] { within = false } };
+        assert_eq(a.is_subset(&b), within);
+        match round % 4 {
+            0 => {
+                a.intersect_with(&b);
+                for k in 0..WIDE { x[k] = x[k] && y[k] }
+            },
+            1 => {
+                a.difference_with(&b);
+                for k in 0..WIDE { x[k] = x[k] && !y[k] }
+            },
+            _ => {
+                let grows = false;
+                for k in 0..WIDE { if y[k] && !x[k] { grows = true } };
+                match with Quota(g.quota()) { Some(a.union_with(&b)) } {
+                    Some(grew) => {
+                        assert_eq(grew, grows);
+                        for k in 0..WIDE { x[k] = x[k] || y[k] }
+                    },
+                    None => refused += 1,
+                }
+            },
+        };
+        is_model(&a, &x)
+    }
+    a.clear();
+    is_model(&a, &[false; WIDE]);
+    // A union refused the word it needs has not taken the member that needed none.
+    let (few, more): (BitSet<u32>, BitSet<u32>) = (BitSet::new(), BitSet::new());
+    few.insert(1);
+    more.insert(2);
+    more.insert(100);
+    assert(with Quota(0) { Some(few.union_with(&more)) }.is_none(), "it needs a word");
+    assert(few.contains(1) && few.len() == 1, "a refused union took a member");
+    refused
+}
+
+fn interners(g: &mut Lcg) -> usize with Alloc, Panic {
+    let refused = 0;
+    let names: Interner<Row, String> = Interner::new();
+    let model: Buf<usize> = Buf::new();
+    for _ in 0..24 {
+        let n = g.below(12);
+        let x = text(n);
+        let met = model.position(|&m| m == n);
+        assert_eq(names.id_of(&x).map(|i| i.index()), met);
+        assert_eq(names.id_of_view(x.as_bytes()).map(|i| i.index()), met);
+        let quota = g.quota();
+        let got = if g.below(2) == 0 {
+            with Quota(quota) { Some(names.id(x)) }
+        } else {
+            let got = with Quota(quota) {
+                Some(
+                    names.id_view(x.as_bytes(), |_| {
+                        assert(met.is_none(), "made for a value met");
+                        text(n)
+                    }),
+                )
+            };
+            destroy x;
+            got
+        };
+        match got {
+            Some(i) => {
+                assert_eq(i.index(), met ?? model.len());
+                if met.is_none() { model.push(n) }
+            },
+            None => {
+                assert(met.is_none(), "a value met allocates");
+                refused += 1
+            },
+        };
+        assert_eq(names.len(), model.len());
+        for i in names.ids() { assert(*names.at(i) == text(model[i.index()]), "another value") };
+        for (x, n) in names.iter().zip(model.iter()) {
+            assert(*x == text(*n), "another value in order")
+        }
+    }
+    refused
+}
+
+fn lists(g: &mut Lcg) -> usize with Alloc, Panic {
+    let refused = 0;
+    let l: ListInterner<Row, u8> = ListInterner::new();
+    let model: Buf<Buf<u8>> = Buf::new();
+    model.push(Buf::new());
+    for _ in 0..24 {
+        let xs: Buf<u8> = Buf::new();
+        for _ in 0..g.below(4) { xs.push(if g.below(3) == 0 { 1 } else { 0 }) };
+        let met = model.position(|m| *m == xs);
+        match with Quota(g.quota()) { Some(l.id(&xs)) } {
+            Some(i) => {
+                assert_eq(i.index(), met ?? model.len());
+                if met.is_none() { model.push(xs) }
+            },
+            None => {
+                assert(met.is_none(), "a list met allocates");
+                refused += 1
+            },
+        };
+        assert_eq(l.len(), model.len());
+        for m in &model, k in 0.. { assert(l.at(Row::of(k).unwrap()) == &m[..], "another list") }
+    }
+    refused
+}
+
+fn main() -> usize with Alloc, Panic {
+    let g = Lcg { s: 7 };
+    let (t, m) = (0, 0);
+    for _ in 0..3 {
+        t += table(&mut g);
+        m += map(&mut g)
+    };
+    let n = [t, m, sets(&mut g), interners(&mut g), lists(&mut g)];
+    for k in n { assert(0 < k, "nothing was refused") };
+    n.iter().copied().sum()
+}
+
+//> outcome: value 29
+//> trace:

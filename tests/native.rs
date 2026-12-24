@@ -5029,7 +5029,7 @@ fn echo_two_clients(port: u16, server: &Server) -> Result<(), String> {
     use std::io::{Read, Write};
     for i in 0..2 {
         let mut s = connect_when_listening(port, server).map_err(|e| format!("client {i}: {e}"))?;
-        let timeout = Some(Duration::from_secs(10));
+        let timeout = Some(Duration::from_secs(120));
         s.set_read_timeout(timeout).map_err(|e| e.to_string())?;
         s.set_write_timeout(timeout).map_err(|e| e.to_string())?;
         s.write_all(&[7])
@@ -5044,15 +5044,16 @@ fn echo_two_clients(port: u16, server: &Server) -> Result<(), String> {
     Ok(())
 }
 
-/// Calls `f` every 10 ms until it answers, for at most 10 s; then the error is `what` timed out.
+/// Calls `f` every 10 ms until it answers, for at most 120 s, which a hang alone passes on a
+/// loaded host; then the error is `what` timed out.
 fn poll<T>(what: &str, mut f: impl FnMut() -> Option<Result<T, String>>) -> Result<T, String> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         if let Some(r) = f() {
             return r;
         }
         if Instant::now() >= deadline {
-            return Err(format!("{what}: no answer within 10s"));
+            return Err(format!("{what}: no answer within 120s"));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -9446,17 +9447,17 @@ fn curl(args: &[&str]) -> Result<String, String> {
 }
 
 /// Sends `req` on a new connection and reads the reply to end of stream: the server must
-/// close the connection within 10 s.
+/// close the connection within 120 s.
 fn raw_request(port: u16, req: &[u8]) -> Result<String, String> {
     use std::io::{ErrorKind, Read, Write};
     let mut s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("connect: {e}"))?;
-    s.set_read_timeout(Some(Duration::from_secs(10)))
+    s.set_read_timeout(Some(Duration::from_secs(120)))
         .map_err(|e| e.to_string())?;
     s.write_all(req).map_err(|e| format!("send: {e}"))?;
     let mut reply = Vec::new();
     match s.read_to_end(&mut reply) {
         Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-            Err("the connection did not close within 10s".into())
+            Err("the connection did not close within 120s".into())
         }
         Err(e) => Err(format!("recv: {e}")),
         Ok(_) => Ok(String::from_utf8_lossy(&reply).into_owned()),

@@ -1062,10 +1062,9 @@ Its steps, each in its own process group, numbered (logs, failures) in this orde
   Lake's content-addressed cache reuses every module a branch's own build made);
 - `MODEL_DIFF_PIN=1 just model-diff` (re-pins `model/inside.txt`, fails on a disagreement);
 - fail when the blessing or the pin moved or added a file (the branch merges master and blesses in its own worktree, where the moved interface is reviewed: the landing never commits a blessing);
-- when the merge touches `model/`, `src/check/` or `scripts/matrices.py`, `just model-matrices-diff` (`kw` against weir over every route matrix's programs inside Kernel W, decision 8160: a row of `model/matrix-disagreements.txt` no longer reported, a new disagreement or an `unclassified` row fails the landing;
-  498 s wall on 10 hyperthreads with weir and `kw` built, 232,401 programs, 16,543 inside, at `1f87909d5` with decisions 8168 and 8169, so whole on a checker merge too, decision 8173),
+- when the merge touches `model/` or `scripts/matrices.py` (one moving the checker alone leaves it to `just background`, decision 16341), `just model-matrices-diff` (`kw` against weir over every route matrix's programs inside Kernel W, decision 8160: a row of `model/matrix-disagreements.txt` no longer reported, a new disagreement or an `unclassified` row fails the landing;
+  498 s wall on 10 hyperthreads with weir and `kw` built, 232,401 programs, 16,543 inside, at `1f87909d5` with decisions 8168 and 8169),
   and when it touches only matrix directories, `just model-matrices-diff <names>` over the matrices whose directory it adds or changes;
-- when the merge touches tests/corpus/accept, `corpus_accept_differential` (every accept case run natively);
 - `just matrices <names>` on the landing tree's release build (`WEIR` unset) over every matrix whose directory the merge adds or changes and, when it touches `src/check/`, the 13 loan and entry matrices (depth, handle-copy, state-handle, op-result, op-result-field, loan-lent, loan-hunt, loan-handle-field, holder-write, entry-identity, entry-hunt, entry-child, entry-exit;
   609 CPU-s at the base) and the product matrix (262 CPU-s at `38c1220ec` with its pair rows and guard writers, decisions 8260, 8269;
   830.7 CPU-s cold on 4 cpus at `68f713bf0` with its widened values, 120,622 programs, decision 8462);
@@ -1077,7 +1076,7 @@ Its steps, each in its own process group, numbered (logs, failures) in this orde
 The order they start in (decision 10610): the two checks; the release build; once the build passed, the blessing beside `just model` and model-diff;
 once the blessing ended, what it moved is read (the pin, in model/, once model-diff ended: no other step writes there) and every other step starts, `model-matrices-diff` once model-diff ended, each test binary once built.
 The cpus are the caller's affinity mask, a core's two threads together (decision 10613):
-each test binary, the matrices, `model-matrices-diff` and the native differential holds whole cores of its own, as `scripts/land_sched.py plan` decides (decision 12350): its width is its share of the mask in proportion to the CPU-seconds it spent at the last landing among all the work left, the binaries still building and what the running jobs have left counted;
+each test binary, the matrices and `model-matrices-diff` hold whole cores of their own, as `scripts/land_sched.py plan` decides (decision 12350): its width is its share of the mask in proportion to the CPU-seconds it spent at the last landing among all the work left, the binaries still building and what the running jobs have left counted;
 the costs are in `.git/weir-land-costs` (read from `times`, so a new landing tree plans with the old one's; a job never recorded is taken as the costliest), and no job is planned to end the work in under a minute;
 the costliest queued job starts once half its width is free, and behind one that cannot, a job starts only on its whole width;
 a test binary runs as many workers as its width (`WEIR_TEST_JOBS`, `RUST_TEST_THREADS`) and takes the cpus freed later up to that many, its processes re-pinned, before any queued job starts;
@@ -1098,7 +1097,7 @@ the next `just land` reports the interrupted landing from `.git/weir-land.state`
 - a checker change runs the 14 matrices with `WEIR` unset;
 - a branch changing `src/` lands calling no mutation recipe, `refs/weir/mutated` where it was;
 - a branch changing `model/` runs `just model` and one changing only `docs/` does not;
-- a branch changing `model/` or `src/check/` runs `model-matrices-diff` whole and one adding a matrix runs it over that matrix, while one changing only `docs/`, or `src/` outside the checker, does not;
+- a branch changing `model/` runs `model-matrices-diff` whole and one adding a matrix runs it over that matrix, while one changing only `docs/` or `src/` does not;
 - a branch that gains a commit mid-gate lands as it was, and the last line names the move;
 - each test binary runs from the landing tree with cargo's environment, and one failing while the other runs leaves the other to run to its end, the last line naming the failed one's log;
 - a SIGTERM while the playground check and a test binary run stops both, and no landing calls a mutation recipe;

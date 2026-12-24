@@ -1774,7 +1774,7 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **R-handout-trait-fielded-lends-field** ❌ R-HandOut: a user handler with a field for a trait effect hands out, from an op declaring no origins, the `&mut` its `Box` field holds; `g`, handed it as a capability parameter, stores a borrow of its own local through the result
 
-**R-loan-lock-cap-op-self-loan** ❌ R-Loan: a function locks the `&Mutex` its capability's op hands out and stores a borrow of the payload into the payload; `main` destroys the mutex, whose glue reads it
+**R-loan-lock-cap-op-self-loan** ❌ R-Escape: a function locks the `&Mutex` its capability's op hands out and stores a borrow of the payload into the payload; `main` destroys the mutex, whose glue reads it
 
 **A-shape-result-payload-two-hops** ✅ R-ShapeStable: a result with no declared origins may borrow into the payload of `**p`, two borrows down from parameter `p` (decision 5340): the caller ties it to its own variant node of `e`. Formerly R-ShapeStable at `get`.
 
@@ -9659,7 +9659,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-escape-self-loan-held-task** ❌ R-Escape: a value holding a loan of its nested field moved into a `held` task of a `strict cross` executor (decision 10790)
 
-**R-escape-self-loan-lock** ❌ R-Escape: `p.x.peer = &p.a` under `with_lock` leaves the mutex holding a loan of its own payload, then `destroy m` (decision 12634)
+**R-escape-self-loan-lock** ❌ R-Escape: `p.x.peer = &p.a` under `with_lock` leaves the payload holding a borrow of itself past the lock, then `destroy m` (decisions 12634, 16240)
 
 **A-escape-self-loan-lock-outside** ✅ trace one, leaf: a locked callback stores into its payload a borrow of a value declared outside the mutex, destroyed after it (decision 12634)
 
@@ -12431,19 +12431,47 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 
 **R-lock-callback-param-passed-on** ❌ R-Envelope
 
+**A-lock-ends-abort** ✅ R-lock-ends-abort's neighbours: a guard inside the callback repairs the holder before the abort leaves the lock; a borrow copied out, and one stored in, on a path that aborts, while what they borrow lives (decision 16240)
+
+**R-lock-ends-abort** ❌ R-Escape: a callback stores a borrow of its payload and aborts past the lock (decision 16240)
+
+**R-lock-ends-abort-copied-out** ❌ R-Escape: a callback copies out a borrow its payload holds and aborts, and what it borrows ends before the copy's use (decision 16240)
+
+**R-lock-ends-abort-stored-in** ❌ R-Escape: a callback stores a borrow into its payload and aborts, and what it borrows ends before the payload is read (decision 16240)
+
+**R-lock-ends-box-payload** ❌ R-Escape: a borrow into a `Box` payload is kept past the lock under which the box is replaced (decision 16240)
+
+**R-lock-ends-callee** ❌ R-Escape: a function's `with_lock` callback stores a borrow of a parameter's payload through its `&mut` parameter (decision 16240)
+
+**R-lock-ends-capture-field** ❌ R-Escape: a `with_lock` callback stores a borrow of the payload in a captured struct's field, read after another lock wrote the payload (decision 16240)
+
+**A-lock-ends-exempt** ✅ R-lock-ends-capture-field's neighbours: a borrow the payload holds is copied out, or reborrowed where it is shared; a borrow of the payload stored and overwritten under the lock (decision 16240)
+
+**R-lock-ends-guard-repairs** ❌ R-Escape: an `on_abort` guard outside the callback reads the borrow of the payload the callback kept, then overwrites it (decision 16240)
+
+**R-lock-ends-held-mut** ❌ R-Escape: a callback keeps a borrow taken through the `&mut` its payload holds (decision 16240)
+
+**R-lock-ends-loop-abort** ❌ R-Escape: in a loop, a callback keeps a borrow taken through the `&mut` its payload holds and aborts past the lock and the loop (decision 16240)
+
+**R-lock-ends-nested** ❌ R-Escape: a callback stores a borrow of its payload into another mutex's payload (decision 16240)
+
+**R-lock-ends-option-mut** ❌ R-Escape: a callback stores a borrow of its payload through a captured `Option<&mut &Int>` (decision 16240)
+
+**R-lock-ends-own-payload** ❌ R-Escape: a callback stores a borrow of one field of the payload into another field of it (decision 16240)
+
 **R-lock-moved-contended** ❌ R-Envelope
 
 **R-lock-moved-thread** ❌ R-Envelope
 
 **R-lock-payload-borrow-stored-out** ❌ R-Escape: a `with_lock` callback stores a borrow of the payload through a captured `&mut`, and the mutex is destroyed before that borrow's use
 
-**R-lock-payload-borrow-stored-out-par** ❌ R-Par: R-lock-payload-borrow-stored-out on two `par` branches: each branch keeps a borrow of the shared payload past its lock and writes through it, a data race
+**R-lock-payload-borrow-stored-out-par** ❌ R-Par, R-Escape: R-lock-payload-borrow-stored-out on two `par` branches: each branch keeps a borrow of the shared payload past its lock and writes through it, a data race
 
 **R-lock-payload-borrow-stored-through-param** ❌ R-Store: a `with_lock` callback stores a borrow of a local mutex's payload through the caller's `&mut` parameter (decision 3850)
 
 **R-lock-payload-inner-borrow-stored-out** ❌ R-Escape: a `with_lock` callback copies the borrow a `Mutex[&Int]` payload holds out through a captured `&mut`, and the borrowed local's scope ends before that copy's use
 
-**R-lock-payload-inner-borrow-stored-out-par** ❌ R-Par: R-lock-payload-inner-borrow-stored-out on two `par` branches: each branch copies the payload's `&mut` out past its lock and writes through it, a data race
+**R-lock-payload-inner-borrow-stored-out-par** ❌ R-Par, R-Escape: R-lock-payload-inner-borrow-stored-out on two `par` branches: each branch copies the payload's `&mut` out past its lock and writes through it, a data race
 
 **A-lock-payload-inner-value-stored-out** ✅ R-lock-payload-inner-borrow-stored-out's neighbour: the callback copies the value the payload's borrow points to
 

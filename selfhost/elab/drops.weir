@@ -42,10 +42,13 @@ struct Scope: forget copy {
     // The fields of the state a `finally` or drop glue has; `ends`: the body ends them.
     fields: Span<Param>,
     ends: Bool,
+    // A clause that answers its op with its value.
+    answers: Bool,
 }
 
 fn scope(params: Span<Param>, caps: List<CapParam>) -> Scope {
-    Scope { params, caps, root: false, cont: None, own: None, fields: Span::none(), ends: false }
+    let fields = Span::none();
+    Scope { params, caps, root: false, cont: None, own: None, fields, ends: false, answers: false }
 }
 
 // Puts the ends of their values in the bodies of `items`, each a whole and settled one that is in
@@ -110,7 +113,10 @@ fn item(cx: &mut Cx, i: Item, unit: Name) with Alloc, Panic, Refuse {
                 let c = rows(&cx.prog.clauses, r.clauses)[k];
                 let Some(b) = c.body else { continue };
                 let s = scope(c.params, r.caps);
-                if let Some(x) = c.cont { s.cont = Some((x, cont(cx, r, c))) };
+                if let Some(x) = c.cont {
+                    s.cont = Some((x, cont(cx, r, c)));
+                    s.answers = cx.names.is_caller(x)
+                };
                 insert(cx, b, s)
             };
             if let Some((x, b)) = r.finally {
@@ -167,10 +173,15 @@ fn insert(cx: &mut Cx, b: BlockId, s: Scope) with Alloc, Panic, Refuse {
     };
     let f = Flow::new();
     let whole = p.open();
-    for i in 0..s.params.count() {
-        let q = rows(&cx.prog.params, s.params)[i];
-        let i = p.declare(cx, q.name, q.ty);
-        if q.out { f.unset.push(Unset { slot: i, fields: Buf::new() }) }
+    if s.answers {
+        // They end with its value, before the caller goes on with it.
+        if let Some(at) = answering(cx, b) { p.answering = Some((at, s.params)) }
+    } else {
+        for i in 0..s.params.count() {
+            let q = rows(&cx.prog.params, s.params)[i];
+            let i = p.declare(cx, q.name, q.ty);
+            if q.out { f.unset.push(Unset { slot: i, fields: Buf::new() }) }
+        }
     };
     if let Some((k, t)) = s.cont {
         p.declare(cx, k, t);
@@ -190,7 +201,35 @@ fn insert(cx: &mut Cx, b: BlockId, s: Scope) with Alloc, Panic, Refuse {
     block_here(cx, &mut p, b, &mut f, &mut t);
     place_all(&mut p, &t);
     p.close(whole, &mut f);
-    write(cx, &mut p, b)
+    write(cx, &mut p, b);
+    if s.answers { lone_answer(cx, b) }
+}
+
+// What the clause `b`, which answers its op, holds its answer in, past the guard (elab::clauses).
+fn answer(cx: &Cx, b: BlockId) -> Option<NodeId> with Panic {
+    let [Stmt::Let(_, _, n)] = rows(&cx.core.stmts, cx.core.block_of(b).stmts) else { return None };
+    if let Node::OnAbort(x, Guard::Block(g)) = cx.core.get(*n) {
+        if ends_caller(cx, g) { return Some(x) }
+    };
+    Some(*n)
+}
+
+// The program's own code in it: the block whose value answers the op, in the loop its `return`s
+// leave where it has any.
+fn answering(cx: &Cx, b: BlockId) -> Option<BlockId> with Panic {
+    let n = answer(cx, b)?;
+    if let Node::Loop(_, l) = cx.core.get(n) {
+        if let Node::Break(_, Some(v), _) = cx.core.get(cx.core.block_of(l).tail?) { n = v }
+    };
+    if let Node::Block(b) = cx.core.get(n) { Some(b) } else { None }
+}
+
+// Writes that block as its one expression where it is one.
+fn lone_answer(cx: &mut Cx, b: BlockId) with Panic {
+    let Some(n) = answer(cx, b) else { return };
+    let Node::Block(b) = cx.core.get(n) else { return };
+    let b = cx.core.block_of(b);
+    if let (0, Some(v)) = (b.stmts.len, b.tail) { cx.core.set(n, cx.core.get(v)) }
 }
 
 // How many stores to the whole of `self`'s field `x` are under `q`, those of an outermost loop one.
@@ -313,6 +352,16 @@ fn block(cx: &mut Cx, p: &mut Ends, b: BlockId, f: &mut Flow, t: &mut Trace) wit
     Refuse,
 {
     let l = p.open();
+    if let Some((at, params)) = p.answering {
+        if at.0 == b.0 {
+            p.answering = None;
+            for i in 0..params.count() {
+                let q = rows(&cx.prog.params, params)[i];
+                let i = p.declare(cx, q.name, q.ty);
+                f.set(p.slots[i], true)
+            }
+        }
+    };
     block_here(cx, p, b, f, t);
     p.close(l, f)
 }
@@ -664,7 +713,7 @@ fn names_owner(c: Callee) -> Bool {
 fn exits(cx: &Cx, q: Part) -> Bool with Panic {
     if let Part::Node(n) = q {
         match cx.core.get(n) {
-            Node::Return(_, _) | Node::Break(_, _) | Node::Continue(_) => return true,
+            Node::Return(_, _) | Node::Break(_, _, _) | Node::Continue(_) => return true,
             Node::Closure(_) => return false,
             _ => (),
         }
@@ -672,6 +721,12 @@ fn exits(cx: &Cx, q: Part) -> Bool with Panic {
     let at = under(q);
     while let Some(x) = at.next(&cx.core) { if exits(cx, x) { return true } };
     false
+}
+
+// Whether the guard `b` is the one of a clause that answers its op (elab::clauses).
+fn ends_caller(cx: &Cx, b: BlockId) -> Bool with Panic {
+    let [Stmt::Expr(n)] = rows(&cx.core.stmts, cx.core.block_of(b).stmts) else { return false };
+    if let Node::Cancel(k) = cx.core.get(*n) { cx.names.is_caller(k) } else { false }
 }
 
 // Operands that must be bound first, `{ let __tN = a; …; n }`: those up to the last that may abort
@@ -919,6 +974,11 @@ fn visit(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with
             block_here(cx, p, body, f, t);
             p.close(l, f)
         },
+        // Where no abort crosses the body of a clause that answers its op, its caller needs no guard.
+        Node::OnAbort(x, Guard::Block(b)) if ends_caller(cx, b) && !p.may_abort(cx, x) => {
+            cx.core.set(n, cx.core.get(x));
+            value(cx, p, n, f, t)
+        },
         Node::OnAbort(x, g) => {
             // What the guard moves is its to end, at every abort it runs at.
             let taken: Buf<usize> = Buf::new();
@@ -1009,7 +1069,7 @@ fn visit(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with
         },
         Node::FieldLoop(_, _, b) => counted(cx, p, None, None, b, f, t),
         Node::Return(v, error) => exit(cx, p, n, v, error, f, t),
-        Node::Break(_, v) => exit(cx, p, n, v, false, f, t),
+        Node::Break(_, v, error) => exit(cx, p, n, v, error, f, t),
         Node::Continue(_) => exit(cx, p, n, None, false, f, t),
         Node::ReflectLit(_, _, b) => {
             let (outer, since) = (p.slots.len(), t.changed.len());
@@ -1317,7 +1377,7 @@ pub fn exit(
     if f.dead { return };
     let form = cx.core.get(n);
     let to = match form {
-        Node::Break(l, _) => To::Break(p.loop_of(l).expect("the loop a `break` leaves")),
+        Node::Break(l, _, _) => To::Break(p.loop_of(l).expect("the loop a `break` leaves")),
         Node::Continue(l) => To::Continue(p.loop_of(l).expect("the loop a `continue` goes on")),
         _ => To::Return,
     };
@@ -1344,7 +1404,7 @@ pub fn exit(
         let y = cx.core.mk(Node::Var(y), cx.ty(x));
         form = match form {
             Node::Return(_, e) => Node::Return(Some(y), e),
-            Node::Break(l, _) => Node::Break(l, Some(y)),
+            Node::Break(l, _, e) => Node::Break(l, Some(y), e),
             _ => form,
         }
     };

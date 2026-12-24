@@ -3,6 +3,7 @@
 //! modules and elaborates nothing, so an entry shows its declaration and doc comment and no
 //! committed `.iface` line; `weir doc --std` has those.
 
+use std::cmp::Reverse;
 use std::fmt::Write as _;
 
 use super::search::{head, plain};
@@ -448,12 +449,16 @@ fn section(guide: &str, text: &str, id: Option<&str>) -> Result<String, String> 
 const HITS: usize = 20;
 const SECTIONS: usize = 8;
 
+/// What a word in an entry's first paragraph is worth.
+const FIRST: usize = 3;
+
 /// The entries of std and the sections of the guides that `words` are about, the best first.
 fn search(modules: &[Module], words: &[String]) -> Result<String, String> {
     let words: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
     // How many of the words a text answers, then how well: the name before the path, the path
-    // before the first paragraph, that before the rest.
-    let rank = |fields: &[(&str, usize)]| -> (usize, usize) {
+    // before the first paragraph, that before the rest; then how early the first paragraph says
+    // those it is what answers, since what a thing does comes first.
+    let rank = |fields: &[(&str, usize)]| -> Rank {
         let best = |w: &String| {
             (fields.iter())
                 .filter(|(text, _)| text.contains(w.as_str()))
@@ -462,9 +467,16 @@ fn search(modules: &[Module], words: &[String]) -> Result<String, String> {
                 .unwrap_or(0)
         };
         let scores: Vec<usize> = words.iter().map(best).collect();
+        let early = |(w, score): (&String, &usize)| {
+            (fields.iter())
+                .filter(|(_, weight)| *weight == FIRST && weight == score)
+                .find_map(|(text, _)| text.find(w.as_str()))
+                .unwrap_or(0)
+        };
         (
             scores.iter().filter(|s| **s > 0).count(),
             scores.iter().sum(),
+            Reverse(words.iter().zip(&scores).map(early).sum()),
         )
     };
     let entry = |path: &str, name: &str, doc: Option<&str>, decl: &str| {
@@ -473,7 +485,7 @@ fn search(modules: &[Module], words: &[String]) -> Result<String, String> {
         rank(&[
             (&name.to_lowercase(), 8),
             (&path.to_lowercase(), 5),
-            (&first, 3),
+            (&first, FIRST),
             (&rest, 1),
         ])
     };
@@ -512,10 +524,13 @@ fn search(modules: &[Module], words: &[String]) -> Result<String, String> {
     Ok(s)
 }
 
+/// How well an entry answers a search, the greatest best (`search`).
+type Rank = (usize, usize, Reverse<usize>);
+
 /// The first `most` lines by their rank, of those that answer as many words as the best does.
-fn best(mut hits: Vec<((usize, usize), String)>, most: usize) -> Vec<String> {
-    let answered = hits.iter().map(|((n, _), _)| *n).max().unwrap_or(0);
-    hits.retain(|((n, _), _)| 0 < answered && *n == answered);
+fn best(mut hits: Vec<(Rank, String)>, most: usize) -> Vec<String> {
+    let answered = hits.iter().map(|((n, ..), _)| *n).max().unwrap_or(0);
+    hits.retain(|((n, ..), _)| 0 < answered && *n == answered);
     hits.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.cmp(y)));
     hits.truncate(most);
     hits.into_iter().map(|(_, line)| line).collect()
@@ -541,6 +556,26 @@ mod tests {
         assert_eq!(distance("insert", "insrt"), 1);
         assert_eq!(distance("kitten", "sitting"), 3);
         assert_eq!(distance("", "abc"), 3);
+    }
+
+    /// A search finds what does the thing asked for by the word one has for it, which need not
+    /// be in its name.
+    #[test]
+    fn a_search_answers_the_word_one_has() {
+        for (word, path) in [
+            ("last", "std::iter::DoubleEndedIterator::rfind"),
+            ("larger", "std::cmp::max"),
+            ("smaller", "std::cmp::min"),
+            ("map", "std::iter::Iterator::map"),
+            ("fill", "std::buf::Buf::resize"),
+            ("keep", "std::buf::Buf::retain"),
+            ("unique", "std::buf::Buf::dedup"),
+            ("unique", "std::set::HashSet"),
+        ] {
+            let found = search(&modules(), &[word.to_string()]).expect("hits");
+            let listed = found.lines().any(|l| l.split("  ").next() == Some(path));
+            assert!(listed, "`{word}` does not list `{path}`:\n{found}");
+        }
     }
 
     /// Each guide is numbered throughout, so every section has an address, and a heading inside a

@@ -401,7 +401,8 @@ pub fn check_printed(name: &str, src: &str) -> weir::cli::Printed {
 }
 
 /// Limit for a built test binary or a harness run; a hang fails the test instead of stalling it.
-pub const RUN_LIMIT: Duration = Duration::from_secs(60);
+/// As `TOOL_LIMIT`, it judges no speed.
+pub const RUN_LIMIT: Duration = Duration::from_secs(600);
 /// Limit for a compiler or other tool the tests invoke (`weir build`, clang, objdump). It catches
 /// a hang and judges no speed: far above what a run takes on a host several times overbooked.
 pub const TOOL_LIMIT: Duration = Duration::from_secs(1200);

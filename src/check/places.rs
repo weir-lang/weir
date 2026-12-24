@@ -74,6 +74,7 @@ pub(super) fn peer_read_tail(r: &str) -> String {
 /// Where a store past a handle lands (`Checker::store_cell`): region storage, with the binder
 /// this code holds of the region, else the region's name (an error's, so it alone allocates),
 /// and the type of the value it lands in where that is a `Ref` target; or an `Rc` cell.
+#[derive(Clone)]
 pub(super) enum Landing {
     Region(Result<usize, String>, Option<Ty>),
     Rc,

@@ -438,8 +438,14 @@ impl<'p> Checker<'p> {
             .filter(|&gi| ctx.guards[gi].site.level > t)
             .collect();
         let mut ended = Vec::new();
+        // The locks the path leaves, innermost last: each callback it leaves releases its lock
+        // before any code outside the callback runs (W-ClosureBorrow clause 9).
+        let mut held = ctx.locks.clone();
         for gi in crossed {
             let depth = ctx.guards[gi].site.scopes;
+            while let Some(run) = held.pop_if(|run| run.scopes >= depth) {
+                self.end_lock(ctx, &mut state, &run);
+            }
             let inner: Vec<usize> = (ctx.scopes.iter().skip(depth).flatten())
                 .filter_map(|(_, b)| match *b {
                     Binding::Local(x) => Some(x),
@@ -495,6 +501,9 @@ impl<'p> Checker<'p> {
                 self.visit(Edge::Guard { at, guard });
             }
             self.run_guard(ctx, &mut state, gi, (span, carried));
+        }
+        while let Some(run) = held.pop_if(|run| run.level > t) {
+            self.end_lock(ctx, &mut state, &run);
         }
         for c in ctx.in_scope() {
             if ctx.locals[c].level > t

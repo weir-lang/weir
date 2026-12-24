@@ -11,10 +11,18 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `match r { Ok(v) => v, Err(e) => return Err(e) }` | `r?` | 1 |
 | Rust's `try_fold(0, \|r, d\| r.checked_mul(10)?.checked_add(d))` for a fold that can fail | `for d in v.iter() { r = r.checked_mul(10)?.checked_add(*d)? }`: as short, and std's `try_fold` steps `*acc` in place (`\|acc, d\| { *acc = …?; Ok(()) }`) | 24 |
 | `match r { Ok(v) => Some(v), Err(_) => None }` | `r.ok()`; likewise `r.err()`, `o.ok_or(e)`, `o.map(f)` | 1 |
+| `if let Some(x) = o { Some(f(x)) } else { None }`, a `match` likewise, because `f` writes a table or may abort | `o.map(\|x\| f(x))`: the closure writes a captured `&mut` (`o.map(\|n\| names.add(n))`) and performs what the row around it has. Keep the `if let` where the body returns, breaks or uses `?`, which leave the function and not the closure | 1 |
+| `let x = self.spare; self.spare = None;`, `replace(&mut self.spare, None)` | `self.spare.take()` | 1 |
+| `if !seen.contains(&x) { seen.push(x) }`, a scan of a `Buf` for each element | `seen.insert(x)` on a `HashSet`, `true` where `x` is new; it iterates in the order of insertion until a `remove` | 1 |
+| `for _ in 0..n { v.push(0) }` | `v.resize(n, 0)`; `v.resize_with(n, \|\| Buf::new())` for values each made anew | 1 |
+| a second `Buf` filled with the elements to keep, a `while` that calls `remove(i)` | `v.retain(\|x\| …)`, one pass in place; `HashMap`, `HashSet` and `Deque` have it too | 1 |
+| a loop that overwrites `last` at each match, or counts down | `v.iter().rfind(\|x\| …)`; its index is `std::iter`'s `rposition(v.iter(), \|x\| …)` | 1 |
 | `match o { Some(v) => v, None => d }`, `o.unwrap_or(d)`, `o.unwrap_or_else(\|\| d)` on an `Option` | `o ?? d`: `d` is evaluated only on `None`, with no closure | 1 |
 | `match m.get(&k) { Some(v) => *v, None => 0 }` | `m.get(&k).copied() ?? 0`; `cloned()` for a `Clone` value | 1 |
 | `m.get(&String::from_str(w))`, or `get_mut(&w)` then `insert(w, 1)` with `w` made from bytes: an owned key built to look one up | `m.get_view(w.as_bytes())`, `m.get_or_insert_view(b, \|b\| (key, 0))`: a `String` or `Buf<u8>` key looked up by its bytes, a struct key by a view of its own (`std::cmp::KeyView`), the key made only on a miss | 1 |
 | `m.get_or_insert(k, \|\| Buf::new())`, a closure where the value goes | `m.get_or_insert(k, 0)` for a value at hand, `m.get_or_insert_with(k, \|\| Buf::new())` for one made only on a miss | 1 |
+| `if !v.contains(&x) { v.push(x) }`, a list that takes each value once | `s.insert(x);` with `s: HashSet<T>` (`std::set`): it iterates in the order its values came, and answers whether `x` was new; the `Buf` where the list is known to be a few values | 1 |
+| `rows[usize::from(id.0)]`, `u32::try_from(rows.len()).expect("…")`, a `Buf<Option<T>>` grown by a loop before each write, masks and shifts over a `Buf<u64>` | `std::id`: `impl Id for RowId = DeriveId;`, then `rows.at(id)` and `rows.push(x)` of a `Table<RowId, Row>`, which another table's id does not index; an `IdMap` for a value of some ids, a `BitSet` for a set of them or of small integers, an `Interner` for the distinct values and their numbers | 5 |
 | A body of `panic("todo")` so that callers check first, its row then unused | `fn plan(xs: &Buf<Int>) -> Buf<Int> with Alloc, Panic { ?plan }`: the hole takes any type and row, and `weir check` lists it (`W-Hole`) beside the callers' own errors | 7 |
 | `for i in r.start..r.end` over a `Range` a function answers or a field holds | `for i in r`, `for i in rows(b)` | 4 |
 | `match key { x if x == b"get" => …, x if x == LIMIT => … }`, a guard that compares with a literal or a `const` | `match key { b"get" => …, LIMIT => … }`: the pattern is counted in coverage and an arm it repeats is warned of, which a guard hides | 1 |
@@ -92,6 +100,7 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `const EXAMPLES: Unit = examples();` that nothing reads, to check a puzzle's examples as the program compiles | `const _: Unit = examples();`, which is never reported unused | 26 |
 | `once fn size_errno(f) cont k { let r = size_errno(f) on_abort { cancel k }; resume k(r) }`, one a clause for every operation a handler only passes on | `fn size_errno(f) { size_errno(f) }`: a clause's value answers its operation; `..Fs`, the handler's last item, for all of them | 7 |
 | `[v] { [f]: f::blank() }` over a trait nothing implements, `[f]: loop { }` or `[f]: Panic.panic(…)`, to build a variant with no fields from its binder | `[v] {}`, over a concrete enum none of whose variants has a payload field | 26 |
+| `match b { b"red" => Some(Red), b"green" => Some(Green), … }`, an arm a variant, to read one by its name | `comptime for v in variants::<Colour>() { if v.name.as_bytes() == b { return Some([v] {}) } }`: a variant added later is read too | 26 |
 | `match d { Up => 0, Right => 1, Down => 2, Left => 3 }`, an arm a variant, for Rust's `d as usize` | `impl Ordinal for Dir = DeriveOrdinal;` (`std::cmp`) and `d.ordinal()` | 26 |
 | a `Pool` installed per fork-join, or a `Join` per task only to wait for it | `with Scope(open()) { fork(\|\| …); … }` under the executor in scope, its tasks borrowing what is bound outside the `with`; a helper that forks into its caller's scope has `Fork inside(x)` in its row | 27 |
 | a doc comment's code fragment, or an example under every `pub fn` | a whole program (`use`, `fn main() -> T with …`, `//> ` lines) where a run says more than the doc's sentence, run by `weir test` | 28 |
@@ -145,6 +154,48 @@ fn main() -> Int with Alloc {
 
 //> outcome: value 64
 //> trace: a pair, too big, 32
+```
+
+Std's methods take a closure that writes what it captures and performs what its caller's row has, so a loop or an `if let` is not needed for that:
+
+```weir
+use std::buf::{Buf};
+use std::set::{HashSet};
+
+struct Names {
+    seen: HashSet<Str>,
+    spare: Option<Int>,
+}
+
+impl Names {
+    // How many names there are once `n` is among them.
+    fn add(&mut self, n: Str) -> usize with Alloc {
+        self.seen.insert(n);
+        self.seen.len()
+    }
+}
+
+fn added(names: &mut Names, n: Option<Str>) -> Option<usize> with Alloc {
+    n.map(|n| names.add(n))
+}
+
+fn main() -> Int with Alloc {
+    let names = Names { seen: HashSet::new(), spare: Some(7) };
+    for n in ["b", "a", "b"] {
+        added(&mut names, Some(n));
+    }
+    for n in &names.seen { event(*n) }
+    let v: Buf<Int> = Buf::new();
+    v.resize(4, 1);
+    v.extend_from_slice(&[5, 8, 9]);
+    v.retain(|x| *x != 8);
+    let last = v.iter().rfind(|x| **x < 9).copied() ?? 0;
+    let spare = names.spare.take() ?? 0;
+    v.len().wrap::<Int>() *% 100 +% last *% 10 +% spare +% (names.spare.take() ?? 0)
+}
+
+//> outcome: value 657
+//> trace: b, a
 ```
 
 ## 2. A literal's suffix only where nothing fixes its type
@@ -1649,11 +1700,18 @@ impl Colour {
         };
         None
     }
+
+    fn by_name(name: &[u8]) -> Option<Colour> {
+        comptime for v in variants::<Colour>() {
+            if v.name.as_bytes() == name { return Some([v] {}) }
+        };
+        None
+    }
 }
 
 fn main() -> Int {
-    match Colour::by_initial(b'g') {
-        Some(Colour::G) => 1,
+    match (Colour::by_initial(b'g'), Colour::by_name(b"V")) {
+        (Some(Colour::G), Some(Colour::V)) => 1,
         _ => 0,
     }
 }

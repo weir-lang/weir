@@ -196,8 +196,8 @@ rm -f "$LAND_TEST_MMD"
 c=$(land checker)
 [ "$c" = 0 ] || fail "checker: exit $c"
 [ "$(cat "$LAND_TEST_MATRICES")" = "depth handle-copy state-handle op-result op-result-field loan-lent loan-hunt loan-handle-field holder-write entry-identity entry-hunt entry-child entry-exit product" ] || fail "checker: matrices ran as \`$(cat "$LAND_TEST_MATRICES")\`"
-[ "$(cat "$LAND_TEST_MMD")" = "run:" ] || fail "checker: a merge changing src/check did not run \`just model-matrices-diff\` whole"
-rm -f "$LAND_TEST_MATRICES" "$LAND_TEST_MMD" "$LAND_TEST_MODEL"
+[ ! -e "$LAND_TEST_MMD" ] || fail "checker: a merge changing src/check alone ran \`just model-matrices-diff\`, which is the background's"
+rm -f "$LAND_TEST_MATRICES" "$LAND_TEST_MODEL"
 expect_refused mmd-stale 1 'FAILED: just model-matrices-diff (exit 1; log'
 rm -f "$LAND_TEST_MMD" "$LAND_TEST_MODEL"
 

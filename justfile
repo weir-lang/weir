@@ -189,10 +189,9 @@ check:
 # build, the blessing of the std interfaces, corpus.md and rule-examples.md and the model's pin
 # (`model/inside.txt`), the model's proofs (`just model`) when the merge changes model/ (rule 29:
 # model-diff builds only `kw`), model-diff, `kw` against weir over the route matrices
-# (`model-matrices-diff`) when the merge changes the model, the checker or a matrix, the native
-# accept differential when accept cases changed, the
+# (`model-matrices-diff`) when the merge changes the model or a matrix, the
 # route matrices the merge adds or changes (and the loan, entry and product ones when src/check/ changed),
-# and every test binary when src/, std/ or tests/ changed. A blessing that moves a file fails the
+# and the test binaries but scripts/land_dispatch.sh's `later` when src/, std/ or tests/ changed. A blessing that moves a file fails the
 # landing: the branch merges master and blesses in its own worktree, where the moved interface is
 # reviewed. Only a merge that passes every step is fast-forwarded onto the checkout. No mutation
 # pass and no fuzzer runs here: they are `just background`'s, on master, and never block a landing.
@@ -200,8 +199,8 @@ check:
 # after the format and the lint, the release build; after the build, the blessing beside the
 # model's steps; after the blessing (its moved files read first), every other step, each test
 # binary on its own (decision 10611). The cpus are the caller's affinity mask (decision 10613),
-# and no step's tests share theirs: each test binary, matrix run, `model-matrices-diff` and the
-# native differential holds cpus of its own, as scripts/land_sched.py plans (decision 12350); the
+# and no step's tests share theirs: each test binary, matrix run and `model-matrices-diff`
+# holds cpus of its own, as scripts/land_sched.py plans (decision 12350); the
 # builds and the model's steps share the cpus no step holds.
 land branch: _host-room
     #!/usr/bin/env bash
@@ -274,15 +273,13 @@ land branch: _host-room
     # `kw` against weir over the route matrices' programs inside Kernel W (decision 8160), on the
     # proofs' and model-diff's builds: a merge moving the model, the checker or a matrix makes a
     # row of model/matrix-disagreements.txt stale or a new one appear (round r8100: stale three
-    # times between `deep`s). Whole when the model, the checker or the matrices' driver changed
-    # (586 s wall, 5,187 CPU-s on 10 hyperthreads at 7c2bb87c9, 232,401 programs, weir and `kw`
-    # built; decision 8173); over the matrices whose directory the merge adds or changes when
-    # only they do.
+    # times between `deep`s). Whole when the model or the matrices' driver changed (586 s wall,
+    # 5,187 CPU-s on 10 hyperthreads at 7c2bb87c9, 232,401 programs, weir and `kw` built); over
+    # the matrices whose directory the merge adds or changes when only they do. A merge that
+    # moves the checker alone leaves it to `just background`, which runs it whole (decision 16341).
     mmd=$(echo $dirs)
-    if changed model src/check scripts/matrices.py; then mmd=""; plan mmd "just model-matrices-diff"
+    if changed model scripts/matrices.py; then mmd=""; plan mmd "just model-matrices-diff"
     elif [ -n "$mmd" ]; then plan mmd "just model-matrices-diff $mmd"; fi
-    # Every accept case runs natively too; a case reading the interpreter's address model fails here.
-    ! changed tests/corpus/accept || plan native "cargo test --release --test native corpus_accept_differential"
     # The route matrices on this build: every one whose directory the merge adds or changes,
     # and the loan, entry and product matrices when the checker changed (609 CPU-s at the base,
     # and the product's 831 more at 68f713bf0, cold on 4 cpus, with its widened values,
@@ -314,7 +311,6 @@ land branch: _host-room
             model) set -- just model ;;
             mdiff) set -- env MODEL_DIFF_PIN=1 just model-diff ;;
             mmd) set -- just model-matrices-diff $mmd ;;
-            native) set -- env RUSTC_WRAPPER= cargo test -q --release --test native corpus_accept_differential ;;
             mats) set -- env -u WEIR just matrices $mats ;;
             # Builds the binaries and records how cargo runs each (the runner), running none.
             tests) set -- env RUSTC_WRAPPER= CARGO_INCREMENTAL=0 XDG_CACHE_HOME="$tree/target/test-cache" WEIR_LAND_CAPTURE="$cap/run" cargo test -q --profile gate --no-fail-fast --config "target.$host.runner = ['$logs/runner']" ;;
@@ -380,7 +376,7 @@ land branch: _host-room
                     moved=$(git -C "$tree" status --short)
                     [ -z "${num[play]:-}" ] || start play "$(loose)"
                     [ -z "${num[tests]:-}" ] || start tests "$(loose)"
-                    queue+=(${num[native]:+native} ${num[mats]:+mats})
+                    queue+=(${num[mats]:+mats})
                     ;;
                 mdiff) queue+=(${num[mmd]:+mmd}) ;;
             esac

@@ -545,7 +545,12 @@ impl Builder<'_> {
                 e.sig = Some(self.sig(n, None, None, &[]));
             }
             K::Effect => e.members = self.members(n, K::Op, Kind::Op, &name, true),
-            K::Trait => e.members = self.members(n, K::TraitMethod, Kind::TraitMethod, &name, true),
+            K::Trait => {
+                // The methods an `impl` writes, then those the trait gives it.
+                e.members = self.members(n, K::TraitMethod, Kind::TraitMethod, &name, true);
+                let given = self.members(n, K::ImplMethod, Kind::TraitMethod, &name, true);
+                e.members.extend(given);
+            }
             K::Struct => {
                 e.members = self.members(n, K::Param, Kind::Field, &name, false);
                 e.members.retain(|f| f.decl.starts_with("pub "));

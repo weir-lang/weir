@@ -1,0 +1,788 @@
+//! Things named by small numbers. An *id* is a type of the program's own over an integer,
+//! `struct TyId(u32): forget copy;` with `impl Id for TyId = DeriveId;`, and each table here takes
+//! one id type alone, so an id of one table indexes no other:
+//!
+//! - [`Table<I, T>`](Table): rows, each named by the `I` that adding it answered;
+//! - [`IdMap<I, V>`](IdMap): a value for some of the ids, each at its place in one buffer, for the
+//!   ids of another table;
+//! - [`BitSet<I>`](BitSet): a set of ids, or of small integers (`BitSet<u32>`), a bit each;
+//! - [`Interner<I, T>`](Interner): the distinct values met, each named by its `I`, so that equal
+//!   values have one id and compare by it;
+//! - [`ListInterner<I, T>`](ListInterner): the same for lists of `T`, kept in one buffer.
+//!
+//! A row holds ids in place of borrows or boxes: it is `copy`, a graph is as easy to build as a
+//! tree, and no borrow of a table outlives the statement that reads it.
+//!
+//! An expression as two tables and the names it mentions, `x + (x + y)`:
+//!
+//! ```weir
+//! use std::id::{DeriveId, Id, Interner, Table};
+//!
+//! struct Name(u32): forget copy;
+//!
+//! struct ExprId(u32): forget copy;
+//!
+//! impl Id for Name = DeriveId;
+//! impl Id for ExprId = DeriveId;
+//!
+//! enum Expr: forget copy {
+//!     Var(Name),
+//!     Add(ExprId, ExprId),
+//! }
+//!
+//! fn size(es: &Table<ExprId, Expr>, e: ExprId) -> usize with Panic {
+//!     match *es.at(e) {
+//!         Var(_) => 1,
+//!         Add(a, b) => 1 + size(es, a) + size(es, b),
+//!     }
+//! }
+//!
+//! fn main() -> usize with Alloc, Panic {
+//!     let names: Interner<Name, Str> = Interner::new();
+//!     let es: Table<ExprId, Expr> = Table::new();
+//!     let x = es.push(Var(names.id("x")));
+//!     let x2 = es.push(Var(names.id("x")));
+//!     let y = es.push(Var(names.id("y")));
+//!     let inner = es.push(Add(x2, y));
+//!     let root = es.push(Add(x, inner));
+//!     for n in &names { event(*n) };
+//!     size(&es, root)
+//! }
+//!
+//! //> outcome: value 5
+//! //> trace: x, y
+//! ```
+//!
+//! Keep an id's field private, as above: other modules then take ids from the tables that make
+//! them, by [`Table::push`], [`Interner::id`] and [`Table::ids`]. With `struct ExprId(pub u32)`
+//! any module writes `ExprId(7)`, or `ExprId(name.0)` over another table's number, and the mistake
+//! the type was to rule out is back. An id that must be written, such as that of a row every table
+//! starts with, is a `const` of the id's own module; one read back from a file is
+//! `ExprId::of(n)`, which is easy to search for.
+//!
+//! An id is a number and carries no proof: a table cannot know that an id it is handed is one of
+//! its own, and not another table's of the same type or one from before a [`Table::truncate`]. So
+//! what reads a row by an id asks for `Panic`, as `v[i]` does.
+use buf::{Buf, BufIter};
+use clone::{Clone};
+use cmp::{Eq, Hash, Hasher, KeyView};
+use debug::{Debug};
+use iter::{Iterator};
+use map::{HashMap, MapKeys};
+use option::{};
+use scan::{bits};
+use slice::{};
+use string::{Fmt, put_str};
+
+/// A type whose values are numbered from 0: an integer, or a type over one that names the rows of
+/// one kind of table. Derive it for a tuple struct of one integer, `impl Id for TyId = DeriveId;`.
+///
+/// The contract: `of(n)`, where it is `Some(i)`, has `i.index() == n`, and it is `Some` of every
+/// number below one it is `Some` of. An impl that breaks it makes a table answer another row, or
+/// panic; it is never unsafe.
+pub trait Id {
+    /// The id numbered `n`, or `None` where the type has none so large.
+    fn of(n: usize) -> Option<Self>;
+
+    /// Its number.
+    fn index(&self) -> usize;
+}
+
+impl Id for usize {
+    fn of(n: usize) -> Option<usize> {
+        Some(n)
+    }
+
+    fn index(&self) -> usize {
+        *self
+    }
+}
+
+impl Id for u32 {
+    fn of(n: usize) -> Option<u32> {
+        u32::try_from(n)
+    }
+
+    fn index(&self) -> usize {
+        usize::from(*self)
+    }
+}
+
+impl Id for u16 {
+    fn of(n: usize) -> Option<u16> {
+        u16::try_from(n)
+    }
+
+    fn index(&self) -> usize {
+        usize::from(*self)
+    }
+}
+
+impl Id for u8 {
+    fn of(n: usize) -> Option<u8> {
+        u8::try_from(n)
+    }
+
+    fn index(&self) -> usize {
+        usize::from(*self)
+    }
+}
+
+/// Derived ids: a struct of one field is numbered as that field is, and an enum without payloads
+/// by its variants' places. Install it with `impl Id for TyId = DeriveId;`. A type of another
+/// shape has no ids: `of` is `None` for every number.
+impl DeriveId<T: reflect(Id) + copy> Id for T {
+    fn of(n: usize) -> Option<T> {
+        comptime for v in variants::<T>() {
+            let fields = 0usize;
+            comptime for _f in v.fields() { fields +%= 1 };
+            if fields == 1 || fields == 0 && n == v.index { return Some([v] { [f]: f::of(n)? }) }
+        }
+        None
+    }
+
+    fn index(&self) -> usize {
+        comptime for v in variants::<T>() {
+            match self {
+                [v](a) => {
+                    comptime for f in v.fields() { return a.[f].index() }
+                    return v.index
+                },
+                _ => (),
+            }
+        }
+        0
+    }
+}
+
+// The id of the next row of a table of `n`.
+fn next<I: Id>(n: usize) -> I with Panic {panic: raise} {
+    I::of(n).expect("a table has no more rows than its id type has numbers")
+}
+
+/// Rows of `T` named by ids `I`, dense in one buffer: [`Table::push`] adds a row and answers its
+/// id, [`Table::at`] reads it. Two tables given their rows together share an id, which is the
+/// struct of arrays: `let i = kinds.push(k); spans.push(s);`.
+pub struct Table<I, T> {
+    rows: Buf<T>,
+}
+
+impl<I, T> Table<I, T> {
+    /// The number of rows.
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// `true` when there are no rows.
+    pub fn is_empty(&self) -> Bool {
+        self.rows.is_empty()
+    }
+
+    /// The rows in the order of their ids; [`Table::enumerate`] has each one's id too.
+    pub fn iter(&self) -> BufIter<T> {
+        self.rows.iter()
+    }
+
+    /// The rows as a slice, where a range of them is wanted.
+    pub fn as_slice(&self) -> &[T] {
+        &self.rows[..]
+    }
+
+    /// Takes the last row out, or `None`: its id names nothing until the next [`Table::push`],
+    /// which gives it again.
+    pub fn pop(&mut self) -> Option<T> {
+        self.rows.pop()
+    }
+}
+
+impl<I: Id, T> Table<I, T> {
+    /// The row `i` names, or a `panic` when there is none.
+    pub fn at(&self, i: I) -> &{self} T with Panic {panic: raise} {
+        &self.rows[i.index()]
+    }
+
+    /// The row `i` names, to change in place, or a `panic` when there is none.
+    pub fn at_mut(&mut self, i: I) -> &{self} mut T with Panic {panic: raise} {
+        &mut self.rows[i.index()]
+    }
+
+    /// The id the next [`Table::push`] answers, for a row that names itself or one made before
+    /// what it is made of. A `panic` when `I` has no more.
+    pub fn next_id(&self) -> I with Panic {panic: raise} {
+        next(self.rows.len())
+    }
+
+    /// Each row's id and the row, in order.
+    pub fn enumerate(&self) -> Rows<I, T> {
+        Rows { rows: &self.rows, at: 0 }
+    }
+
+    /// The ids of the rows there are now, in order. It borrows nothing, so the table may change
+    /// under it.
+    pub fn ids(&self) -> Ids<I> {
+        Ids { at: 0, end: self.rows.len() }
+    }
+}
+
+impl<I: Id, T: drops {Alloc}, r> Table<I, T> in r {
+    /// An empty table; it allocates nothing until the first [`Table::push`].
+    pub fn new() -> Table<I, T> in r with Alloc in r {
+        Table { rows: Buf::new() }
+    }
+
+    /// Adds `x` and answers its id. A `panic` when `I` has no more: at 2^32 rows for one over a
+    /// `u32`. Amortised O(1).
+    pub fn push(&mut self, x: T) -> I with Alloc in r, Panic {panic: raise} {
+        let i = next(self.rows.len()) on_abort { destroy x };
+        self.rows.push(x);
+        i
+    }
+}
+
+impl<I, T: drops {Free}, r> Table<I, T> in r {
+    /// Destroys the rows from the `n`th on, so the table is as it was when it had `n`: with
+    /// [`Table::len`], a savepoint. The ids of those rows name others once more are added.
+    pub fn truncate(&mut self, n: usize) with Free in r {
+        self.rows.truncate(n)
+    }
+}
+
+/// The iterator [`Table::enumerate`] returns.
+pub struct Rows<I, T>: forget {
+    rows: &Buf<T>,
+    at: usize,
+}
+
+impl<I: Id, T> Iterator for Rows<I, T> {
+    type Item = (I, &T);
+
+    fn next(&mut self) -> Option<(I, &T)> {
+        let rows = self.rows;
+        let k = self.at;
+        if rows.len() <= k { return None };
+        self.at = k + 1;
+        Some((I::of(k)?, &rows[k]))
+    }
+}
+
+/// The iterator [`Table::ids`] and [`Interner::ids`] return.
+pub struct Ids<I>: forget copy {
+    at: usize,
+    end: usize,
+}
+
+impl<I: Id> Iterator for Ids<I> {
+    type Item = I;
+
+    fn next(&mut self) -> Option<I> {
+        if self.end <= self.at { return None };
+        let i = I::of(self.at);
+        self.at += 1;
+        i
+    }
+}
+
+/// A `V` for some ids: [`HashMap`]'s operations at an array's price, where the ids are dense, as
+/// a [`Table`]'s are. It takes room for every id up to the greatest it has held.
+pub struct IdMap<I, V> {
+    at: Buf<Option<V>>,
+}
+
+impl<I: Id, V> IdMap<I, V> {
+    /// What `i` maps to, or `None`.
+    pub fn get(&self, i: I) -> Option<&{self} V> {
+        let k = i.index();
+        if k < self.at.len() { self.at[k].as_ref() } else { None }
+    }
+
+    /// What `i` maps to, to change in place, or `None`.
+    pub fn get_mut(&mut self, i: I) -> Option<&{self} mut V> {
+        let k = i.index();
+        if k < self.at.len() { self.at[k].as_mut() } else { None }
+    }
+
+    /// Whether `i` maps to anything.
+    pub fn contains_key(&self, i: I) -> Bool {
+        self.get(i).is_some()
+    }
+
+    /// Takes out what `i` maps to, or answers `None`.
+    pub fn remove(&mut self, i: I) -> Option<V> {
+        let k = i.index();
+        if k < self.at.len() { replace(&mut self.at[k], None) } else { None }
+    }
+
+    /// Each id that maps to something, with it, in the order of the ids. O(the greatest id).
+    pub fn iter(&self) -> IdMapIter<I, V> {
+        IdMapIter { at: &self.at, k: 0 }
+    }
+}
+
+impl<I: Id, V: drops {Alloc}, r> IdMap<I, V> in r {
+    /// An empty map; it allocates nothing until the first [`IdMap::insert`].
+    pub fn new() -> IdMap<I, V> in r with Alloc in r {
+        IdMap { at: Buf::new() }
+    }
+
+    /// Maps `i` to `v` and answers what it mapped to before, or `None`. Amortised O(1), and O(n)
+    /// for the first id `n` past the others.
+    pub fn insert(&mut self, i: I, v: V) -> Option<V> with Alloc in r {
+        let k = i.index();
+        if self.at.len() <= k {
+            self.at.reserve((k - self.at.len()).saturating_add(1)) on_abort { destroy v };
+            for _ in self.at.len()..k { self.at.push(None) };
+            self.at.push(Some(v));
+            return None
+        };
+        replace(&mut self.at[k], Some(v))
+    }
+}
+
+impl<I, V: drops {Free}, r> IdMap<I, V> in r {
+    /// Destroys every value and keeps the memory.
+    pub fn clear(&mut self) with Free in r {
+        self.at.clear()
+    }
+}
+
+/// The iterator [`IdMap::iter`] returns.
+pub struct IdMapIter<I, V>: forget {
+    at: &Buf<Option<V>>,
+    k: usize,
+}
+
+impl<I: Id, V> Iterator for IdMapIter<I, V> {
+    type Item = (I, &V);
+
+    fn next(&mut self) -> Option<(I, &V)> {
+        let at = self.at;
+        while self.k < at.len() {
+            let k = self.k;
+            self.k += 1;
+            if let Some(v) = &at[k] { return Some((I::of(k)?, v)) }
+        }
+        None
+    }
+}
+
+/// A set of ids or of small integers (`BitSet<u32>`), a bit for each up to the greatest: a member
+/// is found by a shift and a mask, and two sets are joined 64 members a step. It takes room for
+/// its greatest member whatever else it holds, so a few numbers spread far are a `HashSet`'s.
+///
+/// The numbers up to 30 that 2, 3 or 5 divides, less those 6 does:
+///
+/// ```weir
+/// use std::id::{BitSet};
+///
+/// fn multiples(k: u32) -> BitSet<u32> with Alloc requires k != 0 {
+///     let s: BitSet<u32> = BitSet::new();
+///     for i in 1u32..=30 {
+///         if i % k == 0 {
+///             s.insert(i);
+///         }
+///     };
+///     s
+/// }
+///
+/// fn main() -> usize with Alloc {
+///     let s = multiples(2);
+///     s.union_with(&multiples(3));
+///     if s.union_with(&multiples(5)) { event("5 adds some") };
+///     if !s.union_with(&multiples(10)) { event("10 adds none") };
+///     s.difference_with(&multiples(6));
+///     s.len()
+/// }
+///
+/// //> outcome: value 17
+/// //> trace: 5 adds some, 10 adds none
+/// ```
+pub struct BitSet<I> {
+    // The last word is not 0, so two sets of the same members are the same words.
+    words: Buf<u64>,
+}
+
+// The mask of member `k` in its word, the `k / 64`th.
+fn bit(k: usize) -> u64 {
+    let s = k.wrap::<u32>() & 63;
+    1u64 << s
+}
+
+impl<I> BitSet<I> {
+    /// `true` when it has no members. O(1).
+    pub fn is_empty(&self) -> Bool {
+        self.words.is_empty()
+    }
+
+    /// How many members it has. O(the greatest member / 64).
+    pub fn len(&self) -> usize {
+        let n = 0usize;
+        for w in &self.words { n +%= w.count_ones().wrap::<usize>() };
+        n
+    }
+
+    /// Whether `o` has every member of this set.
+    pub fn is_subset(&self, o: &BitSet<I>) -> Bool {
+        if o.words.len() < self.words.len() { return false };
+        for (&a, &b) in self.words.iter().zip(o.words.iter()) { if a & !b != 0 { return false } };
+        true
+    }
+
+    /// Keeps the members that `o` has too.
+    pub fn intersect_with(&mut self, o: &BitSet<I>) {
+        while o.words.len() < self.words.len() {
+            self.words.pop();
+        }
+        for i in 0..self.words.len() { if i < o.words.len() { self.words[i] &= o.words[i] } }
+        self.trim()
+    }
+
+    /// Takes the members of `o` out.
+    pub fn difference_with(&mut self, o: &BitSet<I>) {
+        for i in 0..self.words.len() { if i < o.words.len() { self.words[i] &= !o.words[i] } }
+        self.trim()
+    }
+
+    /// Takes every member out and keeps the memory.
+    pub fn clear(&mut self) {
+        while self.words.pop().is_some() {}
+    }
+
+    fn trim(&mut self) {
+        while self.words.last().copied() == Some(0) {
+            self.words.pop();
+        }
+    }
+}
+
+impl<I: Id> BitSet<I> {
+    /// Whether `i` is a member. O(1).
+    pub fn contains(&self, i: I) -> Bool {
+        let k = i.index();
+        let w = k / 64;
+        w < self.words.len() && self.words[w] & bit(k) != 0
+    }
+
+    /// Takes `i` out and answers whether it was a member.
+    pub fn remove(&mut self, i: I) -> Bool {
+        let k = i.index();
+        let w = k / 64;
+        if self.words.len() <= w || self.words[w] & bit(k) == 0 { return false };
+        self.words[w] ^= bit(k);
+        self.trim();
+        true
+    }
+
+    /// The members, least first.
+    pub fn iter(&self) -> BitSetIter<I> {
+        BitSetIter { words: &self.words, next: 0, left: 0 }
+    }
+}
+
+impl<I: Id, r> BitSet<I> in r {
+    /// An empty set; it allocates nothing until the first member.
+    pub fn new() -> BitSet<I> in r with Alloc in r {
+        BitSet { words: Buf::new() }
+    }
+
+    /// Adds `i` and answers whether it was new. Amortised O(1), and O(n / 64) for the first member
+    /// `n` past the others.
+    pub fn insert(&mut self, i: I) -> Bool with Alloc in r {
+        let k = i.index();
+        let w = k / 64;
+        if w < self.words.len() {
+            let fresh = self.words[w] & bit(k) == 0;
+            self.words[w] |= bit(k);
+            return fresh
+        };
+        self.words.reserve((w - self.words.len()).saturating_add(1));
+        for _ in self.words.len()..w { self.words.push(0) };
+        self.words.push(bit(k));
+        true
+    }
+
+    /// Adds the members of `o` and answers whether any was new: a set that grows to a fixpoint is
+    /// done where it answers `false`.
+    pub fn union_with(&mut self, o: &BitSet<I>) -> Bool with Alloc in r {
+        let old = self.words.len();
+        // Before any word is changed: a refused allocation leaves the set as it was.
+        self.words.reserve(o.words.len().saturating_sub(old));
+        let grew = 0u64;
+        for i in 0..old {
+            if i < self.words.len() && i < o.words.len() {
+                grew |= o.words[i] & !self.words[i];
+                self.words[i] |= o.words[i]
+            }
+        };
+        if old < o.words.len() {
+            self.words.extend_from_slice(&o.words[old..]);
+            return true
+        };
+        grew != 0
+    }
+}
+
+/// The iterator [`BitSet::iter`] returns.
+pub struct BitSetIter<I>: forget {
+    words: &Buf<u64>,
+    // The word to read after the members `left` of the one before it.
+    next: usize,
+    left: u64,
+}
+
+impl<I: Id> Iterator for BitSetIter<I> {
+    type Item = I;
+
+    fn next(&mut self) -> Option<I> {
+        while self.left == 0 {
+            if self.words.len() <= self.next { return None };
+            self.left = self.words[self.next];
+            self.next += 1
+        }
+        let k = self.left.trailing_zeros().wrap::<usize>();
+        self.left &= self.left -% 1;
+        I::of((self.next -% 1) *% 64 +% k)
+    }
+}
+
+/// The distinct values met, each named by an id in the order it was first met. [`Interner::id`]
+/// answers equal values the same id, so what is made of them compares and hashes by it in O(1),
+/// and [`Interner::at`] reads the value back. A `HashSet` that nothing is removed from, so its
+/// members keep their numbers; to visit members while more are added, count up to
+/// [`Interner::len`].
+pub struct Interner<I, T> {
+    // Its entries are dense and in order, as nothing is removed: the `n`th maps to id `n`.
+    ids: HashMap<T, I>,
+}
+
+impl<I: Id, T> Interner<I, T> {
+    /// How many distinct values it has met.
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// `true` when it has met none.
+    pub fn is_empty(&self) -> Bool {
+        self.ids.is_empty()
+    }
+
+    /// The value `i` names, or a `panic` when there is none.
+    pub fn at(&self, i: I) -> &{self} T with Panic {panic: raise} {
+        let (v, _) = self.ids.entry_at(i.index()).expect("an interner has a value for its ids");
+        v
+    }
+
+    /// The values in the order they were met, which is their ids'.
+    pub fn iter(&self) -> MapKeys<T, I> {
+        self.ids.keys()
+    }
+
+    /// The ids there are now, in order. It borrows nothing.
+    pub fn ids(&self) -> Ids<I> {
+        Ids { at: 0, end: self.ids.len() }
+    }
+}
+
+impl<I: Id + copy, T: Hash + Eq> Interner<I, T> {
+    /// The id of the value equal to `v`, or `None` when it has not met one. Expected O(1).
+    pub fn id_of(&self, v: &T) -> Option<I> {
+        self.ids.get(v).copied()
+    }
+}
+
+impl<I: Id + copy, T: Hash + Eq + KeyView> Interner<I, T> {
+    /// [`Interner::id_of`] by the value's borrowed form (`std::cmp::KeyView`), with none made.
+    pub fn id_of_view(&self, q: T::View) -> Option<I> {
+        self.ids.get_view(q).copied()
+    }
+}
+
+impl<I: Id + copy, T: Hash + Eq + drops {Alloc}, r> Interner<I, T> in r {
+    /// An interner that has met nothing; it allocates nothing until it does. Its hasher has fixed
+    /// secrets, as [`HashMap::new`]'s.
+    pub fn new() -> Interner<I, T> in r with Alloc in r {
+        Interner { ids: HashMap::new() }
+    }
+
+    /// The id of `v`: the one its equal was given, and `v` is destroyed, else the next. One hash
+    /// and one probe, and an allocation only for a value it has not met. Expected O(1), amortised.
+    /// A `panic` when `I` has no more.
+    pub fn id(&mut self, v: T) -> I with Alloc in r, Panic {panic: raise} {
+        let Some(i) = I::of(self.ids.len()) else {
+            let i = self.ids.get(&v).copied();
+            destroy v;
+            return i.expect("an interner has met no more values than its id type has numbers")
+        };
+        *self.ids.get_or_insert(v, i)
+    }
+}
+
+impl<I: Id + copy + owned, T: Hash + Eq + KeyView + owned + drops {Alloc}, r> Interner<I, T> in r {
+    /// The id of the value `q` views, which `make` makes only when the interner has not met it:
+    /// [`Interner::id`] by the value's borrowed form, so each text of a program is copied once.
+    ///
+    /// ```weir
+    /// use std::buf::{Buf};
+    /// use std::id::{Interner};
+    ///
+    /// fn main() -> usize with Alloc, Panic {
+    ///     let words: Interner<u32, Buf<u8>> = Interner::new();
+    ///     for w in b"to be or not to be".split(b' ') {
+    ///         words.id_view(w, |w| w.to_buf());
+    ///     };
+    ///     words.len()
+    /// }
+    ///
+    /// //> outcome: value 4
+    /// //> trace:
+    /// ```
+    pub fn id_view(&mut self, q: T::View, make: fn(T::View) -> T) -> I with
+        Alloc in r,
+        Panic {panic: raise},
+    {
+        if let Some(i) = I::of(self.ids.len()) {
+            return *self.ids.get_or_insert_view(q, |q| (make(q), i))
+        };
+        self.id_of_view(q).expect("an interner has met no more values than its id type has numbers")
+    }
+}
+
+// List `n` is row `n - 1`, for the empty list, number 0, has none.
+struct Row: forget copy {
+    lo: u32,
+    len: u32,
+    // The list of the same hash made before it, 0 when there is none.
+    before: u32,
+}
+
+/// The distinct lists of `T` met, each named by an id, their elements in one buffer: what
+/// [`Interner`] is to values, with no allocation a list. The empty list is always number 0, so
+/// its id can be a `const`. At most 2^32 lists, of 2^32 elements in all.
+///
+/// The argument types of two functions, equal and so one id:
+///
+/// ```weir
+/// use std::id::{DeriveId, Id, ListInterner};
+///
+/// struct Args(u32): forget copy;
+///
+/// impl Id for Args = DeriveId;
+///
+/// fn main() -> usize with Alloc, Panic {
+///     let lists: ListInterner<Args, Str> = ListInterner::new();
+///     let f = lists.id(&["Int", "Bool"]);
+///     let g = lists.id(&["Int", "Bool"]);
+///     if f.0 == g.0 { event("the same arguments") };
+///     lists.at(f).len()
+/// }
+///
+/// //> outcome: value 2
+/// //> trace: the same arguments
+/// ```
+pub struct ListInterner<I, T> {
+    items: Buf<T>,
+    rows: Buf<Row>,
+    // The last list made of each hash.
+    last: HashMap<u64, u32>,
+}
+
+impl<I: Id, T> ListInterner<I, T> {
+    /// How many distinct lists it has met, the empty one among them.
+    pub fn len(&self) -> usize {
+        self.rows.len() +% 1
+    }
+
+    /// The elements of list `i`, or a `panic` when there is none.
+    pub fn at(&self, i: I) -> &{self} [T] with Panic {panic: raise} {
+        let n = i.index();
+        if n == 0 { return &self.items[..0] };
+        let r = self.rows[n - 1];
+        let lo = usize::from(r.lo);
+        &self.items[lo..lo + usize::from(r.len)]
+    }
+}
+
+impl<I: Id, T: Hash + Eq + copy + forget + owned, r> ListInterner<I, T> in r {
+    /// An interner that has met the empty list alone; it allocates nothing until another.
+    pub fn new() -> ListInterner<I, T> in r with Alloc in r {
+        ListInterner { items: Buf::new(), rows: Buf::new(), last: HashMap::new() }
+    }
+
+    /// The id of the list `xs`: the one its equal was given, else the next. An allocation only for
+    /// a list it has not met. Expected O(the length of `xs`), amortised. A `panic` when `I` has no
+    /// more, or there are 2^32 elements.
+    pub fn id(&mut self, xs: &[T]) -> I with Alloc in r, Panic {panic: raise} {
+        if xs.is_empty() { return next(0) };
+        let h = Hasher::new();
+        for x in xs { x.hash(&mut h) };
+        let hash = h.finish();
+        let before = self.last.get(&hash).copied() ?? 0;
+        let k = before;
+        while k != 0 {
+            let r = self.rows[usize::from(k) - 1];
+            let lo = usize::from(r.lo);
+            if &self.items[lo..lo + usize::from(r.len)] == xs { return next(usize::from(k)) };
+            k = r.before
+        }
+        let i: I = next(self.len());
+        let lo = u32::try_from(self.items.len()).expect(FULL);
+        let len = u32::try_from(xs.len()).expect(FULL);
+        let n = u32::try_from(self.len()).expect(FULL);
+        // Room first: nothing fails once the table of hashes names the list.
+        self.items.reserve(xs.len());
+        self.rows.reserve(1);
+        self.last.insert(hash, n);
+        self.items.extend_from_slice(xs);
+        self.rows.push(Row { lo, len, before });
+        i
+    }
+}
+
+const FULL: Str = "a list interner holds fewer than 2^32 lists and elements";
+
+impl<I, T: Clone> Clone for Table<I, T> {
+    fn clone(&self) -> Table<I, T> with Alloc {
+        Table { rows: self.rows.clone() }
+    }
+}
+
+impl<I, V: Clone> Clone for IdMap<I, V> {
+    fn clone(&self) -> IdMap<I, V> with Alloc {
+        IdMap { at: self.at.clone() }
+    }
+}
+
+impl<I> Clone for BitSet<I> {
+    fn clone(&self) -> BitSet<I> with Alloc {
+        BitSet { words: self.words.clone() }
+    }
+}
+
+/// Two tables are equal when their rows are, in order.
+impl<I, T: Eq> Eq for Table<I, T> {
+    fn eq(&self, o: &Table<I, T>) -> Bool {
+        self.rows == o.rows
+    }
+}
+
+/// Two sets are equal when they have the same members, whatever either once had.
+impl<I> Eq for BitSet<I> {
+    fn eq(&self, o: &BitSet<I>) -> Bool {
+        self.words == o.words
+    }
+}
+
+/// Shown as the members' numbers in braces, `{1, 4}`, least first.
+impl<I> Debug for BitSet<I> {
+    fn debug(&self) with Fmt {
+        put_str("{");
+        let first = true;
+        for &w in &self.words, i in 0.. {
+            for k in bits(w) {
+                if !first { put_str(", ") };
+                first = false;
+                (i *% 64 +% k).debug()
+            }
+        };
+        put_str("}")
+    }
+}

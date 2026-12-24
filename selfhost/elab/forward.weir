@@ -1,0 +1,58 @@
+// `..c`, a handler's last item (docs/surface.md §3 "Forwarding"): the clauses it stands for, one for
+// each op that the handler writes none for and that capability `c` of its row provides, written as a
+// program would and lowered as any clause that answers its op.
+use std::buf::{Buf};
+use elab::cx::{Cx};
+use elab::hir;
+use elab::hir::{Expr, Path};
+use elab::name::{Name};
+use elab::prog::{Op};
+use elab::sig_ty::{Binders, effect};
+use elab::template::{answering, each_named, named, numbered, ops_of};
+use elab::types::{CapParam, EffectId};
+use refuse::{Refuse};
+use table::{Span, put, rows};
+
+// The clauses of `h`, a handler of `e` whose row's capabilities are `b`'s: those written, then those
+// its `..to` stands for, in the effect's order.
+pub fn clauses(
+    cx: &mut Cx,
+    h: hir::Handler,
+    e: EffectId,
+    b: &Binders,
+    to: Path,
+) -> Span<hir::Clause> with Alloc, Panic, Refuse {
+    let c = capability(cx, h, b, to);
+    let out: Buf<hir::Clause> = Buf::from_slice(rows(&cx.hir.clauses, h.clauses));
+    let written = out.len();
+    let ops: Buf<Op> = Buf::new();
+    ops_of(cx, e, &mut ops);
+    for &o in &ops {
+        // An op both have is declared by one effect that each is or includes.
+        let of = cx.prog.op_home(c.effect, o.name);
+        if of.is_none() || of != cx.prog.op_home(e, o.name) { continue };
+        if out[..written].iter().any(|w| w.op == o.name) { continue };
+        let params = numbered(cx, "__f", o.params.count());
+        let args = each_named(cx, &params);
+        let recv = named(cx, c.name);
+        let call = Expr::Method(hir::Method { recv, name: o.name, targs: None, args });
+        let call = cx.hir.expr(call, 0);
+        out.push(answering(cx, None, o.name, &params, call))
+    };
+    put(&mut cx.hir.clauses, &out)
+}
+
+// The capability of the row of `h` that `to` names: by its own name, else by its effect's.
+fn capability(cx: &mut Cx, h: hir::Handler, b: &Binders, to: Path) -> CapParam with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let (n, alone) = cx.hir.last(to);
+    if alone && rows(&cx.hir.atoms, h.row).iter().any(|a| a.name == Some(n)) {
+        for &c in &b.caps { if c.name == n { return c } }
+    };
+    let e = effect(cx, to);
+    for &c in &b.caps { if c.effect == e { return c } };
+    cx.later_of("a row that forwards to", n)
+}

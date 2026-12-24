@@ -11,7 +11,7 @@ use elab::cap;
 use elab::core::{FnId, HandlerId};
 use elab::cx::{Cx};
 use elab::hir;
-use elab::hir::{Atom, Expr, ExprId, FileId, FnRow, Guard, Init, Pat, Stmt};
+use elab::hir::{Atom, Expr, ExprId, FileId, FnRow, Init, Pat, Stmt};
 use elab::lower::{written};
 use elab::name::{EFFECT, FORWARD, Name, STD, WILD};
 use elab::place::{bind_types};
@@ -205,7 +205,7 @@ fn make(cx: &mut Cx, t: Template, e: EffectId, args: List<TyId>, shown: Name) ->
 }
 
 // The ops of `e`, its parents' first, each once.
-fn ops_of(cx: &Cx, e: EffectId, out: &mut Buf<Op>) with Alloc, Panic {
+pub fn ops_of(cx: &Cx, e: EffectId, out: &mut Buf<Op>) with Alloc, Panic {
     let of = cx.prog.effect(e);
     for &p in rows(&cx.prog.parents, of.parents) { ops_of(cx, p, out) };
     for &o in rows(&cx.prog.ops, of.ops) {
@@ -274,6 +274,7 @@ fn handler(cx: &mut Cx, m: Made, name: Name, cs: &[hir::Clause]) -> u32 with All
     h.row = Span::none();
     h.clauses = put(&mut cx.hir.clauses, cs);
     h.finally = None;
+    h.forward = None;
     let i = u32::try_from(cx.hir.handlers.len()).expect("few handlers");
     cx.hir.handlers.push(h);
     i
@@ -304,7 +305,7 @@ fn forwards(cx: &mut Cx, next: Name, o: Op) -> hir::Clause with Alloc, Panic {
         let stmts = put(&mut cx.hir.stmts, &[split]);
         cx.hir.expr(Expr::Block(hir::Block { stmts, tail: Some(done) }), 0)
     };
-    clause(cx, o.kind, FORWARD, &[all], value)
+    answering(cx, Some(o.kind), FORWARD, &[all], value)
 }
 
 // `o(a, …)`, the op at `index` of the effect written `shown`, which calls the generic function
@@ -341,30 +342,17 @@ fn calls(cx: &mut Cx, each: FnId, to: Name, shown: Name, o: Op, index: usize) ->
     let body = hir::Block { stmts: Span::none(), tail: Some(call) };
     let with_ = hir::With { binder: None, target, targs: None, caps: None, args: None, body };
     let value = cx.hir.expr(Expr::With(with_), 0);
-    clause(cx, o.kind, o.name, &params, value)
+    answering(cx, Some(o.kind), o.name, &params, value)
 }
 
-// A clause of op `op` that answers `value`: a `tail` one's body is it, a `linear` one resumes with
-// it, and a `once` one, whose continuation an abort of it cancels, does once it has it.
-fn clause(cx: &mut Cx, kind: Kind, op: Name, params: &[Name], value: ExprId) -> hir::Clause with
-    Alloc,
-    Panic,
-{
-    let k = cx.names.of(b"__gk");
-    let stmts: Buf<Stmt> = Buf::new();
-    let tail = match kind {
-        Kind::Linear => cx.hir.expr(Expr::Resume(k, value), 0),
-        Kind::Once => {
-            let r = cx.names.of(b"__gr");
-            let end = cx.hir.expr(Expr::Cancel(k), 0);
-            let ends = put(&mut cx.hir.stmts, &[Stmt::Expr(end)]);
-            let guard = Guard::Block(hir::Block { stmts: ends, tail: None });
-            stmts.push(Stmt::Let(r, None, cx.hir.expr(Expr::OnAbort(value, guard), 0)));
-            let r = named(cx, r);
-            cx.hir.expr(Expr::Resume(k, r), 0)
-        },
-        _ => value,
-    };
+// A clause of op `op` that answers it with `value`, of the op's own kind where `kind` is none.
+pub fn answering(
+    cx: &mut Cx,
+    kind: Option<Kind>,
+    op: Name,
+    params: &[Name],
+    value: ExprId,
+) -> hir::Clause with Alloc, Panic {
     let ps: Buf<hir::Param> = Buf::new();
     for &name in params {
         ps.push(hir::Param {
@@ -380,21 +368,18 @@ fn clause(cx: &mut Cx, kind: Kind, op: Name, params: &[Name], value: ExprId) -> 
         })
     };
     hir::Clause {
-        kind: Some(kind),
+        kind,
         inline: None,
         op,
         tparams: Span::none(),
         params: put(&mut cx.hir.params, &ps),
         ret: None,
-        cont: match kind {
-            Kind::Linear | Kind::Once => Some(k),
-            _ => None,
-        },
-        body: hir::Block { stmts: put(&mut cx.hir.stmts, &stmts), tail: Some(tail) },
+        cont: None,
+        body: hir::Block { stmts: Span::none(), tail: Some(value) },
     }
 }
 
-fn numbered(cx: &mut Cx, base: Str, n: usize) -> Buf<Name> with Alloc, Panic {
+pub fn numbered(cx: &mut Cx, base: Str, n: usize) -> Buf<Name> with Alloc, Panic {
     let out: Buf<Name> = Buf::new();
     for i in 0..n {
         let s = String::from_fmt(f"{base}{i}");
@@ -403,11 +388,11 @@ fn numbered(cx: &mut Cx, base: Str, n: usize) -> Buf<Name> with Alloc, Panic {
     out
 }
 
-fn named(cx: &mut Cx, n: Name) -> ExprId with Alloc, Panic {
+pub fn named(cx: &mut Cx, n: Name) -> ExprId with Alloc, Panic {
     cx.hir.expr(Expr::Name(n), 0)
 }
 
-fn each_named(cx: &mut Cx, ns: &[Name]) -> Span<ExprId> with Alloc, Panic {
+pub fn each_named(cx: &mut Cx, ns: &[Name]) -> Span<ExprId> with Alloc, Panic {
     let out: Buf<ExprId> = Buf::new();
     for &n in ns { out.push(named(cx, n)) };
     put(&mut cx.hir.expr_lists, &out)

@@ -1,5 +1,6 @@
-// corpus.md §5.V R-lock-payload-borrow-stored-out-par ❌ R-Par: R-lock-payload-borrow-stored-out on two `par` branches: each branch keeps a borrow of the shared payload past its lock and writes through it, a data race
-//~ ERROR R-Par @11
+// corpus.md §5.V R-lock-payload-borrow-stored-out-par ❌ R-Par, R-Escape: R-lock-payload-borrow-stored-out on two `par` branches: each branch keeps a borrow of the shared payload past its lock and writes through it, a data race
+//~ ERROR R-Par @12
+//~ ERROR R-Escape @12
 // Decision 3725 (hole, found by review during the joint simplification attempt, decision 3720; HuntLock's PAR_esc_callee). Accepted at 32be903a.
 //~ UNCHECKED violation data-race
 fn st(c: &mut Int, out: &mut &mut Int) -> Unit { *out = c }

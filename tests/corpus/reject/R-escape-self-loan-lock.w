@@ -1,6 +1,6 @@
-// corpus.md §5.S.2 R-escape-self-loan-lock ❌ R-Escape: `p.x.peer = &p.a` under `with_lock` leaves the mutex holding a loan of its own payload, then `destroy m` (decision 12634)
-// What a locked callback stores into its payload the mutex holds, a borrow of the payload itself among it: `m` depends on itself as after `s.x.peer = &s.a` (R-Escape clause 4). The base dropped the payload's own nodes from what the mutex gained. Unchecked, borrow-liveness reports the read of the destroyed mutex's storage.
-//~ ERROR R-Escape @16
+// corpus.md §5.S.2 R-escape-self-loan-lock ❌ R-Escape: `p.x.peer = &p.a` under `with_lock` leaves the payload holding a borrow of itself past the lock, then `destroy m` (decisions 12634, 16240)
+// The payload ends with the lock (W-ClosureBorrow clause 9), so the store is reported; decision 12634 had the mutex depend on itself and reported its `destroy`. Unchecked, borrow-liveness reports the read of the destroyed mutex's storage.
+//~ ERROR R-Escape @15
 //~ UNCHECKED violation borrow-liveness
 struct Leaf: destruct { d: u8 } drop { event("leaf") }
 struct Node: destruct { peer: Option<&Leaf> } drop {

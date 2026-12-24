@@ -394,6 +394,7 @@ impl Captures {
             scopes: Vec::new(),
             layers: Vec::new(),
             guards: Vec::new(),
+            locks: Vec::new(),
             withs: Vec::new(),
             // An abort the body takes through a captured capability of an enclosing `with`
             // reaches it with its value, at its answer type; what that borrows is outside.
@@ -3812,13 +3813,25 @@ impl<'p> Checker<'p> {
         }
         // The payload's parts, and what each reaches before the body runs: one that reaches a
         // lent node only after it holds a borrow of the payload the body stored into it.
-        let before: Vec<(usize, BTreeSet<usize>)> = match params {
-            RunParams::Lent(..) => (lent.iter().copied())
-                .filter(|&r| ctx.locals[r].kind == LocalKind::Referent)
-                .map(|r| (r, flow.reach(flow.origins(r))))
-                .collect(),
-            RunParams::Args(..) => Vec::new(),
+        let lock = match params {
+            RunParams::Lent(holder, landings) => Some(Rc::new(LockRun {
+                scopes: depth,
+                level: ctx.level,
+                before: (lent.iter().copied())
+                    .filter(|&r| ctx.locals[r].kind == LocalKind::Referent)
+                    .map(|r| (r, flow.reach(flow.origins(r))))
+                    .collect(),
+                lent,
+                brought,
+                given,
+                holder: holder.clone(),
+                landings: landings.to_vec(),
+                end: site.body.end,
+                span,
+            })),
+            RunParams::Args(..) => None,
         };
+        ctx.locks.extend(lock.clone());
         let ret = site.fty.ret.map_regions(inst);
         let outer_ret = ctx.ret_ty.replace(ret.clone());
         // Its `return` returns from it, which declares no result facts: the enclosing body's
@@ -3840,101 +3853,18 @@ impl<'p> Checker<'p> {
             self.absorb(ctx, flow, rf, span);
         }
         eff.join(self.end_scope(ctx, flow, (Point::End(body.id), body.end)));
-        // What it stored behind a lent parameter, the lender's storage holds. An owner there
-        // that it allocated through or released entered the backings in view here where it did;
-        // one whose backing is out of view here is this code's caller's to enter (R-Owner
-        // clause 9), with the loans held where it ran (decision 3625), so what the payload is
-        // reached through says so (`Marks::backed`, `Marks::backed_loans`).
-        if let RunParams::Lent(holder, landing) = params {
-            let gained: BTreeSet<usize> = (lent.iter())
-                .flat_map(|&r| flow.reach(&(flow.origins(r) - &brought)))
-                .filter(|o| !lent.contains(o) && !given.contains(o))
-                .collect();
-            // A borrow of the payload stored into it: its holder holds a loan of its own storage
-            // (R-Escape clause 4), as `s.b = &s.a` leaves `s` (decision 12634). The payload is
-            // the lent storage no other lent storage reached: what lies behind it (a `Buf`'s
-            // elements) pointing at itself is R-Store's write-back, as for a local's.
-            let top: Vec<usize> = (before.iter())
-                .filter(|(r, _)| before.iter().all(|(_, was)| !was.contains(r)))
-                .map(|&(r, _)| r)
-                .collect();
-            let self_loan = before.iter().any(|(r, was)| {
-                (flow.reach(flow.origins(*r)).iter()).any(|o| !was.contains(o) && top.contains(o))
-            });
-            // A loan of the payload itself among what it stored (`&p.a` into `p.x`).
-            let payload_loan = (gained.iter()).any(|o| {
-                (ctx.nodes.loans.get(o)).is_some_and(|l| l.base.iter().any(|b| lent.contains(b)))
-            });
-            for &x in holder {
-                let mut kept: BTreeSet<usize> = (gained.iter().copied())
-                    .filter(|&o| self.may_hold(ctx, flow, ctx.stood_ty(x), o))
-                    .collect();
-                if self_loan {
-                    kept.insert(x);
-                    // The payload of a mutex this code received lies in its caller's storage,
-                    // which cannot see a loan of itself left there (R-Store clause 6's exit
-                    // check, as for an `&mut` parameter's referent; decision 12634). Judged
-                    // here, not at the exit: the loan's base is the callback's own stand-in
-                    // (`lent`), which only this call relates to the payload, and a stand-in
-                    // depending on itself is no such loan (decision 15317).
-                    if payload_loan && ctx.seam_position(x) {
-                        let msg = format!(
-                            "this may leave a borrow of the payload of the mutex `{}` points to stored in it: the code holding the mutex outside could not end the loan",
-                            ctx.locals[x].name
-                        );
-                        self.err(Rule::Loan, span, msg);
-                    }
-                }
-                self.gain_origins(ctx, flow, x, &kept, span);
-            }
-            // Past a handle the payload is region storage: what the body stored there is stored
-            // into a value already in the region (R-Store clause 3, R-RegionRef clause 3); an
-            // `Rc` cell, which every copy of the handle reaches, takes no borrow (clause 2).
-            // Where the payload may lie past several handles, each is stored into.
-            let mut stored = gained.clone();
-            if self_loan {
-                stored.extend(holder.iter().copied());
-            }
-            for landing in landing {
-                match landing {
-                    Landing::Region(binder, Some(into)) => {
-                        let binder = binder.as_ref().copied().map_err(String::as_str);
-                        let at = RegionStore::Overwrite(Some(into));
-                        self.region_store(ctx, flow, binder, (into, &stored), at, span);
-                    }
-                    Landing::Region(_, None) | Landing::Rc => {}
-                }
-            }
-            if !stored.is_empty() && landing.iter().any(|l| matches!(l, Landing::Rc)) {
-                let msg =
-                    "a borrow is stored outside local storage, where its origin cannot be confined";
-                self.err(Rule::Store, span, msg);
-            }
-            let m = ctx.marks_of(lent.iter().copied());
-            if m.backed {
-                ctx.mark_backed(flow.reach(holder));
-            }
-            if !m.backed_loans.is_empty() {
-                ctx.mark_backed_loans(flow.reach(holder), &m.backed_loans);
-            }
-            // A borrow of the payload, or of what the payload borrows, that the body stored
-            // through its captures borrows, once the body has run, the mutex's storage or what
-            // that borrows: the callback is a call on the payload (R-LockEnvelope; decision 3725).
-            let inner: BTreeSet<usize> = (holder.iter())
-                .flat_map(|&h| flow.origins(h).iter().copied())
-                .collect();
-            for (&r, image) in lent.iter().skip(1).zip([holder.clone(), inner]) {
-                flow.rename_into(&ctx.locals, r, &image, &lent);
-            }
+        if let Some(run) = lock {
+            ctx.locks.pop();
+            self.end_lock(ctx, flow, &run);
             // An unseen backing the body ran through the payload runs, for the code here, on
             // what the holder reaches: its stand-in names that from here on, as a closure's
             // export renames one onto its captures (R-Unseen clause 1).
-            let held = flow.reach(holder);
+            let held = flow.reach(&run.holder);
             for b in std::mem::take(&mut eff.backs) {
                 let nodes = (ctx.nodes.unseen.borrow().get(&b))
-                    .filter(|s| s.nodes.iter().any(|n| lent.contains(n)))
+                    .filter(|s| s.nodes.iter().any(|n| run.lent.contains(n)))
                     .map(|s| {
-                        let kept = s.nodes.iter().filter(|n| !lent.contains(n)).copied();
+                        let kept = s.nodes.iter().filter(|n| !run.lent.contains(n)).copied();
                         kept.chain(held.iter().copied())
                             .collect::<BTreeSet<usize>>()
                     });
@@ -3955,6 +3885,131 @@ impl<'p> Checker<'p> {
         ctx.scopes.truncate(depth);
         ctx.layers.pop();
         (eff, origins)
+    }
+
+    /// The end of `run`, the lock, on path `flow`: where the callback's body returns, or an
+    /// abort leaves it (`unwind`). The payload ends (`lock_ends`), and what the body stored
+    /// behind the lent parameter, the lender's storage holds. An owner there that it allocated
+    /// through or released entered the backings in view here where it did; one whose backing is
+    /// out of view here is this code's caller's to enter (R-Owner clause 9), with the loans held
+    /// where it ran (decision 3625), so what the payload is reached through says so
+    /// (`Marks::backed`, `Marks::backed_loans`).
+    pub(super) fn end_lock(&mut self, ctx: &mut Ctx, flow: &mut Flow, run: &LockRun) {
+        if flow.dead {
+            return;
+        }
+        let LockRun {
+            lent,
+            before,
+            brought,
+            given,
+            holder,
+            landings,
+            span,
+            ..
+        } = run;
+        let gained: BTreeSet<usize> = (lent.iter())
+            .flat_map(|&r| flow.reach(&(flow.origins(r) - brought)))
+            .filter(|o| !lent.contains(o) && !given.contains(o))
+            .collect();
+        // The payload is the lent storage no other lent storage reached: what lies behind it
+        // (a `Buf`'s elements) pointing at itself is R-Store's write-back, as for a local's.
+        let top: Vec<usize> = (before.iter())
+            .filter(|(r, _)| before.iter().all(|(_, was)| !was.contains(r)))
+            .map(|&(r, _)| r)
+            .collect();
+        self.lock_ends(ctx, flow, run, &top);
+        for &x in holder {
+            let kept: BTreeSet<usize> = (gained.iter().copied())
+                .filter(|&o| self.may_hold(ctx, flow, ctx.stood_ty(x), o))
+                .collect();
+            self.gain_origins(ctx, flow, x, &kept, *span);
+        }
+        // Past a handle the payload is region storage: what the body stored there is stored
+        // into a value already in the region (R-Store clause 3, R-RegionRef clause 3); an
+        // `Rc` cell, which every copy of the handle reaches, takes no borrow (clause 2).
+        // Where the payload may lie past several handles, each is stored into.
+        for landing in landings {
+            match landing {
+                Landing::Region(binder, Some(into)) => {
+                    let binder = binder.as_ref().copied().map_err(String::as_str);
+                    let at = RegionStore::Overwrite(Some(into));
+                    self.region_store(ctx, flow, binder, (into, &gained), at, *span);
+                }
+                Landing::Region(_, None) | Landing::Rc => {}
+            }
+        }
+        if !gained.is_empty() && landings.iter().any(|l| matches!(l, Landing::Rc)) {
+            let msg =
+                "a borrow is stored outside local storage, where its origin cannot be confined";
+            self.err(Rule::Store, *span, msg);
+        }
+        let m = ctx.marks_of(lent.iter().copied());
+        if m.backed {
+            ctx.mark_backed(flow.reach(holder));
+        }
+        if !m.backed_loans.is_empty() {
+            ctx.mark_backed_loans(flow.reach(holder), &m.backed_loans);
+        }
+        // A borrow the payload holds that the body copied out through its captures borrows, from
+        // here on, what the mutex's storage does (decision 3725). The payload's own storage
+        // ended: what still names it borrows nothing of it.
+        let inner: BTreeSet<usize> = (holder.iter())
+            .flat_map(|&h| flow.origins(h).iter().copied())
+            .collect();
+        for (&r, image) in lent.iter().skip(1).zip([BTreeSet::new(), inner]) {
+            flow.rename_into(&ctx.locals, r, &image, lent);
+        }
+    }
+
+    /// W-ClosureBorrow clause 9 × R-Escape clause 10: `with_lock` lends its callback the payload
+    /// for the call, so where lock `run` ends on path `flow`, the payload's own storage (`top`,
+    /// of the stand-ins `lent`) ends, and so does a loan the body took through an `&mut` the
+    /// payload holds. Nothing older than the body may hold one, nor the payload itself, which
+    /// reached `before` what it did (`&p.a` into `p.x`): after the lock another thread may write
+    /// what it lends. A value read out through the parameter reaches the payload's storage
+    /// whatever it holds (`read_origins`), so where the payload holds no `&mut`, a holder counts
+    /// only if its type may borrow into the payload: an `&Int` copied out of an `&Int` payload
+    /// does not. Through an `&mut` it holds, code this body calls may lend what lies outside it
+    /// (`first(&*q)` of a `Buf<&mut T>`, an `&Int`), which no type tells apart.
+    fn lock_ends(&mut self, ctx: &Ctx, flow: &Flow, run: &LockRun, top: &[usize]) {
+        let LockRun {
+            lent, before, end, ..
+        } = run;
+        let Some(&first) = lent.first() else { return };
+        let Ty::Borrow(_, payload, _) = ctx.locals[first].ty() else {
+            return;
+        };
+        let holds_mut = self.has_mut_borrow(payload);
+        let lends = |b: &usize| top.contains(b) || holds_mut && lent.contains(b);
+        // The stand-ins are this run's own; a loan of one may be older, kept across a loop's
+        // passes.
+        let taken = (ctx.nodes.loans.iter()).filter(|(_, l)| l.base.iter().any(lends));
+        let nodes: BTreeSet<usize> = (top.iter().copied())
+            .chain(taken.map(|(&l, _)| l))
+            .collect();
+        let may_keep =
+            |ty: Option<&Ty>| holds_mut || ty.is_none_or(|t| self.idx.may_borrow_into(t, payload));
+        let older = (0..first)
+            .filter(|&h| ctx.locals[h].kind != LocalKind::Loan && !flow.origins(h).is_empty())
+            .filter(|&h| {
+                let held = ctx.through_held(flow, flow.origins(h));
+                !held.is_disjoint(&nodes) && may_keep(ctx.storage_ty(h))
+            });
+        let itself = (before.iter())
+            .filter(|(r, was)| {
+                let now = flow.reach(flow.origins(*r));
+                (now.iter()).any(|o| !was.contains(o) && nodes.contains(o))
+                    && may_keep(Some(payload))
+            })
+            .map(|&(r, _)| r);
+        let holders: Vec<usize> = older.chain(itself).collect();
+        let ends = ScopeEnd {
+            nodes: &nodes,
+            what: "the lock",
+            end: *end,
+        };
+        let _ = self.scope_end_escape(ctx, flow, &ends, None, holders);
     }
 
     /// A call of a body unseen here (a callback parameter's closure, a `dyn` box's literal),

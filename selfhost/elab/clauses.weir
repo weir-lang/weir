@@ -5,7 +5,7 @@
 use std::buf::{Buf};
 use ast::{Kind};
 use elab::cap;
-use elab::core::{HandlerId};
+use elab::core::{BlockId, Guard, HandlerId, Node, Stmt, Written};
 use elab::cx::{Cx};
 use elab::hir;
 use elab::hir::{FnRow};
@@ -16,8 +16,9 @@ use elab::prog::{Answer, Handler, HandlerText, Sort};
 use elab::reach::{Reached, finish};
 use elab::rowtab::{again_impl};
 use elab::types::{Binds, DataId, NEVER, Region, Ty, TyId, UNIT};
+use elab::walk::{Part, under};
 use refuse::{Refuse};
-use table::{Span, rows};
+use table::{Span, put, rows};
 
 // A clause as written.
 struct Text: forget copy {
@@ -118,7 +119,10 @@ fn clause(cx: &mut Cx, r: &mut Reached, h: Handler, k: u32, b: &Binds) with Allo
     let t = text(cx, h, k);
     let o = cx.prog.op(h.effect, c.op).expect("the effect has the clause's op");
     let of = cx.types.subst(o.ret, b);
-    let ret = if let HandlerText::Impl(_) = h.from {
+    let written = h.from is HandlerText::Handler(_);
+    // Without `cont` it answers its op with its value (docs/surface.md §3 "Answering clauses").
+    let answers = written && t.cont.is_none() && c.kind is Kind::Linear | Kind::Once;
+    let ret = if !written || answers {
         of
     } else {
         match c.kind {
@@ -153,10 +157,60 @@ fn clause(cx: &mut Cx, r: &mut Reached, h: Handler, k: u32, b: &Binds) with Allo
     };
     let out = body(cx, t.body, ret);
     cx.close(d);
+    if answers {
+        let k = cx.names.caller(c.op);
+        out = answer(cx, out, of, c.kind, k);
+        cont = Some(k)
+    };
     finish(cx, r, from);
     let row = &mut cx.prog.clauses[at];
     row.body = Some(out);
     if let Some(n) = cont { row.cont = Some(n) }
+}
+
+// The clause of `b`, whose value of type `t` answers its op, whose continuation is `k`: `{ let __r =
+// b on_abort { cancel k }; resume k(__r) }`, a `linear` one's with no guard. A `return v` in `b`
+// leaves a loop around it with `v`.
+fn answer(cx: &mut Cx, b: BlockId, t: TyId, kind: Kind, k: Name) -> BlockId with Alloc, Panic {
+    let label = cx.names.of(b"__answer");
+    let early = returns_to(cx, Part::Block(b), label);
+    // A block, where the clause's parameters end (elab::drops).
+    let v = cx.mk(Node::Block(b), t);
+    if early {
+        let out = cx.mk(Node::Break(Some(label), Some(v), false), NEVER);
+        let once = cx.core.block(Span::none(), Some(out));
+        v = cx.mk(Node::Loop(Some(label), once), t)
+    };
+    if let Kind::Once = kind {
+        let end = cx.mk(Node::Cancel(k), UNIT);
+        let ends = put(&mut cx.core.stmts, &[Stmt::Expr(end)]);
+        let guard = Guard::Block(cx.core.block(ends, None));
+        v = cx.mk(Node::OnAbort(v, guard), t)
+    };
+    let r = cx.names.of(b"__r");
+    let got = cx.mk(Node::Var(r), t);
+    let on = cx.mk(Node::Resume(k, got), cx.here.answer ?? UNIT);
+    let stmts = put(&mut cx.core.stmts, &[Stmt::Let(r, Written::No, v)]);
+    cx.core.block(stmts, Some(on))
+}
+
+// Makes each `return` under `p` a `break` of loop `label`, an error exit where it was one; whether
+// there is any. A closure's are its own.
+fn returns_to(cx: &mut Cx, p: Part, label: Name) -> Bool with Panic {
+    let found = false;
+    if let Part::Node(n) = p {
+        match cx.core.get(n) {
+            Node::Closure(_) => return false,
+            Node::Return(v, error) => {
+                cx.core.set(n, Node::Break(Some(label), v, error));
+                found = true
+            },
+            _ => (),
+        }
+    };
+    let at = under(p);
+    while let Some(q) = at.next(&cx.core) { if returns_to(cx, q, label) { found = true } };
+    found
 }
 
 // The `drop` of struct `d`, over its fields.

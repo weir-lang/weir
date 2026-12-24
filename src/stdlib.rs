@@ -70,6 +70,8 @@ pub const FILES: &[(&str, &str)] = &[
     ("heap.iface", include_str!("../std/heap.iface")),
     ("hex.weir", include_str!("../std/hex.weir")),
     ("hex.iface", include_str!("../std/hex.iface")),
+    ("id.weir", include_str!("../std/id.weir")),
+    ("id.iface", include_str!("../std/id.iface")),
     ("io.weir", include_str!("../std/io.weir")),
     ("io.iface", include_str!("../std/io.iface")),
     ("iter.weir", include_str!("../std/iter.weir")),
