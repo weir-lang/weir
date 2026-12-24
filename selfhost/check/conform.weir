@@ -7,22 +7,23 @@
 // An edge that a capability parameter's bound may rule out, one that aborts, is its caller's to
 // answer for (R-Bound), and is not reported here.
 use std::buf::{Buf};
-use ast::{GroundAtom, Kind};
+use ast::{GroundAtom, Kind, Program};
+use check::cancelled::{cancelled};
 use check::canon::{row_of};
 use check::cx::{Answer, Cx};
 use check::decl::{Canon, Clause, HandlerId};
 use check::edge::{aborted};
 use check::limit::{limited};
 use check::report::{Report, Rule};
-use check::row::{Act, Atom, By, CodeId, Did, Follow, Given_, Unit_, aborts, kind_of};
-use check::supply::{supplies};
+use check::row::{Act, Atom, By, CodeId, Did, Follow, Given_, Unit_, aborts, cap_at, kind_of};
+use check::supply::{Need, What, supplies};
 use check::types::{EffectId, FnTyId};
 use elab::name;
 use elab::name::{Name};
 use table::{rows};
 
 // Judges every unit once each is known.
-pub fn conform(cx: &mut Cx) with Alloc, Panic, Report {
+pub fn conform(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
     let f = Follow::new(cx);
     for u in 0..f.units.len() {
         match f.units[u].is {
@@ -36,7 +37,9 @@ pub fn conform(cx: &mut Cx) with Alloc, Panic, Report {
     };
     boxed(cx, &f);
     for i in 0..cx.prog.canons.len() { canonical(cx, &f, cx.prog.canons[i]) };
-    supplies(cx, &f);
+    let needs = supplies(cx, &f);
+    for i in 0..cx.prog.canons.len() { within_row(cx, &f, cx.prog.canons[i], &needs) };
+    cancelled(cx, &f, p);
     aborted(cx, &f)
 }
 
@@ -177,6 +180,25 @@ pub fn halts_well(cx: &mut Cx, f: &Follow, u: usize, c: CodeId) -> Bool with All
         }
     };
     true
+}
+
+// Judges that no clause of what `d` names needs an op of its trait's row not to abort: an installation
+// may supply one that does (R-Canon clause 3).
+fn within_row(cx: &mut Cx, f: &Follow, d: Canon, needs: &Buf<Buf<Need>>) with Alloc, Panic, Report {
+    let h = cx.prog.handler(d.handler);
+    let Some(of) = h.effect else { return };
+    let row = row_of(cx, of.effect);
+    let s = f.units_of(d.handler);
+    for u in usize::from(s.at)..usize::from(s.at + s.len) {
+        for n in &needs[u] {
+            if !(n.is is What::Steady(_)) { continue };
+            let Some(c) = cap_at(cx, h.caps, n.of) else { continue };
+            if !row.contains(&c.effect) { continue };
+            cx.at = d.site.line;
+            cx.wrong(Rule::Canon);
+            return
+        }
+    }
 }
 
 // Whether what `d` names does no more than an installation of its trait may.

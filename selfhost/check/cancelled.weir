@@ -1,0 +1,275 @@
+// What a `with` answers when its handler cancels the body (docs/core.md R-Clause clause 13), and the
+// frame a clause keeps meanwhile (R-FrameAlloc clause 8). Both ask whether the body has cleanup that
+// may suspend on the handler: a guard, the glue it runs, or the `finally` of a `with` it leaves.
+//
+// What a callback, a boxed closure or a clause's argument does as cleanup is not followed.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{Block, Expr, HandlerDecl, Kind, Program, Stmt};
+use ast;
+use check::cx::{Cx};
+use check::decl::{Handler, HandlerId, Item};
+use check::expr::{bare};
+use check::parts::{Part, Visit, walk};
+use check::report::{Report, Rule};
+use check::row::{Act, By, Did, Follow, Out, Reach, supplies_of};
+use check::types::{ERROR, NEVER, Ty, UNIT};
+use elab::name;
+use elab::name::{Name};
+use table::{rows};
+
+// How a handler's code drives the continuations it holds.
+struct Drives: forget copy {
+    // Whether it may cancel one, or a device one it submits.
+    cancels: Bool,
+    resumes: Bool,
+    // Whether a `resume` may give the value a cancelled body has not: any of a `finally`, and those
+    // of a clause that no `cancel` around drops.
+    answers: Bool,
+    // Whether a clause cancels outside its tail position.
+    nests: Bool,
+}
+
+const IDLE: Drives = Drives { cancels: false, resumes: false, answers: false, nests: false };
+
+// Judges each `with` once every unit is known.
+pub fn cancelled(cx: &mut Cx, f: &Follow, p: &Program) with Alloc, Panic, Report {
+    let drives: Buf<Drives> = Buf::new();
+    drives.resize(cx.prog.handlers.len(), IDLE);
+    let any = false;
+    for i in &p.items {
+        let ast::Item::Handler(d) = i else { continue };
+        let n = cx.names.of(d.name.as_bytes());
+        let Some(Item::Handler(h)) = cx.item(n) else { continue };
+        let s = driven(d);
+        any |= s.cancels || s.nests;
+        drives[usize::from(h.0)] = s
+    };
+    if !any { return };
+    let cleans = cleanups(cx, f);
+    for u in 0..f.units.len() {
+        for &(i, a) in &f.placed(cx, u) {
+            let Did::Install(h, c, _) = a.did else { continue };
+            let d = drives[usize::from(h.0)];
+            if !(d.cancels || d.nests) { continue };
+            let row = cx.prog.handler(h);
+            let t = cx.row.answer_of(i) ?? continue;
+            let valued = !(t == UNIT || t == NEVER || t == ERROR);
+            if valued && d.cancels && d.resumes && has_table(cx, row) {
+                wrong(Rule::Type, a.line);
+                continue
+            };
+            let answers = valued && d.cancels && d.answers;
+            let nests = d.nests && !has_alloc(cx, row);
+            if !(answers || nests) { continue };
+            if !suspended(cx, f, &cleans, u, h, c.0) || !left(cx, f, u, c.0) { continue };
+            if answers { wrong(Rule::Type, a.line) };
+            if nests { wrong(Rule::FrameAlloc, a.line) }
+        }
+    }
+}
+
+// Whether the state of `h` has a table of continuations, which a device may cancel.
+fn has_table(cx: &Cx, h: Handler) -> Bool with Panic {
+    for f in rows(&cx.prog.params, h.fields) { if cx.ty(f.ty) is Ty::Slots(_, _) { return true } };
+    false
+}
+
+fn has_alloc(cx: &Cx, h: Handler) -> Bool with Panic {
+    for c in rows(&cx.prog.caps, h.caps) {
+        // One whose effect nothing declares may be.
+        let Some(t) = c.ty else { return true };
+        if cx.prog.effect(t.effect).name == name::ALLOC { return true }
+    };
+    false
+}
+
+// Whether unit `u` may abort to the capability it installs as the `c`th.
+fn left(cx: &Cx, f: &Follow, u: usize, c: u32) -> Bool with Alloc, Panic {
+    let (from, to) = f.places(u);
+    f.aborts_of(cx, u, from, to).to.iter().any(|x| x.0 == c)
+}
+
+// Whether what `u` does as cleanup may suspend on the capability of `h` it installs as the `c`th.
+fn suspended(
+    cx: &Cx,
+    f: &Follow,
+    cleans: &Buf<Buf<Reach>>,
+    u: usize,
+    h: HandlerId,
+    c: u32,
+) -> Bool with Alloc, Panic {
+    for &(i, a) in &f.placed(cx, u) {
+        for &(b, op) in &cleaned(cx, f, cleans, u, i, a) {
+            let By::Installed(_, d, _) = b else { continue };
+            if d.0 == c && f.clause_kind(cx, h, op) is Some(Kind::Linear | Kind::Once) {
+                return true
+            }
+        }
+    };
+    false
+}
+
+// The ops each unit may perform as cleanup, on its own capability parameters.
+fn cleanups(cx: &Cx, f: &Follow) -> Buf<Buf<Reach>> with Alloc, Panic {
+    let out: Buf<Buf<Reach>> = Buf::new();
+    for _ in 0..f.units.len() { out.push(Buf::new()) };
+    let more = true;
+    while more {
+        more = false;
+        for u in 0..f.units.len() {
+            for &(k, a) in &f.placed(cx, u) {
+                for &(b, op) in &cleaned(cx, f, &out, u, k, a) {
+                    let By::Param(i) = b else { continue };
+                    if out[u].iter().any(|r| r.of == Some(i) && r.op == op) { continue };
+                    out[u].push(Reach { of: Some(i), op });
+                    more = true
+                }
+            }
+        }
+    };
+    out
+}
+
+// The ops that act `a` of unit `u`, its `i`th, may perform as cleanup, where `cleans` says what each
+// unit may.
+fn cleaned(cx: &Cx, f: &Follow, cleans: &Buf<Buf<Reach>>, u: usize, i: usize, a: Act) -> Buf<(
+    By,
+    Name,
+)> with Alloc, Panic {
+    let out: Buf<(By, Name)> = Buf::new();
+    match a.did {
+        // The `finally` of a `with` that an abort of the body crosses.
+        Did::Leaves(h, caps) => {
+            if !a.cleans && !crossed(cx, f, u, i, h) { return out };
+            let v = f.finally_of(h) ?? return out;
+            handed(f.reach_of(v), supplies_of(cx, caps), &mut out);
+            return out
+        },
+        // A clause of a handler of the unit's cleans up on what its `with` was given.
+        Did::Perform(By::Installed(h, c, _), op, _) if !a.cleans => {
+            let v = f.clause_of(cx, h, op) ?? return out;
+            handed(&cleans[v][..], supplies_of(cx, f.given_to(cx, u, c)), &mut out);
+            return out
+        },
+        Did::Install(_, _, _) => return out,
+        _ => (),
+    };
+    if a.cleans { return f.entered(cx, u, a) };
+    for (v, caps) in &f.supplied(cx, a) { handed(&cleans[*v][..], caps, &mut out) };
+    out
+}
+
+// Adds the ops `reach` of a unit's parameters, on the capabilities `caps` it is given for them.
+fn handed(reach: &[Reach], caps: &[By], out: &mut Buf<(By, Name)>) with Alloc, Panic {
+    for r in reach {
+        let i = usize::from(r.of ?? continue);
+        if i < caps.len() { out.push((caps[i], r.op)) }
+    }
+}
+
+// Whether an abort crosses the `with` of `h` that act `i` of unit `u` leaves.
+fn crossed(cx: &Cx, f: &Follow, u: usize, i: usize, h: HandlerId) -> Bool with Alloc, Panic {
+    // The last one installed before it that is left there, and those installed in its body.
+    let at: Option<usize> = None;
+    let inside: Buf<u32> = Buf::new();
+    for &(j, a) in &f.placed(cx, u) {
+        if i <= j { break };
+        let Did::Install(g, c, _) = a.did else { continue };
+        if g == h {
+            at = Some(j);
+            inside.clear()
+        };
+        inside.push(c.0)
+    };
+    let from = at ?? return false;
+    // The act that installs it has the aborts of its `finally`, which are not the body's.
+    let ends = f.aborts_of(cx, u, from + 1, i);
+    !(ends.out is Out::No) || ends.to.iter().any(|c| !inside.contains(&c.0))
+}
+
+fn driven(d: &HandlerDecl) -> Drives {
+    let out = IDLE;
+    for c in &d.clauses {
+        let f = found(&c.body, c.cont.as_ref());
+        let t = tail(&c.body);
+        out.cancels |= f.cancels != 0 || f.submits && c.kind is Kind::Once;
+        out.resumes |= f.resumes != 0;
+        out.answers |= t.resumes < f.resumes || f.other && f.cancels != 0;
+        out.nests |= t.cancels < f.cancels
+    };
+    if let Some(b) = &d.finally {
+        let f = found(b, None);
+        out.cancels |= f.cancels != 0;
+        out.resumes |= f.resumes != 0;
+        out.answers |= f.resumes != 0
+    };
+    out
+}
+
+// The drives some code writes.
+struct Found: forget copy {
+    resumes: u32,
+    cancels: u32,
+    // Whether one resumes another continuation than the clause's own.
+    other: Bool,
+    submits: Bool,
+}
+
+const NONE: Found = Found { resumes: 0, cancels: 0, other: false, submits: false };
+
+handler Finds(own: Option<&String>, mut bound: Bool, mut found: &mut Found) for Visit {
+    fallible fn part(p, _line, _depth) {
+        match p {
+            // Its name bound again is another's.
+            Part::Let(l) => if let Some(k) = self.own { self.bound |= l.name == *k },
+            Part::Expr(Expr::Resume(k, _)) => {
+                self.found.resumes +%= 1;
+                let same = if let Some(o) = self.own { *o == *k } else { false };
+                self.found.other |= self.bound || !same
+            },
+            Part::Expr(Expr::Cancel(_)) => self.found.cancels +%= 1,
+            Part::Expr(Expr::Call(c)) => self.found.submits |= c.callee.eq_str("slot_submit"),
+            _ => (),
+        }
+    }
+}
+
+fn found(b: &Block, own: Option<&String>) -> Found {
+    let out = NONE;
+    {
+        with Finds(own, false, &mut out);
+        walk(Part::Block(b), 0, 0)
+    };
+    out
+}
+
+// The drives in the tail position of `b`: those whose value is the clause's.
+fn tail(b: &Block) -> Found {
+    if let Some(e) = &b.tail { return tail_of(e) };
+    if let Some(Stmt::Expr(e)) = b.stmts.last() { tail_of(e) } else { NONE }
+}
+
+fn tail_of(e: &Expr) -> Found {
+    match bare(e) {
+        Expr::Resume(_, _) => Found { resumes: 1, ..NONE },
+        Expr::Cancel(_) => Found { cancels: 1, ..NONE },
+        Expr::Return(Some(x)) => tail_of(x),
+        Expr::Block(b) | Expr::Shield(b) | Expr::Unsafe(b) => tail(b),
+        Expr::With(w) => tail(&w.body),
+        Expr::WithCanon(w) => tail(&w.body),
+        Expr::Within(w) => tail(&w.body),
+        Expr::Activate(a) => tail(&a.body),
+        Expr::If(i) => both(tail(&i.then), tail(&i.otherwise)),
+        Expr::Match(_, _, arms) => {
+            let out = NONE;
+            for a in arms { out = both(out, tail_of(&a.body)) };
+            out
+        },
+        _ => NONE,
+    }
+}
+
+fn both(a: Found, b: Found) -> Found {
+    Found { resumes: a.resumes +% b.resumes, cancels: a.cancels +% b.cancels, ..NONE }
+}

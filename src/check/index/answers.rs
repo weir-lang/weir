@@ -306,10 +306,10 @@ impl Raw {
     }
 }
 
-/// Whether `a` and `b` may be one type: equal up to regions, declared origins and borrow
-/// mutability, an abstract or erroneous type matching any (`Index::may_borrow_into`), but a
-/// type parameter among `closed` (R-ShapeStable clause 12) matching only itself or a type
-/// parameter not among them.
+/// Whether `a` and `b` may be one type: equal up to regions and declared origins, an abstract
+/// or erroneous type matching any (`Index::may_borrow_into`), but a type parameter among
+/// `closed` (R-ShapeStable clause 12) matching only itself or a type parameter not among them.
+/// An `&mut T` is no `&T` wherever it lies: W-Type converts neither to the other.
 fn may_same(a: &Ty, b: &Ty, closed: &[&str]) -> bool {
     let is_closed = |t: &Ty| matches!(t, Ty::Param(p) if closed.contains(&p.as_str()));
     match (a, b) {
@@ -320,8 +320,8 @@ fn may_same(a: &Ty, b: &Ty, closed: &[&str]) -> bool {
         (Ty::Named(n, _, x), Ty::Named(m, _, y)) => {
             n == m && x.len() == y.len() && x.iter().zip(y).all(|(s, t)| may_same(s, t, closed))
         }
-        (Ty::Borrow(_, s, _), Ty::Borrow(_, t, _))
-        | (Ty::Boxed(_, s), Ty::Boxed(_, t))
+        (Ty::Borrow(m, s, _), Ty::Borrow(n, t, _)) => m == n && may_same(s, t, closed),
+        (Ty::Boxed(_, s), Ty::Boxed(_, t))
         | (Ty::RRef(_, s), Ty::RRef(_, t))
         | (Ty::Ptr(_, s), Ty::Ptr(_, t))
         | (Ty::Slice(s), Ty::Slice(t))
@@ -336,6 +336,7 @@ fn may_same(a: &Ty, b: &Ty, closed: &[&str]) -> bool {
         // A view lends an array's elements (`array_view_mut`): a `Slice` of `T` may point into
         // an `Array` of `T` (decision 6721), a byte view into a byte array among them.
         (Ty::Slice(s), Ty::Array(_, t)) | (Ty::Array(_, t), Ty::Slice(s)) => may_same(s, t, closed),
+        (Ty::Array(_, s), Ty::Array(_, t)) => may_same(s, t, closed),
         (Ty::Float(s), Ty::Float(t)) => s == t,
         _ => std::mem::discriminant(a) == std::mem::discriminant(b),
     }
@@ -1550,6 +1551,20 @@ impl<'p> Index<'p> {
         }
         Some(pointees.into())
     }
+    /// Whether an `&mut` of `pointee` may point into storage of type `storage` at a part this
+    /// code sees: an opaque one is no other type, though code that knows it might tell.
+    pub(in crate::check) fn points_in_sight(&self, pointee: &Ty, storage: &Ty) -> bool {
+        if !self.expansive.is_empty() {
+            return true;
+        }
+        let mut parts = Vec::new();
+        self.parts_in(storage, &mut parts, self.walk().top());
+        let mut names = Vec::new();
+        super::tywalk::ty_params(pointee, &mut names);
+        super::tywalk::ty_params(storage, &mut names);
+        let closed: Vec<&str> = names.iter().map(String::as_str).collect();
+        parts.iter().any(|p| may_same(pointee, p, &closed))
+    }
     /// Pushes `ty` and the types it stores (`may_borrow_into`); false at an opaque part.
     fn parts_in(&self, ty: &Ty, out: &mut Vec<Ty>, seen: Seen<'_>) -> bool {
         out.push(ty.clone());
@@ -1578,7 +1593,11 @@ impl<'p> Index<'p> {
                 let key = self.seen_key(n, None, args);
                 seen.visit(Query::Parts, ty, key, true, || {
                     let fields = self.fields_at(n, args).unwrap_or_default();
-                    fields.iter().all(|f| self.parts_in(f, out, seen))
+                    let mut sees = true;
+                    for f in fields.iter() {
+                        sees &= self.parts_in(f, out, seen);
+                    }
+                    sees
                 })
             }
             Ty::NewQueue
@@ -1838,12 +1857,14 @@ impl<'p> Index<'p> {
     /// sees whole: none is interior-mutable (`Mutex`, an `Atomic` that could hold a borrow), a
     /// handle (`Rc`, `Arc`, `Ref`, `Gen`), raw storage (`Ptr`, `Mem`), a region owner, code (a
     /// callback, a `dyn` box, a continuation and its tables), an answer, a type parameter or a
-    /// type no declaration names, nor is the program's type graph expansive. Then a shared borrow
-    /// a value of it holds reaches no storage anything writes, and a store through it lands
-    /// only where a write through its type would (R-Store clause 9, decision 12629).
+    /// type no declaration names, nor is the program's type graph expansive. Then no code handed
+    /// a shared borrow of it stores through that borrow, though it know a type parameter's
+    /// instance (an op's clause, a callback; R-Store clause 9, decision 12629).
     pub(in crate::check) fn plain_through_shared(&self, ty: &Ty) -> bool {
         self.expansive.is_empty()
-            && !self.asked_bool(Query::Unplain, ty, TParams::NONE, Self::unplain_in)
+            && !self.asked_bool(Query::Unplain, ty, TParams::NONE, |s, t, tps, seen| {
+                s.unplain_walk(Query::Unplain, t, tps, seen)
+            })
     }
     /// Whether `ty` is plain through shared borrows and reaches no `&mut` at any depth: then
     /// nothing handed a value of it, or a borrow of one, writes anything through it, so a
@@ -1856,8 +1877,27 @@ impl<'p> Index<'p> {
                 s.unplain_walk(Query::UnplainOrMut, t, tps, seen)
             })
     }
-    fn unplain_in(&self, ty: &Ty, tps: TParams<'_>, seen: Seen<'_>) -> bool {
-        self.unplain_walk(Query::Unplain, ty, tps, seen)
+    /// Whether a part a value of `ty` holds by value is opaque (`parts_in`) and may be, or hold,
+    /// any borrow. A region owner or a handle is none: what is stored past it lies in its region
+    /// (R-Store clause 3).
+    pub(in crate::check) fn opaque_in(&self, ty: &Ty) -> bool {
+        let mut parts = Vec::new();
+        !self.expansive.is_empty()
+            || !self.parts_in(ty, &mut parts, self.walk().top())
+                && parts.iter().any(|p| match p {
+                    Ty::Named(n, ..) => !self.declares(n),
+                    Ty::NewQueue
+                    | Ty::NewSlots
+                    | Ty::Answer(_)
+                    | Ty::Error
+                    | Ty::Cont(..)
+                    | Ty::Queue(..)
+                    | Ty::Slots(..)
+                    | Ty::Fn(_)
+                    | Ty::Dyn(..)
+                    | Ty::Param(_) => true,
+                    _ => false,
+                })
     }
     /// `plain_through_shared`'s complement, one part at a time, and with `query`
     /// `Query::UnplainOrMut` `plain_without_mut`'s: every form of type is named, so a new one

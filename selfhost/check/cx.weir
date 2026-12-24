@@ -23,6 +23,7 @@ use check::row::{CodeId, Noted, Rows};
 use check::same::{admits};
 use check::types::{EffectId, FnTyId, ParamId, Region, Ty, TyId, Types, ERROR, UNIT};
 use check::prove::{Owed};
+use check::repoint::{Scan};
 use check::value;
 use check::value::{Terms};
 use elab::name;
@@ -262,6 +263,12 @@ pub struct Here {
     // What the unit does with borrows.
     pub trace: Trace,
     pub terms: Terms,
+    // What the unit does with its names, and the name that the closure judged next is bound to.
+    pub scan: Scan,
+    pub naming: Option<Name>,
+    // Callback parameters that take no abort: a guard around a call of one would not hold there
+    // (R-Envelope clause 9).
+    pub calm: Buf<LocalId>,
     // How many loops around are walked to find what is known at their heads (check::control).
     pub tries: u32,
     // The fields of `self` that code which ends it moves out one by one, each a local no name
@@ -277,6 +284,8 @@ pub struct Here {
     pub left: (Option<Rule>, Bool),
     // The faults of the unit's paths, and the line of each (check::flow).
     pub late: Buf<(Rule, u32)>,
+    // The storage the code set some of, field by field or by a call, and where.
+    pub begun: Buf<(LocalId, u32)>,
     // What breaks a rule where an abort is taken (check::edge).
     pub edged: Buf<Edged>,
     pub joins: Buf<Join>,
@@ -400,6 +409,7 @@ pub struct Mark {
     left: (Option<Rule>, Bool),
     dead: Bool,
     late: usize,
+    begun: usize,
     gaps: u32,
     // Copied, for what a use notes of one.
     locals: Buf<Local>,
@@ -504,6 +514,7 @@ impl Cx {
             left: self.here.left,
             dead: self.here.dead,
             late: self.here.late.len(),
+            begun: self.here.begun.len(),
             gaps: self.here.gaps,
             locals: Buf::from_slice(&self.locals),
             caps: self.caps.len(),
@@ -536,6 +547,7 @@ impl Cx {
         self.here.left = m.left;
         self.here.dead = m.dead;
         self.here.late.truncate(m.late);
+        self.here.begun.truncate(m.begun);
         self.here.gaps = m.gaps;
         self.views.truncate(m.views);
         self.here.taken.truncate(m.taken);
@@ -825,6 +837,9 @@ fn nowhere(unit: Name) -> Here with Alloc, Panic {
         flow: Flow::new(),
         trace: Trace::new(),
         terms: Terms::new(),
+        scan: Scan::new(),
+        naming: None,
+        calm: Buf::new(),
         tries: 0,
         fields: Buf::new(),
         boxing: None,
@@ -832,6 +847,7 @@ fn nowhere(unit: Name) -> Here with Alloc, Panic {
         beside: None,
         left: (None, false),
         late: Buf::new(),
+        begun: Buf::new(),
         raised: Buf::new(),
         edged: Buf::new(),
         joins: Buf::new(),

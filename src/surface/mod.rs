@@ -1529,6 +1529,7 @@ fn std_files(
     let roots = vec![root; files.len()];
     let opts = LoadOptions {
         headers,
+        std: StdLoad::Whole,
         ..LoadOptions::default()
     };
     let committed = committed_interfaces(&mut files, &roots, None, &loader, opts);
@@ -1867,14 +1868,14 @@ pub fn committed_interfaces(
         let text = loader.load(&iface);
         // Only std's `.iface` files are the binary's own: another package's may be stale.
         let std = crate::stdlib::is_std(Path::new(&f.name));
-        // A module declaring a `const fn` is read whole: another package's `const` runs that
-        // function's body and whatever it may reach of the module (core.md R-Comptime clause 8).
+        // What answers about every item of std reads a module declaring a `const fn` whole; a
+        // program's check, only those functions (`declared_whole`).
         let evaluable = |t: &str| t.lines().any(|l| l.starts_with("pub const fn "));
         f.header = opts.headers
             && std
             && f.id != FileId::ENTRY
             && other
-            && text.as_deref().is_some_and(|t| !evaluable(t));
+            && (text.as_deref()).is_some_and(|t| opts.std != StdLoad::Whole || !evaluable(t));
         out.push(Committed {
             file: f.id,
             iface: iface.to_string_lossy().into_owned(),
@@ -1884,6 +1885,14 @@ pub fn committed_interfaces(
         });
     }
     out
+}
+
+/// Whether a header's entry with this `header` line stands for its function, whose body is then
+/// not loaded: any but a `const fn`'s, which another package's `const` runs (core.md R-Comptime
+/// clause 8). A `const` whose run may go on into a function without its body has the program
+/// loaded whole (`comptime::Unevaluated::Headers`).
+fn declared_whole(header: &str) -> bool {
+    crate::check::interface_fn_mark(header).0 != crate::syntax::Evaluable::Declared
 }
 
 /// What `prog`'s packages commit (`Program::interfaces`): each `pub fn` of a file with a
@@ -1906,7 +1915,7 @@ pub fn declare(
                     header: header.clone(),
                     lines: lines.clone(),
                     evaluable: crate::check::interface_fn_mark(header).0,
-                    opaque: c.header,
+                    opaque: c.header && declared_whole(header),
                 };
                 out.entries.insert(f.name.clone(), entry);
             }

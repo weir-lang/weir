@@ -816,8 +816,9 @@ impl<'p> W<'p> {
             self.reject("`#[test]` function", *span)?;
         }
         // Its body is a compile-time root whose crossings into std the model does not judge
-        // (R-Comptime clause 8).
-        if *evaluable == Evaluable::Declared {
+        // (R-Comptime clause 8). One of std's own crosses into nothing, and no `const` of the
+        // program's reaches it (`program`): it is a function as any other.
+        if *evaluable == Evaluable::Declared && !self.prog.std_files.contains(&span.file) {
             self.reject("`const fn`", *span)?;
         }
         if let Some(r) = requires.first() {

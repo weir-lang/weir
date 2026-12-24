@@ -11,8 +11,10 @@ use std::string::{String};
 use ast;
 use ast::{Block, Call, Expr, FactOp, Stmt};
 use builtin::{Arith, Array, Bits, Convert, Op, View};
+use check::aim;
+use check::aim::{Held, Kept};
 use check::cx::{Bound, Cx, LocalId};
-use check::decl::{Fact, FactTerm, Item, Param, Shape, count};
+use check::decl::{Fact, FactTerm, Fn, Item, Param, Shape, count};
 use check::expr::{bare};
 use check::fact::{Atom, Facts, Range, Term, Value};
 use check::footprint::{Write};
@@ -26,7 +28,7 @@ use table::{List, Lists, Span, rows};
 use token::{IntTy};
 
 // A step from a place to one inside it.
-enum Step: forget copy {
+pub enum Step: forget copy {
     Field(Name),
     // The length of a view or a `Str`, which is in the value that holds it, not in storage.
     Len,
@@ -36,24 +38,28 @@ impl Eq for Step = DeriveEq;
 impl Hash for Step = DeriveHash;
 
 // An integer read through fields and borrows from a local.
-struct Path: forget copy {
-    root: LocalId,
-    steps: List<Step>,
+pub struct Path: forget copy {
+    pub root: LocalId,
+    pub steps: List<Step>,
     ty: TyId,
     // Whether it goes through a borrow, so other code may reach its storage.
-    deref: Bool,
+    pub deref: Bool,
 }
 
 // The terms of a unit that are no locals, by their numbers.
 pub struct Terms {
-    steps: Lists<Step>,
-    paths: Buf<Path>,
+    pub steps: Lists<Step>,
+    pub paths: Buf<Path>,
     ghosts: Buf<TyId>,
+    // What the instances of the `with`s around the code hold.
+    pub kept: Buf<Kept>,
     // The writes met so far, by which a closure's are found again where it runs.
     pub wrote: Buf<Wrote>,
     // The closure that each such local is, by its writes, and the last one made.
     pub closures: Buf<(LocalId, Span<Wrote>)>,
     pub made: Span<Wrote>,
+    // What the last call answered, where it wrote what it ensures that by (R-EnsureFact clause 3).
+    pub early: Option<Read>,
 }
 
 // A write, by the last field of the place where it is one.
@@ -70,9 +76,11 @@ impl Terms {
             steps: Lists::new(),
             paths: Buf::new(),
             ghosts: Buf::new(),
+            kept: Buf::new(),
             wrote: Buf::new(),
             closures: Buf::new(),
             made: Span::none(),
+            early: None,
         }
     }
 }
@@ -84,20 +92,30 @@ pub struct Truths {
     vague: Buf<LocalId>,
     // Whether the path was chosen by a test of such a value, so what holds on it is not known.
     unsure: Bool,
+    // Where the borrows that locals hold point (check::aim).
+    pub aims: Buf<Held>,
 }
 
 impl Clone for Truths = DeriveClone;
 
 impl Truths {
     pub fn new() -> Truths with Alloc {
-        Truths { facts: Facts::new(), vague: Buf::new(), unsure: false }
+        Truths { facts: Facts::new(), vague: Buf::new(), unsure: false, aims: Buf::new() }
     }
 
     // What is known where this path meets `o`.
     pub fn meet(&mut self, o: &Truths) with Alloc, Panic {
         self.facts = Facts::join(&self.facts, &o.facts);
         for &l in &o.vague { self.blur(l) };
-        self.unsure |= o.unsure
+        self.unsure |= o.unsure;
+        self.hold(&o.aims);
+    }
+
+    // Adds the aims `hs`; whether one is new.
+    fn hold(&mut self, hs: &[Held]) -> Bool with Alloc {
+        let n = self.aims.len();
+        for h in hs { if !self.aims.contains(h) { self.aims.push(*h) } };
+        n < self.aims.len()
     }
 
     // Keeps what `back` entails, where a loop's turns end; whether that is less.
@@ -110,7 +128,7 @@ impl Truths {
             less |= !self.vague.contains(&l);
             self.blur(l)
         };
-        less
+        self.hold(&back.aims) || less
     }
 
     pub fn blur(&mut self, l: LocalId) with Alloc {
@@ -119,7 +137,7 @@ impl Truths {
 
     // A path no run reaches.
     pub fn ended() -> Truths with Alloc {
-        Truths { facts: Facts::unreached(), vague: Buf::new(), unsure: false }
+        Truths { facts: Facts::unreached(), vague: Buf::new(), unsure: false, aims: Buf::new() }
     }
 
     // `l` was given a value that is known.
@@ -333,7 +351,7 @@ pub fn reaches(cx: &mut Cx, w: Wrote, but: Option<Term>) with Alloc, Panic {
             Wrote::Under(l, f) => (f, q.root == l),
             Wrote::Behind(f) => {
                 let of = cx.types.stripped(cx.local_of(q.root).ty);
-                (f, !may_vary(cx, of, 0))
+                (f, !may_vary(cx, of, 0) || aim::is_shared(cx, q.root, 0))
             },
         };
         let same = match (f, last) {
@@ -351,8 +369,8 @@ fn may_vary(cx: &mut Cx, t: TyId, depth: u32) -> Bool with Alloc, Panic {
     if 8 <= depth { return true };
     match cx.ty(t) {
         Ty::Int | Ty::Bool | Ty::Char | Ty::Fixed(_) | Ty::Float(_) | Ty::Unit | Ty::Str => false,
-        Ty::Borrow(_, _) | Ty::Ref(_, _) | Ty::Ptr(_, _) => false,
-        Ty::Slice(_) => false,
+        Ty::Borrow(_, _) | Ty::Ref(_, _) => false,
+        Ty::Ptr(_, u) | Ty::Slice(u) => may_vary(cx, u, depth + 1),
         Ty::Named(d, _, _) => {
             if cx.prog.data(d).shape is Shape::Enum(_) { return true };
             for i in 0..cx.prog.fields(d).len() {
@@ -406,7 +424,7 @@ pub fn atom(op: FactOp, a: Value, b: Value) -> Atom {
 // Storage reached from a local.
 pub struct Place {
     pub root: LocalId,
-    steps: Buf<Step>,
+    pub steps: Buf<Step>,
     pub ty: TyId,
     pub deref: Bool,
 }
@@ -422,7 +440,7 @@ impl Place {
     }
 
     // Goes on to field `f`, through every borrow on the way; whether there is one.
-    fn step(&mut self, cx: &mut Cx, f: Name) -> Bool with Alloc, Panic {
+    pub fn step(&mut self, cx: &mut Cx, f: Name) -> Bool with Alloc, Panic {
         let t = self.ty;
         let layers = 0;
         while let Some(u) = cx.types.pointee(t) {
@@ -741,6 +759,15 @@ pub fn length(cx: &mut Cx, e: &Expr) -> Read with Alloc, Panic {
     if p.step(cx, name::LEN) { term(cx, &p) } else { nothing() }
 }
 
+// No fact names `p` from here on, which other code may write.
+pub fn bars(cx: &mut Cx, p: &Place) with Alloc, Panic {
+    let t = if p.steps.is_empty() || !p.deref { Term::Local(p.root.0) } else { field(cx, p) };
+    for &u in &cx.here.flow.truths.facts.named() {
+        if t is Local(_) && owner(cx, u) == Some(p.root) { cx.here.flow.truths.facts.forget(u) }
+    };
+    cx.here.flow.truths.facts.unsettle(t)
+}
+
 // `l` is a new local: what was known of the last one with its number is of another.
 pub fn declares(cx: &mut Cx, l: LocalId) with Alloc, Panic {
     for &t in &cx.here.flow.truths.facts.named() {
@@ -752,6 +779,7 @@ pub fn declares(cx: &mut Cx, l: LocalId) with Alloc, Panic {
         if mine { cx.here.flow.truths.facts.forget(t) }
     };
     cx.here.flow.truths.facts.settle(Term::Local(l.0));
+    aim::fresh(cx, l);
     cx.here.flow.truths.sharpen(l)
 }
 
@@ -814,6 +842,21 @@ pub fn promised(cx: &mut Cx, e: &Expr) -> Option<(Promise, &{e} Buf<Expr>)> with
         _ => return None,
     };
     if p.facts.len == 0 { None } else { Some((p, args)) }
+}
+
+// Keeps what a call of `f` with `args` answers, before it writes what it ensures that by.
+pub fn early(cx: &mut Cx, f: Fn, args: &[Expr]) with Alloc, Panic {
+    cx.here.terms.early = None;
+    if range(cx, f.ret).is_none() || !stales(cx, f.params, f.ensures, f.writes) { return };
+    let p = Promise { params: f.params, facts: f.ensures, ret: f.ret, stale: false };
+    cx.here.terms.early = Some(answered(cx, p, args, None))
+}
+
+// What the call `e`, the last to run, answered, where that was kept.
+pub fn kept_early(cx: &mut Cx, e: &Expr) -> Option<Read> with Alloc, Panic {
+    let v = replace(&mut cx.here.terms.early, None)?;
+    let (p, _) = promised(cx, e)?;
+    if p.stale { Some(v) } else { None }
 }
 
 // What a call of what takes `ps` and ensures `facts` answers, of type `t`: itself, or the payload of

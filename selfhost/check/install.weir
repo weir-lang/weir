@@ -6,7 +6,8 @@
 // `answers` finds before any unit is judged: a `with` may be written above its handler.
 use std::buf::{Buf};
 use std::string::{String};
-use ast::{ActivateExpr, CapArg, Expr, HandlerDecl, Kind, OnAbortExpr, Program, Recv, WithCanon, WithExpr};
+use ast::{ActivateExpr, CapArg, Expr, Guard, HandlerDecl, Kind, OnAbortExpr, Program, Recv};
+use ast::{Stmt, WithCanon, WithExpr};
 use ast;
 use check::closure::{guard};
 use check::cx::{Answer, Bound, Cap, CapId, Code, Cx, InClause, LocalId, Self_, Shared, Source};
@@ -15,14 +16,18 @@ use check::expr::{Handed, bare, block, block_to, expect_at, expr, line_of, unles
 use check::canon::{is_nested, is_trait, resolve_in, row_of};
 use check::droprow::{pooled};
 use check::fix::{Given, Use, given_all, installed, serving, signature, taken};
+use check::control::{Unheard};
 use check::edge;
+use check::edge::{Met, Taker};
 use check::flow;
+use check::flow::{Flow};
 use check::kind::{Owns};
 use check::held::{code_for};
 use check::origin;
 use check::origin::{Mark};
 use check::descend;
 use check::par;
+use check::prove;
 use check::report::{Quiet, Report, Rule};
 use check::row;
 use check::row::{Did, Unit_};
@@ -76,6 +81,7 @@ pub fn with_(cx: &mut Cx, w: &WithExpr, want: Option<TyId>) -> TyId with
     };
     s.groups = true;
     s.args(cx, &fields, &w.args, &[]);
+    for a in &w.args { prove::stores(cx, a) };
     for (&f, a) in fields.iter().zip(w.args.iter()) {
         let t = s.read(cx, f);
         // The state that would own a continuation does not exist yet.
@@ -84,6 +90,7 @@ pub fn with_(cx: &mut Cx, w: &WithExpr, want: Option<TyId>) -> TyId with
         }
     };
     let installed = if h.finally { Some(cx.row.next_act()) } else { None };
+    let act = cx.row.next_act();
     row::installs(cx, id, &w.caps);
     let own = if !allocates || h.serves.is_some() {
         None
@@ -116,7 +123,11 @@ pub fn with_(cx: &mut Cx, w: &WithExpr, want: Option<TyId>) -> TyId with
     for &t in &fields { keeps |= cx.ty(t) is Ty::Owner(_, _, _) };
     let ends = if keeps && !allocates { region } else { own };
     let fields = Some((made, h.recv is Recv::Shared));
+    // The capability declared next.
+    let next = CapId(count(cx.caps.len()));
+    prove::installs(cx, next, &w.args);
     let t = under(cx, c, fields, installed, &w.body, answer, want);
+    cx.row.answers(act, t);
     if h.finally {
         // Its result is pending while its `finally` runs (R-Edge clause 2).
         cx.here.body.pending.push(t);
@@ -232,7 +243,10 @@ fn under(
     };
     // A clause may answer for the body. Whether one that no `raise` of its own enters does, or an exit
     // left the `with`, is the body's effects' to say, so what comes next is then taken as not reached.
-    if got == NEVER { return t };
+    if got == NEVER {
+        flow::unknown(cx);
+        return t
+    };
     if cx.ty(got) is Ty::NewQueue { if let Some(j) = join(&mut cx.types, got, t) { return j } };
     if !admits(&cx.types, t, got) {
         cx.wrong(Rule::Type);
@@ -400,11 +414,65 @@ pub fn guarded(cx: &mut Cx, o: &OnAbortExpr, want: Option<TyId>) -> TyId with
     Report,
     Refuse,
 {
+    let from = cx.here.late.len();
+    // It runs where the expression aborts, so what it proves is judged there.
+    let before = if proves(&o.guard) && !cx.here.dead { Some(cx.here.flow.clone()) } else { None };
     let g = guard(cx, &o.guard);
+    let to = cx.here.late.len();
     edge::guards(cx, g);
     let t = expr(cx, &o.body, want);
-    edge::unguards(cx);
+    if let (Some(m), Some(before)) = (edge::unguards(cx), before) {
+        let Met { known, by } = m;
+        let sure = by is Taker::Code(_);
+        before.truths = known;
+        let found = unproved(cx, before, &o.guard);
+        let i = to;
+        while from < i {
+            i -= 1;
+            let f = cx.here.late[i];
+            // Where a call may abort, or not, what both say.
+            if is_proof(f.0) && (sure || !found.contains(&f)) {
+                cx.here.late.remove(i);
+            }
+        };
+        if sure { cx.here.late.extend_from_slice(&found) };
+        if let Taker::Callback(l) = by {
+            if !found.is_empty() && cx.local_of(l).depth == 0 { cx.here.calm.push(l) }
+        }
+    };
     t
+}
+
+// Whether guard `g` may do more than end what it names.
+fn proves(g: &Guard) -> Bool with Panic {
+    let Guard::Block(b) = g else { return true };
+    for s in &b.stmts {
+        let Stmt::Expr(e) = s else { return true };
+        if !(bare(e) is Expr::Destroy(_) | Expr::Discard(_)) { return true }
+    };
+    if let Some(e) = &b.tail { !(bare(e) is Expr::Destroy(_) | Expr::Discard(_)) } else { false }
+}
+
+fn is_proof(r: Rule) -> Bool {
+    r is Rule::EntryFact | Rule::OverflowFact | Rule::EnsureFact
+}
+
+// What guard `g` leaves unproved where it runs on the path `at`.
+fn unproved(cx: &mut Cx, at: Flow, g: &Guard) -> Buf<(Rule, u32)> with Alloc, Panic {
+    let (m, late) = (cx.mark(), cx.here.late.len());
+    cx.here.flow = at;
+    cx.here.dead = false;
+    cx.here.tries += 1;
+    {
+        with Quiet;
+        with Unheard;
+        let _ = guard(cx, g);
+    };
+    cx.here.tries -= 1;
+    let out: Buf<(Rule, u32)> = Buf::new();
+    for &f in &cx.here.late[late..] { if is_proof(f.0) && !out.contains(&f) { out.push(f) } };
+    cx.rewind(m);
+    out
 }
 
 // Finds the answer types that a clause fixes, by judging the clauses that may with it abstract. One
@@ -613,6 +681,7 @@ fn clause(cx: &mut Cx, id: HandlerId, i: usize, c: &ast::Clause, with_ty: TyId) 
     let lent = if resizes { Some(start) } else { None };
     cx.here.clause = Some(InClause { kind: row.kind, with_ty, own, cont, lent });
     let to = if ret == GROUP { Handed::Group } else { Handed::Plain };
+    origin::body(cx, 0);
     let t = block_to(cx, &c.body, Some(want), to);
     flow::ends(cx, line, c.body.end);
     flow::settle(cx);

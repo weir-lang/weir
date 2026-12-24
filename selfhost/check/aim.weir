@@ -1,0 +1,295 @@
+// Where the borrows that locals hold point, as far as a path shows it: what a write through one
+// reaches, and which fields read through another it changes (docs/core.md R-OverflowFact clauses 7
+// to 12, R-Store clause 9).
+//
+// Each aim here is one the borrow may have. One not known is not here, so a fact that such a write
+// would end is kept.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{DeriveEq, Eq};
+use ast::{Block, Expr, Mutability};
+use builtin::{Op};
+use check::cx::{CapId, Cx, LocalId};
+use check::decl::{Item};
+use check::expr::{bare};
+use check::fact::{Term};
+use check::types::{Ty, TyId};
+use check::value::{Place, Step, place};
+use elab::name::{Name};
+use table::{List};
+
+// Storage reached from a local, through a borrow where `deref`.
+pub struct Spot: forget copy {
+    pub root: LocalId,
+    steps: List<Step>,
+    deref: Bool,
+}
+
+impl Eq for Spot = DeriveEq;
+
+// What a borrow may point to, and whether it may write there.
+pub struct Aim: forget copy {
+    pub to: Spot,
+    exclusive: Bool,
+    // Whether it is an element below that storage, which no fact is of, and not the storage.
+    element: Bool,
+}
+
+impl Aim {
+    // Whether a write through it is one of a place that facts are of.
+    fn writes(self) -> Bool {
+        self.exclusive && !self.element
+    }
+}
+
+impl Eq for Aim = DeriveEq;
+
+// A local, and an aim of a borrow it holds.
+pub struct Held: forget copy {
+    pub by: LocalId,
+    pub aim: Aim,
+}
+
+impl Eq for Held = DeriveEq;
+impl Clone for Held = DeriveClone;
+
+// An aim of what a `with`'s instance holds.
+pub struct Kept: forget copy {
+    by: CapId,
+    to: Spot,
+}
+
+fn spot(cx: &mut Cx, p: &Place) -> Spot with Alloc, Panic {
+    Spot { root: p.root, steps: cx.here.terms.steps.list(&p.steps), deref: p.deref }
+}
+
+fn add(out: &mut Buf<Aim>, a: Aim) with Alloc {
+    if !out.contains(&a) { out.push(a) }
+}
+
+// How many borrows lie between a value of type `t` and what is no borrow.
+fn layers(cx: &Cx, t: TyId) -> u32 with Panic {
+    let (n, t) = (0u32, t);
+    while let Ty::Borrow(_, u) = cx.ty(t) {
+        n += 1;
+        t = u
+    };
+    n
+}
+
+// What the borrows that local `l` holds point to.
+fn held(cx: &Cx, l: LocalId) -> Buf<Aim> with Alloc {
+    let out: Buf<Aim> = Buf::new();
+    for h in &cx.here.flow.truths.aims { if h.by == l { out.push(h.aim) } };
+    out
+}
+
+// The storage that `p`, which goes through a borrow, may be by another name.
+fn behind(cx: &mut Cx, p: &Place) -> Buf<Aim> with Alloc, Panic {
+    let out: Buf<Aim> = Buf::new();
+    if !p.deref { return out };
+    let of = cx.local_of(p.root).ty;
+    let n = layers(cx, of);
+    if !p.steps.is_empty() {
+        for a in &held(cx, p.root) {
+            // Past one borrow, the fields go on from where it points; the fields to a borrow that a
+            // struct holds are not in what it points to.
+            let to = if n == 1 { further(cx, a.to, &p.steps) } else { a.to };
+            add(&mut out, Aim { to, ..*a })
+        };
+        return out
+    };
+    let steps = cx.here.terms.steps.list(&[]);
+    let to = Spot { root: p.root, steps, deref: false };
+    out.push(Aim { to, exclusive: true, element: false });
+    let past = layers(cx, p.ty);
+    for _ in past..n {
+        let next: Buf<Aim> = Buf::new();
+        for a in &out { for &b in &held(cx, a.to.root) { add(&mut next, b) } };
+        out = next
+    };
+    out
+}
+
+fn further(cx: &mut Cx, s: Spot, steps: &[Step]) -> Spot with Alloc, Panic {
+    let all: Buf<Step> = Buf::from_slice(cx.here.terms.steps.get(s.steps));
+    all.extend_from_slice(steps);
+    Spot { steps: cx.here.terms.steps.list(&all), ..s }
+}
+
+// The aims of the borrows that the value of `e`, just evaluated, holds.
+pub fn aims(cx: &mut Cx, e: &Expr) -> Buf<Aim> with Alloc, Panic {
+    let out: Buf<Aim> = Buf::new();
+    gather(cx, e, &mut out);
+    out
+}
+
+fn gather(cx: &mut Cx, e: &Expr, out: &mut Buf<Aim>) with Alloc, Panic {
+    match bare(e) {
+        Expr::Borrow(m, p) => {
+            let Some(at) = place(cx, p) else { return };
+            let exclusive = *m is Mutability::Mut;
+            let to = spot(cx, &at);
+            add(out, Aim { to, exclusive, element: false });
+            for a in &behind(cx, &at) {
+                add(out, Aim { exclusive: exclusive && a.exclusive, ..*a })
+            }
+        },
+        Expr::Var(_) | Expr::Field(_, _) | Expr::Deref(_, _) => {
+            let Some(at) = place(cx, e) else { return };
+            if let Ty::Borrow(m, _) = cx.ty(at.ty) {
+                let to = Spot { deref: true, ..spot(cx, &at) };
+                add(out, Aim { to, exclusive: m is Mutability::Mut, element: false })
+            };
+            if at.deref {
+                for a in &behind(cx, &at) { for &b in &held(cx, a.to.root) { add(out, b) } }
+            } else {
+                for &a in &held(cx, at.root) { add(out, a) }
+            }
+        },
+        Expr::StructLit(s) => for f in &s.fields { gather(cx, &f.value, out) },
+        Expr::ArrayLit(es) => for x in es { gather(cx, x, out) },
+        Expr::Block(b) => ending(cx, b, out),
+        Expr::If(i) => {
+            ending(cx, &i.then, out);
+            ending(cx, &i.otherwise, out)
+        },
+        Expr::Call(c) => {
+            let n = cx.names.of(c.callee.as_bytes());
+            match cx.names.op(n) {
+                // A view is of what the array it is taken of is.
+                Some(Op::Array(_) | Op::View(_)) => if !c.args.is_empty() {
+                    for a in &aims(cx, &c.args[0]) { add(out, Aim { element: true, ..*a }) }
+                },
+                Some(_) => (),
+                None => match cx.item(n) {
+                    Some(Item::Variant(_, _)) => for x in &c.args { gather(cx, x, out) },
+                    Some(Item::Fn(f)) => {
+                        let f = cx.prog.fun(f);
+                        if !(cx.ty(f.ret) is Ty::Borrow(_, _)) { return };
+                        for x in &c.args, i in 0u64.. {
+                            if 64 <= i || f.lends.whole >> i & 1 == 0 { continue };
+                            for a in &aims(cx, x) {
+                                add(out, Aim { element: a.element || f.lends.ranged, ..*a })
+                            }
+                        }
+                    },
+                    _ => (),
+                },
+            }
+        },
+        _ => (),
+    }
+}
+
+// What the value of a block without statements holds.
+fn ending(cx: &mut Cx, b: &Block, out: &mut Buf<Aim>) with Alloc, Panic {
+    if !b.stmts.is_empty() { return };
+    if let Some(e) = &b.tail { gather(cx, e, out) }
+}
+
+// Local `l` holds the borrows `to` from here on, and no other.
+pub fn gives(cx: &mut Cx, l: LocalId, to: &[Aim]) with Alloc {
+    cx.here.flow.truths.aims.retain(|h| h.by != l);
+    for &aim in to { join(&mut cx.here.flow.truths.aims, Held { by: l, aim }) }
+}
+
+fn join(hs: &mut Buf<Held>, h: Held) with Alloc {
+    if !hs.contains(&h) { hs.push(h) }
+}
+
+// A part of the place `p` holds the borrows `to`, beside those there are.
+pub fn gains(cx: &mut Cx, p: &Place, to: &[Aim]) with Alloc, Panic {
+    let holders: Buf<LocalId> = Buf::new();
+    if p.deref {
+        for a in &behind(cx, p) { holders.push(a.to.root) }
+    } else {
+        holders.push(p.root)
+    };
+    for &by in &holders { for &aim in to { join(&mut cx.here.flow.truths.aims, Held { by, aim }) } }
+}
+
+// Local `l` is new: nothing holds a borrow of it, and it holds none.
+pub fn fresh(cx: &mut Cx, l: LocalId) with Free {
+    cx.here.flow.truths.aims.retain(|h| h.by != l && h.aim.to.root != l)
+}
+
+// The instance `c` holds the borrows of its fields' values.
+pub fn installs(cx: &mut Cx, c: CapId, to: &[Aim]) with Alloc {
+    cx.here.terms.kept.retain(|k| k.by.0 < c.0);
+    for a in to { if a.writes() { cx.here.terms.kept.push(Kept { by: c, to: a.to }) } }
+}
+
+// A clause of the instance `c` ran, which writes through the borrows it holds.
+pub fn enters(cx: &mut Cx, c: CapId) with Alloc, Panic {
+    let to: Buf<Spot> = Buf::new();
+    for k in &cx.here.terms.kept { if k.by == c { to.push(k.to) } };
+    for &s in &to { strikes(cx, s, None) }
+}
+
+// `p` was written, of which `f` is the integer field written: forgets what other borrows read there.
+pub fn lands(cx: &mut Cx, p: &Place, f: Option<Name>) with Alloc, Panic {
+    let to = spot(cx, p);
+    strikes(cx, to, f);
+    for a in &behind(cx, p) { if a.writes() { strikes(cx, a.to, f) } }
+}
+
+// What the `&mut`s that `p` holds point to was written (clause 9).
+pub fn pierces(cx: &mut Cx, p: &Place) with Alloc, Panic {
+    let holders: Buf<LocalId> = Buf::new();
+    if p.deref {
+        for a in &behind(cx, p) { holders.push(a.to.root) }
+    } else {
+        holders.push(p.root)
+    };
+    for &l in &holders { for a in &held(cx, l) { if a.writes() { strikes(cx, a.to, None) } } }
+}
+
+// Code wrote through what local `l` holds, at field `f`.
+pub fn wields(cx: &mut Cx, l: LocalId, f: Option<Name>) with Alloc, Panic {
+    let steps = cx.here.terms.steps.list(&[]);
+    strikes(cx, Spot { root: l, steps, deref: false }, f);
+    for a in &held(cx, l) { if a.writes() { strikes(cx, a.to, f) } }
+}
+
+// Forgets the fields that lie at `s`, read there or through a borrow of it.
+fn strikes(cx: &mut Cx, s: Spot, f: Option<Name>) with Alloc, Panic {
+    for &t in &cx.here.flow.truths.facts.named() {
+        let Term::Field(i) = t else { continue };
+        let q = cx.here.terms.paths[usize::from(i)];
+        if !q.deref { continue };
+        if let Some(f) = f {
+            if cx.here.terms.steps.get(q.steps).last().copied() != Some(Step::Field(f)) { continue }
+        };
+        let met = q.root == s.root && s.deref && meets(cx, q.steps, s.steps);
+        let one = layers(cx, cx.local_of(q.root).ty) == 1;
+        for a in &held(cx, q.root) {
+            if a.element || a.to.root != s.root || a.to.deref != s.deref { continue };
+            let at = if one {
+                let steps: Buf<Step> = Buf::from_slice(cx.here.terms.steps.get(q.steps));
+                further(cx, a.to, &steps).steps
+            } else {
+                a.to.steps
+            };
+            met |= meets(cx, at, s.steps)
+        };
+        if met { cx.here.flow.truths.facts.forget(t) }
+    }
+}
+
+// Whether one of two places in the same storage is in the other.
+fn meets(cx: &Cx, a: List<Step>, b: List<Step>) -> Bool with Panic {
+    let (a, b) = (cx.here.terms.steps.get(a), cx.here.terms.steps.get(b));
+    a.starts_with(b) || b.starts_with(a)
+}
+
+// Whether a borrow that local `l` holds came out of a handle, whose every copy reaches it.
+pub fn is_shared(cx: &Cx, l: LocalId, depth: u32) -> Bool with Alloc, Panic {
+    if depth == 4 { return false };
+    for a in &held(cx, l) {
+        let of = cx.types.stripped(cx.local_of(a.to.root).ty);
+        if a.to.deref && cx.ty(of) is Ty::Ref(_, _) | Ty::Rc(_, _, _) { return true };
+        if is_shared(cx, a.to.root, depth + 1) { return true }
+    };
+    false
+}

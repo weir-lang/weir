@@ -1,0 +1,147 @@
+// Which `canon` declarations each item enters (docs/core.md W-Const clause 2): those that what it
+// installs, and the bounds it instantiates, resolve to (R-Canon clause 5), and those their handlers
+// take in turn. An installation at a type parameter or a field binder resolves through a bound, so
+// whoever instantiates that bound enters what serves it.
+use std::buf::{Buf};
+use std::set::{HashSet};
+use ast;
+use check::canon::{Search, Spend, Unended, matching_self, trait_cap};
+use check::cx::{Cx};
+use check::decl::{Canon, EffectAt, HandlerId, Item, TParam};
+use check::kind::{parts};
+use check::report::{Quiet};
+use check::types::{EffectId, Inst, Ty, TyId};
+use check::written::{written_all};
+use elab::name::{Name};
+use table::{List, Span, rows};
+
+// A trait asked for at a type; `None`: at one its code does not write in full.
+pub struct Need: forget copy {
+    effect: EffectId,
+    this: Option<TyId>,
+}
+
+// What `with h = canon E<args>` asks, `E` named `e`.
+pub fn installed(cx: &mut Cx, e: Name, args: &Buf<ast::Ty>) -> Option<Need> with Alloc, Panic {
+    let Some(Item::Effect(effect)) = cx.item(e) else { return None };
+    let ts = quietly(cx, args);
+    Some(Need { effect, this: cx.types.tys(ts).first().copied() })
+}
+
+// What the bounds of `n`'s type parameters ask at `args`: as many as they are, or none that the code
+// writes in full.
+pub fn instantiated(cx: &mut Cx, n: Name, args: &Buf<ast::Ty>) -> Buf<Need> with Alloc, Panic {
+    let out: Buf<Need> = Buf::new();
+    let ps = tparams_of(cx, n);
+    if rows(&cx.prog.tparams, ps).iter().all(|p| !is_bounded(p)) { return out };
+    let ts = quietly(cx, args);
+    let wanted = rows(&cx.prog.tparams, ps).iter().filter(|p| p.is_type()).count();
+    if cx.types.tys(ts).len() == wanted {
+        let i = cx.prog.inst(&cx.types, ps, ts);
+        bounds(cx, &i, &mut out);
+        return out
+    };
+    for p in rows(&cx.prog.tparams, ps) {
+        for c in rows(&cx.prog.canon_bounds, p.canon) {
+            out.push(Need { effect: c.effect, this: None })
+        };
+        let Some(r) = p.reflect else { continue };
+        for &effect in rows(&cx.prog.effect_ids, r.traits) { out.push(Need { effect, this: None }) }
+    };
+    out
+}
+
+fn is_bounded(p: &TParam) -> Bool {
+    p.canon.len != 0 || p.reflect.is_some()
+}
+
+// The type parameters of `n`, a variant's its enum's.
+pub fn tparams_of(cx: &Cx, n: Name) -> Span<TParam> with Panic {
+    match cx.item(n) {
+        Some(Item::Fn(f)) => cx.prog.fun(f).tparams,
+        Some(Item::Data(d) | Item::Variant(d, _)) => cx.prog.data(d).tparams,
+        Some(Item::Effect(e)) => cx.prog.effect(e).tparams,
+        Some(Item::Handler(h)) => cx.prog.handler(h).tparams,
+        Some(Item::Const(_) | Item::Limit(_)) | None => Span::none(),
+    }
+}
+
+// The types `args` are: what is wrong of them is told where they are judged. A field binder, which
+// only its loop declares, is an error here.
+fn quietly(cx: &mut Cx, args: &Buf<ast::Ty>) -> List<TyId> with Alloc, Panic {
+    with Quiet;
+    written_all(cx, args)
+}
+
+// Adds what the bounds of the parameters in `i` ask at their instances there.
+fn bounds(cx: &mut Cx, i: &Inst, out: &mut Buf<Need>) with Alloc, Panic {
+    for &(p, t) in &i.types {
+        let p = cx.prog.tparam(p);
+        for c in rows(&cx.prog.canon_bounds, p.canon) {
+            out.push(Need { effect: c.effect, this: Some(t) })
+        };
+        if let Some(r) = p.reflect {
+            for k in 0..r.traits.count() {
+                fielded(cx, rows(&cx.prog.effect_ids, r.traits)[k], t, out)
+            }
+        }
+    }
+}
+
+// Adds `effect` at the type of each field of `t` (R-Reflect clause 3); a type parameter's bound has
+// it of its own.
+fn fielded(cx: &mut Cx, effect: EffectId, t: TyId, out: &mut Buf<Need>) with Alloc, Panic {
+    let Ty::Named(d, home, args) = cx.ty(t) else { return };
+    let held: Buf<TyId> = Buf::new();
+    parts(&cx.prog, &mut cx.types, d, home, args, &mut held);
+    for &u in &held { out.push(Need { effect, this: Some(u) }) }
+}
+
+// Adds what a declaration installs in turn, its handler `h` at `args`: its trait capabilities and
+// its bounds.
+pub fn opened(cx: &mut Cx, h: HandlerId, args: List<TyId>, out: &mut Buf<Need>) with Alloc, Panic {
+    let h = cx.prog.handler(h);
+    let i = cx.prog.inst(&cx.types, h.tparams, args);
+    for k in 0..h.caps.count() {
+        let Some(c) = trait_cap(cx, h, k) else { continue };
+        let args = cx.types.all_at(c.args, &i);
+        out.push(Need { effect: c.effect, this: cx.types.tys(args).first().copied() })
+    };
+    bounds(cx, &i, out)
+}
+
+// The program's items that `asked` enters, `canon` declarations all: past R-Canon clause 13's limit,
+// every one.
+pub fn entered(cx: &mut Cx, asked: Buf<Need>) -> Buf<u32> with Alloc, Panic {
+    let out: Buf<u32> = Buf::new();
+    if asked.is_empty() { return out };
+    let ends = with Unended {
+        enter(cx, asked, &mut out);
+        true
+    };
+    if !ends { for c in &cx.prog.canons { add(c, &mut out) } };
+    out
+}
+
+fn add(c: &Canon, out: &mut Buf<u32>) with Alloc {
+    if !c.site.given { out.push(c.item) }
+}
+
+fn enter(cx: &mut Cx, asked: Buf<Need>, out: &mut Buf<u32>) with Alloc, Panic, Spend {
+    let left = asked;
+    let s = Search::new(cx.here.ambient);
+    let seen: HashSet<EffectAt> = HashSet::new();
+    while let Some(n) = left.pop() {
+        let Some(t) = n.this else {
+            for c in &cx.prog.canons { if c.of.effect == n.effect { add(c, out) } };
+            continue
+        };
+        if cx.ty(t) is Ty::Param(_) | Ty::Error { continue };
+        if !seen.insert(EffectAt { effect: n.effect, args: cx.types.list(&[t]) }) { continue };
+        let Some((c, i)) = matching_self(cx, &mut s, n.effect, t) else { continue };
+        add(&c, out);
+        bounds(cx, &i, &mut left);
+        let args = cx.types.all_at(c.args, &i);
+        opened(cx, c.handler, args, &mut left)
+    }
+}

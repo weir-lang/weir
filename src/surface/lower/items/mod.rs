@@ -1015,7 +1015,13 @@ fn lower_set(
         })
         .collect();
     let fn_root = |(t, opaque): (&FnTask, &bool)| match std {
-        Std::Whole => !header.contains(&t.file) || env.rows.slots(t.name).is_some() || *opaque,
+        // A header's `const fn` too: a Core W file that imports one names it past this lowering.
+        Std::Whole => {
+            !header.contains(&t.file)
+                || env.rows.slots(t.name).is_some()
+                || *opaque
+                || t.ast.evaluable == crate::syntax::Evaluable::Declared
+        }
         Std::Reached(_) => !in_std.contains(&t.file),
     };
     // A std handler whose answer its clauses may infer is lowered in its place: a `with` of it

@@ -2,8 +2,8 @@
 // (docs/core.md W-ClosureBorrow clause 5, W-FnValue, R-Dyn, R-Home clauses 12 and 13).
 use std::buf::{Buf};
 use ast::{Block, Closure, DynExpr, Expr, Guard, Moved, Mutability, Stmt};
-use check::cx::{Body, Bound, Boxed_, Boxing, Cap, Code, Cx, LocalId, Source};
-use check::decl::{EffectAt, count};
+use check::cx::{Answer, Body, Bound, Boxed_, Boxing, Cap, Code, Cx, LocalId, Source};
+use check::decl::{EffectAt, Item, count};
 use check::edge::{Guarded};
 use check::expr::{Handed, bare, block, expect_at, line_of};
 use check::fix::{given, serves_as};
@@ -11,6 +11,7 @@ use check::flow;
 use check::flow::{Flow};
 use check::origin;
 use check::prove;
+use check::repoint;
 use check::report::{Report, Rule};
 use check::row;
 use check::types::{CapTy, ERROR, FnTy, FnTyId, NEVER, Region, Ty, TyId};
@@ -129,6 +130,8 @@ fn body(cx: &mut Cx, c: &Closure, sig: FnTyId, caps: &Buf<Option<CapTy>>) with
     // It runs any number of times, and moves nothing of the code it is written in.
     let (path, late) = (flow::fork(cx), cx.here.late.len());
     let made = prove::makes(cx);
+    let to = replace(&mut cx.here.naming, None);
+    repoint::opens(cx, c, to);
     cx.here.dead = false;
     let outer = cx.row.enters();
     cx.here.depth += 1;
@@ -184,6 +187,7 @@ fn body(cx: &mut Cx, c: &Closure, sig: FnTyId, caps: &Buf<Option<CapTy>>) with
     origin::body(cx, from);
     let t = block(cx, &c.body, Some(f.ret));
     cx.endless = t == NEVER && !cx.here.body.returned;
+    origin::ran(cx);
     expect_at(cx, line, f.ret, t);
     flow::leaves(cx, from, c.body.end);
     cx.here.depth -= 1;
@@ -228,7 +232,9 @@ pub fn guard(cx: &mut Cx, g: &Guard) -> Guarded with Alloc, Panic, Report, Refus
     let before = cx.here.flow.clone();
     let outer = replace(&mut cx.here.named, Some(Buf::new()));
     let cleans = replace(&mut cx.here.body.cleans, Some(cx.caps.len()));
+    let outside = replace(&mut cx.row.cleans, true);
     let left = runs(cx, g);
+    cx.row.cleans = outside;
     cx.here.body.cleans = cleans;
     let named = replace(&mut cx.here.named, outer) ?? Buf::new();
     if let Some(ls) = &mut cx.here.named { ls.extend_from_slice(&named) };
@@ -252,8 +258,8 @@ fn runs(cx: &mut Cx, g: &Guard) -> Option<Flow> with Alloc, Panic, Report, Refus
             };
             left
         },
-        Guard::Canonical(v) => {
-            let v = cx.names.of(v.as_bytes());
+        Guard::Canonical(x) => {
+            let v = cx.names.of(x.as_bytes());
             let Some(Bound::Local(l)) = cx.lookup(v) else {
                 cx.wrong(Rule::Name);
                 return None
@@ -262,6 +268,7 @@ fn runs(cx: &mut Cx, g: &Guard) -> Option<Flow> with Alloc, Panic, Report, Refus
             // The type's consumer takes it, on the path that is cut alone.
             let (around, late) = (flow::fork(cx), cx.here.late.len());
             flow::cuts(cx);
+            prove::cleans(cx, l, x);
             flow::consumes(cx, l);
             let left = flow::fork(cx);
             flow::restores(cx, around, late);
@@ -282,7 +289,16 @@ pub fn code_of(cx: &mut Cx, e: &Expr) -> Code with Alloc, Panic {
         Expr::Field(_, _) | Expr::ReflectField(_, _) | Expr::Deref(_, _) => Code::None,
         Expr::Call(_) | Expr::Perform(_) | Expr::If(_) | Expr::Match(_, _, _) => Code::None,
         Expr::Block(b) | Expr::Shield(b) | Expr::Unsafe(b) => tail(cx, b),
-        Expr::With(w) => tail(cx, &w.body),
+        // Where a clause's value may be the `with`'s, no one code is.
+        Expr::With(w) => {
+            let n = cx.names.of(w.handler.as_bytes());
+            if let Some(Item::Handler(h)) = cx.item(n) {
+                if let Answer::Fixed(t) = cx.answers[usize::from(h.0)] {
+                    if cx.ty(t) is Ty::Fn(_) { return Code::None }
+                }
+            };
+            tail(cx, &w.body)
+        },
         Expr::WithCanon(w) => tail(cx, &w.body),
         Expr::Activate(a) => tail(cx, &a.body),
         Expr::Within(w) => tail(cx, &w.body),

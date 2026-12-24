@@ -9,12 +9,16 @@
 // What is not followed: what an op makes of its operands (clause 11), and an abort whose code is not
 // seen.
 use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
 use check::cx::{CapId, Cx, LocalId};
 use check::flow;
 use check::flow::{At, Flow};
+use check::kind::{Owns};
 use check::report::{Report, Rule};
-use check::row::{Aborts, Follow};
+use check::row::{Aborts, Follow, Out};
 use check::types::{TyId};
+use check::value::{Truths};
+use elab::name::{Name};
 
 // Some acts of unit `unit`, those from `from` to `to`: a point an abort starts at.
 struct Acts: forget copy {
@@ -71,6 +75,26 @@ pub struct Guarded {
     fills: Buf<(LocalId, At)>,
     // Whether it ends the path, as a call that never returns does.
     halts: Bool,
+    met: Option<Met>,
+}
+
+// What takes an abort.
+pub enum Taker: forget copy {
+    // The code, to the `with` of this.
+    Code(CapId),
+    // A callback parameter, which may.
+    Callback(LocalId),
+    // Calls that may.
+    Calls,
+}
+
+impl Eq for Taker = DeriveEq;
+
+// What is known where aborts meet a guard: on every path of those the code takes, or, where there is
+// none, of those that `by` may take.
+pub struct Met {
+    pub known: Truths,
+    pub by: Taker,
 }
 
 impl Guarded {
@@ -83,13 +107,13 @@ impl Guarded {
         let ends: Buf<LocalId> = Buf::new();
         let fills: Buf<(LocalId, At)> = Buf::new();
         let halts = after.is_none();
-        let Some(f) = after else { return Guarded { named, ends, fills, halts } };
+        let Some(f) = after else { return Guarded { named, ends, fills, halts, met: None } };
         for &l in &named { if f.known(l) is At::Gone { ends.push(l) } };
         for &l in &before.parts() {
             let is = f.known(l);
             if !(is is At::Gone) && is != before.known(l) { fills.push((l, is)) }
         };
-        Guarded { named, ends, fills, halts }
+        Guarded { named, ends, fills, halts, met: None }
     }
 }
 
@@ -143,20 +167,59 @@ pub fn enters(cx: &mut Cx, c: CapId, ends: Option<usize>) with Alloc {
 }
 
 // Enters the expression that guard `g` protects.
-pub fn guards(cx: &mut Cx, g: Guarded) with Alloc {
+pub fn guards(cx: &mut Cx, g: Guarded) with Alloc, Panic {
     let f = frame(cx, Is::Guard(g));
+    cx.here.trace.guards += 1;
     cx.here.body.frames.push(f)
 }
 
-// Leaves a guarded expression: what its guard ends must be there still (W-GuardMoved).
-pub fn unguards(cx: &mut Cx) with Alloc, Panic {
-    let Some(Frame { is: Is::Guard(g), .. }) = cx.here.body.frames.pop() else { return };
+// How many `with`s of this body are around the code.
+pub fn withs(cx: &Cx) -> usize {
+    cx.here.body.frames.iter().filter(|f| f.is is Is::With(_, _, _)).count()
+}
+
+// Leaves a guarded expression: what its guard ends must be there still (W-GuardMoved). What is known
+// where the guard runs, if an abort was met.
+pub fn unguards(cx: &mut Cx) -> Option<Met> with Alloc, Panic {
+    let Some(Frame { is: Is::Guard(g), .. }) = cx.here.body.frames.pop() else { return None };
+    cx.here.trace.guards -= 1;
     for &l in &g.ends {
         if cx.here.flow.is_gone(l) {
             flow::fault(cx, Rule::GuardMoved, cx.at);
-            return
+            break
         }
-    }
+    };
+    let Guarded { met, .. } = g;
+    met
+}
+
+// `by` takes an abort here: the innermost guard around runs on what is known here (R-OnAbort clause
+// 7). One further out runs after it, on what it leaves, which is not followed.
+pub fn aborts(cx: &mut Cx, by: Taker) with Alloc, Panic {
+    if cx.here.dead || cx.here.body.cleans is Some(_) { return };
+    if let Taker::Callback(l) = by { if cx.here.calm.contains(&l) { return } };
+    let to = if let Taker::Code(c) = by { Some(c) } else { None };
+    let frames = replace(&mut cx.here.body.frames, Buf::new());
+    let i = frames.len();
+    while 0 < i {
+        i -= 1;
+        match &mut frames[i].is {
+            Is::With(c, ends, _) => if ends.is_some() || to == Some(*c) { break },
+            Is::Guard(g) => {
+                let here = &cx.here.flow.truths;
+                match &mut g.met {
+                    Some(m) if (m.by is Taker::Code(_)) == to.is_some() => {
+                        m.known.meet(here);
+                        if m.by != by && to.is_none() { m.by = Taker::Calls }
+                    },
+                    Some(m) if m.by is Taker::Code(_) => (),
+                    _ => g.met = Some(Met { known: here.clone(), by }),
+                };
+                break
+            },
+        }
+    };
+    cx.here.body.frames = frames
 }
 
 // A path followed out of the code: where it is, and what it broke so far.
@@ -256,7 +319,8 @@ fn outs(cx: &mut Cx, p: &mut Path) with Alloc, Panic {
     for i in 0..cx.here.outs.len() {
         let l = cx.here.outs[i];
         let t = cx.types.stripped(cx.local_of(l).ty);
-        if p.at.at(l) is At::Whole && flow::owes(cx, t) { p.broken.push((Rule::Init, cx.at)) }
+        let left = flow::owes(cx, t) || cx.owns(t).any(Owns::RELEASED);
+        if left && p.at.at(l) is At::Whole { p.broken.push((Rule::Init, cx.at)) }
     }
 }
 
@@ -325,6 +389,34 @@ pub fn exits(cx: &mut Cx, sure: &[usize]) with Alloc, Panic {
     }
 }
 
+// The op of a parameter of unit `.0`, the `.1`th, whose abort would break a rule there: the bound is
+// blamed, which must rule it out (R-Bound clause 4).
+pub fn blamed(cx: &Cx, f: &Follow) -> Buf<(usize, u32, Name)> with Alloc, Panic {
+    let out: Buf<(usize, u32, Name)> = Buf::new();
+    let last: Option<usize> = None;
+    for e in &cx.edged {
+        let (of, by) = match e.needs {
+            None => continue,
+            Past(of, _) => {
+                // The faults of one act are kept together.
+                if last == Some(of.from) { continue };
+                last = Some(of.from);
+                let Aborts { by, .. } = f.aborts_of(cx, of.unit, of.from, of.to);
+                (of, by)
+            },
+            // Of two aborts that meet, the `finally`'s is the one to rule out (R-OnAbort).
+            Meets(of, n, i) => {
+                let a = f.aborts_of(cx, of.unit, of.from, of.to);
+                let taken = !(a.out is Out::No) || a.to.iter().any(|c| usize::from(c.0) < n);
+                if !taken { continue };
+                (of, f.finally_asks(cx, of.unit, i))
+            },
+        };
+        for &(i, op) in &by { if !out.contains(&(of.unit, i, op)) { out.push((of.unit, i, op)) } }
+    };
+    out
+}
+
 // Reports what each abort breaks, for those that some act takes.
 pub fn aborted(cx: &mut Cx, f: &Follow) with Alloc, Panic, Report {
     // The faults of one act are kept together.
@@ -344,13 +436,8 @@ pub fn aborted(cx: &mut Cx, f: &Follow) with Alloc, Panic, Report {
             last = Some((of.from, a, f.abort_in(cx, of.unit, of.from)))
         };
         let Some((_, a, line)) = &last else { continue };
-        // No bound answers for storage left partly set.
-        let taken = match a.out {
-            No => false,
-            Unless => e.rule is Rule::Init,
-            Always => true,
-        };
-        if !taken && !a.to.iter().any(|c| usize::from(c.0) < n) { continue };
+        // What a parameter's bound may rule out is asked of it (`blamed`).
+        if !(a.out is Out::Always) && !a.to.iter().any(|c| usize::from(c.0) < n) { continue };
         if let Needs::Meets(_, _, i) = e.needs {
             if let Some(line) = f.abort_in_finally(cx, of.unit, i) { wrong(e.rule, line) };
             continue

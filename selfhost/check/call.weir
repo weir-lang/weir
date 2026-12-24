@@ -3,12 +3,14 @@
 use std::buf::{Buf};
 use std::string::{String};
 use ast::{Call, DestroyExpr, Destr, Expr, Foreign, Kind, Mutability, PerformExpr};
+use check::aim;
 use check::closure::{code_of};
 use check::cx::{Bound, Code, Cx, InClause, LocalId};
 use check::droprow::{destroyed, pooled};
 use check::decl::{Fn, FnId, Item};
 use check::edge;
-use check::expr::{expr, line_of};
+use check::edge::{Taker};
+use check::expr::{bare, expr, line_of};
 use check::fix::{callback, given_all, is_unplaced, named, performed, serving, signature, taken};
 use check::flow;
 use check::flow::{At};
@@ -81,6 +83,8 @@ fn function(cx: &mut Cx, c: &Call, id: FnId, want: Option<TyId>) -> TyId with
     origin::called(cx, f, lends);
     prove::needs(cx, f.params, f.requires, &c.args);
     prove::runs(cx, f, &c.args);
+    prove::enters(cx, &c.caps);
+    if !c.caps.is_empty() { edge::aborts(cx, Taker::Calls) };
     note_call(cx, f.name, &ps, u.at());
     let act = cx.row.next_act();
     row::called(cx, id, &c.caps, at);
@@ -166,6 +170,9 @@ fn value(cx: &mut Cx, c: &Call, l: LocalId) -> TyId with Alloc, Panic, Report, R
     let at = cx.row.mark();
     let ts = u.args(cx, &ps, &c.args, &[]);
     prove::reruns(cx, l);
+    let is_callback = cx.local_of(l).code is Code::Callback;
+    if is_callback { prove::calls(cx, &ts) };
+    edge::aborts(cx, if is_callback { Taker::Callback(l) } else { Taker::Calls });
     note_handed(cx, &ts);
     let act = cx.row.next_act();
     row::valued(cx, l, at);
@@ -218,6 +225,10 @@ pub fn perform(cx: &mut Cx, p: &PerformExpr, _want: Option<TyId>) -> TyId with
     };
     let at = cx.row.mark();
     let ts = u.args(cx, &ps, &p.args, &to);
+    if let Some(c) = on {
+        aim::enters(cx, c);
+        edge::aborts(cx, if o.kind is Kind::Raise { Taker::Code(c) } else { Taker::Calls })
+    };
     note_handed(cx, &ts);
     cx.here.clause = clause;
     let act = cx.row.next_act();
@@ -233,13 +244,14 @@ pub fn perform(cx: &mut Cx, p: &PerformExpr, _want: Option<TyId>) -> TyId with
             cx.here.raised.push((c, act))
         }
     };
+    if o.kind is Kind::Raise { origin::aborts(cx, on) };
     // No clause of one answers.
     if o.kind is Kind::Raise | Kind::Terminal { return NEVER };
     let t = u.read(cx, o.ret);
     if let Some(c) = g.cap {
         let state = loan::lends_state(cx, cx.cap_of(c), o, t);
         let lends = loan::result_lends(cx, o.ret, o.params, o.lends);
-        origin::performed(cx, c, lends, state)
+        origin::performed(cx, c, o.params, lends, state)
     };
     t
 }
@@ -248,7 +260,10 @@ pub fn perform(cx: &mut Cx, p: &PerformExpr, _want: Option<TyId>) -> TyId with
 fn locked(cx: &mut Cx, es: &Buf<Expr>) -> TyId with Alloc, Panic, Report, Refuse {
     if es.len() != 2 { return cx.wrong(Rule::Arity) };
     let m = expr(cx, &es[0], None);
+    let literal = bare(&es[1]) is Expr::Closure(_);
+    if literal { origin::locks(cx, &es[0]) };
     let f = expr(cx, &es[1], None);
+    if literal { origin::unlocks(cx) };
     let held = payload(cx, m);
     if held.is_none() && !cx.types.has_error(m) { wrong(Rule::Type, line_of(cx, &es[0])) };
     let held = held ?? ERROR;

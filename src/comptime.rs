@@ -325,6 +325,30 @@ fn run(idx: &Index, prog: &Program, c: &ConstDecl, cancel: Option<&AtomicBool>) 
     }
 }
 
+/// Why `evaluate` gave no program, with what a later evaluation may reuse.
+pub enum Unevaluated {
+    /// `watch`'s cancel became true: the check is the rounds', if one ran.
+    Cancelled(Option<(Seed, Record)>),
+    /// A `const`'s run may enter a function whose body was not loaded, a header's
+    /// (`IfaceEntry::opaque`): the program is to be loaded whole.
+    Headers(Option<(Seed, Record)>),
+}
+
+/// Whether one of `reach` holds a function of `prog` whose body was not loaded.
+fn enters_header(prog: &Program, reach: &[ItemSet]) -> bool {
+    let opaque = |f: &&FnDecl| (prog.interfaces.entries.get(&f.name)).is_some_and(|e| e.opaque);
+    (prog.fns.iter().filter(opaque)).any(|f| reach.iter().any(|r| r.contains(&f.span.item)))
+}
+
+/// Whether evaluating `prog`, the unvalued parse, is `Unevaluated::Headers`.
+pub fn needs_bodies(prog: &Program) -> bool {
+    let graph = ConstGraph::new(prog);
+    let reach: Vec<ItemSet> = (prog.consts.iter())
+        .map(|c| graph.reach(c.span.item))
+        .collect();
+    enters_header(prog, &reach)
+}
+
 /// An analysis's evaluation: its program with the values, the check its `check::report` reuses,
 /// and what the next analysis may reuse of the values.
 pub struct Evaluated {
@@ -337,16 +361,18 @@ pub struct Evaluated {
 /// `check::report` reuses: the last a round ran, `check::report_reach` of the reaches of the
 /// `const`s it decided, or `prev`'s. `first` is the unvalued parse; each round writes the values
 /// found so far into it (`syntax::fill_values`). `prev` is an earlier analysis's check and record,
-/// whose instance checks and values are reused where their keys are unchanged. When `watch`'s
-/// cancel becomes true, `Err` hands back what a later evaluation may reuse instead: `prev`, with
-/// the rounds' checks for its check if one ran.
+/// whose instance checks and values are reused where their keys are unchanged. `Err` is why there
+/// is none.
 pub fn evaluate(
     first: Program,
     prev: Option<(Seed, Record)>,
     watch: Option<Watch<'_>>,
-) -> Result<Evaluated, Option<(Seed, Record)>> {
+) -> Result<Evaluated, Unevaluated> {
     let names: Vec<String> = first.consts.iter().map(|c| c.name.clone()).collect();
     let (mut reads, order) = reads_of(&first);
+    if enters_header(&first, &order.reach) {
+        return Err(Unevaluated::Headers(prev));
+    }
     let deps = &order.deps;
     // A `const` among its own dependencies is a cycle (W-Const clause 2).
     let cyclic: Vec<bool> = (deps.iter().enumerate())
@@ -455,7 +481,9 @@ pub fn evaluate(
             let Some((report, idx)) = checked else {
                 // The rounds' last check holds what it reused of the earlier one.
                 let back = earlier.or_else(|| last.map(|s| s.holding(prog)));
-                return Err(back.map(|s| (s, record.unwrap_or_default())));
+                return Err(Unevaluated::Cancelled(
+                    back.map(|s| (s, record.unwrap_or_default())),
+                ));
             };
             if fit == DeclEdit::Same {
                 earlier = None;
@@ -498,7 +526,9 @@ pub fn evaluate(
         if index.is_some() && cancelled() {
             drop((ready, index));
             let back = earlier.or_else(|| last.map(|s| s.holding(prog)));
-            return Err(back.map(|s| (s, record.unwrap_or_default())));
+            return Err(Unevaluated::Cancelled(
+                back.map(|s| (s, record.unwrap_or_default())),
+            ));
         }
         if !changed {
             if pending == 0 {

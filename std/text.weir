@@ -1,0 +1,152 @@
+//! Places in a text as a person reads them: [`LineIndex`] answers the line and column of a byte
+//! offset, and [`position`] does so once, with no index. Reach for it to say where in a file a
+//! fault is.
+//!
+//! Lines and columns count from 1, and a column counts characters, not bytes, as `weir check`,
+//! an editor's status line and rustc do. A line ends at `\n`, which is its last character, so a
+//! `\r` before it is a character of the line. A byte that starts no character of well-formed
+//! UTF-8 counts with the one before it where it could continue one, and else as one of its own.
+//! A format whose error positions are fixed elsewhere keeps its own count: `std::json` counts a
+//! column in bytes, as serde_json does.
+use buf::{Buf};
+use bytes::{find_byte, rfind_byte};
+use cmp::{Eq, DeriveEq};
+use debug::{Debug, DeriveDebug};
+use scan;
+use string::{Display, Fmt};
+
+/// A line and a column, both from 1, the column in characters. Prints as `line:column`.
+pub struct Position: copy {
+    /// The line, from 1.
+    pub line: usize,
+    /// The character of the line, from 1.
+    pub column: usize,
+}
+
+impl Eq for Position = DeriveEq;
+impl Debug for Position = DeriveDebug;
+
+impl Display for Position {
+    fn fmt(&self) with Fmt {
+        f"{self.line}:{self.column}".fmt()
+    }
+}
+
+// The characters of `b`: its bytes that continue none.
+fn chars(b: &[u8]) -> usize {
+    let n = 0usize;
+    for &c in b { if c & 0xc0 != 0x80 { n +%= 1 } };
+    n
+}
+
+/// The position of byte `at` of `text`; of its end where `at` is past it. An offset inside a
+/// character is that character's. O(`at`), no allocation: to place one fault; a [`LineIndex`]
+/// places many.
+///
+/// ```weir
+/// use std::string::{println};
+/// use std::text::{position};
+///
+/// fn main() with Stdout {
+///     println(f"config:{position("a = 1\nb = é?".as_bytes(), 12)}");
+/// }
+///
+/// //> config:2:6
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn position(text: &[u8], at: usize) -> Position {
+    let head = before(text, at);
+    let start = match rfind_byte(head, b'\n') {
+        Some(i) => i +% 1,
+        None => 0,
+    };
+    Position { line: scan::count(head, 0, b'\n') +% 1, column: column(text, start, at) }
+}
+
+// `text` before byte `at`, all of it where `at` is past its end.
+fn before(text: &[u8], at: usize) -> &[u8] {
+    if at <= text.len() { &text[..at] } else { text }
+}
+
+// The column of byte `at` on the line that starts at `start`.
+fn column(text: &[u8], start: usize, at: usize) -> usize {
+    let head = before(text, at);
+    if start > head.len() { return 1 };
+    let n = chars(&head[start..]);
+    // An offset that continues a character counts as where that character starts.
+    if at < text.len() && text[at] & 0xc0 == 0x80 && 0 < n { n } else { n +% 1 }
+}
+
+/// Where each line of a text starts, to place many offsets in it. It keeps no text: the methods
+/// that count characters or cut a line take the one it was made from.
+///
+/// ```weir
+/// use std::string::{println};
+/// use std::text::{LineIndex};
+///
+/// fn main() with Alloc, Stdout {
+///     let text = "let x = 1;\nlet y = x +;\n".as_bytes();
+///     let index = LineIndex::new(text);
+///     let at = index.position(text, 22);
+///     println(f"{at}: {index.line(text, at.line) ?? b""}");
+/// }
+///
+/// //> 2:12: let y = x +;
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub struct LineIndex {
+    // The offset each line starts at, ascending; the first is 0.
+    starts: Buf<usize>,
+}
+
+impl LineIndex {
+    /// The index of `text`. O(`text.len()`), a buffer of one word a line.
+    pub fn new(text: &[u8]) -> LineIndex with Alloc {
+        let starts: Buf<usize> = Buf::with_capacity(scan::count(text, 0, b'\n') +% 1);
+        starts.push(0);
+        let from = 0usize;
+        while from <= text.len() {
+            let i = find_byte(&text[from..], b'\n') ?? break;
+            from +%= i +% 1;
+            starts.push(from);
+        }
+        LineIndex { starts }
+    }
+
+    /// How many lines the text has: one more than its `\n`s, so the empty text has one.
+    pub fn len(&self) -> usize {
+        self.starts.len()
+    }
+
+    /// The line byte `at` is on, from 1; the last for an offset past the end. O(log lines).
+    pub fn line_of(&self, at: usize) -> usize {
+        match self.starts.binary_search(&at) {
+            Ok(i) => i +% 1,
+            Err(i) => i,
+        }
+    }
+
+    /// The offset line `line` starts at, the lines counted from 1; `None` where there is none.
+    pub fn start(&self, line: usize) -> Option<usize> {
+        if 0 < line <= self.starts.len() { Some(self.starts[line - 1]) } else { None }
+    }
+
+    /// The position of byte `at` of `text`, as [`position`] answers it. O(log lines + the line's
+    /// bytes before `at`).
+    pub fn position(&self, text: &[u8], at: usize) -> Position {
+        let line = self.line_of(at);
+        Position { line, column: column(text, self.start(line) ?? 0, at) }
+    }
+
+    /// The text of line `line`, from 1, without its `\n`; `None` where there is none.
+    pub fn line(&self, text: &[u8], line: usize) -> Option<&[u8]> {
+        let lo = self.start(line)?;
+        let hi = match self.start(line +% 1) {
+            Some(next) => next -% 1,
+            None => text.len(),
+        };
+        if lo <= hi <= text.len() { Some(&text[lo..hi]) } else { None }
+    }
+}

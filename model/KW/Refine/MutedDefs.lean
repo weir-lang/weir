@@ -1497,9 +1497,9 @@ theorem mut_resultLoan (t os l) : PS p md (resultLoan t os l) fun _ => True := b
 mut_register mut_resultLoan
 theorem mut_opDepsOf (ci r) : PS p md (opDepsOf ci r) fun _ => True := by unfold opDepsOf; mut_tac
 mut_register mut_opDepsOf
-theorem mut_lentStorage (a) : PS p md (lentStorage a) fun _ => True := by
-  unfold lentStorage; mut_tac
-mut_register mut_lentStorage
+theorem mut_lentAt (a t os) : PS p md (lentAt a t os) fun _ => True := by
+  unfold lentAt; mut_tac
+mut_register mut_lentAt
 theorem mut_storeIntoLent (cs ts oss l) : PS p md (storeIntoLent cs ts oss l) fun _ => True := by
   unfold storeIntoLent; mut_tac
 mut_register mut_storeIntoLent
@@ -1508,7 +1508,7 @@ theorem mut_writeBack (ts hs oss ls hd ex l) : PS p md (writeBack ts hs oss ls h
 mut_register mut_writeBack
 theorem mut_handedBy (oss) : PS p md (handedBy oss) fun _ => True := by unfold handedBy; mut_tac
 mut_register mut_handedBy
-theorem mut_operandTarget (a os) : PS p md (operandTarget a os) fun _ => True := by
+theorem mut_operandTarget (a t os) : PS p md (operandTarget a t os) fun _ => True := by
   unfold operandTarget; mut_tac
 mut_register mut_operandTarget
 theorem mut_writeBehind (t k n) : PS p md (writeBehind t k n) fun _ => True := by

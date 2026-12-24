@@ -7,6 +7,7 @@ use ast::{Evaluable, Program};
 use check::cx::{Cx};
 use check::cycles::{Edge, components};
 use check::decl::{Item, count};
+use check::entered::{Need, entered, installed as installs, instantiated, opened, tparams_of};
 use check::parts::{Naming, names_of};
 use check::report::{Report, Rule};
 use check::types::{INT, Ty};
@@ -23,8 +24,6 @@ struct Use: forget copy {
 
 enum As: forget copy {
     Item,
-    // A trait at a type of this head.
-    Trait(Name),
     // A name a local may have too.
     Value,
     // A `const`, read as a value or a length.
@@ -37,14 +36,28 @@ pub fn reach(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
     // The first item of each name, a variant's its enum.
     let first: HashMap<Name, u32> = HashMap::new();
     let names: Buf<Name> = Buf::new();
+    let edges: Buf<Edge> = Buf::new();
+    // The program's `canon` declarations are read in the order of its items.
+    let canon = 0usize;
+    while canon < cx.prog.canons.len() && cx.prog.canons[canon].site.given { canon += 1 };
     for i in &p.items, k in 0u32.. {
         let named: Buf<Use> = Buf::new();
+        let asked: Buf<Need> = Buf::new();
         let n = named_by(cx, i);
         unit(cx.names.text(n));
+        cx.enter(n);
+        cx.tparams(tparams_of(cx, n));
+        if canon < cx.prog.canons.len() && cx.prog.canons[canon].item == k {
+            let c = cx.prog.canons[canon];
+            canon += 1;
+            cx.tparams(c.tparams);
+            opened(cx, c.handler, c.args, &mut asked)
+        };
         {
-            with Listed(cx, &mut named, 0);
+            with Listed(cx, &mut named, &mut asked, 0);
             names_of(i)
         };
+        for &to in &entered(cx, asked) { edges.push(Edge { from: k, to }) };
         of.push(put(&mut uses, &named));
         names.push(n);
         if n != name::NONE {
@@ -56,43 +69,14 @@ pub fn reach(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
             }
         }
     };
-    // The `canon` declarations, by their trait and the head of the type they serve.
-    let canons: HashMap<(Name, Name), Buf<u32>> = HashMap::new();
-    let edges: Buf<Edge> = Buf::new();
-    // Installing a trait's handler at a type whose head is not written may enter any of them.
-    for i in &p.items, to in 0u32.. {
-        let ast::Item::Canon(d) = i else { continue };
-        let e = cx.names.of(d.effect.as_bytes());
-        if let Some(&from) = first.get(&e) { edges.push(Edge { from, to }) };
-        let head = head(cx, &d.effect_args) ?? name::NONE;
-        canons.get_or_insert_with((e, head), || Buf::new()).push(to)
-    };
     for s in &of, from in 0u32.. {
         for u in rows(&uses, *s) {
-            if let As::Trait(head) = u.as_ {
-                for h in [head, name::NONE] {
-                    let Some(served) = canons.get(&(u.name, h)) else { continue };
-                    for &to in served { edges.push(Edge { from, to }) }
-                }
-            } else if let Some(&to) = first.get(&u.name) {
-                edges.push(Edge { from, to })
-            }
+            if let Some(&to) = first.get(&u.name) { edges.push(Edge { from, to }) }
         }
     };
     valueless(cx, p, &names, &edges);
     cx.reads = (names, edges);
     run(p, &uses, &of, &first)
-}
-
-// What the type a trait is taken at, the first of `args`, is: none where only an instance tells.
-fn head(cx: &mut Cx, args: &[ast::Ty]) -> Option<Name> with Alloc, Panic {
-    if args.is_empty() { return None };
-    match &args[0] {
-        Named(n, _, _) => Some(cx.names.of(n.as_bytes())),
-        Str => Some(cx.names.of(b"Str")),
-        Int => Some(name::INT),
-        _ => None,
-    }
 }
 
 // The name an item declares; a `canon` has none.
@@ -113,23 +97,27 @@ pub fn named_by(cx: &mut Cx, i: &ast::Item) -> Name with Alloc, Panic {
 
 // Lists the names of an item, and judges those of limits, effects and `const`s that only a list
 // writes (W-Name clause 8, W-Const clause 3).
-handler Listed(mut cx: &mut Cx, out: &mut Buf<Use>, mut line: u32) for Naming with
-    Alloc,
-    Panic,
-    Report,
-{
+handler Listed(
+    mut cx: &mut Cx,
+    out: &mut Buf<Use>,
+    asked: &mut Buf<Need>,
+    mut line: u32,
+) for Naming with Alloc, Panic, Report {
     fallible fn at(line) {
         self.line = line
     }
-    fallible fn item(n, args) {
+    fallible fn item(n, _args) {
         let name = self.cx.names.of(n.as_bytes());
-        let of = if self.cx.item(name) is Some(Item::Effect(_)) {
-            head(&mut *self.cx, args)
-        } else {
-            None
-        };
-        let as_ = if let Some(h) = of { As::Trait(h) } else { As::Item };
-        self.out.push(Use { name, line: self.line, as_ })
+        self.out.push(Use { name, line: self.line, as_: As::Item })
+    }
+    fallible fn installed(n, args) {
+        let e = self.cx.names.of(n.as_bytes());
+        if let Some(a) = installs(self.cx, e, args) { self.asked.push(a) }
+    }
+    fallible fn instance(n, args) {
+        let n = self.cx.names.of(n.as_bytes());
+        let asked = instantiated(self.cx, n, args);
+        self.asked.extend_from_slice(&asked)
     }
     fallible fn bare(n) {
         let name = self.cx.names.of(n.as_bytes());
@@ -142,6 +130,8 @@ handler Listed(mut cx: &mut Cx, out: &mut Buf<Use>, mut line: u32) for Naming wi
     fallible fn param(_n) {}
     fallible fn value(n) {
         let name = self.cx.names.of(n.as_bytes());
+        let asked = instantiated(self.cx, name, &Buf::new());
+        self.asked.extend_from_slice(&asked);
         self.out.push(Use { name, line: self.line, as_: As::Value })
     }
     fallible fn constant(n) {

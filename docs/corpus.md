@@ -2852,7 +2852,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-drop-glue-destruct-field** ✅ A drop body need not destroy a `destruct` field
 
-**R-escape-out-param-sites** ❌ R-Escape, R-Store
+**R-escape-out-param-sites** ❌ R-Store
 
 **R-field-borrow-moved-owner** ❌ R-Escape
 
@@ -3756,9 +3756,9 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-discard-released-rc** ❌ R-Escape, R-Linear: `discard l` after `destroy t` uses `l`, which holds a handle into `t`, and abandons the handle; `k` is never consumed. Unchecked, the release ran the cell's glue, so the handle abandons nothing and the linear monitor reports `k`
 
-**R-element-mut-closure-write-ends-sibling** ❌ R-Loan: a closure writing through element 0 of `&mut`s, called by name, ends the exclusive loan of element 1, as the same write at the call does
+**A-element-mut-closure-write-beside** ✅ value 11: a closure writing through element 0 of a `Buf<&mut Int>` ends no loan of element 1: `**x` lands one dereference past `x`'s element, and `y` is another element (R-Store clause 9; decision 16262). Was R-Loan
 
-**R-element-mut-closure-write-ends-sibling-mono** ❌ R-Loan: the hand-monomorphised `R-element-mut-closure-write-ends-sibling`
+**A-element-mut-closure-write-beside-mono** ✅ value 11: the hand-monomorphised A-element-mut-closure-write-beside
 
 **A-entry-fact-forwarded-mut** ✅ R-EntryFact: an `&mut` parameter passed on as a call argument has the callee's footprint
 
@@ -4762,7 +4762,7 @@ Each case is inside the fragment and decides one place `KW.check` and weir disag
 
 **A-handler-self-install-permuted-kernel** ✅ R-Bound: `H` installs itself in its own clause with its Δ_inst swapped: inference reaches a fixpoint
 
-**R-kernel-deref-store-self-state** ❌ W-Type: a clause writes `&self.f` through `r = &self.g`, a shared borrow
+**R-kernel-deref-store-self-state** ❌ W-Type, R-Store: a clause writes `&self.f` through `r = &self.g`, a shared borrow
 
 **A-kernel-field-store-self-state** ✅ value 3: a clause stores `&self.f` into a field of a local beside a second borrow field, both borrowing `self`, then resumes: the store lands in the local alone (decision 12625)
 
@@ -4800,9 +4800,9 @@ Each case is inside the fragment and decides one place `KW.check` and weir disag
 
 **A-shared-clause-hands-state-borrow-kernel** ✅ R-Loan: a `shared` clause hands `&self.f` to an op across its S edge: a shared borrow under a `shared` receiver
 
-**R-store-box-owner-holds-close-kernel** ❌ R-Escape: an owner released where its block ends is judged at the block's closing `}`, on a line of its own, not at the tail
+**A-store-box-field-of-itself** ✅ value 0: a box's field is set to borrow its own payload and the box destroyed: the store lands in the box, never in the arena it lives in (R-Store clause 9; decision 16262). Was R-Escape
 
-**R-store-box-owner-holds-kernel** ❌ R-Escape: a store into a call's `Box[a] R` lands in what the box reaches, the owner `a` among them, so `a` depends on the box once it is destroyed
+**A-store-box-field-of-itself-close** ✅ value 0: as A-store-box-field-of-itself, the body's `}` on a line of its own: the release at the block's end reads nothing of the box
 
 **A-tail-clause-self-install-quiet-kernel** ✅ R-Bound: `go`'s `tail` clause installs `H` around a body that performs nothing, so `stop`'s throw through `d` never leaves it and `go` does not abort
 
@@ -5414,9 +5414,23 @@ The callback's body runs on the payload, and a borrow of it depends on the backi
 
 **A-loan-backing-shared-own-borrow-other** ✅ R-loan-backing-shared-own-borrow's neighbour: the clause's borrow of `self.n` is shared, directly or handed to a function with the arena, or its writer of `self` ended before the release
 
+**R-loan-boxed-mut-param-field-closure** ❌ R-Loan: a closure writes through `r`, re-pointed at `(**b).f` of a boxed `&mut` parameter, while `s` borrows `(**b).f.x`: where the store or the write lands is the walk of R-Store clause 9 (decision 16260)
+
+**R-loan-callee-keeps-behind-mut** ❌ R-Loan: as R-loan-callee-keeps-beside-lent-type, the callee keeping the borrow behind `h.f: &mut &Int`: a loan the callee took is gone through only the loans held where it was taken (decision 16261)
+
+**R-loan-callee-keeps-beside-lent-type** ❌ R-Loan: `t0` may have been given `&mut h.n`, so `**t = 5` lands in `u` and in `h`, and ends the loan of `u` that `h` keeps: a borrow points wherever its type and what it holds let it (R-Store clause 9; decision 16260)
+
+**R-loan-callee-keeps-either-target** ❌ R-Loan: `t` may point at `i3` or at `k`; `st` keeps `&(**q).x` of it in `p`, and the write through what `id` hands back ends that loan: where the store or the write lands is the walk of R-Store clause 9 (decision 16260)
+
+**R-loan-callee-keeps-same-type** ❌ R-Loan: `go` keeps `&a.x` in `q.r`, both of one struct type, so each may point into the other; the write through `t` ends the loan `p` holds: where the store or the write lands is the walk of R-Store clause 9 (decision 16260)
+
+**R-loan-callee-keeps-same-type-mut-mut** ❌ R-Loan: as R-loan-callee-keeps-same-type, `t` handed as `&mut &mut T`: where the store or the write lands is the walk of R-Store clause 9 (decision 16260)
+
 **R-loan-clause-callback-delta** ❌ R-HandOut, R-Bound: a clause holds a borrow of its Δ_inst `p`'s state across a call of its callback op argument, which enters `p`
 
 **A-loan-clause-callback-delta-ended** ✅ R-loan-clause-callback-delta's neighbour: the borrow ends before the call, or `p` is a `shared` instance
+
+**R-loan-closure-capture-given-reborrow** ❌ R-Loan: a closure reads `&*b` and writes through `r`, which may be given `&mut **b` before the call: `&*b` lends `*b`, never a shape (R-Store clause 9; decision 16260)
 
 **R-loan-generic-hands-owner** ❌ R-HandOut, R-Loan: a generic function hands its `T` to code it does not see (a `canon E<T>` clause, a capability parameter's clause, a callback); called at `T = Arena` over the exclusive `Tr` while `r` borrows `p`'s state
 
@@ -5425,6 +5439,24 @@ The callback's body runs on the payload, and a borrow of it depends on the backi
 **R-loan-lock-callback-body-backing** ❌ R-HandOut, R-Loan: a `with_lock` callback borrows `p`'s state, then allocates through the pool its parameter lends, whose backing `t` enters `p` while `r` is live
 
 **R-loan-lock-param-payload-backing** ❌ R-HandOut, R-Loan: `grow`'s `with_lock` callback allocates through the pool in a mutex its parameter borrows, whose backing `grow` does not see: its summary says it enters the backing of `m`, so `main` enters `t` at `grow(&m)` while `r` borrows `p`'s state
+
+**R-loan-mutex-keeps-through-three-muts** ❌ R-Loan: a callee stores `&***a.f` in a mutex `p` holds; the write through `***t.f` ends that loan: where the store or the write lands is the walk of R-Store clause 9 (decision 16260)
+
+**R-loan-op-keeps-array-element** ❌ R-Loan: an op keeps a borrow of an element of `*t: Array[1] S1` in an `Array[1] &Int`: arrays are one type only where their elements may be, so `t` gains no borrow of `p` that would excuse the write (decision 16261)
+
+**A-loan-replace-result-repoints** ✅ value 1: what `replace` hands back is held neither in the place it left nor by the `&mut` it was taken through, so `q = o` on one path leaves `q` where `o` or `q` pointed (R-Escape clause 1; decision 16262)
+
+**R-loan-store-field-of-element** ❌ R-Loan: `&u` stored in a field of the struct an element `&mut` points to is held by the elements' storage, so `u = 5` ends a loan `p` holds: where the store or the write lands is the walk of R-Store clause 9 (decision 16260)
+
+**R-loan-store-payload-of-element** ❌ R-Loan: as R-loan-store-field-of-element, through a payload binder of the enum the element points to: where the store or the write lands is the walk of R-Store clause 9 (decision 16260)
+
+**R-loan-store-payload-of-element-named** ❌ R-Loan: as R-loan-store-payload-of-element, read back through the enum's own name: where the store or the write lands is the walk of R-Store clause 9 (decision 16260)
+
+**R-loan-store-through-given** ❌ R-Loan: the callee does `*x = &mut (*q).g`, so `**t = &u` stores in `h.g`, and `u = 5` ends the loan `h` holds (R-Store clause 9; decision 16260)
+
+**R-loan-store-through-may-given** ❌ R-Loan: the store `**t = &u` lands in `i` too, though `t0` may have been given what `h` holds, so `u = 5` ends a loan `i` holds (R-Store clause 9; decision 16260)
+
+**R-loan-weak-repoint-keeps-old** ❌ R-Loan: `*r = &mut **n` in one arm: `*r` may still point at `head`, so `(**r).v = 20` ends the loan `first` holds (R-Store clause 9; decision 16260)
 
 **A-pool-payload-owner-loan-ended** ✅ R-pool-payload-owner-release's neighbour: the borrow `r` of `p`'s state ends before `destroy q` enters `Tr`'s clause
 
@@ -5435,6 +5467,14 @@ The callback's body runs on the payload, and a borrow of it depends on the backi
 **A-spawn-callee-task-backing-at-with-exit** ✅ R-Held: as A-spawn-task-backing-at-with-exit with the task handed over in `go`, whose bound has the `with` inside `m`: the record `main` inherits runs the pool's backing at the executor's `with` (value 1)
 
 **A-spawn-task-backing-at-with-exit** ✅ R-Held: as R-spawn-mutex-pool-excl-backing with `Trace` `shared`: the task allocates through the pool, whose backing runs for the code at the executor's `with`, where `finally` drives the task (value 1)
+
+**R-store-callee-keeps-param-reborrow** ❌ R-Loan: `touch` keeps `&**a` in `p.f`; the write `**t = 5` through the caller's `&mut &mut Int` ends the loan `p` holds: where the store or the write lands is the walk of R-Store clause 9 (decision 16260)
+
+**R-store-callee-two-hops-of-state** ❌ R-Store: a clause hands a callee `&mut **self.q`, two dereferences past the state, which stores a borrow of the perform site there: where the store or the write lands is the walk of R-Store clause 9 (decision 16260)
+
+**R-store-replace-two-hops-of-state** ❌ R-Store: as R-store-callee-two-hops-of-state, the store made by `replace`: a built-in's operand lands where an assignment does (decision 16260)
+
+**R-store-resume-value-two-hops** ❌ R-Store: a clause stores what `resume` gives it, a borrow the `with` body took, two dereferences past the state: where the store or the write lands is the walk of R-Store clause 9 (decision 16260)
 
 #### K.156 A borrow of an owned `self` field points to the field's own node (decision 1590)
 
@@ -5742,7 +5782,7 @@ Recorded precision gaps closed without a clause: a call's write-back stores noth
 
 **R-store-byte-view-mem** ❌ R-Escape: R-Store clause 4, a callee stores a `&u8` into an allocator's block, and the block is freed before the byte is read
 
-**R-store-closure-answer-handed** ❌ R-Store, W-ClosureBorrow: a closure handed on stores into what a field borrows a borrow read out of a `resume` value
+**R-store-closure-answer-handed** ❌ W-ClosureBorrow: a closure handed on stores into what a field borrows a borrow read out of a `resume` value
 
 **R-store-closure-answer-handed-callee** ❌ W-ClosureBorrow: as R-store-closure-answer-handed, the store made by a callee of the closure
 
@@ -6725,7 +6765,7 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **A-loan-store-over-ended** ✅ R-Loan clause 28: `t.m = &mut z` over a borrow of `z` its own take ended, in a loop and written twice, and over one a write ended: a store that replaces a borrow at exactly its place does not use it. Nor does a loop's own store through an `&mut` that points to one holder
 
-**R-loan-store-through-landing** ❌ R-Loan clause 28: a loop's store through an `&mut` replaces its last pass's borrow only where it lands in one holder. Here `q` holds what it was given of `u`, a struct it could point to as well, and `pr` points to one of two
+**R-loan-store-through-landing** ❌ R-Loan clause 28: a loop's store through an `&mut` replaces its last pass's borrow only where it lands in one holder. Here `pr` points to one of two. `q` points at `t` alone, so the loop is accepted and only the write to what `u.m` lent is refused
 
 **A-loop-reinit-borrow** ✅ R-Escape
 
@@ -10083,7 +10123,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-handle-mut-frozen-rc-reborrowed-mut-handle-written** ❌ W-Type: R-frozen-rc-reborrowed-mut-in-rc's former neighbour, another field of the holder's payload written under `w = &b`, which nothing observes: rejected all the same
 
-**R-handle-mut-frozen-rc-reborrowed-mut-written-before** ❌ W-Type: R-frozen-rc-reborrowed-mut-holder's former neighbour, `n` written through the stored reborrow before the shared borrow of its holder, which nothing observes: rejected all the same
+**R-handle-mut-frozen-rc-reborrowed-mut-written-before** ❌ W-Type, R-Loan: R-frozen-rc-reborrowed-mut-holder's former neighbour, `n` written through the stored reborrow before the shared borrow of its holder, which nothing observes: rejected all the same
 
 **R-handle-mut-frozen-shared-state-field-borrow-other-clause** ❌ W-Type, R-SharedState, R-HandOut: a `shared` handler's op lends `&self.m`, a borrow of its state holding the `&mut x`; another clause writes `*self.m`, then `**p` reads through the lent borrow, which nothing observes: rejected all the same
 
@@ -10149,7 +10189,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-handle-mut-loan-received-handle-copy-handed-reader** ❌ W-Type: R-loan-received-handle-copy-handed-arg's former neighbour, the callee only reads through the `&mut` it is given, which nothing observes: rejected all the same
 
-**R-handle-mut-loan-received-handle-copy-mut-depth3-unread** ❌ W-Type, R-Store: `w3(&mut m)`, `m = &mut q`, `q` a copy of a received handle's payload `&mut`, nothing read through `x` after; `main` reads the target (decision 7681), which nothing observes: rejected all the same
+**R-handle-mut-loan-received-handle-copy-mut-depth3-unread** ❌ W-Type: `w3(&mut m)`, `m = &mut q`, `q` a copy of a received handle's payload `&mut`, nothing read through `x` after; `main` reads the target (decision 7681), which nothing observes: rejected all the same
 
 **R-handle-mut-loan-received-handle-copy-mut-handed-reader** ❌ W-Type: R-loan-received-handle-copy-mut-handed with `rmm`, which only reads through `**m`; `f` reads through `x` after (hole 7378), which nothing observes: rejected all the same
 
@@ -11093,6 +11133,8 @@ Each `R-loan-shared-ends-mut-*` case is one route of the round's LoanAudit holes
 
 **A-loan-closure-ctx-sibling-fields** ✅ R-Loan: a holder of a shared and an `&mut` borrow of two sibling fields (`Ctx { width: &o.y, out: &mut o.x }`) handed through a second `&mut` (`emit2(&mut cc)`, `cc = &mut c`) inside a closure: the write lands on `o.x`, never on `o.y`, so the shared borrow stays (R-Loan clause 15; decision 14893)
 
+**A-loan-closure-write-behind-captured** ✅ as R-loan-param-stored-behind-write, the write in a handed-on closure through a captured `&mut &mut`: the captures may borrow each other, so `r`'s storage reaches the loan of `r`, which `c` holds itself (R-Loan clause 15)
+
 **R-loan-excl-take-holder-of-reborrow** ❌ R-Loan: `&mut www` taken while `p = &(***www).x`, a shared loan taken through `www`'s `&mut`s, is live: an exclusive take ends every live loan of an overlapping place but those its path goes through and those the storage holds itself, so putting both in one struct uses an ended loan (R-Loan clause 14; decision 15302)
 
 **R-loan-handle-field-borrow-rc-in-rc** ❌ W-Type: R-loan-shared-ends-mut-rc-in-rc through `w = &(*b).c`, a shared borrow of the inner `Rc` an outer `Rc`'s payload holds, read through after `*(*(*b).c).r = 5` (hole, decision 7210; was A-loan-shared-past-handle-rc-in-rc, decision 7200, accepted until the MonitorHandles stream's monitor saw it)
@@ -11198,6 +11240,10 @@ Each `R-loan-shared-ends-mut-*` case is one route of the round's LoanAudit holes
 **R-loan-operand-behind-stored-write** ❌ R-Loan: a callee stores in `p` a shared borrow taken through the `&mut` that `&mut t` lends, and a write through `t.m` follows (R-Loan clause 14, R-Store clause 4)
 
 **A-loan-operand-behind-type-apart** ✅ a holder that can borrow nothing behind the operand's `&mut`s keeps no loan of them, and is read after the write
+
+**R-loan-param-stored-behind-mut** ❌ R-Loan: as R-loan-param-stored-behind-write, the borrow stored one of what an `&mut` in `*t` points to and the write made through that `&mut`
+
+**R-loan-param-stored-behind-write** ❌ R-Loan: a callee stores in `*p` a shared borrow of `*t`, both `&mut` parameters, and a write to `*t` follows (R-Loan clause 15)
 
 **A-loan-reborrow-read-before-byte-set-block** ✅ value 0: R-loan-use-ends-reborrow-byte-set-block's neighbour, the reborrow `w = &*m` read before `m` is used again (decision 7200)
 
@@ -12591,7 +12637,7 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 
 **R-lock-ends-box-payload** ❌ R-Escape: a borrow into a `Box` payload is kept past the lock under which the box is replaced (decision 16240)
 
-**R-lock-ends-callee** ❌ R-Escape: a function's `with_lock` callback stores a borrow of a parameter's payload through its `&mut` parameter (decision 16240)
+**R-lock-ends-callee** ❌ R-Store: a function's `with_lock` callback stores a borrow of a parameter's payload through its `&mut` parameter (decision 16240)
 
 **R-lock-ends-capture-field** ❌ R-Escape: a `with_lock` callback stores a borrow of the payload in a captured struct's field, read after another lock wrote the payload (decision 16240)
 

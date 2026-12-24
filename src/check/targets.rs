@@ -6,6 +6,22 @@
 use super::*;
 use loanstate::{LoanPlace, Repoint, Spot, Way, join_spot};
 
+/// What the origins `frontier` reads are (`Checker::frontier`).
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Taken {
+    /// A borrow's just taken or copied.
+    Fresh,
+    /// What storage holds, or a value read whole out of it.
+    Stored,
+    /// What storage holds, an `&` among it that code writes through (a `Mutex`): where only
+    /// shared loans lend, too.
+    Cell,
+}
+
+/// Storage nodes a store may land in, each with the type of the place stored into there, `None`
+/// where no type says it.
+pub(super) type Landed = BTreeSet<(usize, Option<Ty>)>;
+
 impl<'p> Checker<'p> {
     /// A dereference of a borrow held where no place names it alone (a borrow behind a
     /// borrow): what `lp`'s storage borrows, whole.
@@ -22,10 +38,9 @@ impl<'p> Checker<'p> {
                 Some(lp)
             }
             _ => {
-                let held: BTreeSet<usize> = (ctx.may_lie_in(&lp).iter())
-                    .flat_map(|&x| flow.reach(flow.origins(x)))
-                    .collect();
-                Some(self.target_of(ctx, flow, (&held, false, None), lp.through))
+                let from = ctx.may_lie_in(&lp);
+                let held = ctx.held_directly(flow, &from);
+                Some(self.target_of(ctx, flow, (&held, t, &from), lp.through))
             }
         }
     }
@@ -151,9 +166,19 @@ impl<'p> Checker<'p> {
         &self,
         ctx: &Ctx,
         flow: &Flow,
-        (origins, mutable, point): (&BTreeSet<usize>, bool, Option<&Ty>),
+        (origins, ty, from): (&BTreeSet<usize>, &Ty, &BTreeSet<usize>),
         mut through: BTreeSet<usize>,
     ) -> LoanPlace {
+        // Where a borrow may point directly is asked of an `&mut` of its pointee, whichever it is.
+        let (mutable, points) = match ty {
+            Ty::Borrow(m, pointee, _) => (
+                *m == Mutability::Mut,
+                Some(Ty::Borrow(Mutability::Mut, pointee.clone(), None)),
+            ),
+            _ => (false, None),
+        };
+        let points = points.as_ref();
+        let point = points.filter(|_| mutable);
         // A holder loan (K5) lends the handle's holder, never where the value points.
         let unheld: BTreeSet<usize>;
         let origins = match origins.iter().any(|&x| ctx.holder(x)) {
@@ -165,7 +190,7 @@ impl<'p> Checker<'p> {
             }
             false => origins,
         };
-        let own = ctx.own_loans(flow, origins);
+        let own = ctx.loans_held_in(flow, origins, from);
         // A write lands past what the place was read out of, where a capture may have been given
         // that: `may_lie_in` read what it holds.
         through.retain(|l| !ctx.may_hold_only(l));
@@ -177,9 +202,12 @@ impl<'p> Checker<'p> {
         // is said, where the value holds it itself or was taken through it, never where storage
         // it points to holds it.
         let given = |x: &usize| ctx.may_hold_only(x);
-        let (held, taken): (BTreeSet<usize>, BTreeSet<usize>) =
-            (flow.reach(origins).into_iter().filter(excl)).partition(given);
-        through.extend(taken);
+        let held: BTreeSet<usize> = (flow.reach(origins).into_iter())
+            .filter(|x| excl(x) && given(x))
+            .collect();
+        // What it reaches past what it holds is another holder's: `*t` holding what `*p` is,
+        // which holds `&mut *t` (decision 15833).
+        through.extend(ctx.gone_past(&own).into_iter().filter(excl));
         let fits = |s: &Spot| {
             (s.base.iter()).any(|&b| match (point, ctx.stood_ty(b)) {
                 (Some(t), Some(ty)) => {
@@ -192,7 +220,7 @@ impl<'p> Checker<'p> {
         if !held.is_empty() {
             let mut direct: BTreeSet<usize> = origins.intersection(&held).copied().collect();
             if point.is_none() {
-                direct = &direct - &ctx.held_below(flow, origins);
+                direct = &direct - &ctx.held_below(flow, origins, from);
             }
             may = ctx.given_whole(&direct);
             // One a callee handed on, or a borrow of a part, points below the place lent, unless
@@ -222,29 +250,39 @@ impl<'p> Checker<'p> {
         }
         may.retain(|_, s| fits(s));
         through.extend(may.keys().map(|&(g, _)| g));
-        // Of an `&mut`, only its exclusive own loans: no `&mut` points into storage only shared
-        // loans lend (W-Type clause 15; decision 7351).
-        let own: Vec<usize> = match mutable {
-            true => own.into_iter().filter(excl).collect(),
-            false => own,
-        };
-        let lies_in = |l: &usize| {
+        // Of an `&mut`, only exclusive loans: no `&mut` points into storage only shared loans
+        // lend (W-Type clause 15; decision 7351). One held below is the value's own as well where
+        // its type may point there: a callee may have stored either in either (`t` handed beside
+        // `&mut h`), so the write lands in both, and goes through both.
+        let lies_in = |l: &usize, t: Option<&Ty>| {
             let loan = &ctx.nodes.loans[l];
             let mut places = loan.base.difference(&loan.behind).peekable();
             places.peek().is_none()
-                || places.any(|&x| match (point, ctx.storage_ty(x)) {
-                    (Some(t), Some(s)) => self.idx.may_write_into(t, s),
+                || places.any(|&x| match (t, ctx.stood_ty(x)) {
+                    (Some(t), Some(s)) => (self.ty_at_path(s, &loan.path))
+                        .is_none_or(|s| self.idx.may_write_into(t, &s)),
                     _ => true,
                 })
         };
-        let read_from = own.iter().any(|l| !lies_in(l));
-        let own: Vec<usize> = own.into_iter().filter(lies_in).collect();
-        let storage = match read_from {
-            true => (self.frontier(ctx, flow, point, origins).into_iter())
-                .filter(|&y| !ctx.loan_marker(y))
-                .collect(),
-            false => self.direct_storage(ctx, flow, origins),
+        let held = match from.is_empty() {
+            true => Taken::Fresh,
+            false => Taken::Stored,
         };
+        let below = |l: &usize| {
+            (ctx.nodes.loans.get(l))
+                .is_some_and(|loan| !loan.holder && loan.repoint.is_none() && !loan.base.is_empty())
+                && held == Taken::Stored
+                && !own.contains(l)
+                && points.is_some()
+                && lies_in(l, points)
+        };
+        let mut own: Vec<usize> = (origins.iter().copied())
+            .filter(|l| own.contains(l) && lies_in(l, point) || below(l))
+            .filter(|l| !mutable || excl(l))
+            .collect();
+        let gone = ctx.gone_past(&own);
+        own.retain(|l| !gone.contains(l));
+        through.extend(own.iter().copied());
         // Storage no loan lends: an `&mut` parameter's referent, a clause's frame, and a
         // handler's state, which an op result borrows without a loan of its own (decision 3893).
         let loanless = |x: &usize| {
@@ -253,11 +291,16 @@ impl<'p> Checker<'p> {
                 LocalKind::Referent | LocalKind::Frame | LocalKind::State
             )
         };
+        let mut storage = self.frontier(ctx, flow, (points, held), origins);
+        storage.retain(|&y| !ctx.loan_marker(y) && !ctx.shape_node(y));
+        if !own.is_empty() {
+            storage.retain(loanless);
+            storage.extend(own.iter().flat_map(|l| &ctx.nodes.loans[l].base));
+        }
         if let Some(l) = ctx.direct_loan(&own)
-            && (storage.iter()).all(|x| !loanless(x) || ctx.nodes.loans[&l].base.contains(x))
+            && storage.is_subset(&ctx.nodes.loans[&l].base)
         {
             let loan = &ctx.nodes.loans[&l];
-            through.extend(loan.via.iter().copied().filter(excl));
             return LoanPlace {
                 base: loan.base.clone(),
                 behind: loan.behind.clone(),
@@ -270,7 +313,6 @@ impl<'p> Checker<'p> {
         let is_loan = |x: usize| ctx.loan_marker(x);
         // What a capture may have been given is a place of its own (`ended_by`), where no loan
         // of the value lends that storage too.
-        let mut storage = storage;
         let named: BTreeSet<usize> = (may.values())
             .flat_map(|s| s.base.iter().copied())
             .filter(|x| !own.iter().any(|l| ctx.nodes.loans[l].base.contains(x)))
@@ -314,24 +356,15 @@ impl<'p> Checker<'p> {
     /// is none: what depends on it uses it (an owner its backing, `Ctx::enters`), and no write
     /// lands on it (decision 1580). Nothing else is inferred from what reaches what: a re-point
     /// target or a `fn` value's capture holds no loan.
+    /// A borrow just taken or copied (`fresh`) points where its own loan says, and what else it
+    /// depends on lies below that. What storage holds (`stored`) grew by weak stores, so no order
+    /// says which of two it points at.
     pub(super) fn frontier(
         &self,
         ctx: &Ctx,
         flow: &Flow,
-        ty: Option<&Ty>,
+        (ty, held): (Option<&Ty>, Taken),
         origins: &BTreeSet<usize>,
-    ) -> BTreeSet<usize> {
-        self.frontier_by(ctx, flow, ty, origins, Ctx::storage_ty)
-    }
-
-    /// `frontier` with a node's type read by `node_ty`.
-    fn frontier_by(
-        &self,
-        ctx: &Ctx,
-        flow: &Flow,
-        ty: Option<&Ty>,
-        origins: &BTreeSet<usize>,
-        node_ty: fn(&Ctx, usize) -> Option<&Ty>,
     ) -> BTreeSet<usize> {
         let behind: BTreeSet<usize> = (origins.iter().copied())
             .flat_map(|y| flow.reach(flow.origins(y)))
@@ -353,6 +386,26 @@ impl<'p> Checker<'p> {
             .filter(|&l| frozen(l))
             .flat_map(|l| ctx.nodes.loans[&l].base.iter().copied())
             .collect();
+        let points = |x: usize| match (ty, ctx.stood_ty(x)) {
+            (Some(t), Some(s)) => self.idx.may_write_into(t, s),
+            (Some(t), None) => self.has_mut_borrow(t),
+            (None, _) => true,
+        };
+        // A borrow of the type points there at a part this code sees: beside an own loan's place
+        // then, whatever that holds (a callee may have stored either in either).
+        let mut at = Vec::new();
+        if let (Some(t), Taken::Stored | Taken::Cell) = (ty, held) {
+            self.borrow_positions(t, &mut at);
+            at.retain(|b| matches!(b, Ty::Borrow(..)));
+        }
+        let borrowed = |x: usize| {
+            (ctx.stood_ty(x)).is_some_and(|s| {
+                at.iter().any(|b| {
+                    matches!(b, Ty::Borrow(_, t, _) if self.idx.points_in_sight(t, s))
+                        && self.idx.may_write_into(b, s)
+                })
+            })
+        };
         let own: BTreeSet<usize> = (origins.iter().copied())
             .filter(|l| !behind.contains(l))
             .filter_map(|l| {
@@ -360,19 +413,6 @@ impl<'p> Checker<'p> {
             })
             .flat_map(|loan| loan.base.difference(&loan.behind).copied())
             .collect();
-        // An element range a call lent is storage of the elements' type (`lend_elements`).
-        let typed = |x: usize| {
-            node_ty(ctx, x).or_else(|| {
-                (ctx.is_element(x))
-                    .then(|| ctx.locals[x].ty())
-                    .filter(|t| **t != Ty::Unit)
-            })
-        };
-        let points = |x: usize| match (ty, typed(x)) {
-            (Some(t), Some(s)) => self.idx.may_write_into(t, s),
-            (Some(t), None) => self.has_mut_borrow(t),
-            (None, _) => true,
-        };
         let under: BTreeSet<usize> = (own.iter().copied())
             .filter(|&b| points(b))
             .flat_map(|b| flow.reach(flow.origins(b)))
@@ -382,10 +422,12 @@ impl<'p> Checker<'p> {
         // parameter's place, whose storage the same perform may have made reach it.
         let lent_state =
             |x: usize| ctx.locals[x].kind == LocalKind::State && self.state_holds(ctx, x);
+        let beside =
+            |x: usize| own.contains(&x) || !under.contains(&x) || lent_state(x) || borrowed(x);
         (origins.iter().copied())
-            .filter(|&x| !lent.contains(&x) && !(behind.contains(&x) && ctx.loan_marker(x)))
-            .filter(|&x| (own.contains(&x) || !under.contains(&x) || lent_state(x)) && points(x))
-            .filter(|&x| ctx.locals[x].kind != LocalKind::Instance)
+            .filter(|x| held == Taken::Cell || !lent.contains(x))
+            .filter(|&x| !(behind.contains(&x) && ctx.loan_marker(x)))
+            .filter(|&x| ctx.locals[x].kind != LocalKind::Instance && points(x) && beside(x))
             .collect()
     }
 
@@ -397,9 +439,11 @@ impl<'p> Checker<'p> {
         flow: &Flow,
         origins: &BTreeSet<usize>,
     ) -> BTreeSet<usize> {
-        (self.frontier(ctx, flow, None, origins).into_iter())
-            .filter(|&y| !ctx.loan_marker(y))
-            .collect()
+        (self
+            .frontier(ctx, flow, (None, Taken::Fresh), origins)
+            .into_iter())
+        .filter(|&y| !ctx.loan_marker(y))
+        .collect()
     }
 
     /// What the borrow held at place `b` (whose own place is `held`) lends: its loan's place
@@ -416,35 +460,20 @@ impl<'p> Checker<'p> {
         b: &Expr,
         held: LoanPlace,
     ) -> LoanPlace {
-        let behind = |x: usize| {
-            let inner = (ctx.nodes.elements.get(&x)).map(|r| ctx.contents(flow, &r.of));
-            match inner {
-                Some(c) if !c.is_empty() => c,
-                _ => flow.reach(flow.origins(x)),
-            }
-        };
         // A field of `self` no local holds points into `*self` (below), never wherever `self`'s
         // storage reaches: one not declared `mut` is never re-pointed.
-        let origins = match ctx.var_local(b) {
-            Some(id) => flow.origins(id).clone(),
-            None if walk::self_field(b).is_some() => BTreeSet::new(),
-            None => (ctx.may_lie_in(&held).iter())
-                .flat_map(|&x| behind(x))
-                .collect(),
+        let from = ctx.may_lie_in(&held);
+        let origins = match walk::self_field(b).is_some() {
+            true => BTreeSet::new(),
+            false => ctx.held_directly(flow, &from),
         };
-        let mutable = (self.pure_place(ctx, b))
-            .is_some_and(|p| matches!(*p.ty, Ty::Borrow(Mutability::Mut, ..)));
         let frozen = walk::self_field(b).is_some_and(|f| ctx.frozen_field(f));
         let LoanPlace { base, through, .. } = held;
         // An `&mut` read out of the place (`u = *e`) is judged by its type (`target_of`); a shared
         // borrow keeps every own loan, as a handle's storage past it lends none (W-Type clause 15).
-        let point = (self.pure_place(ctx, b)).and_then(|p| match &*p.ty {
-            Ty::Borrow(Mutability::Mut, pointee, _) => {
-                Some(Ty::Borrow(Mutability::Mut, pointee.clone(), None))
-            }
-            _ => None,
-        });
-        let mut lp = self.target_of(ctx, flow, (&origins, mutable, point.as_ref()), through);
+        let place = self.pure_place(ctx, b);
+        let ty = place.as_ref().map_or(&Ty::Error, |p| &*p.ty);
+        let mut lp = self.target_of(ctx, flow, (&origins, ty, &from), through);
         ctx.state_target(&base, frozen, &mut lp);
         lp
     }
@@ -498,7 +527,7 @@ impl<'p> Checker<'p> {
             }
             // A stand-in is written through by its own type, not that of the borrow to it: a
             // `*m` of shared borrows holds no writer (A-loan-shared-behind-param).
-            for x in self.frontier_by(ctx, flow, ctx.stood_ty(o), &held, Ctx::stood_ty) {
+            for x in self.frontier(ctx, flow, (ctx.stood_ty(o), Taken::Stored), &held) {
                 if seen.insert(x) && mutable(x) {
                     work.push(x);
                 }
@@ -507,54 +536,117 @@ impl<'p> Checker<'p> {
         seen
     }
 
-    /// `holders` and the storage a store into them may land in past them. Where every holder's
-    /// type is plain through shared borrows (`plain_through_shared`), no borrow it holds
-    /// reaches storage written through an `&`, and a store lands where a write through it
-    /// would: each holder's frontier (R-Store clause 9) of what it holds (`held_in`), judged by
-    /// the holder's storage type, followed on from there, never past a shared borrow, whose
-    /// referent is frozen (W-Type clause 15). Anywhere else, or with a holder no type says,
-    /// everything the holders reach (a weak update; decision 12629). A mutex's holder node is
-    /// written only under its lock, which judges that store (R-Store clause 2): no store through
-    /// a place or a call's `&mut` lands there.
-    pub(super) fn store_reach(
+    /// Where a store of type `at` at the end of a walk, `lp`, lands: the storage it ends in, or
+    /// may. An element range it ends in is part of what it lends from, which so gains the store.
+    /// A capability's state it ends in stands for what the capability's ops lend, so for what an
+    /// instance's fields borrow (R-Store clause 15), at steps no one names.
+    pub(super) fn landing(&self, ctx: &Ctx, flow: &Flow, lp: &LoanPlace, at: &Ty) -> Landed {
+        let mut nodes = ctx.may_lie_in(lp);
+        let sources: BTreeSet<usize> = (nodes.iter())
+            .flat_map(|&x| ctx.element_ancestors(x))
+            .flat_map(|e| ctx.nodes.elements[&e].of.iter().copied())
+            .filter(|&x| !ctx.loan_marker(x))
+            .collect();
+        nodes.extend(sources);
+        let through = Ty::Borrow(Mutability::Mut, Box::new(at.clone()), None);
+        let lent: BTreeSet<usize> = (nodes.iter())
+            .filter(|&&x| ctx.locals[x].kind == LocalKind::State)
+            .flat_map(|&x| self.lent_by_state(ctx, flow, x))
+            .filter(|&x| (ctx.stood_ty(x)).is_none_or(|t| self.idx.may_write_into(&through, t)))
+            .collect();
+        nodes.extend(lent);
+        (nodes.into_iter()).map(|x| (x, Some(at.clone()))).collect()
+    }
+
+    /// What capability state `s` holds: a known instance's what its fields borrow (`op_deps`).
+    fn held_by_state(&self, ctx: &Ctx, flow: &Flow, s: usize) -> BTreeSet<usize> {
+        let lends = self.state_holds(ctx, s);
+        (flow.origins(s).iter())
+            .flat_map(|&x| match ctx.locals[x].kind {
+                LocalKind::Instance if lends => flow.origins(x).clone(),
+                _ => BTreeSet::from([x]),
+            })
+            .collect()
+    }
+
+    /// The storage an op of the capability of state `s` may lend besides it: what the state
+    /// holds points to, and on through the `&mut`s there.
+    fn lent_by_state(&self, ctx: &Ctx, flow: &Flow, s: usize) -> BTreeSet<usize> {
+        let held = self.held_by_state(ctx, flow, s);
+        let first = self.frontier(ctx, flow, (None, Taken::Stored), &held);
+        let mut out = self.mut_reach(ctx, flow, first, Grain::Nodes);
+        out.retain(|&x| !ctx.loan_marker(x));
+        out
+    }
+
+    /// Where a value of type `t` holding `held` is written through, one dereference: at each of
+    /// its `&mut`s, or an `&` to storage written through it, the storage that borrow may point
+    /// to directly, with the type it points at.
+    pub(super) fn written_past(
         &self,
         ctx: &Ctx,
         flow: &Flow,
-        holders: &BTreeSet<usize>,
-    ) -> BTreeSet<usize> {
-        // A capability's state stands for what its ops lend, which its clauses reach past only
-        // through what that state holds (`frontier`), never through its instance.
-        let plain = |h: &usize| {
-            ctx.locals[*h].kind == LocalKind::State
-                || (ctx.storage_ty(*h)).is_some_and(|t| self.idx.plain_through_shared(t))
-        };
-        let mut seen = holders.clone();
-        if holders.iter().all(plain) {
-            let mut work: Vec<usize> = seen.iter().copied().collect();
-            while let Some(o) = work.pop() {
-                let held = ctx.held_in(flow, o);
-                // A known instance's state lends what its fields borrow (`op_deps`).
-                let held = match ctx.locals[o].kind {
-                    LocalKind::State if self.state_holds(ctx, o) => std::borrow::Cow::Owned(
-                        (held.iter().copied())
-                            .flat_map(|x| match ctx.locals[x].kind {
-                                LocalKind::Instance => flow.origins(x).clone(),
-                                _ => BTreeSet::from([x]),
-                            })
-                            .collect(),
-                    ),
-                    _ => held,
-                };
-                for x in self.frontier(ctx, flow, ctx.storage_ty(o), &held) {
-                    if seen.insert(x) {
-                        work.push(x);
-                    }
+        t: &Ty,
+        held: &BTreeSet<usize>,
+    ) -> Landed {
+        let mut out = Landed::new();
+        // An opaque part (a type parameter's value) may be any borrow to code that knows it: an
+        // op's clause, a callback.
+        if self.carries_borrow(t) && self.idx.opaque_in(t) {
+            let all = flow.reach(held).into_iter();
+            out.extend(all.filter(|&x| !ctx.loan_marker(x)).map(|x| (x, None)));
+        }
+        let mut positions = Vec::new();
+        self.borrow_positions(t, &mut positions);
+        for b in &positions {
+            let Ty::Borrow(m, pointee, _) = b else {
+                continue;
+            };
+            let taken = match m {
+                Mutability::Mut => Taken::Stored,
+                Mutability::Shared if self.idx.plain_through_shared(pointee) => continue,
+                Mutability::Shared => Taken::Cell,
+            };
+            let through = Ty::Borrow(Mutability::Mut, pointee.clone(), None);
+            out.extend(
+                (self
+                    .frontier(ctx, flow, (Some(&through), taken), held)
+                    .into_iter())
+                .filter(|&x| !ctx.loan_marker(x))
+                .map(|x| (x, Some((**pointee).clone()))),
+            );
+        }
+        out
+    }
+
+    /// `landed` and where a callee handed it may store past it, one dereference at a time by
+    /// the types of the places there (`written_past`): the holder positions below (R-Store
+    /// clause 14). Never past a shared borrow, whose referent is frozen (W-Type clause 15), but
+    /// one to storage written through it. Past storage no type says, all it reaches.
+    pub(super) fn store_reach(&self, ctx: &Ctx, flow: &Flow, landed: &Landed) -> Landed {
+        let mut seen = landed.clone();
+        let mut work: Vec<(usize, Option<Ty>)> = landed.iter().cloned().collect();
+        while let Some((x, at)) = work.pop() {
+            let held = match ctx.locals[x].kind {
+                LocalKind::State => self.held_by_state(ctx, flow, x),
+                LocalKind::SelfState => ctx.held_in(flow, x).into_owned(),
+                _ => ctx.held_directly(flow, &BTreeSet::from([x])),
+            };
+            let past = match at.as_ref().or(ctx.stood_ty(x)) {
+                Some(t) => self.written_past(ctx, flow, t, &held),
+                None if ctx.locals[x].kind == LocalKind::State => {
+                    (self.lent_by_state(ctx, flow, x).into_iter())
+                        .map(|y| (y, None))
+                        .collect()
+                }
+                None => (flow.reach(&held).into_iter()).map(|y| (y, None)).collect(),
+            };
+            for y in past {
+                if seen.insert(y.clone()) {
+                    work.push(y);
                 }
             }
-        } else {
-            seen = flow.reach(holders);
         }
-        seen.retain(|x| ctx.locals[*x].kind != LocalKind::Holder);
         seen
     }
 
@@ -604,12 +696,16 @@ impl<'p> Checker<'p> {
                         self.has_mut_borrow(&lent)
                     })
                 };
-                let mut to = self.frontier(ctx, flow, None, origins);
+                let mut to = self.frontier(ctx, flow, (None, Taken::Stored), origins);
                 to.retain(|&x| !frozen.contains(&x) || cell(x));
                 to
             }
             None if self.has_mut_borrow(ty) => {
-                self.frontier_by(ctx, flow, Some(ty), origins, Ctx::stood_ty)
+                let held = match ty {
+                    Ty::Borrow(..) => Taken::Fresh,
+                    _ => Taken::Stored,
+                };
+                self.frontier(ctx, flow, (Some(ty), held), origins)
             }
             // A value that reaches no `&mut` but through frozen storage writes nothing: the
             // `&mut`s a shared borrow's referent holds are not written through it.
@@ -681,18 +777,61 @@ impl Ctx {
         }
         out
     }
-    /// `contents`, of what a value holding `origins` holds behind others of them. A captured
-    /// holder depends on itself (`Checker::check_closure`): what it holds is its own, not held
-    /// behind it.
-    pub(super) fn held_below(&self, flow: &Flow, origins: &BTreeSet<usize>) -> BTreeSet<usize> {
-        let itself = |y: &usize| self.locals[*y].captured && flow.origins(*y).contains(y);
-        match origins.iter().any(itself) {
-            true => {
-                let others = (origins.iter().copied()).filter(|y| !itself(y)).collect();
-                self.contents(flow, &others)
+    /// What the storage nodes `from` a walk has reached hold directly: an element range what
+    /// the storage it lends from does, never that storage.
+    fn held_directly(&self, flow: &Flow, from: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let mut out = BTreeSet::new();
+        let mut work: Vec<usize> = from.iter().copied().collect();
+        let mut seen = BTreeSet::new();
+        while let Some(x) = work.pop() {
+            match self.nodes.elements.get(&x) {
+                Some(r) => work.extend((r.of.iter().copied()).filter(|&o| seen.insert(o))),
+                None => out.extend(flow.origins(x)),
             }
-            false => self.contents(flow, origins),
         }
+        out
+    }
+    /// `contents`, of what a value holding `origins`, read out of storage `from`, holds behind
+    /// others of them. What `from` holds is the value's own, though it depends on itself
+    /// (R-Escape clause 4) or another capture may have been given a borrow of it, and so is what
+    /// a captured holder does (`Checker::check_closure`).
+    fn held_below(
+        &self,
+        flow: &Flow,
+        origins: &BTreeSet<usize>,
+        from: &BTreeSet<usize>,
+    ) -> BTreeSet<usize> {
+        let itself = |y: &usize| {
+            from.contains(y) || self.locals[*y].captured && flow.origins(*y).contains(y)
+        };
+        if !origins.iter().any(itself) {
+            return self.contents(flow, origins);
+        }
+        let past = |y: usize| !(origins.contains(&y) && itself(&y));
+        let mut out = BTreeSet::new();
+        let mut work: Vec<usize> = (origins.iter().copied())
+            .filter(|&y| past(y) && !self.loan_marker(y))
+            .collect();
+        while let Some(y) = work.pop() {
+            let held = flow.origins(y).iter().copied().filter(|&x| past(x));
+            work.extend(held.filter(|&x| out.insert(x)));
+        }
+        out
+    }
+    /// The loans those of `own` were taken through, at every depth.
+    fn gone_past(&self, own: &[usize]) -> BTreeSet<usize> {
+        let mut out = BTreeSet::new();
+        let mut work = own.to_vec();
+        while let Some(l) = work.pop() {
+            let via = self
+                .nodes
+                .loans
+                .get(&l)
+                .into_iter()
+                .flat_map(|loan| &loan.via);
+            work.extend(via.copied().filter(|&v| out.insert(v)));
+        }
+        out
     }
     /// Whether node `x` stands for a loan a pointer may hold, or not (`Loan::repoint`).
     pub(super) fn may_hold_only(&self, x: &usize) -> bool {
@@ -768,16 +907,21 @@ impl Ctx {
     /// A holder loan (K5) is none: it lends the place holding the handle the value points past;
     /// nor is one the pointer may hold, or not (`Loan::repoint`).
     pub(super) fn own_loans(&self, flow: &Flow, origins: &BTreeSet<usize>) -> Vec<usize> {
-        let below = self.held_below(flow, origins);
+        self.loans_held_in(flow, origins, &BTreeSet::new())
+    }
+
+    /// `own_loans` of a value read out of storage `from`.
+    fn loans_held_in(
+        &self,
+        flow: &Flow,
+        origins: &BTreeSet<usize>,
+        from: &BTreeSet<usize>,
+    ) -> Vec<usize> {
+        let below = self.held_below(flow, origins, from);
         (origins.iter().copied())
-            .filter(|&x| {
-                self.loan_marker(x)
-                    && !below.contains(&x)
-                    && self
-                        .nodes
-                        .loans
-                        .get(&x)
-                        .is_some_and(|l| !l.holder && l.repoint.is_none())
+            .filter(|x| {
+                !below.contains(x)
+                    && (self.nodes.loans.get(x)).is_some_and(|l| !l.holder && l.repoint.is_none())
             })
             .collect()
     }

@@ -10,8 +10,9 @@ use std::cmp::{DeriveEq, Eq};
 use check::bits::{Bits};
 use check::cx::{Code, Cx, LocalId, Self_};
 use check::decl::{Param, count};
+use check::edge;
 use check::held;
-use check::kind::{parts};
+use check::kind::{Owns, parts};
 use check::loan;
 use check::origin;
 use check::origin::{NONE, NodeId, ValId};
@@ -75,9 +76,12 @@ pub struct Round {
     line: u32,
     // How many names are in scope around it, and how many operands wait.
     pub outside: usize,
+    // How many of `begun` came before it.
+    begun: usize,
     pending: usize,
-    // How many instances are.
+    // How many instances are, and `with`s.
     insts: usize,
+    withs: usize,
     left: Option<Flow>,
     // What is known where a turn ends, on every path back to the head.
     back: Option<Truths>,
@@ -208,9 +212,11 @@ pub fn left_by(cx: &mut Cx, p: &Flow, l: LocalId) -> Option<Rule> with Alloc, Pa
     if p.is_vague(l) || cx.local_of(l).depth < cx.here.depth { return None };
     if let Some(i) = p.unset_at(l) {
         let u = &p.unset[i];
-        // What an `&out` parameter points to is not the code's to end.
+        // What an `&out` parameter points to is not the code's to end, nor its caller's, which
+        // takes it as unset: an owner there would be released unasked.
         let t = storage(cx, l, u.out);
-        return if fields_owe(cx, t, &u.set) { Some(Rule::Init) } else { None }
+        let left = fields_owe(cx, t, &u.set) || u.out && fields_release(cx, t, &u.set);
+        return if left { Some(Rule::Init) } else { None }
     };
     if !p.holds(l) { return None };
     let r = owed(cx, l)?;
@@ -261,9 +267,15 @@ pub fn is_unset(cx: &Cx, l: LocalId) -> Bool {
 // Field `i` of the `n` of `l`, which is not whole, is set.
 pub fn sets(cx: &mut Cx, l: LocalId, i: usize, n: usize) with Alloc, Panic {
     let Some(at) = cx.here.flow.unset_at(l) else { return };
+    begins(cx, l);
     let set = &mut cx.here.flow.unset[at].set;
     set.adds(count(i));
     if set.all(count(n)) { holds(cx, l) }
+}
+
+// The code sets some of `l`, which is not whole, by what takes it as unset.
+fn begins(cx: &mut Cx, l: LocalId) with Alloc {
+    cx.here.begun.push((l, cx.at))
 }
 
 // Whether field `i` of `l`, which is not whole, is set.
@@ -295,6 +307,11 @@ pub fn reaches(cx: &mut Cx, l: LocalId) with Alloc, Panic {
     captures(cx, l);
     if let Some(ls) = &mut cx.here.named { if !ls.contains(&l) { ls.push(l) } };
     if cx.here.flow.is_vague(l) || cx.here.flow.holds(l) || is_unset(cx, l) { return };
+    // What was moved stays so in the code after the path's end (clause 2).
+    if cx.here.dead {
+        cx.here.late.push((Rule::Move, cx.at));
+        return
+    };
     origin::misses(cx, l);
     fault(cx, Rule::Move, cx.at)
 }
@@ -362,12 +379,27 @@ fn empties(cx: &mut Cx, l: LocalId) -> Bool with Alloc, Panic {
 pub fn replaces(cx: &mut Cx, l: LocalId) with Alloc, Panic {
     let held = cx.here.flow.holds(l) && !cx.here.flow.is_vague(l);
     if held { dropped_over(cx, cx.local_of(l).ty) };
+    // A closure refills nothing: it holds what it captures as it was.
+    if cx.local_of(l).depth < cx.here.depth { reaches(cx, l) };
     if !is_out(cx, l) { holds(cx, l) }
 }
 
 // A call sets the whole of `l`: what it holds before, or a field of it, is dropped (R-Init clause 5).
 pub fn set_by_call(cx: &mut Cx, l: LocalId) with Alloc, Panic {
-    if is_partly_owed(cx, l) { fault(cx, Rule::ExplicitDrop, cx.at) };
+    reaches(cx, l);
+    if is_unset(cx, l) {
+        if cx.local_of(l).depth < cx.here.depth {
+            // The closure may run any number of times.
+            fault(cx, Rule::Init, cx.at);
+            return
+        };
+        begins(cx, l)
+    };
+    // The callee takes it as unset, so it would release an owner there and not judge it.
+    let kept = cx.here.flow.holds(l) && cx.owns(cx.local_of(l).ty).any(Owns::RELEASED);
+    if kept && !cx.here.flow.is_vague(l) || is_partly_owed(cx, l) {
+        fault(cx, Rule::ExplicitDrop, cx.at)
+    };
     replaces(cx, l)
 }
 
@@ -375,6 +407,11 @@ pub fn set_by_call(cx: &mut Cx, l: LocalId) with Alloc, Panic {
 // by then is not known.
 pub fn resumes(cx: &mut Cx, p: Option<Flow>) with Alloc, Panic {
     swap(cx, p);
+    unknown(cx)
+}
+
+// Nothing is known of any local on the path from here.
+pub fn unknown(cx: &mut Cx) with Alloc, Panic {
     let ls = cx.locals_in(0, cx.scope());
     for &(_, l) in &cx.here.fields { ls.push(l) };
     for &l in &ls { forgets(cx, l) }
@@ -467,10 +504,11 @@ pub fn returns(cx: &mut Cx) with Alloc, Panic {
     if cx.here.dead { return };
     abandons(cx, 0);
     if cx.here.depth == 0 { left(cx) };
-    // What is around a closure outlives it.
-    let insts = if cx.here.depth == 0 { 0 } else { origin::installed(cx) };
-    origin::leaves(cx, 0, insts, origin::top(cx, origin::START));
-    leaves(cx, 0, cx.at)
+    origin::returns(cx);
+    let at = cx.here.flow.clone();
+    leaves(cx, 0, cx.at);
+    // The code after it is judged where the path ended.
+    cx.here.flow = at
 }
 
 // Keeps what the path leaves of `self`, and whether it sets what it was given to set.
@@ -504,6 +542,15 @@ fn fields_owe(cx: &mut Cx, t: TyId, set: &Bits) -> Bool with Alloc, Panic {
     false
 }
 
+// Whether one of them, dropped, releases an owner.
+fn fields_release(cx: &mut Cx, t: TyId, set: &Bits) -> Bool with Alloc, Panic {
+    let Ty::Named(d, home, args) = cx.ty(t) else { return false };
+    let ts: Buf<TyId> = Buf::new();
+    parts(&cx.prog, &mut cx.types, d, home, args, &mut ts);
+    for &f in &ts, i in 0u32.. { if set.has(i) && cx.owns(f).any(Owns::RELEASED) { return true } };
+    false
+}
+
 // A copy of the path the code is on, none once it ended.
 pub fn fork(cx: &mut Cx) -> Option<Flow> with Alloc, Panic {
     if cx.here.dead {
@@ -525,9 +572,11 @@ pub fn swap(cx: &mut Cx, p: Option<Flow>) -> Option<Flow> with Alloc, Panic {
         None => origin::apart(cx),
     };
     let dead = replace(&mut cx.here.dead, p.is_none());
+    let known = p.is_some();
     let next = if let Some(f) = p { f } else { Flow::new() };
     let was = replace(&mut cx.here.flow, next);
     was.node = node;
+    if !known { unknown(cx) };
     if dead { None } else { Some(was) }
 }
 
@@ -556,17 +605,23 @@ pub fn joins(cx: &mut Cx, p: Option<Flow>) with Alloc, Panic {
 
 fn joins_unset(cx: &mut Cx, q: &Flow) with Alloc, Panic {
     let next: Buf<Unset> = Buf::new();
-    for u in &cx.here.flow.unset {
-        let set = match q.unset_at(u.local) {
+    // Storage that one of them ended is ended: only a store of its whole sets it again.
+    for i in 0..cx.here.flow.unset.len() {
+        let l = cx.here.flow.unset[i].local;
+        let bare = cx.here.flow.unset[i].set.is_empty();
+        let gone = bare && q.is_gone(l) && !stored_owes(cx, l);
+        let u = &cx.here.flow.unset[i];
+        let set = match q.unset_at(l) {
             Some(j) => u.set.both(&q.unset[j].set),
-            None => Bits::new(),
+            None => if gone { continue } else { Bits::new() },
         };
         next.push(Unset { local: u.local, set, out: u.out })
     };
     for u in &q.unset {
-        if cx.here.flow.unset_at(u.local).is_none() {
-            next.push(Unset { local: u.local, set: Bits::new(), out: u.out })
-        }
+        if cx.here.flow.unset_at(u.local).is_some() { continue };
+        let gone = u.set.is_empty() && cx.here.flow.is_gone(u.local);
+        if gone && !stored_owes(cx, u.local) { continue };
+        next.push(Unset { local: u.local, set: Bits::new(), out: u.out })
     };
     let was = replace(&mut cx.here.flow.unset, next);
     for i in 0..cx.here.flow.unset.len() {
@@ -580,6 +635,12 @@ fn joins_unset(cx: &mut Cx, q: &Flow) with Alloc, Panic {
         let t = storage(cx, l, out);
         if partly || owes(cx, t) { fault(cx, Rule::Init, cx.at) }
     }
+}
+
+// Whether what storage `l` holds must be ended: paths that differ on it then break R-Init clause 3.
+fn stored_owes(cx: &mut Cx, l: LocalId) -> Bool with Alloc, Panic {
+    let t = storage(cx, l, is_out(cx, l));
+    owes(cx, t)
 }
 
 fn set_in(us: &Buf<Unset>, l: LocalId) -> Option<&{us} Bits> {
@@ -614,8 +675,16 @@ pub fn enters(cx: &mut Cx) with Alloc, Panic {
     let outside = cx.scope();
     let pending = cx.here.body.pending.len();
     let insts = origin::installed(cx);
-    let r = Round { head, line: cx.at, outside, pending, insts, left: None, back: None };
+    let (line, begun, withs) = (cx.at, cx.here.begun.len(), edge::withs(cx));
+    let r = Round { head, line, outside, begun, pending, insts, withs, left: None, back: None };
     cx.here.body.rounds.push(r)
+}
+
+// The path goes to the `i`th loop: out of a `with` it brings no fact (R-OverflowFact clause 6).
+fn crosses(cx: &mut Cx, i: usize) with Alloc, Panic {
+    if cx.here.body.rounds[i].withs < edge::withs(cx) {
+        cx.here.flow.truths.facts.forget_where(|_| true)
+    }
 }
 
 // The path leaves the `i`th loop, counted from the outermost, by `break`.
@@ -625,13 +694,16 @@ pub fn breaks(cx: &mut Cx, i: usize, v: ValId) with Alloc, Panic {
     abandons(cx, pending);
     let insts = cx.here.body.rounds[i].insts;
     origin::leaves(cx, outside, insts, v);
+    let at = cx.here.flow.clone();
     leaves(cx, outside, cx.at);
+    crosses(cx, i);
     let next = fork(cx);
     let left = replace(&mut cx.here.body.rounds[i].left, None);
     let on = swap(cx, left);
     joins(cx, next);
     let left = swap(cx, on);
     cx.here.body.rounds[i].left = left;
+    cx.here.flow = at;
     cx.here.dead = true
 }
 
@@ -644,15 +716,33 @@ pub fn repeats(cx: &mut Cx, i: usize, line: u32) with Alloc, Panic {
     abandons(cx, pending);
     let insts = cx.here.body.rounds[i].insts;
     origin::leaves(cx, outside, insts, NONE);
+    let on = cx.here.flow.clone();
     leaves(cx, outside, line);
+    crosses(cx, i);
     let known = cx.here.flow.truths.clone();
     if let Some(t) = &cx.here.body.rounds[i].back { known.meet(t) };
     cx.here.body.rounds[i].back = Some(known);
     let at = cx.here.body.rounds[i].line;
-    let Some(head) = replace(&mut cx.here.body.rounds[i].head, None) else { return };
-    origin::links(cx, origin::at(cx), head.node);
-    again(cx, &mut head, outside, at);
-    cx.here.body.rounds[i].head = Some(head)
+    if let Some(head) = replace(&mut cx.here.body.rounds[i].head, None) {
+        origin::links(cx, origin::at(cx), head.node);
+        let begun = cx.here.body.rounds[i].begun;
+        sets_ended(cx, &mut head, begun);
+        again(cx, &mut head, outside, at);
+        cx.here.body.rounds[i].head = Some(head)
+    };
+    cx.here.flow = on
+}
+
+// Storage the turn began and ended is ended where the next begins it: reported there, unless a store
+// of its whole did (W-Move). `begun`: how many of those came before the loop.
+fn sets_ended(cx: &mut Cx, head: &mut Flow, begun: usize) with Alloc, Panic {
+    for l in &head.parts() {
+        let ended = head.at(*l).is_bare() && cx.here.flow.is_gone(*l);
+        if !ended || stored_owes(cx, *l) { continue };
+        head.ends(*l);
+        let at = cx.here.begun[begun..].iter().find(|b| b.0 == *l).copied();
+        if let Some((_, line)) = at { fault(cx, Rule::Move, line) }
+    }
 }
 
 // The path goes back to where it was `head`, with `outside` names in scope: another turn finds each

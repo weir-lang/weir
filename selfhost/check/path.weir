@@ -37,6 +37,8 @@ struct Walk: forget copy {
     root: LocalId,
     ty: TyId,
     past: Bool,
+    // The last handle passed, where no borrow was since.
+    handle: Option<TyId>,
 }
 
 // The place `e` names: none for a path of `self`, one out of a temporary or by a reflected field.
@@ -54,12 +56,18 @@ pub fn behind(cx: &mut Cx, p: Place) -> Place with Alloc, Panic {
     Place { steps: put(&mut cx.here.trace.steps, &steps), ..p }
 }
 
+// The handle whose payload `e` lies in, past no borrow that the payload holds.
+pub fn handle(cx: &mut Cx, e: &Expr) -> Option<TyId> with Alloc, Panic {
+    let steps: Buf<Step> = Buf::new();
+    (walk(cx, e, &mut steps) ?? return None).handle
+}
+
 fn walk(cx: &mut Cx, e: &Expr, steps: &mut Buf<Step>) -> Option<Walk> with Alloc, Panic {
     match bare(e) {
         Expr::Var(x) => {
             let x = cx.names.of(x.as_bytes());
             let Some(Bound::Local(l)) = cx.lookup(x) else { return None };
-            Some(Walk { root: l, ty: cx.local_of(l).ty, past: false })
+            Some(Walk { root: l, ty: cx.local_of(l).ty, past: false, handle: None })
         },
         Expr::Deref(b, _) => {
             let w = walk(cx, b, steps) ?? return None;
@@ -69,7 +77,7 @@ fn walk(cx: &mut Cx, e: &Expr, steps: &mut Buf<Step>) -> Option<Walk> with Alloc
             let f = cx.names.of(f.as_bytes());
             if let Some(ty) = of_state(cx, b, f) {
                 steps.push(Step::Field(f));
-                return Some(Walk { root: SELF, ty, past: false })
+                return Some(Walk { root: SELF, ty, past: false, handle: None })
             };
             let w = walk(cx, b, steps) ?? return None;
             loop {
@@ -105,10 +113,12 @@ fn through(cx: &Cx, w: Walk, steps: &mut Buf<Step>) -> Option<Walk> with Alloc, 
     match cx.ty(w.ty) {
         Ty::Borrow(m, ty) => {
             if !w.past { steps.push(if m is Mutability::Mut { Step::Star } else { Step::Frozen }) };
-            Some(Walk { ty, ..w })
+            Some(Walk { ty, handle: None, ..w })
         },
         Ty::Boxed(_, ty) => Some(Walk { ty, ..w }),
-        Ty::Ref(_, ty) | Ty::Gen(_, ty) | Ty::Rc(_, _, ty) => Some(Walk { ty, past: true, ..w }),
+        Ty::Ref(_, ty) | Ty::Gen(_, ty) | Ty::Rc(_, _, ty) => {
+            Some(Walk { ty, past: true, handle: Some(w.ty), ..w })
+        },
         _ => None,
     }
 }

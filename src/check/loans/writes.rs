@@ -4,16 +4,6 @@
 
 use super::*;
 
-/// Where a write through an `&mut` operand lands (`operand_target`).
-enum Written {
-    /// A place loans lend, with the loans it is taken through.
-    Place(LoanPlace),
-    /// Storage no loan lends: region storage past a handle, which every copy of the handle
-    /// reaches (R-Loan clauses 4 and 17), or what a raw pointer points to. A write there ends
-    /// no loan.
-    Region,
-}
-
 impl Checker<'_> {
     /// A write of `place` (`cause` names it) ends every loan of an overlapping place but the
     /// exclusive ones it is made through (`gone_through`).
@@ -200,7 +190,7 @@ impl Checker<'_> {
             let Ty::Borrow(Mutability::Mut, pointee, _) = t else {
                 continue;
             };
-            let Written::Place(target) = self.operand_target(ctx, flow, a, &per_arg[i]) else {
+            let Some(target) = self.operand_target(ctx, flow, a, (t, &per_arg[i])) else {
                 continue;
             };
             // A loan another operand holds is the handing check's, not ended here. At the
@@ -283,7 +273,7 @@ impl Checker<'_> {
                     // One slot of the operand's whole storage is an element range of it.
                     Some(Step::Slot(k, _))
                         if lp.path.is_empty()
-                            && let Some(e) = self.slot_range(ctx, flow, args, *k, &per_arg[i]) =>
+                            && let Some(e) = self.slot_range(ctx, flow, args, *k, &lp.base) =>
                     {
                         let lp = LoanPlace {
                             base: BTreeSet::from([e]),
@@ -347,7 +337,7 @@ impl Checker<'_> {
     }
 
     /// The element range of the one slot a call writes, at the index its argument `k` holds
-    /// (R-Footprint clauses 6, 8), of the storage operand origins `of` reach: `None` when facts
+    /// (R-Footprint clauses 6, 8), of the storage `of` its operand points to: `None` when facts
     /// name no value of it, or a later argument may change it.
     fn slot_range(
         &self,
@@ -373,16 +363,18 @@ impl Checker<'_> {
     /// whatever its source holds by now, `f(m, { m = &mut c; 0 })` writes what `m` pointed
     /// to, decision 8080); without one, `&mut p`'s place `p`, the referent of an `&mut` held
     /// at place `a`, and for any other operand (a block, an `if`, a field of a temporary, a
-    /// call's result) where its value's origins point, as for a value handed on (`target_of`).
+    /// call's result) where its value's origins point, as for a value handed on (`lent_place`).
     /// The place answers stay for an operand whose loan does not say where the write lands
-    /// (handler state no loan lends). Never nothing: storage no loan lends is `Written::Region`.
+    /// (handler state no loan lends). `None` where it is storage no loan lends: region storage
+    /// past a handle, which every copy of the handle reaches (R-Loan clauses 4 and 17), or what
+    /// a raw pointer points to. A write there ends no loan.
     fn operand_target(
-        &mut self,
-        ctx: &mut Ctx,
+        &self,
+        ctx: &Ctx,
         flow: &Flow,
         a: &Expr,
-        origins: &BTreeSet<usize>,
-    ) -> Written {
+        (ty, origins): (&Ty, &BTreeSet<usize>),
+    ) -> Option<LoanPlace> {
         let a = super::reserved_operand(a);
         if (matches!(a.kind, ExprKind::Borrow(Mutability::Mut, _)) || a.is_place())
             && let Some(&l) = ctx.nodes.loan_sites.get(&LoanAt::Borrow(a.id))
@@ -393,7 +385,7 @@ impl Checker<'_> {
         {
             let mut through = loan.via.clone();
             through.insert(l);
-            return Written::Place(LoanPlace {
+            return Some(LoanPlace {
                 base: loan.base.clone(),
                 behind: loan.behind.clone(),
                 path: loan.path.clone(),
@@ -402,44 +394,28 @@ impl Checker<'_> {
                 may: loan.may.clone(),
             });
         }
-        let lp = match &a.kind {
-            ExprKind::Borrow(Mutability::Mut, place) => {
-                self.loan_place(ctx, flow, place).map(|mut lp| {
-                    lp.through
-                        .extend(ctx.nodes.loan_sites.get(&LoanAt::Borrow(a.id)).copied());
-                    lp
-                })
-            }
-            // A copy of the `&mut` there is a reborrow through it, the operand's own loan
-            // (`copy_reborrow`), which the write goes through.
-            _ if a.is_place() => (self.loan_place(ctx, flow, a)).map(|held| {
-                let mut lp = self.borrow_target(ctx, flow, a, held);
-                (lp.through).extend(ctx.nodes.loan_sites.get(&LoanAt::Borrow(a.id)).copied());
-                lp
-            }),
-            _ => Some(self.target_of(ctx, flow, (origins, true, None), BTreeSet::new())),
-        };
-        match lp {
-            Some(lp) if !lp.base.is_empty() => Written::Place(lp),
-            _ => Written::Region,
-        }
+        // It goes through the operand's own loan too: a copy of the `&mut` held at a place is a
+        // reborrow through it (`copy_reborrow`).
+        let mut lp = self.lent_place(ctx, flow, a, (ty, origins))?;
+        (lp.through).extend(ctx.nodes.loan_sites.get(&LoanAt::Borrow(a.id)).copied());
+        Some(lp)
     }
 
-    /// A built-in writes through its `&mut` operand `a`, argument `arg` (from 1), whose value
-    /// holds `origins` (`simd_store`, `store_le`, a device op's buffer): as `*a = …` does,
+    /// A built-in writes through its `&mut` operand `a`, argument `arg` (from 1), of type and
+    /// origins `value` (`simd_store`, `store_le`, a device op's buffer): as `*a = …` does,
     /// every loan of the place it points to ends but those it is taken through.
     pub(in crate::check) fn write_through_operand(
         &mut self,
         ctx: &mut Ctx,
         flow: &mut Flow,
-        (a, origins, arg): (&Expr, &BTreeSet<usize>, usize),
+        (a, value, arg): (&Expr, (&Ty, &BTreeSet<usize>), usize),
         name: impl std::fmt::Display,
         span: Span,
     ) {
         if ctx.nodes.loans.is_empty() {
             return;
         }
-        if let Written::Place(lp) = self.operand_target(ctx, flow, a, origins) {
+        if let Some(lp) = self.operand_target(ctx, flow, a, value) {
             let keep = ctx.gone_through(&lp.through);
             let cause = format!("`{name}`, which writes through argument {arg}");
             self.end_loans(ctx, flow, &lp, &keep, (cause, span));

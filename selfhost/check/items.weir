@@ -5,11 +5,11 @@ use ast;
 use ast::{Destr, Mutability, Program};
 use check::binders::{binders};
 use check::cx::{Cx, unjudged};
-use check::decl::{CapParam, Data, FnId, HandlerId, Held, Param, Prog, Sort, TParam, count};
+use check::decl::{CapParam, Data, Extern, FnId, HandlerId, Held, Param, Prog, Sort, TParam, count};
 use check::formed::{Declared, cap_formed, is_layout, settle};
 use check::growth::{finite};
 use check::kind::{at_forget};
-use check::known::{is_ground};
+use check::known::{is_atom, is_ground};
 use check::limits::{admits_of, charges, declares, limits};
 use check::raw::{PAGE};
 use check::reach::{named_by, reach};
@@ -59,6 +59,11 @@ pub fn items(cx: &mut Cx, given: &Program, prog: &Program) with Alloc, Panic, Re
                 params(cx, f.params, &mut seen);
                 cx.at = d.ret_line;
                 settle(cx, f.ret);
+                if let Some(Extern { row: Some(ns), .. }) = f.foreign {
+                    for &n in rows(&cx.prog.names, ns) {
+                        if !is_atom(cx, n) { wrong(Rule::Name, d.line) }
+                    }
+                };
                 next.fns += 1
             },
             ast::Item::Handler(d) => {
@@ -399,8 +404,15 @@ fn function(cx: &mut Cx, id: FnId, d: &ast::FnDecl) with Alloc, Panic, Report {
 
 fn handler(cx: &mut Cx, id: HandlerId, d: &ast::HandlerDecl) with Alloc, Panic, Report {
     let h = cx.prog.handler(id);
+    // `region c` names an allocator's capability, whose region it serves (R-Home clause 3).
     if let Some(r) = h.serves {
-        if !rows(&cx.prog.caps, h.caps).iter().any(|c| c.name == r) { wrong(Rule::Name, d.line) }
+        let allocates = false;
+        for c in rows(&cx.prog.caps, h.caps) {
+            let Some(t) = c.ty else { continue };
+            let e = cx.prog.effect(t.effect).name;
+            allocates |= c.name == r && (e == name::ALLOC || e == name::FREE)
+        };
+        if !allocates { wrong(Rule::Name, d.line) }
     };
     tparams(cx, h.tparams, Of::Code(h.caps));
     let seen: Buf<Name> = Buf::new();

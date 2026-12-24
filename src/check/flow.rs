@@ -248,7 +248,7 @@ impl LocalInfo {
     }
     /// The type of the storage node it stands for, where one type says it: a local's or a
     /// field's (a parameter's referent is typed by the borrow pointing at it, not its own).
-    fn storage_ty(&self) -> Option<&Ty> {
+    pub(super) fn storage_ty(&self) -> Option<&Ty> {
         match (self.kind, &self.ty) {
             (LocalKind::Var(_) | LocalKind::SelfField { .. } | LocalKind::Holder, s) => Some(s),
             _ => None,
@@ -1567,6 +1567,9 @@ pub(super) struct Ctx {
     /// In a clause, `finally`, drop glue, or a closure inside one: the `*self` referent, which
     /// a value read out of `self` depends on.
     pub(super) self_deps: Option<usize>,
+    /// The stand-ins below `*self` (`Checker::receive_self`): what the borrows its fields hold
+    /// point to, at every depth, storage that outlives this code as `*self` does.
+    pub(super) self_stands: std::ops::Range<usize>,
     /// In a clause, `finally`, or a closure inside one, by field position: the stand-in for
     /// the backings an owner the field may hold brought (`None` for a field that holds none),
     /// which a value read or borrowed out of the field depends on besides `*self`. Handler code
@@ -2106,6 +2109,7 @@ impl Ctx {
             self_fields: _,
             self_state: _,
             self_deps: _,
+            self_stands: _,
             self_backs: _,
             inst_states: _,
             inst_nodes: _,
@@ -2284,6 +2288,18 @@ impl Ctx {
             }
             _ => Cow::Borrowed(flow.origins(x)),
         }
+    }
+
+    /// Whether a store through a place or a call's `&mut` may land in node `x`: storage, but no
+    /// mutex's holder node, which is written only under its lock, and that judges the store
+    /// (R-Store clause 2). A shape, an instance and a perform site's frame hold nothing.
+    pub(super) fn stored_into(&self, x: usize) -> bool {
+        !self.loan_marker(x)
+            && !self.shape_node(x)
+            && !matches!(
+                self.locals[x].kind,
+                LocalKind::Holder | LocalKind::Instance | LocalKind::Frame
+            )
     }
 
     /// Whether node `o` is a loan or a loan's dead generation: no storage, which no check of
@@ -2501,19 +2517,17 @@ impl Ctx {
         }
     }
 
-    /// The type of the storage node `x` stands for (`LocalInfo::storage_ty`).
-    pub(super) fn storage_ty(&self, x: usize) -> Option<&Ty> {
-        self.locals[x].storage_ty()
-    }
     /// The type of the storage node `x` stands for, as what a borrow may point into or be stored
-    /// in: `storage_ty`'s, or a stand-in's, the pointee of the borrow position it is typed by
+    /// in: `LocalInfo::storage_ty`'s, or a stand-in's, the pointee of the borrow position it is typed by
     /// (`receive`). `None` where one type does not say: a by-value parameter's referent stands
     /// for what several positions point to, and a `resume` value's for all it reaches
-    /// (`LocalInfo::whole`).
+    /// (`LocalInfo::whole`). An element range a call lent is storage of the elements' type
+    /// (`lend_elements`); one a call writes a slot of has none.
     pub(super) fn stood_ty(&self, x: usize) -> Option<&Ty> {
         let l = &self.locals[x];
         match (l.kind, l.ty()) {
             (LocalKind::Referent, Ty::Borrow(_, t, _)) if !l.whole => Some(t),
+            (LocalKind::Element, t) if *t != Ty::Unit => Some(t),
             _ => l.storage_ty(),
         }
     }
@@ -2622,6 +2636,7 @@ impl Ctx {
             self_fields: _,
             self_state: _,
             self_deps: _,
+            self_stands: _,
             self_backs: _,
             inst_states: _,
             inst_nodes: _,

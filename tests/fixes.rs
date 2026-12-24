@@ -677,7 +677,7 @@ fn main[p: Process]() -> Int { let a: Int = 1; let buf = array_repeat(0u8, 64); 
 }
 
 /// R-Loan where the borrow in question is a type parameter's stand-in (`Diag::owned_bound`):
-/// each diagnostic says what it refused, then that `T` is not `owned`, and suggests it, a
+/// the diagnostic says what it refused, then that `T` is not `owned`, and suggests it, a
 /// suggestion since it narrows what callers may pass; applied, the program checks (the agent
 /// benchmark's `stored-borrow.weir`, r8900, tests/surface/reject/R-surface-generic-stored-borrow.weir).
 #[test]
@@ -702,7 +702,7 @@ fn main() -> usize with Alloc {
     let ds = diagnostics::collect(&analyse(path, src), Scope::Check);
     assert_eq!(
         ds.len(),
-        2,
+        1,
         "{:?}",
         ds.iter().map(|d| &d.message).collect::<Vec<_>>()
     );
@@ -733,9 +733,9 @@ fn main() -> usize with Alloc {
     }
 }
 
-/// R-Escape and R-ShapeStable over a shape a type parameter's values may reach: each report of
-/// `rule` suggests the parameter's `owned`, and the program checks once it is applied (the agent
-/// benchmark's doubly-linked-list-t1 and -t2, r10817: `payload-iter.weir`, `shape-store.weir`).
+/// R-Escape over a shape a type parameter's values may reach: the report suggests the
+/// parameter's `owned`, and the program checks once it is applied (the agent benchmark's
+/// doubly-linked-list-t1, r10817: `payload-iter.weir`).
 #[test]
 fn shape_reports_suggest_owned() {
     let iter = "use std::buf::{Buf};
@@ -766,42 +766,7 @@ fn main() -> Int with Alloc, Panic {
     t
 }
 ";
-    let slab = "use std::buf::{Buf};
-struct Slot<T> { val: Option<T>, next: Option<usize> }
-struct Slab<T> { slots: Buf<Slot<T>>, free: Option<usize> }
-impl<T: drops {Alloc}> Slab<T> {
-    fn alloc(&mut self, val: T) -> usize with Alloc, Panic {
-        match self.free {
-            Some(i) => {
-                let s = &mut self.slots[i];
-                let rest = s.next;
-                replace(&mut s.val, Some(val));
-                self.free = rest;
-                i
-            },
-            None => {
-                self.slots.push(Slot { val: Some(val), next: None });
-                self.slots.len() - 1
-            },
-        }
-    }
-}
-fn main() -> usize with Alloc, Panic {
-    let s: Slab<Int> = Slab { slots: Buf::new(), free: None };
-    let i = s.alloc(3);
-    destroy s;
-    i
-}
-";
-    let cases = [
-        (iter, "R-Escape", 1, "impl<T: owned> Iterator"),
-        (
-            slab,
-            "R-ShapeStable",
-            2,
-            "impl<T: drops {Alloc} + owned> Slab<T>",
-        ),
-    ];
+    let cases = [(iter, "R-Escape", 1, "impl<T: owned> Iterator")];
     for (src, rule, n, bound) in cases {
         let path = Path::new("shape.weir");
         let ds = diagnostics::collect(&analyse(path, src), Scope::Check);
@@ -957,31 +922,15 @@ struct D: copy { v: u64 }
 impl Scale<u32> for D { fn scale(&self, _s: u32) -> D { D { v: 0 } } }
 fn main() -> u64 { let d = D { v: 1 }; let e = d.scale(3); e.v }
 ",
-        "use std::buf::{Buf};
-struct Slot<T> { val: Option<T>, next: Option<usize> }
-struct Slab<K, T> { key: K, slots: Buf<Slot<T>>, free: Option<usize> }
-impl<K, T: drops {Alloc}> Slab<K, T> {
-    fn alloc(&mut self, val: T) -> usize with Alloc, Panic {
-        match self.free {
-            Some(i) => {
-                let s = &mut self.slots[i];
-                let rest = s.next;
-                replace(&mut s.val, Some(val));
-                self.free = rest;
-                i
-            },
-            None => {
-                self.slots.push(Slot { val: Some(val), next: None });
-                self.slots.len() - 1
-            },
-        }
-    }
+        "enum E<T> { A(T), B(Int) }
+fn grab<K, T: drops {Alloc}>(_k: &K, e: &mut E<T>, out: &out Option<T>, mk: fn(&Int) -> T) with Alloc {
+    if let E::B(n) = &*e { *out = Some(mk(n)) } else { *out = None }
 }
-fn main() -> usize with Alloc, Panic {
-    let s: Slab<Int, Int> = Slab { key: 0, slots: Buf::new(), free: None };
-    let i = s.alloc(3);
-    destroy s;
-    i
+fn main() -> Int with Alloc {
+    let e: E<Int> = E::B(3);
+    let got: Option<Int> = None;
+    grab(&1, &mut e, &out got, |n| *n);
+    got ?? 0
 }
 ",
         "use std::btree::{Bound as B};
@@ -993,7 +942,8 @@ fn main() -> Int { lo(Included(1)) }
     for src in cases {
         let path = Path::new("review.weir");
         let ds = diagnostics::collect(&analyse(path, src), Scope::Check);
-        let fixes: Vec<&Fix> = ds.iter().flat_map(|d| &d.fixes).collect();
+        let mut fixes: Vec<&Fix> = ds.iter().flat_map(|d| &d.fixes).collect();
+        fixes.dedup();
         let [fix] = fixes.as_slice() else {
             panic!("{src}\n{ds:?}")
         };

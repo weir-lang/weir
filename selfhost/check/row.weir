@@ -69,11 +69,13 @@ pub struct Aborts {
     // To the `with`s of these capabilities, in the unit.
     pub to: Buf<CapId>,
     pub out: Out,
+    // The ops of the unit's parameters that take one out unless a bound rules it out.
+    pub by: Buf<(u32, Name)>,
 }
 
 impl Aborts {
     fn new() -> Aborts with Alloc {
-        Aborts { to: Buf::new(), out: Out::No }
+        Aborts { to: Buf::new(), out: Out::No, by: Buf::new() }
     }
 
     // Whether one is taken whatever the unit is given.
@@ -83,6 +85,10 @@ impl Aborts {
 
     fn enters(&mut self, c: CapId) with Alloc {
         if !self.to.contains(&c) { self.to.push(c) }
+    }
+
+    fn asks(&mut self, of: u32, op: Name) with Alloc {
+        if !self.by.contains(&(of, op)) { self.by.push((of, op)) }
     }
 
     fn leaves(&mut self, o: Out) {
@@ -142,6 +148,8 @@ pub enum Did: forget copy {
     Leaves(HandlerId, Span<By>),
     // `abort`, in a closure of the clause.
     Aborts,
+    // `unsafe`, whose author vouches for the code around it.
+    Vouches,
 }
 
 // What a unit does that no capability of its own says: a fact about the thread, or an op of `.0`
@@ -158,6 +166,8 @@ pub struct Act: forget copy {
     // Whether it is in a `shield`, and how many capabilities are around the outermost.
     pub shielded: Bool,
     around: usize,
+    // Whether it is in a guard, which an abort runs.
+    pub cleans: Bool,
     pub within: CodeId,
     pub line: u32,
 }
@@ -171,6 +181,11 @@ pub struct UnitRow: forget copy {
 pub struct Served: forget copy {
     by: By,
     of: Option<EffectId>,
+}
+
+// The capabilities `caps` that an act supplies.
+pub fn supplies_of(cx: &Cx, caps: Span<By>) -> &[By] with Panic {
+    rows(&cx.row.by, caps)
 }
 
 // Whether the root's clause for `op`, declared `k`, aborts: only a `raise`'s does, and its `Panic` is
@@ -199,6 +214,9 @@ pub struct Rows {
     blocks: Buf<Block_>,
     pub shielded: Bool,
     pub around: usize,
+    pub cleans: Bool,
+    // The type each `with` answers, by the act that installs it.
+    answers: Buf<(usize, TyId)>,
     // The closure being judged, how many the unit has, and the locals bound to one.
     code: CodeId,
     codes: u32,
@@ -219,6 +237,8 @@ impl Rows {
             blocks: Buf::new(),
             shielded: false,
             around: 0,
+            cleans: false,
+            answers: Buf::new(),
             code: BODY,
             codes: 0,
             bound: Buf::new(),
@@ -255,7 +275,8 @@ impl Rows {
         self.acts.clear();
         self.by.clear();
         self.served.clear();
-        self.blocks.clear()
+        self.blocks.clear();
+        self.answers.clear()
     }
 
     // The unit being judged, by its place.
@@ -277,9 +298,19 @@ impl Rows {
     pub fn note(&mut self, did: Did, line: u32) with Alloc, Panic {
         let n = self.units.len();
         if n == 0 { return };
-        let (shielded, around) = (self.shielded, self.around);
-        self.acts.push(Act { did, shielded, around, within: self.code, line });
+        let (shielded, around, cleans) = (self.shielded, self.around, self.cleans);
+        self.acts.push(Act { did, shielded, around, cleans, within: self.code, line });
         self.units[n - 1].acts.len += 1
+    }
+
+    // The `with` that act `at` installs answers `t`.
+    pub fn answers(&mut self, at: usize, t: TyId) with Alloc {
+        self.answers.push((at, t))
+    }
+
+    pub fn answer_of(&self, at: usize) -> Option<TyId> {
+        for &(i, t) in &self.answers { if i == at { return Some(t) } };
+        None
     }
 
     // Enters a closure literal; `leaves` takes back what it answers.
@@ -314,6 +345,7 @@ impl Rows {
         let n = self.units.len();
         if n != 0 { self.units[n - 1].acts.len -= count(self.acts.len() - m.acts) };
         self.acts.truncate(m.acts);
+        self.answers.retain(|a| a.0 < m.acts);
         self.by.truncate(m.by);
         self.served.truncate(m.served);
         self.blocks.truncate(m.blocks);
@@ -707,6 +739,25 @@ impl Follow {
         }
     }
 
+    // The places its acts are at: from the first to past the last.
+    pub fn places(&self, u: usize) -> (usize, usize) with Panic {
+        let s = self.units[u].acts;
+        (usize::from(s.at), usize::from(s.at + s.len))
+    }
+
+    // `acts`, each with its place.
+    pub fn placed(&self, cx: &Cx, u: usize) -> Buf<(usize, Act)> with Alloc, Panic {
+        let (from, to) = self.places(u);
+        let out: Buf<(usize, Act)> = Buf::new();
+        for i in from..to { if self.live[i] { out.push((i, cx.row.acts[i])) } };
+        out
+    }
+
+    // The ops unit `u` may perform on its own capabilities.
+    pub fn reach_of(&self, u: usize) -> &[Reach] with Panic {
+        &self.reach[u][..]
+    }
+
     fn unit_of(&self, f: FnId) -> Option<usize> {
         self.fns.get(&f).copied()
     }
@@ -838,6 +889,7 @@ impl Follow {
         let all = Aborts::new();
         self.aborts_by(cx, u, a, &mut all);
         for &c in &all.to { if !installs_as(run, c) { out.enters(c) } };
+        for &(of, op) in &all.by { out.asks(of, op) };
         out.leaves(all.out)
     }
 
@@ -870,7 +922,24 @@ impl Follow {
         None
     }
 
-    fn finally_of(&self, h: HandlerId) -> Option<usize> with Panic {
+    // The ops of unit `u`'s parameters that the same `finally` may abort by, unless a bound rules it
+    // out.
+    pub fn finally_asks(&self, cx: &Cx, u: usize, at: usize) -> Buf<(u32, Name)> with Alloc, Panic {
+        let Did::Install(h, _, caps) = cx.row.acts[at].did else { return Buf::new() };
+        let Some(v) = self.finally_of(h) else { return Buf::new() };
+        let out = Aborts::new();
+        for &a in &self.acts(cx, v) {
+            for &(b, op) in &self.unshielded(cx, v, a) {
+                let By::Param(i) = b else { continue };
+                let given = rows(&cx.row.by, caps).get(usize::from(i)).copied() ?? continue;
+                self.goes(cx, u, given, op, &mut out)
+            }
+        };
+        let Aborts { by, .. } = out;
+        by
+    }
+
+    pub fn finally_of(&self, h: HandlerId) -> Option<usize> with Panic {
         let s = self.units_of(h);
         for u in usize::from(s.at)..usize::from(s.at + s.len) {
             if self.units[u].is is Unit_::Finally(_) { return Some(u) }
@@ -885,6 +954,7 @@ impl Follow {
         match b {
             Installed(_, c, _) => out.enters(c),
             _ => if !self.is_root(cx, u) {
+                if let By::Param(i) = b { out.asks(i, op) };
                 out.leaves(Out::Unless)
             } else if root_aborts(kind, op) {
                 out.leaves(Out::Always)
@@ -1179,7 +1249,7 @@ impl Follow {
     }
 
     // The clause of `h` for `op`.
-    fn clause_of(&self, cx: &Cx, h: HandlerId, op: Name) -> Option<usize> with Panic {
+    pub fn clause_of(&self, cx: &Cx, h: HandlerId, op: Name) -> Option<usize> with Panic {
         let s = self.units_of(h);
         for u in usize::from(s.at)..usize::from(s.at + s.len) {
             let Unit_::Clause(_, k) = self.units[u].is else { continue };

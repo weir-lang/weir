@@ -116,7 +116,9 @@ impl Checker<'_> {
             flow.add_origins(&ctx.locals, s, [d]);
         }
         let mut out = Received::default();
+        let start = ctx.locals.len();
         self.receive_below(ctx, flow, (d, d), &tys, Home::SelfDeps, &mut out);
+        ctx.self_stands = start..ctx.locals.len();
     }
 
     /// Below stand-in `top` of what value `id` received, standing for the storage the borrows

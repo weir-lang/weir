@@ -25,6 +25,7 @@ use check::raw::{is_raw};
 use check::report::{Quiet, Report, Rule};
 use check::same::{alike};
 use check::types::{DataId, ERROR, Inst, NEVER, Region, Ty, TyId, Types, UNIT, USIZE};
+use check::path;
 use elab::name;
 use elab::name::{Name};
 use refuse::{Refuse};
@@ -287,9 +288,33 @@ pub fn assign(cx: &mut Cx, p: &Expr, v: &Expr) -> TyId with Alloc, Panic, Report
     };
     let line = line_of(cx, v);
     if !fits_home(cx, to, got) { wrong(Rule::Home, line) } else { expect_at(cx, line, to.ty, got) };
+    if cx.borrows(got) && !is_unit(cx, v) { confined(cx, p) };
     stores(cx, p, to);
     prove::assigns(cx, p, v);
     UNIT
+}
+
+// Whether `e` is a variant with no payload, which borrows nothing whatever its type may.
+fn is_unit(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic {
+    let Expr::Var(x) = bare(e) else { return false };
+    let n = cx.names.of(x.as_bytes());
+    cx.lookup(n).is_none()
+}
+
+// Judges a store of a borrow at `p`: none is put in an `Rc`, nor in a region whose owner this code does
+// not have (R-Store clauses 2 and 3).
+fn confined(cx: &mut Cx, p: &Expr) with Alloc, Panic, Report {
+    let h = path::handle(cx, p) ?? return;
+    let kept = match cx.ty(h) {
+        Ty::Rc(_, _, _) => false,
+        Ty::Ref(r, _) | Ty::Gen(r, _) => {
+            !(r is Region::Of(_)) || cx.locals.iter().any(|l| l.region == Some(r))
+        },
+        _ => true,
+    };
+    if !kept {
+        cx.wrong(Rule::Store);
+    }
 }
 
 // Whether a value of type `got` lives in the home that what is stored in `to` lives in.
@@ -663,9 +688,9 @@ fn past(ts: &Types, s: Spot) -> Option<Spot> with Panic {
         Ty::Ref(_, u) | Ty::Gen(_, u) | Ty::Rc(Count::Plain, _, u) => (u, Way::Handle),
         _ => return None,
     };
-    // What a pointer in a node points to lies outside it, but for a box's contents and what only the
-    // node's `&mut` reaches.
-    let inside = ts.get(s.ty) is Ty::Boxed(_, _) | Ty::Borrow(Mutability::Mut, _);
+    // What a pointer in a node points to lies outside it, but for what whoever takes the node's value
+    // may write or release: a box's contents, an `&mut`'s and an `Rc`'s.
+    let inside = ts.get(s.ty) is Ty::Boxed(_, _) | Ty::Borrow(Mutability::Mut, _) | Ty::Rc(_, _, _);
     let node = ts.get(s.ty) is Ty::Gen(_, _) || s.node && inside;
     let way = if s.way is Way::Temporary { s.way } else { way };
     Some(Spot { ty, way, node, home: None, bounded: false, ..s })

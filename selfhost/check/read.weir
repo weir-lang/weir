@@ -474,7 +474,7 @@ fn effects(cx: &mut Cx, p: &Program, at: &mut Next) with Alloc, Panic, Report {
                 kind: o.kind,
                 params,
                 ret,
-                lends: lends(&o.ret, &o.params),
+                lends: lends(cx, &o.ret, &o.params),
                 state,
                 row,
                 terminates,
@@ -598,7 +598,7 @@ fn consts(cx: &mut Cx, p: &Program, at: &mut Next) with Alloc, Panic, Report {
 
 // The items with code, whose types may name any other.
 fn coded(cx: &mut Cx, p: &Program, at: &mut Next) with Alloc, Panic, Report {
-    for i in &p.items {
+    for i in &p.items, item in 0u32.. {
         match i {
             ast::Item::Fn(d) => {
                 let id = usize::from(at.fns);
@@ -623,7 +623,7 @@ fn coded(cx: &mut Cx, p: &Program, at: &mut Next) with Alloc, Panic, Report {
                     caps,
                     params,
                     ret,
-                    lends: lends(&d.ret, &d.params),
+                    lends: lends(cx, &d.ret, &d.params),
                     requires,
                     ensures,
                     writes,
@@ -642,7 +642,7 @@ fn coded(cx: &mut Cx, p: &Program, at: &mut Next) with Alloc, Panic, Report {
                 let linked = d.link.is_some();
                 let names = if let Some(ns) = &d.row { Some(names(cx, ns)) } else { None };
                 let foreign = Some(Extern { linked, row: names });
-                let lends = lends(&d.ret, &d.params);
+                let lends = lends(cx, &d.ret, &d.params);
                 cx.prog.fns[id] = Fn { params, ret, lends, foreign, ..row }
             },
             ast::Item::Handler(d) => {
@@ -650,7 +650,7 @@ fn coded(cx: &mut Cx, p: &Program, at: &mut Next) with Alloc, Panic, Report {
                 at.handlers += 1;
                 handler(cx, d, id)
             },
-            ast::Item::Canon(d) => canon(cx, d),
+            ast::Item::Canon(d) => canon(cx, d, item),
             ast::Item::Struct(_) | ast::Item::Enum(_) | ast::Item::Const(_) => (),
             ast::Item::Effect(_) | ast::Item::Limit(_) => (),
         }
@@ -714,15 +714,18 @@ fn origins(t: &ast::Ty) -> Option<&Buf<ast::OriginPath>> with Panic {
 
 // What the origins the result type `t` declares are of the parameters `ps`: all where it declares
 // none, or the function has more parameters than a row has bits.
-fn lends(t: &ast::Ty, ps: &Buf<ast::Param>) -> Lends with Panic {
+fn lends(cx: &mut Cx, t: &ast::Ty, ps: &Buf<ast::Param>) -> Lends with Alloc, Panic {
     let Some(os) = origins(t) else { return ALL };
     if ps.len() > 64 { return ALL };
-    let l = Lends { whole: 0, inner: 0, ranged: false };
+    let l = Lends { whole: 0, inner: 0, ranged: false, of: None };
     for p in ps, i in 0u32.. {
         let bit = 1u64 << (i % 64);
         for o in os {
             if !o.path.first().is_some_and(|n| *n == p.name) { continue };
             l.ranged |= o.range.is_some();
+            if o.path.len() == 2 && o.range.is_some() && os.len() == 1 {
+                l.of = Some((i, cx.names.of(o.path[1].as_bytes())))
+            };
             if o.path.len() == 1 { l.whole |= bit } else { l.inner |= bit }
         }
     };
@@ -803,7 +806,8 @@ fn handled(cx: &mut Cx, e: &String, args: List<TyId>) -> Option<EffectAt> with
     effect_at(cx, e, args)
 }
 
-fn canon(cx: &mut Cx, d: &ast::CanonDecl) with Alloc, Panic, Report {
+// Reads `d`, the item at `item` of its program.
+fn canon(cx: &mut Cx, d: &ast::CanonDecl, item: u32) with Alloc, Panic, Report {
     let ps = tparams(cx, &d.tparams);
     let asked = if let Some(p) = &cx.pending { p.len() } else { 0 };
     start(cx, name::NONE, d.line, ps);
@@ -828,5 +832,5 @@ fn canon(cx: &mut Cx, d: &ast::CanonDecl) with Alloc, Panic, Report {
     let Some(of) = of else { return };
     let site = Site { line: d.line, given: false };
     let head = if let Some(&t) = cx.types.tys(of.args).first() { cx.types.head(t) } else { None };
-    cx.prog.serve(Canon { site, tparams: ps, of, handler, args: targs }, head)
+    cx.prog.serve(Canon { site, item, tparams: ps, of, handler, args: targs }, head)
 }

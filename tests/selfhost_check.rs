@@ -91,7 +91,7 @@ const RULES: [&str; 69] = [
 ];
 
 /// How many of the reject cases' pairs of `RULES` it reports. It only rises.
-const PAIRS: usize = 3141;
+const PAIRS: usize = 3394;
 
 /// Pairs it reports that `weir check` does not, each with why. `weir check` reports some faults
 /// once, or stops at another rule.
@@ -193,23 +193,7 @@ const UNREAD: &str = "a linear value held an instance deeper: in a program with 
 
 /// Accept cases, a surface one's line elaborated, it reports a pair of, each with why: docs/core.md
 /// refuses what `weir check` takes.
-const DIFFERS: [(&str, &str, u32, &str); 2] = [
-    (
-        "A-region-write-op-raw-and-handle",
-        "W-Type",
-        8,
-        "a handler's region parameter nothing fixes is the ambient region (R-Home clauses 8 and \
-         14): `weir check` leaves the handler's own name for it, which is the caller's region's \
-         here",
-    ),
-    (
-        "A-surface-loan-repoint-cursor-field",
-        "R-Loan",
-        21,
-        "a write through an `&mut` re-pointed in one arm alone ends the loans of where it still \
-         points on the other's path (R-Loan clause 15): `weir check` keeps them",
-    ),
-];
+const DIFFERS: [(&str, &str, u32, &str); 0] = [];
 
 /// Takes what `DIFFERS` says is reported of `file` out of `got`.
 fn take_differing(file: &Path, got: &mut Pairs) {
@@ -224,15 +208,13 @@ fn take_differing(file: &Path, got: &mut Pairs) {
 
 /// What it says of the mutants of a quarter of the accept cases (`mutants::mutant`). A case that is
 /// added moves the counts one time in four, by its own mutant.
-/// The one it reports of an accepted mutant is right: `leak_ref` of a pool is R-RegionRef in
-/// docs/core.md (R-GenCheck clause 2), and `weir check` takes it.
 const MUTANTS: Tally = Tally {
-    accepted: 80,
-    refused: 437,
-    unread: 87,
-    same: 472,
+    accepted: 81,
+    refused: 448,
+    unread: 91,
+    same: 484,
     extra: 2,
-    on_accepted: 1,
+    on_accepted: 0,
 };
 
 #[derive(Debug, Default, PartialEq)]

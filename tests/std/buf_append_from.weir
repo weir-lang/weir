@@ -1,0 +1,51 @@
+// `Buf::append_from` of every tail of a buffer whose elements own storage, against the same moves
+// made one at a time, each growth refused once (`FailAfter`): a refusal leaves both buffers as
+// they were. Then `slice::concat_views` of parts of three kinds of storage.
+use std::alloc::{FailAfter};
+use std::buf::{Buf};
+use std::panic::{catch_panic};
+use std::slice::{concat_views};
+use std::string::{String, joined, println};
+use std::test::{assert, assert_eq};
+
+fn texts(n: usize, from: usize) -> Buf<String> with Alloc {
+    let v = Buf::with_capacity(n);
+    for i in 0..n { v.push(String::from_fmt(&(from +% i))) };
+    v
+}
+
+fn all(v: &Buf<String>) -> String with Alloc {
+    String::from_fmt(&joined(v, " "))
+}
+
+fn main() -> usize with Alloc, Panic, Stdout {
+    let refused = 0;
+    for n in 0..6usize {
+        for at in 0..n + 1 {
+            for k in 0..3usize {
+                let (to, from) = (texts(k, 90), texts(n, 0));
+                let (to_was, from_was) = (all(&to), all(&from));
+                if (with FailAfter(0) { Some(to.append_from_checked(&mut from, at)) }).is_none() {
+                    refused += 1;
+                    assert_eq(all(&to), to_was);
+                    assert_eq(all(&from), from_was);
+                    to.append_from_checked(&mut from, at)
+                };
+                let want = texts(k, 90);
+                for i in at..n { want.push(String::from_fmt(&i)) };
+                assert_eq(all(&to), all(&want));
+                assert_eq(all(&from), all(&texts(at, 0)));
+            }
+        }
+    }
+    let short = texts(2, 0);
+    assert(catch_panic(|| texts(0, 0).append_from_checked(&mut short, 3)).is_err(), "3 of 2");
+    let b: Buf<u8> = Buf::from_slice(b"beta gamma");
+    println(&concat_views(&[b"alpha ", &b[..5], b"", &b[5..]]));
+    assert(concat_views::<u8>(&[]).is_empty(), "no views");
+    refused
+}
+
+//> alpha beta gamma
+//> outcome: value 45
+//> trace:

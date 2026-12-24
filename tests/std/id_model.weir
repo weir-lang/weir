@@ -4,6 +4,7 @@
 // every step compares whole, by the number of each row, member and value. The texts and the refused
 // arguments are owned, so the monitors see one lost or freed twice. The value is how many
 // operations were refused.
+use std::alloc::{FailAfter};
 use std::buf::{Buf};
 use std::id::{BitSet, DeriveId, Id, IdMap, Interner, ListInterner, Table};
 use std::string::{String};
@@ -32,22 +33,6 @@ impl Lcg {
             _ => 1000,
         }
     }
-}
-
-// Grants `left` allocations; the next ends the operation, which answers `None`.
-handler Quota<T>(mut left: usize) for Alloc in up -> Option<T> with up: Alloc {
-    fallible fn alloc(l: Layout) {
-        if self.left == 0 {
-            abort(None)
-        } else {
-            self.left -%= 1;
-            up.alloc(l)
-        }
-    }
-    fn free(p: Mem) {
-        up.free(p)
-    }
-    fn resize(_p: &mut Mem, _l: Layout) {}
 }
 
 // A text of its own for each `n` below 26.
@@ -85,7 +70,7 @@ fn table(g: &mut Lcg) -> usize with Alloc, Panic {
             _ => {
                 let next = t.next_id();
                 let x = text(step);
-                let got = with Quota(g.quota()) { Some(t.push(x)) };
+                let got = with FailAfter(g.quota()) { Some(t.push(x)) };
                 match got {
                     Some(i) => {
                         assert_eq(i.index(), next.index());
@@ -125,7 +110,7 @@ fn map(g: &mut Lcg) -> usize with Alloc, Panic {
             m.remove(i)
         } else {
             let x = text(step);
-            match with Quota(g.quota()) { Some(m.insert(i, x)) } {
+            match with FailAfter(g.quota()) { Some(m.insert(i, x)) } {
                 Some(old) => {
                     model[k] = Some(step);
                     old
@@ -199,7 +184,7 @@ fn sets(g: &mut Lcg) -> usize with Alloc, Panic {
                 assert_eq(b.remove(i), y[k]);
                 y[k] = false
             } else {
-                match with Quota(g.quota()) { Some(b.insert(i)) } {
+                match with FailAfter(g.quota()) { Some(b.insert(i)) } {
                     Some(fresh) => {
                         assert_eq(fresh, !y[k]);
                         y[k] = true
@@ -224,7 +209,7 @@ fn sets(g: &mut Lcg) -> usize with Alloc, Panic {
             _ => {
                 let grows = false;
                 for k in 0..WIDE { if y[k] && !x[k] { grows = true } };
-                match with Quota(g.quota()) { Some(a.union_with(&b)) } {
+                match with FailAfter(g.quota()) { Some(a.union_with(&b)) } {
                     Some(grew) => {
                         assert_eq(grew, grows);
                         for k in 0..WIDE { x[k] = x[k] || y[k] }
@@ -242,7 +227,7 @@ fn sets(g: &mut Lcg) -> usize with Alloc, Panic {
     few.insert(1);
     more.insert(2);
     more.insert(100);
-    assert(with Quota(0) { Some(few.union_with(&more)) }.is_none(), "it needs a word");
+    assert(with FailAfter(0) { Some(few.union_with(&more)) }.is_none(), "it needs a word");
     assert(few.contains(1) && few.len() == 1, "a refused union took a member");
     refused
 }
@@ -259,9 +244,9 @@ fn interners(g: &mut Lcg) -> usize with Alloc, Panic {
         assert_eq(names.id_of_view(x.as_bytes()).map(|i| i.index()), met);
         let quota = g.quota();
         let got = if g.below(2) == 0 {
-            with Quota(quota) { Some(names.id(x)) }
+            with FailAfter(quota) { Some(names.id(x)) }
         } else {
-            let got = with Quota(quota) {
+            let got = with FailAfter(quota) {
                 Some(
                     names.id_view(x.as_bytes(), |_| {
                         assert(met.is_none(), "made for a value met");
@@ -300,7 +285,7 @@ fn lists(g: &mut Lcg) -> usize with Alloc, Panic {
         let xs: Buf<u8> = Buf::new();
         for _ in 0..g.below(4) { xs.push(if g.below(3) == 0 { 1 } else { 0 }) };
         let met = model.position(|m| *m == xs);
-        match with Quota(g.quota()) { Some(l.id(&xs)) } {
+        match with FailAfter(g.quota()) { Some(l.id(&xs)) } {
             Some(i) => {
                 assert_eq(i.index(), met ?? model.len());
                 if met.is_none() { model.push(xs) }

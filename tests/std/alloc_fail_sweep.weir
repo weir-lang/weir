@@ -1,9 +1,11 @@
-// Every allocation of std's collections refused in turn: `Quota(k)` grants `k` allocations and
-// aborts the `k+1`th, and each workload runs under `Quota(0)`, `Quota(1)`, … until one completes.
+// Every allocation of std's collections refused in turn: `FailAfter(k)` grants `k` allocations
+// and refuses the next, and each workload runs under `FailAfter(0)`, `FailAfter(1)`, … until one
+// completes.
 // The root `Alloc` never fails, so only such a handler drives std's `unsafe` code down its refusal
 // paths mid-update; the monitors (raw, linear, explicit-drop) and, natively, the differential's
 // live-block count check that every owned element and block is given back. 7169: each of the 7
 // workloads was refused at least once (7000), then completed with its result (169).
+use std::alloc::{FailAfter};
 use std::buf::{Buf};
 use std::bytes::{to_ascii_lowercase};
 use std::cell::{OnceCell};
@@ -12,23 +14,6 @@ use std::heap::{BinaryHeap};
 use std::map::{HashMap};
 use std::set::{HashSet};
 use std::string::{String};
-
-handler Quota(mut left: Int) for Alloc in up with up: Alloc {
-    fallible fn alloc(l: Layout) {
-        if self.left == 0 {
-            abort(0usize)
-        } else {
-            self.left -%= 1;
-            up.alloc(l)
-        }
-    }
-    fn free(p: Mem) {
-        up.free(p)
-    }
-    fn resize(p: &mut Mem, l: Layout) {
-        up.resize(p, l)
-    }
-}
 
 // An owned element, so a refused growth has elements of its own to keep or give back.
 fn bytes(i: Int) -> Buf<u8> with Alloc {
@@ -137,12 +122,12 @@ fn work(which: Int) -> usize with Alloc {
 }
 
 // Grants 0, 1, … allocations until a run completes; its result, plus 1000 when some run was refused.
-// Every workload's result is nonzero, so 0 is a refusal.
 fn sweep(which: Int) -> usize with Alloc {
     let k = 0;
     loop {
-        let r = with Quota(k) { work(which) };
-        if r != 0 { return if k > 0 { r +% 1000 } else { r } };
+        if let Some(r) = with FailAfter(k) { Some(work(which)) } {
+            return if k > 0 { r +% 1000 } else { r }
+        };
         k +%= 1;
     }
 }

@@ -3,14 +3,15 @@
 // kinds of its ops, whether its clauses end, and what a bound declares of its handler.
 //
 // A bound is what its parameter declares, narrowed by what the unit's code needs of it (clause 4) and
-// by what the units it hands it to need. Not judged: what turns on a value held across an abort or a
-// suspension, which is most of what narrows one, and where a capability's `with` stands.
+// by what the units it hands it to need. Not judged: what turns on a value held across a suspension,
+// and where a capability's `with` stands.
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, Eq};
 use ast::{BoundAttr, Kind, Recv};
 use check::conform::{halts_well};
 use check::cx::{CapId, Cx};
 use check::decl::{CapParam, HandlerId, count};
+use check::edge::{blamed};
 use check::install::{within};
 use check::report::{Report, Rule};
 use check::row::{Act, By, Did, Follow, Given_, Unit_, aborts, cap_at, kind_of, root_aborts};
@@ -18,7 +19,7 @@ use elab::name;
 use elab::name::{Name};
 use table::{Span, rows};
 
-enum What: forget copy {
+pub enum What: forget copy {
     // The op does not abort.
     Steady(Name),
     // The op is of this kind or a stricter one.
@@ -30,21 +31,25 @@ enum What: forget copy {
 }
 
 // What a unit needs of its capability parameter `of`.
-struct Need: forget copy {
-    of: u32,
-    is: What,
+pub struct Need: forget copy {
+    pub of: u32,
+    pub is: What,
 }
 
 impl Eq for What = DeriveEq;
 impl Eq for Need = DeriveEq;
 
-// Judges what every unit supplies.
-pub fn supplies(cx: &mut Cx, f: &Follow) with Alloc, Panic, Report {
+// Judges what every unit supplies; what each needs of its parameters.
+pub fn supplies(cx: &mut Cx, f: &Follow) -> Buf<Buf<Need>> with Alloc, Panic, Report {
     let needs: Buf<Buf<Need>> = Buf::new();
+    let vouched = vouched(cx, f);
     for u in 0..f.units.len() {
-        let ns = declared(cx, f, u);
+        let ns = declared(cx, f, u, vouched[u]);
         needed(cx, f, u, &mut ns);
         needs.push(ns)
+    };
+    for &(u, of, op) in &blamed(cx, f) {
+        add(cx, f.caps_of(cx, u), Need { of, is: What::Steady(op) }, &mut needs[u])
     };
     let more = true;
     while more {
@@ -77,7 +82,39 @@ pub fn supplies(cx: &mut Cx, f: &Follow) with Alloc, Panic, Report {
                 break
             }
         }
-    }
+    };
+    needs
+}
+
+// Of each unit, whether its author vouches for it by an `unsafe`, in it or in a private function or a
+// handler it reaches: no inference tells what holds there across a panic.
+fn vouched(cx: &Cx, f: &Follow) -> Buf<Bool> with Alloc, Panic {
+    let out: Buf<Bool> = Buf::new();
+    out.resize(f.units.len(), false);
+    let more = true;
+    while more {
+        more = false;
+        for u in 0..f.units.len() {
+            if out[u] { continue };
+            for &a in &f.acts(cx, u) {
+                let found = match a.did {
+                    Did::Vouches => true,
+                    Did::Call(g, _) if cx.prog.fun(g).public => false,
+                    Did::Call(_, _) | Did::Install(_, _, _) => {
+                        let any = false;
+                        for (v, _) in &f.supplied(cx, a) { any |= out[*v] };
+                        any
+                    },
+                    _ => false,
+                };
+                if !found { continue };
+                out[u] = true;
+                more = true;
+                break
+            }
+        }
+    };
+    out
 }
 
 // What `a` of unit `u` supplies, and each thing the unit it goes to needs of it. A handler whose
@@ -110,15 +147,15 @@ fn asked(cx: &Cx, f: &Follow, u: usize, a: Act, needs: &Buf<Buf<Need>>) -> Buf<(
     out
 }
 
-// What the bounds of unit `u`'s parameters declare; a `pub` function's `Panic` is `terminal` where it
-// does not say.
-fn declared(cx: &Cx, f: &Follow, u: usize) -> Buf<Need> with Alloc, Panic {
+// What the bounds of unit `u`'s parameters declare; the `Panic` of a `pub` function that is `vouched`
+// for is `terminal` where it does not say.
+fn declared(cx: &Cx, f: &Follow, u: usize, vouched: Bool) -> Buf<Need> with Alloc, Panic {
     let out: Buf<Need> = Buf::new();
     let public = if let Unit_::Fn(g) = f.units[u].is { cx.prog.fun(g).public } else { false };
     for c in rows(&cx.prog.caps, f.caps_of(cx, u)), of in 0u32.. {
         let Some(t) = c.ty else { continue };
         let b = cx.types.bound_of(t.bound);
-        let panics = public && cx.prog.op(t.effect, name::PANIC_OP).is_some();
+        let panics = public && vouched && cx.prog.op(t.effect, name::PANIC_OP).is_some();
         for k in cx.types.kinds.get(b.kinds) {
             out.push(Need { of, is: What::Kind(k.op, k.kind) });
             if k.op == name::PANIC_OP { panics = false }
@@ -207,7 +244,7 @@ fn undeclared(cx: &mut Cx, f: &Follow, u: usize, needs: &Buf<Need>) with Alloc, 
     let Unit_::Fn(g) = f.units[u].is else { return };
     let g = cx.prog.fun(g);
     if !g.public { return };
-    let own = declared(cx, f, u);
+    let own = declared(cx, f, u, false);
     for i in 0..count(g.caps.count()) {
         if needs.iter().any(|n| n.of == i && !own.contains(n) && !is_default(n.is)) {
             cx.at = rows(&cx.prog.caps, g.caps)[usize::from(i)].line;
@@ -216,7 +253,7 @@ fn undeclared(cx: &mut Cx, f: &Follow, u: usize, needs: &Buf<Need>) with Alloc, 
     }
 }
 
-// Whether a `pub` function's parameter gives `n` unless it says: its `Panic` is `terminal`.
+// Whether a `pub` function's parameter gives `n` unless it says: its `Panic` is inferred to halt.
 fn is_default(n: What) -> Bool {
     match n {
         Steady(op) | Kind(op, _) => op == name::PANIC_OP,

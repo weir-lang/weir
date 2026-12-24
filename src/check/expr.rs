@@ -2802,15 +2802,13 @@ impl<'p> Checker<'p> {
     /// [from Rust: E0505].
     fn store_origins(
         &mut self,
-        ctx: &Ctx,
+        ctx: &mut Ctx,
         flow: &mut Flow,
         place: &Expr,
         origins: BTreeSet<usize>,
         into: &Ty,
         span: Span,
     ) {
-        // The store may land behind any borrow the root holds (`w.m.r = v` with `m: &mut S`
-        // writes into the `S`); `add_origins` reaches those.
         let holder = ctx.place_root_local(place).filter(|&r| {
             matches!(
                 ctx.locals[r].ty(),
@@ -2819,16 +2817,16 @@ impl<'p> Checker<'p> {
         });
         match holder {
             Some(r) => {
-                let holders = BTreeSet::from([r]);
-                // Where the store lands: the root alone when its path is fields of a local
-                // that is no borrow, else anything the root's borrows reach (R-Store clause 1).
+                // A path of fields of a local that is no borrow lands in the root alone (R-Store
+                // clause 1).
                 let mut base = place;
                 while let ExprKind::Field(b, _) = &base.kind {
                     base = b;
                 }
                 let direct =
                     matches!(base.kind, ExprKind::Var(_)) && !ctx.through_root_borrow(place, r);
-                let selves: Vec<usize> = (self.store_reach(ctx, flow, &holders).into_iter())
+                let nodes = self.lands(ctx, flow, place, into);
+                let selves: Vec<usize> = (nodes.iter().map(|&(h, _)| h))
                     .filter(|h| {
                         let l = &ctx.locals[*h];
                         (!direct || *h == r)
@@ -2838,7 +2836,9 @@ impl<'p> Checker<'p> {
                             && self.has_mut_borrow(l.ty())
                     })
                     .collect();
-                self.add_origins(ctx, flow, &holders, &origins, (Some(into), None), span);
+                for (h, kept) in self.gains(ctx, flow, &nodes, &origins, None) {
+                    self.gain_beside(ctx, flow, h, &kept, span);
+                }
                 for h in selves {
                     if !flow.origins(h).contains(&h) {
                         let me = BTreeSet::from([h]);
@@ -2903,9 +2903,9 @@ impl<'p> Checker<'p> {
 
     /// What holds the value a store into `place` replaces, and no other borrow: the local the
     /// place is a path of (`sole_slot_holder`), or a local `&mut` it goes through (`*pr`,
-    /// `(*q).m`), which a store's value is added to as well, with the one storage that points
-    /// to, by the types, where no field beside the path to the place holds a borrow. Where the
-    /// store may land in a third (`store_reach`), that one comes to hold the value too, so none.
+    /// `(*q).m`), with the one storage that points to, by the types, where no field beside the
+    /// path to the place holds a borrow. Where the store may land in a third (`lands`), that one
+    /// comes to hold the value too, so none.
     fn replaced_holders(&self, ctx: &Ctx, flow: &Flow, place: &Expr) -> Option<BTreeSet<usize>> {
         if let Some(id) = self.sole_slot_holder(ctx, place) {
             return Some(BTreeSet::from([id]));
@@ -2955,9 +2955,10 @@ impl<'p> Checker<'p> {
             }
             _ => ctx.stood_ty(*x).is_none_or(|t| self.carries_borrow(t)),
         };
-        let lands = |hs| self.store_reach(ctx, flow, hs);
+        let into = self.pure_place(ctx, place)?.ty;
+        let lands = self.lands(ctx, flow, place, &into);
         (self.sole_slot(ctx.stood_ty(at)?, fields?.into_iter())
-            && (lands(&BTreeSet::from([root])).iter()).all(|x| holders.contains(x) || !holds(x)))
+            && lands.iter().all(|(x, _)| holders.contains(x) || !holds(x)))
         .then_some(holders)
     }
 
@@ -3259,30 +3260,71 @@ pub(super) struct Again<'a> {
 }
 
 impl<'p> Checker<'p> {
-    /// The holders, and the storage a store into them may land in past them (`store_reach`),
-    /// gain `origins` when they can carry a borrow (a weak update); of the storage nodes among
-    /// them, only what their type may hold (`may_hold`), and none of what `again` says they
-    /// hold already. Handler storage has no type of its own: it is typed by the storage the
-    /// store lands in (`into`), and with none known it may carry any borrow. A holder that
-    /// carries no borrow gains the region binders among them only where it may hold their
-    /// storage unnamed (`keep_origins`).
+    /// Where a callee handed `holders` may store, there and past them (`store_reach`), gains
+    /// `origins` (a weak update; `gains`), but none of what `again` says is held already.
     pub(super) fn add_origins(
         &mut self,
-        ctx: &Ctx,
+        ctx: &mut Ctx,
         flow: &mut Flow,
-        holders: &BTreeSet<usize>,
+        holders: &Landed,
         origins: &BTreeSet<usize>,
-        (into, again): (Option<&Ty>, Option<Again<'_>>),
+        again: Option<Again<'_>>,
         span: Span,
     ) {
-        let mut gains = Vec::new();
-        for h in self.store_reach(ctx, flow, holders) {
+        let nodes = self.store_reach(ctx, flow, holders);
+        for (h, kept) in self.gains(ctx, flow, &nodes, origins, again) {
+            self.gain_beside(ctx, flow, h, &kept, span);
+        }
+    }
+
+    /// `gain_origins` by a store that may leave what `h` holds: of a borrow taken through an
+    /// `&mut` it holds, it may hold that one still, as where two paths join (`held_past`).
+    fn gain_beside(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        h: usize,
+        origins: &BTreeSet<usize>,
+        span: Span,
+    ) {
+        let still = ctx.held_still(flow, flow.origins(h), (flow, origins));
+        self.gain_origins(ctx, flow, h, origins, span);
+        for l in still {
+            let p = ctx.past_node(l);
+            flow.add_origins(&ctx.locals, h, [p]);
+        }
+    }
+
+    /// Where a store of type `into` at `place` lands: where the walk of the place ends
+    /// (`landing`), and nowhere past a handle, where no `&mut` is written (W-Type clause 15).
+    fn lands(&self, ctx: &Ctx, flow: &Flow, place: &Expr, into: &Ty) -> Landed {
+        (self.loan_place(ctx, flow, place))
+            .map_or_else(Landed::new, |lp| self.landing(ctx, flow, &lp, into))
+    }
+
+    /// What each of `nodes` gains of `origins` stored there: only what the place's type may
+    /// hold (`may_hold`), or the node's where the place has none, and none of what `again` says
+    /// it holds already. Handler storage has no type of its own: with no place's, it may carry
+    /// any borrow. A place that carries no borrow gains the region binders among them only where
+    /// it may hold their storage unnamed (`keep_origins`).
+    fn gains(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        nodes: &Landed,
+        origins: &BTreeSet<usize>,
+        again: Option<Again<'_>>,
+    ) -> BTreeMap<usize, BTreeSet<usize>> {
+        let mut gains: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        for (h, at) in nodes.iter().filter(|(h, _)| ctx.stored_into(*h)) {
             // A parameter's referent stands for what the argument points at, typed as the
             // pointee: behind an `&mut Int` no borrow can be stored.
+            let (h, at) = (*h, at.as_ref());
             let l = &ctx.locals[h];
             let held = match (&l.kind, l.ty()) {
                 (LocalKind::State, _) if !self.state_holds(ctx, h) => Some(&Ty::Unit),
-                _ if ctx.handler_storage(h) || l.kind == LocalKind::State => into,
+                _ if at.is_some() => at,
+                _ if ctx.handler_storage(h) || l.kind == LocalKind::State => None,
                 (LocalKind::Referent, Ty::Borrow(_, t, _)) => Some(&**t),
                 (_, t) => Some(t),
             };
@@ -3298,18 +3340,13 @@ impl<'p> Checker<'p> {
                     }
                 }
                 _ => {
-                    let typed = match ctx.handler_storage(h) || l.kind == LocalKind::State {
-                        true => into,
-                        false => ctx.stood_ty(h),
-                    };
+                    let typed = at.or(ctx.stood_ty(h));
                     kept.retain(|&o| self.may_hold(ctx, flow, typed, o));
                 }
             }
-            gains.push((h, kept));
+            gains.entry(h).or_default().extend(kept);
         }
-        for (h, kept) in gains {
-            self.gain_origins(ctx, flow, h, &kept, span);
-        }
+        gains
     }
 
     /// Whether capability state `s` stands for holder positions: its capability's
@@ -3372,9 +3409,10 @@ impl<'p> Checker<'p> {
         }
         let answer = Some(h) == ctx.answer;
         // A parameter's stand-in is judged at the exits alone, whatever its value points to
-        // there (`leave_unit`); the rest of the seam (handler storage, capability state) only
-        // gains, judged where it lands.
+        // there (`leave_unit`); the rest of the seam (handler storage and what lies below it,
+        // capability state) only gains, judged where it lands.
         let outer = ctx.handler_storage(h)
+            || ctx.self_stands.contains(&h)
             || ctx.seam_position(h) && ctx.locals[h].kind != LocalKind::Referent;
         let cap_state = outer && ctx.locals[h].kind == LocalKind::State;
         if (answer || outer) && !ctx.locals[h].captured && !origins.is_empty() {

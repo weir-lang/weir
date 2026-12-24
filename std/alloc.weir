@@ -1,5 +1,6 @@
 //! Allocators over storage the program owns: [`FixedBuffer`] serves `Alloc` from a byte buffer
-//! (no heap, usable in `realtime` code), and [`bump_alloc`] is the step to build your own bump
+//! (no heap, usable in `realtime` code), [`FailAfter`] refuses an allocation of a test's choosing,
+//! and [`bump_alloc`] is the step to build your own bump
 //! allocator handler.
 
 use raw::{bytes_storage, mem_from_ptr, ptr_align_offset, ptr_offset};
@@ -54,4 +55,59 @@ pub handler FixedBuffer(mut buf: &mut [u8], mut used: usize) for Alloc with Proc
         discard m
     }
     tail fn resize(_m: &mut Mem, _l: Layout) {}
+}
+
+/// Grants `left` allocations and refuses the next, which ends the `with` with `None`: a test's way
+/// to a failure at every allocation of a piece of code, what the root's `Alloc`, which never
+/// fails, cannot show. Frees and resizes pass through, uncounted: a refused resize is an answer
+/// an allocator may always give, and the buffer then allocates anew, which is counted. What the
+/// body lent the `with`, a table half grown, is there to look at after.
+/// [`std::sim::failing`] is the like for file operations.
+///
+/// ```weir
+/// use std::alloc::{FailAfter};
+/// use std::buf::{Buf};
+/// use std::string::{String, println};
+///
+/// fn work(names: &mut Buf<String>) -> usize with Alloc {
+///     names.push(String::from_str("a"));
+///     names.push(String::from_str("b"));
+///     names.len()
+/// }
+///
+/// fn main() with Alloc, Stdout {
+///     let n = 0usize;
+///     loop {
+///         let names = Buf::new();
+///         let done = with FailAfter(n) { Some(work(&mut names)) };
+///         if done.is_some() { break };
+///         println(f"refused after {n}: {names.len()} kept");
+///         n +%= 1;
+///     };
+///     println(f"{n} allocations");
+/// }
+///
+/// //> refused after 0: 0 kept
+/// //> refused after 1: 0 kept
+/// //> refused after 2: 1 kept
+/// //> refused after 3: 1 kept
+/// //> 4 allocations
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub handler FailAfter<T>(mut left: usize) for Alloc in up -> Option<T> with up: Alloc {
+    fallible fn alloc(l: Layout) {
+        if self.left == 0 {
+            abort(None)
+        } else {
+            self.left -%= 1;
+            up.alloc(l)
+        }
+    }
+    fn free(m: Mem) {
+        up.free(m)
+    }
+    fn resize(m: &mut Mem, l: Layout) {
+        up.resize(m, l)
+    }
 }

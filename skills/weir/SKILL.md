@@ -333,7 +333,6 @@ In a test:
 - **R-EntryFact or R-OverflowFact although you tested it.** Facts are kept for plain locals: `let n = self.left; if n == 0 { return }; self.left = n - 1`. They are lost out of a tuple, after `is_empty()` (compare `len()` or match `[first, ..]`), after `while n < len && p(xs[n]) { n += 1 }`, for a `Buf` that a call was given `&mut` (go through `buf.as_slice()`), and for a digit matched by a range (`c -% b'0'` is right there). Else use `Panic`.
 - **R-Loan or R-Escape at `put(&mut self.a, &self.b)`.** `put` takes `&Buf<T>` or `&mut Buf<T>`, not a slice. If it does, some field is a borrow: own it.
 - **R-Store or R-ShapeStable at a call given a borrow and an `&mut`.** The callee might keep the borrow: pass a place or a number, or return the result and store it in the caller.
-- **R-Escape, "ends with this loop iteration"**, for a key kept from `for (k, &n) in &map`: `k.as_bytes()` borrows the map, `&k[..]` and `k.as_slice()` only the loop.
 - **Many errors around a type parameter `T`.** `T: owned + drops {Alloc}` on every `impl` and every helper.
 - **R-Home, or no `Alloc` serving a region.** Name the region: references/memory.md.
 - **R-Migrate.** Code that waits may go on in another thread, so what it holds is `portable`: `F: Fn(Int) -> Int + portable`, `T: portable`; a callback that waits itself is `f: fn(Int) -> Int portable with Net`.

@@ -101,10 +101,11 @@ impl<'c> Opaque<'c> {
     }
 
     /// The committed entry of function `core` of file `file`, when `file` is a header: its
-    /// header and lines.
+    /// header and lines. None for a `const fn`, whose body a `const` runs (core.md R-Comptime
+    /// clause 8).
     pub(crate) fn get(&self, file: FileId, core: &str) -> Option<&'c (String, Vec<String>)> {
         let c: &'c super::Committed = self.headers.iter().find(|c| c.file == file)?;
-        c.entries().get(core)
+        (c.entries().get(core)).filter(|(header, _)| super::declared_whole(header))
     }
 }
 

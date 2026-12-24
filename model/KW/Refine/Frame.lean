@@ -429,7 +429,8 @@ fr_register fr_takeSelfField
 theorem fr_storeEndsLoans (q i n) : Fr (storeEndsLoans q i n) := by
   unfold storeEndsLoans; fr_tac
 fr_register fr_storeEndsLoans
-theorem fr_storeOrigins (r t os l) : Fr (storeOrigins r t os l) := by unfold storeOrigins; fr_tac
+theorem fr_storeOrigins (q r t os l) : Fr (storeOrigins q r t os l) := by
+  unfold storeOrigins; fr_tac
 fr_register fr_storeOrigins
 theorem fr_nonUnique (q f) : Fr (nonUnique q f) := by unfold nonUnique; fr_tac
 fr_register fr_nonUnique
@@ -483,14 +484,14 @@ theorem fr_markFooted (f a) : Fr (markFooted f a) := by unfold markFooted; fr_ta
 fr_register fr_markFooted
 theorem fr_noteMutRead (q a i) : Fr (noteMutRead q a i) := by unfold noteMutRead; fr_tac
 fr_register fr_noteMutRead
-theorem fr_lentStorage (a) : Fr (lentStorage a) := by unfold lentStorage; fr_tac
-fr_register fr_lentStorage
+theorem fr_lentAt (a t os) : Fr (lentAt a t os) := by unfold lentAt; fr_tac
+fr_register fr_lentAt
 theorem fr_writeBack (ts hs oss ls hd ex l) : Fr (writeBack ts hs oss ls hd ex l) := by
   unfold writeBack; fr_tac
 fr_register fr_writeBack
 theorem fr_handedBy (oss) : Fr (handedBy oss) := by unfold handedBy; fr_tac
 fr_register fr_handedBy
-theorem fr_operandTarget (a os) : Fr (operandTarget a os) := by unfold operandTarget; fr_tac
+theorem fr_operandTarget (a t os) : Fr (operandTarget a t os) := by unfold operandTarget; fr_tac
 fr_register fr_operandTarget
 theorem fr_writeBehind (t k n) : Fr (writeBehind t k n) := by unfold writeBehind; fr_tac
 fr_register fr_writeBehind

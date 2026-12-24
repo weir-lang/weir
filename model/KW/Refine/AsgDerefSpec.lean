@@ -136,15 +136,15 @@ theorem asgD_foldl_inv {α β : Type} (P : α → Prop) (g : α → β → α)
   | b :: L, a, h => asgD_foldl_inv P g hg L (g a b) (hg a b h)
 
 /-- `storeGain` keeps the ownership and the dead mark, and only grows origins. -/
-theorem storeGain_grows (p : Program) (c : Check.Ctx) (f : Flow) (hs : List Nat) (into : CTy)
+theorem storeGain_grows (p : Program) (c : Check.Ctx) (f : Flow) (hs : Check.Landed)
     (os : List Nat) (line : Nat) (again : List Nat × List Nat) (selves : List Nat) :
-    (Check.storeGain p c f hs into os line again selves).1.owned = f.owned ∧
-    (Check.storeGain p c f hs into os line again selves).1.dead = f.dead ∧
-    ∀ j y, y ∈ f.orig j → y ∈ (Check.storeGain p c f hs into os line again selves).1.orig j := by
+    (Check.storeGain p c f hs os line again selves).1.owned = f.owned ∧
+    (Check.storeGain p c f hs os line again selves).1.dead = f.dead ∧
+    ∀ j y, y ∈ f.orig j → y ∈ (Check.storeGain p c f hs os line again selves).1.orig j := by
   unfold Check.storeGain
   refine asgD_foldl_inv (fun (fb : Flow × Bool) => fb.1.owned = f.owned ∧ fb.1.dead = f.dead ∧
     ∀ j y, y ∈ f.orig j → y ∈ fb.1.orig j) _ ?_ _ _ ⟨rfl, rfl, fun _ _ h => h⟩
-  rintro ⟨f1, bad⟩ h ⟨h1, h2, h3⟩
+  rintro ⟨f1, bad⟩ ⟨h, ty⟩ ⟨h1, h2, h3⟩
   dsimp only
   repeat' split
   all_goals first
@@ -159,10 +159,10 @@ theorem storeGain_grows (p : Program) (c : Check.Ctx) (f : Flow) (hs : List Nat)
       · exact h3 j y hy
 
 theorem RenewSt.storeGain {s s1 : St} (h : RenewSt s s1) (p : Program) (c : Check.Ctx)
-    (hs : List Nat) (into : CTy) (os : List Nat) (line : Nat) (again : List Nat × List Nat)
+    (hs : Check.Landed) (os : List Nat) (line : Nat) (again : List Nat × List Nat)
     (selves : List Nat) :
-    RenewSt s { s1 with flow := (Check.storeGain p c s1.flow hs into os line again selves).1 } :=
-  let g := storeGain_grows p c s1.flow hs into os line again selves
+    RenewSt s { s1 with flow := (Check.storeGain p c s1.flow hs os line again selves).1 } :=
+  let g := storeGain_grows p c s1.flow hs os line again selves
   h.flow g.1 g.2.1 g.2.2
 
 theorem RenewSt.setOwner {s s1 : St} (h : RenewSt s s1) (id : Nat) (o : Check.Owner) :
@@ -262,7 +262,7 @@ theorem qs_storePlace_renew {q r : Place} {t : CTy} {os : List Nat} {l : Nat} {s
   repeat' (first | qs_bindc | qs_noopc | (exact qs_regionStore_renew h1) |
     with_reducible (first | atom qs) |
     (with_reducible apply qs_pure) | (with_reducible intro _) | split | (dsimp only))
-  all_goals first | exact h1 | exact h1.storeGain _ _ _ _ _ _ _ _
+  all_goals first | exact h1 | exact h1.storeGain _ _ _ _ _ _ _
 
 /-- A renewal keeps the dead frame node dead and in what older locals' origins hold of it: the
 frame node is no loan or variant node. -/

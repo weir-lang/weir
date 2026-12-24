@@ -1,5 +1,5 @@
-// corpus.md §5.L.4 R-loan-store-through-landing ❌ R-Loan clause 28: a loop's store through an `&mut` replaces its last pass's borrow only where it lands in one holder. Here `q` holds what it was given of `u`, a struct it could point to as well, and `pr` points to one of two
-//~ ERROR R-Loan @12
+// corpus.md §5.L.4 R-loan-store-through-landing ❌ R-Loan clause 28: a loop's store through an `&mut` replaces its last pass's borrow only where it lands in one holder. Here `pr` points to one of two. `q` points at `t` alone, so the loop is accepted and only the write to what `u.m` lent is refused
+//~ ERROR R-Loan @14
 //~ ERROR R-Loan @19
 //~ UNCHECKED violation frozen-referent
 struct M: forget { m: &mut Int, k: Int }

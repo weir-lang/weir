@@ -2,9 +2,10 @@
 // `std::map::HashMap`'s: each on a hit and on a miss, the borrow it answers writing through;
 // `make` run once on a miss and never on a hit; a borrowed key cloned only on a miss; splits at
 // every depth to three levels through `get_or_insert` alone, `check` after each; no allocation
-// on a hit (under `Quota(0)`, which refuses every one). `main` traces a `c` for each comparison
+// on a hit (under `FailAfter(0)`, which refuses every one). `main` traces a `c` for each comparison
 // with a probe key: each method descends once, so it compares as often as `get` of that key, and
 // so does `BTreeSet::insert`, as often as `contains`, on a hit and on a miss.
+use std::alloc::{FailAfter};
 use std::btree::{BTreeMap, BTreeSet};
 use std::buf::{Buf};
 use std::cmp::{Eq, Ord};
@@ -36,24 +37,6 @@ fn quiet(k: u64) -> Key {
 
 fn probe(k: u64) -> Key {
     Key { k, loud: true }
-}
-
-// Grants `left` allocations and aborts the next one with 0.
-handler Quota(mut left: Int) for Alloc in up with up: Alloc {
-    fallible fn alloc(l: Layout) {
-        if self.left == 0 {
-            abort(0u64)
-        } else {
-            self.left -%= 1;
-            up.alloc(l)
-        }
-    }
-    fn free(p: Mem) {
-        up.free(p)
-    }
-    fn resize(p: &mut Mem, l: Layout) {
-        up.resize(p, l)
-    }
 }
 
 #[test]
@@ -146,7 +129,7 @@ fn a_hit_allocates_nothing() with Alloc, Panic {
     for i in 0..40 {
         let _ = m.insert(i * 2, i);
     };
-    assert_eq(with Quota(0) { hit(&mut m) }, 5);
+    assert_eq(with FailAfter(0) { Some(hit(&mut m)) }, Some(5));
     assert_ok(m.check());
 }
 

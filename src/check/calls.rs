@@ -6,6 +6,7 @@ use super::holders::PosKind;
 use super::loanstate::{LoanPlace, Receiver};
 use super::places::{Landing, RegionStore};
 use super::raw::lent_msg;
+use super::targets::Taken;
 
 use super::carrier::{Handed, Run};
 use super::*;
@@ -69,10 +70,9 @@ pub(super) struct Args {
     /// clause 4, `held_args`); `None` for any other argument.
     pub(super) at_literal: Vec<Option<AtLiteral>>,
     /// What a store through each argument may land in: the storage an `&mut` argument points
-    /// to (`lent`), else its origins, and the local it is read from, which an `&mut` argument
-    /// passed on as it is still points through.
-    pub(super) holders: Vec<BTreeSet<usize>>,
-    /// The storage each borrow argument points to as it is checked (`lent_storage`), where a
+    /// to (`lent`), else its origins.
+    pub(super) holders: Vec<Landed>,
+    /// The storage each borrow argument points to as it is checked (`lent_place`), where a
     /// place names it: not the borrows its place is reached through, nor what it holds.
     pub(super) lent: Vec<Option<BTreeSet<usize>>>,
     /// Per argument holding an `&mut` past which others lie, beside another argument or a
@@ -98,7 +98,7 @@ pub(super) struct Args {
 /// Per argument, what a call's write-back reads: types, holders, origins and lent storage.
 type WriteBack<'a> = (
     &'a [Ty],
-    &'a [BTreeSet<usize>],
+    &'a [Landed],
     &'a [BTreeSet<usize>],
     &'a [Option<BTreeSet<usize>>],
 );
@@ -347,6 +347,8 @@ impl Captures {
             ghosts: ctx.ghosts.clone(),
             self_state,
             self_deps,
+            // Captured as the enclosing code's: a store there is W-ClosureBorrow's.
+            self_stands: 0..0,
             self_backs,
             self_fields,
             frame,
@@ -1130,8 +1132,8 @@ impl<'p> Checker<'p> {
         }
     }
 
-    /// Checks call arguments in order. With `ArgTypes::Deferred` the caller checks their types
-    /// itself, after it has fixed the ambient region of the call (R-Home).
+    /// Checks a built-in's arguments in order. With `ArgTypes::Deferred` the caller checks their
+    /// types itself, after it has fixed the ambient region of the call (R-Home).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn check_args(
         &mut self,
@@ -1146,7 +1148,14 @@ impl<'p> Checker<'p> {
     ) -> Args {
         let footed = (params, &[][..], &[][..]);
         let seed = (types, Seed::NONE);
-        let out = self.check_args_footed(ctx, flow, footed, seed, args, span, what, held);
+        let mut out = self.check_args_footed(ctx, flow, footed, seed, args, span, what, held);
+        // It stores through an `&mut` operand alone, never through a value it is handed, whose
+        // type parameter it knows no more of than this code (`replace(&mut *x, v)`, `v: T`).
+        for (h, t) in out.holders.iter_mut().zip(&out.tys) {
+            if !matches!(t, Ty::Borrow(Mutability::Mut, ..)) {
+                h.clear();
+            }
+        }
         self.cross_args(ctx, flow, &out, &[], span);
         out
     }
@@ -1160,7 +1169,7 @@ impl<'p> Checker<'p> {
     /// `pool` names where its storage lies, and its type carries the dependency.
     pub(super) fn cross_args(
         &mut self,
-        ctx: &Ctx,
+        ctx: &mut Ctx,
         flow: &mut Flow,
         out: &Args,
         caps: &[CapInfo],
@@ -1443,19 +1452,24 @@ impl<'p> Checker<'p> {
             // The storage an `&mut` argument points to, by its place: the borrows that place is
             // reached through (`*pp` of `&mut **pp`) are no storage the callee can store into.
             let lent = matches!(info.ty, Ty::Borrow(..))
-                .then(|| self.lent_storage(ctx, flow, a))
+                .then(|| self.lent_place(ctx, flow, a, (&info.ty, &info.origins)))
                 .flatten();
-            let mut holders = match (&info.ty, &lent) {
-                (Ty::Borrow(Mutability::Mut, ..), Some(l)) => l.clone(),
-                _ => info.origins.clone(),
-            };
-            if let Some(r) = ctx.var_local(a)
-                && matches!(ctx.locals[r].ty(), Ty::Borrow(Mutability::Mut, t, _) if self.carries_borrow(t))
-            {
-                holders.insert(r);
-            }
-            out.holders.push(holders);
-            out.lent.push(lent);
+            out.holders.push(match (&info.ty, &lent) {
+                (Ty::Borrow(Mutability::Mut, t, _), Some(lp)) => self.landing(ctx, flow, lp, t),
+                (t, _) => (self.written_past(ctx, flow, t, &info.origins).into_iter())
+                    .flat_map(|(x, at)| match at {
+                        Some(at) => {
+                            let lp = LoanPlace {
+                                base: BTreeSet::from([x]),
+                                ..Default::default()
+                            };
+                            self.landing(ctx, flow, &lp, &at)
+                        }
+                        None => Landed::from([(x, None)]),
+                    })
+                    .collect(),
+            });
+            out.lent.push(lent.map(|lp| lp.base));
             out.origins.push(info.origins);
             out.owners.push(info.owner);
             if types == ArgTypes::Checked
@@ -1881,7 +1895,7 @@ impl<'p> Checker<'p> {
     /// owners and supplying no capability.
     fn write_back(
         &mut self,
-        ctx: &Ctx,
+        ctx: &mut Ctx,
         flow: &mut Flow,
         parts: WriteBack<'_>,
         handed: (&[BTreeSet<usize>], &BTreeSet<usize>),
@@ -1921,7 +1935,7 @@ impl<'p> Checker<'p> {
     #[allow(clippy::too_many_arguments)]
     fn write_back_owned(
         &mut self,
-        ctx: &Ctx,
+        ctx: &mut Ctx,
         flow: &mut Flow,
         (tys, holders, origins, lent): WriteBack<'_>,
         (handed, extra): (&[BTreeSet<usize>], &BTreeSet<usize>),
@@ -1972,7 +1986,7 @@ impl<'p> Checker<'p> {
         fn cells(
             this: &Checker<'_>,
             (ctx, flow): (&Ctx, &Flow),
-            from: &BTreeSet<usize>,
+            from: &Landed,
             stored: &BTreeSet<usize>,
             sources: Sources<'_>,
             out: &mut Vec<(Ty, Ty, BTreeSet<usize>)>,
@@ -1980,15 +1994,18 @@ impl<'p> Checker<'p> {
             if stored.is_empty() {
                 return;
             }
-            for x in this.store_reach(ctx, flow, from) {
+            for (x, at) in this.store_reach(ctx, flow, from) {
                 let l = &ctx.locals[x];
                 let st = match (l.kind, l.ty()) {
-                    (LocalKind::Var(_) | LocalKind::SelfField { .. }, t) => t,
-                    (LocalKind::Referent, Ty::Borrow(_, t, _)) => &**t,
+                    (LocalKind::Var(_) | LocalKind::SelfField { .. }, t) => {
+                        at.as_ref().unwrap_or(t)
+                    }
+                    (LocalKind::Referent, Ty::Borrow(_, t, _)) => at.as_ref().unwrap_or(t),
                     _ => continue,
                 };
+                let typed = at.as_ref().or(ctx.stood_ty(x));
                 let held: BTreeSet<usize> = (stored.iter().copied())
-                    .filter(|&o| this.may_hold(ctx, flow, ctx.stood_ty(x), o))
+                    .filter(|&o| this.may_hold(ctx, flow, typed, o))
                     .collect();
                 if held.is_empty() {
                     continue;
@@ -2052,7 +2069,7 @@ impl<'p> Checker<'p> {
                 holders: &own,
                 origins: &again,
             });
-            self.add_origins(ctx, flow, h, &kept, (Some(into), again), span);
+            self.add_origins(ctx, flow, h, &kept, again, span);
         }
         // Mutex payloads an argument reaches, where the call may lock.
         let all: BTreeSet<usize> = handed.iter().flatten().chain(extra).copied().collect();
@@ -2066,7 +2083,15 @@ impl<'p> Checker<'p> {
             };
             let sources = (tys, handed, extra);
             let stored: BTreeSet<usize> = all.iter().copied().filter(|&x| !only_here(x)).collect();
-            cells(self, (ctx, flow), o, &stored, sources, &mut past_handles);
+            let from = o.iter().map(|&x| (x, None)).collect();
+            cells(
+                self,
+                (ctx, flow),
+                &from,
+                &stored,
+                sources,
+                &mut past_handles,
+            );
             for h in self.lock_holders(ctx, flow, o) {
                 let held_ty = match (ctx.locals[h].kind, ctx.locals[h].ty()) {
                     (LocalKind::Referent, Ty::Borrow(_, t, _)) => (**t).clone(),
@@ -2229,7 +2254,7 @@ impl<'p> Checker<'p> {
                         .map(|p| Ty::Borrow(Mutability::Mut, Box::new(p.ty), None)),
                 );
                 let nodes: BTreeSet<usize> = (through.iter())
-                    .flat_map(|t| self.frontier(ctx, flow, Some(t), &deps))
+                    .flat_map(|t| self.frontier(ctx, flow, (Some(t), Taken::Stored), &deps))
                     .filter(|&x| !ctx.loan_marker(x))
                     .collect();
                 if !nodes.is_empty() {
@@ -2289,7 +2314,8 @@ impl<'p> Checker<'p> {
                 .filter(|o| !has.contains(o) && !mine.contains(o))
                 .collect();
             if !kept.is_empty() {
-                self.add_origins(ctx, flow, nodes, &kept, (None, None), span);
+                let nodes = nodes.iter().map(|&x| (x, None)).collect();
+                self.add_origins(ctx, flow, &nodes, &kept, None, span);
             }
         }
     }
@@ -3190,12 +3216,16 @@ impl<'p> Checker<'p> {
         }
         allowed.extend(behind);
         let reached = flow.reach(origins);
-        // Elements lent from a declared referent, inside the declared range when there is one
-        // (R-Disjoint): each caller lends that range again.
+        // Elements of storage the result may borrow whole, or lent from a declared referent
+        // inside the declared range (R-Disjoint): each caller lends that range again.
         let lent_ok = |o: usize| {
             let Some(e) = ctx.nodes.elements.get(&o) else {
                 return false;
             };
+            let within = |a: usize| !ctx.nodes.elements[&a].of.is_disjoint(&allowed);
+            if ctx.element_ancestors(o).into_iter().any(within) {
+                return true;
+            }
             declared.iter().any(|path| {
                 let Some(r) = path.path.first().and_then(|root| param_refs.get(root)) else {
                     return false;
@@ -3204,7 +3234,7 @@ impl<'p> Checker<'p> {
                     return false;
                 }
                 let Some((lo, hi)) = &path.range else {
-                    return true;
+                    return false;
                 };
                 let (Some(lo), Some(hi)) = (self.local_term(ctx, lo), self.local_term(ctx, hi))
                 else {
@@ -4010,7 +4040,7 @@ impl<'p> Checker<'p> {
             .filter(|&h| ctx.locals[h].kind != LocalKind::Loan && !flow.origins(h).is_empty())
             .filter(|&h| {
                 let held = ctx.through_held(flow, flow.origins(h));
-                !held.is_disjoint(&nodes) && may_keep(ctx.storage_ty(h))
+                !held.is_disjoint(&nodes) && may_keep(ctx.locals[h].storage_ty())
             });
         let itself = (before.iter())
             .filter(|(r, was)| {
@@ -4997,7 +5027,15 @@ impl<'p> Checker<'p> {
                     let free = mutability == Mutability::Shared && ao.is_empty() && deps.is_empty();
                     let ranged = !free && path.range.is_some();
                     let lent = ranged.then_some(path).and_then(|path| {
-                        let parts = (ao.clone(), deps.clone());
+                        // They lie in the storage the argument points to, not in what that
+                        // holds borrows of, at the place its own loans say.
+                        let of = match arg_lent.get(i) {
+                            Some(Some(own)) => (own.iter().copied())
+                                .chain(ctx.own_loans(flow, ao))
+                                .collect(),
+                            _ => ao.clone(),
+                        };
+                        let parts = (of, deps.clone());
                         // The node stands for the elements: the storage behind the result's
                         // declared borrow.
                         let ty = (ret_sub.declared_borrow())

@@ -637,6 +637,49 @@ impl<T, r> Buf<T> in r {
         }
     }
 
+    /// Moves the elements of `other` from `at` on to the end of `self`, in order, leaving `other`
+    /// its first `at` (Rust's `v.extend(other.drain(at..))`): room for them is reserved first, so a
+    /// failing allocation leaves both as they were, then one move of the slots, where
+    /// `append` of a [`Buf::split_off`] allocates a buffer between. `at` must be at most
+    /// `other.len`. O(`other.len() - at`).
+    ///
+    /// ```weir
+    /// use std::buf::{Buf};
+    /// use std::string::{joined, println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let stack = Buf::from_slice(&[1, 2, 3, 4]);
+    ///     let done = Buf::from_slice(&[9]);
+    ///     if 2 <= stack.len() { done.append_from(&mut stack, 2) };
+    ///     println(f"{joined(&stack, " ")}, {joined(&done, " ")}");
+    /// }
+    ///
+    /// //> 1 2, 9 3 4
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn append_from(&mut self, other: &mut Buf<T> in r, at: usize) with
+        Alloc in r requires at <= other.len {
+        let n = other.len -% at;
+        self.reserve(n);
+        // Safety: as `append`'s, with the slots `at..other.len`, which `other` forgets.
+        if n <= self.cap -% self.len {
+            unsafe {
+                ptr_copy(ptr_offset(other.data, at), ptr_offset(self.data, self.len), n);
+                self.len +%= n;
+                other.len = at;
+            }
+        }
+    }
+
+    /// [`Buf::append_from`], or a `panic` when `at > other.len`.
+    pub fn append_from_checked(&mut self, other: &mut Buf<T> in r, at: usize) with
+        Alloc in r,
+        Panic {panic: raise},
+    {
+        if at <= other.len { self.append_from(other, at) } else { panic_bounds(at, other.len) }
+    }
+
     // The delegations that write and call no closure make the view of the `len` elements
     // themselves (decision 10541): through the view `&mut self[..]` makes, a write counts as one
     // through all of `self`, its length included, so a caller would lose its facts about

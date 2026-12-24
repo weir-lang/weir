@@ -940,16 +940,7 @@ impl<r> String in r {
     /// //> trace:
     /// ```
     pub fn push_fmt<T: Display>(&mut self, x: &T) with Alloc in r {
-        let lost = 0usize;
-        loop {
-            let start = self.bytes.len();
-            with Spare(&mut self.bytes, &mut lost) { x.fmt() };
-            if lost == 0 { return };
-            let n = self.bytes.len() -% start +% lost;
-            self.bytes.truncate(start);
-            self.bytes.reserve(n);
-            lost = 0
-        }
+        append_fmt(&mut self.bytes, x)
     }
 
     /// Appends `x` right-aligned: after as many `fill` `char`s as bring it to `width` code
@@ -2005,9 +1996,114 @@ handler ToStderr for Fmt with Stderr {
     }
 }
 
+/// Appends `x` formatted to a buffer of bytes, as [`String::push_fmt`] does to a `String`: a
+/// printer that collects bytes writes `append_fmt(out, f"let {name} = {n};\n")`, one line for a
+/// run of [`Buf::extend_from_str`] calls and no slower. To hand the buffer to code that performs
+/// [`Fmt`], install [`ToBuf`].
+///
+/// ```weir
+/// use std::buf::{Buf};
+/// use std::string::{append_fmt, println};
+///
+/// fn main() with Alloc, Stdout {
+///     let out: Buf<u8> = Buf::new();
+///     for i in 0..3 { append_fmt(&mut out, f"v{i};") };
+///     println(&out);
+/// }
+///
+/// //> v0;v1;v2;
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn append_fmt<T: Display, r>(out: &mut Buf<u8> in r, x: &T) with Alloc in r {
+    let lost = 0usize;
+    loop {
+        let start = out.len();
+        with Spare(out, &mut lost) { x.fmt() };
+        if lost == 0 { return };
+        let n = out.len() -% start +% lost;
+        out.truncate(start);
+        out.reserve(n);
+        lost = 0
+    }
+}
+
+/// Appends each text put to `out`: `with ToBuf(&mut out) { … }` serves [`Fmt`], so what is written
+/// inside, by [`put_str`], a value's `fmt()` or [`put_joined`], lands in the buffer.
+///
+/// ```weir
+/// use std::buf::{Buf};
+/// use std::iter::{Iterator};
+/// use std::string::{ToBuf, println, put_joined, put_str};
+///
+/// fn main() with Alloc, Stdout {
+///     let out: Buf<u8> = Buf::new();
+///     with ToBuf(&mut out) {
+///         put_str("fn f(");
+///         put_joined(["a", "b"].iter().copied(), ", ", |p| f"{p}: Int".fmt());
+///         put_str(")")
+///     };
+///     println(&out);
+/// }
+///
+/// //> fn f(a: Int, b: Int)
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub handler ToBuf(out: &mut Buf<u8>) for Fmt with Alloc {
+    tail fn put(s) {
+        self.out.extend_from_slice(s.bytes())
+    }
+}
+
+/// Writes what `each` writes for every item of `it`, with `sep` between each two. [`joined`] is
+/// the shorter form for a slice whose elements are written as they print.
+pub fn put_joined<I: Iterator>(it: I, sep: Str, each: fn(I::Item) with Fmt any) with Fmt, I::E {
+    let first = true;
+    for x in it {
+        if !first { put_str(sep) };
+        first = false;
+        each(x)
+    }
+}
+
+/// The elements of a slice with a separator between each two, as [`joined`] makes one.
+pub struct Joined<T> {
+    xs: &[T],
+    sep: Str,
+}
+
+/// `xs` printed with `sep` between each two elements, in place and with no allocation: a hole of
+/// an `f"…"`, or an argument of [`println`].
+///
+/// ```weir
+/// use std::string::{joined, println};
+///
+/// fn main() with Stdout {
+///     println(f"[{joined(&[1, 22, 333], ", ")}]");
+/// }
+///
+/// //> [1, 22, 333]
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn joined<T: Display>(xs: &[T], sep: Str) -> Joined<T> {
+    Joined { xs, sep }
+}
+
+impl<T: Display> Display for Joined<T> {
+    fn fmt(&self) with Fmt {
+        for i in 0.., x in self.xs {
+            if 0 < i { put_str(self.sep) };
+            x.fmt()
+        }
+    }
+}
+
 /// The texts of `parts` with `sep` between each two, in one new string (Rust's `join` of a
 /// `[String]`): `""` for no parts, the one text for one. Its length is counted first, so it
-/// allocates once.
+/// allocates once. Parts not yet made into `String`s are written straight to their place by
+/// [`joined`] and [`put_joined`].
 pub fn join<r>(parts: &Buf<String>, sep: Str) -> String in r with Alloc in r {
     let n = 0usize;
     for s in parts { n +%= s.byte_len() +% sep.len() };

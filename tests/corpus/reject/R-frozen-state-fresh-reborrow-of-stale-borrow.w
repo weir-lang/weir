@@ -4,7 +4,7 @@
 //~ ERROR W-Type @10
 //~ ERROR R-HandOut @12
 //~ ERROR R-SharedState @12
-//~ ERROR R-Loan @22
+//~ ERROR R-Loan @23
 //~ UNCHECKED violation frozen-referent
 effect Get { tail op get() -> &mut Int; }
 handler H(mut m: &mut Int) for Get shared { tail get() { &mut *self.m } }

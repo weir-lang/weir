@@ -149,6 +149,7 @@ use flow::*;
 use path::{Footprint, ParamFoot, Root, Step};
 use places::Site;
 use shared::Shared;
+use targets::Landed;
 use unseen::{Acts, Unseen};
 
 /// What a `fn` or handler instantiation supplies to its type parameters' `drops` bounds: its

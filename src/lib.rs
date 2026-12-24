@@ -170,6 +170,22 @@ pub struct Earlier {
     base: Option<surface::lower::KeptBase>,
 }
 
+/// Why there is no analysis of a loaded program (`Analysis::analysed`).
+enum Undone {
+    Cancelled(Earlier),
+    /// Its `const`s run bodies its load left out (`comptime::Unevaluated::Headers`): it is to be
+    /// loaded with `whole`. What a later evaluation may reuse.
+    Headers(Option<(comptime::Seed, comptime::Record)>),
+}
+
+/// `opts`, every std body loaded.
+fn whole(opts: LoadOptions) -> LoadOptions {
+    LoadOptions {
+        headers: false,
+        ..opts
+    }
+}
+
 impl Earlier {
     /// The analysis of `src`, the user file edited (shown as `path`, loaded as the analysis this
     /// came from was, with `opts`), reusing every instance check and `const` value whose key is
@@ -225,7 +241,13 @@ impl Analysis {
             Ok((prog, names)) => (Ok(prog), names),
             Err(e) => (Err(e), Vec::new()),
         };
-        Analysis::analysed(sources, program, names, None, opts, prev, watch)
+        match Analysis::analysed(sources, program, names, None, opts, prev, watch) {
+            Ok(an) => Ok(an),
+            Err(Undone::Cancelled(earlier)) => Err(earlier),
+            Err(Undone::Headers(prev)) => {
+                Analysis::new_with(path, src, loader, whole(opts), prev, watch)
+            }
+        }
     }
 
     /// The Core W file `src` at `path` parsed beside the prelude and the std modules its `use`
@@ -331,8 +353,8 @@ impl Analysis {
     /// The analysis of `program`, parsed or elaborated into `sources`. One that declares `const`s
     /// is evaluated (`comptime`), taking `prev` to reuse its checks and values where their keys
     /// are unchanged, and its `report` reuses the checks evaluation ran; any other keeps `prev`
-    /// for its `report`, or for the next analysis if it did not parse. When `watch`'s cancel
-    /// becomes true, `Err` is what a later analysis may reuse instead.
+    /// for its `report`, or for the next analysis if it did not parse. `Err` is why there is
+    /// none.
     fn analysed(
         sources: SourceMap,
         program: Result<Program, Failure>,
@@ -341,18 +363,19 @@ impl Analysis {
         opts: LoadOptions,
         prev: Option<(comptime::Seed, comptime::Record)>,
         watch: Option<Watch<'_>>,
-    ) -> Result<Analysis, Earlier> {
+    ) -> Result<Analysis, Undone> {
         let surface = elaboration.is_some();
         let (program, seed, comptime) = match program {
             Ok(first) if !first.consts.is_empty() => match comptime::evaluate(first, prev, watch) {
                 Ok(e) => (Ok(e.program), e.seed, Some(e.record)),
-                Err(reuse) => {
+                Err(comptime::Unevaluated::Headers(prev)) => return Err(Undone::Headers(prev)),
+                Err(comptime::Unevaluated::Cancelled(reuse)) => {
                     let base = elaboration.and_then(|e| e.base);
-                    return Err(Earlier {
+                    return Err(Undone::Cancelled(Earlier {
                         reuse,
                         surface,
                         base,
-                    });
+                    }));
                 }
             },
             program => {
@@ -414,9 +437,24 @@ impl Analysis {
             Ok(prog) => (Ok(prog), None),
             Err(r) => (Err(Failure::Surface(r.errors)), r.rest),
         };
-        let mut an = Analysis::analysed(sources, prog, Vec::new(), Some(elab), opts, prev, watch)?;
-        an.rest = rest;
-        Ok(an)
+        // What is left of a rejected program is evaluated once asked for (`rest`), when nothing
+        // loads.
+        let left = (rest.as_ref()).is_some_and(|r| comptime::needs_bodies(&r.program));
+        let analysed = match left && opts.headers {
+            true => Err(Undone::Headers(prev)),
+            false => Analysis::analysed(sources, prog, Vec::new(), Some(elab), opts, prev, watch),
+        };
+        match analysed {
+            Ok(mut an) => {
+                an.rest = rest;
+                Ok(an)
+            }
+            Err(Undone::Cancelled(earlier)) => Err(earlier),
+            Err(Undone::Headers(prev)) => {
+                let opts = whole(opts);
+                Analysis::new_surface_with(path, src, loader, opts, prev, watch, lowering)
+            }
+        }
     }
 
     /// The program at `path`: a surface one for a `.weir` path, else a Core W one.

@@ -26,6 +26,8 @@ handler Assigned(
     bound: &mut Buf<Name>,
     // The names bound to a borrow of what another reaches.
     alias: &mut Buf<(Name, Name)>,
+    // Those written past another borrow that lies behind them.
+    past: &mut Buf<Name>,
 ) for Visit with Alloc, Panic {
     fallible fn part(p, _line, _depth) {
         match p {
@@ -42,9 +44,15 @@ handler Assigned(
                 }
             },
             Part::Expr(Expr::Assign(p, _)) => match bare(p) {
-                Expr::Deref(b, _) => if let Expr::Var(x) = bare(b) {
-                    let x = self.cx.names.of(x.as_bytes());
-                    self.out.push((x, None))
+                Expr::Deref(b, _) => match bare(b) {
+                    Expr::Var(x) => {
+                        let x = self.cx.names.of(x.as_bytes());
+                        self.out.push((x, None))
+                    },
+                    b => if let Some(Expr::Var(x)) = through(b) {
+                        let x = self.cx.names.of(x.as_bytes());
+                        self.past.push(x)
+                    },
                 },
                 Expr::Field(b, f) => {
                     let b = match bare(b) {
@@ -110,11 +118,18 @@ pub fn footprint(cx: &mut Cx, ps: Span<Param>, b: &Block) -> Span<Write> with Al
     if borrowed.is_empty() { return Span::none() };
     let (met, bound): (Buf<(Name, Option<Name>)>, Buf<Name>) = (Buf::new(), Buf::new());
     let alias: Buf<(Name, Name)> = Buf::new();
+    let past: Buf<Name> = Buf::new();
     {
-        with Assigned(cx, &mut met, &mut bound, &mut alias);
+        with Assigned(cx, &mut met, &mut bound, &mut alias, &mut past);
         walk(Part::Block(b), 0, 0)
     };
     let out: Buf<Write> = Buf::new();
+    for x in &past {
+        if bound.contains(x) { continue };
+        for &(p, param) in &borrowed {
+            if p == *x { out.push(Write { param, field: None, whole: false }) }
+        }
+    };
     for &(x, field) in &met {
         // Through another borrow of it, a write is of everything.
         for &(y, of) in &alias {

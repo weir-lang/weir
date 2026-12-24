@@ -62,6 +62,10 @@ impl Owns {
     // What a type parameter's argument may own.
     const MAY_DROP: Owns = Owns(256);
     const MAY_BOX: Owns = Owns(512);
+    // An arena, which moves and is released where it is dropped.
+    const ARENA: Owns = Owns(1024);
+    // An owner that a store over it would release (R-Owner clause 10).
+    pub const RELEASED: Owns = Owns(128 | 1024);
     // A region's owner, or what a type parameter may stand for.
     pub const MAY_OWN: Owns = Owns(128 | 256);
     // Region storage, which a borrow may point into and which ends with its owner.
@@ -124,7 +128,8 @@ impl Kinds {
 
     // Whether a value must be destroyed or consumed by name (W-ExplicitDrop clause 1).
     pub fn must_destroy(&mut self, p: &Prog, ts: &mut Types, t: TyId) -> Bool with Alloc, Panic {
-        self.owns(p, ts, t).0 != 0
+        // An arena, `forget`, is released unasked.
+        self.owns(p, ts, t).any(Owns(!Owns::ARENA.0))
     }
 
     // Whether a value of `t` is one the program can keep a read-only copy of (W-Const clause 1).
@@ -484,7 +489,7 @@ fn owns_in(p: &Prog, ts: &mut Types, t: TyId, seen: &mut HashSet<TyId>) -> Owns 
         Ty::Slots(_, _) | Ty::NewSlots => Owns::CONT,
         Ty::Fd => Owns::FD,
         Ty::Mem(_) => Owns::MEM,
-        Ty::Owner(c, _, _) => if c is RegionClass::Arena { Owns::NOTHING } else { Owns::OWNER },
+        Ty::Owner(c, _, _) => if c is RegionClass::Arena { Owns::ARENA } else { Owns::OWNER },
         _ => Owns::NOTHING,
     }
 }

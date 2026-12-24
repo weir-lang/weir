@@ -38,7 +38,7 @@ TYPES = [
 HEADER = """\
 //! The integer types' methods beyond the built-in ones: powers (`pow`, `checked_pow`,
 //! `saturating_pow`, `wrapping_pow`), Euclidean division (`div_euclid`, `rem_euclid` and their
-//! `checked_` forms), signs (`abs`, `checked_abs`, `unsigned_abs`, `abs_diff`, `signum`,
+//! `checked_` forms), rounding up (`div_ceil`, `next_multiple_of`), signs (`abs`, `checked_abs`, `unsigned_abs`, `abs_diff`, `signum`,
 //! `checked_neg`), order (`min`, `max`, `clamp`), powers of two, integer roots and logarithms
 //! (`isqrt`, `ilog2`, `ilog10`), bit counts (`leading_ones`, `trailing_ones`, `reverse_bits`) and
 //! `midpoint`, for `u8` … `u64`, `usize`, `i8` … `i64`, `isize` and `Int`. These types are core
@@ -280,6 +280,27 @@ def methods(t, signed, bits, u):
             "`self % rhs`, or `None` for a zero `rhs`. O(1).",
             f"checked_rem_euclid(self, rhs: {t}) -> Option<{t}>",
             "        self.checked_rem(rhs)",
+        )
+        m(
+            "`self / rhs` rounded up: how many parts of `rhs` hold `self`. Traps on a zero `rhs`, as\n"
+            "`/` does. O(1).",
+            f"div_ceil(self, rhs: {t}) -> {t} {panic}",
+            """        let q = self / rhs;
+        if self % rhs == 0 { q } else { q +% 1 }""",
+        )
+        m(
+            "The least multiple of `rhs` at least `self`, as a size rounded up to its alignment; traps\n"
+            "on a zero `rhs`, as `%` does, and when it is past `MAX`, as `+` does. O(1).",
+            f"next_multiple_of(self, rhs: {t}) -> {t} {panic}",
+            """        let r = self % rhs;
+        if r == 0 { self } else { self + (rhs -% r) }""",
+        )
+        m(
+            "The least multiple of `rhs` at least `self`, or `None` for a zero `rhs` and when it is\n"
+            "past `MAX`. O(1).",
+            f"checked_next_multiple_of(self, rhs: {t}) -> Option<{t}>",
+            """        let r = self.checked_rem(rhs)?;
+        if r == 0 { Some(self) } else { self.checked_add(rhs -% r) }""",
         )
 
     if signed:

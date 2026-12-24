@@ -4,9 +4,11 @@
 // Where a write may or may not reach what a fact is of, the fact is kept (check::value), so what is
 // not proved here is not proved; a value that may be known otherwise is asked nothing.
 use std::buf::{Buf};
-use ast::{Expr, FactOp, Lane, Mutability};
+use std::string::{String};
+use ast::{CapArg, Expr, FactOp, Lane, Mutability};
 use builtin::{Arith, Op};
-use check::cx::{Bound, Code, Cx, LocalId};
+use check::aim;
+use check::cx::{Bound, CapId, Code, Cx, LocalId};
 use check::decl::{Fact, FactTerm, Fn, Item, Param, Shape, count};
 use check::expr::{bare, line_of};
 use check::fact::{Atom, Range, Term, Value};
@@ -16,9 +18,11 @@ use check::types::{Len, STR, Ty, TyId, USIZE};
 use elab::name;
 use elab::name::{Name};
 use check::terms;
+use check::aim::{Aim};
 use check::value::{Wrote, answered, lent, promised, reaches, wrote};
 use check::value::{Bounds, Read, Truths, assume, atom, constant, floor, ghost, given};
 use check::value::{below, extent_of, length, local, number, owner, place, range, ranged, read};
+use check::value::{early, kept_early};
 use check::value::{settled, sum, tail, tested, type_of, writes, written};
 use elab::wide::{Wide, ZERO};
 use table::{List, Span, rows};
@@ -65,6 +69,16 @@ pub fn needs(cx: &mut Cx, ps: Span<Param>, facts: Span<Fact>, args: &[Expr]) wit
         let r = given(cx, ps, args, f.rhs, from);
         need(cx, l, f.op, r)
     }
+}
+
+// The consumer of the type of `l`, named `x`, takes it where an abort runs it as a guard
+// (R-EntryFact clause 3).
+pub fn cleans(cx: &mut Cx, l: LocalId, x: &String) with Alloc, Panic {
+    let Ty::Named(d, _, _) = cx.ty(cx.local_of(l).ty) else { return };
+    let Some(n) = cx.prog.data(d).on_abort else { return };
+    let Some(Item::Fn(f)) = cx.item(n) else { return };
+    let f = cx.prog.fun(f);
+    if f.requires.len != 0 { needs(cx, f.params, f.requires, &[Expr::Var(x.clone())]) }
 }
 
 // A side of what a return owes.
@@ -411,7 +425,10 @@ pub enum Taken {
 
 // The value `e`, of type `t`.
 pub fn taken(cx: &mut Cx, e: &Expr, t: TyId) -> Taken with Alloc, Panic {
-    if range(cx, t).is_some() { return picked(cx, e) ?? Taken::Integer(read(cx, e)) };
+    if range(cx, t).is_some() {
+        if let Some(v) = kept_early(cx, e) { return Taken::Integer(v) };
+        return picked(cx, e) ?? Taken::Integer(read(cx, e))
+    };
     let u = cx.types.stripped(t);
     if u == STR || cx.ty(u) is Ty::Slice(_) { return Taken::Long(length(cx, e)) };
     if let Expr::Borrow(Mutability::Mut, p) = bare(e) { lends(cx, p) };
@@ -498,16 +515,22 @@ pub fn assigns(cx: &mut Cx, p: &Expr, v: &Expr) with Alloc, Panic {
     let l = at.root;
     let w = wrote(cx, &at);
     cx.here.terms.wrote.push(w);
+    let to = aim::aims(cx, v);
     if bare(p) is Expr::Var(_) {
         let v = taken(cx, v, at.ty);
         if !(v is Integer(_) | Picked(_, _, _)) { written(cx, &at, None) };
+        aim::lands(cx, &at, None);
         binds(cx, l, v);
+        aim::gives(cx, l, &to);
         return
     };
+    stores(cx, v);
+    aim::gains(cx, &at, &to);
     let got = read(cx, v);
     let to = if bare(p) is Expr::Field(_, _) { read(cx, p) } else { Read::Unknown };
     let Exactly(Of(x, _)) = to else {
         written(cx, &at, None);
+        aim::lands(cx, &at, None);
         if w is Wrote::Behind(_) { reaches(cx, w, None) };
         if carries(cx, v) { cx.here.flow.truths.blur(l) };
         return
@@ -515,6 +538,11 @@ pub fn assigns(cx: &mut Cx, p: &Expr, v: &Expr) with Alloc, Panic {
     let same = if let Exactly(v) = &got { names(*v, x) } else { false };
     let but = if same { Some(x) } else { None };
     written(cx, &at, but);
+    // What `x = x + 1` says of a field read through another borrow is not followed.
+    if !same {
+        let f = if let Wrote::Under(_, f) | Wrote::Behind(f) = w { f } else { None };
+        aim::lands(cx, &at, f)
+    };
     if w is Wrote::Behind(_) { reaches(cx, w, but) };
     let Some(r) = range(cx, at.ty) else { return };
     settles(cx, l, x, got, r)
@@ -523,7 +551,35 @@ pub fn assigns(cx: &mut Cx, p: &Expr, v: &Expr) with Alloc, Panic {
 // An `&mut` of the place `p` is kept: from here on no fact names its local (clause 10).
 pub fn lends(cx: &mut Cx, p: &Expr) with Alloc, Panic {
     let Some(at) = place(cx, p) else { return };
-    if at.deref { written(cx, &at, None) } else { unsettles(cx, at.root) }
+    if at.deref { written(cx, &at, None) } else { unsettles(cx, at.root) };
+    aim::lands(cx, &at, None)
+}
+
+// The instance `c` was given `args`, and holds what they lend until its `with` ends.
+pub fn installs(cx: &mut Cx, c: CapId, args: &[Expr]) with Alloc, Panic {
+    let to: Buf<Aim> = Buf::new();
+    for a in args { to.extend_from_slice(&aim::aims(cx, a)) };
+    aim::installs(cx, c, &to)
+}
+
+// Code given the capabilities `caps` ran.
+pub fn enters(cx: &mut Cx, caps: &Buf<CapArg>) with Alloc, Panic {
+    for c in caps {
+        let CapArg::Name(n) = c else { continue };
+        let n = cx.names.of(n.as_bytes());
+        if let Some(Bound::Cap(c)) = cx.lookup(n) { aim::enters(cx, c) }
+    }
+}
+
+// A callback parameter ran on values of types `ts`: its code writes behind what it is given that is
+// a handle, or may be (clauses 7 and 8).
+pub fn calls(cx: &mut Cx, ts: &[TyId]) with Alloc, Panic {
+    for &t in ts {
+        if cx.types.has_params(t) || hands(cx, t, 0) {
+            reaches(cx, Wrote::Behind(None), None);
+            return
+        }
+    }
 }
 
 // `&mut p` was taken: a closure or a `par` around it lends `p` where it is made (clause 11).
@@ -567,7 +623,8 @@ pub fn reruns(cx: &mut Cx, l: LocalId) with Alloc, Panic {
 fn repeats(cx: &mut Cx, ws: Span<Wrote>) with Alloc, Panic {
     for i in 0..ws.count() {
         let w = rows(&cx.here.terms.wrote, ws)[i];
-        reaches(cx, w, None)
+        reaches(cx, w, None);
+        if let Wrote::Under(l, f) = w { aim::wields(cx, l, f) }
     }
 }
 
@@ -614,12 +671,15 @@ pub fn made(cx: &mut Cx, m: Made) with Alloc, Panic {
 // A call of `f` ran: what its body writes through its `&mut` arguments is not what it was, and an
 // argument it may keep may change from here on (clauses 9 and 10).
 pub fn runs(cx: &mut Cx, f: Fn, args: &[Expr]) with Alloc, Panic {
+    early(cx, f, args);
     for i in 0..usize::from(f.writes.len) {
         let w = rows(&cx.prog.writes, f.writes)[i];
         let k = usize::from(w.param);
         if args.len() <= k { continue };
         if let Some(p) = lent(cx, &args[k], w.field) {
             written(cx, &p, None);
+            aim::lands(cx, &p, None);
+            aim::pierces(cx, &p);
             let w = wrote(cx, &p);
             if w is Wrote::Behind(_) { reaches(cx, w, None) }
         }
@@ -633,12 +693,25 @@ pub fn runs(cx: &mut Cx, f: Fn, args: &[Expr]) with Alloc, Panic {
         }
     };
     let writers = 0usize;
-    for p in rows(&cx.prog.params, f.params) {
-        if cx.ty(p.ty) is Ty::Borrow(Mutability::Mut, _) { writers += 1 }
+    for i in 0..args.len().min(f.params.count()) {
+        let t = rows(&cx.prog.params, f.params)[i].ty;
+        let is_mut = cx.ty(t) is Ty::Borrow(Mutability::Mut, _);
+        // A capability whose effect names the type may write through its values (clause 7).
+        let lent = bare(&args[i]) is Expr::Borrow(Mutability::Mut, _) && serves(cx, f, t);
+        if is_mut || lent { writers += 1 }
     };
     if 1 < writers || writers == 1 && keeps(cx, f) {
         for a in args { if let Expr::Borrow(Mutability::Mut, p) = bare(a) { lends(cx, p) } }
     }
+}
+
+// Whether `t` is a type parameter that the effect of one of `f`'s capabilities is at.
+fn serves(cx: &Cx, f: Fn, t: TyId) -> Bool with Panic {
+    if !(cx.ty(t) is Ty::Param(_)) { return false };
+    for c in rows(&cx.prog.caps, f.caps) {
+        if let Some(e) = c.ty { if cx.types.tys(e.args).contains(&t) { return true } }
+    };
+    false
 }
 
 // Whether code may write through a value of type `t` what is not told: a handle, or a struct with one

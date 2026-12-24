@@ -1,7 +1,7 @@
 // corpus.md §5.T R-payload-mut-sibling-stored ❌ R-Loan, R-ShapeStable: as A-payload-callback-mut, but the callee is also handed `&*k`, a borrow of the same payload, and stores it through `v`, so `*m` holds a borrow into its own payload
 // The boundary of decision 911: the variant node `v` depends on is left out of the call's write-back only where `v` alone hands it; here `&*k` hands it too, and `stash` stores it into `*v`. Unchecked, `main` reads that borrow after the slot changed variant. `v` and `&*k` reach distinct fields of one element and `*m`'s elements are outer storage, so neither handing (R-Loan) nor the store (R-Store) is refused since decision 5340: the shapes are. In `main`, `buf_replace` of slot 0 ends the loan `r` holds through `s`, an element borrow of that slot (R-Footprint clauses 6, 8, decision 5345), which an ended loan reports before the lost element.
 //~ ERROR R-ShapeStable @9
-//~ ERROR R-Loan @25
+//~ ERROR R-Loan @26
 //~ UNCHECKED violation shape
 use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref as buf_ref, Buf::get_mut as buf_mut, Buf::replace_at as buf_replace};
 enum Slot<K, V>: destruct { Full(K, V), Empty }

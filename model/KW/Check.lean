@@ -244,13 +244,13 @@ def CTy.same : CTy → CTy → Bool
     a.admitsAt false b
   | a, b => a == b
 
-/-- `may_same`: `a` and `b` may be one type, equal up to borrow mutability, an error, the
-abstract answer or a type parameter matching any (`may_borrow_into`). -/
+/-- `may_same`: `a` and `b` may be one type, an error, the abstract answer or a type parameter
+matching any (`may_borrow_into`). An `&mut T` is no `&T` wherever it lies. -/
 def CTy.maySame : CTy → CTy → Bool
   | .err, _ | _, .err | .answer _, _ | _, .answer _ | .param _, _ | _, .param _ => true
   | .struct n, .struct m | .struct n, .enum m | .enum n, .struct m | .enum n, .enum m => n == m
   | .hstruct n _, .hstruct m _ | .struct n, .hstruct m _ | .hstruct n _, .struct m => n == m
-  | .ref s, .ref t | .ref s, .refMut t | .refMut s, .ref t | .refMut s, .refMut t => s.maySame t
+  | .ref s, .ref t | .refMut s, .refMut t => s.maySame t
   | .cont s _, .cont t _ | .queue s _, .queue t _ | .box s, .box t => s.maySame t
   | .rbox _ s, .rbox _ t | .box s, .rbox _ t | .rbox _ s, .box t | .rref _ s, .rref _ t => s.maySame t
   | .owner _, .owner _ | .tracked .., .tracked .. | .pool .., .pool .. => true
@@ -793,8 +793,8 @@ where
 /-- Whether every type a value of `t` reaches, through fields, payloads, borrows of either kind
 and boxes, at any depth, is plain data the code sees whole (`plain_through_shared`, R-Store
 clause 9): none is a handle, a region owner or its release list, raw storage, code, an answer, a
-type parameter, an error or undeclared. Then a shared borrow it holds reaches no storage anything
-writes. -/
+type parameter, an error or undeclared. Then no code handed a shared borrow of it stores through
+that borrow, though it know a type parameter's instance. -/
 def plainThroughShared (t : CTy) : Bool := plainWalk p false t
 
 /-- `plainThroughShared` with an `&mut` part failing instead of being looked through
@@ -823,6 +823,37 @@ where
         | some ts => go k (rest ++ ts.map CTy.of) (n :: seen) (out ++ [t])
         | none => none
     | _ => none
+
+/-- Whether an `&mut` of `pointee` may point into storage of type `storage` at a part this code
+sees (`points_in_sight`): a type parameter is no other type, and a handle what a borrow of a handle
+points at. The walk is `partsIn`'s, past an opaque part. -/
+def pointsInSight (pointee storage : CTy) : Bool :=
+  let param : CTy → Bool
+    | .param _ => true
+    | _ => false
+  (go ((declParts p).length + storage.size + 1) [storage] []).any fun s =>
+    if param pointee || param s then pointee == s else pointee.maySame s
+where
+  go : Nat → List CTy → List String → List CTy
+  | _, [], _ => []
+  | 0, _ :: _, _ => []
+  | k + 1, t :: rest, seen =>
+    match t with
+    | .box u | .rbox _ u => t :: go k (rest ++ [u]) seen
+    | .struct n | .enum n | .hstruct n _ =>
+      if seen.contains n then t :: go k rest seen
+      else t :: go k (rest ++ ((namedParts p n).getD []).map CTy.of) (n :: seen)
+    | _ => t :: go k rest seen
+
+/-- Whether a part a value of `t` holds by value is opaque and may be, or hold, any borrow
+(`opaque_in`). A region owner or a handle is none: what is stored past it lies in its region
+(R-Store clause 3). -/
+def opaqueIn (t : CTy) : Bool :=
+  (partsIn p t).isNone && (pointsInSight.go p ((declParts p).length + t.size + 1) [t] []).any
+    fun s => match s with
+      | .param _ | .answer _ | .err | .cont .. | .queue .. | .fresh => true
+      | .struct n | .enum n | .hstruct n _ | .henum n _ => (namedParts p n).isNone
+      | _ => false
 
 /-- Whether a value of type `holder` may reach storage of type `storage` (`may_borrow_into`):
 through the borrows among its parts and theirs, a borrow whose pointee may be one of
@@ -2151,6 +2182,9 @@ structure Ctx where
   selfTy : Option CTy := none
   selfState : Option Nat := none
   selfDeps : Option Nat := none
+  /-- The stand-ins below `*self` (`Ctx::self_stands`, `receiveSelf`): what the borrows its fields
+  hold point to, at every depth, storage that outlives this code as `*self` does. -/
+  selfStands : List Nat := []
   frame : Option Nat := none
   /-- In a clause or `finally`: what a `resume`'s value, the answer, borrows (`Ctx::answer`),
   storage outside the `with` typed by the answer type. -/
@@ -2636,33 +2670,42 @@ def seamPosition (c : Ctx) (x : Nat) : Bool :=
   l.kind == .referent || c.selfStorage.contains x ||
     l.kind == .state && (l.level == OUTER || c.instStates.contains x)
 
-/-- A store at `line` of a value borrowing `os` into part of a place whose storage reaches
-`hs` (`add_origins`, `gain_origins`: a weak update). Each holder, in node order, that can carry
-a borrow (`self` and `*self` typed by the place's type `into`, a parameter's referent by its
-pointee, a capability's state by `into` where it has a holder position, `stateHolds`, else
-holding none) gains what of `os` its type may hold (`mayHold`). Returns the flow, and whether
-`self`, `*self` or the state of a capability this code was handed (`seamPosition`, R-Store
-clause 15) gained a node that does not outlive this code (`outerStorage`), owned or not (one moved on
+/-- Storage nodes a store may land in, each with the type of the place stored into there, `none`
+where no type says it (`Landed`). -/
+abbrev Landed := List (Nat × Option CTy)
+
+/-- A store at `line` of a value borrowing `os` where `hs` says (`gains`, `gain_origins`: a weak
+update). Each node, in order, whose place can carry a borrow (one with no type said is typed by
+the node, a parameter's referent by its pointee; `self`, `*self` and a capability's state may then
+hold any, but a state without a holder position, `stateHolds`, holds none) gains what of `os` the
+place's type may hold (`mayHold`); a loan, a shape, an instance or a frame gains nothing
+(`stored_into`). Returns the flow, and whether `self`, `*self`, a stand-in below it (`selfStands`)
+or the state of a capability this code was handed (`seamPosition`, R-Store clause 15) gained a node that does not outlive this code (`outerStorage`), owned or not (one moved on
 some path may be live on another), or the answer (`Ctx.answer`) anything but a loan or a shape:
 R-Store; a parameter's referent is judged at the exits instead (`storedThrough`). A holder
 among `selves` (`storeOrigins`) also keeps itself where `os` holds it, which
 its type alone would drop (`mayHold`). -/
-def storeGain (p : Program) (c : Ctx) (f : Flow) (hs : List Nat) (into : CTy) (os : List Nat)
+def storeGain (p : Program) (c : Ctx) (f : Flow) (hs : Landed) (os : List Nat)
     (line : Nat) (again : List Nat × List Nat := ([], [])) (selves : List Nat := []) :
     Flow × Bool :=
-  (hs.mergeSort (· ≤ ·)).foldl (fun (f, bad) h =>
+  let f0 := f
+  (hs.mergeSort (fun a b => a.1 ≤ b.1)).foldl (fun (f, bad) (h, ty) =>
     let l := c.locals.getD h default
+    if c.loanMarker h || l.kind == .variant || l.kind == .replaced || l.kind == .shared ||
+        l.kind == .inst || l.kind == .frame || (l.kind == .state && !stateHolds p c h) then
+      (f, bad) else
     let storage := c.selfStorage.contains h
-    let lent := l.kind == .state && stateHolds p c h
-    let held := if storage || lent then into else match l.kind, l.ty with
-      | .referent, .ref t | .referent, .refMut t => t
-      | _, t => t
-    if !carriesBorrow p held then (f, bad) else
-    let typed := if storage || l.kind == .state then some into else c.stoodTy h
+    let carries := match ty with
+      | some t => carriesBorrow p t
+      | none => storage || l.kind == .state || (match l.kind, l.ty with
+        | .referent, .ref t | .referent, .refMut t => carriesBorrow p t
+        | _, t => carriesBorrow p t)
+    if !carries then (f, bad) else
+    let typed := ty.orElse fun _ => c.stoodTy h
     let kept := os.filter fun o =>
-      (mayHold p c f typed o || (o == h && selves.contains h)) &&
+      (mayHold p c f0 typed o || (o == h && selves.contains h)) &&
         !(again.1.contains h && again.2.contains o)
-    let seam := storage || seamPosition c h && l.kind != .referent
+    let seam := storage || c.selfStands.contains h || seamPosition c h && l.kind != .referent
     let bad := bad || seam && kept.any fun o => !outerStorage c f o
     let bad := bad || c.answer == some h && kept.any fun o =>
       let k := (c.locals.getD o default).kind
@@ -2699,18 +2742,27 @@ def ANY_STEP : String := ".."
 /-- `p` up to its first unknown step (`known`). -/
 def knownPath (p : List String) : List String := p.takeWhile (· != ANY_STEP)
 
+/-- Whether a write through a value of type `wt` (none: no type says) lands on node `x`
+(`frontier`): a node one type says (`stoodTy`) only if `may_write_into` admits it. -/
+def writePoints (p : Program) (c : Ctx) (wt : Option CTy) (x : Nat) : Bool :=
+  match wt, c.stoodTy x with
+  | some t, some s => mayWriteInto p t s
+  | some t, none => hasMutBorrow p t
+  | none, _ => true
+
 /-- What a value holding `os` may point at directly, its frontier, kept apart from what it reaches
-(`frontier`, decision 1141): its own loans' places and what lies behind them reached; not what a
-live shared loan held behind an origin lends whole, nor a loan held behind an origin, nor a
-handler instance; of the rest, what `points` admits (the type stored or written through,
-`value_writes`). An own loan's place `points` refuses is a place the value was read from
-(`pick(&mut m)` returning `*b`), not one it points at: what lies under it stays, for a store
-(R-Store clause 9) and a write (R-Loan clause 15) alike. A capability's state with a holder
-position (`stateHolds`) is never cut as lying under an own loan's place: an op result may point
-into it directly beside a borrow parameter's place the same perform made reach it (R-Store
-clause 15). -/
-def frontierBy (p : Program) (points : Nat → Bool) (c : Ctx) (f : Flow) (os : List Nat) :
-    List Nat :=
+(`frontier`, decision 1141): not what a live shared loan held behind an origin lends whole, nor a
+loan held behind an origin, nor a handler instance. Of the rest, what a write through the type
+`wt` stored or written through may land on (`writePoints`, any with none): its own loans' places,
+what lies behind no place of theirs, and beside those what a borrow of the type points at itself
+(`borrowed`), as two storages may each hold the other (R-Store clause 9). A capability's state
+with a holder position (`stateHolds`) is never cut as lying under an own loan's place: an op
+result may point into it directly beside a borrow parameter's place the same perform made reach it
+(R-Store clause 15). A borrow just taken or copied (`fresh`) points where its own loan says, and
+what else it depends on lies below that; what storage holds grew by weak stores, so no order says
+which of two it points at. An `&` code writes through (`cell`) may point where shared loans lend. -/
+def frontierBy (p : Program) (wt : Option CTy) (c : Ctx) (f : Flow) (os : List Nat)
+    (fresh cell : Bool := false) : List Nat :=
   let behind := uniq (os.flatMap fun y => f.reach (f.orig y))
   -- A shared loan taken only through shared loans, of a whole place.
   let frozen (l : Nat) : Bool :=
@@ -2719,11 +2771,17 @@ def frontierBy (p : Program) (points : Nat → Bool) (c : Ctx) (f : Flow) (os : 
   let lent := (behind.filter frozen).flatMap fun l => ((c.loans.lookup l).map (·.base)).getD []
   let own := (os.filter (!behind.contains ·)).flatMap fun l =>
     ((c.loans.lookup l).map fun ln => ln.base.filter (!ln.behind.contains ·)).getD []
-  let under := (own.filter points).flatMap fun b => f.reach (f.orig b)
+  let under := (own.filter (writePoints p c wt)).flatMap fun b => f.reach (f.orig b)
   let lentState (x : Nat) : Bool := (c.locals.getD x default).kind == .state && stateHolds p c x
-  os.filter fun x => !lent.contains x && !(behind.contains x && c.loanMarker x)
-    && (own.contains x || !under.contains x || lentState x) && points x
-    && (c.locals.getD x default).kind != .inst
+  let borrowed (x : Nat) : Bool := match wt, c.stoodTy x with
+    | some t, some s => (borrowPositions p t).any fun
+      | .ref u => pointsInSight p u s && mayWriteInto p (.ref u) s
+      | .refMut u => pointsInSight p u s && mayWriteInto p (.refMut u) s
+      | _ => false
+    | _, _ => false
+  os.filter fun x => (cell || !lent.contains x) && !(behind.contains x && c.loanMarker x)
+    && (c.locals.getD x default).kind != .inst && writePoints p c wt x
+    && (own.contains x || !under.contains x || lentState x || !fresh && borrowed x)
 where
   go : Nat → List Nat → List Nat → Bool
   | 0, _, _ => false
@@ -2736,29 +2794,7 @@ where
 
 /-- `frontierBy` with no type to judge by. -/
 def frontier (p : Program) (c : Ctx) (f : Flow) (os : List Nat) : List Nat :=
-  frontierBy p (fun _ => true) c f os
-
-/-- The type of the storage node `x` stands for, where one type says it (`storage_ty`): a
-local's or a field's. -/
-def Ctx.storageTy (c : Ctx) (x : Nat) : Option CTy :=
-  let l := c.locals.getD x default
-  if l.kind == .var || l.kind == .selfField then some l.ty else none
-
-/-- Whether a write through a value of type `wt` (none: no type says) lands on node `x`
-(`frontier`'s `points`): a node one type says only if `may_write_into` admits it. -/
-def writePoints (p : Program) (c : Ctx) (wt : Option CTy) (x : Nat) : Bool :=
-  match wt, c.storageTy x with
-  | some t, some s => mayWriteInto p t s
-  | some t, none => hasMutBorrow p t
-  | none, _ => true
-
-/-- `writePoints` where a stand-in is of the type it stands for (`Ctx.stoodTy`), not that of the
-borrow to it (`frontier_by`): a `*m` of shared borrows holds no writer. -/
-def writePointsIn (p : Program) (c : Ctx) (wt : Option CTy) (x : Nat) : Bool :=
-  match wt, c.stoodTy x with
-  | some t, some s => mayWriteInto p t s
-  | some t, none => hasMutBorrow p t
-  | none, _ => true
+  frontierBy p none c f os
 
 /-- Whether a write through storage node `x` may reach past it, through an `&mut` it holds
 (`holds_mut`): by its type, a stand-in's the one it stands for, but handler storage has no type of
@@ -2810,35 +2846,71 @@ where
   | _, [], seen => seen
   | n + 1, o :: work, seen =>
     let xs :=
-      frontierBy p (writePointsIn p c (c.stoodTy o)) c f ((heldIn p c f o).filter (· != o))
+      frontierBy p (c.stoodTy o) c f ((heldIn p c f o).filter (· != o))
     let new := uniq (xs.filter (!seen.contains ·))
     go n (work ++ new.filter (holdsMut p c f)) (seen ++ new)
 
-/-- `seen` and the storage a store into them may land in past them (`store_reach`). Where every
-holder's type is plain through shared borrows (`plainThroughShared`), each holder's frontier
-(R-Store clause 9) of what it holds (`heldIn`), judged by the holder's storage type, and on from
-there, never past a shared borrow, whose referent is frozen (W-Type clause 15); anywhere else, or
-with a holder no type says, everything the holders reach (decision 12629). A capability's state
-counts as plain: it stands for what its ops lend, reached past only through what it holds, and a
-known instance's state with a holder position (`stateHolds`) holds what its fields borrow (R-Store
-clause 15). -/
-def storeReach (p : Program) (c : Ctx) (f : Flow) (seen : List Nat) : List Nat :=
-  if seen.all fun h =>
-      (c.locals.getD h default).kind == .state || (c.storageTy h).any (plainThroughShared p) then
-    go (2 * c.locals.size + 2) (uniq seen) (uniq seen)
-  else f.reach seen
+/-- What capability state `s` holds (`held_by_state`): a known instance's, where it has a holder
+position (`stateHolds`), what its fields borrow. -/
+def heldByState (p : Program) (c : Ctx) (f : Flow) (s : Nat) : List Nat :=
+  let lends := stateHolds p c s
+  uniq ((f.orig s).flatMap fun x =>
+    if lends && (c.locals.getD x default).kind == .inst then f.orig x else [x])
+
+/-- The storage an op of the capability of state `s` may lend besides it (`lent_by_state`): what
+the state holds points to, and on through the `&mut`s there. -/
+def lentByState (p : Program) (c : Ctx) (f : Flow) (s : Nat) : List Nat :=
+  (mutReach p c f (uniq (frontier p c f (heldByState p c f s)))).filter (!c.loanMarker ·)
+
+/-- Where a value of type `t` holding `held` is written through, one dereference (`written_past`):
+at each of its `&mut`s, or an `&` to storage code may write through it (`plainThroughShared`), the
+storage that borrow may point to directly, with the type it points at. An opaque part (a type
+parameter's value, `opaqueIn`) may be any borrow to code that knows it: all it reaches. -/
+def writtenPast (p : Program) (c : Ctx) (f : Flow) (t : CTy) (held : List Nat) : Landed :=
+  let hidden : Landed := if carriesBorrow p t && opaqueIn p t then
+      ((f.reach held).filter (!c.loanMarker ·)).map (·, none)
+    else []
+  let at_ (u : CTy) (cell : Bool) : Landed :=
+    ((frontierBy p (some (.refMut u)) c f held false cell).filter (!c.loanMarker ·)).map
+      (·, some u)
+  uniq (hidden ++ (borrowPositions p t).flatMap fun b => match b with
+    | .refMut u => at_ u false
+    | .ref u => if plainThroughShared p u then [] else at_ u true
+    | _ => [])
+
+/-- `landed` and where a callee handed it may store past it (`store_reach`), one dereference at a
+time by the types of the places there (`writtenPast`): the holder positions below (R-Store clause
+14), never past a shared borrow, whose referent is frozen (W-Type clause 15), but one to storage
+written through it. Past storage no type says, all it reaches; past a capability's state, what its
+ops may lend (`lentByState`). The fuel bounds the pairs of a node and a type below the landed
+places' or a local's. -/
+def storeReach (p : Program) (c : Ctx) (f : Flow) (landed : Landed) : Landed :=
+  let types := ((declParts p).map tySize).sum
+    + (c.locals.toList.map (·.ty.size)).sum
+    + (landed.map fun (_, t) => (t.map CTy.size).getD 0).sum + 1
+  go ((c.locals.size + 1) * types + landed.length) (uniq landed) (uniq landed)
 where
-  go : Nat → List Nat → List Nat → List Nat
+  go : Nat → Landed → Landed → Landed
   | 0, _, seen => seen
   | _, [], seen => seen
-  | n + 1, o :: work, seen =>
-    let held := heldIn p c f o
-    let held := if (c.locals.getD o default).kind == .state && stateHolds p c o then
-        uniq (held.flatMap fun x => if (c.locals.getD x default).kind == .inst then f.orig x else [x])
-      else held
-    let xs := frontierBy p (writePoints p c (c.storageTy o)) c f held
+  | n + 1, (x, ty) :: work, seen =>
+    let state := (c.locals.getD x default).kind == .state
+    let held := if state then heldByState p c f x else heldIn p c f x
+    let xs := match ty.orElse fun _ => c.stoodTy x with
+      | some t => writtenPast p c f t held
+      | none => (if state then lentByState p c f x else f.reach held).map (·, none)
     let new := uniq (xs.filter (!seen.contains ·))
     go n (work ++ new) (seen ++ new)
+
+/-- Where a store of type `ty` at the end of a walk, `lp`, lands (`landing`): the storage it ends
+in. A capability's state it ends in stands for what the capability's ops lend, so for what an
+instance's fields borrow (R-Store clause 15), at steps no one names. -/
+def landing (p : Program) (c : Ctx) (f : Flow) (lp : LoanPlace) (ty : CTy) : Landed :=
+  let lent := lp.base.flatMap fun x =>
+    if (c.locals.getD x default).kind == .state then
+      (lentByState p c f x).filter fun y => (c.stoodTy y).all (mayWriteInto p (.refMut ty))
+    else []
+  (uniq (lp.base ++ lent)).map (·, some ty)
 
 /-- What a value of type `t` holding `os` may write when the code it is handed to runs
 (`value_writes`, at atoms and places): what an `&mut` reaches, through `&mut`s only. A write
@@ -2850,10 +2922,13 @@ def valueWrites (p : Program) (c : Ctx) (f : Flow) (t : CTy) (os : List Nat) : L
       -- Storage only its shared loans lend (`frozen_storage`) it writes only through a cell there.
       let below := loanContents c f os
       let frozen := frozenStorage c (os.filter (!below.contains ·))
-      (frontierBy p (writePoints p c none) c f os).filter fun x =>
+      (frontier p c f os).filter fun x =>
         !frozen.contains x || (c.stoodTy x).all fun u => hasMutBorrow p (.ref u)
     else if hasMutBorrow p t then
-      frontierBy p (writePointsIn p c (some t)) c f os
+      let borrow := match t with
+        | .ref _ | .refMut _ => true
+        | _ => false
+      frontierBy p (some t) c f os borrow
     else match t with
       | .ref _ => []
       | _ => (f.reach os).filter (holdsMut p c f)
@@ -2876,11 +2951,23 @@ storage. -/
 def directStorage (p : Program) (c : Ctx) (f : Flow) (os : List Nat) : List Nat :=
   (frontier p c f os).filter (!c.loanMarker ·)
 
-/-- The loans a value holding `os` holds itself (`own_loans`): those not held in what it points
-to. -/
-def ownLoans (c : Ctx) (f : Flow) (os : List Nat) : List Nat :=
-  let below := loanContents c f os
-  uniq (os.filter fun x => c.loanMarker x && !below.contains x && (c.loans.lookup x).isSome)
+/-- The loans a value holding `os`, read out of storage `src`, holds itself (`own_loans`,
+`loans_held_in`): those not held in what it points to. What `src` holds is the value's own,
+though it depends on itself (R-Escape clause 4). -/
+def ownLoans (c : Ctx) (f : Flow) (os : List Nat) (src : List Nat := []) : List Nat :=
+  let below := if os.any src.contains then
+      go (os.length + f.origins.foldl (fun n o => n + o.length) 0)
+        (os.filter fun y => !src.contains y && !c.loanMarker y) []
+    else loanContents c f os
+  uniq (os.filter fun x => !below.contains x && (c.loans.lookup x).isSome)
+where
+  go : Nat → List Nat → List Nat → List Nat
+  | 0, _, out => out
+  | _, [], out => out
+  | n + 1, y :: work, out =>
+    let new := uniq ((f.orig y).filter fun x =>
+      !(os.contains x && src.contains x) && !out.contains x)
+    go n (work ++ new) (out ++ new)
 
 /-- The one loan of `own` no other of them is taken through, if one is and its place is known
 (`direct_loan`). -/
@@ -2890,41 +2977,68 @@ def directLoan (c : Ctx) (own : List Nat) : Option Nat :=
   | [l] => if ((c.loans.lookup l).map (·.base.isEmpty)).getD true then none else some l
   | _ => none
 
-/-- The place a borrow value holding `os` lends (`target_of`): its own loan's place when it holds
-one not refined by another it holds and may point besides at no storage no loan lends (an `&mut`
-parameter's referent or a clause's frame, which a parameter reassigned on one path only still
-points to), else the storage it points to directly, whole, below an unknown step when it holds
-loans of its own; `through` gains its own loans and every exclusive loan it reaches. Of an `&mut`
-(`mutable`) only the exclusive own loans lend where it points (decision 7205): a holder
-`S { m: &mut p.x, a: &p.y }`'s `m` points at `p.x` alone. With `points`, judging storage by an
-`&mut` of the borrow's pointee: an own loan none of whose places it admits is one the borrow was
-read from, which names no place; the borrow points where `points` admits below it (`frontierBy`,
-decision 15303). -/
-def targetOf (p : Program) (c : Ctx) (f : Flow) (os through : List Nat) (mutable : Bool := false)
-    (points : Option (Nat → Bool) := none) : LoanPlace :=
-  let own := ownLoans c f os
+/-- The loans those of `own` were taken through, at every depth (`gone_past`). Each loan is walked
+once. -/
+def gonePast (c : Ctx) (own : List Nat) : List Nat :=
+  go (own.length + c.loans.length + 1) own []
+where
+  go : Nat → List Nat → List Nat → List Nat
+  | 0, _, out => out
+  | _, [], out => out
+  | n + 1, l :: work, out =>
+    match c.loans.lookup l with
+    | none => go n work out
+    | some ln =>
+      let new := uniq (ln.via.filter (!out.contains ·))
+      go n (work ++ new) (out ++ new)
+
+/-- Where a borrow of type `ty` holding `os`, read out of storage `src`, points (`target_of`), one
+dereference of R-Store clause 9's walk: its loan's place when it holds one not refined by another
+it holds and may point besides at no storage no loan lends (an `&mut` parameter's referent or a
+clause's frame, which a parameter reassigned on one path only still points to), else all the
+storage its loans lend and that storage, whole, below an unknown step when it holds loans; with no
+loan, the storage it points to directly by the pointee's type (`frontierBy`). `through` gains
+its loans and the exclusive ones those were taken through (`gonePast`). Of an `&mut` only the
+exclusive loans lend where it points (decision 7205): a holder `S { m: &mut p.x, a: &p.y }`'s `m`
+points at `p.x` alone; and one none of whose places its type admits is a sibling's, or one the
+borrow was read from, which names no place (decision 15303). A loan held below is its own as well
+where its type may point there: a callee may have stored either in either. -/
+def targetOf (p : Program) (c : Ctx) (f : Flow) (os : List Nat) (ty : Option CTy)
+    (src through : List Nat) : LoanPlace :=
+  let itself := ownLoans c f os src
   let isExcl (x : Nat) : Bool := ((c.loans.lookup x).map (·.excl)).getD false
-  let excl := (f.reach os).filter isExcl
-  let through := uniq (through ++ own ++ excl)
-  let own := if mutable then own.filter isExcl else own
-  let liesIn (l : Nat) : Bool := match points with
-    | none => true
-    | some pt =>
-      let ln := (c.loans.lookup l).getD default
-      let places := ln.base.filter (!ln.behind.contains ·)
-      places.isEmpty || places.any pt
-  let readFrom := own.any (!liesIn ·)
-  let own := own.filter liesIn
-  let storage := match points, readFrom with
-    | some pt, true => (frontierBy p pt c f os).filter (!c.loanMarker ·)
-    | _, _ => directStorage p c f os
+  let through := uniq (through ++ itself ++ (gonePast c itself).filter isExcl)
+  let (mutable, wt) : Bool × Option CTy := match ty with
+    | some (.refMut u) => (true, some (.refMut u))
+    | some (.ref u) => (false, some (.refMut u))
+    | _ => (false, none)
+  let liesIn (l : Nat) (t : Option CTy) : Bool :=
+    let ln := (c.loans.lookup l).getD default
+    let places := ln.base.filter (!ln.behind.contains ·)
+    places.isEmpty || places.any fun x => match t, c.stoodTy x with
+      | some t, some s => (tyAtPath p s (knownPath ln.path)).all (mayWriteInto p t)
+      | _, _ => true
+  let own := (uniq os).filter fun l => match c.loans.lookup l with
+    | none => false
+    | some ln => (!mutable || ln.excl) &&
+      if itself.contains l then liesIn l (if mutable then wt else none)
+      else !src.isEmpty && wt.isSome && !ln.base.isEmpty && liesIn l wt
+  let gone := gonePast c own
+  let own := own.filter (!gone.contains ·)
+  let through := uniq (through ++ own)
   let loanless (x : Nat) : Bool := match (c.locals.getD x default).kind with
     | .referent | .frame | .state => true
     | _ => false
+  let shape (x : Nat) : Bool := match (c.locals.getD x default).kind with
+    | .variant | .replaced | .shared => true
+    | _ => false
+  let storage := (frontierBy p wt c f os src.isEmpty).filter fun x => !c.loanMarker x && !shape x
+  let storage := if own.isEmpty then storage else uniq (storage.filter loanless ++
+    own.flatMap fun l => ((c.loans.lookup l).map (·.base)).getD [])
   match directLoan c own with
   | some l =>
     let loan := (c.loans.lookup l).getD default
-    if storage.all fun x => !loanless x || loan.base.contains x then
+    if storage.all loan.base.contains then
       { base := loan.base, path := loan.path, through, behind := loan.behind }
     else
       { base := storage, path := [ANY_STEP], through }
@@ -2957,21 +3071,12 @@ def frozenField (c : Ctx) (fld : String) : Bool :=
 
 /-- What the borrow held at place `b` (whose own place is `held`) lends (`borrow_target`). A field
 of `self` points into `*self`, never wherever `self`'s storage reaches: a borrow held in the
-state's storage points where `stateTarget` says. An `&mut` held where several own loans are points
-where its exclusive ones lend (`targetOf`'s `mutable`, decision 7205). -/
+state's storage points where `stateTarget` says. -/
 def borrowTarget (p : Program) (c : Ctx) (f : Flow) (b : Place) (held : LoanPlace) : LoanPlace :=
-  let os := match b, (match b with | .var x => c.localOf x | _ => none) with
-    | .var _, some id => f.orig id
-    | .selfField _, _ => []
-    | _, _ => uniq (held.base.flatMap fun x => f.reach (f.orig x))
-  let mutable := match c.placeTyOf p b with
-    | some (.refMut _) => true
-    | _ => false
-  -- An `&mut` read out of the place is judged by its type (`targetOf`'s `points`).
-  let points := match c.placeTyOf p b with
-    | some (.refMut u) => some (writePoints p c (some (.refMut u)))
-    | _ => none
-  let lp := targetOf p c f os held.through mutable points
+  let os := match b with
+    | .selfField _ => []
+    | _ => uniq (held.base.flatMap f.orig)
+  let lp := targetOf p c f os (c.placeTyOf p b) held.base held.through
   let frozen := match b with
     | .selfField fld => frozenField c fld
     | _ => false
@@ -2981,10 +3086,12 @@ def borrowTarget (p : Program) (c : Ctx) (f : Flow) (b : Place) (held : LoanPlac
 the first borrow to what it lends, past it to what the storage reached holds borrows of,
 whole. -/
 def autoDerefLoan (p : Program) (c : Ctx) (f : Flow) (b : Place) : CTy → Bool → LoanPlace → LoanPlace
-  | .ref u, first, lp | .refMut u, first, lp =>
-    let lp := if first then borrowTarget p c f b lp
-      else targetOf p c f (uniq (lp.base.flatMap fun x => f.reach (f.orig x))) lp.through
-    autoDerefLoan p c f b u false lp
+  | .ref u, first, lp =>
+    autoDerefLoan p c f b u false (if first then borrowTarget p c f b lp
+      else targetOf p c f (uniq (lp.base.flatMap f.orig)) (some (.ref u)) lp.base lp.through)
+  | .refMut u, first, lp =>
+    autoDerefLoan p c f b u false (if first then borrowTarget p c f b lp
+      else targetOf p c f (uniq (lp.base.flatMap f.orig)) (some (.refMut u)) lp.base lp.through)
   -- A box's contents are the path `*` below its storage, before or past a borrow (`deref_loan`,
   -- `deref_unknown`).
   | .box u, _, lp | .rbox _ u, _, lp => autoDerefLoan p c f b u false { lp with path := lp.path ++ ["*"] }
@@ -5262,8 +5369,11 @@ def resultLoanOf (p : Program) (c : Ctx) (f : Flow) (excl : Bool) (srcs : List N
   let path := match lns, behinds, state with
     | [(_, ln)], [[]], none => knownPath ln.path ++ [ANY_STEP]
     | _, _, _ => [ANY_STEP]
+  -- Below an `&mut` held there it was taken through the loans held there now (`lends_behind`).
+  let past := (lns.zip behinds).flatMap fun ((_, ln), b) => if b.isEmpty then [] else
+    ((ln.base ++ b).flatMap f.orig).filter fun x => ((c.loans.lookup x).map (·.excl)).getD false
   ⟨excl, uniq (lns.flatMap (·.2.base) ++ behinds.flatten ++ state.toList), path,
-    uniq (lns.flatMap fun (s, ln) => ln.via ++ [s]),
+    uniq ((lns.flatMap fun (s, ln) => ln.via ++ [s]) ++ past),
     uniq (lns.flatMap (·.2.behind) ++ behinds.flatten)⟩
 
 /-- The exclusive loans the `&mut`s an instance's state among `os` holds were taken by
@@ -5403,7 +5513,8 @@ def receiveSelf (p : Program) (fields : List CTy) : M Unit := do
   let tys := fields.filter (carriesBorrow p)
   if tys.isEmpty then return
   if c.selfTy.isSome then addOrigin s d
-  discard <| receiveBelow .selfDeps "self" d tys
+  let below ← receiveBelow .selfDeps "self" d tys
+  modifyCtx fun c => { c with selfStands := below }
 
 theorem receiveSelf_free {p : Program} (h : usesMut p = false) (fields) :
     receiveSelf p fields = pure () := by
@@ -5590,18 +5701,20 @@ theorem noteMutRead_free {p : Program} (h : usesMut p = false) (a : Expr) (i : I
     noteMutRead p a i = pure i := by
   simp [noteMutRead, h]
 
-/-- The storage borrow argument `a` points to (`lent_storage`): `&q`'s place (in `finally` or drop
-glue a field of `self`'s own node too, `loanPlace`), or what the borrow held at place `a` lends;
-`none` where no loan place names it. -/
-def lentStorage (a : Expr) : M (Option (List Nat)) := do
+/-- Where borrow operand `a`, whose value of type `t` holds `os`, points (`lent_place`): `&q`'s
+place (in `finally` or drop glue a field of `self`'s own node too, `loanPlace`), what the borrow
+held at place `a` lends, and for any other operand (a block, an `if`, a field of a temporary, a
+call's result) where its value's origins point (`targetOf`; decision 7195). `none` past a handle,
+storage no loan lends. -/
+def lentAt (a : Expr) (t : CTy) (os : List Nat) : M (Option LoanPlace) := do
   let p ← prog
   let c ← getCtx
   let f ← getFlow
   let lp : Option LoanPlace := match a with
     | .borrow _ q | .borrowMut _ q => loanPlace p c f q
     | .read _ q => (loanPlace p c f q).map (borrowTarget p c f q ·)
-    | _ => none
-  return lp.bind fun lp => if lp.base.isEmpty then none else some lp.base
+    | _ => some (targetOf p c f os (some t) [] [])
+  return lp.filter (!·.base.isEmpty)
 
 /-- What an argument of type `t` holding `os` points at itself (`pointed`): the storage its place
 lies in (an `&mut`'s `lent` place too) and, for an `&mut`, the shapes that place lies in. -/
@@ -5622,11 +5735,12 @@ def pointsAt (c : Ctx) (own shapes : List Nat) (x : Nat) : Bool :=
 
 /-- R-Store across a call or perform (`write_back`): the code it runs may store anything it is
 handed (`handed`, what each argument reaches; `extra`, what it hands besides) through any `&mut`
-argument, so the storage each one reaches (`holders`) gains it, typed by the argument's pointee;
-not what the argument itself points at when only it hands that, nor what its storage already
-points at (`again`). -/
-def writeBack (tys : List CTy) (holders oss : List (List Nat)) (lents : List (Option (List Nat)))
-    (handed : List (List Nat)) (extra : List Nat) (line : Nat) : M Unit := do
+argument, so where each one's store lands (`holders`) and past there (`storeReach`) gains it; not
+what the argument itself points at when only it hands that, nor what its storage already points at
+(`again`). -/
+def writeBack (tys : List CTy) (holders : List Landed) (oss : List (List Nat))
+    (lents : List (Option (List Nat))) (handed : List (List Nat)) (extra : List Nat)
+    (line : Nat) : M Unit := do
   let p ← prog
   if extra.isEmpty && handed.all (·.isEmpty) then return
   let all := uniq (handed.flatten ++ extra)
@@ -5639,11 +5753,8 @@ def writeBack (tys : List CTy) (holders oss : List (List Nat)) (lents : List (Op
       !extra.contains o && handed.zipIdx.all fun (s, j) => j == i || !s.contains o
     let kept := all.filter fun o => !pointsAt c own shapes o || !onlyHere o
     let again := kept.filter fun o => onlyHere o && own.any fun x => (f.orig x).contains o
-    let into := match t with
-      | .ref u | .refMut u => u
-      | u => u
     let hs := storeReach p c f (holders.getD i [])
-    let (f', bad) := storeGain p c f hs into kept line (own, again)
+    let (f', bad) := storeGain p c f hs kept line (own, again)
     modifyFlow fun _ => f'
     if bad then err "R-Store" line
 
@@ -5678,12 +5789,11 @@ def handedBy (oss : List (List Nat)) : M (List (List Nat)) := do
   for o in oss do out := out ++ [← reach o]
   return out
 
-/-- Where an `&mut` call operand `a`, whose value holds `os`, writes through (`operand_target`):
-`&mut q`'s place `q`, through the loan that borrow took, the referent of an `&mut` held at place
-`a`, and for any other operand (a block, an `if`, a field of a temporary, a call's result) where
-its value's origins point, as for a value handed on (`targetOf`; decision 7195). `none` is storage
-no loan lends (`Written::Region`: region storage past a handle), where a write ends no loan. -/
-def operandTarget (a : Expr) (os : List Nat) : M (Option LoanPlace) := do
+/-- Where an `&mut` call operand `a`, whose value of type `t` holds `os`, writes through
+(`operand_target`): where its reservation lends, else where it points (`lentAt`), through the
+operand's own loan. `none` is storage no loan lends (region storage past a handle), where a write
+ends no loan. -/
+def operandTarget (a : Expr) (t : CTy) (os : List Nat) : M (Option LoanPlace) := do
   let p ← prog
   let c ← getCtx
   let f ← getFlow
@@ -5706,20 +5816,13 @@ def operandTarget (a : Expr) (os : List Nat) : M (Option LoanPlace) := do
     | .read _ q => if (loanPlace p c f (.deref q)).isSome then ownLoan else none
     | _ => none
   if let some lp := reserved then return some lp
-  let lp : Option LoanPlace := match a with
-    | .borrowMut _ q =>
-      let own := (os.filter fun x => (c.loans.lookup x).isSome).foldl max 0
-      (loanPlace p c f q).map fun lp =>
-        { lp with through := uniq (lp.through ++ (if own == 0 then [] else [own])) }
-    -- A copy of the `&mut` there is a reborrow through it, the operand's own loan
-    -- (`copyReborrow`), which the write goes through.
-    | .read _ q =>
-      let own := (os.filter fun x => (c.loans.lookup x).isSome).foldl max 0
-      (loanPlace p c f q).map fun held =>
-        let lp := borrowTarget p c f q held
-        { lp with through := uniq (lp.through ++ (if own == 0 then [] else [own])) }
-    | _ => some (targetOf p c f os [] true)
-  return lp.filter (!·.base.isEmpty)
+  -- A copy of the `&mut` held at a place is a reborrow through it (`copyReborrow`), which the
+  -- write goes through.
+  let place := match a with
+    | .borrowMut _ _ | .read _ _ => own != 0
+    | _ => false
+  return (← lentAt a t os).map fun lp =>
+    if place then { lp with through := uniq (lp.through ++ [own]) } else lp
 
 /-- `writerEndsLoansAs` through the exclusive loans `own` reaches (`exclusiveLoans`): code a value
 holding `own` runs here writes through the `&mut`s it holds (an instance's clauses, drop glue, a
@@ -5836,7 +5939,7 @@ def activateOperands (args : List Expr) (tys : List CTy) (foots : List Footprint
   if (← getCtx).loans.isEmpty then return
   for ((a, t), i) in (args.zip tys).zipIdx do
     let .refMut u := t | continue
-    let some target ← operandTarget a (oss.getD i []) | continue
+    let some target ← operandTarget a (tys.getD i .err) (oss.getD i []) | continue
     let p0 ← prog
     let c0 ← getCtx
     let f0 ← getFlow
@@ -5978,7 +6081,7 @@ reborrow `&*a` (R-Loan clause 14), which writes nothing. -/
 def mutOperands (args : List Expr) (tys : List CTy) (pts : Option (List CTy)) (exps : List CTy)
     (oss : List (List Nat)) (held : List Nat) (foots : List Footprint) (keeps : List Bool)
     (cross : Bool) (line : Nat) :
-    M (List (List Nat) × List (Option (List Nat)) × List (List Nat)) := do
+    M (List Landed × List (Option (List Nat)) × List (List Nat)) := do
   let p ← prog
   -- A program without `&mut` has no operand or instance that may write (`usesMut`).
   if !usesMut p then return ([], [], oss)
@@ -6011,15 +6114,15 @@ def mutOperands (args : List Expr) (tys : List CTy) (pts : Option (List CTy)) (e
   let mut lents := []
   for ((a, t), (o, i)) in (args.zip tys).zip oss.zipIdx do
     let lent ← match t with
-      | .ref _ | .refMut _ => lentStorage a
+      | .ref _ | .refMut _ => lentAt a t o
       | _ => pure none
-    let mut h := match t, lent with
-      | .refMut _, some ls => ls
-      | _, _ => o
-    if let .read _ (.var x) := a then
-      if let some r ← lookupLocal x then
-        if let .refMut u := (← local_ r).ty then
-          if carriesBorrow p u then h := uniq (h ++ [r])
+    let c ← getCtx
+    let f ← getFlow
+    let mut h : Landed := match t, lent with
+      | .refMut u, some lp => landing p c f lp u
+      | _, _ => uniq ((writtenPast p c f t o).flatMap fun (x, u) => match u with
+        | some u => landing p c f { base := [x] } u
+        | none => [(x, none)])
     -- A parameter the callee sees only at a type parameter of its own no capability names (all
     -- of them, in the fragment) is written as a `copy` one (`opaque_bounds`).
     if let some ps := pts then
@@ -6028,7 +6131,7 @@ def mutOperands (args : List Expr) (tys : List CTy) (pts : Option (List CTy)) (e
         | t => hasMutBorrow p t
       if !writes then h := []
     holders := holders ++ [h]
-    lents := lents ++ [lent]
+    lents := lents ++ [lent.map (·.base)]
   let mut handed := []
   for ((o, os), i) in ((← handedBy oss).zip oss).zipIdx do
     let some ln := keptLoan p (← getCtx) (← getFlow) tys held i (tys.getD i .err) os
@@ -6310,7 +6413,7 @@ def storeIntoLent (caps : List CapInfo) (tys : List CTy) (oss : List (List Nat))
     for (od, ret) in opHandouts p ci do
       let deps ← opDepsOf ci (opResFor p ci od)
       let c ← getCtx
-      let nodes := (frontierBy p (writePoints p c (some ret)) c (← getFlow) deps).filter
+      let nodes := (frontierBy p (some ret) c (← getFlow) deps).filter
         (!c.loanMarker ·)
       if nodes.isEmpty then continue
       let into := match ret with
@@ -6346,7 +6449,7 @@ def storeIntoLent (caps : List CapInfo) (tys : List CTy) (oss : List (List Nat))
     let kept := uniq (handed.filter (!supplied.contains ·) ++ others) |>.filter fun o =>
       !has.contains o && !mine.contains o
     if kept.isEmpty then continue
-    let (f', bad) := storeGain p c f (storeReach p c f nodes) into kept line
+    let (f', bad) := storeGain p c f (storeReach p c f (nodes.map (·, none))) kept line
     modifyFlow fun _ => f'
     if bad then err "R-Store" line
 
@@ -6438,7 +6541,7 @@ def callOperands (p : Program) (fname : String) (args : List Expr) (tys pts exps
 /-- A perform's `&mut` operands, handed beside the capability's instance (`check_args_footed`);
 the clause stores one through another only where the op declares it `keep` (`OpResult::args`). -/
 def performOperands (p : Program) (args : List Expr) (tys pts : List CTy) (oss : List (List Nat))
-    (ci : CapInfo) (res : OpRes) (l : Nat) : M (List (List Nat) × List (Option (List Nat))) := do
+    (ci : CapInfo) (res : OpRes) (l : Nat) : M (List Landed × List (Option (List Nat))) := do
   if !usesMut p then return ([], [])
   opsChecked args oss
   let (holders, lents, _) ← mutOperands args tys none pts oss ci.node.toList [] [] res.args l
@@ -6459,8 +6562,8 @@ def withOperands (p : Program) (args : List Expr) (tys fts : List CTy) (oss : Li
 the clause may return or store through an `&mut` argument out of the instance (`op_deps`,
 `write_back`). -/
 def performDeps (p : Program) (ci : CapInfo) (op : String) (od : OpDecl) (res : OpRes)
-    (tys : List CTy) (holders oss : List (List Nat)) (lents : List (Option (List Nat)))
-    (l : Nat) : M (List Nat) := do
+    (tys : List CTy) (holders : List Landed) (oss : List (List Nat))
+    (lents : List (Option (List Nat))) (l : Nat) : M (List Nat) := do
   if !usesMut p then return ← opDeps ci op
   let writable := od.params.any fun q => hasMutBorrow p (CTy.of q.ty)
   let deps ← if writable then opDepsOf ci res else opDeps ci op
@@ -7804,7 +7907,7 @@ def callResultOrigins (p : Program) (fd : FnDecl) (args : List Expr) (pts : List
           | _ => none
         let some u := pointee | continue
         if !(holdsVariant p u || carriesBorrow p u) || !mayBorrowIntoShape p ret u then continue
-        let own := (← lentStorage a).getD o
+        let own := ((← lentAt a t o).map (·.base)).getD o
         out := uniq (out ++ (← shapeOf (← storageReach own) false))
     return out
 
@@ -9164,15 +9267,14 @@ def placeFieldsOnly : Place → Bool
   | .field q _ => placeFieldsOnly q
   | _ => false
 
-/-- A store at `line` of a value borrowing `os` into part of a place rooted under `r`, of type
-`into` (`store_origins`): the root local, when its type can hold one through a field, a borrow or
-a box, and what it reaches gain `os` (`storeGain`); else (`self`, a name no local has, another
-type) the store lands outside local storage (R-Store). A `var` local holding an `&mut` that `os`
-holds (a borrow taken through that `&mut`, `s.p = &(*s.w).x`) keeps itself where the store may
-land in it: the root alone, when the path is fields of a local that is no borrow, else anything
-the root reaches (`storeReach`). It depends on itself, as a local holding a loan of its own
+/-- A store at `line` of a value borrowing `os` into place `q`, under `r`, of type `into`
+(`store_origins`): where the walk of the place ends (`landing`) gains `os` (`storeGain`), where its
+root is a local whose type can hold one through a field, a borrow or a box; else (`self`, a name
+no local has, another type) the store lands outside local storage (R-Store). A `var` local it
+lands in, holding an `&mut` that `os` holds (a borrow taken through that `&mut`,
+`s.p = &(*s.w).x`), keeps itself. It depends on itself, as a local holding a loan of its own
 storage does (R-Escape clause 4). -/
-def storeOrigins (r : Place) (into : CTy) (os : List Nat) (line : Nat) : M Unit := do
+def storeOrigins (q r : Place) (into : CTy) (os : List Nat) (line : Nat) : M Unit := do
   let some x := placeRoot r | err "R-Store" line
   let some id ← lookupLocal x | err "R-Store" line
   let rt := (← local_ id).ty
@@ -9181,16 +9283,16 @@ def storeOrigins (r : Place) (into : CTy) (os : List Nat) (line : Nat) : M Unit 
     let p ← prog
     let c ← getCtx
     let f ← getFlow
-    let hs := storeReach p c f [id]
+    let hs := ((loanPlace p c f q).map (landing p c f · into)).getD []
     let borrow := match rt with
       | .ref _ | .refMut _ => true
       | _ => false
     let direct := placeFieldsOnly r && !borrow
-    let selves := hs.filter fun h =>
+    let selves := (hs.map (·.1)).filter fun h =>
       let l := c.locals.getD h default
       (!direct || h == id) && os.contains h && l.kind == .var && carriesBorrow p l.ty &&
         hasMutBorrow p l.ty
-    let (f, bad) := storeGain p c f hs into os line ([], []) selves
+    let (f, bad) := storeGain p c f hs os line ([], []) selves
     modifyFlow fun _ => f
     if bad then err "R-Store" line
   | _ => err "R-Store" line
@@ -9203,7 +9305,7 @@ def storePlace (q r : Place) (into : CTy) (os : List Nat) (line : Nat) : M Unit 
   | some rg :: _ =>
     regionOwnStore rg (← cellTarget q) into os line
     regionStore rg into os false line
-  | _ => storeOrigins r into os line
+  | _ => storeOrigins q r into os line
 
 /-- A place's root name and the fields below it, when it is a path of fields from a name. -/
 def fieldPath : Place → Option (String × List String)
@@ -9647,7 +9749,7 @@ def chkKind : Nat → Expr → M Info
         storeTy p r fld pt i.ty rhs.line
         if mustDestroy p pt then err "W-ExplicitDrop" l
         asgRelease p true pt q none l
-        -- The root, and what it reaches, gain the stored origins (`storeOrigins`); a path of
+        -- Where the place's walk ends gains the stored origins (`storeOrigins`); a path of
         -- fields covering every part of a `var` local able to hold one replaces what it holds,
         -- the local itself dropped unless a loan the value holds lends its own storage
         -- (`sole_slot_holder`, R-Store clause 1).

@@ -159,7 +159,10 @@ pub effect Naming {
     // What follows is written at `line`.
     fallible fn at(line: u32);
     // Item `n` at the type arguments `args`, whose own names follow.
-    fallible fn item(n: &String, args: &[Ty]);
+    fallible fn item(n: &String, args: &Buf<Ty>);
+    // `item`s that install something: trait `n`'s canonical handler, or `n` at its bounds.
+    fallible fn installed(n: &String, args: &Buf<Ty>);
+    fallible fn instance(n: &String, args: &Buf<Ty>);
     // One no type arguments are written for: a pattern's variant, a canonical consumer.
     fallible fn bare(n: &String);
     // The effect of a capability.
@@ -315,11 +318,14 @@ fn names(p: Part) with Naming {
     match e {
         Expr::Var(n) => value(n),
         Expr::Const(n) => constant(n),
-        Expr::StructLit(s) => used(&s.name, &s.targs),
-        Expr::New(n) => if !(&n.init is NewInit::Value(_)) { used(&n.name, &n.targs) },
-        Expr::Call(c) => used(&c.callee, &c.targs),
-        Expr::With(w) => used(&w.handler, &w.targs),
-        Expr::WithCanon(w) => used(&w.effect, &w.targs),
+        Expr::StructLit(s) => made(&s.name, &s.targs),
+        Expr::New(n) => if !(&n.init is NewInit::Value(_)) { made(&n.name, &n.targs) },
+        Expr::Call(c) => made(&c.callee, &c.targs),
+        Expr::With(w) => made(&w.handler, &w.targs),
+        Expr::WithCanon(w) => {
+            installed(&w.effect, &w.targs);
+            used(&w.effect, &w.targs)
+        },
         Expr::Within(w) => limited(&w.bound),
         Expr::OnAbort(o) => if let Guard::Canonical(n) = &o.guard { bare(n) },
         Expr::Closure(c) => {
@@ -340,6 +346,12 @@ fn names(p: Part) with Naming {
 fn used(n: &String, args: &Buf<Ty>) with Naming {
     item(n, args);
     all_named(args)
+}
+
+// `used`, where code or a type instantiates `n`.
+fn made(n: &String, args: &Buf<Ty>) with Naming {
+    instance(n, args);
+    used(n, args)
 }
 
 fn moved(ms: &Buf<Moved>) with Naming {
@@ -383,7 +395,7 @@ fn all_named(ts: &Buf<Ty>) with Naming {
 pub fn named(t: &Ty) with Naming {
     match t {
         Ty::Param(n) => param(n),
-        Ty::Named(n, _, us) => used(n, us),
+        Ty::Named(n, _, us) => made(n, us),
         Ty::Owner(_, _, us) => all_named(us),
         Ty::Array(n, u) => {
             length(n);

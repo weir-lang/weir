@@ -27,42 +27,27 @@ Things a user can meet in 0.1 that are wrong or missing. Each is tracked; fixes 
 
 **Soundness**
 
-Seven shapes are known open. `weir check` accepts a program of each, and `weir run --unchecked` reports what the run did wrong.
-
-- *A loop that exchanges two cursors.* Two `&mut`s, each pointed through the other in a loop (`k = &mut *r; r = &mut *k;`), or an `&mut` in a field pointed through another holder's in a loop: a borrow taken through one is still read after a write through the other.
-- *A borrow of an element of a call's result.* With `fn all(c: &C) -> &[Int] { &c.t[..] }`, a write to `c.t[0]` does not end `let first = &all(&c)[0];`, nor `&s[0]` after `let s = all(&c);`. It does end `s` itself, and `&c.t[0]` written without the call.
-- *A view of a buffer field beside a write to its elements.* After `let s = c.b.as_bytes();`, `c.b[0] = 9` does not end `s`. With the buffer in a local of its own it does.
-- *A store through an `&mut` held in an element.* `for e in p.iter_mut() { *e = v; }` over a `Buf<&Int>`, or a field of what a `&mut` in a slice's element points to: the holder is not known to borrow what `v` does, so a later write of that, by a callee, is accepted.
-- *A handler that stores a borrow it was given two borrows below its state*, by `replace(&mut **self.q, a)` or by a call: the stored borrow may outlive what it borrows. The plain assignment is refused.
-- *A handler that resumes a continuation it cancelled.* `cancel k` runs the body's cleanup; if that cleanup performs a `linear` operation of the same handler and the handler resumes it for a value, the body has none to give. `weir run` stops with `ill-formed`, and a native binary reads memory never written.
-- *Two `&mut` arguments, one stored behind the other* (decision 15833). A callee stores in one a borrow taken through the other, and the caller, whose own parameters or `&mut &mut` they are, then writes through the second and reads the first:
+One shape is known open: a loop that points each of two `&mut` locals through the other. After it, a borrow taken through one is still accepted once the other has written what it borrows; where they point to boxes, a native binary reads freed memory. `weir check` accepts this program, and `weir run --unchecked` reports `frozen-referent` on it:
 
 ```weir
-struct Tok: forget { x: Int }
-struct Bor: forget { g: &Tok }
-struct P: forget { f: &Bor }
-
-fn touch(p: &mut P, a: &mut Bor) {
-    p.f = &*a;
-}
-
-fn go(p: &mut P, t: &mut Bor, c: &Tok) -> Int {
-    touch(p, t);
-    *t = Bor { g: c };
-    p.f.g.x
-}
-
 fn main() -> Int {
-    let a = Tok { x: 7 };
-    let c = Tok { x: 5 };
-    let z = Bor { g: &a };
-    let t = Bor { g: &a };
-    let p = P { f: &z };
-    go(&mut p, &mut t, &c)
+    let a = 1;
+    let c = 3;
+    let r = &mut a;
+    let k = &mut c;
+    for _ in 0..2 {
+        k = &mut *r;
+        r = &mut *k;
+    }
+    let e = &*k;
+    *r = 7;
+    *e
 }
 ```
 
-Round r15753 closed eleven others, most of them found by pieces of a Weir compiler written in Weir and by reviews told to break a change. A second checker, written in Weir and run on the same programs, found a cursor pointed elsewhere on one path only (decision 15836) and a bound on a variable that outlived a write through an `&mut` taken before it was learned (15835). The compiler's other parts, their tests and their reviews found a callback that suspended on a handler installed inside the one it was handed to (16150), a boxed closure's callee replaced while its arguments ran (15898) and a `for` counter spelled like a variant (15984). A reviewer crossing how a borrow is stored with how its source is then written found a `Mutex`'s payload borrowed past its lock (16240). The others came from the hunts and reviews of those fixes and of the operand and `with` work: 15831, 15832, 15834, 15894 and 16151.
+The same two assignments outside a loop are refused, and so is the read inside the loop's body.
+
+Round r15753 closed every other it met, most of them found by pieces of a Weir compiler written in Weir and by reviews told to break a change. A second checker, written in Weir and run on the same programs, found a cursor pointed elsewhere on one path only (decision 15836) and a bound on a variable that outlived a write through an `&mut` taken before it was learned (15835). The compiler's other parts, their tests and their reviews found a callback that suspended on a handler installed inside the one it was handed to (16150), a boxed closure's callee replaced while its arguments ran (15898) and a `for` counter spelled like a variant (15984). A reviewer crossing how a borrow is stored with how its source is then written found a `Mutex`'s payload borrowed past its lock (16240). The same two sources found a borrow of an element of a call's result, or of a buffer in a field, that outlived a write to it (16183, 16186, 16282); a handler that resumed a continuation it had cancelled (16120, 16280, 16281); and stores that landed behind a second `&mut`: a parameter's (15833), an element's, or one two borrows below a handler's state. The others came from the hunts and reviews of those fixes and of the operand and `with` work: 15831, 15832, 15834, 15894 and 16151.
 
 Round r15433 closed the two listed before it, and older routes of the same family its reviews found (decisions 15433–15520). Where a borrow may be stored past a function, closure, operation or handler boundary is now read from that boundary's types: every place a store can land behind its parameters, results and capabilities (an `&mut`'s target, a lockable mutex's payload, a tracked handle's target, and the same inside what a capability's operations hand out, by result or through an `&mut` parameter) is found by one walk over those types, as the call instantiates them, rather than by one route-specific rule per channel (decision 15433). The routes it closed: an operation lending through an `&mut` parameter, nested or second ones included; a callback or boxed closure called with a lending capability, and a callback literal storing through its own capability parameter; a trait effect's operation declaring no origins, in generic code two layers deep; a call handing one supplied capability's state, or a borrow its state holds, to where another lends; a generic callee reaching a mutex through a trait method; and a function storing a borrow of a capability's state where another lends, then performing the first's operations.
 
@@ -251,7 +236,7 @@ The disagreements found and fixed before 0.1 are listed under [Interpreter and n
 - `std::math` gives musl's bits, not glibc's: `1.0.exp()` prints `2.7182818284590455`, one unit in the last place above `f64::E`, where Rust on Linux prints `2.718281828459045`, and `tanh` can be two units off; the bits are the same on every target and under `weir run`. `powi` gives `powf`'s result, more accurate than Rust's repeated multiplication, so the last bits can differ from Rust's.
 - Collections: `BTreeMap`, `BTreeSet`, `BufIntoIter` and `Chars` have no `rev` or `next_back`, no iterator has `cycle`, and `BTreeMap::range` takes two `Bound`s rather than a Rust range, an empty range where the start lies past the end (Rust panics); `BTreeMap::check` and `BTreeStats` are public, for tests. `Deque` has no `as_slices` or `make_contiguous`. `std::base64`'s `encode` and `decode`, and `Notify`, `Channel` and `Watch`, serve only the caller's region. A Core W file, which has no modules, may take a `HeapDrain` or `MapDrain` apart and skip its glue, leaving the heap or map in its draining state: its own bookkeeping, never memory.
 - `std::sync`: a permit taken with `acquire` and held across a wait is lost if the task is cancelled there (`acquire_permit` answers a `Permit`, which an abort or a cancelled wait gives back); `weir explore` of a program in which `get_or_init` races `try_set` on a `Pool`'s threads may report paths that never end, since the task that meets the setter mid-write yields until it finishes.
-- Cancelling a scope's tasks (`Tasks.cancel`, `cancel_scope`, `race`, `race_within`): a task cancelled while it waits inside `shield { … }`, or whose cleanup waits on its executor there, stops the whole program ("cancel of a suspension inside `shield`"), as under `stop()`. A task parked under a key returns from `park` as if woken and is cancelled at its next suspension, so code calling `park` directly must look again at what it waits for, as `std::sync`'s waits do. A task whose only waits are the ends of scopes it opens is not cancelled by its own scope's cancel. Under `std::sim`'s `world` and `net_world` a sleeping task wakes before its time when its scope is cancelled, and `race_within` looks at its `Join`s every 1/32 of its deadline, so it can answer up to that much world time after a value was set and a losing task can run that long first. Under `std::net::Blocking` a cancel reaches no network call already waiting in the kernel and no sleep: each `sleep` there returns at once, so a task that only sleeps and computes runs on and the scope's exit waits for it. Natively a fork-join scope costs about 94 instructions for its cancellation: a loop of 20,000 scopes of two forks each executes 3.9% more instructions than it does without it (decisions 14681–14683).
+- Cancelling a scope's tasks (`Tasks.cancel`, `cancel_scope`, `race`, `race_within`): a wait inside `shield { … }` ends as it would have, and the task is cancelled at its next suspension outside; under `std::sim`'s `world` and `net_world`, `stop()` during one stops the whole program ("cancel of a suspension inside `shield`"). A task parked under a key returns from `park` as if woken and is cancelled at its next suspension, so code calling `park` directly must look again at what it waits for, as `std::sync`'s waits do. A task whose only waits are the ends of scopes it opens is not cancelled by its own scope's cancel. Under `std::sim`'s `world` and `net_world` a sleeping task wakes before its time when its scope is cancelled, and `race_within` looks at its `Join`s every 1/32 of its deadline, so it can answer up to that much world time after a value was set and a losing task can run that long first. Under `std::net::Blocking` a cancel reaches no network call already waiting in the kernel; a task that sleeps ends at its `sleep`. Natively a fork-join scope costs about 94 instructions for its cancellation: a loop of 20,000 scopes of two forks each executes 3.9% more instructions than it does without it (decisions 14681–14683).
 - Under `std::task::Pool` with `std::fs::Blocking`, a file operation completes inline on the calling thread and is no scheduling point, so `weir explore` never runs another thread's file operation between two of one thread's, where real threads interleave: a clean search there says nothing about races between the file operations of different threads. Under `std::net::Evented`, whose file operations complete through the device, it does (the review behind decision 11537).
 - `std::args`: an `Arg` is written `Arg<Buf<u8>>` where a program names its type; a long option name longer than 64 bytes never matches `n.is(…)`, and its error shows the first 64 bytes and `…`; `help` aligns by bytes, so a row whose option name is not ASCII is misaligned. `std::log` cuts a message past 1 KiB and ends it with `…`.
 - `std::time`: a `Timestamp` before year 0 or after 9999 prints in the `+012345-…` form, which `parse_rfc3339` refuses, as RFC 3339 has no text for it. `Duration`'s `{:.3?}` is written `d.debug_rounded(3)`: an `f"…"` hole refuses a precision with `?`.

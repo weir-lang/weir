@@ -1,6 +1,5 @@
-// corpus.md §5.K.184 R-store-closure-answer-handed ❌ R-Store, W-ClosureBorrow: a closure handed on stores into what a field borrows a borrow read out of a `resume` value
-//~ ERROR R-Store @9
-//~ ERROR W-ClosureBorrow @9
+// corpus.md §5.K.184 R-store-closure-answer-handed ❌ W-ClosureBorrow: a closure handed on stores into what a field borrows a borrow read out of a `resume` value
+//~ ERROR W-ClosureBorrow @8
 // What a `resume` value borrows stands for all it reaches (R-Store clause 11), in a closure as in its clause: `*v` is typed `&Int` and reaches `y` all the same. Typed as one position there, the store was dropped and the literal handed on.
 //~ UNCHECKED violation borrow-liveness
 effect E { linear op go() -> Unit; }

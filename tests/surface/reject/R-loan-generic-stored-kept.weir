@@ -1,0 +1,41 @@
+// surface-only R-loan-generic-stored-kept ❌ R-Loan: `b.send(&x)` keeps `&x` in the mutex behind `&self`, so `x = 5` ends the loan `b` holds (R-Store clause 9; decision 16262)
+//~ ERROR R-Loan @40
+//~ UNCHECKED violation frozen-referent
+use std::buf::{Buf};
+
+struct Ring<T> {
+    data: Buf<T>,
+    len: usize,
+}
+
+struct Bounded<T> {
+    ring: Mutex<Ring<T>>,
+}
+
+impl<T: copy> Bounded<T> {
+    fn try_send(&self, v: T) -> Bool with Lock, Panic {
+        self.ring.with_lock(|r| {
+            if r.len == 4 {
+                false
+            } else {
+                r.data[r.len] = v;
+                r.len += 1;
+                true
+            }
+        })
+    }
+
+    fn send(&self, v: T) with Lock, Panic {
+        while !self.try_send(v) {}
+    }
+}
+
+fn main() -> Int with Alloc, Lock, Panic {
+    let x = 1; let y = 2;
+    let d: Buf<&Int> = Buf::new();
+    d.push(&y);
+    let b = Bounded { ring: mutex(Ring { data: d, len: 0 }) };
+    b.send(&x);
+    x = 5;
+    b.ring.with_lock(|r| *r.data[0])
+}

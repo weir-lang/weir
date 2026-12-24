@@ -1,6 +1,5 @@
-// corpus.md §5.K.33 R-element-mut-closure-write-ends-sibling-mono ❌ R-Loan: the hand-monomorphised `R-element-mut-closure-write-ends-sibling`
-// The element range `bmc` returns depends on the storage the argument's place reaches by type (`*v`), not on what its elements borrow (decision 644's substitution-oracle fix, R-ShapeStable), so the verdict is the generic case's: the closure's write through `x` may write what `y` reaches through its element, and ends its loan (decision 740; Known gaps "Element pointees"). Static only.
-//~ ERROR R-Loan @21
+// corpus.md §5.K.33 A-element-mut-closure-write-beside-mono ✅ value 11: the hand-monomorphised A-element-mut-closure-write-beside
+//~ OUTCOME value 11
 use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push};
 fn bmut<r: region>(v: &mut Buf<&mut Int>[r], i: usize) -> &mut {v[i]} &mut Int requires i < v.len {
     unsafe { ptr_mut(ptr_offset(v.data, i)) }

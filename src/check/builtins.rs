@@ -1320,7 +1320,8 @@ impl<'p> Checker<'p> {
             let want = p.ty();
             self.expect_ty(&want, &x.ty, a.span);
             if *p == DeviceParam::BufMut {
-                self.write_through_operand(ctx, flow, (a, &x.origins, i + 1), op.name(), span);
+                let value = (&x.ty, &x.origins);
+                self.write_through_operand(ctx, flow, (a, value, i + 1), op.name(), span);
             }
         }
         eff.join(ops.eff);
@@ -1870,8 +1871,10 @@ impl<'p> Checker<'p> {
             Builtin::Simd(op) => op == SimdOp::Store,
             _ => false,
         };
-        if stores && let (Some(a), Some(o)) = (s.args.first(), origins.first()) {
-            self.write_through_operand(ctx, flow, (a, o, 1), s.name, s.span);
+        if stores
+            && let (Some(a), Some(t), Some(o)) = (s.args.first(), tys.first(), origins.first())
+        {
+            self.write_through_operand(ctx, flow, (a, (t, o), 1), s.name, s.span);
         }
         self.finish_panic_site(ctx, flow, s, p, &origins, &mut eff);
         let ret = result(self, ctx, flow, target, &tys);
@@ -2007,8 +2010,18 @@ impl<'p> Checker<'p> {
         let what = "`replace`";
         let a = self.check_args(ctx, flow, &pts, ArgTypes::Checked, args, span, what, &[]);
         self.forget_handed(ctx, flow, (&args[0], &pts[0]), &Footprint::All);
-        // It returns what `p` pointed to: what the arguments reach here (R-Escape clause 1).
-        let origins = ctx.reach_atoms(flow, &a.all_origins());
+        // It returns what `p` pointed to: what the arguments reach here (R-Escape clause 1), but
+        // not the borrow of that storage `p` itself is, nor a local it lies in, which held it.
+        let mut origins = ctx.reach_atoms(flow, &a.all_origins());
+        for l in ctx.own_loans(flow, &a.origins[0]) {
+            origins.remove(&l);
+            let loan = &ctx.nodes.loans[&l];
+            for x in loan.base.difference(&loan.behind) {
+                if matches!(ctx.locals[*x].kind, LocalKind::Var(_)) {
+                    origins.remove(x);
+                }
+            }
+        }
         ExprInfo::new(t, a.eff).with_origins(origins)
     }
 
