@@ -103,7 +103,7 @@ enum At {
 /// The uses in `body` of the locals `captured` names; `taken` says what a by-value use of an
 /// expression does to the place it is.
 pub fn uses(
-    body: &Block,
+    body: crate::syntax::Child<'_>,
     captured: &dyn Fn(&str) -> bool,
     taken: &dyn Fn(ExprId) -> Taken,
 ) -> Uses {
@@ -112,7 +112,10 @@ pub fn uses(
         taken,
         out: Uses::default(),
     };
-    w.block(body);
+    match body {
+        crate::syntax::Child::Expr(e) => w.expr(e, At::Value),
+        crate::syntax::Child::Block(b) => w.block(b),
+    }
     w.out
 }
 

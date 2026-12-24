@@ -9,7 +9,8 @@
 // is whichever of its literal's instances (`native::closure`).
 use std::buf::{Buf};
 use std::cmp::{Eq, Hash, DeriveEq, DeriveHash};
-use table::{Interned, List, Span, rows};
+use std::id::{Interner, Table};
+use table::{List, Span, rows};
 use native::types::{TyId, Ty, Access, Region, EnvId, ROOT, UNIT, NEVER, NO_TYS};
 use native::index::{Index, Closure, Call, CapUse, EffectAt, Body, Block, Name};
 use native::lower::{Cx, Bound, Local, Part, signature, result_rep, in_memory, bind_caps, bind_params};
@@ -57,21 +58,21 @@ struct Waiting: forget copy {
 }
 
 pub struct Boxes {
-    lits: Interned<Lit>,
+    lits: Interner<u32, Lit>,
     // Each literal's signature, regions forgotten, and the item it is written in.
-    sigs: Buf<TyId>,
-    units: Buf<Name>,
-    choices: Interned<Choice>,
+    sigs: Table<u32, TyId>,
+    units: Table<u32, Name>,
+    choices: Interner<u32, Choice>,
     waiting: Buf<Waiting>,
 }
 
 impl Boxes {
     pub fn new() -> Boxes with Alloc {
         Boxes {
-            lits: Interned::new(),
-            sigs: Buf::new(),
-            units: Buf::new(),
-            choices: Interned::new(),
+            lits: Interner::new(),
+            sigs: Table::new(),
+            units: Table::new(),
+            choices: Interner::new(),
             waiting: Buf::new(),
         }
     }
@@ -83,7 +84,7 @@ impl Boxes {
 
     // The environment literal `n` is written in.
     pub fn written_in(&self, n: u32) -> EnvId with Panic {
-        self.lits.row(n).env
+        self.lits.at(n).env
     }
 }
 
@@ -153,10 +154,10 @@ pub fn boxed(cx: &mut Cx, idx: &Index, caps: Span<CapUse>, at: u32, a: Access, t
     let env = cx.here.env;
     let n = cx.boxes.lits.id(Lit { closure: at, env, vars: tys });
     let sig = signature_of(cx, idx, l, a);
-    if cx.boxes.sigs.len() == usize::from(n) {
+    if cx.boxes.sigs.len() == n.index() {
         let bare = cx.types.bare(sig);
         cx.boxes.sigs.push(bare);
-        cx.boxes.units.push(cx.here.unit)
+        cx.boxes.units.push(cx.here.unit);
     };
     put(Do::Store(Rep::I64, Val::Bits(u64::from(n)), p, 8));
     for v in vars, o in &offsets {
@@ -230,7 +231,7 @@ pub fn boxed_body(cx: &mut Cx, idx: &Index, n: u32, caps: List<Cap>, m: &mut Mir
     Panic,
     Refuse,
 {
-    let i = cx.boxes.lits.row(n);
+    let i = *cx.boxes.lits.at(n);
     let l = idx.closures[usize::from(i.closure)];
     let ret = cx.types.subst(l.ret, i.env);
     let tys: Buf<TyId> = Buf::new();
@@ -241,7 +242,7 @@ pub fn boxed_body(cx: &mut Cx, idx: &Index, n: u32, caps: List<Cap>, m: &mut Mir
     m.start(b"boxed", &params[..], r);
     {
         with Build(m);
-        let unit = cx.boxes.units[usize::from(n)];
+        let unit = *cx.boxes.units.at(n);
         cx.enter(unit, i.env, Body { block: l.body, vars: 0, caps: 0, loops: 0 }, ret);
         let first = place_result(cx, idx, ret);
         for v in rows(&idx.vars, l.vars), k in 0.. {
@@ -321,7 +322,7 @@ pub fn settle(cx: &mut Cx, idx: &Index, m: &mut Mir) -> Bool with
 fn written_by(cx: &Cx, what: What) -> Name with Alloc, Panic {
     match what {
         What::Dispatch(sig) | What::Release(sig) => match literals(cx, sig).first() {
-            Some(&n) => cx.boxes.units[usize::from(n)],
+            Some(&n) => *cx.boxes.units.at(n),
             None => cx.here.unit,
         },
         What::Closure(c) => cx.insts.closure_of(c).unit,
@@ -330,9 +331,9 @@ fn written_by(cx: &Cx, what: What) -> Name with Alloc, Panic {
 }
 
 // The literals of signature `sig`.
-fn literals(cx: &Cx, sig: TyId) -> Buf<u32> with Alloc, Panic {
+fn literals(cx: &Cx, sig: TyId) -> Buf<u32> with Alloc {
     let out: Buf<u32> = Buf::new();
-    for s in &cx.boxes.sigs, n in 0u32.. { if *s == sig { out.push(n) } };
+    for (n, s) in cx.boxes.sigs.enumerate() { if *s == sig { out.push(n) } };
     out
 }
 
@@ -376,7 +377,7 @@ fn dispatcher(cx: &mut Cx, idx: &Index, w: Waiting, sig: TyId, m: &mut Mir) with
 {
     let Ty::Sig(_, _, _, ret) = cx.types.get(sig) else { Panic.panic("a signature") };
     let lits = literals(cx, sig);
-    let params = m.funs[usize::from(w.fun.0)].params.len;
+    let params = m.funs.at(w.fun).params.len;
     m.again(w.fun);
     {
         with Build(m);
@@ -417,11 +418,8 @@ fn chosen(cx: &mut Cx, idx: &Index, w: Waiting, c: ClosureAt, m: &mut Mir) with
     let at = cx.insts.inst(w.fun);
     let (ret, _) = taken(cx, idx, c, at);
     let numbers: Buf<u32> = Buf::new();
-    for n in 0..cx.boxes.choices.len() {
-        let n = u32::try_from(n).expect("a table's rows fit 32 bits");
-        if cx.boxes.choices.row(n).of == c { numbers.push(n) }
-    };
-    let own = retake_cells(cx, m.funs[usize::from(w.fun.0)].params.len);
+    for n in cx.boxes.choices.ids() { if cx.boxes.choices.at(n).of == c { numbers.push(n) } };
+    let own = retake_cells(cx, m.funs.at(w.fun).params.len);
     m.again(w.fun);
     {
         with Build(m);
@@ -430,7 +428,7 @@ fn chosen(cx: &mut Cx, idx: &Index, w: Waiting, c: ClosureAt, m: &mut Mir) with
         for i in first..own { args.push(Val::Param(i)) };
         for n in &numbers, l in &starts {
             put(Do::Label(*l));
-            let what = What::Closure(cx.boxes.choices.row(*n).is);
+            let what = What::Closure(cx.boxes.choices.at(*n).is);
             let f = cx.insts.want(Inst { what, ..at });
             args[0] = load(Rep::Ptr, past(Val::Param(first), 8), 8);
             let to = if first == 1 { To::At(Val::Param(0)) } else { To::Value };
@@ -460,7 +458,7 @@ fn releaser(cx: &mut Cx, idx: &Index, w: Waiting, sig: TyId, m: &mut Mir) with
         let free = Bound { cap, word, effect, region: Region::Elsewhere };
         for n in &lits, l in &starts {
             put(Do::Label(*l));
-            let vars = cx.boxes.lits.row(*n).vars;
+            let vars = cx.boxes.lits.at(*n).vars;
             let (offsets, size, _) = block_of(cx, idx, vars);
             for k in 0..offsets.len() {
                 let t = cx.types.tys(vars)[k];

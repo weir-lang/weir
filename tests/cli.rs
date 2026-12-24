@@ -17248,7 +17248,7 @@ fn messages_name_what_the_author_writes() {
     let (_, _, err) = run("owned.weir", owned, &["check", "--format", "short"]);
     let want = "owned.weir:5:64: error[R-Escape]: `out` holds a borrow of `b`, which ends with this block; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)\n\
                 owned.weir:5:100: note: `b` ends here\n\
-                owned.weir:3:9: note: 4 of the errors reported have this cause: `owned` on `T`, declared here, removes each\n\
+                owned.weir:3:9: note: 3 of the errors reported have this cause: `owned` on `T`, declared here, removes each\n\
                 owned.weir:3:10: help: declare `T: owned`: no value of `T` holds a borrow\n";
     assert!(err.contains(want), "{err}");
     let held = "use std::task::{Pool};\n\n\

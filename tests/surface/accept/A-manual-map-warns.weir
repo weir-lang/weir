@@ -1,0 +1,137 @@
+// surface-only A-manual-map-warns ✅ an `if let` or `match` that writes out `Option::map` is `S-ManualMap`, a warning; one a closure could not stand for is not reported: its body returns, breaks or uses `?`, moves a value of the code around it, writes one capture beside another borrow, rests on a fact established there, answers a borrow, or looks through a reference (surface.md §12)
+//~ WARNING S-ManualMap @26
+//~ WARNING S-ManualMap @31
+//~ WARNING S-ManualMap @41
+//~ WARNING S-ManualMap @46
+//~ OUTCOME value 33
+//~ TRACE
+use std::buf::{Buf};
+
+struct P {
+    n: Int,
+}
+
+struct Cx {
+    ids: Buf<Int>,
+}
+
+impl Cx {
+    fn id(&mut self, n: Int) -> usize with Alloc {
+        self.ids.push(n);
+        self.ids.len()
+    }
+}
+
+fn written(cx: &mut Cx, o: Option<Int>) -> Option<usize> with Alloc {
+    if let Some(x) = o { Some(cx.id(x)) } else { None }
+}
+
+/// The `None` first, a statement before the answer, a pattern that takes the payload apart.
+fn matched(o: Option<(Int, Int)>) -> Option<Int> {
+    match o {
+        None => None,
+        Some((a, b)) => {
+            let c = a +% b;
+            Some(c *% 2)
+        },
+    }
+}
+
+fn chained(c: Bool, o: &Option<Int>) -> Option<Int> {
+    if c { None } else if let Some(x) = *o { Some(x +% 1) } else { None }
+}
+
+/// A `break` of the body's own loop leaves nothing outside it.
+fn looped(o: Option<Int>) -> Option<Int> {
+    match o {
+        Some(n) => Some({
+            let s = 0;
+            loop {
+                s +%= 1;
+                if s >= n { break }
+            };
+            s
+        }),
+        _ => None,
+    }
+}
+
+fn returns(o: Option<Int>) -> Option<Int> {
+    if let Some(x) = o {
+        Some({
+            if x > 3 { return None };
+            x
+        })
+    } else {
+        None
+    }
+}
+
+fn breaks(o: Option<Int>) -> Option<Int> {
+    let r = None;
+    loop {
+        r = if let Some(x) = o {
+            Some({
+                if x > 3 { break };
+                x
+            })
+        } else {
+            None
+        };
+        break
+    };
+    r
+}
+
+fn tries(o: Option<Int>, p: Option<Int>) -> Option<Int> {
+    if let Some(x) = o { Some(x +% p?) } else { None }
+}
+
+fn moves(o: Option<Int>, p: P) -> Option<(P, Int)> {
+    if let Some(x) = o { Some((p, x)) } else { None }
+}
+
+/// The closure, judged alone, would not know that `p` is apart from what it writes.
+fn beside(cx: &mut Cx, p: &P, o: Option<Int>) -> Option<usize> with Alloc {
+    if let Some(x) = o { Some(cx.id(x +% p.n)) } else { None }
+}
+
+fn proved(o: Option<Int>, v: &Buf<Int>, i: usize) -> Option<Int> requires i < v.len() {
+    if let Some(x) = o { Some(v[i] +% x) } else { None }
+}
+
+fn borrows(o: Option<Int>, p: &P) -> Option<&P> {
+    if let Some(_) = o { Some(p) } else { None }
+}
+
+fn generic<T>(o: Option<Int>, t: Option<T>) -> Option<T> {
+    match t {
+        Some(t) => {
+            let _o = o;
+            Some(t)
+        },
+        None => None,
+    }
+}
+
+fn behind(o: &Option<Int>) -> Option<Int> {
+    if let Some(x) = o { Some(*x) } else { None }
+}
+
+fn promised(o: Option<usize>) -> Option<usize> ensures Some(i) => i < 5 {
+    if let Some(x) = o { Some(if x < 4 { x } else { 0 }) } else { None }
+}
+
+fn main() -> Int with Panic, Alloc {
+    let cx = Cx { ids: Buf::new() };
+    let v = Buf::new();
+    v.push(7);
+    let sum = written(&mut cx, Some(3)).unwrap().wrap::<Int>();
+    sum += matched(Some((1, 2))).unwrap() + chained(false, &Some(4)).unwrap();
+    sum += looped(Some(2)).unwrap() + returns(Some(1)).unwrap() + breaks(Some(1)).unwrap();
+    sum += tries(Some(1), Some(1)).unwrap() + moves(Some(1), P { n: 1 }).unwrap().1;
+    sum += if v.len() > 0 { proved(Some(1), &v, 0).unwrap() } else { 0 };
+    sum += borrows(Some(1), &P { n: 1 }).unwrap().n + generic(None, Some(1)).unwrap();
+    sum += beside(&mut cx, &P { n: 1 }, Some(1)).unwrap().wrap::<Int>();
+    sum + behind(&Some(1)).unwrap() + promised(Some(1)).unwrap().wrap::<Int>()
+}

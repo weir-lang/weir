@@ -2,6 +2,7 @@
 // is a type that may hold others. A write made while a trial is open is logged, so undoing the
 // trial undoes it, and dropping the variables the trial made is cutting the tables back.
 use std::buf::{Buf};
+use std::id::{Table};
 use ast::{Lane};
 use elab::types::{CapParam, Leaves, Region, Ty, TyId, Types, Len, INT, U8, F64, VARS, FnTyId};
 use table::{List};
@@ -31,8 +32,8 @@ enum Undo: forget copy {
 }
 
 pub struct Infer {
-    vars: Buf<Solving>,
-    regions: Buf<Placing>,
+    vars: Table<u32, Solving>,
+    regions: Table<u32, Placing>,
     log: Buf<Undo>,
     // How many trials are open.
     trials: u32,
@@ -61,7 +62,7 @@ pub enum Regions: forget copy {
 handler Solved(n: &Infer) for Leaves with Panic {
     fn var(v) {
         let n = self.n;
-        n.vars[usize::from(v)].solution
+        n.vars.at(v).solution
     }
     fn param(_n) {
         None
@@ -75,7 +76,7 @@ handler Solved(n: &Infer) for Leaves with Panic {
 handler Settled(n: &Infer) for Leaves with Panic {
     fn var(v) {
         let n = self.n;
-        let s = n.vars[usize::from(v)];
+        let s = *n.vars.at(v);
         if s.solution.is_some() { return s.solution };
         if let Some(l) = s.lit { return Some(default_of(l)) };
         None
@@ -98,13 +99,13 @@ fn default_of(l: Lit) -> TyId {
 
 impl Infer {
     pub fn new() -> Infer with Alloc {
-        Infer { vars: Buf::new(), regions: Buf::new(), log: Buf::new(), trials: 0 }
+        Infer { vars: Table::new(), regions: Table::new(), log: Buf::new(), trials: 0 }
     }
 
     // Forgets a body, for the next one.
     pub fn clear(&mut self) with Free {
-        self.vars.clear();
-        self.regions.clear();
+        self.vars.truncate(0);
+        self.regions.truncate(0);
         self.log.clear();
         self.trials = 0
     }
@@ -119,16 +120,12 @@ impl Infer {
     }
 
     fn var(&mut self, ts: &mut Types, lit: Option<Lit>) -> TyId with Alloc, Panic {
-        let v = u32::try_from(self.vars.len()).expect("a body has fewer than 2^32 variables");
-        self.vars.push(Solving { solution: None, lit });
-        ts.of(Ty::Var(v))
+        ts.of(Ty::Var(self.vars.push(Solving { solution: None, lit })))
     }
 
     // A region the arguments or the expected type may fix, else `default`.
     pub fn fresh_region(&mut self, default: Region) -> Region with Alloc, Panic {
-        let v = u32::try_from(self.regions.len()).expect("a body has fewer than 2^32 regions");
-        self.regions.push(Placing { solution: None, default });
-        Region::Var(v)
+        Region::Var(self.regions.push(Placing { solution: None, default }))
     }
 
     // Whether what is found is to be undone.
@@ -146,8 +143,8 @@ impl Infer {
         let Snapshot { vars, regions, log } = s;
         while log < self.log.len() {
             match self.log.pop().expect("the log is longer than the snapshot's") {
-                Undo::Type(v, old) => self.vars[usize::from(v)] = old,
-                Undo::Region(v, old) => self.regions[usize::from(v)] = old,
+                Undo::Type(v, old) => *self.vars.at_mut(v) = old,
+                Undo::Region(v, old) => *self.regions.at_mut(v) = old,
             }
         };
         self.vars.truncate(vars);
@@ -167,16 +164,15 @@ impl Infer {
     }
 
     fn set(&mut self, v: u32, s: Solving) with Alloc, Panic {
-        let i = usize::from(v);
-        if self.trials != 0 { self.log.push(Undo::Type(v, self.vars[i])) };
-        self.vars[i] = s
+        if self.trials != 0 { self.log.push(Undo::Type(v, *self.vars.at(v))) };
+        *self.vars.at_mut(v) = s
     }
 
     // `t`, or what it is solved as while it is a variable.
     pub fn shallow(&self, ts: &Types, t: TyId) -> TyId with Panic {
         let t = t;
         while let Ty::Var(v) = ts.get(t) {
-            let Some(u) = self.vars[usize::from(v)].solution else { return t };
+            let Some(u) = self.vars.at(v).solution else { return t };
             t = u
         };
         t
@@ -215,7 +211,7 @@ impl Infer {
     pub fn region(&self, r: Region) -> Region with Panic {
         let r = r;
         while let Region::Var(v) = r {
-            let Some(s) = self.regions[usize::from(v)].solution else { return r };
+            let Some(s) = self.regions.at(v).solution else { return r };
             r = s
         };
         r
@@ -223,7 +219,7 @@ impl Infer {
 
     pub fn settled_region(&self, r: Region) -> Region with Panic {
         match self.region(r) {
-            Region::Var(v) => self.regions[usize::from(v)].default,
+            Region::Var(v) => self.regions.at(v).default,
             r => r,
         }
     }
@@ -231,7 +227,7 @@ impl Infer {
     // The kind of the unsuffixed literal whose open type `t` is.
     pub fn lit(&self, ts: &Types, t: TyId) -> Option<Lit> with Panic {
         let Ty::Var(v) = self.form(ts, t) else { return None };
-        self.vars[usize::from(v)].lit
+        self.vars.at(v).lit
     }
 
     // `t` at its default when it is an unsuffixed literal's open type: what must name a concrete
@@ -239,7 +235,7 @@ impl Infer {
     pub fn default_literal(&mut self, ts: &Types, t: TyId) -> TyId with Alloc, Panic {
         let t = self.shallow(ts, t);
         let Ty::Var(v) = ts.get(t) else { return t };
-        let Some(l) = self.vars[usize::from(v)].lit else { return t };
+        let Some(l) = self.vars.at(v).lit else { return t };
         let d = default_of(l);
         self.set(v, Solving { solution: Some(d), lit: Some(l) });
         d
@@ -287,10 +283,9 @@ impl Infer {
             (Region::Var(v), r) | (r, Region::Var(v)) => (v, r),
             _ => return false,
         };
-        let i = usize::from(v);
-        let old = self.regions[i];
+        let old = *self.regions.at(v);
         if self.trials != 0 { self.log.push(Undo::Region(v, old)) };
-        self.regions[i] = Placing { solution: Some(r), default: old.default };
+        self.regions.at_mut(v).solution = Some(r);
         true
     }
 
@@ -389,7 +384,7 @@ impl Infer {
         Panic,
     {
         let (f, g) = (ts.fn_of(f), ts.fn_of(g));
-        let (cs, ds) = (ts.caps.get(f.caps), ts.caps.get(g.caps));
+        let (cs, ds) = (ts.caps.at(f.caps), ts.caps.at(g.caps));
         for &c in cs, i in 0.. {
             if ds.len() <= i { break };
             let d = ds[i];
@@ -402,11 +397,11 @@ impl Infer {
 
     fn solve(&mut self, ts: &Types, v: u32, t: TyId) -> Bool with Alloc, Panic {
         if self.holds(ts, Some(v), t) { return false };
-        let old = self.vars[usize::from(v)];
+        let old = *self.vars.at(v);
         if let Some(l) = old.lit {
             match (ts.get(t), l) {
                 (Ty::Var(w), _) => {
-                    let to = self.vars[usize::from(w)];
+                    let to = *self.vars.at(w);
                     match (to.lit, l) {
                         (None, _) | (Some(Lit::Int), Lit::Byte) => {
                             self.set(w, Solving { solution: to.solution, lit: Some(l) })

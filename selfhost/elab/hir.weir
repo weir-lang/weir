@@ -8,6 +8,7 @@
 // is applied once. A row is never changed once made, and an undone trial cuts the tables back.
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::id::{DeriveId, Id, Table};
 use ast::{Abi, Destr, Edges, Evaluable, FactOp, GroundSpec, InlineHint, Kind, Mutability};
 use ast::{BoundAttr, BoundOptIn, Policy, Recv as Receiving, Foreign};
 use builtin::{Op as Builtin};
@@ -28,8 +29,11 @@ pub struct TypeId(pub u32): forget copy;
 pub struct FnRow(pub u32): forget copy;
 
 impl Eq for FileId = DeriveEq;
+impl Id for ExprId = DeriveId;
 impl Eq for ExprId = DeriveEq;
 impl Hash for ExprId = DeriveHash;
+impl Id for PatId = DeriveId;
+impl Id for TypeId = DeriveId;
 impl Eq for FnRow = DeriveEq;
 
 // `a::b::X`.
@@ -734,12 +738,12 @@ pub struct Hir {
     pub row_atoms: Buf<RowAtom>,
     pub insides: Buf<Option<Name>>,
     pub origins: Buf<Origin>,
-    pub types: Buf<Type>,
+    pub types: Table<TypeId, Type>,
     pub type_lists: Buf<TypeId>,
     pub assocs: Buf<(Name, TypeId)>,
-    pub exprs: Buf<Expr>,
+    pub exprs: Table<ExprId, Expr>,
     // The first byte of each expression in its file, for a refusal.
-    pub at: Buf<u32>,
+    pub at: Table<ExprId, u32>,
     pub expr_lists: Buf<ExprId>,
     pub stmts: Buf<Stmt>,
     pub inits: Buf<Init>,
@@ -749,7 +753,7 @@ pub struct Hir {
     pub inputs: Buf<Input>,
     pub pieces: Buf<Piece>,
     pub binders: Buf<(PatId, Option<TypeId>)>,
-    pub pats: Buf<Pat>,
+    pub pats: Table<PatId, Pat>,
     pub pat_lists: Buf<PatId>,
     pub fields: Buf<(Name, PatId)>,
     // The `const`s that expressions of the file being built became, which are its last items.
@@ -798,11 +802,11 @@ impl Hir {
             row_atoms: Buf::new(),
             insides: Buf::new(),
             origins: Buf::new(),
-            types: Buf::new(),
+            types: Table::new(),
             type_lists: Buf::new(),
             assocs: Buf::new(),
-            exprs: Buf::new(),
-            at: Buf::new(),
+            exprs: Table::new(),
+            at: Table::new(),
             expr_lists: Buf::new(),
             stmts: Buf::new(),
             inits: Buf::new(),
@@ -812,7 +816,7 @@ impl Hir {
             inputs: Buf::new(),
             pieces: Buf::new(),
             binders: Buf::new(),
-            pats: Buf::new(),
+            pats: Table::new(),
             pat_lists: Buf::new(),
             fields: Buf::new(),
             lifted: Buf::new(),
@@ -824,28 +828,24 @@ impl Hir {
 
     // A row for `e`, written at byte `at`.
     pub fn expr(&mut self, e: Expr, at: u32) -> ExprId with Alloc, Panic {
-        let i = u32::try_from(self.exprs.len()).expect("a program has fewer than 2^32 expressions");
-        self.exprs.push(e);
         self.at.push(at);
-        ExprId(i)
+        self.exprs.push(e)
     }
 
     pub fn get(&self, e: ExprId) -> Expr with Panic {
-        self.exprs[usize::from(e.0)]
+        *self.exprs.at(e)
     }
 
     pub fn at(&self, e: ExprId) -> u32 with Panic {
-        self.at[usize::from(e.0)]
+        *self.at.at(e)
     }
 
     pub fn pat(&mut self, p: Pat) -> PatId with Alloc, Panic {
-        let i = u32::try_from(self.pats.len()).expect("a program has fewer than 2^32 patterns");
-        self.pats.push(p);
-        PatId(i)
+        self.pats.push(p)
     }
 
     pub fn pat_of(&self, p: PatId) -> Pat with Panic {
-        self.pats[usize::from(p.0)]
+        *self.pats.at(p)
     }
 
     // The path of the segments `segs`.
@@ -869,13 +869,11 @@ impl Hir {
     }
 
     pub fn ty(&mut self, t: Type) -> TypeId with Alloc, Panic {
-        let i = u32::try_from(self.types.len()).expect("a program has fewer than 2^32 types");
-        self.types.push(t);
-        TypeId(i)
+        self.types.push(t)
     }
 
     pub fn ty_of(&self, t: TypeId) -> Type with Panic {
-        self.types[usize::from(t.0)]
+        *self.types.at(t)
     }
 
     pub fn fn_row(&self, f: FnRow) -> Fn with Panic {

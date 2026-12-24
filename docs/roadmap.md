@@ -27,27 +27,9 @@ Things a user can meet in 0.1 that are wrong or missing. Each is tracked; fixes 
 
 **Soundness**
 
-One shape is known open: a loop that points each of two `&mut` locals through the other. After it, a borrow taken through one is still accepted once the other has written what it borrows; where they point to boxes, a native binary reads freed memory. `weir check` accepts this program, and `weir run --unchecked` reports `frozen-referent` on it:
+No soundness hole is known open (2026-12-24). The last was two `&mut` locals each pointed through the other in a loop (`k = &mut *r; r = &mut *k`), after which a borrow through one outlived a write through the other (decision 16263).
 
-```weir
-fn main() -> Int {
-    let a = 1;
-    let c = 3;
-    let r = &mut a;
-    let k = &mut c;
-    for _ in 0..2 {
-        k = &mut *r;
-        r = &mut *k;
-    }
-    let e = &*k;
-    *r = 7;
-    *e
-}
-```
-
-The same two assignments outside a loop are refused, and so is the read inside the loop's body.
-
-Round r15753 closed every other it met, most of them found by pieces of a Weir compiler written in Weir and by reviews told to break a change. A second checker, written in Weir and run on the same programs, found a cursor pointed elsewhere on one path only (decision 15836) and a bound on a variable that outlived a write through an `&mut` taken before it was learned (15835). The compiler's other parts, their tests and their reviews found a callback that suspended on a handler installed inside the one it was handed to (16150), a boxed closure's callee replaced while its arguments ran (15898) and a `for` counter spelled like a variant (15984). A reviewer crossing how a borrow is stored with how its source is then written found a `Mutex`'s payload borrowed past its lock (16240). The same two sources found a borrow of an element of a call's result, or of a buffer in a field, that outlived a write to it (16183, 16186, 16282); a handler that resumed a continuation it had cancelled (16120, 16280, 16281); and stores that landed behind a second `&mut`: a parameter's (15833), an element's, or one two borrows below a handler's state. The others came from the hunts and reviews of those fixes and of the operand and `with` work: 15831, 15832, 15834, 15894 and 16151.
+Round r15753 closed every one it met, most of them found by pieces of a Weir compiler written in Weir and by reviews told to break a change. A second checker, written in Weir and run on the same programs, found a cursor pointed elsewhere on one path only (decision 15836) and a bound on a variable that outlived a write through an `&mut` taken before it was learned (15835). The compiler's other parts, their tests and their reviews found a callback that suspended on a handler installed inside the one it was handed to (16150), a boxed closure's callee replaced while its arguments ran (15898) and a `for` counter spelled like a variant (15984). A reviewer crossing how a borrow is stored with how its source is then written found a `Mutex`'s payload borrowed past its lock (16240). The same two sources found a borrow of an element of a call's result, or of a buffer in a field, that outlived a write to it (16183, 16186, 16282); a handler that resumed a continuation it had cancelled (16120, 16280, 16281); and stores that landed behind a second `&mut`: a parameter's (15833), an element's, or one two borrows below a handler's state. The others came from the hunts and reviews of those fixes and of the operand and `with` work: 15831, 15832, 15834, 15894 and 16151.
 
 Round r15433 closed the two listed before it, and older routes of the same family its reviews found (decisions 15433–15520). Where a borrow may be stored past a function, closure, operation or handler boundary is now read from that boundary's types: every place a store can land behind its parameters, results and capabilities (an `&mut`'s target, a lockable mutex's payload, a tracked handle's target, and the same inside what a capability's operations hand out, by result or through an `&mut` parameter) is found by one walk over those types, as the call instantiates them, rather than by one route-specific rule per channel (decision 15433). The routes it closed: an operation lending through an `&mut` parameter, nested or second ones included; a callback or boxed closure called with a lending capability, and a callback literal storing through its own capability parameter; a trait effect's operation declaring no origins, in generic code two layers deep; a call handing one supplied capability's state, or a borrow its state holds, to where another lends; a generic callee reaching a mutex through a trait method; and a function storing a borrow of a capability's state where another lends, then performing the first's operations.
 

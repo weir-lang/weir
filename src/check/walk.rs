@@ -559,7 +559,7 @@ pub fn free_names<'a>(
 
 /// `free_names` of expression `e`: a closure literal's are its `move(…)` list's names and its
 /// start guards', with what its body takes from outside its parameters.
-pub(super) fn free_names_of(e: &Expr) -> HashSet<&str> {
+pub fn free_names_of(e: &Expr) -> HashSet<&str> {
     let mut f = Free::new(None);
     f.expr(e);
     f.out

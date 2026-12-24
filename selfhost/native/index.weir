@@ -9,6 +9,7 @@
 use std::buf::{Buf};
 use std::map::{HashMap};
 use std::cmp::{Eq, Hash, DeriveEq, DeriveHash};
+use std::id::{BitSet, DeriveId, Id, IdMap, Interner, Table};
 use ast::{InlineHint, Kind};
 use token::{IntTy, FloatTy};
 use table::{List, Span, rows};
@@ -41,16 +42,22 @@ pub struct CapVar(pub u32): forget copy;
 
 pub struct LoopId(pub u32): forget copy;
 
+impl Id for Name = DeriveId;
 impl Eq for Name = DeriveEq;
 impl Hash for Name = DeriveHash;
+impl Id for FnId = DeriveId;
 impl Eq for FnId = DeriveEq;
 impl Hash for FnId = DeriveHash;
+impl Id for EffectId = DeriveId;
 impl Eq for EffectId = DeriveEq;
 impl Hash for EffectId = DeriveHash;
+impl Id for HandlerId = DeriveId;
 impl Eq for HandlerId = DeriveEq;
 impl Hash for HandlerId = DeriveHash;
+impl Id for ConstId = DeriveId;
 impl Eq for ConstId = DeriveEq;
 impl Hash for ConstId = DeriveHash;
+impl Id for ForeignId = DeriveId;
 impl Eq for ExprId = DeriveEq;
 impl Hash for ExprId = DeriveHash;
 impl Eq for VarId = DeriveEq;
@@ -593,30 +600,29 @@ pub enum Expr: forget copy {
 }
 
 pub struct Index {
-    names: Buf<Buf<u8>>,
-    name_at: HashMap<Buf<u8>, u32>,
-    // What each name is as an item or a built-in, by its number.
-    items: Buf<Option<Item>>,
-    // Which data types have a home.
-    homes: Buf<Bool>,
-    pub fns: Buf<Fn>,
-    pub datas: Buf<Data>,
+    names: Interner<Name, Buf<u8>>,
+    // The items and built-ins that names are.
+    items: IdMap<Name, Item>,
+    // The data types that have a home.
+    homes: BitSet<DataId>,
+    pub fns: Table<FnId, Fn>,
+    pub datas: Table<DataId, Data>,
     pub variants: Buf<Variant>,
     pub fields: Buf<Field>,
-    pub effects: Buf<Effect>,
+    pub effects: Table<EffectId, Effect>,
     pub op_decls: Buf<OpDecl>,
     pub helds: Buf<Bool>,
-    pub handlers: Buf<Handler>,
+    pub handlers: Table<HandlerId, Handler>,
     pub clauses: Buf<Clause>,
-    pub canons: Buf<Canon>,
+    canons: Table<u32, Canon>,
     pub needs: Buf<Need>,
-    // The last declaration at each key, plus one, and for each the one before it.
+    // The last declaration at each key, and for each the one before it.
     canon_at: HashMap<Key, u32>,
-    canon_before: Buf<u32>,
-    pub consts: Buf<Const>,
+    canon_before: Table<u32, Option<u32>>,
+    pub consts: Table<ConstId, Const>,
     // Those the program's types name as lengths.
     pub lengths: Buf<ConstId>,
-    pub foreigns: Buf<Foreign>,
+    pub foreigns: Table<ForeignId, Foreign>,
     pub cap_params: Buf<CapParam>,
     pub effect_ids: Buf<EffectId>,
     pub tys: Buf<TyId>,
@@ -657,26 +663,25 @@ pub struct Resolved: forget copy {
 impl Index {
     pub fn new() -> Index with Alloc {
         Index {
-            names: Buf::new(),
-            name_at: HashMap::new(),
-            items: Buf::new(),
-            homes: Buf::new(),
-            fns: Buf::new(),
-            datas: Buf::new(),
+            names: Interner::new(),
+            items: IdMap::new(),
+            homes: BitSet::new(),
+            fns: Table::new(),
+            datas: Table::new(),
             variants: Buf::new(),
             fields: Buf::new(),
-            effects: Buf::new(),
+            effects: Table::new(),
             op_decls: Buf::new(),
             helds: Buf::new(),
-            handlers: Buf::new(),
+            handlers: Table::new(),
             clauses: Buf::new(),
-            canons: Buf::new(),
+            canons: Table::new(),
             needs: Buf::new(),
             canon_at: HashMap::new(),
-            canon_before: Buf::new(),
-            consts: Buf::new(),
+            canon_before: Table::new(),
+            consts: Table::new(),
             lengths: Buf::new(),
-            foreigns: Buf::new(),
+            foreigns: Table::new(),
             cap_params: Buf::new(),
             effect_ids: Buf::new(),
             tys: Buf::new(),
@@ -710,56 +715,47 @@ impl Index {
 
     // The number of the name, or the literal's bytes, `b`.
     pub fn name(&mut self, b: &[u8]) -> Name with Alloc, Panic {
-        if let Some(&n) = self.name_at.get_view(b) { return Name(n) };
-        let n = u32::try_from(self.names.len()).expect("a table's rows fit 32 bits");
-        self.names.push(Buf::from_slice(b));
-        self.items.push(None);
-        self.name_at.insert(Buf::from_slice(b), n);
-        Name(n)
+        self.names.id_view(b, |b| b.to_buf())
     }
 
     pub fn text(&self, n: Name) -> &[u8] with Panic {
-        let b = &self.names[usize::from(n.0)];
-        &b[..]
+        self.names.at(n)
     }
 
     // The number of `b`, if the program has it.
     pub fn known(&self, b: &[u8]) -> Option<Name> {
-        Some(Name(*self.name_at.get_view(b)?))
+        self.names.id_of_view(b)
     }
 
     pub fn define(&mut self, b: &[u8], i: Item) with Alloc, Panic {
-        let n = self.name(b);
-        self.items[usize::from(n.0)] = Some(i)
+        self.items.insert(self.name(b), i);
     }
 
     // What item or built-in `n` names, if any.
-    pub fn named(&self, n: Name) -> Option<Item> with Panic {
-        self.items[usize::from(n.0)]
+    pub fn named(&self, n: Name) -> Option<Item> {
+        self.items.get(n).copied()
     }
 
     // `named`, by the name's text.
-    pub fn item(&self, b: &[u8]) -> Option<Item> with Panic {
-        self.named(Name(*self.name_at.get_view(b)?))
+    pub fn item(&self, b: &[u8]) -> Option<Item> {
+        self.named(self.known(b)?)
     }
 
     // Notes that `d` is written with a home: once homes are filled, every homed type is.
-    pub fn home(&mut self, d: DataId) with Alloc, Panic {
-        while self.homes.len() <= usize::from(d.0) { self.homes.push(false) };
-        self.homes[usize::from(d.0)] = true
+    pub fn home(&mut self, d: DataId) with Alloc {
+        self.homes.insert(d);
     }
 
     pub fn homed(&self, d: DataId) -> Bool {
-        let i = usize::from(d.0);
-        if i < self.homes.len() { self.homes[i] } else { false }
+        self.homes.contains(d)
     }
 
     pub fn fun(&self, f: FnId) -> Fn with Panic {
-        self.fns[usize::from(f.0)]
+        *self.fns.at(f)
     }
 
     pub fn data(&self, d: DataId) -> Data with Panic {
-        self.datas[usize::from(d.0)]
+        *self.datas.at(d)
     }
 
     pub fn variant(&self, d: DataId, v: u32) -> Variant with Panic {
@@ -771,15 +767,15 @@ impl Index {
     }
 
     pub fn effect(&self, e: EffectId) -> Effect with Panic {
-        self.effects[usize::from(e.0)]
+        *self.effects.at(e)
     }
 
     pub fn handler(&self, h: HandlerId) -> Handler with Panic {
-        self.handlers[usize::from(h.0)]
+        *self.handlers.at(h)
     }
 
     pub fn constant(&self, c: ConstId) -> Const with Panic {
-        self.consts[usize::from(c.0)]
+        *self.consts.at(c)
     }
 
     pub fn expr(&self, e: ExprId) -> Expr with Panic {
@@ -810,13 +806,10 @@ impl Index {
     }
 
     pub fn add_canon(&mut self, ts: &Types, c: Canon) with Alloc, Panic {
-        let n = u32::try_from(self.canons.len()).expect("a table's rows fit 32 bits");
-        self.canons.push(c);
         let effect = c.effect.effect;
         let key = Key { effect, head: head(ts, ts.tys(c.effect.args)[0]) };
-        self.canon_before.push(self.canon_at.get(&key).copied() ?? 0);
-        self.canon_at.insert(key, n + 1);
-        self.effects[usize::from(effect.0)].canonical = true
+        self.canon_before.push(self.canon_at.insert(key, self.canons.push(c)));
+        self.effects.at_mut(effect).canonical = true
     }
 
     // The canonical handler `canon` declares for `at`, whose arguments are concrete (R-Canon
@@ -843,10 +836,10 @@ impl Index {
         Binds,
     )> with Alloc, Panic {
         for head in [head(ts, this), ANY] {
-            let next = self.canon_at.get(&Key { effect, head }).copied() ?? 0;
-            while next != 0 {
-                let c = self.canons[usize::from(next - 1)];
-                next = self.canon_before[usize::from(next - 1)];
+            let next = self.canon_at.get(&Key { effect, head }).copied();
+            while let Some(i) = next {
+                let c = *self.canons.at(i);
+                next = *self.canon_before.at(i);
                 let b = Binds::new(usize::from(c.generics.types), usize::from(c.generics.regions));
                 if !matched(ts, &mut b, c, 0, this) { continue };
                 if self.determine(ts, c, &mut b, depth) { return Some((c, b)) }

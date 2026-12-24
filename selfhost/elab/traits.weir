@@ -132,10 +132,10 @@ pub fn header(cx: &mut Cx, e: EffectId, text: hir::Item) with Alloc, Panic, Refu
         hir::Item::Effect(h) => {
             let h = cx.hir.effects[usize::from(h)];
             let ps = tparams(cx, h.tparams, Span::none(), in_signature(h.tparams), &mut b);
-            cx.prog.effects[usize::from(e.0)].tparams = ps;
+            cx.prog.effects.at_mut(e).tparams = ps;
             if let Some(d) = h.default {
                 let d = bound(cx, e, d, Site::Clauses);
-                cx.prog.effects[usize::from(e.0)].default = d
+                cx.prog.effects.at_mut(e).default = d
             }
         },
         hir::Item::Trait(h) => {
@@ -144,7 +144,7 @@ pub fn header(cx: &mut Cx, e: EffectId, text: hir::Item) with Alloc, Panic, Refu
             let out: Buf<TParam> = Buf::from_slice(&[open(SELF_PARAM_TY, Sort::Type)]);
             out.extend_from_slice(rows(&cx.prog.tparams, own));
             for &x in rows(&cx.hir.names, h.types) { out.push(open(x, Sort::Type)) };
-            cx.prog.effects[usize::from(e.0)].tparams = put(&mut cx.prog.tparams, &out)
+            cx.prog.effects.at_mut(e).tparams = put(&mut cx.prog.tparams, &out)
         },
         _ => Panic.panic("an effect or a trait"),
     }
@@ -218,7 +218,7 @@ fn effect_ops(cx: &mut Cx, e: EffectId, h: hir::Effect) with Alloc, Panic, Refus
     };
     let ops = put(&mut cx.prog.ops, &out);
     let parents = put(&mut cx.prog.parents, &parents);
-    let row = &mut cx.prog.effects[usize::from(e.0)];
+    let row = cx.prog.effects.at_mut(e);
     row.ops = ops;
     row.parents = parents
 }
@@ -277,7 +277,7 @@ fn trait_ops(cx: &mut Cx, e: EffectId, t: hir::Trait) with Alloc, Panic, Refuse 
             kind,
             params: put(&mut cx.prog.params, &params),
             ret,
-            row: Some(cx.types.effects.list(&effects)),
+            row: Some(cx.types.effects.id(&effects)),
             terminates: m.terminates,
             ensures,
         });
@@ -299,9 +299,9 @@ fn trait_ops(cx: &mut Cx, e: EffectId, t: hir::Trait) with Alloc, Panic, Refuse 
         cx.prog.declare_method(c.name, e)
     };
     let ops = put(&mut cx.prog.ops, &out);
-    let effects = cx.types.effects.list(&supplied);
-    let in_row = cx.types.names.list(&in_row);
-    let row = &mut cx.prog.effects[usize::from(e.0)];
+    let effects = cx.types.effects.id(&supplied);
+    let in_row = cx.types.names.id(&in_row);
+    let row = cx.prog.effects.at_mut(e);
     row.ops = ops;
     let t = row.of_trait.expect("a trait");
     t.effects = effects;
@@ -355,7 +355,7 @@ fn provided(cx: &mut Cx, e: EffectId, i: u32, t: hir::Trait, fns: &mut Buf<Signe
         let core = cx.names.joined(of.core, m.name);
         let id = add_method(cx, of.file, order(of.file, i, part), core, r, this);
         part += 1;
-        let row = &mut cx.prog.fns[usize::from(id.0)];
+        let row = cx.prog.fns.at_mut(id);
         row.public = t.public;
         row.outer = outer;
         cx.prog.declare_method(m.name, e);
@@ -365,7 +365,7 @@ fn provided(cx: &mut Cx, e: EffectId, i: u32, t: hir::Trait, fns: &mut Buf<Signe
     let provided = put(&mut cx.prog.provided, &out);
     let t = of.of_trait.expect("a trait");
     t.provided = provided;
-    cx.prog.effects[usize::from(e.0)].of_trait = Some(t)
+    cx.prog.effects.at_mut(e).of_trait = Some(t)
 }
 
 // `ps` without their traits, which the trait's own capability brings.
@@ -437,9 +437,9 @@ pub fn handler(cx: &mut Cx, id: HandlerId, text: hir::Item) with Alloc, Panic, R
         cx.hir.handlers[usize::from(row_of)].clauses = written
     };
     let clauses = clause_heads(cx, e, args, written, r);
-    let caps = cx.types.caps.list(&b.caps);
+    let caps = cx.types.caps.id(&b.caps);
     let fields = put(&mut cx.prog.params, &fields);
-    let to = &mut cx.prog.handlers[usize::from(id.0)];
+    let to = cx.prog.handlers.at_mut(id);
     to.tparams = ps;
     to.effect = e;
     to.args = args;
@@ -486,7 +486,7 @@ pub fn clause_heads(
             inline: c.inline,
             op: c.op,
             params: put(&mut cx.prog.params, &params),
-            cont: if let Some(k) = c.cont { Some(cx.local_name(k, false)) } else { None },
+            cont: c.cont.map(|k| cx.local_name(k, false)),
             body: None,
         })
     };
@@ -590,14 +590,14 @@ pub fn implement(
         let id = add_method(cx, f, order(f, i, part), core, row, target);
         part += 1;
         cx.prog.add_method(head, g.name, id);
-        let to = &mut cx.prog.fns[usize::from(id.0)];
+        let to = cx.prog.fns.at_mut(id);
         to.public = true;
         to.outer = h.tparams;
         to.types = h.types;
         fns.push(Signed { id, provides: None })
     };
     let id = blank_handler(cx, core, f, i, HandlerText::Impl(text));
-    cx.prog.handlers[usize::from(id.0)].effect = e;
+    cx.prog.handlers.at_mut(id).effect = e;
     let ps = row_params(cx, h.tparams);
     let stand_in = if tr.row.is_some() { Some(enter_impl(cx, id, &ps)) } else { None };
     let b = impl_caps(cx, own, r);
@@ -605,11 +605,7 @@ pub fn implement(
     // A handler with no clause destroys nothing.
     let tps = if own.methods.len == 0 { undropping(cx, tps) } else { tps };
     let tps = narrowed(cx, tps, h.tparams, &b.caps);
-    let rowful = if let Some(s) = stand_in {
-        Some(row_impl(cx, id, target, tps, &ps, s, &mut b))
-    } else {
-        None
-    };
+    let rowful = stand_in.map(|s| row_impl(cx, id, target, tps, &ps, s, &mut b));
     leave(cx);
     // Its `canon` declaration's bounds are the handler's too, so a body may install an `impl` at a
     // type built of a parameter.
@@ -840,9 +836,9 @@ fn fill(
         })
     };
     let clauses = put(&mut cx.prog.clauses, &clauses);
-    let caps = cx.types.caps.list(&b.caps);
+    let caps = cx.types.caps.id(&b.caps);
     let args = cx.types.list(args);
-    let to = &mut cx.prog.handlers[usize::from(id.0)];
+    let to = cx.prog.handlers.at_mut(id);
     to.from = HandlerText::Impl(text);
     to.tparams = ps;
     to.effect = e;

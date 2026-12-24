@@ -4,11 +4,12 @@ use surface::expr::{block, expr, field_name};
 use surface::parse::{Fail, Failed, Parser, Recovery, Span, comma_list, opt_list};
 use surface::token::{Sym, Syntax, Tok};
 use surface::tree::{Kind, Open};
-use surface::ty::{Decl, Site, Tail, Words, bound_expr, clause_param, control_kind, decl_name};
+use surface::ty::{Decl, Site, Tail, bound_expr, clause_param, control_kind, decl_name};
 use surface::ty::{ensure_atoms, fact_atoms, handler_field, is_component, item_ty};
 use surface::ty::{name, opt_row, opt_targs, opt_tparams, opt_within, param, params, qual_name};
 use surface::ty::{qual_name_list, tbounds, ty};
 use surface::word::{Word};
+use std::id::{BitSet};
 use std::string::{String};
 
 // A file's `use`s, then its items.
@@ -45,7 +46,7 @@ fn use_decl(p: &mut Parser) -> Kind with Alloc, Panic, Syntax, Fail {
     // An inline hint is the typed view's to refuse, so the rest is judged.
     let at = p.span();
     let found = attrs(p, Bearer::Item);
-    if found.has(Word::Test) || found.has(Word::Builtin) || found.has(Word::OnAbort) {
+    if [Word::Test, Word::Builtin, Word::OnAbort].iter().any(|w| found.contains(*w)) {
         p.fail_str_at(at, "a `use` takes no attribute")
     };
     p.expect_kw(Word::Use);
@@ -101,15 +102,15 @@ enum Bearer: copy {
 
 // The attributes here, `#[…]` each: those written. A misplaced `#[test]` and what an inline hint's
 // place and form may be are judged after the parse.
-fn attrs(p: &mut Parser, on: Bearer) -> Words with Alloc, Panic, Syntax, Fail {
-    let seen = Words::NONE;
+fn attrs(p: &mut Parser, on: Bearer) -> BitSet<Word> with Alloc, Panic, Syntax, Fail {
+    let seen: BitSet<Word> = BitSet::new();
     while p.at_attr() {
         let start = p.span();
         let w = p.word_at(2);
         let taken = (w, on) is (Word::Inline | Word::Builtin, _)
             | (Word::Test | Word::OnAbort, Bearer::Item);
         if !taken { attr_refused(p, w, on) };
-        if !seen.add(w) && w != Word::Inline {
+        if !seen.insert(w) && w != Word::Inline {
             p.bump();
             p.bump();
             let m = String::from_fmt(
@@ -157,10 +158,10 @@ fn item(p: &mut Parser) -> Kind with Alloc, Panic, Syntax, Fail {
     let public = p.eat_kw(Word::Pub);
     // `const fn`: the `const` stays in the item's node.
     if p.is_kw(Word::Const) && p.word_at(1) == Word::Fn { p.bump_kw() };
-    if found.has(Word::OnAbort) && !p.is_kw(Word::Struct) {
+    if found.contains(Word::OnAbort) && !p.is_kw(Word::Struct) {
         p.fail_str("`#[on_abort = …]` applies only to struct declarations")
     };
-    if found.has(Word::Builtin) {
+    if found.contains(Word::Builtin) {
         if !public { p.expected("`pub` after `#[builtin]`") };
         return builtin_item(p)
     };
@@ -304,7 +305,7 @@ fn members(p: &mut Parser, of: Members) with Alloc, Panic, Syntax, Fail {
 
 fn member(p: &mut Parser, of: Members) -> Kind with Alloc, Panic, Syntax, Fail {
     let at = p.span();
-    let builtin = attrs(p, Bearer::Member).has(Word::Builtin);
+    let builtin = attrs(p, Bearer::Member).contains(Word::Builtin);
     match of {
         Members::Impl | Members::ImplTrait => (),
         _ => {
@@ -357,11 +358,11 @@ fn effect_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 fn effect_default(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     let n = p.open(Kind::EffectDefault);
     p.bump_kw();
-    let seen = Words::NONE;
+    let seen: BitSet<Word> = BitSet::new();
     while p.word().is_policy() {
         let w = p.word();
         let at = p.ident();
-        if !seen.add(w) {
+        if !seen.insert(w) {
             p.fail_at(at, String::from_fmt(f"duplicate bound attribute `{w.text()}`"))
         }
     };
@@ -440,7 +441,7 @@ pub fn const_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 // `;`, or where an `invariant` or a `drop` starts.
 fn type_attrs(p: &mut Parser, what: Word) with Alloc, Panic, Syntax, Fail {
     if !p.eat_sym(Sym::Colon) { return };
-    let (seen, has_destr) = (Words::NONE, false);
+    let (seen, has_destr): (BitSet<Word>, Bool) = (BitSet::new(), false);
     while !p.is_sym(Sym::LBrace)
         && !p.is_sym(Sym::Semi)
         && !p.is_kw(Word::Invariant)
@@ -449,14 +450,14 @@ fn type_attrs(p: &mut Parser, what: Word) with Alloc, Panic, Syntax, Fail {
     {
         let w = p.word();
         if w == Word::Align && p.is_sym_at(1, Sym::LParen) {
-            if !seen.add(w) {
+            if !seen.insert(w) {
                 p.fail(String::from_fmt(f"duplicate {what.text()} attribute `align`"))
             };
             align_attr(p);
             continue
         };
         if w == Word::Unsafe && what == Word::Struct {
-            if !seen.add(w) { p.fail_str("duplicate struct attribute `unsafe portable`") };
+            if !seen.insert(w) { p.fail_str("duplicate struct attribute `unsafe portable`") };
             let n = p.open(Kind::UnsafePortable);
             p.bump_kw();
             p.expect_kw(Word::Portable);
@@ -473,7 +474,7 @@ fn type_attrs(p: &mut Parser, what: Word) with Alloc, Panic, Syntax, Fail {
                 has_destr = true;
                 twice
             },
-            Word::Fix | Word::Affine | Word::Copy => !seen.add(w),
+            Word::Fix | Word::Affine | Word::Copy => !seen.insert(w),
             _ => {
                 let m = String::from_fmt(f"unknown {what.text()} attribute `{p.text(at)}`");
                 p.fail_at(at, m)
@@ -733,9 +734,9 @@ fn handler_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
     opt_tparams(p, Site::Handler);
     opt_list(p, Sym::LParen, Sym::RParen, handler_field);
     if p.eat_sym(Sym::Colon) {
-        let seen = Words::NONE;
+        let seen: BitSet<Word> = BitSet::new();
         while !p.is_kw(Word::For) && !p.is_eof() {
-            seen.add(handler_attr(p, seen));
+            seen.insert(handler_attr(p, &seen));
         };
         if seen.is_empty() { p.expected("handler attribute") }
     };
@@ -754,7 +755,7 @@ fn handler_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
 }
 
 // One attribute of a handler, which has those of `seen`.
-fn handler_attr(p: &mut Parser, seen: Words) -> Word with Alloc, Panic, Syntax, Fail {
+fn handler_attr(p: &mut Parser, seen: &BitSet<Word>) -> Word with Alloc, Panic, Syntax, Fail {
     let n = p.open(Kind::HandlerAttr);
     let w = p.word();
     let at = p.ident();
@@ -766,11 +767,13 @@ fn handler_attr(p: &mut Parser, seen: Words) -> Word with Alloc, Panic, Syntax, 
             p.fail_at(at, m)
         },
     };
-    if seen.has(w) { p.fail_at(at, String::from_fmt(f"duplicate handler attribute `{w.text()}`")) };
-    if w == Word::Model && seen.has(Word::Link) {
+    if seen.contains(w) {
+        p.fail_at(at, String::from_fmt(f"duplicate handler attribute `{w.text()}`"))
+    };
+    if w == Word::Model && seen.contains(Word::Link) {
         p.fail_str_at(at, "a handler is `link` or `model`, not both")
     };
-    if w == Word::Link && seen.has(Word::Model) {
+    if w == Word::Link && seen.contains(Word::Model) {
         p.fail_str_at(at, "a handler is `model` or `link`, not both")
     };
     p.close(n);

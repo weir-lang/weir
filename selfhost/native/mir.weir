@@ -9,8 +9,8 @@
 // `with` runs as a continuation and where an op suspends; `native::step` splits the functions they
 // reach and writes them away, so `check` and `emit` read none.
 use std::buf::{Buf};
-use std::map::{HashMap};
 use std::cmp::{DeriveEq, DeriveOrdinal, Eq, Ordinal};
+use std::id::{DeriveId, Id, Interner, Table};
 use ast::{InlineHint};
 use std::string::{Display, Fmt, put_str};
 use native::cpu::{Features, NONE};
@@ -78,12 +78,17 @@ pub enum Val: forget copy {
     Undef,
 }
 
+impl Id for Reg = DeriveId;
 impl Eq for Reg = DeriveEq;
 impl Eq for Slot = DeriveEq;
+impl Id for Label = DeriveId;
 impl Eq for Label = DeriveEq;
+impl Id for FunId = DeriveId;
 impl Eq for FunId = DeriveEq;
 impl Eq for Delim = DeriveEq;
+impl Id for Text = DeriveId;
 impl Eq for Text = DeriveEq;
+impl Id for Global = DeriveId;
 impl Eq for Global = DeriveEq;
 impl Eq for Rt = DeriveEq;
 impl Eq for Val = DeriveEq;
@@ -540,6 +545,8 @@ impl Rt {
 // A C function an `extern` links, by its row in `Mir::imports`.
 pub struct Import(pub u32): forget copy;
 
+impl Id for Import = DeriveId;
+
 // Its symbol, its parameters by `param`'s letters, and what it answers.
 pub struct Imported: forget copy {
     pub symbol: Text,
@@ -751,25 +758,24 @@ pub const RESUME: u64 = 0;
 pub const CANCEL: u64 = 1;
 
 pub struct Mir {
-    pub funs: Buf<Fun>,
+    pub funs: Table<FunId, Fun>,
     pub code: Buf<Inst>,
     pub reps: Buf<Rep>,
     pub slots: Buf<Storage>,
     pub args: Buf<Val>,
     pub cases: Buf<Case>,
-    pub globals: Buf<Static>,
+    pub globals: Table<Global, Static>,
     // The globals' scalars, by offset within each.
     pub held: Buf<Held>,
-    pub texts: Buf<Buf<u8>>,
-    pub imports: Buf<Imported>,
+    pub texts: Interner<Text, Buf<u8>>,
+    pub imports: Table<Import, Imported>,
     // Whether any function is compiled with CPU features of its own.
     pub featured: Bool,
     // Whether any code names a continuation or shields one: `native::step` has work.
     pub suspends: Bool,
-    text_at: HashMap<Buf<u8>, u32>,
     // The function being built: its number, how many registers and labels it has, and whether the
     // code written now can be reached.
-    at: usize,
+    at: FunId,
     regs: u32,
     labels: u32,
     live: Bool,
@@ -829,20 +835,19 @@ pub fn ends(i: Inst) -> Bool {
 impl Mir {
     pub fn new() -> Mir with Alloc {
         Mir {
-            funs: Buf::new(),
+            funs: Table::new(),
             code: Buf::new(),
             reps: Buf::new(),
             slots: Buf::new(),
             args: Buf::new(),
             cases: Buf::new(),
-            globals: Buf::new(),
+            globals: Table::new(),
             held: Buf::new(),
-            texts: Buf::new(),
-            imports: Buf::new(),
+            texts: Interner::new(),
+            imports: Table::new(),
             featured: false,
             suspends: false,
-            text_at: HashMap::new(),
-            at: 0,
+            at: FunId(0),
             regs: 0,
             labels: 0,
             live: false,
@@ -850,11 +855,7 @@ impl Mir {
     }
 
     pub fn text(&mut self, b: &[u8]) -> Text with Alloc, Panic {
-        if let Some(&n) = self.text_at.get_view(b) { return Text(n) };
-        let n = u32::try_from(self.texts.len()).expect("a table's rows fit 32 bits");
-        self.texts.push(b.to_buf());
-        self.text_at.insert(b.to_buf(), n);
-        Text(n)
+        self.texts.id_view(b, |b| b.to_buf())
     }
 
     // Starts the next function; `Build` writes it and `finish` ends it. Its number is the count
@@ -865,9 +866,9 @@ impl Mir {
         self.reps.extend_from_slice(params);
         let code = Run { at: self.code.len(), len: 0 };
         let slots = Run { at: self.slots.len(), len: 0 };
-        self.at = self.funs.len();
         let (inline, inner, task, features) = (None, false, false, NONE);
-        self.funs.push(Fun { label, params: run, ret, code, slots, inline, inner, task, features });
+        let f = Fun { label, params: run, ret, code, slots, inline, inner, task, features };
+        self.at = self.funs.push(f);
         self.regs = 0;
         self.labels = 0;
         self.live = true
@@ -875,12 +876,12 @@ impl Mir {
 
     // Asks for the calls of the function last started to be inlined as `how`.
     pub fn mark(&mut self, how: Option<InlineHint>) with Panic {
-        self.funs[self.at].inline = how
+        self.funs.at_mut(self.at).inline = how
     }
 
     // Has the function last started compiled with `f`.
     pub fn compiled_with(&mut self, f: Features) with Panic {
-        self.funs[self.at].features = f;
+        self.funs.at_mut(self.at).features = f;
         self.featured |= f != NONE
     }
 
@@ -891,26 +892,26 @@ impl Mir {
     {
         self.start(label, params, ret);
         self.finish();
-        FunId(u32::try_from(self.at).expect("a table's rows fit 32 bits"))
+        self.at
     }
 
     // Has the frame of the function last started be part of its caller's.
     pub fn within(&mut self) with Panic {
-        self.funs[self.at].inner = true
+        self.funs.at_mut(self.at).inner = true
     }
 
     // Has the function last started run only as the task its one piece is.
     pub fn as_task(&mut self) with Panic {
-        self.funs[self.at].task = true
+        self.funs.at_mut(self.at).task = true
     }
 
     // Starts the code of function `f` afresh as one that takes `params` and answers a word alone,
     // its registers and labels numbered past the first `regs` and `labels`.
     pub fn split(&mut self, f: FunId, params: &[Rep], regs: u32, labels: u32) with Alloc, Panic {
         self.again(f);
-        self.funs[self.at].params = Run { at: self.reps.len(), len: params.len() };
+        self.funs.at_mut(self.at).params = Run { at: self.reps.len(), len: params.len() };
         self.reps.extend_from_slice(params);
-        self.funs[self.at].ret = None;
+        self.funs.at_mut(self.at).ret = None;
         self.regs = regs;
         self.labels = labels
     }
@@ -924,19 +925,19 @@ impl Mir {
 
     // Starts the code of function `f` afresh.
     pub fn again(&mut self, f: FunId) with Panic {
-        self.at = usize::from(f.0);
-        self.funs[self.at].code = Run { at: self.code.len(), len: 0 };
-        self.funs[self.at].slots = Run { at: self.slots.len(), len: 0 };
+        self.at = f;
+        let f = self.funs.at_mut(f);
+        f.code = Run { at: self.code.len(), len: 0 };
+        f.slots = Run { at: self.slots.len(), len: 0 };
         self.regs = 0;
         self.labels = 0;
         self.live = true
     }
 
     pub fn finish(&mut self) with Panic {
-        let f = self.funs[self.at];
+        let f = self.funs.at_mut(self.at);
         f.code.len = self.code.len() - f.code.at;
-        f.slots.len = self.slots.len() - f.slots.at;
-        self.funs[self.at] = f
+        f.slots.len = self.slots.len() - f.slots.at
     }
 }
 
@@ -953,26 +954,22 @@ pub handler Build(mut m: &mut Mir) for Code with Alloc, Panic {
         Label(l)
     }
     fn slot(size, align) {
-        let f = self.m.funs[self.m.at];
+        let f = self.m.funs.at(self.m.at);
         let n = u32::try_from(self.m.slots.len() - f.slots.at).expect("a function's slots");
         self.m.slots.push(Storage { size, align });
         Slot(n)
     }
     fn size_slot(s, size, align) {
-        let f = self.m.funs[self.m.at];
+        let f = self.m.funs.at(self.m.at);
         self.m.slots[f.slots.at + usize::from(s.0)] = Storage { size, align }
     }
     fn global(size, align) {
-        let n = u32::try_from(self.m.globals.len()).expect("a program's globals");
-        self.m.globals.push(Static { room: Storage { size, align }, value: None });
-        Global(n)
+        self.m.globals.push(Static { room: Storage { size, align }, value: None })
     }
     fn fixed(size, align, held) {
-        let n = u32::try_from(self.m.globals.len()).expect("a program's globals");
         let run = Run { at: self.m.held.len(), len: held.len() };
         self.m.held.extend_from_slice(held);
-        self.m.globals.push(Static { room: Storage { size, align }, value: Some(run) });
-        Global(n)
+        self.m.globals.push(Static { room: Storage { size, align }, value: Some(run) })
     }
     fn text(b) {
         self.m.text(b)
@@ -1002,11 +999,9 @@ pub handler Build(mut m: &mut Mir) for Code with Alloc, Panic {
     fn import(symbol, params, ret) {
         let symbol = self.m.text(symbol);
         // No two `extern`s link one symbol.
-        for c in &self.m.imports, n in 0u32.. { if c.symbol == symbol { return Import(n) } };
-        let n = u32::try_from(self.m.imports.len()).expect("a table's rows fit 32 bits");
+        for (n, c) in self.m.imports.enumerate() { if c.symbol == symbol { return n } };
         let params = self.m.text(params);
-        self.m.imports.push(Imported { symbol, params, ret });
-        Import(n)
+        self.m.imports.push(Imported { symbol, params, ret })
     }
     fn imported(f, args, value) {
         if self.m.live {
@@ -1281,7 +1276,7 @@ pub fn each_use<F: Fn(Val, Rep)>(m: &Mir, of: Fun, i: Inst, f: F) with F::E, Pan
         },
         First(_, v) | Second(_, v) => f(v, View),
         Inst::Call(_, _, g, args) => {
-            let callee = m.funs[usize::from(g.0)];
+            let callee = *m.funs.at(g);
             for k in 0..args.len {
                 // A missing or extra argument is `check`'s to report.
                 if k < callee.params.len { f(m.args[args.at + k], m.reps[callee.params.at + k]) }
@@ -1297,7 +1292,7 @@ pub fn each_use<F: Fn(Val, Rep)>(m: &Mir, of: Fun, i: Inst, f: F) with F::E, Pan
             }
         },
         Inst::Foreign(_, g, args) => {
-            let letters = m.texts[usize::from(m.imports[usize::from(g.0)].params.0)].as_bytes();
+            let letters = m.texts.at(m.imports.at(g).params).as_bytes();
             for k in 0..args.len {
                 if k < letters.len() {
                     let (r, _) = param(letters[k]);
@@ -1318,7 +1313,7 @@ pub fn each_use<F: Fn(Val, Rep)>(m: &Mir, of: Fun, i: Inst, f: F) with F::E, Pan
         Suspend(p, _, _) | Past(p, _, _) => f(p, Rep::Ptr),
         Open(_, _) | Close | Cancelled(_) | Left(_) | Shield(_) | Inst::Frame(_, _, _) => (),
         Seat(p, g, args) => {
-            let callee = m.funs[usize::from(g.0)];
+            let callee = *m.funs.at(g);
             f(p, Rep::Ptr);
             for k in 0..args.len {
                 if k < callee.params.len { f(m.args[args.at + k], m.reps[callee.params.at + k]) }
@@ -1471,12 +1466,10 @@ pub fn each_def<F: Fn(Reg, Rep)>(m: &Mir, i: Inst, f: F) with F::E, Panic {
         Pair(d, _, _) => f(d, View),
         Inst::Call(v, u, g, _) => {
             f(u, Rep::Ptr);
-            if let Some(v) = v { f(v, m.funs[usize::from(g.0)].ret ?? Memory) }
+            if let Some(v) = v { f(v, m.funs.at(g).ret ?? Memory) }
         },
         Inst::Runtime(v, g, _) => { if let Some(v) = v { f(v, g.sig().ret ?? Memory) } },
-        Inst::Foreign(v, g, _) => {
-            if let Some(v) = v { f(v, m.imports[usize::from(g.0)].ret ?? Memory) }
-        },
+        Inst::Foreign(v, g, _) => { if let Some(v) = v { f(v, m.imports.at(g).ret ?? Memory) } },
         CallAt(u, _, _, _) | Step(u, _, _, _, _) | StepFun(u, _, _, _) => f(u, Rep::Ptr),
         Cancelled(d) => f(d, I1),
         Inst::Frame(n, a, _) => {

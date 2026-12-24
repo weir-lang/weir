@@ -3,6 +3,7 @@
 // of one body, settled, before its values' ends are put in.
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::id::{Interner, Table};
 use std::map::{HashMap};
 use ast::{MatchMode, Mutability};
 use elab::core::{BlockId, Callee, Cap, Node, NodeId, Stmt};
@@ -11,7 +12,7 @@ use elab::lent::{carries};
 use elab::name::{Name, SELF};
 use elab::types::{CapParam, EffectId, NEVER, Ty};
 use elab::walk::{Part, under};
-use table::{Interned, List, Span, rows};
+use table::{List, Span, rows};
 
 // What an operand reads or writes. One spot overlaps another it is, is part of, or holds.
 pub enum Spot: forget copy {
@@ -115,16 +116,16 @@ enum Use: forget copy {
 pub struct Touches {
     // The effect of each capability the body names; none for a name bound to two.
     effects: HashMap<Name, Option<EffectId>>,
-    // The number of each local, capability and region the body names.
-    locals: HashMap<Name, u32>,
+    // The locals, capabilities and regions the body names.
+    locals: Interner<u32, Name>,
     // Of each local, what its `Spot::Behind` may be besides itself.
-    leads: Buf<Buf<Lead>>,
-    steps: Interned<Step>,
-    spots: Interned<Spot>,
+    leads: Table<u32, Buf<Lead>>,
+    steps: Interner<u32, Step>,
+    spots: Interner<u32, Spot>,
     // Of each spot, the one it is a part of.
-    holders: Buf<Option<u32>>,
+    holders: Table<u32, Option<u32>>,
     // Of each spot, the last question it was met in.
-    met: Buf<u32>,
+    met: Table<u32, u32>,
     asked: u32,
 }
 
@@ -142,12 +143,12 @@ impl Touches {
     pub fn new(cx: &mut Cx, caps: List<CapParam>, body: BlockId) -> Touches with Alloc, Panic {
         let t = Touches {
             effects: HashMap::new(),
-            locals: HashMap::new(),
-            leads: Buf::new(),
-            steps: Interned::new(),
-            spots: Interned::new(),
-            holders: Buf::new(),
-            met: Buf::new(),
+            locals: Interner::new(),
+            leads: Table::new(),
+            steps: Interner::new(),
+            spots: Interner::new(),
+            holders: Table::new(),
+            met: Table::new(),
             asked: 0,
         };
         t.declare_caps(cx, caps);
@@ -157,17 +158,17 @@ impl Touches {
     }
 
     fn local(&mut self, x: Name) with Alloc, Panic {
-        if self.locals.contains_key(&x) { return };
-        self.locals.insert(x, u32::try_from(self.leads.len()).expect("few locals"));
-        self.leads.push(Buf::new())
+        if self.locals.id(x).index() == self.leads.len() {
+            self.leads.push(Buf::new());
+        }
     }
 
     fn known(&self, x: Name) -> Option<u32> {
-        self.locals.get(&x).copied()
+        self.locals.id_of(&x)
     }
 
     fn declare_caps(&mut self, cx: &Cx, caps: List<CapParam>) with Alloc, Panic {
-        for c in cx.types.caps.get(caps) { self.declare_cap(c.name, c.effect) }
+        for c in cx.types.caps.at(caps) { self.declare_cap(c.name, c.effect) }
     }
 
     fn declare_cap(&mut self, name: Name, effect: EffectId) with Alloc {
@@ -264,7 +265,7 @@ impl Touches {
     }
 
     fn gives(&mut self, x: Name, to: &Buf<Lead>) with Alloc, Panic {
-        if let Some(i) = self.known(x) { self.leads[usize::from(i)].extend_from_slice(to) }
+        if let Some(i) = self.known(x) { self.leads.at_mut(i).extend_from_slice(to) }
     }
 
     // What the capabilities `caps` hold is written through them.
@@ -295,7 +296,7 @@ impl Touches {
             };
             for l in &into {
                 if let (Spot::Behind(x, _), true) = (l.to, l.written) {
-                    self.leads[usize::from(x)].extend_from_slice(&from)
+                    self.leads.at_mut(x).extend_from_slice(&from)
                 }
             }
         }
@@ -609,24 +610,24 @@ impl Touches {
     // The number of spot `s`; what it is a part of has one too.
     fn number(&mut self, s: Spot) -> u32 with Alloc, Panic {
         let i = self.spots.id(s);
-        if usize::from(i) < self.holders.len() { return i };
+        if i.index() < self.holders.len() { return i };
         self.holders.push(None);
         self.met.push(0);
         let holder = match s {
-            Spot::Local(x, p) if p != WHOLE => Some(Spot::Local(x, self.steps.row(p - 1).up)),
-            Spot::Behind(x, p) if p != WHOLE => Some(Spot::Behind(x, self.steps.row(p - 1).up)),
+            Spot::Local(x, p) if p != WHOLE => Some(Spot::Local(x, self.steps.at(p - 1).up)),
+            Spot::Behind(x, p) if p != WHOLE => Some(Spot::Behind(x, self.steps.at(p - 1).up)),
             _ => None,
         };
         if let Some(h) = holder {
             let h = self.number(h);
-            self.holders[usize::from(i)] = Some(h)
+            *self.holders.at_mut(i) = Some(h)
         };
         i
     }
 
     // The spot that spot `i` is a part of.
     pub fn holder(&self, i: u32) -> Option<u32> with Panic {
-        self.holders[usize::from(i)]
+        *self.holders.at(i)
     }
 
     // `spots`, by number, with what each reaches: what it can write, where `written`.
@@ -636,11 +637,11 @@ impl Touches {
         let left: Buf<Spot> = Buf::from_slice(spots);
         while let Some(s) = left.pop() {
             let i = self.number(s);
-            if self.met[usize::from(i)] == self.asked { continue };
-            self.met[usize::from(i)] = self.asked;
+            if *self.met.at(i) == self.asked { continue };
+            *self.met.at_mut(i) = self.asked;
             all.push(i);
             let Spot::Behind(x, _) = s else { continue };
-            for l in &self.leads[usize::from(x)] { if l.written || !written { left.push(l.to) } }
+            for l in self.leads.at(x) { if l.written || !written { left.push(l.to) } }
         };
         all
     }
@@ -648,11 +649,11 @@ impl Touches {
     // Whether a spot of `a` is one of `b` or part of one.
     fn within(&mut self, a: &Buf<u32>, b: &Buf<u32>) -> Bool with Panic {
         self.asked += 1;
-        for &i in b { self.met[usize::from(i)] = self.asked };
+        for &i in b { *self.met.at_mut(i) = self.asked };
         for &i in a {
             let at = Some(i);
             while let Some(i) = at {
-                if self.met[usize::from(i)] == self.asked { return true };
+                if *self.met.at(i) == self.asked { return true };
                 at = self.holder(i)
             }
         };

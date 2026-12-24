@@ -24,8 +24,8 @@ pub fn bound(cx: &mut Cx, e: EffectId, b: hir::Bound, site: Site) -> BoundId wit
     let opt_in: Buf<BoundOptIn> = Buf::from_slice(rows(&cx.hir.opt_ins, b.opt_in));
     if site.fills_defaults() && !writes_policy(&attrs, &opt_in) {
         let d = cx.types.bound_of(cx.prog.effect(e).default);
-        attrs.extend_from_slice(cx.types.attrs.get(d.attrs));
-        opt_in.extend_from_slice(cx.types.opt_ins.get(d.opt_in))
+        attrs.extend_from_slice(cx.types.attrs.at(d.attrs));
+        opt_in.extend_from_slice(cx.types.opt_ins.at(d.opt_in))
     };
     let kinds: Buf<OpKind> = Buf::new();
     for &(op, kind) in rows(&cx.hir.kinds, b.kinds) { kinds.push(OpKind { op, kind }) };
@@ -33,13 +33,13 @@ pub fn bound(cx: &mut Cx, e: EffectId, b: hir::Bound, site: Site) -> BoundId wit
     for &i in rows(&cx.hir.insides, b.inside) {
         inside.push(if let Some(n) = i { Inside::Name(n) } else { Inside::Captures })
     };
-    let row = if let Some(l) = b.row { Some(row_atoms(cx, l)) } else { None };
+    let row = b.row.map(|l| row_atoms(cx, l));
     let b = Bound {
-        kinds: cx.types.kinds.list(&kinds),
-        attrs: cx.types.attrs.list(&attrs),
-        opt_in: cx.types.opt_ins.list(&opt_in),
+        kinds: cx.types.kinds.id(&kinds),
+        attrs: cx.types.attrs.id(&attrs),
+        opt_in: cx.types.opt_ins.id(&opt_in),
         row,
-        inside: cx.types.insides.list(&inside),
+        inside: cx.types.insides.id(&inside),
     };
     cx.types.bound(b)
 }
@@ -79,13 +79,13 @@ fn row_atoms(cx: &mut Cx, l: Span<hir::RowAtom>) -> List<RowAtom> with Alloc, Pa
         let a = match rows(&cx.hir.row_atoms, l)[i] {
             hir::RowAtom::Name(p) => row_atom(cx, p),
             hir::RowAtom::Rest(except, ground) => {
-                let except = if let Some(ps) = except { Some(effects(cx, ps)) } else { None };
+                let except = except.map(|ps| effects(cx, ps));
                 RowAtom::Rest(except, ground)
             },
         };
         out.push(a)
     };
-    cx.types.atoms.list(&out)
+    cx.types.atoms.id(&out)
 }
 
 pub fn effects(cx: &mut Cx, ps: Span<Path>) -> List<EffectId> with Alloc, Panic, Refuse {
@@ -94,7 +94,7 @@ pub fn effects(cx: &mut Cx, ps: Span<Path>) -> List<EffectId> with Alloc, Panic,
         let p = rows(&cx.hir.paths, ps)[i];
         out.push(effect(cx, p))
     };
-    cx.types.effects.list(&out)
+    cx.types.effects.id(&out)
 }
 
 // A `limit`'s expression, or a `within`'s.
@@ -122,7 +122,7 @@ pub fn limit(cx: &mut Cx, l: Span<Limiting>) -> BoundExpr with Alloc, Panic, Ref
         };
         out.push(t)
     };
-    BoundExpr(cx.types.terms.list(&out))
+    BoundExpr(cx.types.terms.id(&out))
 }
 
 // What a guard `V(p) =>` or `V { f: p } =>` binds: the one name Core W gives the payload, and where
@@ -143,7 +143,7 @@ pub fn facts(cx: &mut Cx, fs: Span<hir::Fact>, r: Reading, ret: TyId) -> Span<Fa
     let out: Buf<Fact> = Buf::new();
     for i in 0..fs.count() {
         let f = rows(&cx.hir.facts, fs)[i];
-        let g = if let Some(p) = f.guard { Some(guard(cx, p, ret)) } else { None };
+        let g = f.guard.map(|p| guard(cx, p, ret));
         let lhs = term(cx, f.lhs, r, &g);
         let rhs = term(cx, f.rhs, r, &g);
         let guard = if let Some(g) = &g { Some((g.of.0, g.of.1, g.binder)) } else { None };
@@ -180,9 +180,9 @@ fn binds(cx: &mut Cx, p: PatId, at: &mut Buf<Name>, out: &mut Buf<(Name, List<Na
 {
     match cx.hir.pat_of(p) {
         Pat::Wild => (),
-        Pat::Bind(n) => out.push((n, cx.types.names.list(at))),
+        Pat::Bind(n) => out.push((n, cx.types.names.id(at))),
         Pat::At(n, q) => {
-            out.push((n, cx.types.names.list(at)));
+            out.push((n, cx.types.names.id(at)));
             binds(cx, q, at, out)
         },
         Pat::Ref(q) => binds(cx, q, at, out),
@@ -229,7 +229,7 @@ fn term(cx: &mut Cx, t: hir::Term, r: Reading, g: &Option<Payload>) -> Term with
         let bound = if let Some(g) = g { payload(g, place[0]) } else { None };
         if let (Some(at), Some(g)) = (bound, g) {
             path.push(g.binder);
-            path.extend_from_slice(cx.types.names.get(at))
+            path.extend_from_slice(cx.types.names.at(at))
         } else {
             path.push(value(cx, place[0], r))
         };
@@ -241,10 +241,10 @@ fn term(cx: &mut Cx, t: hir::Term, r: Reading, g: &Option<Payload>) -> Term with
         consts.push(Addend { negative: a.negative, value: const_named(cx, a.value) })
     };
     Term {
-        path: cx.types.names.list(&path),
+        path: cx.types.names.id(&path),
         negative: t.negative,
         offset: t.offset,
-        consts: cx.types.addends.list(&consts),
+        consts: cx.types.addends.id(&consts),
     }
 }
 
@@ -271,7 +271,7 @@ pub fn origins(cx: &mut Cx, os: Span<hir::Origin>, r: Reading) -> Origins with
         } else {
             Range::Whole
         };
-        out.push(Origin { path: cx.types.names.list(&path), range })
+        out.push(Origin { path: cx.types.names.id(&path), range })
     };
     cx.types.origins_from(&out)
 }

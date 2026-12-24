@@ -80,6 +80,8 @@ pub struct Uses {
     matched: Vec<String>,
     imports: Vec<Import>,
     imported: Bits,
+    /// The `match`es an `Option::map` may stand for (`Unused::Map`).
+    maps: Vec<Unused>,
 }
 
 impl Uses {
@@ -96,6 +98,23 @@ impl Uses {
 
     pub fn judged(&self, file: FileId) -> bool {
         matches!(file, FileId::User(k) if self.judged.get(k as usize) == Some(&true))
+    }
+
+    /// A `match` an `Option::map` may stand for.
+    pub fn map(&mut self, m: Unused) {
+        self.maps.push(m);
+    }
+
+    /// Appends to `out` each `match` an `Option::map` stands for, its text read from `sm`: a
+    /// body with a `?`, which leaves the function and not a closure, is none.
+    pub fn maps(self, sm: &SourceMap, out: &mut Vec<Unused>) {
+        let stays = |m: &Unused| match m {
+            Unused::Map { body, .. } => {
+                (sm.slice(body.arm)).is_some_and(|t| !t.replace("??", "").contains('?'))
+            }
+            _ => true,
+        };
+        out.extend(self.maps.into_iter().filter(stays));
     }
 
     /// A binder written at `at`.
@@ -272,8 +291,25 @@ impl ItemKind {
     }
 }
 
-/// Code that does nothing, with the span an editor fades and, where removing it is mechanical,
-/// what the fix deletes.
+/// Where the `Option` a `match` takes apart stands in the text: after an `if let`'s pattern and
+/// before its block, or from the `match` to its first arm.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MapHead {
+    IfLet(Span),
+    Match(Span),
+}
+
+/// What a `Some` arm answers: the call `Some(e)`, the arm's body, and that body again where it is
+/// a block with statements before the call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MapBody {
+    pub block: Option<Span>,
+    pub arm: Span,
+    pub call: Span,
+}
+
+/// Code that does nothing, or that std has a name for (`Map`), with the span an editor marks
+/// and, where the edit is mechanical, the fix.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Unused {
     /// A `let`, parameter, pattern, closure, `for` or `cont` binder nothing reads, at each place
@@ -303,6 +339,18 @@ pub enum Unused {
     /// A private item no root (`main`, a `pub` item, a `#[test]`, a trait impl or `canon`
     /// declaration) reaches; `at` is its name.
     Item { kind: ItemKind, at: Span },
+    /// An `if let` or `match`, `whole`, that writes out `Option::map`: `scrutinee` with whether
+    /// a method call follows it without parentheses, `param` the payload's pattern. Where the
+    /// body `writes` what the closure would capture, the function's interface says it writes the
+    /// whole of it, where it named the fields, which a caller may rest on.
+    Map {
+        whole: Span,
+        head: MapHead,
+        scrutinee: (Span, bool),
+        param: Span,
+        body: MapBody,
+        writes: bool,
+    },
 }
 
 impl Unused {
@@ -312,6 +360,66 @@ impl Unused {
             Unused::Import { .. } => SRule::UnusedImport,
             Unused::Mut { .. } => SRule::UnusedMut,
             Unused::Item { .. } => SRule::UnusedItem,
+            Unused::Map { .. } => SRule::ManualMap,
+        }
+    }
+
+    /// The `o.map(|p| e)` a `Map` is, read from `sm`; `None` where a comment would be lost.
+    fn as_map(&self, sm: &SourceMap) -> Option<String> {
+        let Unused::Map {
+            whole,
+            head,
+            scrutinee: (scrutinee, chains),
+            param,
+            body,
+            ..
+        } = *self
+        else {
+            return None;
+        };
+        let written = match head {
+            MapHead::IfLet(at) => sm.slice(at)?.trim().strip_prefix('=')?,
+            MapHead::Match(at) => {
+                (sm.slice(at)?.trim().strip_prefix("match"))?.strip_suffix('{')?
+            }
+        };
+        let written = written.trim();
+        // Parentheses around the scrutinee are outside its span.
+        let of = match chains || written.len() > sm.slice(scrutinee)?.len() {
+            true => written.to_string(),
+            false => format!("({written})"),
+        };
+        let call = sm.slice(body.call)?;
+        let value = (call.strip_prefix("Some(")?.strip_suffix(')')?).trim();
+        let value = value.strip_suffix(',').unwrap_or(value);
+        let answer = match body.block {
+            Some(at) => {
+                let text = sm.slice(at)?;
+                let lo = (body.call.lo - at.lo) as usize;
+                format!("{}{value}{}", &text[..lo], &text[lo + call.len()..])
+            }
+            None => value.to_string(),
+        };
+        let map = format!("{of}.map(|{}| {answer})", sm.slice(param)?);
+        let comments = |t: &str| t.matches("//").count() + t.matches("/*").count();
+        if comments(sm.slice(whole)?) != comments(&map) {
+            return None;
+        }
+        // After an `else` only a block or another `if` stands.
+        let before = |n: u32| {
+            sm.slice(Span {
+                lo: whole.lo.saturating_sub(n),
+                hi: whole.lo,
+                ..whole
+            })
+        };
+        match before(16)
+            .or_else(|| before(5))?
+            .trim_end()
+            .ends_with("else")
+        {
+            true => Some(format!("{{ {map} }}")),
+            false => Some(map),
         }
     }
 
@@ -402,11 +510,28 @@ impl Unused {
                 });
                 (at, msg, fix)
             }
+            Unused::Map {
+                whole,
+                scrutinee: (scrutinee, _),
+                writes,
+                ..
+            } => {
+                let at = Span {
+                    hi: scrutinee.hi,
+                    ..whole
+                };
+                let msg = "this writes out `Option::map`: `None` stays `None`, and `Some` holds what is made of the value";
+                let fix = self
+                    .as_map(sm)
+                    .map(|map| EditFix::one("write the `map`".into(), !writes, whole, map));
+                (at, msg.to_string(), fix)
+            }
         };
         let mut w = SurfaceError::new(self.rule(), at, msg);
         w.fix = fix.map(Box::new);
         w.notes.extend(note);
-        w.tag = Some(Tag::Unnecessary);
+        // What an editor fades does nothing; a `map` written out does.
+        w.tag = (self.rule() != SRule::ManualMap).then_some(Tag::Unnecessary);
         w
     }
 }

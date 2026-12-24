@@ -7,9 +7,9 @@
 use std::buf::{Buf};
 use std::clone::{Clone, DeriveClone};
 use std::cmp::{DeriveEq, Eq};
-use check::bits::{Bits};
+use std::id::{BitSet};
 use check::cx::{Code, Cx, LocalId, Self_};
-use check::decl::{Param, count};
+use check::decl::{Param};
 use check::edge;
 use check::held;
 use check::kind::{Owns, parts};
@@ -27,7 +27,7 @@ use table::{Span, rows};
 // Storage declared before it holds a value, and those of its fields that are set.
 struct Unset {
     local: LocalId,
-    set: Bits,
+    set: BitSet<usize>,
     // Whether it is what `local`, an `&out` parameter, points to.
     out: Bool,
 }
@@ -40,7 +40,7 @@ pub enum At {
     Gone,
     Whole,
     // Storage not whole, and its fields that are set.
-    Set(Bits),
+    Set(BitSet<usize>),
     // Nothing is known of it.
     Vague,
 }
@@ -58,9 +58,9 @@ impl At {
 // The state of one path, its locals by number.
 pub struct Flow {
     // Those that hold their value.
-    owned: Bits,
+    owned: BitSet<LocalId>,
     // Those nothing is reported of: a path into here did what is not known to them.
-    vague: Bits,
+    vague: BitSet<LocalId>,
     unset: Buf<Unset>,
     // The node of the unit's graph it left from (check::origin).
     node: NodeId,
@@ -92,8 +92,8 @@ impl Clone for Round = DeriveClone;
 impl Flow {
     pub fn new() -> Flow with Alloc {
         Flow {
-            owned: Bits::new(),
-            vague: Bits::new(),
+            owned: BitSet::new(),
+            vague: BitSet::new(),
             unset: Buf::new(),
             node: NodeId(0),
             truths: Truths::new(),
@@ -108,12 +108,12 @@ impl Flow {
     }
 
     pub fn holds(&self, l: LocalId) -> Bool {
-        self.owned.has(l.0)
+        self.owned.contains(l)
     }
 
     // Whether nothing is known of `l`.
     pub fn is_vague(&self, l: LocalId) -> Bool {
-        self.vague.has(l.0)
+        self.vague.contains(l)
     }
 
     pub fn at(&self, l: LocalId) -> At with Alloc, Panic {
@@ -144,16 +144,18 @@ impl Flow {
         match more {
             Whole => {
                 self.unset.swap_remove_checked(i);
-                self.owned.adds(l.0)
+                self.owned.insert(l);
             },
-            Set(s) => self.unset[i].set.joins(s),
+            Set(s) => {
+                self.unset[i].set.union_with(s);
+            },
             Gone | Vague => (),
         }
     }
 
     // The value of `l`, or what of it is set, is gone.
     pub fn ends(&mut self, l: LocalId) with Alloc, Panic {
-        self.owned.drops(l.0);
+        self.owned.remove(l);
         if let Some(i) = self.unset_at(l) {
             self.unset.swap_remove_checked(i);
         }
@@ -177,22 +179,22 @@ impl Flow {
 
 // Local `l` holds a value from here on.
 pub fn holds(cx: &mut Cx, l: LocalId) with Alloc, Panic {
-    cx.here.flow.owned.adds(l.0);
+    cx.here.flow.owned.insert(l);
     if let Some(i) = cx.here.flow.unset_at(l) {
         cx.here.flow.unset.swap_remove_checked(i);
     }
 }
 
 // Local `l` is declared and holds nothing yet.
-pub fn declared(cx: &mut Cx, l: LocalId) with Alloc, Panic {
-    cx.here.flow.owned.drops(l.0);
-    cx.here.flow.unset.push(Unset { local: l, set: Bits::new(), out: false })
+pub fn declared(cx: &mut Cx, l: LocalId) with Alloc {
+    cx.here.flow.owned.remove(l);
+    cx.here.flow.unset.push(Unset { local: l, set: BitSet::new(), out: false })
 }
 
 // What `&out` parameter `l` points to holds nothing yet.
 pub fn declared_out(cx: &mut Cx, l: LocalId) with Alloc {
     cx.here.outs.push(l);
-    cx.here.flow.unset.push(Unset { local: l, set: Bits::new(), out: true })
+    cx.here.flow.unset.push(Unset { local: l, set: BitSet::new(), out: true })
 }
 
 // Whether `l` is an `&out` parameter whose referent is not whole.
@@ -269,8 +271,8 @@ pub fn sets(cx: &mut Cx, l: LocalId, i: usize, n: usize) with Alloc, Panic {
     let Some(at) = cx.here.flow.unset_at(l) else { return };
     begins(cx, l);
     let set = &mut cx.here.flow.unset[at].set;
-    set.adds(count(i));
-    if set.all(count(n)) { holds(cx, l) }
+    set.insert(i);
+    if set.len() == n { holds(cx, l) }
 }
 
 // The code sets some of `l`, which is not whole, by what takes it as unset.
@@ -281,12 +283,12 @@ fn begins(cx: &mut Cx, l: LocalId) with Alloc {
 // Whether field `i` of `l`, which is not whole, is set.
 pub fn is_set(cx: &Cx, l: LocalId, i: usize) -> Bool with Panic {
     let Some(at) = cx.here.flow.unset_at(l) else { return true };
-    cx.here.flow.unset[at].set.has(count(i))
+    cx.here.flow.unset[at].set.contains(i)
 }
 
 // Nothing more is reported of `l`.
-pub fn forgets(cx: &mut Cx, l: LocalId) with Alloc, Panic {
-    cx.here.flow.vague.adds(l.0)
+pub fn forgets(cx: &mut Cx, l: LocalId) with Alloc {
+    cx.here.flow.vague.insert(l);
 }
 
 // Keeps a fault of the path, at `line`.
@@ -368,9 +370,9 @@ fn empties(cx: &mut Cx, l: LocalId) -> Bool with Alloc, Panic {
         // Whatever it held, it holds nothing from here on.
         if cx.here.flow.is_vague(l) {
             cx.here.flow.ends(l);
-            cx.here.flow.vague.drops(l.0)
+            cx.here.flow.vague.remove(l);
         };
-        cx.here.flow.owned.drops(l.0)
+        cx.here.flow.owned.remove(l);
     };
     held
 }
@@ -419,7 +421,7 @@ pub fn unknown(cx: &mut Cx) with Alloc, Panic {
 
 // An abort may cut the path before or after the code sets a local that is not whole here: what it
 // finds there is not judged.
-pub fn cuts(cx: &mut Cx) with Alloc, Panic {
+pub fn cuts(cx: &mut Cx) with Alloc {
     for &l in &cx.here.flow.parts() { forgets(cx, l) }
 }
 
@@ -432,7 +434,9 @@ pub fn restores(cx: &mut Cx, p: Option<Flow>, late: usize) with Alloc, Panic {
 
 // A closure of this code is run: what its literals moved of their captures is gone.
 pub fn emptied(cx: &mut Cx) with Panic {
-    for i in 0..cx.here.taken.len() { cx.here.flow.owned.drops(cx.here.taken[i].0) }
+    for &l in &cx.here.taken {
+        cx.here.flow.owned.remove(l);
+    }
 }
 
 // A value of type `t` is stored over.
@@ -534,20 +538,22 @@ pub fn ends(cx: &mut Cx, line: u32, end: u32) with Alloc, Panic {
 }
 
 // Whether a field of `t`, among those in `set`, must be ended.
-fn fields_owe(cx: &mut Cx, t: TyId, set: &Bits) -> Bool with Alloc, Panic {
+fn fields_owe(cx: &mut Cx, t: TyId, set: &BitSet<usize>) -> Bool with Alloc, Panic {
     let Ty::Named(d, home, args) = cx.ty(t) else { return false };
     let ts: Buf<TyId> = Buf::new();
     parts(&cx.prog, &mut cx.types, d, home, args, &mut ts);
-    for &f in &ts, i in 0u32.. { if set.has(i) && owes(cx, f) { return true } };
+    for &f in &ts, i in 0.. { if set.contains(i) && owes(cx, f) { return true } };
     false
 }
 
 // Whether one of them, dropped, releases an owner.
-fn fields_release(cx: &mut Cx, t: TyId, set: &Bits) -> Bool with Alloc, Panic {
+fn fields_release(cx: &mut Cx, t: TyId, set: &BitSet<usize>) -> Bool with Alloc, Panic {
     let Ty::Named(d, home, args) = cx.ty(t) else { return false };
     let ts: Buf<TyId> = Buf::new();
     parts(&cx.prog, &mut cx.types, d, home, args, &mut ts);
-    for &f in &ts, i in 0u32.. { if set.has(i) && cx.owns(f).any(Owns::RELEASED) { return true } };
+    for &f in &ts, i in 0usize.. {
+        if set.contains(i) && cx.owns(f).any(Owns::RELEASED) { return true }
+    };
     false
 }
 
@@ -595,12 +601,12 @@ pub fn joins(cx: &mut Cx, p: Option<Flow>) with Alloc, Panic {
     let q = &p;
     cx.here.flow.truths.meet(&q.truths);
     joins_unset(cx, q);
-    for &l in &cx.here.flow.owned.differing(&q.owned) {
-        let l = LocalId(l);
-        cx.here.flow.owned.drops(l.0);
-        if !(cx.here.flow.is_vague(l) || q.is_vague(l)) { lost(cx, l, cx.at) }
-    };
-    cx.here.flow.vague.joins(&q.vague)
+    let either = cx.here.flow.owned.clone();
+    either.union_with(&q.owned);
+    cx.here.flow.owned.intersect_with(&q.owned);
+    either.difference_with(&cx.here.flow.owned);
+    for l in &either { if !(cx.here.flow.is_vague(l) || q.is_vague(l)) { lost(cx, l, cx.at) } };
+    cx.here.flow.vague.union_with(&q.vague);
 }
 
 fn joins_unset(cx: &mut Cx, q: &Flow) with Alloc, Panic {
@@ -611,9 +617,12 @@ fn joins_unset(cx: &mut Cx, q: &Flow) with Alloc, Panic {
         let bare = cx.here.flow.unset[i].set.is_empty();
         let gone = bare && q.is_gone(l) && !stored_owes(cx, l);
         let u = &cx.here.flow.unset[i];
-        let set = match q.unset_at(l) {
-            Some(j) => u.set.both(&q.unset[j].set),
-            None => if gone { continue } else { Bits::new() },
+        let set: BitSet<usize> = BitSet::new();
+        if let Some(j) = q.unset_at(l) {
+            set = u.set.clone();
+            set.intersect_with(&q.unset[j].set)
+        } else if gone {
+            continue
         };
         next.push(Unset { local: u.local, set, out: u.out })
     };
@@ -621,7 +630,7 @@ fn joins_unset(cx: &mut Cx, q: &Flow) with Alloc, Panic {
         if cx.here.flow.unset_at(u.local).is_some() { continue };
         let gone = u.set.is_empty() && cx.here.flow.is_gone(u.local);
         if gone && !stored_owes(cx, u.local) { continue };
-        next.push(Unset { local: u.local, set: Bits::new(), out: u.out })
+        next.push(Unset { local: u.local, set: BitSet::new(), out: u.out })
     };
     let was = replace(&mut cx.here.flow.unset, next);
     for i in 0..cx.here.flow.unset.len() {
@@ -643,7 +652,7 @@ fn stored_owes(cx: &mut Cx, l: LocalId) -> Bool with Alloc, Panic {
     owes(cx, t)
 }
 
-fn set_in(us: &Buf<Unset>, l: LocalId) -> Option<&{us} Bits> {
+fn set_in(us: &Buf<Unset>, l: LocalId) -> Option<&{us} BitSet<usize>> {
     for u in us { if u.local == l { return Some(&u.set) } };
     None
 }
@@ -656,7 +665,7 @@ enum Parted: forget copy {
     Partly,
 }
 
-fn parted(a: Option<&Bits>, b: Option<&Bits>) -> Parted {
+fn parted(a: Option<&BitSet<usize>>, b: Option<&BitSet<usize>>) -> Parted {
     let same = match (a, b) {
         (Some(a), Some(b)) => *a == *b,
         (None, None) => true,
@@ -764,7 +773,7 @@ pub fn again(cx: &mut Cx, head: &mut Flow, outside: usize, line: u32) with Alloc
         match (head.holds(l), cx.here.flow.holds(l)) {
             (true, false) => if head.unset_at(l).is_none() {
                 fault(cx, Rule::Move, line);
-                head.owned.drops(l.0)
+                head.owned.remove(l);
             },
             (false, true) => lost(cx, l, line),
             _ => (),

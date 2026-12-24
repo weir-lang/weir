@@ -23,6 +23,7 @@ impl BodyLowerer<'_> {
             self.errors.extend(unsolved);
         }
         self.finalize_block_ast(block);
+        self.judge_maps(block);
     }
 
     /// Whether this body, or the environment since it started, reported an error: its program

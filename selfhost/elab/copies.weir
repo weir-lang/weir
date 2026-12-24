@@ -2,6 +2,7 @@
 // each that no `impl` of `Clone` names, a generic one where its type arguments are `copy`. It is
 // of the program where the type and `Clone` are, whoever asks for it (elab::reach).
 use std::buf::{Buf};
+use std::id::{BitSet};
 use ast::{Destr, Mutability};
 use elab::clauses::{own};
 use elab::core::{HandlerId};
@@ -17,10 +18,9 @@ pub fn clones(cx: &mut Cx) with Alloc, Panic {
     let Some(Item::Effect(e)) = cx.prog.item(CLONE) else { return };
     let Some(Item::Handler(h)) = cx.prog.item(COPY_CLONE) else { return };
     let written = clone_of(cx, e);
-    for &done in &written, i in 0u32.. {
-        let d = DataId(i);
+    for d in cx.prog.datas.ids() {
         let row = cx.prog.data(d);
-        let skip = done || !row.copy || row.order.file == PRELUDE.file;
+        let skip = written.contains(d) || !row.copy || row.order.file == PRELUDE.file;
         if skip || cx.prog.is_lost(Item::Data(d)) { continue };
         let seen: Buf<(TyId, Bool)> = Buf::new();
         let holds = held(cx, d);
@@ -56,19 +56,18 @@ fn declare(cx: &mut Cx, d: DataId, order: Order, e: EffectId, h: HandlerId) with
         next: None,
         kin: None,
     });
-    cx.prog.datas[usize::from(d.0)].cloned = Some(c)
+    cx.prog.datas.at_mut(d).cloned = Some(c)
 }
 
-// Whether each type has a `canon` of trait `e`.
-fn clone_of(cx: &Cx, e: EffectId) -> Buf<Bool> with Alloc, Panic {
-    let out: Buf<Bool> = Buf::new();
-    for _ in &cx.prog.datas { out.push(false) };
+// The types that have a `canon` of trait `e`.
+fn clone_of(cx: &Cx, e: EffectId) -> BitSet<DataId> with Alloc, Panic {
+    let out: BitSet<DataId> = BitSet::new();
     let next = cx.prog.canons_of(e);
     while let Some(c) = next {
         let c = cx.prog.canon(c);
         next = c.next;
         if let Ty::Named(d, _, _) = cx.types.get(cx.types.tys(c.args)[0]) {
-            out[usize::from(d.0)] = true
+            out.insert(d);
         }
     };
     out

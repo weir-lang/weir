@@ -5,38 +5,8 @@ use surface::parse::{Brace, Dots, Fail, Parser, Span, comma_list, opt_list};
 use surface::token::{Sym, Syntax, Tok};
 use surface::tree::{Kind};
 use surface::word::{Word};
-use std::cmp::{Ordinal};
+use std::id::{BitSet};
 use std::string::{String};
-
-// A set of words, where a list takes each once.
-pub struct Words: copy {
-    bits: [u64; 3],
-}
-
-impl Words {
-    pub const NONE: Words = Words { bits: [0; 3] };
-
-    // Adds `w`; whether it was not there.
-    pub fn add(&mut self, w: Word) -> Bool with Panic {
-        let i = w.ordinal();
-        let bit = 1u64 << (i % 64).wrap::<u32>();
-        let k = i / 64;
-        if 3 <= k { return false };
-        let fresh = self.bits[k] & bit == 0;
-        self.bits[k] |= bit;
-        fresh
-    }
-
-    pub fn has(&self, w: Word) -> Bool with Panic {
-        let i = w.ordinal();
-        let k = i / 64;
-        k < 3 && self.bits[k] >> (i % 64).wrap::<u32>() & 1 == 1
-    }
-
-    pub fn is_empty(&self) -> Bool {
-        self.bits[0] | self.bits[1] | self.bits[2] == 0
-    }
-}
 
 // What a name declares.
 pub enum Decl: copy {
@@ -153,16 +123,16 @@ fn effect_param(p: &mut Parser, site: Site) with Alloc, Panic, Syntax, Fail {
 
 // Bounds joined by `+`, each once, one destruction kind among them.
 pub fn tbounds(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
-    let (seen, has_destr) = (Words::NONE, false);
+    let (seen, has_destr): (BitSet<Word>, Bool) = (BitSet::new(), false);
     loop {
         let w = p.word();
         let destr = is_destr(w);
-        let again = if destr { has_destr } else { seen.has(w) };
+        let again = if destr { has_destr } else { seen.contains(w) };
         tbound(p, w, again);
         if destr {
             has_destr = true
         } else if w != Word::Name {
-            seen.add(w);
+            seen.insert(w);
         };
         if !p.eat_sym(Sym::Plus) { return }
     }
@@ -320,11 +290,11 @@ fn bound_decl(p: &mut Parser) with Alloc, Panic, Syntax, Fail {
             p.close(n)
         })
     };
-    let seen = Words::NONE;
+    let seen: BitSet<Word> = BitSet::new();
     while at_bound_word(p) {
         let w = p.word();
         let at = p.ident();
-        if !seen.add(w) {
+        if !seen.insert(w) {
             p.fail_at(at, String::from_fmt(f"duplicate bound attribute `{w.text()}`"))
         };
         match w {

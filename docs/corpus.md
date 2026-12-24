@@ -6749,6 +6749,12 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **R-loan-guard-closure-report** ❌ R-Loan: a guard no abort runs, holding a closure whose code uses an ended loan and then another, of other storage, that the same call ends, reports both
 
+**A-loan-loop-exchange** ✅ value 7: the cursors of R-loan-loop-exchange, written through the last one and read through the one it was taken from, which ends it (decision 16263)
+
+**R-loan-loop-exchange** ❌ R-Loan: cursors re-pointed at each other in a loop: an iteration takes its loans anew, through those the ones before took, so a use of one cursor ends what was borrowed through the other as with the body written out (ledger row 62; decision 16263)
+
+**R-loan-loop-exchange-forms** ❌ R-Loan: R-loan-loop-exchange over a field and one iteration, over three cursors in a `loop`, and with the first cursor written and the second read (decision 16263)
+
 **A-loan-mut-behind-inner** ✅ R-Loan clause 21: `&mut *t`, `t: &mut &mut Int`, lends the `&mut` there, so a borrow or a write of `**t` on another path does not end it, and a later write through it is the next writer
 
 **R-loan-mut-behind-inner** ❌ R-Loan clause 21: A-loan-mut-behind-inner's neighbour uses the borrow of `**t` after a write through the `&mut &mut` borrow lands there, or replaces the `&mut` it goes through and uses it

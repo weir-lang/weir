@@ -1,6 +1,7 @@
 // The program's first function, which the C `main` runs once the runtime is started: it fills the
 // `const`s' globals, calls the program's `main`, and reports how that ended, a value by its type.
 use std::buf::{Buf};
+use std::id::{BitSet, IdMap};
 use std::string::{String};
 use ast::{Count};
 use table::{rows};
@@ -9,7 +10,7 @@ use native::index::{Index, FnId, Sort};
 use native::lower::{Cx, Filled, in_memory, result_rep};
 use native::layout::{Tag};
 use native::expr::{signed};
-use native::mir::{Mir, Build, Code, FunId, Rep, Val, Cast, Test, Rt, Case, Inst as Do};
+use native::mir::{Mir, Build, Code, FunId, Global, Rep, Val, Cast, Test, Rt, Case, Inst as Do};
 use native::mir::{cast, load, past, select, test, each_use};
 use refuse::{Refuse, refuse};
 
@@ -36,7 +37,7 @@ pub fn start(cx: &mut Cx, idx: &Index, main: FnId, m: &mut Mir) -> FunId with
     Panic,
     Refuse,
 {
-    let f = FunId(u32::try_from(m.funs.len()).expect("a table's rows fit 32 bits"));
+    let f = m.funs.next_id();
     let ret = cx.types.subst(idx.fun(main).ret, ROOT);
     let first = order(m, &cx.inits);
     let none: Buf<Rep> = Buf::new();
@@ -97,10 +98,10 @@ fn unwound(cx: &Cx, u: Val) with Code {
 // The initialisers `inits` in the order to run them: each after those of the globals it reads, in
 // the functions it calls too. The checker refused a `const` that reads itself.
 fn order(m: &Mir, inits: &Buf<Filled>) -> Buf<FunId> with Alloc, Panic, Refuse {
-    let w = Walk { by: Buf::new(), seen: Buf::new(), out: Buf::new() };
-    for _ in &m.globals { w.by.push(None) };
-    for i in inits { w.by[usize::from(i.global.0)] = Some(i.by) };
-    for _ in &m.funs { w.seen.push(false) };
+    let w = Walk { by: IdMap::new(), seen: BitSet::new(), out: Buf::new() };
+    for i in inits {
+        w.by.insert(i.global, i.by);
+    };
     for i in inits { visit(m, &mut w, i.by, true) };
     let Walk { out, .. } = w;
     out
@@ -108,15 +109,14 @@ fn order(m: &Mir, inits: &Buf<Filled>) -> Buf<FunId> with Alloc, Panic, Refuse {
 
 struct Walk {
     // The initialiser that fills each global.
-    by: Buf<Option<FunId>>,
-    seen: Buf<Bool>,
+    by: IdMap<Global, FunId>,
+    seen: BitSet<FunId>,
     out: Buf<FunId>,
 }
 
 fn visit(m: &Mir, w: &mut Walk, f: FunId, fills: Bool) with Alloc, Panic, Refuse {
-    if w.seen[usize::from(f.0)] { return };
-    w.seen[usize::from(f.0)] = true;
-    let fun = m.funs[usize::from(f.0)];
+    if !w.seen.insert(f) { return };
+    let fun = *m.funs.at(f);
     let read: Buf<Val> = Buf::new();
     for k in fun.code.at..fun.code.at + fun.code.len {
         let i = m.code[k];
@@ -135,15 +135,13 @@ fn visit(m: &Mir, w: &mut Walk, f: FunId, fills: Bool) with Alloc, Panic, Refuse
             // The checker's evaluation traced nothing, and took none of the run's coins.
             Do::Runtime(_, _, _) => refuse(
                 "a `const` whose evaluation would show",
-                m.texts[usize::from(fun.label.0)].as_bytes(),
+                m.texts.at(fun.label).as_bytes(),
             ),
             _ => (),
         };
         each_use(m, fun, i, |v, _| read.push(v));
         while let Some(v) = read.pop() {
-            if let Val::Global(g) = v {
-                if let Some(by) = w.by[usize::from(g.0)] { visit(m, w, by, true) }
-            }
+            if let Val::Global(g) = v { if let Some(&by) = w.by.get(g) { visit(m, w, by, true) } }
         }
     }
     if fills { w.out.push(f) }

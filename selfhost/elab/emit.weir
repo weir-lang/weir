@@ -133,7 +133,7 @@ pub fn order_of(cx: &Cx, i: Item) -> Option<Order> with Panic {
         Item::Effect(e) => cx.prog.effect(e).order,
         Item::Handler(h) => cx.prog.handler(h).order,
         Item::Const(c) => cx.prog.const_of(c).order,
-        Item::Limit(l) => cx.prog.limits[usize::from(l.0)].order,
+        Item::Limit(l) => cx.prog.limits.at(l).order,
         Item::Variant(d, _) => cx.prog.data(d).order,
         Item::Canon(c) => cx.prog.canon(c).order,
         Item::Builtin(_) => return None,
@@ -148,7 +148,7 @@ pub fn name_of(cx: &Cx, i: Item) -> Name with Panic {
         Item::Effect(e) => cx.prog.effect(e).core,
         Item::Handler(h) => cx.prog.handler(h).core,
         Item::Const(c) => cx.prog.const_of(c).core,
-        Item::Limit(l) => cx.prog.limits[usize::from(l.0)].core,
+        Item::Limit(l) => cx.prog.limits.at(l).core,
         Item::Variant(d, k) => cx.prog.variant(d, k).core,
         // It has none: its trait's.
         Item::Canon(c) => cx.prog.effect(cx.prog.canon(c).effect).core,
@@ -169,7 +169,7 @@ pub fn block(cx: &Cx, b: BlockId) -> ast::Block with Alloc, Panic, Refuse {
             Stmt::Expr(n) => ast::Stmt::Expr(expr(cx, n)),
         })
     };
-    let tail = if let Some(n) = b.tail { Some(Box::new(expr(cx, n))) } else { None };
+    let tail = b.tail.map(|n| Box::new(expr(cx, n)));
     ast::Block { stmts, tail }
 }
 
@@ -266,7 +266,7 @@ fn expr(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Refuse {
         Node::Discard(x) => Expr::Discard(text(cx, x)),
         Node::Forget(x) => Expr::Forget(text(cx, x)),
         Node::Destroy(cs, x) => {
-            let caps = if let Some(cs) = cs { Some(cap_args(cx, cs)) } else { None };
+            let caps = cs.map(|cs| cap_args(cx, cs));
             Expr::Destroy(Box::new(ast::DestroyExpr { caps, var: text(cx, x) }))
         },
         Node::Event(x) => Expr::Event(boxed(cx, x)),
@@ -297,11 +297,9 @@ fn expr(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Refuse {
             for &a in rows(&cx.core.arms, arms) { out.push(arm(cx, a)) };
             Expr::Match(m, boxed(cx, x), out)
         },
-        Node::Return(x, _) => {
-            Expr::Return(if let Some(x) = x { Some(boxed(cx, x)) } else { None })
-        },
+        Node::Return(x, _) => { Expr::Return(x.map(|x| boxed(cx, x))) },
         Node::Break(l, x, _) => {
-            let x = if let Some(x) = x { Some(boxed(cx, x)) } else { None };
+            let x = x.map(|x| boxed(cx, x));
             Expr::Break(maybe(cx, l), x)
         },
         Node::Continue(l) => Expr::Continue(maybe(cx, l)),
@@ -312,7 +310,7 @@ fn expr(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Refuse {
                     (text(cx, cx.prog.data(d).core), ast::NewInit::Struct(inits(cx, fs)))
                 },
                 NewInit::Variant(d, i, es) => {
-                    let es = if let Some(es) = es { Some(exprs(cx, es)) } else { None };
+                    let es = es.map(|es| exprs(cx, es));
                     (text(cx, cx.prog.variant(d, i).core), ast::NewInit::Variant(es))
                 },
                 NewInit::Value(x) => (String::new(), ast::NewInit::Value(boxed(cx, x))),
@@ -355,7 +353,7 @@ fn expr(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Refuse {
         },
         Node::Closure(k) => {
             let rparams: Buf<String> = Buf::new();
-            for &r in cx.types.names.get(k.regions) { rparams.push(text(cx, r)) };
+            for &r in cx.types.names.at(k.regions) { rparams.push(text(cx, r)) };
             let params: Buf<ast::Param> = Buf::new();
             for q in rows(&cx.core.params, k.params) {
                 let held = ast::Held::No;
@@ -372,7 +370,7 @@ fn expr(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Refuse {
             };
             let moves: Buf<ast::Moved> = Buf::new();
             for m in rows(&cx.core.moves, k.moves) {
-                let guard = if let Some(g) = m.guard { Some(guard(cx, g)) } else { None };
+                let guard = m.guard.map(|g| guard(cx, g));
                 moves.push(ast::Moved { name: text(cx, m.name), guard })
             };
             let (row, ret, body) = (fn_caps(cx, k.caps), ty(cx, k.ret), block(cx, k.body));
@@ -404,7 +402,7 @@ fn expr(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Refuse {
         },
         Node::VariantLit(x) => Expr::VariantLit(text(cx, x)),
         Node::VariantMatch(m) => {
-            let otherwise = if let Some(x) = m.otherwise { Some(boxed(cx, x)) } else { None };
+            let otherwise = m.otherwise.map(|x| boxed(cx, x));
             let only = otherwise.is_none();
             let w = ast::VariantMatch {
                 mutability: m.mutability,

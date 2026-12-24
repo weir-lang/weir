@@ -7,6 +7,7 @@
 // here and there an item is its row's number.
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::id::{DeriveId, Id, Table};
 use std::map::{HashMap};
 use std::set::{HashSet};
 use ast::{Abi, Destr, Evaluable, FactOp, Foreign, InlineHint, Kind, Policy, Recv};
@@ -19,6 +20,7 @@ use table::{List, Span, rows};
 
 pub struct CanonId(pub u32): forget copy;
 
+impl Id for CanonId = DeriveId;
 impl Eq for CanonId = DeriveEq;
 impl Hash for CanonId = DeriveHash;
 
@@ -365,13 +367,13 @@ pub struct Declaring: forget copy {
 }
 
 pub struct Prog {
-    pub fns: Buf<Fn>,
-    pub datas: Buf<Data>,
-    pub effects: Buf<Effect>,
-    pub handlers: Buf<Handler>,
-    pub consts: Buf<Const>,
-    pub canons: Buf<Canon>,
-    pub limits: Buf<Limit>,
+    pub fns: Table<FnId, Fn>,
+    pub datas: Table<DataId, Data>,
+    pub effects: Table<EffectId, Effect>,
+    pub handlers: Table<HandlerId, Handler>,
+    pub consts: Table<ConstId, Const>,
+    pub canons: Table<CanonId, Canon>,
+    pub limits: Table<LimitId, Limit>,
     pub tparams: Buf<TParam>,
     pub canon_bounds: Buf<CanonBound>,
     pub params: Buf<Param>,
@@ -398,7 +400,7 @@ pub struct Prog {
     // A struct's fields and an enum's variants, by their places in it.
     parts: HashMap<Member, u32>,
     // The traits declaring each method, last first, and each trait's `canon`s.
-    declaring: Buf<Declaring>,
+    declaring: Table<u32, Declaring>,
     by_method: HashMap<Name, u32>,
     by_trait: HashMap<EffectId, CanonId>,
     by_kin: HashMap<Kin, CanonId>,
@@ -409,20 +411,16 @@ pub struct Prog {
     lost: HashSet<Item>,
 }
 
-fn row_of(n: usize) -> u32 with Panic {
-    u32::try_from(n).expect("a program has fewer than 2^32 items of a kind")
-}
-
 impl Prog {
     pub fn new() -> Prog with Alloc {
         Prog {
-            fns: Buf::new(),
-            datas: Buf::new(),
-            effects: Buf::new(),
-            handlers: Buf::new(),
-            consts: Buf::new(),
-            canons: Buf::new(),
-            limits: Buf::new(),
+            fns: Table::new(),
+            datas: Table::new(),
+            effects: Table::new(),
+            handlers: Table::new(),
+            consts: Table::new(),
+            canons: Table::new(),
+            limits: Table::new(),
             tparams: Buf::new(),
             canon_bounds: Buf::new(),
             params: Buf::new(),
@@ -443,7 +441,7 @@ impl Prog {
             methods: HashMap::new(),
             assoc_consts: HashMap::new(),
             parts: HashMap::new(),
-            declaring: Buf::new(),
+            declaring: Table::new(),
             by_method: HashMap::new(),
             by_trait: HashMap::new(),
             by_kin: HashMap::new(),
@@ -454,63 +452,56 @@ impl Prog {
 
     // Each `add` files a row and, by its Core W name, the item.
     pub fn add_fn(&mut self, f: Fn) -> FnId with Alloc, Panic {
-        let i = FnId(row_of(self.fns.len()));
+        let i = self.fns.push(f);
         self.items.insert(f.core, Item::Fn(i));
-        self.fns.push(f);
         i
     }
 
     pub fn add_data(&mut self, d: Data) -> DataId with Alloc, Panic {
-        let i = DataId(row_of(self.datas.len()));
+        let i = self.datas.push(d);
         self.items.insert(d.core, Item::Data(i));
-        self.datas.push(d);
         i
     }
 
     pub fn add_effect(&mut self, e: Effect) -> EffectId with Alloc, Panic {
-        let i = EffectId(row_of(self.effects.len()));
+        let i = self.effects.push(e);
         self.items.insert(e.core, Item::Effect(i));
-        self.effects.push(e);
         i
     }
 
     pub fn add_handler(&mut self, h: Handler) -> HandlerId with Alloc, Panic {
-        let i = HandlerId(row_of(self.handlers.len()));
+        let i = self.handlers.push(h);
         self.items.insert(h.core, Item::Handler(i));
-        self.handlers.push(h);
         i
     }
 
     pub fn add_const(&mut self, c: Const) -> ConstId with Alloc, Panic {
-        let i = ConstId(row_of(self.consts.len()));
+        let i = self.consts.push(c);
         self.items.insert(c.core, Item::Const(i));
-        self.consts.push(c);
         i
     }
 
     pub fn add_limit(&mut self, l: Limit) -> LimitId with Alloc, Panic {
-        let i = LimitId(row_of(self.limits.len()));
+        let i = self.limits.push(l);
         self.items.insert(l.core, Item::Limit(i));
-        self.limits.push(l);
         i
     }
 
     // A `canon` declaration for `for_data`, found again by its trait (`canons_of`) and by its kin
     // (`kin_of`).
     pub fn add_canon(&mut self, c: Canon, for_data: Option<DataId>) -> CanonId with Alloc, Panic {
-        let i = CanonId(row_of(self.canons.len()));
+        let i = self.canons.next_id();
         let c = c;
         c.next = self.by_trait.get(&c.effect).copied();
         self.by_trait.insert(c.effect, i);
         c.kin = self.by_kin.insert(Kin { of: c.effect, for_data }, i);
-        self.canons.push(c);
-        i
+        self.canons.push(c)
     }
 
     // Forgets the closure declared last: its struct, its handler and its `canon`.
     pub fn retract(&mut self) with Free, Panic {
-        let kin = Some(DataId(row_of(self.datas.len() - 1)));
         self.datas.pop();
+        let kin = Some(self.datas.next_id());
         self.handlers.pop();
         if let Some(c) = self.canons.pop() {
             self.by_kin.remove(&Kin { of: c.effect, for_data: kin });
@@ -525,7 +516,7 @@ impl Prog {
 
     // Gives data `d` its variants or fields, each variant an item of its own.
     pub fn set_shape(&mut self, d: DataId, s: Shape) with Alloc, Panic {
-        self.datas[usize::from(d.0)].shape = s;
+        self.datas.at_mut(d).shape = s;
         let head = Head::Data(d);
         match s {
             Shape::Enum(vs) => {
@@ -557,27 +548,27 @@ impl Prog {
     }
 
     pub fn fn_of(&self, f: FnId) -> Fn with Panic {
-        self.fns[usize::from(f.0)]
+        *self.fns.at(f)
     }
 
     pub fn data(&self, d: DataId) -> Data with Panic {
-        self.datas[usize::from(d.0)]
+        *self.datas.at(d)
     }
 
     pub fn effect(&self, e: EffectId) -> Effect with Panic {
-        self.effects[usize::from(e.0)]
+        *self.effects.at(e)
     }
 
     pub fn handler(&self, h: HandlerId) -> Handler with Panic {
-        self.handlers[usize::from(h.0)]
+        *self.handlers.at(h)
     }
 
     pub fn const_of(&self, c: ConstId) -> Const with Panic {
-        self.consts[usize::from(c.0)]
+        *self.consts.at(c)
     }
 
     pub fn canon(&self, c: CanonId) -> Canon with Panic {
-        self.canons[usize::from(c.0)]
+        *self.canons.at(c)
     }
 
     // The first of `e`'s `canon` declarations; each names the next.
@@ -678,18 +669,16 @@ impl Prog {
     // Trait `e` requires or provides a method named `name`.
     pub fn declare_method(&mut self, name: Name, e: EffectId) with Alloc, Panic {
         let next = self.by_method.get(&name).copied();
-        self.by_method.insert(name, row_of(self.declaring.len()));
-        self.declaring.push(Declaring { of: e, next })
+        self.by_method.insert(name, self.declaring.push(Declaring { of: e, next }));
     }
 
     // The first of the traits declaring a method named `name`; each names the next's row.
     pub fn traits_with(&self, name: Name) -> Option<Declaring> with Panic {
-        let i = *self.by_method.get(&name)?;
-        Some(self.declaring[usize::from(i)])
+        Some(*self.declaring.at(*self.by_method.get(&name)?))
     }
 
     // The next trait declaring a method of the name `d` declares.
     pub fn next_with(&self, d: Declaring) -> Option<Declaring> with Panic {
-        Some(self.declaring[usize::from(d.next?)])
+        Some(*self.declaring.at(d.next?))
     }
 }

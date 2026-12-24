@@ -91,18 +91,11 @@ const RULES: [&str; 69] = [
 ];
 
 /// How many of the reject cases' pairs of `RULES` it reports. It only rises.
-const PAIRS: usize = 3394;
+const PAIRS: usize = 3423;
 
 /// Pairs it reports that `weir check` does not, each with why. `weir check` reports some faults
 /// once, or stops at another rule.
-const EXTRA: [(&str, &str, u32, &str); 16] = [
-    (
-        "R-escape-out-param-sites",
-        "R-Store",
-        13,
-        "a local's borrow left behind an `&mut` parameter, which outlives the unit (R-Store clause \
-         6): `weir check` says R-Escape, by the inner block's end",
-    ),
+const EXTRA: [(&str, &str, u32, &str); 17] = [
     (
         "R-escape-out-param-sites",
         "R-Store",
@@ -110,11 +103,24 @@ const EXTRA: [(&str, &str, u32, &str); 16] = [
         "two stores leave a local's borrow at one exit: `weir check` tells the first, line 23",
     ),
     (
-        "R-frozen-state-fresh-reborrow-of-stale-borrow",
+        "R-loan-param-stored-behind-mut",
         "R-Loan",
-        23,
-        "`w` and `p` borrow one place: told at the read through `p`, not at the write through `w` \
-         before it, line 22",
+        9,
+        "what a callee left behind `p` is a loan of `*t`, which nothing `t` reaches holds: told at \
+         the read through `p`, not at the write that ends it, line 8",
+    ),
+    (
+        "R-loan-param-stored-behind-write",
+        "R-Loan",
+        12,
+        "as R-loan-param-stored-behind-mut: told at the read through `p`, not at the write, line 11",
+    ),
+    (
+        "R-loan-loop-exchange-forms",
+        "R-Loan",
+        21,
+        "told at the write through `r`, whose loan `&*j` ended, as both tell of the loop written out: \
+         `weir check` says the read of `*e`, line 22",
     ),
     (
         "R-loop-closure-warm-loan-ill-typed",

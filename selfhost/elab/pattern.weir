@@ -5,6 +5,7 @@
 // An occurrence is a position in the value matched: the root, or a step from another.
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, DeriveOrd, Eq, Ord};
+use std::id::{DeriveId, Id, Table};
 use elab::name::{Name};
 use elab::types::{DataId};
 use elab::wide::{Wide};
@@ -13,6 +14,7 @@ use token::{IntTy};
 
 pub struct OccId(pub u32): forget copy;
 
+impl Id for OccId = DeriveId;
 impl Eq for OccId = DeriveEq;
 
 pub const ROOT: OccId = OccId(0);
@@ -40,7 +42,9 @@ pub struct Occ: forget copy {
 
 pub struct ResolvedId(pub u32): forget copy;
 
+impl Id for ResolvedId = DeriveId;
 impl Eq for ResolvedId = DeriveEq;
+impl Id for TreeId = DeriveId;
 
 // `_`, whatever wrote it.
 pub const ANY: ResolvedId = ResolvedId(0);
@@ -167,11 +171,11 @@ pub enum Seen: forget copy {
 }
 
 pub struct Match {
-    pub pats: Buf<Pat>,
+    pub pats: Table<ResolvedId, Pat>,
     pub lists: Buf<ResolvedId>,
     pub parts: Buf<(Binder, Step)>,
-    pub occs: Buf<Occ>,
-    pub trees: Buf<Tree>,
+    pub occs: Table<OccId, Occ>,
+    pub trees: Table<TreeId, Tree>,
     pub binds: Buf<Bound>,
     pub slots: Buf<Slot>,
     pub alts: Buf<Alt>,
@@ -183,13 +187,13 @@ pub struct Match {
 }
 
 impl Match {
-    pub fn new() -> Match with Alloc {
+    pub fn new() -> Match with Alloc, Panic {
         let m = Match {
-            pats: Buf::new(),
+            pats: Table::new(),
             lists: Buf::new(),
             parts: Buf::new(),
-            occs: Buf::new(),
-            trees: Buf::new(),
+            occs: Table::new(),
+            trees: Table::new(),
             binds: Buf::new(),
             slots: Buf::new(),
             alts: Buf::new(),
@@ -205,36 +209,33 @@ impl Match {
     }
 
     pub fn pat(&self, p: ResolvedId) -> Pat with Panic {
-        self.pats[usize::from(p.0)]
+        *self.pats.at(p)
     }
 
     pub fn tree(&self, t: TreeId) -> Tree with Panic {
-        self.trees[usize::from(t.0)]
+        *self.trees.at(t)
     }
 
     pub fn occ(&self, o: OccId) -> Occ with Panic {
-        self.occs[usize::from(o.0)]
+        *self.occs.at(o)
     }
 
     pub fn add_pat(&mut self, p: Pat) -> ResolvedId with Alloc, Panic {
         if p is Pat::Any { return ANY };
-        self.pats.push(p);
-        ResolvedId(u32::try_from(self.pats.len() - 1).expect("a `match` has few patterns"))
+        self.pats.push(p)
     }
 
     pub fn add_tree(&mut self, t: Tree) -> TreeId with Alloc, Panic {
-        self.trees.push(t);
-        TreeId(u32::try_from(self.trees.len() - 1).expect("a `match` has few tests"))
+        self.trees.push(t)
     }
 
     // The part of `of` one `step` away.
     pub fn part(&mut self, of: OccId, step: Step) -> OccId with Alloc, Panic {
         // The first is the value matched, no part.
-        for o in &self.occs[1..], i in 1u32.. {
-            if o.of == of && o.step == step { return OccId(i) }
+        for (i, o) in self.occs.enumerate() {
+            if i != ROOT && o.of == of && o.step == step { return i }
         };
-        self.occs.push(Occ { of, step });
-        OccId(u32::try_from(self.occs.len() - 1).expect("a `match` has few positions"))
+        self.occs.push(Occ { of, step })
     }
 
     // Whether `o` is `of` or a part of it.

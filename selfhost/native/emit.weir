@@ -244,9 +244,9 @@ fn leave(t: Name, r: Rep, v: Val, p: Name, align: u64) with Fmt {
 // `start`.
 pub fn module(m: &Mir, start: FunId) with Fmt, Panic {
     declarations(m);
-    for t in &m.texts, i in 0.. { text(i, t.as_bytes()) }
-    for g in &m.globals, i in 0.. { global(m, i, *g) }
-    for f in &m.funs, i in 0.. { function(m, *f, i) }
+    for t in m.texts.iter(), i in 0.. { text(i, t.as_bytes()) }
+    for g in m.globals.iter(), i in 0.. { global(m, i, *g) }
+    for f in m.funs.iter(), i in 0.. { function(m, *f, i) }
     put_str("\ndefine i32 @main(i32 %argc, ptr %argv) nounwind \"probe-stack\"=\"inline-asm\" {\n");
     put_str("  call void @weir_rt_init(i32 %argc, ptr %argv)\n");
     f"  %u = call ptr @f{start.0}()\n  ret i32 0\n}}\n".fmt();
@@ -274,8 +274,8 @@ fn declarations(m: &Mir) with Fmt, Panic {
     for c in &m.imports {
         put_str("declare ");
         result(c.ret);
-        f" @{m.texts[usize::from(c.symbol.0)].as_bytes()}".fmt();
-        letters(m.texts[usize::from(c.params.0)].as_bytes());
+        f" @{m.texts.at(c.symbol).as_bytes()}".fmt();
+        letters(m.texts.at(c.params).as_bytes());
         put_str("\n")
     }
 }
@@ -395,7 +395,7 @@ fn features(f: Fun) with Fmt {
 fn rooms(m: &Mir, f: Fun) with Fmt, Panic {
     for k in f.code.at..f.code.at + f.code.len {
         let Inst::Call(_, _, g, args) = m.code[k] else { continue };
-        let callee = m.funs[usize::from(g.0)];
+        let callee = *m.funs.at(g);
         for j in 0..args.len {
             let r = m.reps[callee.params.at + j];
             if apart(m, r) { room(Room(k, j), r) }
@@ -432,7 +432,7 @@ fn function(m: &Mir, f: Fun, i: usize) with Fmt, Panic {
     };
     f") nounwind \"probe-stack\"=\"inline-asm\"{hint}".fmt();
     features(f);
-    f" {{ ; {m.texts[usize::from(f.label.0)].as_bytes()}\n".fmt();
+    f" {{ ; {m.texts.at(f.label).as_bytes()}\n".fmt();
     for k in 0..f.slots.len {
         let s = m.slots[f.slots.at + k];
         if s.align < PAGE {
@@ -506,7 +506,7 @@ fn inst(m: &Mir, f: Fun, k: usize, i: Inst) with Fmt, Panic {
         First(d, v) => f"  {d} = extractvalue {{ ptr, i64 }} {v}, 0\n".fmt(),
         Second(d, v) => f"  {d} = extractvalue {{ ptr, i64 }} {v}, 1\n".fmt(),
         Inst::Call(value, u, g, args) => {
-            let callee = m.funs[usize::from(g.0)];
+            let callee = *m.funs.at(g);
             for j in 0..args.len {
                 let r = m.reps[callee.params.at + j];
                 if apart(m, r) {
@@ -552,14 +552,14 @@ fn inst(m: &Mir, f: Fun, k: usize, i: Inst) with Fmt, Panic {
             operands(m, s.params, args)
         },
         Inst::Foreign(value, g, args) => {
-            let c = m.imports[usize::from(g.0)];
+            let c = *m.imports.at(g);
             match value {
                 Some(v) => f"  {v} = call ".fmt(),
                 None => put_str("  call "),
             };
             result(c.ret);
-            f" @{m.texts[usize::from(c.symbol.0)].as_bytes()}".fmt();
-            operands(m, m.texts[usize::from(c.params.0)].as_bytes(), args)
+            f" @{m.texts.at(c.symbol).as_bytes()}".fmt();
+            operands(m, m.texts.at(c.params).as_bytes(), args)
         },
         CallAt(u, g, a, how) => f"  {u} = call ptr {g}(ptr {a}, i8 {how})\n".fmt(),
         Open(_, _) | Close | Step(_, _, _, _, _) | Suspend(_, _, _) | Cancelled(_) | Left(_) => {

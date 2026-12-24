@@ -8,10 +8,11 @@
 // (`Region::Bound`), so two types that differ in what they call it are one.
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::id::{DeriveId, Id, Interner, ListInterner, Table};
 use ast::{BoundAttr, BoundOptIn, Count, GroundSpec, Kind, Lane, Mutability, RegionClass};
 use elab::name;
 use elab::name::{Name};
-use table::{Interned, List, Lists};
+use table::{List};
 use token::{FloatTy, IntTy};
 
 pub struct TyId(pub u32): forget copy;
@@ -28,6 +29,7 @@ pub struct ParamId(pub u32): forget copy;
 // A region binder of the program: a region parameter, an owner, an allocator's capability.
 pub struct RegionId(pub u32): forget copy;
 
+impl Id for TyId = DeriveId;
 impl Eq for TyId = DeriveEq;
 impl Hash for TyId = DeriveHash;
 impl Eq for DataId = DeriveEq;
@@ -173,12 +175,14 @@ impl Eq for Len = DeriveEq;
 impl Hash for Len = DeriveHash;
 impl Eq for Ty = DeriveEq;
 impl Hash for Ty = DeriveHash;
+impl Id for FnTyId = DeriveId;
 impl Eq for FnTyId = DeriveEq;
 impl Hash for FnTyId = DeriveHash;
 impl Eq for FnTy = DeriveEq;
 impl Hash for FnTy = DeriveHash;
 impl Eq for CapTy = DeriveEq;
 impl Hash for CapTy = DeriveHash;
+impl Id for BoundId = DeriveId;
 impl Eq for BoundId = DeriveEq;
 impl Hash for BoundId = DeriveHash;
 impl Eq for Bound = DeriveEq;
@@ -247,35 +251,35 @@ effect Leaves {
 }
 
 pub struct Types {
-    rows: Interned<Ty>,
-    marks: Buf<Mentions>,
-    tys: Lists<TyId>,
-    fns: Interned<FnTy>,
-    bounds: Interned<Bound>,
-    pub caps: Lists<CapTy>,
-    pub names: Lists<Name>,
-    pub kinds: Lists<OpKind>,
-    pub attrs: Lists<BoundAttr>,
-    pub opt_ins: Lists<BoundOptIn>,
-    pub atoms: Lists<RowAtom>,
-    pub insides: Lists<Inside>,
+    rows: Interner<TyId, Ty>,
+    marks: Table<TyId, Mentions>,
+    tys: ListInterner<List<TyId>, TyId>,
+    fns: Interner<FnTyId, FnTy>,
+    bounds: Interner<BoundId, Bound>,
+    pub caps: ListInterner<List<CapTy>, CapTy>,
+    pub names: ListInterner<List<Name>, Name>,
+    pub kinds: ListInterner<List<OpKind>, OpKind>,
+    pub attrs: ListInterner<List<BoundAttr>, BoundAttr>,
+    pub opt_ins: ListInterner<List<BoundOptIn>, BoundOptIn>,
+    pub atoms: ListInterner<List<RowAtom>, RowAtom>,
+    pub insides: ListInterner<List<Inside>, Inside>,
 }
 
 impl Types {
     pub fn new() -> Types with Alloc, Panic {
         let t = Types {
-            rows: Interned::new(),
-            marks: Buf::new(),
-            tys: Lists::new(),
-            fns: Interned::new(),
-            bounds: Interned::new(),
-            caps: Lists::new(),
-            names: Lists::new(),
-            kinds: Lists::new(),
-            attrs: Lists::new(),
-            opt_ins: Lists::new(),
-            atoms: Lists::new(),
-            insides: Lists::new(),
+            rows: Interner::new(),
+            marks: Table::new(),
+            tys: ListInterner::new(),
+            fns: Interner::new(),
+            bounds: Interner::new(),
+            caps: ListInterner::new(),
+            names: ListInterner::new(),
+            kinds: ListInterner::new(),
+            attrs: ListInterner::new(),
+            opt_ins: ListInterner::new(),
+            atoms: ListInterner::new(),
+            insides: ListInterner::new(),
         };
         let slice = TyId(14);
         for (ty, id) in [
@@ -310,15 +314,15 @@ impl Types {
 
     pub fn of(&mut self, t: Ty) -> TyId with Alloc, Panic {
         let i = self.rows.id(t);
-        if usize::from(i) == self.marks.len() {
+        if i.index() == self.marks.len() {
             let m = self.mentions(t);
-            self.marks.push(m)
+            self.marks.push(m);
         };
-        TyId(i)
+        i
     }
 
     pub fn get(&self, t: TyId) -> Ty with Panic {
-        self.rows.row(t.0)
+        *self.rows.at(t)
     }
 
     // The struct or enum `t` is an instance of.
@@ -327,27 +331,27 @@ impl Types {
     }
 
     pub fn list(&mut self, ts: &[TyId]) -> List<TyId> with Alloc, Panic {
-        self.tys.list(ts)
+        self.tys.id(ts)
     }
 
     pub fn tys(&self, l: List<TyId>) -> &[TyId] with Panic {
-        self.tys.get(l)
+        self.tys.at(l)
     }
 
     pub fn fn_id(&mut self, f: FnTy) -> FnTyId with Alloc, Panic {
-        FnTyId(self.fns.id(f))
+        self.fns.id(f)
     }
 
     pub fn fn_of(&self, f: FnTyId) -> FnTy with Panic {
-        self.fns.row(f.0)
+        *self.fns.at(f)
     }
 
     pub fn bound(&mut self, b: Bound) -> BoundId with Alloc, Panic {
-        BoundId(self.bounds.id(b))
+        self.bounds.id(b)
     }
 
     pub fn bound_of(&self, b: BoundId) -> Bound with Panic {
-        self.bounds.row(b.0)
+        *self.bounds.at(b)
     }
 
     pub fn borrow(&mut self, m: Mutability, t: TyId) -> TyId with Alloc, Panic {
@@ -436,7 +440,7 @@ impl Types {
     }
 
     fn mark(&self, t: TyId) -> Mentions with Panic {
-        self.marks[usize::from(t.0)]
+        *self.marks.at(t)
     }
 
     fn all(&self, ts: List<TyId>) -> Mentions with Panic {
@@ -448,7 +452,7 @@ impl Types {
     fn fn_mark(&self, f: FnTyId) -> Mentions with Panic {
         let f = self.fn_of(f);
         let m = self.all(f.params).and(self.mark(f.ret));
-        for &c in self.caps.get(f.caps) {
+        for &c in self.caps.at(f.caps) {
             m = m.and(self.all(c.args));
             if let Some(r) = c.region { m = m.and(region_mark(r)) }
         };
@@ -467,7 +471,7 @@ impl Types {
             Ty::Named(_, _, us) | Ty::Owner(_, _, us) => out.extend_from_slice(self.tys(us)),
             Ty::Fn(f) | Ty::Dyn(_, _, _, f) => {
                 let f = self.fn_of(f);
-                for c in self.caps.get(f.caps) { out.extend_from_slice(self.tys(c.args)) };
+                for c in self.caps.at(f.caps) { out.extend_from_slice(self.tys(c.args)) };
                 out.extend_from_slice(self.tys(f.params));
                 out.push(f.ret)
             },
@@ -517,7 +521,7 @@ impl Types {
     fn fn_regions(&self, f: FnTyId, depth: u32, out: &mut Buf<Region>) with Alloc, Panic {
         let f = self.fn_of(f);
         let depth = if f.regions == 0 { depth } else { depth + 1 };
-        for &c in self.caps.get(f.caps) {
+        for &c in self.caps.at(f.caps) {
             if let Some(r) = c.region { named(r, depth, out) };
             for &u in self.tys(c.args) { self.regions_under(u, depth, out) }
         };
@@ -531,7 +535,7 @@ impl Types {
         match self.get(t) {
             Ty::Param(p) => param(p) ?? t,
             Ty::Named(d, r, ts) => {
-                let r = if let Some(r) = r { Some(placed(r, what, depth)) } else { None };
+                let r = r.map(|r| placed(r, what, depth));
                 let ts = self.rebuild_all(ts, what, depth);
                 self.of(Ty::Named(d, r, ts))
             },
@@ -585,7 +589,7 @@ impl Types {
                 self.of(Ty::Slots(u, k))
             },
             Ty::Owner(c, r, ts) => {
-                let r = if let Some(r) = r { Some(placed(r, what, depth)) } else { None };
+                let r = r.map(|r| placed(r, what, depth));
                 // What it lists is in its own `home`.
                 let ts = self.rebuild_all(ts, what.without(Mentions::HOME), depth);
                 self.of(Ty::Owner(c, r, ts))
@@ -639,13 +643,13 @@ impl Types {
         Leaves,
     {
         let out: Buf<CapTy> = Buf::new();
-        for i in 0..self.caps.get(l).len() {
-            let c = self.caps.get(l)[i];
+        for i in 0..self.caps.at(l).len() {
+            let c = self.caps.at(l)[i];
             if let Some(r) = c.region { c.region = Some(placed(r, what, depth)) };
             c.args = self.rebuild_all(c.args, what, depth);
             out.push(c)
         };
-        self.caps.list(&out)
+        self.caps.id(&out)
     }
 
     // `t`, of a declaration's signature, as one use of it reads it.

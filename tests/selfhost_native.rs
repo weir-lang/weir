@@ -44,6 +44,10 @@ const HELD: [&str; 2] = [
 /// 16073).
 const FEWER: [&str; 1] = ["tests/corpus/accept/A-cancel-cleanup-read-before.w"];
 
+/// Those that take more, for the same reason: here the frame of a clause that runs above itself,
+/// which `weir build` takes from the heap only on a branch the run does not reach.
+const MORE: [&str; 1] = ["tests/corpus/accept/A-shield-around-resume-clause.w"];
+
 /// The tracked programs `weir run` takes another way than the two compilers past the default coins:
 /// it numbers its scheduler's choices among a program's, and answers a linked handler as its model
 /// may (W-Root clause 6).
@@ -235,11 +239,13 @@ impl Ran {
     }
 
     /// Whether this run of the program `name` did what `weir build`'s, `want`, did: one of `FEWER`
-    /// may take fewer blocks, one of `HELD` leave fewer.
+    /// may take fewer blocks, one of `MORE` more, one of `HELD` leave fewer.
     fn as_built(&self, want: &Ran, name: &str) -> bool {
         let blocks = self.blocks().zip(want.blocks());
         let same = blocks.is_some_and(|((taken, left), (took, kept))| {
-            (taken == took || FEWER.contains(&name) && taken < took)
+            (taken == took
+                || FEWER.contains(&name) && taken < took
+                || MORE.contains(&name) && taken > took)
                 && (left == kept || HELD.contains(&name) && left < kept)
         });
         self.said == want.said && self.code == want.code && same

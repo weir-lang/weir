@@ -367,6 +367,9 @@ pub struct FnRow {
     pub names: Vec<String>,
     /// Its limit (`within realtime`), as written and resolved.
     pub bound: Option<(String, crate::bound::Bound)>,
+    /// Whether code of its body may move to a closure of it: it is no `const fn`, promises no
+    /// result fact and is under no limit, each judged of the body as written.
+    pub closes: bool,
 }
 
 /// Whether `e` is a `const` or a field path of one (`TABLE.xs`): a frozen value written out,
@@ -396,6 +399,8 @@ struct PerExpr {
     try_exits: HashSet<ExprId>,
     /// Each `discard x`'s local type and written name, judged once settled (`discard_scope`).
     discards: HashMap<ExprId, (ITy, String)>,
+    /// The `match`es with the form of an `Option::map`, judged once settled (`judge_maps`).
+    maps: HashMap<ExprId, matches::mapped::Candidate>,
 }
 
 impl PerExpr {
@@ -411,6 +416,7 @@ impl PerExpr {
             self.pending_allocs.remove(&id);
             self.try_exits.remove(&id);
             self.discards.remove(&id);
+            self.maps.remove(&id);
         }
     }
 }

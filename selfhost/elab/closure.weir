@@ -57,7 +57,7 @@ pub fn literal(cx: &mut Cx, c: hir::Closure, want: Option<TyId>) -> NodeId with
         };
         params.push(of)
     };
-    let hint = if let Some(f) = expected { Some(f.ret) } else { None };
+    let hint = expected.map(|f| f.ret);
     let ret = match (c.ret, hint) {
         (Some(t), _) => written(cx, t),
         (None, Some(h)) => h,
@@ -95,7 +95,7 @@ pub fn literal(cx: &mut Cx, c: hir::Closure, want: Option<TyId>) -> NodeId with
     cx.here.loops = loops;
     cx.here.ret = was;
     let types = cx.types.list(&params);
-    let caps = cx.types.caps.list(&caps);
+    let caps = cx.types.caps.id(&caps);
     let f = FnTy { regions, caps, params: types, ret, limit: None, portable: true };
     let f = cx.types.fn_ty(f);
     if let Some(w) = want {
@@ -134,8 +134,8 @@ pub fn binder(cx: &Cx, p: hir::PatId) -> Name with Panic, Refuse {
 // names, if one alone: what a borrow written there leaves out.
 fn elided(cx: &mut Cx, regions: List<Name>, t: TyId) -> Option<Name> with Alloc, Panic {
     let found: Option<Name> = None;
-    for i in 0..cx.types.names.get(regions).len() {
-        let n = cx.types.names.get(regions)[i];
+    for i in 0..cx.types.names.at(regions).len() {
+        let n = cx.types.names.at(regions)[i];
         if !names_region(cx, t, Region::Named(n)) { continue };
         if found.is_some() { return None };
         found = Some(n)
@@ -147,7 +147,7 @@ fn elided(cx: &mut Cx, regions: List<Name>, t: TyId) -> Option<Name> with Alloc,
 fn regions(cx: &mut Cx, c: hir::Closure, f: Option<FnTy>) -> List<Name> with Alloc, Panic {
     if c.regions.len == 0 { if let Some(f) = f { return f.regions } };
     let ns: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, c.regions));
-    cx.types.names.list(&ns)
+    cx.types.names.id(&ns)
 }
 
 // The capabilities a closure's body has: its row's, else its expected type's.
@@ -166,7 +166,7 @@ fn given(cx: &mut Cx, c: hir::Closure, f: Option<FnTy>) -> Buf<CapParam> with Al
         }
     };
     let Some(f) = f else { return Buf::new() };
-    Buf::from_slice(cx.types.caps.get(f.caps))
+    Buf::from_slice(cx.types.caps.at(f.caps))
 }
 
 // Brings `row` in scope, each under its own name in the body and another in Core W where an
@@ -186,7 +186,7 @@ fn moves(cx: &mut Cx, ms: Span<hir::Moved>) -> Span<core::Moved> with Alloc, Pan
     let out: Buf<core::Moved> = Buf::new();
     for i in 0..ms.count() {
         let m = rows(&cx.hir.moves, ms)[i];
-        let guard = if let Some(g) = m.guard { Some(guard(cx, g)) } else { None };
+        let guard = m.guard.map(|g| guard(cx, g));
         out.push(core::Moved { name: core_of(cx, m.name), guard })
     };
     put(&mut cx.core.moves, &out)
@@ -244,7 +244,7 @@ fn pack(cx: &mut Cx, m: Option<Mutability>, c: hir::Closure, want: Option<TyId>)
         Some(r) => r,
     };
     let cap = cap::need(cx, cx.prelude_effect(ALLOC), NO_TYS, at);
-    let inner = if let Some(f) = f { Some(cx.types.of(Ty::Fn(f))) } else { None };
+    let inner = f.map(|f| cx.types.of(Ty::Fn(f)));
     let n = literal(cx, c, inner);
     let Ty::Fn(f) = cx.form(n) else { Panic.panic("a closure's type") };
     let ty = cx.types.of(Ty::Dyn(cap.region ?? at, to, holds, f));

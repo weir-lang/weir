@@ -7,10 +7,11 @@
 use std::buf::{Buf};
 use std::map::{HashMap};
 use std::cmp::{Eq, Hash, DeriveEq, DeriveHash};
+use std::id::{DeriveId, Id, Interner, ListInterner};
 use std::slice;
 use ast::{Count};
 use token::{IntTy, FloatTy};
-use table::{Interned, List, Lists};
+use table::{List};
 
 pub struct TyId(pub u32): forget copy;
 
@@ -136,8 +137,10 @@ pub enum Elements: forget copy {
 impl Eq for Elements = DeriveEq;
 impl Hash for Elements = DeriveHash;
 
+impl Id for TyId = DeriveId;
 impl Eq for TyId = DeriveEq;
 impl Hash for TyId = DeriveHash;
+impl Id for DataId = DeriveId;
 impl Eq for DataId = DeriveEq;
 impl Hash for DataId = DeriveHash;
 impl Eq for Region = DeriveEq;
@@ -245,16 +248,17 @@ impl Eq for Renamed = DeriveEq;
 impl Hash for Renamed = DeriveHash;
 impl Eq for Env = DeriveEq;
 impl Hash for Env = DeriveHash;
+impl Id for EnvId = DeriveId;
 impl Eq for EnvId = DeriveEq;
 impl Hash for EnvId = DeriveHash;
 impl Eq for Read = DeriveEq;
 impl Hash for Read = DeriveHash;
 
 pub struct Types {
-    rows: Interned<Ty>,
-    lists: Lists<TyId>,
-    regions: Lists<Region>,
-    envs: Interned<Env>,
+    rows: Interner<TyId, Ty>,
+    lists: ListInterner<List<TyId>, TyId>,
+    regions: ListInterner<List<Region>, Region>,
+    envs: Interner<EnvId, Env>,
     // `subst`'s answers.
     read: HashMap<Read, TyId>,
     // The lengths found, by their `const`'s number.
@@ -267,10 +271,10 @@ pub struct Types {
 impl Types {
     pub fn new() -> Types with Alloc, Panic {
         let t = Types {
-            rows: Interned::new(),
-            lists: Lists::new(),
-            regions: Lists::new(),
-            envs: Interned::new(),
+            rows: Interner::new(),
+            lists: ListInterner::new(),
+            regions: ListInterner::new(),
+            envs: Interner::new(),
             read: HashMap::new(),
             lengths: HashMap::new(),
             pools: HashMap::new(),
@@ -310,11 +314,11 @@ impl Types {
     }
 
     pub fn of(&mut self, t: Ty) -> TyId with Alloc, Panic {
-        TyId(self.rows.id(t))
+        self.rows.id(t)
     }
 
     pub fn get(&self, t: TyId) -> Ty with Panic {
-        let t = self.rows.row(t.0);
+        let t = *self.rows.at(t);
         let Ty::Sized(k, c, u) = t else { return t };
         let n = self.lengths.get(&c).copied() ?? return t;
         match k {
@@ -325,27 +329,27 @@ impl Types {
     }
 
     pub fn list(&mut self, ts: &[TyId]) -> List<TyId> with Alloc, Panic {
-        self.lists.list(ts)
+        self.lists.id(ts)
     }
 
     pub fn tys(&self, l: List<TyId>) -> &[TyId] with Panic {
-        self.lists.get(l)
+        self.lists.at(l)
     }
 
     pub fn region_list(&mut self, rs: &[Region]) -> List<Region> with Alloc, Panic {
-        self.regions.list(rs)
+        self.regions.id(rs)
     }
 
     pub fn env(&mut self, e: Env) -> EnvId with Alloc, Panic {
-        EnvId(self.envs.id(e))
+        self.envs.id(e)
     }
 
     pub fn regions_of(&self, l: List<Region>) -> &[Region] with Panic {
-        self.regions.get(l)
+        self.regions.at(l)
     }
 
     pub fn env_of(&self, e: EnvId) -> Env with Panic {
-        self.envs.row(e.0)
+        *self.envs.at(e)
     }
 
     // `r` as `env` reads it.
@@ -370,7 +374,7 @@ impl Types {
     }
 
     fn nth(&self, l: List<Region>, i: u32) -> Option<Region> with Panic {
-        slice::get(self.regions.get(l), usize::from(i)).copied()
+        slice::get(self.regions.at(l), usize::from(i)).copied()
     }
 
     // `t`, of an instance, with region `from` read as `to`.
@@ -594,7 +598,7 @@ impl Types {
         if !self.numbered { return Names::NONE };
         let n = self.names_in(e.types).union(named(e.ambient)).union(named(e.home));
         for l in [e.regions, e.caps, e.locals] {
-            for &r in self.regions.get(l) { n = n.union(named(r)) }
+            for &r in self.regions.at(l) { n = n.union(named(r)) }
         }
         n
     }

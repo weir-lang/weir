@@ -4,6 +4,7 @@
 // file reaches it, a method of a trait whose `impl`s it gates, or its module another way.
 use std::buf::{Buf};
 use std::bytes::{find_byte};
+use std::id::{BitSet};
 use elab::build_ty::{At};
 use elab::cx::{Cx};
 use elab::hir::{Const, FileId, Fn, Imported, Item, Path};
@@ -132,41 +133,11 @@ pub struct Line: forget copy {
     reach: Option<Span<Name>>,
 }
 
-// Sets of names, a byte a name by its number.
-struct Marks {
-    bits: Buf<u8>,
-}
-
-impl Marks {
-    fn new() -> Marks with Alloc {
-        Marks { bits: Buf::new() }
-    }
-
-    fn add(&mut self, n: Name, bit: u8) with Alloc, Panic {
-        let i = usize::from(n.0);
-        if self.bits.len() <= i { self.bits.resize(i + 1, 0) };
-        self.bits[i] |= bit
-    }
-
-    // Whether `n` is in a set of `bits`.
-    fn has(&self, n: Name, bits: u8) -> Bool {
-        let i = usize::from(n.0);
-        i < self.bits.len() && self.bits[i] & bits != 0
-    }
-}
-
-// The sets of `Demand::words`: every identifier, and those after a `.`.
-const WRITTEN: u8 = 1;
-const AFTER_DOT: u8 = 2;
-
-// The sets of `Demand::reaching`: what a line binds, and the parts that reach it.
-const BOUND: u8 = 1;
-const FOUND: u8 = 2;
-
 pub struct Demand {
-    // What the files outside std write: their identifiers, the pairs `a::b`, whether there is an
-    // `f"…"` and one with a `{x:?}`, and the paths of three segments or more.
-    words: Marks,
+    // What the files outside std write: their identifiers, those after a `.`, the pairs `a::b`,
+    // whether there is an `f"…"` and one with a `{x:?}`, and the paths of three segments or more.
+    words: BitSet<Name>,
+    after_dot: BitSet<Name>,
     pairs: Buf<(Name, Name)>,
     pub formats: Bool,
     pub shows: Bool,
@@ -180,7 +151,8 @@ pub struct Demand {
 impl Demand {
     pub fn new() -> Demand with Alloc {
         Demand {
-            words: Marks::new(),
+            words: BitSet::new(),
+            after_dot: BitSet::new(),
             pairs: Buf::new(),
             formats: false,
             shows: false,
@@ -201,8 +173,10 @@ impl Demand {
             match tok {
                 Tok::Ident(_) => {
                     let n = a.name(cx, t);
-                    self.words.add(n, WRITTEN);
-                    if last.is_sym(Sym::Dot) { self.words.add(n, AFTER_DOT) };
+                    self.words.insert(n);
+                    if last.is_sym(Sym::Dot) {
+                        self.after_dot.insert(n);
+                    };
                     if last.is_sym(Sym::ColonColon) && !path.is_empty() {
                         self.pairs.push((path[path.len() - 1], n))
                     } else {
@@ -250,7 +224,7 @@ impl Demand {
             if module == "bytes" {
                 // Neither is a method: `contains` is a slice's, `&b[lo..hi]` is the range.
                 if of == b"contains" || of == b"range" { continue };
-                if self.words.has(cx.names.of(of), AFTER_DOT) { return true };
+                if self.after_dot.contains(cx.names.of(of)) { return true };
                 continue
             };
             if !TYPES.iter().any(|t| t.0.as_bytes() == of && t.1 == module) { continue };
@@ -259,7 +233,7 @@ impl Demand {
             let found = if konst.is_some() || item.find(b"(__self:").is_none() {
                 self.pairs.contains(&(cx.names.of(of), name))
             } else {
-                self.words.has(name, WRITTEN)
+                self.words.contains(name)
             };
             if found { return true }
         };
@@ -311,27 +285,31 @@ impl Demand {
         let l = self.waiting[i];
         for g in &GATED {
             if g.module.as_bytes() != cx.names.text(l.module) { continue };
-            if self.words.has(cx.names.of(g.method.as_bytes()), WRITTEN) { return true }
+            if self.words.contains(cx.names.of(g.method.as_bytes())) { return true }
         };
         let reach = l.reach ?? self.reaching(l);
         self.waiting[i].reach = Some(reach);
-        for &n in rows(&self.names, reach) { if self.words.has(n, WRITTEN) { return true } };
+        for &n in rows(&self.names, reach) { if self.words.contains(n) { return true } };
         false
     }
 
     // The parts of `l`'s file whose text names what it binds, or such a part.
     fn reaching(&mut self, l: Line) -> Span<Name> with Alloc, Panic {
-        let marks = Marks::new();
-        for &n in rows(&self.names, l.binds) { marks.add(n, BOUND) };
+        // What names one of `reaching` reaches the line, and `found` are the parts that do.
+        let (reaching, found): (BitSet<Name>, BitSet<Name>) = (BitSet::new(), BitSet::new());
+        for &n in rows(&self.names, l.binds) {
+            reaching.insert(n);
+        };
         let out: Buf<Name> = Buf::new();
         let grew = true;
         while grew {
             grew = false;
             for p in &self.parts {
-                if p.file != l.file || marks.has(p.name, FOUND) { continue };
+                if p.file != l.file || found.contains(p.name) { continue };
                 for &w in rows(&self.names, p.words) {
-                    if marks.has(w, BOUND | FOUND) {
-                        marks.add(p.name, FOUND);
+                    if reaching.contains(w) {
+                        reaching.insert(p.name);
+                        found.insert(p.name);
                         out.push(p.name);
                         grew = true;
                         break

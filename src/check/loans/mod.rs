@@ -240,6 +240,7 @@ impl Checker<'_> {
         for (at, name) in made {
             match at {
                 LoanAt::Past(l) => _ = ctx.past_node(l),
+                LoanAt::Last(l) => _ = ctx.last_node(l),
                 at => _ = ctx.loan_node(at, || name),
             }
         }
@@ -429,9 +430,8 @@ impl Checker<'_> {
         loan.behind.extend(lp.behind.iter().copied());
         // A loop's passes may reach the place through different loans: the path covers each.
         join_into(&mut loan.path, &lp.path);
-        // A loop's later iteration takes this loan through the earlier one's, the same node,
-        // which no use tells apart: the node does not refine itself, or it would never be its
-        // holder's own loan (`target_of`) and its place would drop out of a write's.
+        // A loan does not refine itself, or it would never be its holder's own (`target_of`)
+        // and its place would drop out of a write's.
         loan.via
             .extend(lp.through.iter().copied().filter(|&x| x != l));
         loan.lend_instead(&lp);
@@ -467,16 +467,17 @@ impl Checker<'_> {
             closure,
         };
         if excl && !reserved {
-            // A loop's last pass took this loan too, the same node: what still holds that one
-            // holds an ended loan, unless this take goes through it, or is the value a store
-            // puts where alone the last one is held (`t.m = &mut z`). The instance's own of
+            // What still holds the loan a loop's last pass took here (`LoanAt::Last`) holds an
+            // ended loan, unless this take goes through it, or is the value a store puts where
+            // alone the last one is held (`t.m = &mut z`). The instance's own of
             // `bytes_storage`'s operand is taken again by the operand (`lend_to_region`).
             let mut keep = ctx.gone_through(&lp.through);
             keep.extend(ctx.nodes.loans[&l].lent.map(|_| l));
             if let Some((_, held)) = self.replacing.as_ref().filter(|(at, _)| *at == e.id)
-                && flow.origins.holders_of(l).all(|h| held.contains(&h))
+                && let Some(&last) = ctx.nodes.loan_sites.get(&LoanAt::Last(l))
+                && flow.origins.holders_of(last).all(|h| held.contains(&h))
             {
-                keep.insert(l);
+                keep.insert(last);
             }
             let end = || match (&site, recv) {
                 (LoanSite::Copy(..), _) => LoanEnd::Use(print::expr(e)),
@@ -1704,7 +1705,8 @@ impl Ctx {
     /// The loans whose node the pass that ran loop body `b` made, past the loop's first `n0`
     /// locals, each with its node's name: the value reads whose copy of an `&mut` made one, and
     /// what a call kept of an operand, whose types `copy_sites` did not know, and what a join
-    /// found a pointer may still hold (`held_past`), of a loan the loop made ahead.
+    /// found a pointer may still hold (`held_past`) or a loop inside it an earlier pass to have
+    /// taken (`last_pass`), of a loan the loop made ahead.
     pub(super) fn loan_sites_made(&self, b: &Block, n0: usize) -> Vec<(LoanAt, String)> {
         if !(self.locals[n0..].iter()).any(|l| l.kind == LocalKind::Loan) {
             return Vec::new();
@@ -1714,7 +1716,7 @@ impl Ctx {
                 l >= n0
                     && match at {
                         LoanAt::Kept(_) => true,
-                        LoanAt::Past(of) => *of < n0,
+                        LoanAt::Past(of) | LoanAt::Last(of) => *of < n0,
                         _ => false,
                     }
             })
@@ -1735,6 +1737,118 @@ impl Ctx {
             }
         });
         out
+    }
+
+    /// The loan nodes of the sites whose expressions are `body`, a loop's, and those a pointer
+    /// may still hold of them (`Repoint::Past`).
+    pub(super) fn body_loans(&self, body: &HashSet<ExprId>) -> BTreeSet<usize> {
+        let sites = &self.nodes.loan_sites;
+        let of = |at: &LoanAt| match at {
+            LoanAt::Borrow(e)
+            | LoanAt::Binder { expr: e, .. }
+            | LoanAt::Result(e)
+            | LoanAt::Behind(e)
+            | LoanAt::Holder(e)
+            | LoanAt::Kept(e) => body.contains(e),
+            LoanAt::Repoint { .. } | LoanAt::Past(_) | LoanAt::Last(_) => false,
+        };
+        let mut out: BTreeSet<usize> = (sites.iter())
+            .filter(|&(at, l)| {
+                // The instance's own loan of `bytes_storage`'s operand is one for its life.
+                of(at) && (self.nodes.loans.get(l)).is_none_or(|loan| loan.lent.is_none())
+            })
+            .map(|(_, &l)| l)
+            .collect();
+        let past: Vec<usize> = (sites.iter())
+            .filter(|(at, _)| matches!(at, LoanAt::Past(l) if out.contains(l)))
+            .map(|(_, &p)| p)
+            .collect();
+        out.extend(past);
+        out
+    }
+
+    /// The loans among `sites` that `flow` holds at a loop's head, and those they name.
+    fn carried_loans(&self, flow: &Flow, sites: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let loans = &self.nodes.loans;
+        let mut work: Vec<usize> = (flow.origins.held_loans())
+            .filter(|l| sites.contains(l) && loans.contains_key(l))
+            .collect();
+        let mut out: BTreeSet<usize> = work.iter().copied().collect();
+        while let Some(l) = work.pop() {
+            let loan = &loans[&l];
+            let of = match loan.repoint {
+                Some(Repoint::Past(of)) => Some(of),
+                _ => None,
+            };
+            let ways = loan.may.keys().flat_map(|&(g, by)| [g, by]);
+            for x in (loan.via.iter().copied()).chain(ways).chain(of) {
+                if sites.contains(&x) && loans.contains_key(&x) && out.insert(x) {
+                    work.push(x);
+                }
+            }
+        }
+        out
+    }
+
+    /// The nodes `last_pass` needs at a head holding `flow` that are not made yet, for the loop
+    /// to make before it runs.
+    pub(super) fn last_pass_wanted(
+        &self,
+        flow: &Flow,
+        sites: &BTreeSet<usize>,
+    ) -> Vec<(LoanAt, String)> {
+        (self.carried_loans(flow, sites).into_iter())
+            .filter(|&l| !self.nodes.loan_sites.contains_key(&LoanAt::Last(l)))
+            .map(|l| (LoanAt::Last(l), self.locals[l].name.clone()))
+            .collect()
+    }
+
+    /// The node of loan `l` as a loop's earlier pass took it.
+    pub(super) fn last_node(&mut self, l: usize) -> usize {
+        let name = self.locals[l].name.clone();
+        self.loan_node(LoanAt::Last(l), || name)
+    }
+
+    /// A loop's pass starts holding the loans the passes before it took at `sites`, its body's,
+    /// each as a loan of its own (`LoanAt::Last`): this pass takes its site's anew, through
+    /// them or beside them. Taken as one node, `k = &mut *r; r = &mut *k` is two loans each
+    /// taken through the other, and a use of either's holder spares both.
+    pub(super) fn last_pass(&mut self, flow: &mut Flow, sites: &BTreeSet<usize>) {
+        let held = self.carried_loans(flow, sites);
+        let last: BTreeMap<usize, usize> = (held.iter())
+            .map(|&l| (l, self.nodes.loan_sites[&LoanAt::Last(l)]))
+            .collect();
+        let named = |x: usize| last.get(&x).copied().unwrap_or(x);
+        for (&l, &p) in &last {
+            let now = &self.nodes.loans[&l];
+            let mut then = Loan {
+                via: (now.via.iter().map(|&v| named(v)))
+                    .filter(|&v| v != p)
+                    .collect(),
+                may: BTreeMap::new(),
+                repoint: now.repoint.map(|r| match r {
+                    Repoint::Past(of) => Repoint::Past(named(of)),
+                    Repoint::Given => Repoint::Given,
+                }),
+                ..now.clone()
+            };
+            for (&(g, by), s) in &now.may {
+                join_spot(&mut then.may, (named(g), named(by)), s.clone());
+            }
+            match self.nodes.loans.get_mut(&p) {
+                None => _ = self.nodes.loans.insert(p, then),
+                Some(loan) => {
+                    loan.base.extend(then.base);
+                    loan.behind.extend(then.behind);
+                    loan.via.extend(then.via);
+                    join_into(&mut loan.path, &then.path);
+                    for (way, s) in then.may {
+                        join_spot(&mut loan.may, way, s);
+                    }
+                }
+            }
+            flow.rename_into(&self.locals, l, &BTreeSet::from([p]), &[]);
+        }
     }
 
     /// `tp`, where a write through `&mut`s held in storage no loan freezes lands, cut to what

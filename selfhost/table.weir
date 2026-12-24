@@ -1,12 +1,9 @@
 // The tables that the elaborator and the backend are made of: rows of plain values, named by their
 // number or, a list of them, by a `Span`. A row holds numbers in place of what it is made of, so
 // it is copied freely and no borrow of a table outlives the statement that reads it.
-//
-// `Interned` and `Lists` hash-cons: equal values, or equal lists, get one small number, so
-// everything built from them compares and hashes in constant time.
 use std::buf::{Buf};
-use std::map::{HashMap};
 use std::cmp::{Eq, Hash, Hasher};
+use std::id::{DeriveId, Id};
 
 // Rows `at..at + len` of the table of `T`.
 pub struct Span<T>: forget copy {
@@ -60,38 +57,10 @@ pub fn put_from<T: copy + forget + owned>(
     s
 }
 
-// The distinct values met, each numbered in the order it was first met.
-pub struct Interned<T> {
-    rows: Buf<T>,
-    at: HashMap<T, u32>,
-}
-
-impl<T: Eq + Hash + copy + forget + owned> Interned<T> {
-    pub fn new() -> Interned<T> with Alloc {
-        Interned { rows: Buf::new(), at: HashMap::new() }
-    }
-
-    // `v`'s number, a new one the first time.
-    pub fn id(&mut self, v: T) -> u32 with Alloc, Panic {
-        if let Some(&i) = self.at.get(&v) { return i };
-        let i = u32::try_from(self.rows.len()).expect("a table's rows fit 32 bits");
-        self.rows.push(v);
-        self.at.insert(v, i);
-        i
-    }
-
-    // The value numbered `i`.
-    pub fn row(&self, i: u32) -> T with Panic {
-        self.rows[usize::from(i)]
-    }
-
-    pub fn len(&self) -> usize {
-        self.rows.len()
-    }
-}
-
-// An interned list, the empty one `List(0)`.
+// A list of a `ListInterner`, the empty one `List(0)`.
 pub struct List<T>(pub u32): forget copy;
+
+impl<T> Id for List<T> = DeriveId;
 
 impl<T> Eq for List<T> {
     fn eq(&self, o: &List<T>) -> Bool {
@@ -102,60 +71,5 @@ impl<T> Eq for List<T> {
 impl<T> Hash for List<T> {
     fn hash(&self, h: &mut Hasher) {
         h.write_u32(self.0)
-    }
-}
-
-struct Row: forget copy {
-    lo: usize,
-    len: usize,
-    // The next list of the same hash, plus one.
-    next: u32,
-}
-
-// The distinct lists of `T` met, their elements in one table.
-pub struct Lists<T> {
-    items: Buf<T>,
-    rows: Buf<Row>,
-    // The last list made of each hash.
-    at: HashMap<u64, u32>,
-}
-
-impl<T: Eq + Hash + copy + forget + owned> Lists<T> {
-    pub fn new() -> Lists<T> with Alloc, Panic {
-        let l = Lists { items: Buf::new(), rows: Buf::new(), at: HashMap::new() };
-        let none: Buf<T> = Buf::new();
-        l.list(&none[..]);
-        l
-    }
-
-    // The number of the list `xs`.
-    pub fn list(&mut self, xs: &[T]) -> List<T> with Alloc, Panic {
-        let h = Hasher::new();
-        for x in xs { x.hash(&mut h) };
-        let key = h.finish();
-        let last = self.at.get(&key).copied() ?? 0;
-        let k = last;
-        while k != 0 {
-            let r = self.rows[usize::from(k - 1)];
-            if self.holds(r, xs) { return List(k - 1) };
-            k = r.next
-        }
-        let n = u32::try_from(self.rows.len()).expect("a table's rows fit 32 bits");
-        self.rows.push(Row { lo: self.items.len(), len: xs.len(), next: last });
-        self.items.extend_from_slice(xs);
-        self.at.insert(key, n + 1);
-        List(n)
-    }
-
-    fn holds(&self, r: Row, xs: &[T]) -> Bool with Panic {
-        if r.len != xs.len() { return false };
-        for x in xs, i in 0.. { if self.items[r.lo + i] != *x { return false } };
-        true
-    }
-
-    // Its elements.
-    pub fn get(&self, l: List<T>) -> &[T] with Panic {
-        let r = self.rows[usize::from(l.0)];
-        &self.items[r.lo..r.lo + r.len]
     }
 }

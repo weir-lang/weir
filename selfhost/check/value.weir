@@ -7,6 +7,7 @@
 use std::buf::{Buf};
 use std::clone::{Clone, DeriveClone};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash, max, min};
+use std::id::{ListInterner};
 use std::string::{String};
 use ast;
 use ast::{Block, Call, Expr, FactOp, Stmt};
@@ -24,7 +25,7 @@ use elab::name;
 use elab::name::{Name};
 use elab::wide;
 use elab::wide::{Wide, ZERO};
-use table::{List, Lists, Span, rows};
+use table::{List, Span, rows};
 use token::{IntTy};
 
 // A step from a place to one inside it.
@@ -48,7 +49,7 @@ pub struct Path: forget copy {
 
 // The terms of a unit that are no locals, by their numbers.
 pub struct Terms {
-    pub steps: Lists<Step>,
+    pub steps: ListInterner<List<Step>, Step>,
     pub paths: Buf<Path>,
     ghosts: Buf<TyId>,
     // What the instances of the `with`s around the code hold.
@@ -71,9 +72,9 @@ pub enum Wrote: forget copy {
 }
 
 impl Terms {
-    pub fn new() -> Terms with Alloc, Panic {
+    pub fn new() -> Terms with Alloc {
         Terms {
-            steps: Lists::new(),
+            steps: ListInterner::new(),
             paths: Buf::new(),
             ghosts: Buf::new(),
             kept: Buf::new(),
@@ -290,7 +291,7 @@ pub fn ranged(cx: &mut Cx, vs: &[Value]) with Alloc, Panic {
 // Assumes the invariant of the struct whose field path `p` reads; the terms it names join `ts`.
 fn invariants(cx: &mut Cx, p: u32, ts: &mut Buf<Term>) with Alloc, Panic {
     let p = cx.here.terms.paths[usize::from(p)];
-    let steps: Buf<Step> = Buf::from_slice(cx.here.terms.steps.get(p.steps));
+    let steps: Buf<Step> = Buf::from_slice(cx.here.terms.steps.at(p.steps));
     if steps.pop() is None | Some(Step::Len) { return };
     let base = Place { root: p.root, steps, ty: ERROR, deref: p.deref };
     let t = cx.local_of(p.root).ty;
@@ -346,7 +347,7 @@ pub fn reaches(cx: &mut Cx, w: Wrote, but: Option<Term>) with Alloc, Panic {
         let Field(i) = t else { continue };
         let q = cx.here.terms.paths[usize::from(i)];
         if !q.deref || Some(t) == but { continue };
-        let last = cx.here.terms.steps.get(q.steps).last().copied();
+        let last = cx.here.terms.steps.at(q.steps).last().copied();
         let (f, met) = match w {
             Wrote::Under(l, f) => (f, q.root == l),
             Wrote::Behind(f) => {
@@ -520,7 +521,7 @@ fn term(cx: &mut Cx, p: &Place) -> Read with Alloc, Panic {
 }
 
 fn field(cx: &mut Cx, p: &Place) -> Term with Alloc, Panic {
-    let steps = cx.here.terms.steps.list(&p.steps);
+    let steps = cx.here.terms.steps.id(&p.steps);
     for q in &cx.here.terms.paths, i in 0u32.. {
         if q.root == p.root && q.steps == steps { return Term::Field(i) }
     };
@@ -539,7 +540,7 @@ pub fn written(cx: &mut Cx, p: &Place, but: Option<Term>) with Alloc, Panic {
         let Field(i) = t else { continue };
         let q = cx.here.terms.paths[usize::from(i)];
         if Some(t) == but || q.root != p.root { continue };
-        let steps = cx.here.terms.steps.get(q.steps);
+        let steps = cx.here.terms.steps.at(q.steps);
         let one = steps.starts_with(&p.steps) || p.steps.starts_with(steps);
         if one && (q.deref == p.deref || !p.deref) { cx.here.flow.truths.facts.forget(t) }
     }
@@ -876,7 +877,7 @@ pub fn answered(cx: &mut Cx, p: Promise, args: &[Expr], of: Option<Name>) -> Rea
             None => name::RESULT_PLACE,
             Some(w) => w.binder,
         };
-        let guard = if let Some(w) = f.guard { Some(w.variant) } else { None };
+        let guard = f.guard.map(|w| w.variant);
         if guard != of { continue };
         let sides = (side(cx, ps, args, f.lhs, subject), side(cx, ps, args, f.rhs, subject));
         let (Some(l), Some(r)) = sides else { continue };

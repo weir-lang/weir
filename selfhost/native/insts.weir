@@ -8,11 +8,11 @@
 // One that builds a new handler never would: its nesting is counted as it is made and refused at
 // `DEPTH`, or `CANON_DEPTH` for the handlers a type has, whose chain the checker found the end of.
 // What a literal is copied for otherwise is counted and refused at `WIDTH`.
-use std::buf::{Buf};
 use ast::{Kind};
 use std::cmp::{Eq, Hash, DeriveEq, DeriveHash};
+use std::id::{DeriveId, Id, Interner, ListInterner, Table};
 use std::map::{HashMap};
-use table::{Interned, List, Lists, rows};
+use table::{List, rows};
 use native::types::{TyId, EnvId};
 use native::index::{ConstId, ExprId, FnId, HandlerId, Index, Name, Root};
 use native::mir::{FunId};
@@ -120,8 +120,10 @@ pub struct Inst: forget copy {
     pub fns: List<ClosureAt>,
 }
 
+impl Id for HandlerAt = DeriveId;
 impl Eq for HandlerAt = DeriveEq;
 impl Hash for HandlerAt = DeriveHash;
+impl Id for ClosureAt = DeriveId;
 impl Eq for ClosureAt = DeriveEq;
 impl Hash for ClosureAt = DeriveHash;
 impl Eq for Cap = DeriveEq;
@@ -148,55 +150,55 @@ struct Made: forget copy {
 }
 
 pub struct Insts {
-    handlers: Interned<HandlerInst>,
-    made: Buf<Made>,
-    closures: Interned<ClosureInst>,
-    closure_depth: Buf<u32>,
+    handlers: Interner<HandlerAt, HandlerInst>,
+    made: Table<HandlerAt, Made>,
+    closures: Interner<ClosureAt, ClosureInst>,
+    closure_depth: Table<ClosureAt, u32>,
     // How many instances each literal has.
     literals: HashMap<u32, u32>,
-    insts: Interned<Inst>,
-    caps: Lists<Cap>,
-    fns: Lists<ClosureAt>,
+    insts: Interner<FunId, Inst>,
+    caps: ListInterner<List<Cap>, Cap>,
+    fns: ListInterner<List<ClosureAt>, ClosureAt>,
     // How many instances `next` has handed out.
     done: u32,
 }
 
 impl Insts {
-    pub fn new() -> Insts with Alloc, Panic {
+    pub fn new() -> Insts with Alloc {
         Insts {
-            handlers: Interned::new(),
-            made: Buf::new(),
-            closures: Interned::new(),
-            closure_depth: Buf::new(),
+            handlers: Interner::new(),
+            made: Table::new(),
+            closures: Interner::new(),
+            closure_depth: Table::new(),
             literals: HashMap::new(),
-            insts: Interned::new(),
-            caps: Lists::new(),
-            fns: Lists::new(),
+            insts: Interner::new(),
+            caps: ListInterner::new(),
+            fns: ListInterner::new(),
             done: 0,
         }
     }
 
     pub fn cap_list(&mut self, cs: &[Cap]) -> List<Cap> with Alloc, Panic {
-        self.caps.list(cs)
+        self.caps.id(cs)
     }
 
     pub fn caps_of(&self, l: List<Cap>) -> &[Cap] with Panic {
-        self.caps.get(l)
+        self.caps.at(l)
     }
 
     pub fn fn_list(&mut self, fs: &[ClosureAt]) -> List<ClosureAt> with Alloc, Panic {
-        self.fns.list(fs)
+        self.fns.id(fs)
     }
 
     pub fn fns_of(&self, l: List<ClosureAt>) -> &[ClosureAt] with Panic {
-        self.fns.get(l)
+        self.fns.at(l)
     }
 
     fn cap_depth(&self, l: List<Cap>) -> u32 with Panic {
         let d = 0u32;
-        for c in self.caps.get(l) {
-            if let Cap::Handler(h) = c {
-                let n = self.made[usize::from(h.0)].depth;
+        for c in self.caps.at(l) {
+            if let Cap::Handler(h) = *c {
+                let n = self.made.at(h).depth;
                 d = if d < n { n } else { d }
             }
         }
@@ -208,7 +210,7 @@ impl Insts {
         match c {
             Cap::Root(_) => false,
             Cap::Arena | Cap::Pool(_) => true,
-            Cap::Handler(h) => self.made[usize::from(h.0)].held,
+            Cap::Handler(h) => self.made.at(h).held,
         }
     }
 
@@ -219,13 +221,13 @@ impl Insts {
         Refuse,
     {
         let at = self.handlers.id(h);
-        if usize::from(at) < self.made.len() { return HandlerAt(at) };
+        if at.index() < self.made.len() { return at };
         let depth = self.cap_depth(h.caps) + 1;
         let decl = idx.handler(h.handler);
         let most = if idx.effect(decl.effect.effect).canonical { CANON_DEPTH } else { DEPTH };
         if most < depth { refuse("a recursion that installs a handler around itself", unit) };
         let held = decl.fields.len != 0 || decl.drives;
-        for c in self.caps.get(h.caps) { if self.held(*c) { held = true } };
+        for c in self.caps.at(h.caps) { if self.held(*c) { held = true } };
         for c in rows(&idx.clauses, decl.clauses) {
             match c.kind {
                 Fallible | Kind::Raise => held = true,
@@ -234,21 +236,20 @@ impl Insts {
         }
         let own = if let Some(f) = decl.proves { f.set() } else { NONE };
         let features = own.with(self.proved(h.caps));
-        self.made.push(Made { depth, held, features });
-        HandlerAt(at)
+        self.made.push(Made { depth, held, features })
     }
 
     // The CPU features the capabilities `l` prove.
     fn proved(&self, l: List<Cap>) -> Features with Panic {
         let fs = NONE;
-        for c in self.caps.get(l) {
+        for c in self.caps.at(l) {
             if let Cap::Handler(h) = *c { fs = fs.with(self.proved_by(h)) }
         };
         fs
     }
 
     pub fn proved_by(&self, h: HandlerAt) -> Features with Panic {
-        self.made[usize::from(h.0)].features
+        self.made.at(h).features
     }
 
     // The CPU features instance `i` is compiled with: those of every capability it is given.
@@ -266,20 +267,20 @@ impl Insts {
     }
 
     pub fn handler_of(&self, h: HandlerAt) -> HandlerInst with Panic {
-        self.handlers.row(h.0)
+        *self.handlers.at(h)
     }
 
     // The closure instance `c`, met while lowering `unit`.
     pub fn closure(&mut self, c: ClosureInst, unit: &[u8]) -> ClosureAt with Alloc, Panic, Refuse {
         let at = self.closures.id(c);
-        if usize::from(at) < self.closure_depth.len() { return ClosureAt(at) };
+        if at.index() < self.closure_depth.len() { return at };
         let depth = self.cap_depth(c.given);
         if let Some(h) = c.frame {
-            let n = self.made[usize::from(h.0)].depth;
+            let n = self.made.at(h).depth;
             depth = if depth < n { n } else { depth }
         };
-        for f in self.fns.get(c.fns) {
-            let n = self.closure_depth[usize::from(f.0)];
+        for f in self.fns.at(c.fns) {
+            let n = *self.closure_depth.at(*f);
             depth = if depth < n { n } else { depth }
         }
         depth += 1;
@@ -288,19 +289,18 @@ impl Insts {
         if DEPTH < depth || WIDTH < n {
             refuse("a recursion that hands on a closure around its own", unit)
         };
-        self.closure_depth.push(depth);
-        ClosureAt(at)
+        self.closure_depth.push(depth)
     }
 
     pub fn closure_of(&self, c: ClosureAt) -> ClosureInst with Panic {
-        self.closures.row(c.0)
+        *self.closures.at(c)
     }
 
     // How many instances of the literal `l` the closure `c` is or captures, one in another.
     pub fn nested(&self, c: ClosureAt, l: u32) -> usize with Panic {
         let i = self.closure_of(c);
         let n = 0usize;
-        for f in self.fns.get(i.fns) {
+        for f in self.fns.at(i.fns) {
             let k = self.nested(*f, l);
             if n < k { n = k }
         };
@@ -309,11 +309,11 @@ impl Insts {
 
     // The function of instance `i`, queued to be lowered the first time it is asked for.
     pub fn want(&mut self, i: Inst) -> FunId with Alloc, Panic {
-        FunId(self.insts.id(i))
+        self.insts.id(i)
     }
 
     pub fn inst(&self, f: FunId) -> Inst with Panic {
-        self.insts.row(f.0)
+        *self.insts.at(f)
     }
 
     // How many instances have been asked for.
@@ -325,7 +325,7 @@ impl Insts {
     // one of the `Mir`.
     pub fn next(&mut self) -> Option<Inst> with Panic {
         if self.insts.len() <= usize::from(self.done) { return None };
-        let i = self.insts.row(self.done);
+        let i = self.inst(FunId(self.done));
         self.done += 1;
         Some(i)
     }

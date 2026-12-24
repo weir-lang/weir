@@ -98,6 +98,9 @@ pub fn derive_tables(prog: &mut Program) {
 /// it reaches need not panic: it may free what a panic of the `pub` function's own leaves
 /// dangling. One that declares its `Panic`'s kind answers for the code it runs. `raw`: the items
 /// that write `unsafe`.
+///
+/// A generic function or handler is walked at each instance it is reached at: which handler a
+/// `canon` of a type parameter installs, a closure's among them, is its caller's type argument.
 fn unsafe_panics(prog: &Program, raw: &HashSet<ItemId>) -> Vec<String> {
     if raw.is_empty() {
         return Vec::new();
@@ -109,6 +112,7 @@ fn unsafe_panics(prog: &Program, raw: &HashSet<ItemId>) -> Vec<String> {
             span: f.span,
             public: f.public,
             open: f.caps.iter().any(CapParam::infers_halt),
+            tparams: &f.tparams,
             blocks: vec![&f.body],
         });
     }
@@ -118,52 +122,215 @@ fn unsafe_panics(prog: &Program, raw: &HashSet<ItemId>) -> Vec<String> {
             span: h.span,
             public: false,
             open: false,
+            tparams: &h.tparams,
             blocks: (h.clauses.iter().map(|c| &c.body))
                 .chain(&h.finally)
                 .collect(),
         });
     }
-    let mut found: HashSet<Code> = (units.iter())
+    let files: HashSet<FileId> = (units.iter())
         .filter(|u| raw.contains(&u.span.item))
-        .map(|u| u.code)
-        .collect();
-    if found.is_empty() {
-        return Vec::new();
-    }
-    let files: HashSet<FileId> = (units.iter().filter(|u| found.contains(&u.code)))
         .map(|u| u.span.file)
         .collect();
+    if files.is_empty() {
+        return Vec::new();
+    }
     units.retain(|u| files.contains(&u.span.file));
-    let private: HashMap<Code, FileId> = (units.iter().filter(|u| !u.public))
-        .map(|u| (u.code, u.span.file))
-        .collect();
-    let reads: Vec<(Code, HashSet<Code>)> = (units.iter())
+    let mut canons: HashMap<&str, Vec<RawCanon>> = HashMap::new();
+    for c in &prog.canons {
+        // The types are not filled yet: a parameter is still a bare name, as `subst_ty` reads.
+        let params: Vec<(&str, Ty)> = TypeParam::types(&c.tparams)
+            .map(|tp| (tp.name.as_str(), Ty::Param(tp.name.clone())))
+            .collect();
+        canons.entry(&c.effect).or_default().push(RawCanon {
+            decl: c,
+            this: (c.effect_args.first())
+                .map_or_else(any_ty, |(t, _)| placeless(t.subst_ty(&params))),
+        });
+    }
+    let sites: Vec<Vec<Site>> = (units.iter())
         .map(|u| {
-            let mut out = HashSet::new();
-            for b in &u.blocks {
-                Child::Block(b).code(&prog.canons, &mut out);
-            }
-            out.retain(|c| private.get(c) == Some(&u.span.file));
-            (u.code, out)
+            let mut out = Vec::new();
+            u.blocks
+                .iter()
+                .for_each(|b| Child::Block(b).sites(&mut out));
+            out
         })
         .collect();
-    loop {
-        let before = found.len();
-        for (code, reads) in &reads {
-            if !reads.is_disjoint(&found) {
-                found.insert(*code);
+    let walk = RawWalk {
+        private: (units.iter().enumerate().filter(|(_, u)| !u.public))
+            .map(|(k, u)| (u.code, k))
+            .collect(),
+        units: &units,
+        canons,
+    };
+    // Every instance the `pub` functions reach, the ones each is reached from, and those that
+    // write `unsafe`: what reaches one of these is found from it backwards.
+    let mut ids: HashMap<(usize, Vec<Ty>), usize> = HashMap::new();
+    let mut nodes: Vec<(usize, Vec<Ty>)> = Vec::new();
+    let mut from: Vec<Vec<usize>> = Vec::new();
+    let mut instances = vec![0; units.len()];
+    let roots = (units.iter().enumerate()).filter(|(_, u)| u.public && u.open);
+    for (k, u) in roots {
+        let node = (k, unknown(u.tparams));
+        ids.insert(node.clone(), nodes.len());
+        nodes.push(node);
+        from.push(Vec::new());
+    }
+    let roots = nodes.len();
+    let mut at = 0;
+    while at < nodes.len() {
+        let (k, args) = nodes[at].clone();
+        let sub: Vec<(&str, Ty)> = TypeParam::types(units[k].tparams)
+            .map(|tp| tp.name.as_str())
+            .zip(args)
+            .collect();
+        for site in &sites[k] {
+            for mut node in walk.reached(site, &sub, units[k].span.file) {
+                if !ids.contains_key(&node) {
+                    instances[node.0] += 1;
+                    if instances[node.0] > RAW_INSTANCES {
+                        node.1 = unknown(units[node.0].tparams);
+                    }
+                }
+                let id = *ids.entry(node.clone()).or_insert_with(|| {
+                    nodes.push(node);
+                    from.push(Vec::new());
+                    nodes.len() - 1
+                });
+                from[id].push(at);
             }
         }
-        if found.len() == before {
-            break;
+        at += 1;
+    }
+    let mut work: Vec<usize> = (0..nodes.len())
+        .filter(|&n| raw.contains(&units[nodes[n].0].span.item))
+        .collect();
+    let mut found = vec![false; nodes.len()];
+    while let Some(n) = work.pop() {
+        if !std::mem::replace(&mut found[n], true) {
+            work.append(&mut from[n]);
         }
     }
-    (units.iter())
-        .filter(|u| u.public && u.open && found.contains(&u.code))
-        .map(|u| match u.code {
+    (0..roots)
+        .filter(|&n| found[n])
+        .map(|n| match units[nodes[n].0].code {
             Code::Fn(n) | Code::Handler(n) => n.to_string(),
         })
         .collect()
+}
+
+/// A type `unsafe_panics` knows nothing of.
+fn any_ty() -> Ty {
+    Ty::Param("_".to_string())
+}
+
+/// Type arguments nothing is known of, one per type parameter of `tparams`.
+fn unknown(tparams: &[TypeParam]) -> Vec<Ty> {
+    TypeParam::types(tparams).map(|_| any_ty()).collect()
+}
+
+/// The largest type argument an instance is told apart by, in type constructors, and the most
+/// instances of one unit: past either, nothing is known of the arguments, so a recursion at ever
+/// other types is walked at few.
+const RAW_SIZE: usize = 64;
+const RAW_INSTANCES: usize = 4096;
+
+/// `t` naming no region and no home, written or not: two spellings of one type are equal.
+fn placeless(t: Ty) -> Ty {
+    fn strip(t: &mut Ty) {
+        if let Ty::Named(_, home, _) = t {
+            *home = None;
+        }
+        t.children_mut().for_each(strip);
+    }
+    let mut t = t.erase_regions();
+    strip(&mut t);
+    t
+}
+
+/// How many type constructors `t` writes.
+fn size(t: &Ty) -> usize {
+    1 + t.children().map(size).sum::<usize>()
+}
+
+/// Whether some instance of the `canon` pattern `pat` may be `t`, whose unknown parts may be
+/// anything; binds each parameter of `pat` to the part of `t` it stands for.
+fn may_be<'a>(pat: &'a Ty, t: &Ty, sub: &mut Vec<(&'a str, Ty)>) -> bool {
+    match (pat, t) {
+        (Ty::Param(p), _) => {
+            if !sub.iter().any(|(n, _)| n == p) {
+                sub.push((p, t.clone()));
+            }
+            true
+        }
+        (_, Ty::Param(_)) => true,
+        _ => {
+            pat.same_head(t) && (pat.args().zip(t.args())).all(|((_, p), (_, t))| may_be(p, t, sub))
+        }
+    }
+}
+
+/// A `canon` declaration as `unsafe_panics` resolves one: `this`, its `Self` pattern.
+struct RawCanon<'a> {
+    decl: &'a CanonDecl,
+    this: Ty,
+}
+
+/// What `unsafe_panics` walks: a program's units in the files that write `unsafe`.
+struct RawWalk<'a> {
+    units: &'a [RawUnit<'a>],
+    /// The unit each private function and handler is, by name.
+    private: HashMap<Code<'a>, usize>,
+    /// Each trait effect's `canon` declarations.
+    canons: HashMap<&'a str, Vec<RawCanon<'a>>>,
+}
+
+impl RawWalk<'_> {
+    /// The instances of private units of `file` that `site` runs, its unit's type parameters
+    /// being `sub`: the one it names, or for a `canon` each its `Self` type may resolve to.
+    fn reached(&self, site: &Site, sub: &[(&str, Ty)], file: FileId) -> Vec<(usize, Vec<Ty>)> {
+        let here =
+            |c: Code| (self.private.get(&c).copied()).filter(|&k| self.units[k].span.file == file);
+        let instance = |k: usize, args: Vec<Ty>| {
+            let tparams = self.units[k].tparams;
+            match args.len() == TypeParam::types(tparams).count() {
+                true => (k, args),
+                false => (k, unknown(tparams)),
+            }
+        };
+        let at = |ts: &[(Ty, Span)], sub: &[(&str, Ty)]| -> Vec<Ty> {
+            (ts.iter())
+                .map(|(t, _)| {
+                    let t = placeless(t.subst_ty(sub));
+                    match size(&t) <= RAW_SIZE {
+                        true => t,
+                        false => any_ty(),
+                    }
+                })
+                .collect()
+        };
+        match *site {
+            Site::Code(code, targs) => (here(code).into_iter())
+                .map(|k| instance(k, at(targs, sub)))
+                .collect(),
+            Site::Canon(effect, targs) => {
+                let this = at(targs, sub).into_iter().next().unwrap_or_else(any_ty);
+                (self.canons.get(effect).into_iter().flatten())
+                    .filter_map(|c| {
+                        let k = here(Code::Handler(&c.decl.handler))?;
+                        let mut sub = Vec::new();
+                        may_be(&c.this, &this, &mut sub).then(|| {
+                            // A parameter `Self` does not bind is unknown here.
+                            let rest = TypeParam::types(&c.decl.tparams);
+                            sub.extend(rest.map(|tp| (tp.name.as_str(), any_ty())));
+                            instance(k, at(&c.decl.targs, &sub))
+                        })
+                    })
+                    .collect()
+            }
+        }
+    }
 }
 
 /// Whether `caps` holds a `Panic`, and each it holds declares its kind.
@@ -186,29 +353,35 @@ struct RawUnit<'a> {
     public: bool,
     /// Whether it has a `Panic` whose kind it leaves undeclared.
     open: bool,
+    tparams: &'a [TypeParam],
     blocks: Vec<&'a Block>,
 }
 
+/// Where a body runs code by name, or installs a trait effect's canonical handler, with the
+/// type arguments it writes.
+enum Site<'a> {
+    Code(Code<'a>, &'a [(Ty, Span)]),
+    Canon(&'a str, &'a [(Ty, Span)]),
+}
+
 impl<'a> Child<'a> {
-    /// What `self` calls and installs at any depth, closures included, a canonical handler by
-    /// each of `canons` that gives its effect one.
-    fn code(self, canons: &'a [CanonDecl], out: &mut HashSet<Code<'a>>) {
+    /// What `self` calls and installs at any depth, closures included.
+    fn sites(self, out: &mut Vec<Site<'a>>) {
         if let Child::Expr(e) = self {
             match &e.kind {
-                ExprKind::Call { callee, .. } => {
-                    out.insert(Code::Fn(callee));
+                ExprKind::Call { callee, targs, .. } => {
+                    out.push(Site::Code(Code::Fn(callee), targs));
                 }
-                ExprKind::With { handler, .. } => {
-                    out.insert(Code::Handler(handler));
+                ExprKind::With { handler, targs, .. } => {
+                    out.push(Site::Code(Code::Handler(handler), targs));
                 }
-                ExprKind::WithCanon { effect, .. } => {
-                    let canons = canons.iter().filter(|c| c.effect == *effect);
-                    out.extend(canons.map(|c| Code::Handler(&c.handler)));
+                ExprKind::WithCanon { effect, targs, .. } => {
+                    out.push(Site::Canon(effect, targs));
                 }
                 _ => {}
             }
         }
-        self.children(|c| c.code(canons, out));
+        self.children(|c| c.sites(out));
     }
 }
 

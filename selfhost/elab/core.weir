@@ -8,6 +8,7 @@
 // `emit` turns an item's rows into the tree selfhost/print.weir prints.
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::id::{DeriveId, Id, Table};
 use ast::{BinOp, MatchMode, Mutability, RegionCap};
 use builtin::{Bits, Op};
 use elab::name::{Name};
@@ -25,11 +26,15 @@ pub struct FnId(pub u32): forget copy;
 
 pub struct HandlerId(pub u32): forget copy;
 
+impl Id for NodeId = DeriveId;
 impl Eq for NodeId = DeriveEq;
 impl Hash for NodeId = DeriveHash;
+impl Id for BlockId = DeriveId;
 impl Eq for BlockId = DeriveEq;
+impl Id for FnId = DeriveId;
 impl Eq for FnId = DeriveEq;
 impl Hash for FnId = DeriveHash;
+impl Id for HandlerId = DeriveId;
 impl Eq for HandlerId = DeriveEq;
 impl Hash for HandlerId = DeriveHash;
 impl Eq for Cap = DeriveEq;
@@ -256,10 +261,10 @@ pub struct Block: forget copy {
 }
 
 pub struct Core {
-    nodes: Buf<Node>,
+    nodes: Table<NodeId, Node>,
     // Each node's type.
-    tys: Buf<TyId>,
-    blocks: Buf<Block>,
+    tys: Table<NodeId, TyId>,
+    blocks: Table<BlockId, Block>,
     pub stmts: Buf<Stmt>,
     pub lists: Buf<NodeId>,
     pub caps: Buf<Cap>,
@@ -285,9 +290,9 @@ pub struct Mark: forget copy {
 impl Core {
     pub fn new() -> Core with Alloc {
         Core {
-            nodes: Buf::new(),
-            tys: Buf::new(),
-            blocks: Buf::new(),
+            nodes: Table::new(),
+            tys: Table::new(),
+            blocks: Table::new(),
             stmts: Buf::new(),
             lists: Buf::new(),
             caps: Buf::new(),
@@ -316,36 +321,34 @@ impl Core {
 
     // How many nodes there are: the next one's number.
     pub fn count(&self) -> u32 with Panic {
-        u32::try_from(self.nodes.len()).expect("a program has fewer than 2^32 nodes")
+        self.nodes.next_id().0
     }
 
     pub fn mk(&mut self, n: Node, ty: TyId) -> NodeId with Alloc, Panic {
-        let i = NodeId(self.count());
         self.nodes.push(n);
-        self.tys.push(ty);
-        i
+        self.tys.push(ty)
     }
 
     pub fn get(&self, n: NodeId) -> Node with Panic {
-        self.nodes[usize::from(n.0)]
+        *self.nodes.at(n)
     }
 
     pub fn ty(&self, n: NodeId) -> TyId with Panic {
-        self.tys[usize::from(n.0)]
+        *self.tys.at(n)
     }
 
     pub fn set(&mut self, n: NodeId, to: Node) with Panic {
-        self.nodes[usize::from(n.0)] = to
+        *self.nodes.at_mut(n) = to
     }
 
     pub fn set_ty(&mut self, n: NodeId, ty: TyId) with Panic {
-        self.tys[usize::from(n.0)] = ty
+        *self.tys.at_mut(n) = ty
     }
 
     // Whether a node made from `a` to `b` is the local `x`.
     pub fn names_local(&self, a: Mark, b: Mark, x: Name) -> Bool with Panic {
         for i in a.nodes..b.nodes {
-            if let Node::Var(y) = self.nodes[usize::from(i)] { if x == y { return true } }
+            if let Node::Var(y) = self.get(NodeId(i)) { if x == y { return true } }
         };
         false
     }
@@ -353,8 +356,8 @@ impl Core {
     // Empties the nodes made from `a` to `b`, which nothing holds.
     pub fn blank(&mut self, a: Mark, b: Mark) with Panic {
         for i in a.nodes..b.nodes {
-            self.nodes[usize::from(i)] = Node::Unit;
-            self.tys[usize::from(i)] = UNIT
+            self.set(NodeId(i), Node::Unit);
+            self.set_ty(NodeId(i), UNIT)
         }
     }
 
@@ -368,17 +371,15 @@ impl Core {
 
     // A block of statements already in `stmts`.
     pub fn block(&mut self, stmts: Span<Stmt>, tail: Option<NodeId>) -> BlockId with Alloc, Panic {
-        let i = self.block_count();
-        self.blocks.push(Block { stmts, tail });
-        BlockId(i)
+        self.blocks.push(Block { stmts, tail })
     }
 
     pub fn block_of(&self, b: BlockId) -> Block with Panic {
-        self.blocks[usize::from(b.0)]
+        *self.blocks.at(b)
     }
 
     pub fn set_block(&mut self, b: BlockId, stmts: Span<Stmt>, tail: Option<NodeId>) with Panic {
-        self.blocks[usize::from(b.0)] = Block { stmts, tail }
+        *self.blocks.at_mut(b) = Block { stmts, tail }
     }
 
     pub fn stmt(&self, s: Span<Stmt>, i: usize) -> Stmt with Panic {
@@ -389,14 +390,10 @@ impl Core {
         rows(&self.lists, l)[i]
     }
 
-    fn block_count(&self) -> u32 with Panic {
-        u32::try_from(self.blocks.len()).expect("a program has fewer than 2^32 blocks")
-    }
-
     pub fn mark(&self) -> Mark with Panic {
         Mark {
             nodes: self.count(),
-            blocks: self.block_count(),
+            blocks: self.blocks.next_id().0,
             stmts: self.stmts.len(),
             lists: self.lists.len(),
         }

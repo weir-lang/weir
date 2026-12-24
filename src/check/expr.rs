@@ -1757,6 +1757,8 @@ impl<'p> Checker<'p> {
             _ => None,
         };
         self.loan_nodes(ctx, b, binder);
+        let mut exprs = HashSet::new();
+        walk::walk_block(b, &mut |e| _ = exprs.insert(e.id));
         let my_level = ctx.level;
         // No exit targets a reflected literal (W-FieldLoop clause 3).
         let lit = matches!(shape, LoopShape::Lit { .. });
@@ -1818,7 +1820,26 @@ impl<'p> Checker<'p> {
             site,
             entered: HashMap::new(),
         });
+        // The loan nodes a pass found the loop to need besides, which it makes before it and
+        // runs again from its entry.
+        let mut made = Vec::new();
         loop {
+            // What the passes before this one took it holds apart from what it takes
+            // (`Ctx::last_pass`).
+            let sites = ctx.body_loans(&exprs);
+            made.extend(ctx.last_pass_wanted(&head, &sites));
+            if !made.is_empty() {
+                ctx.level = my_level;
+                self.made_loan_nodes(ctx, std::mem::take(&mut made));
+                ctx.level = body_level;
+                n0 = ctx.locals.len();
+                pass = ctx.pass_mark(n0);
+                carried.clear();
+                head = flow.clone();
+                kept = entry_of(ctx, &head, n0);
+                warm = false;
+                continue;
+            }
             self.loop_pass(span);
             if let Some(f) = self.loop_frames.last_mut() {
                 f.entered.clear();
@@ -1829,6 +1850,7 @@ impl<'p> Checker<'p> {
             let mut back = head.clone();
             // Entry `i` is local `n0 + i`: a pass starts on the loop's outer locals alone.
             debug_assert_eq!(ctx.locals.len(), n0);
+            ctx.last_pass(&mut back, &sites);
             Carried::declare(ctx, &mut back, &carried);
             // The loans of the nodes before the loop are head state no pass undoes (decision
             // 688): a pass that grows them is not stable, or the reporting pass would read
@@ -1873,7 +1895,7 @@ impl<'p> Checker<'p> {
             // A read the pass found copying an `&mut` whose loan node `loan_nodes` did not make
             // made it in the pass: the loop makes it with the others and runs again from its
             // entry, so the back edge can carry that loan as every other.
-            let made = ctx.loan_sites_made(b, n0);
+            made = ctx.loan_sites_made(b, n0);
             // A pass that leaves on every path ends the loop on the head it ran from: one from a
             // previous run's fixpoint is redone from the entry state.
             let restart = warm && back.dead;
@@ -1983,15 +2005,6 @@ impl<'p> Checker<'p> {
             ctx.undo_pass(&pass);
             self.region_names.clone_from(&region_names);
             if !made.is_empty() {
-                ctx.level = my_level;
-                self.made_loan_nodes(ctx, made);
-                ctx.level = body_level;
-                n0 = ctx.locals.len();
-                pass = ctx.pass_mark(n0);
-                carried.clear();
-                head = flow.clone();
-                kept = entry_of(ctx, &head, n0);
-                warm = false;
                 continue;
             }
             if restart {

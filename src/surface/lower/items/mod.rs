@@ -51,6 +51,7 @@ use bodies::{
     lower_struct_item, lower_trait_impl_item, opaque_fn,
 };
 use demand::{Demand, Early, Entry, Item, Kept, Named, Pass, PerPass};
+pub(super) use impls::may_borrow;
 use impls::{absent_impls, copy_clones, generic_methods, lower_impls};
 use materialise::{Materialised, materialise};
 use sigs::{
@@ -1368,6 +1369,7 @@ fn lower_set(
     let uses = std::mem::take(&mut env.uses);
     uses.unread_binders(&mut unused);
     uses.unused_imports(sources, &mut unused);
+    uses.maps(sources, &mut unused);
     let warnings = unused.iter().map(|u| u.warning(sources)).collect();
     env.report.body(Vec::new(), warnings);
     let origins = std::mem::take(&mut d.origins);
@@ -1494,6 +1496,9 @@ fn lower_fn_item(env: &mut Env, out: &mut Output, t: &FnTask) -> FnDecl {
         names: (f.row.iter())
             .map(|a| a.name.as_ref().unwrap_or(&a.atom.name).name.clone())
             .collect(),
+        closes: f.evaluable == crate::syntax::Evaluable::Implied
+            && fsig.ensures.is_empty()
+            && bound.is_none(),
         bound,
     };
     let cx = BodyContext {

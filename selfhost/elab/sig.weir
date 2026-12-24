@@ -27,7 +27,7 @@ use elab::sig_ty::{param_name, row, tparams, ty, tys};
 use elab::template;
 use elab::traits;
 use elab::traits::{Impls, Named, plain};
-use elab::types::{BoundExpr, CapParam, ConstId, DataId, EffectId, Len, LimitId, RowAtom, Ty, TyId};
+use elab::types::{BoundExpr, CapParam, ConstId, DataId, EffectId, Len, RowAtom, Ty, TyId};
 use elab::types::{NO_TYS, UNIT};
 use refuse::{Refuse};
 use table::{List, Span, put, rows};
@@ -60,16 +60,13 @@ pub fn declare(cx: &mut Cx) with Alloc, Panic, Refuse, Lose {
         };
         if !ok { lost(cx, h.of) }
     };
-    for l in 0..index(cx.prog.limits.len()) {
-        let r = cx.prog.limits[usize::from(l)];
+    for l in cx.prog.limits.ids() {
+        let r = *cx.prog.limits.at(l);
         if r.order.file == PRELUDE.file { continue };
-        let id = Item::Limit(LimitId(l));
+        let id = Item::Limit(l);
         at(cx, id);
         let ok = with OneItem {
-            cx.prog.limits[usize::from(l)].expr = limit(
-                cx,
-                cx.hir.limits[usize::from(r.from)].terms,
-            );
+            cx.prog.limits.at_mut(l).expr = limit(cx, cx.hir.limits[usize::from(r.from)].terms);
             true
         };
         if !ok { lost(cx, id) }
@@ -155,14 +152,14 @@ pub fn declare(cx: &mut Cx) with Alloc, Panic, Refuse, Lose {
         };
         if !ok { lost(cx, Item::Fn(f.id)) }
     };
-    for c in 0..index(cx.prog.consts.len()) {
-        let r = cx.prog.consts[usize::from(c)];
-        let id = Item::Const(ConstId(c));
+    for c in cx.prog.consts.ids() {
+        let r = cx.prog.const_of(c);
+        let id = Item::Const(c);
         at(cx, id);
         // A lifted operand of a fact has its value's type, which lowering finds.
         let Some(t) = cx.hir.consts[usize::from(r.from)].ty else { continue };
         let ok = with OneItem {
-            cx.prog.consts[usize::from(c)].ty = ty(cx, t, in_signature(Span::none()));
+            cx.prog.consts.at_mut(c).ty = ty(cx, t, in_signature(Span::none()));
             true
         };
         if !ok { lost(cx, id) }
@@ -196,17 +193,13 @@ fn at(cx: &mut Cx, i: Item) with Panic {
         Item::Handler(h) => (cx.prog.handler(h).file, cx.prog.handler(h).core),
         Item::Const(c) => (cx.prog.const_of(c).file, cx.prog.const_of(c).core),
         Item::Limit(l) => {
-            let l = cx.prog.limits[usize::from(l.0)];
+            let l = *cx.prog.limits.at(l);
             (FileId(l.order.file), l.core)
         },
         Item::Variant(_, _) | Item::Canon(_) | Item::Builtin(_) => return,
     };
     cx.here.file = file;
     cx.here.unit = core
-}
-
-fn index(i: usize) -> u32 with Panic {
-    u32::try_from(i).expect("a program has fewer than 2^32 items of a kind")
 }
 
 // Item `i` is refused, and what names it.
@@ -284,11 +277,7 @@ fn name_item(
             let r = FnRow(put(&mut cx.hir.fns, &text).at);
             let core = mangle(cx, f, x.sig.name);
             let id = fn_name(cx, f, order(f, i, 0), core, r, None);
-            cx.prog.fns[usize::from(id.0)].linkage = Some(Linkage {
-                abi: x.abi,
-                row: None,
-                link: x.link,
-            });
+            cx.prog.fns.at_mut(id).linkage = Some(Linkage { abi: x.abi, row: None, link: x.link });
             cx.scopes.declare(f, x.sig.name, Item::Fn(id));
             fns.push(Signed { id, provides: None })
         },
@@ -498,7 +487,7 @@ fn payload_types(cx: &mut Cx, vs: Span<hir::Variant>) -> Span<TypeId> with Alloc
 
 // What a struct's or enum's attributes make it: `copy` alone is `forget copy`, none `destruct`.
 fn kinds(cx: &mut Cx, d: DataId, a: hir::Attrs) with Panic {
-    let r = &mut cx.prog.datas[usize::from(d.0)];
+    let r = cx.prog.datas.at_mut(d);
     r.destr = a.destr ?? if a.copy { Destr::Forget } else { Destr::Destruct };
     r.fix = a.fix;
     r.affine = a.affine;
@@ -532,7 +521,7 @@ fn data(cx: &mut Cx, d: DataId, item: hir::Item) with Alloc, Panic, Refuse {
                 to.named = named
             };
             let converts = put(&mut cx.prog.converts, &converts);
-            let to = &mut cx.prog.datas[usize::from(d.0)];
+            let to = cx.prog.datas.at_mut(d);
             to.tparams = tps;
             to.converts = converts
         },
@@ -547,29 +536,23 @@ fn strukt(cx: &mut Cx, d: DataId, h: hir::Struct) with Alloc, Panic, Refuse {
     let fs = field_rows(cx, h.fields, h.tparams);
     let read = in_signature(h.tparams);
     let invariant = facts(cx, h.invariant, read, UNIT);
-    let on_abort = if let Some(n) = h.on_abort {
+    let on_abort = h.on_abort.map(|n| {
         let i = cx.scopes.item(&cx.names, cx.here.file, n);
         let Some(Item::Fn(f)) = i else { cx.later("this `#[on_abort]`") };
-        Some(f)
-    } else {
-        None
-    };
-    let unsafe_portable = if let Some(ns) = h.unsafe_portable {
+        f
+    });
+    let unsafe_portable = h.unsafe_portable.map(|ns| {
         let ns: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, ns));
-        Some(put(&mut cx.prog.names, &ns))
-    } else {
-        None
-    };
-    let drop = if let Some(g) = h.drop {
+        put(&mut cx.prog.names, &ns)
+    });
+    let drop = h.drop.map(|g| {
         let b = Binders::new(Site::Clauses);
         for p in rows(&cx.hir.tparams, h.tparams) { b.taken.push(p.name) };
         row(cx, g.row, read, &mut b);
-        Some(Glue { caps: cx.types.caps.list(&b.caps), body: None })
-    } else {
-        None
-    };
+        Glue { caps: cx.types.caps.id(&b.caps), body: None }
+    });
     cx.prog.set_shape(d, Shape::Struct(fs));
-    let to = &mut cx.prog.datas[usize::from(d.0)];
+    let to = cx.prog.datas.at_mut(d);
     to.tparams = tps;
     to.invariant = invariant;
     to.on_abort = on_abort;
@@ -587,7 +570,7 @@ fn field_rows(cx: &mut Cx, fs: Span<hir::Param>, ps: Span<hir::TParam>) -> Span<
     for k in 0..fs.count() {
         let f = rows(&cx.hir.params, fs)[k];
         let of = ty(cx, f.ty.expect("a field has a type"), in_field(ps));
-        let default = if let Some(e) = f.default { Some(default_of(cx, e)) } else { None };
+        let default = f.default.map(|e| default_of(cx, e));
         out.push(Field { param: plain(f.name, of), public: f.public, default })
     };
     put(&mut cx.prog.fields, &out)
@@ -671,7 +654,7 @@ fn implementation(cx: &mut Cx, f: FileId, i: u32, h: hir::Impl, fns: &mut Buf<Si
         let id = add_method(cx, f, order(f, i, k), core, r, target);
         // The `impl`'s parameters come before the method's own.
         cx.prog.add_method(head, name, id);
-        cx.prog.fns[usize::from(id.0)].outer = h.tparams;
+        cx.prog.fns.at_mut(id).outer = h.tparams;
         fns.push(Signed { id, provides: None })
     };
     for k in 0..h.consts.len {
@@ -734,13 +717,13 @@ fn signature(cx: &mut Cx, s: Signed) with Alloc, Panic, Refuse {
     };
     let params = put(&mut cx.prog.params, &out);
     let ret = if let Some(t) = h.ret { ty(cx, t, read) } else { UNIT };
-    let limit = if let Some(l) = h.limit { Some(limit(cx, l)) } else { None };
+    let limit = h.limit.map(|l| limit(cx, l));
     let requires = facts(cx, h.requires, read, ret);
     let ensures = facts(cx, h.ensures, read, ret);
-    let linkage = if let Some(l) = f.linkage { Some(linkage(cx, f, l)) } else { None };
+    let linkage = f.linkage.map(|l| linkage(cx, f, l));
     leave(cx);
-    let caps = cx.types.caps.list(&b.caps);
-    let r = &mut cx.prog.fns[usize::from(s.id.0)];
+    let caps = cx.types.caps.id(&b.caps);
+    let r = cx.prog.fns.at_mut(s.id);
     r.tparams = tps;
     r.caps = caps;
     r.params = params;
@@ -805,7 +788,7 @@ fn linkage(cx: &mut Cx, f: Fn, l: Linkage) -> Linkage with Alloc, Panic, Refuse 
         }
     };
     let l = l;
-    if row.is_some() || l.link.is_some() { l.row = Some(cx.types.atoms.list(&out)) };
+    if row.is_some() || l.link.is_some() { l.row = Some(cx.types.atoms.id(&out)) };
     l
 }
 

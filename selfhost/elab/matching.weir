@@ -2,6 +2,7 @@
 // each arm's body lowered where a leaf is reached. An arm several leaves reach is lowered in each.
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::id::{IdMap};
 use std::map::{HashMap};
 use ast;
 use ast::{MatchMode, Mutability};
@@ -142,7 +143,7 @@ pub struct Emit {
     // The scrutinee lowered, until the test of it takes it.
     root: Option<NodeId>,
     // By occurrence.
-    at: Buf<Option<Held>>,
+    at: IdMap<OccId, Held>,
     parts: Buf<OccId>,
     want: TyId,
     // The owners moved before what is emitted, and by any arm.
@@ -160,20 +161,12 @@ pub struct Emit {
 
 impl Emit {
     pub fn get(&self, o: OccId) -> Held with Panic {
-        self.at[usize::from(o.0)].expect("a position read is held")
+        *self.at.get(o).expect("a position read is held")
     }
 
-    pub fn set(&mut self, o: OccId, h: Option<Held>) with Alloc, Panic {
-        while self.at.len() <= usize::from(o.0) { self.at.push(None) };
-        self.at[usize::from(o.0)] = h
-    }
-
-    // `set`; how the position was held.
-    pub fn replace(&mut self, o: OccId, h: Option<Held>) -> Option<Held> with Alloc, Panic {
-        let i = usize::from(o.0);
-        let before = if i < self.at.len() { self.at[i] } else { None };
-        self.set(o, h);
-        before
+    // `o` is held so from here on; how it was.
+    pub fn set(&mut self, o: OccId, h: Option<Held>) -> Option<Held> with Alloc {
+        if let Some(h) = h { self.at.insert(o, h) } else { self.at.remove(o) }
     }
 
     // The borrow `o` is reached through.
@@ -244,7 +237,7 @@ pub fn match_(cx: &mut Cx, m: hir::Match, want: Option<TyId>) -> NodeId with All
         lent: s.lent,
         on: m.on,
         root: None,
-        at: Buf::new(),
+        at: IdMap::new(),
         parts: Buf::new(),
         want: w,
         moved: cx.here.moved.len(),
@@ -808,7 +801,7 @@ fn case(
         let (home, targs) = inst;
         let h = whole;
         h.rebuilt = Some(Rebuild { data: d, variant: Some(a.variant), home, targs, parts });
-        e.set(o, Some(h))
+        e.set(o, Some(h));
     };
     let body = emit(cx, e, then);
     e.set(o, Some(whole));
@@ -1122,7 +1115,7 @@ fn leaf(cx: &mut Cx, e: &mut Emit, arm: u32, bs: Span<Bound>) -> NodeId with All
     for &o in &lazy {
         let h = e.get(o);
         h.held = None;
-        e.set(o, Some(h))
+        e.set(o, Some(h));
     };
     e.gone.extend_from_slice(&cx.here.moved[e.moved..]);
     cx.here.moved.truncate(e.moved);
@@ -1223,7 +1216,7 @@ fn guard(
         whole.push((b.at, h));
         h.local = Some(name);
         h.rebuilt = None;
-        e.set(b.at, Some(h))
+        e.set(b.at, Some(h));
     };
     cx.here.moved.truncate(e.moved);
     let copies = cx.open();

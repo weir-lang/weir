@@ -18,7 +18,7 @@ use elab::prog::{Answer, CanonId, Fact, Handler, HandlerText, Item, Order, PRELU
 use elab::prog::{TParam};
 use elab::rowtab::{again};
 use elab::settle::{settle};
-use elab::types::{BoundExpr, BoundTerm, CapParam, ConstId, DataId, EffectId, Len, LimitId, Listed};
+use elab::types::{BoundExpr, BoundTerm, CapParam, ConstId, DataId, EffectId, Len, Listed};
 use elab::types::{NO_BOUND, RowAtom, Ty, TyId};
 use refuse::{Refuse};
 use table::{List, Span, rows};
@@ -63,35 +63,23 @@ pub fn reach(cx: &mut Cx) -> Reached with Alloc, Panic, Refuse, Lose {
         named: HashSet::new(),
         roots: Buf::new(),
     };
-    for h in &cx.prog.handlers, i in 0u32.. {
-        if h.foreign.is_some() { r.roots.push(HandlerId(i)) }
-    };
+    let p = &cx.prog;
+    for (i, h) in p.handlers.enumerate() { if h.foreign.is_some() { r.roots.push(i) } };
     // Handlers first: a `with` reads the answer its handler's clauses give, which one of std's
     // whose clauses fix it is lowered for whether or not anything names it.
-    for h in &cx.prog.handlers, i in 0u32.. {
+    for (i, h) in p.handlers.enumerate() {
         let first = h.from is HandlerText::Handler(_) && (own(cx, h.order) || infers(cx, *h));
-        if first { add(&mut r, Item::Handler(HandlerId(i))) }
+        if first { add(&mut r, Item::Handler(i)) }
     };
-    for h in &cx.prog.handlers, i in 0u32.. {
-        if own(cx, h.order) { add(&mut r, Item::Handler(HandlerId(i))) }
+    for (i, h) in p.handlers.enumerate() { if own(cx, h.order) { add(&mut r, Item::Handler(i)) } };
+    for (i, d) in p.datas.enumerate() { if own(cx, d.order) { add(&mut r, Item::Data(i)) } };
+    for (i, e) in p.effects.enumerate() { if own(cx, e.order) { add(&mut r, Item::Effect(i)) } };
+    for (i, l) in p.limits.enumerate() { if own(cx, l.order) { add(&mut r, Item::Limit(i)) } };
+    for (i, c) in p.canons.enumerate() {
+        if own(cx, c.order) && copied(cx, i).is_none() { add(&mut r, Item::Canon(i)) }
     };
-    for d in &cx.prog.datas, i in 0u32.. {
-        if own(cx, d.order) { add(&mut r, Item::Data(DataId(i))) }
-    };
-    for e in &cx.prog.effects, i in 0u32.. {
-        if own(cx, e.order) { add(&mut r, Item::Effect(EffectId(i))) }
-    };
-    for l in &cx.prog.limits, i in 0u32.. {
-        if own(cx, l.order) { add(&mut r, Item::Limit(LimitId(i))) }
-    };
-    for c in &cx.prog.canons, i in 0u32.. {
-        let id = CanonId(i);
-        if own(cx, c.order) && copied(cx, id).is_none() { add(&mut r, Item::Canon(id)) }
-    };
-    for f in &cx.prog.fns, i in 0u32.. { if own(cx, f.order) { add(&mut r, Item::Fn(FnId(i))) } };
-    for c in &cx.prog.consts, i in 0u32.. {
-        if own(cx, c.order) { add(&mut r, Item::Const(ConstId(i))) }
-    };
+    for (i, f) in p.fns.enumerate() { if own(cx, f.order) { add(&mut r, Item::Fn(i)) } };
+    for (i, c) in p.consts.enumerate() { if own(cx, c.order) { add(&mut r, Item::Const(i)) } };
     let next = 0usize;
     while next < r.items.len() {
         let i = r.items[next];
@@ -184,7 +172,7 @@ fn item(cx: &mut Cx, r: &mut Reached, i: Item) -> Bool with Alloc, Panic, Refuse
             return true
         },
         Item::Limit(l) => {
-            limit(cx, r, cx.prog.limits[usize::from(l.0)].expr);
+            limit(cx, r, cx.prog.limits.at(l).expr);
             return true
         },
         Item::Canon(c) => {
@@ -257,8 +245,8 @@ fn function(cx: &mut Cx, r: &mut Reached, f: FnId, from: Mark) with Alloc, Panic
     facts(cx, r, sig.requires);
     facts(cx, r, sig.ensures);
     if let Some(l) = sig.linkage { if let Some(row) = l.row { atoms(cx, r, row) } };
-    for i in 0..cx.types.caps.get(sig.caps).len() {
-        let c = cx.types.caps.get(sig.caps)[i];
+    for i in 0..cx.types.caps.at(sig.caps).len() {
+        let c = cx.types.caps.at(sig.caps)[i];
         cx.bind_cap(c)
     };
     cx.names_row(h.row);
@@ -277,7 +265,7 @@ fn function(cx: &mut Cx, r: &mut Reached, f: FnId, from: Mark) with Alloc, Panic
     again(cx, f);
     let b = lower::body(cx, b, sig.ret);
     finish(cx, r, from);
-    cx.prog.fns[usize::from(f.0)].body = Some(b)
+    cx.prog.fns.at_mut(f).body = Some(b)
 }
 
 // Ends the lowering of the body whose rows are those since `from`: its types settled, then what it
@@ -305,7 +293,7 @@ fn constant(cx: &mut Cx, r: &mut Reached, c: ConstId, from: Mark) with Alloc, Pa
     let b = lower::body(cx, b, t);
     finish(cx, r, from);
     let t = cx.infer.settle(&mut cx.types, t);
-    let of = &mut cx.prog.consts[usize::from(c.0)];
+    let of = cx.prog.consts.at_mut(c);
     of.ty = t;
     of.body = Some(b)
 }
@@ -335,7 +323,7 @@ fn effect(cx: &Cx, r: &mut Reached, e: EffectId) with Alloc, Panic {
 }
 
 fn effects(cx: &Cx, r: &mut Reached, es: List<EffectId>) with Alloc, Panic {
-    for &e in cx.types.effects.get(es) { add(r, Item::Effect(e)) }
+    for &e in cx.types.effects.at(es) { add(r, Item::Effect(e)) }
 }
 
 fn params(cx: &Cx, r: &mut Reached, ps: Span<Param>) with Alloc, Panic {
@@ -360,7 +348,7 @@ fn tparams(cx: &Cx, r: &mut Reached, ps: Span<TParam>) with Alloc, Panic {
 }
 
 fn caps(cx: &Cx, r: &mut Reached, cs: List<CapParam>) with Alloc, Panic {
-    for c in cx.types.caps.get(cs) {
+    for c in cx.types.caps.at(cs) {
         add(r, Item::Effect(c.effect));
         if let Some(row) = cx.types.bound_of(c.bound).row { atoms(cx, r, row) };
         all(cx, r, c.args)
@@ -368,7 +356,7 @@ fn caps(cx: &Cx, r: &mut Reached, cs: List<CapParam>) with Alloc, Panic {
 }
 
 fn atoms(cx: &Cx, r: &mut Reached, l: List<RowAtom>) with Alloc, Panic {
-    for &a in cx.types.atoms.get(l) {
+    for &a in cx.types.atoms.at(l) {
         match a {
             RowAtom::Effect(e) => add(r, Item::Effect(e)),
             RowAtom::Ground(_) | RowAtom::Rest(None, _) => (),
@@ -378,7 +366,7 @@ fn atoms(cx: &Cx, r: &mut Reached, l: List<RowAtom>) with Alloc, Panic {
 }
 
 fn limit(cx: &Cx, r: &mut Reached, l: BoundExpr) with Alloc, Panic {
-    for &t in cx.types.terms.get(l.0) {
+    for &t in cx.types.terms.at(l.0) {
         match t {
             BoundTerm::Named(l) => add(r, Item::Limit(l)),
             BoundTerm::Parts(Some(Listed::Only(es)), _, _) => effects(cx, r, es),
@@ -391,7 +379,7 @@ fn limit(cx: &Cx, r: &mut Reached, l: BoundExpr) with Alloc, Panic {
 fn facts(cx: &Cx, r: &mut Reached, fs: Span<Fact>) with Alloc, Panic {
     for f in rows(&cx.prog.facts, fs) {
         for t in [f.lhs, f.rhs] {
-            for a in cx.types.addends.get(t.consts) { add(r, Item::Const(a.value)) }
+            for a in cx.types.addends.at(t.consts) { add(r, Item::Const(a.value)) }
         }
     }
 }

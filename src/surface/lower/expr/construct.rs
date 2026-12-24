@@ -1625,7 +1625,8 @@ impl BodyLowerer<'_> {
         self.closure_hidden = outer_hidden;
         self.note_closure_errors(errors);
 
-        let uses = closure::uses(&block, &|x| placeholders.contains_key(x), &|id| {
+        let body = crate::syntax::Child::Block(&block);
+        let uses = closure::uses(body, &|x| placeholders.contains_key(x), &|id| {
             let ty = self.ity(id);
             match self.infer.shallow_resolve(ty) {
                 ITy::Borrow(Mutability::Mut, ..) => closure::Taken::Reborrowed,
@@ -1863,7 +1864,7 @@ impl BodyLowerer<'_> {
     }
 
     /// Whether a value of type `t` is `copy`, an unsettled integer literal's included.
-    fn copied(&self, t: &ITy) -> bool {
+    pub(super) fn copied(&self, t: &ITy) -> bool {
         self.infer.is_literal(t) || self.ity_is_copy(t)
     }
 

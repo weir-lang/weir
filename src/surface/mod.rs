@@ -86,6 +86,7 @@ named_enum! {
         UnusedMut => "S-UnusedMut",
         UnusedItem => "S-UnusedItem",
         UnusedHandler => "S-UnusedHandler",
+        ManualMap => "S-ManualMap",
     }
 }
 
@@ -117,7 +118,7 @@ impl SRule {
     pub fn warns(self, v: Verdict) -> bool {
         match self {
             SRule::UnusedImport => v != Verdict::LoweringFailed,
-            SRule::UnusedItem => v == Verdict::Accepted,
+            SRule::UnusedItem | SRule::ManualMap => v == Verdict::Accepted,
             SRule::Match | SRule::UnusedVar | SRule::UnusedMut | SRule::UnusedHandler => true,
             SRule::Parse
             | SRule::Name

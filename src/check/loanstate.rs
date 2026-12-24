@@ -286,7 +286,8 @@ impl LoanEnd {
 /// loan of its place freezes, of what the `&mut`s held there point to (`behind_loan`), or a
 /// shared borrow expression of storage in an `Rc` or `Arc` payload, of the place holding the
 /// handle (`holder_loan`), or a closure's capture `capture`, re-pointed before the body runs, of
-/// its `nth` place there, or loan `Past(l)` where a pointer may still hold it (`Loan::repoint`).
+/// its `nth` place there, or loan `Past(l)` where a pointer may still hold it (`Loan::repoint`),
+/// or loan `l` as a loop's earlier pass took it (`Last(l)`, `Ctx::last_pass`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum LoanAt {
     Borrow(ExprId),
@@ -303,6 +304,7 @@ pub(super) enum LoanAt {
         nth: usize,
     },
     Past(usize),
+    Last(usize),
     Kept(ExprId),
 }
 

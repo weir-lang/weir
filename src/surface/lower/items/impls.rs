@@ -516,10 +516,10 @@ impl Writes<'_> {
             crate::syntax::region_handle_ty!() => true,
             Ty::Borrow(Mutability::Mut, t, _) => !frozen || self.walk(t, true),
             Ty::Borrow(Mutability::Shared, t, _) => self.walk(t, true),
-            Ty::Mutex(t) => frozen && self.holds_borrow(t) || self.walk(t, false),
+            Ty::Mutex(t) => frozen && may_borrow(self.decls, t) || self.walk(t, false),
             Ty::Boxed(_, t) | Ty::Array(_, t) | Ty::Slice(t) => self.walk(t, frozen),
             Ty::Named(..) => {
-                self.enter(t, frozen) && self.held(t).iter().any(|t| self.walk(t, frozen))
+                self.enter(t, frozen) && held(self.decls, t).iter().any(|t| self.walk(t, frozen))
             }
             crate::syntax::scalar_ty!()
             | Ty::Param(_)
@@ -532,38 +532,38 @@ impl Writes<'_> {
         }
     }
 
-    /// Whether a value of type `t`, or of one its type parameters take, may hold a borrow.
-    fn holds_borrow(&self, t: &Ty) -> bool {
-        fn holds(w: &Writes<'_>, t: &Ty, seen: &mut FxSet<Ty>) -> bool {
-            match t {
-                Ty::Borrow(..) | Ty::Param(_) | Ty::Dyn(..) | Ty::Fn(_) => true,
-                Ty::Named(..) => {
-                    seen.len() < INSTANCES
-                        && seen.insert(t.clone())
-                        && w.held(t).iter().any(|t| holds(w, t, seen))
-                }
-                _ => t.args().any(|(_, a)| holds(w, a, seen)),
-            }
-        }
-        holds(self, t, &mut FxSet::default())
-    }
-
     /// Whether instance `t` is met for the first time, among at most `INSTANCES`.
     fn enter(&mut self, t: &Ty, frozen: bool) -> bool {
         self.seen.len() < INSTANCES && self.seen.insert((t.clone(), frozen))
     }
+}
 
-    /// The types a value of named type `t` holds, at its arguments.
-    fn held(&self, t: &Ty) -> Vec<Ty> {
-        let Ty::Named(n, _, args) = t else {
-            return Vec::new();
-        };
-        let Some((tparams, held)) = named_parts(self.decls, n) else {
-            return Vec::new();
-        };
-        let sub = subst_for(tparams, args);
-        held.into_iter().map(|t| t.subst_ty(&sub)).collect()
+/// Whether a value of type `t`, or of one its type parameters take, may hold a borrow.
+pub(in crate::surface::lower) fn may_borrow(decls: &EnvDecls, t: &Ty) -> bool {
+    fn holds(decls: &EnvDecls, t: &Ty, seen: &mut FxSet<Ty>) -> bool {
+        match t {
+            Ty::Borrow(..) | Ty::Param(_) | Ty::Dyn(..) | Ty::Fn(_) => true,
+            Ty::Named(..) => {
+                seen.len() < INSTANCES
+                    && seen.insert(t.clone())
+                    && held(decls, t).iter().any(|t| holds(decls, t, seen))
+            }
+            _ => t.args().any(|(_, a)| holds(decls, a, seen)),
+        }
     }
+    holds(decls, t, &mut FxSet::default())
+}
+
+/// The types a value of named type `t` holds, at its arguments.
+fn held(decls: &EnvDecls, t: &Ty) -> Vec<Ty> {
+    let Ty::Named(n, _, args) = t else {
+        return Vec::new();
+    };
+    let Some((tparams, held)) = named_parts(decls, n) else {
+        return Vec::new();
+    };
+    let sub = subst_for(tparams, args);
+    held.into_iter().map(|t| t.subst_ty(&sub)).collect()
 }
 
 /// The instances `Writes` enters at most: more only where a type's use is expansive, which

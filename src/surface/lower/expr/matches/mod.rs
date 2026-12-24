@@ -1,9 +1,11 @@
 //! `match` (surface.md §5 "Patterns"): the decision tree `pattern` compiles, emitted as flat
 //! Core W `match`es and tests: the scrutinee and the tree's recursion here, a row's tests as one
 //! boolean in `pure.rs`, an arm's binders, body and guard in `arms.rs` (which calls `pure.rs`),
-//! a slice's length test and element reads in `slice.rs`.
+//! a slice's length test and element reads in `slice.rs`, the `match` a `map` stands for in
+//! `mapped.rs`.
 
 mod arms;
+pub(super) mod mapped;
 mod pure;
 mod slice;
 
@@ -228,6 +230,9 @@ impl BodyLowerer<'_> {
             }),
             _ => None,
         };
+        let map = (borrow.is_none())
+            .then(|| self.candidate(scrutinee, arms, form, span))
+            .flatten();
         // An arm's variant no name in scope is may be one of the scrutinee's enum.
         let scrut_hint = (arms
             .iter()
@@ -478,6 +483,9 @@ impl BodyLowerer<'_> {
         self.unify_expected(expected, &ty);
         let resolved = self.infer.resolve(&ty);
         *self.ity_mut(e.id) = resolved.clone();
+        if let Some(map) = map {
+            self.per.maps.insert(e.id, map);
+        }
         (e, resolved)
     }
 

@@ -55,6 +55,8 @@ struct Held: forget copy {
     // Whether it borrows only what the `&mut`s in the place lead to: a write of the place itself does
     // not meet it.
     behind: Bool,
+    // Whether a callee may have stored it: a loan of its own then, whatever it was handed as.
+    kept: Bool,
     // Whether it is one that the capture of a closure handed on may have been given since: what the
     // body does ends none, since the capture may hold another (W-ClosureBorrow clause 8).
     given: Bool,
@@ -340,7 +342,7 @@ fn step(cx: &mut Cx, at: usize, s: &mut State, told: &mut Buf<Told>) with Alloc,
             let named = named_by(cx, v);
             for &k in rows(lists, vs) { s.wraps(k, v, &named) };
             if !cx.here.trace.borrows(v) { return };
-            for &k in rows(lists, vs) { answers(cx, s, k, v, how, line) }
+            for &k in rows(lists, vs) { answers(cx, s, k, v, how, line, told) }
         },
         Inner(v, vs) => if cx.here.trace.borrows(v) {
             for &k in rows(lists, vs) { s.gives(Holder::Val(k), Holder::Val(v), Part::Inner, line) }
@@ -351,7 +353,7 @@ fn step(cx: &mut Cx, at: usize, s: &mut State, told: &mut Buf<Told>) with Alloc,
             used(cx, s, Holder::Val(v), ty, line, told)
         },
         Drops(vs) => for &k in rows(lists, vs) { s.drops(k, at) },
-        Through(v, f, vs) => through(cx, s, v, f, vs, at),
+        Through(v, f, vs) => through(cx, s, v, f, vs, at, told),
         Keeps(_, _) => (),
         Binds(l, v) => {
             s.clears(Holder::Local(l));
@@ -380,26 +382,28 @@ fn step(cx: &mut Cx, at: usize, s: &mut State, told: &mut Buf<Told>) with Alloc,
             };
             s.passes(v, Holder::Local(p.root));
             if p.past { return };
-            if !is_inline(on) {
-                reaches(cx, s, p.root, on, at);
+            let on = Buf::from_slice(on);
+            if !is_inline(&on) { reaches(cx, s, p.root, &on, at) };
+            written(cx, s, Holder::Local(p.root), at, line, told);
+            if !is_inline(&on) {
                 // A write through what holds a loan it ends uses that loan (R-Loan clause 22).
                 if origin::is_local(p.root) {
-                    let to = Buf::from_slice(on);
-                    overlays(cx, s, p.root, &to);
+                    overlays(cx, s, p.root, &on);
                     used(cx, s, Holder::Local(p.root), cx.local_of(p.root).ty, line, told)
                 };
-                let on = rows(&cx.here.trace.steps, p.steps);
                 let passed = if let Some(h) = own(s, Holder::Local(p.root)) {
                     h.passed
                 } else {
                     None
                 };
                 let line = passed ?? line;
-                for (to, _) in &landings(cx, s, p.root, on) {
+                for (to, _) in &landings(cx, s, p.root, &on) {
+                    if *to == Holder::Local(SELF) { outlives(cx, s, v, line) };
                     s.gives(Holder::Val(v), *to, Part::All, line)
                 };
                 return
             };
+            if p.root == SELF { outlives(cx, s, v, line) };
             let whole = on.is_empty();
             let to = Holder::Local(p.root);
             s.held.retain(|h| h.by != to || !replaced(cx, h, covers));
@@ -457,11 +461,12 @@ fn installs(cx: &Cx, s: &mut State, i: InstId, vs: Span<ValId>, line: u32, at: u
     s.clears(Holder::Inst(i));
     for &v in rows(&cx.here.trace.lists, vs) {
         if v == NONE { continue };
-        if let Some(Held { loan: l, part, .. }) = own(s, Holder::Val(v)) {
+        if let Some(h) = own(s, Holder::Val(v)) {
+            let Held { loan: l, part, .. } = h;
             let p = loan_of(cx, l).place;
             let on = rows(&cx.here.trace.steps, p.steps);
             if loan_of(cx, l).mode is Mutability::Mut && !l.shared {
-                ends(cx, s, p.root, on, Reach::Taken(Mutability::Mut), part, Some(l), at)
+                ends(cx, s, p.root, on, Reach::Taken(Mutability::Mut), part, Some(h), at)
             }
         };
         s.passes(v, Holder::Inst(i));
@@ -520,14 +525,24 @@ fn named_by(cx: &Cx, v: ValId) -> Buf<Region> with Alloc, Panic {
 }
 
 // `v`, a call's answer, holds what its operand `k` does.
-fn answers(cx: &Cx, s: &mut State, k: ValId, v: ValId, how: Answer, line: u32) with Alloc, Panic {
+fn answers(
+    cx: &Cx,
+    s: &mut State,
+    k: ValId,
+    v: ValId,
+    how: Answer,
+    line: u32,
+    told: &mut Buf<Told>,
+) with Alloc, Panic, Report {
     if how is Answer::Whole | Answer::Ranged {
-        if let Some(Held { loan: l, part, .. }) = own(s, Holder::Val(k)) {
+        if let Some(h) = own(s, Holder::Val(k)) {
+            let Held { loan: l, part, .. } = h;
             let o = loan_of(cx, l);
             let on = rows(&cx.here.trace.steps, o.place.steps);
             if o.mode is Mutability::Mut && !l.shared && may_borrow(cx, v, l) {
                 let part = part || how is Answer::Ranged;
-                ends(cx, s, o.place.root, on, Reach::Taken(Mutability::Mut), part, Some(l), l.row)
+                ends(cx, s, o.place.root, on, Reach::Taken(Mutability::Mut), part, Some(h), l.row);
+                written(cx, s, Holder::Val(k), l.row, line, told)
             }
         }
     };
@@ -560,34 +575,96 @@ fn own(s: &State, by: Holder) -> Option<Held> with Alloc {
 
 // What `v` points to, or field `f` of it, is written by code handed `vs`: what another of them
 // borrows there is not distinct storage (R-Loan clause 17).
-fn through(cx: &Cx, s: &mut State, v: ValId, f: Option<Name>, vs: Span<ValId>, at: usize) with
-    Alloc,
-    Panic,
-    Report,
-{
-    let Held { loan: l, part, .. } = own(s, Holder::Val(v)) ?? return;
+fn through(
+    cx: &Cx,
+    s: &mut State,
+    v: ValId,
+    f: Option<Name>,
+    vs: Span<ValId>,
+    at: usize,
+    told: &mut Buf<Told>,
+) with Alloc, Panic, Report {
+    let by = own(s, Holder::Val(v)) ?? return;
+    let Held { loan: l, part, .. } = by;
     let p = loan_of(cx, l).place;
     let on = Buf::from_slice(rows(&cx.here.trace.steps, p.steps));
     if let Some(f) = f { on.push(Step::Field(f)) };
     let reach = if f.is_some() { Reach::Written } else { Reach::Taken(Mutability::Mut) };
+    let way = s.of(Holder::Val(v));
     for h in &s.held {
         let Holder::Val(o) = h.by else { continue };
         let apart = h.loose || part && h.part;
-        let beside = o != v && h.own && !apart && rows(&cx.here.trace.lists, vs).contains(&o);
+        // One that the other was taken through leads there as well, but where it is this one's way too.
+        let leads = h.own || !h.kept && !way.iter().any(|w| w.loan.row == h.loan.row);
+        let beside = o != v && leads && !apart && rows(&cx.here.trace.lists, vs).contains(&o);
         if beside && h.loan != l && met(cx, p.root, &on, reach, h.loan) is Met::Ends {
             wrong(Rule::Loan, cx.here.trace.rows[at].line)
         }
     };
-    ends(cx, s, p.root, &on, reach, part, Some(l), at)
+    ends(cx, s, p.root, &on, reach, part, Some(by), at);
+    written(cx, s, Holder::Val(v), at, cx.here.trace.rows[at].line, told)
+}
+
+// `v` is stored in the state, or in what its fields borrow: that is no place for a borrow of the
+// state's own storage (R-Store clause 6).
+fn outlives(cx: &Cx, s: &State, v: ValId, line: u32) with Alloc, Panic, Report {
+    let own = s.of(Holder::Val(v)).iter().any(|h| {
+        let p = loan_of(cx, h.loan).place;
+        h.own && !h.deep && p.root == SELF && is_inline(rows(&cx.here.trace.steps, p.steps))
+    });
+    if own { wrong(Rule::Store, line) }
+}
+
+// Row `at` wrote through `by`: that uses the loans it ended of those that a callee may have left where
+// `by` leads (R-Loan clauses 22 and 28).
+fn written(cx: &Cx, s: &State, by: Holder, at: usize, line: u32, told: &mut Buf<Told>) with
+    Alloc,
+    Panic,
+    Report,
+{
+    let ended = reached(cx, s, by);
+    ended.retain(|h| h.kept && h.fate.is_some_and(|f| f.at == at));
+    if !ended.is_empty() { uses(cx, s, ended, UNIT, line, told) }
+}
+
+// What `by` holds, with what callees may have left since in the storage it borrows (R-Loan clause 28).
+fn reached(cx: &Cx, s: &State, by: Holder) -> Buf<Held> with Alloc, Panic {
+    let out = s.of(by);
+    if let Holder::Local(l) = by { out.append(&mut left_in(s, Holder::Behind(l))) };
+    let i = 0usize;
+    while i < out.len() {
+        let l = loan_of(cx, out[i].loan);
+        i += 1;
+        if l.capture || !origin::is_local(l.place.root) { continue };
+        let there = if is_inline(rows(&cx.here.trace.steps, l.place.steps)) {
+            Holder::Local(l.place.root)
+        } else {
+            Holder::Behind(l.place.root)
+        };
+        for h in &left_in(s, there) { if !out.contains(h) { out.push(*h) } }
+    };
+    out
+}
+
+fn left_in(s: &State, by: Holder) -> Buf<Held> with Alloc {
+    let out = s.of(by);
+    out.retain(|h| h.kept);
+    out
 }
 
 // Ends the loans of the place that the one borrow `root` is by leads a write at `on` to.
-fn reaches(cx: &Cx, s: &mut State, root: LocalId, on: &[Step], at: usize) with Alloc, Panic {
+fn reaches(cx: &mut Cx, s: &mut State, root: LocalId, on: &[Step], at: usize) with Alloc, Panic {
     let i = Buf::from_slice(on).position(|p| !(p is Step::Field(_))) ?? return;
     if !(on[i] is Step::Star) { return };
     let (h, over) = match own(s, Holder::Local(root)) {
-        // Which field of a local holds it is known of one that was put there since.
-        Some(h) => if i == 0 || h.given { (h, i + 1) } else { return },
+        // Which field of a local holds it is known of one that was put there since, else where the
+        // types let no other.
+        Some(h) => {
+            let sole = i == 0
+                || h.given
+                || { origin::covered(cx, cx.local_of(root).ty, &on[..i]).0 is Covers::All };
+            if sole { (h, i + 1) } else { return }
+        },
         // What the callback of a lock is lent holds what the mutex was given.
         None => (lent(s, root) ?? return, second(on) ?? return),
     };
@@ -597,11 +674,22 @@ fn reaches(cx: &Cx, s: &mut State, root: LocalId, on: &[Step], at: usize) with A
     let to = Buf::from_slice(rows(&cx.here.trace.steps, p.steps));
     // Where in the place an answer leads is not known (clause 28).
     if !(h.given && h.deep) { to.extend_from_slice(&on[over..]) };
-    ends(cx, s, p.root, &to, Reach::Written, h.part, Some(h.loan), at);
+    // It goes through no shared loan: an `&mut` read out of what one lends is ended by its own write
+    // (clause 15).
+    let out = i == 0 && loan_of(cx, h.loan).mode is Mutability::Shared && lends_mut(cx, h.loan);
+    let but = if out { None } else { Some(h) };
+    ends(cx, s, p.root, &to, Reach::Written, h.part && !out, but, at);
     // A borrow taken through one given leads there too.
     let behind = to.position(|p| !(p is Step::Field(_))) ?? return;
     let next = s.of(Holder::Local(p.root)).iter().any(|n| n.own && n.given);
     if next && !h.given && behind == 0 { reaches(cx, s, p.root, &to, at) }
+}
+
+// Whether an `&mut` may be read out of what `l` lends.
+fn lends_mut(cx: &mut Cx, l: LoanId) -> Bool with Alloc, Panic {
+    let Act::Takes(of, _) = cx.here.trace.rows[l.row].act else { return false };
+    let Ty::Borrow(_, t) = cx.ty(cx.here.trace.val(of).0) else { return false };
+    cx.has_mut(t)
 }
 
 // How many of the steps are up to the end of the second borrow they pass.
@@ -651,7 +739,7 @@ fn landings(cx: &Cx, s: &State, root: LocalId, on: &[Step]) -> Buf<(Holder, Buf<
         let Some((root, on)) = left.pop() else { break };
         let over = on.position(|p| !(p is Step::Field(_)));
         if root == SELF {
-            if !is_frozen(&on) { out.push((Holder::Local(SELF), Buf::new())) };
+            out.push((Holder::Local(SELF), Buf::new()));
             continue
         };
         if !origin::is_local(root) { continue };
@@ -659,7 +747,6 @@ fn landings(cx: &Cx, s: &State, root: LocalId, on: &[Step]) -> Buf<(Holder, Buf<
             if cx.here.trace.holders[usize::from(root.0)] { out.push((Holder::Local(root), on)) };
             continue
         };
-        if on[i] is Step::Frozen { continue };
         let held = s.of(Holder::Local(root));
         // What the callback of a lock is lent holds what the mutex does, by no loan of its own.
         if i == 0 && s.first.contains(&root) && is_inline(&on[1..]) {
@@ -747,17 +834,23 @@ fn keeps(cx: &mut Cx, s: &mut State, vs: Span<ValId>, kept: u64, line: u32) with
             }
         }
     };
+    for h in &mut gained { h.kept = true };
     for &h in &gained {
         s.holds(h);
     }
 }
 
-// Whether a value of type `t` may borrow what an `&mut` in storage of type `at` points to.
+// Whether a value of type `t` may borrow what the `&mut`s in storage of type `at` lead to.
 fn leads_on(cx: &mut Cx, t: TyId, at: TyId) -> Bool with Alloc, Panic {
     let there: Buf<TyId> = Buf::new();
     stored(cx, at, &mut there);
-    for &u in &there {
-        if let Ty::Borrow(Mutability::Mut, u) = cx.ty(u) { if points(cx, t, u) { return true } }
+    let i = 0usize;
+    while i < there.len() {
+        let u = there[i];
+        i += 1;
+        let Ty::Borrow(Mutability::Mut, u) = cx.ty(u) else { continue };
+        if points(cx, t, u) { return true };
+        stored(cx, u, &mut there);
     };
     false
 }
@@ -892,7 +985,7 @@ fn used(cx: &Cx, s: &State, by: Holder, ty: TyId, line: u32, told: &mut Buf<Told
     Panic,
     Report,
 {
-    uses(cx, s, s.of(by), ty, line, told)
+    uses(cx, s, reached(cx, s, by), ty, line, told)
 }
 
 // Judges a use, at `line`, of the loans `reached` that something of type `ty` holds.
@@ -982,7 +1075,17 @@ fn takes(cx: &Cx, s: &mut State, v: ValId, l: Loan, at: usize, line: u32) with A
     let by = Holder::Val(v);
     // A capture is read when the closure runs, by what it holds then (`used`).
     if !l.capture {
-        for h in &s.of(Holder::Local(l.place.root)) {
+        let held = reached(cx, s, Holder::Local(l.place.root));
+        if !is_inline(rows(&cx.here.trace.steps, l.place.steps)) {
+            // What was stored since where the borrow leads.
+            for h in &s.of(Holder::Local(l.place.root)) {
+                let p = loan_of(cx, h.loan).place;
+                if !h.own || !origin::is_local(p.root) { continue };
+                if !is_inline(rows(&cx.here.trace.steps, p.steps)) { continue };
+                for &b in &s.of(Holder::Local(p.root)) { if !held.contains(&b) { held.push(b) } }
+            }
+        };
+        for h in &held {
             let deep = h.deep || !is_inline(rows(&cx.here.trace.steps, l.place.steps));
             s.holds(Held { by, own: false, deep, line, ..*h });
         }
@@ -1000,6 +1103,7 @@ fn takes(cx: &Cx, s: &mut State, v: ValId, l: Loan, at: usize, line: u32) with A
             part: l.part,
             deep: false,
             behind: false,
+            kept: false,
             given: false,
             passed: None,
         });
@@ -1016,13 +1120,17 @@ fn ends(
     // Whether it is of some elements there alone, which may be apart from others': whether they are
     // is R-Disjoint's, not judged.
     part: Bool,
-    but: Option<LoanId>,
+    but: Option<Held>,
     at: usize,
 ) with Alloc, Panic {
     // An operand another waits for is taken when its call runs (clause 16), and what the storage
     // holds of itself is no other's (clause 14).
     let spared: Buf<LoanId> = Buf::new();
+    if but.is_none() && reach is Reach::Taken(_) {
+        for h in &reached(cx, s, Holder::Local(root)) { if h.kept { spared.push(h.loan) } }
+    };
     for h in &s.held {
+        if h.kept { continue };
         // A write spares only the `&mut`s among those, which it may go through (clause 15).
         let shared = h.loan.shared || loan_of(cx, h.loan).mode is Mutability::Shared;
         let own = h.by == Holder::Local(root) && !(reach is Reach::Written && shared);
@@ -1031,7 +1139,7 @@ fn ends(
     for h in &mut s.held {
         // What it goes through may be lent shared below, and is that loan all the same.
         let mine = if let Some(b) = but {
-            b.row == h.loan.row && b.past == h.loan.past
+            b.loan.row == h.loan.row && b.loan.past == h.loan.past && (b.kept || !h.kept)
         } else {
             false
         };
@@ -1112,6 +1220,14 @@ fn leaves(cx: &Cx, s: &mut State, ls: Span<LocalId>, v: ValId, guarded: Bool) wi
             kept.push(h);
             continue
         };
+        // The state outlives what the perform site lent (R-Store clause 6).
+        let lent = cx.here.clause.is_some()
+            && origin::is_local(p.root)
+            && cx.here.trace.params.contains(&p.root);
+        if h.by == Holder::Local(SELF) && lent {
+            wrong(Rule::Store, h.line);
+            continue
+        };
         if !is_inline(rows(&cx.here.trace.steps, p.steps)) {
             // What it borrows lies past the pointer that ends.
             kept.push(Held { loose: true, ..h });
@@ -1161,12 +1277,9 @@ fn unlocks(cx: &Cx, s: &mut State, l: LocalId, of: Locked, v: ValId) with Alloc,
         match h.by {
             Holder::Local(o) => if o.0 < l.0 { wrong(Rule::Escape, h.line) } else { kept.push(h) },
             Holder::Behind(o) => {
-                // A parameter of the unit, reached through a borrow of what it points to.
-                let through = cx.local_of(o).depth == 0
-                    && s.held.iter().any(|b| {
-                        b.own && b.by is Holder::Local(_) && loan_of(cx, b.loan).place.root == o
-                    });
-                wrong(if through { Rule::Store } else { Rule::Escape }, h.line)
+                // A parameter of the unit points to storage that outlives it (R-Store clause 6).
+                let outer = cx.local_of(o).depth == 0;
+                wrong(if outer { Rule::Store } else { Rule::Escape }, h.line)
             },
             Holder::Val(o) if o == v && v != NONE => {
                 wrong(Rule::Escape, cx.here.trace.val(v).1)

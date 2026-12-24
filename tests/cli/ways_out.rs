@@ -38,6 +38,51 @@ fn no_help_edits_std() {
     );
 }
 
+/// Each fix of `S-ManualMap` writes a `map` that checks and answers the same, in braces after an
+/// `else`; one whose closure writes a capture, which a published interface shows, is a suggestion.
+#[test]
+fn a_map_written_out_is_offered_as_one() {
+    use weir::json::Json;
+    let src = include_str!("../surface/accept/A-manual-map-warns.weir");
+    let (code, json, _) = run("map.weir", src, &["check", "--format", "json"]);
+    assert_eq!(code, 0, "{json}");
+    let doc = Json::parse(&json).expect("json");
+    let mut starts = vec![0];
+    starts.extend(src.match_indices('\n').map(|(i, _)| i + 1));
+    let mut edits = Vec::new();
+    for d in (doc.get("diagnostics").and_then(Json::as_arr)).expect("diagnostics") {
+        let [f] = d.get("fixes").and_then(Json::as_arr).expect("fixes") else {
+            panic!("one fix: {json}")
+        };
+        let [e] = f.get("edits").and_then(Json::as_arr).expect("edits") else {
+            panic!("one edit: {json}")
+        };
+        let l = e.get("location").expect("location");
+        let at = |k| l.get(k).and_then(Json::as_i64).expect("position") as usize;
+        edits.push((
+            starts[at("line") - 1] + at("col") - 1..starts[at("end_line") - 1] + at("end_col") - 1,
+            (e.get("new_text").and_then(Json::as_str)).expect("text"),
+            (f.get("class").and_then(Json::as_str)).expect("class"),
+        ));
+    }
+    edits.sort_by_key(|(at, ..)| at.start);
+    let shown: Vec<_> = edits.iter().map(|&(_, new, class)| (new, class)).collect();
+    assert_eq!(
+        (shown[0], shown[2]),
+        (
+            ("o.map(|x| cx.id(x))", "suggestion"),
+            ("{ (*o).map(|x| x +% 1) }", "machine-applicable")
+        )
+    );
+    let mut fixed = src.to_string();
+    for (at, new, _) in edits.into_iter().rev() {
+        fixed.replace_range(at, new);
+    }
+    let (code, out, err) = run("map.weir", &fixed, &["run"]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}\n{fixed}");
+    assert!(out.contains("outcome: value 33"), "{out}");
+}
+
 /// `use m::{self}` is Rust's import of the module itself.
 #[test]
 fn a_module_is_imported_by_its_path() {

@@ -20,7 +20,7 @@ pub fn text(cx: &Cx, n: Name) -> String with Alloc, Panic {
 }
 
 pub fn maybe(cx: &Cx, n: Option<Name>) -> Option<String> with Alloc, Panic {
-    if let Some(n) = n { Some(text(cx, n)) } else { None }
+    n.map(|n| text(cx, n))
 }
 
 fn texts(cx: &Cx, ns: &[Name]) -> Buf<String> with Alloc, Panic {
@@ -50,7 +50,7 @@ fn effect_name(cx: &Cx, e: EffectId) -> String with Alloc, Panic {
 
 fn effect_names(cx: &Cx, es: List<EffectId>) -> Buf<String> with Alloc, Panic {
     let out: Buf<String> = Buf::new();
-    for &e in cx.types.effects.get(es) { out.push(effect_name(cx, e)) };
+    for &e in cx.types.effects.at(es) { out.push(effect_name(cx, e)) };
     out
 }
 
@@ -78,7 +78,7 @@ pub fn item(cx: &Cx, i: Item) -> ast::Item with Alloc, Panic, Refuse {
         Item::Effect(e) => effect(cx, cx.prog.effect(e)),
         Item::Handler(h) => handler(cx, cx.prog.handler(h)),
         Item::Limit(l) => {
-            let l = cx.prog.limits[usize::from(l.0)];
+            let l = *cx.prog.limits.at(l);
             ast::Item::Limit(ast::LimitItem { name: text(cx, l.core), expr: limit(cx, l.expr) })
         },
         Item::Canon(c) => {
@@ -104,15 +104,13 @@ fn function(cx: &Cx, r: prog::Fn) -> ast::Item with Alloc, Panic, Refuse {
             name,
             params,
             ret,
-            row: if let Some(l) = l.row {
+            row: l.row.map(|l| {
                 let out: Buf<String> = Buf::new();
-                for &a in cx.types.atoms.get(l) { out.push(atom_name(cx, a)) };
-                Some(out)
-            } else {
-                None
-            },
-            link: if let Some(s) = l.link { Some(Buf::from_slice(cx.names.text(s))) } else { None },
-            body: if let Some(b) = r.body { Some(block(cx, b)) } else { None },
+                for &a in cx.types.atoms.at(l) { out.push(atom_name(cx, a)) };
+                out
+            }),
+            link: l.link.map(|s| Buf::from_slice(cx.names.text(s))),
+            body: r.body.map(|b| block(cx, b)),
         })
     };
     let requires: Buf<ast::Require> = Buf::new();
@@ -126,7 +124,7 @@ fn function(cx: &Cx, r: prog::Fn) -> ast::Item with Alloc, Panic, Refuse {
         caps: caps(cx, r.caps),
         params,
         ret,
-        limit: if let Some(l) = r.limit { Some(limit(cx, l)) } else { None },
+        limit: r.limit.map(|l| limit(cx, l)),
         requires,
         ensures: ensures(cx, r.ensures),
         body: block(cx, r.body.expect("a function reached has its body")),
@@ -144,7 +142,7 @@ fn effect(cx: &Cx, r: prog::Effect) -> ast::Item with Alloc, Panic, Refuse {
             name: text(cx, o.name),
             params: params(cx, o.params),
             ret: ty(cx, o.ret),
-            row: if let Some(es) = o.row { Some(effect_names(cx, es)) } else { None },
+            row: o.row.map(|es| effect_names(cx, es)),
             terminates: o.terminates,
             ensures: ensures(cx, o.ensures),
         })
@@ -205,12 +203,10 @@ fn data(cx: &Cx, d: DataId) -> ast::Item with Alloc, Panic, Refuse {
             for f in rows(&cx.prog.fields, fs) { fields.push(param(cx, f.param)) };
             let invariant: Buf<ast::Require> = Buf::new();
             for &f in rows(&cx.prog.facts, r.invariant) { invariant.push(fact(cx, f)) };
-            let drop = if let Some(g) = r.drop {
+            let drop = r.drop.map(|g| {
                 let body = block(cx, g.body.expect("a struct reached has its `drop`'s body"));
-                Some(ast::DropDecl { caps: caps(cx, g.caps), body })
-            } else {
-                None
-            };
+                ast::DropDecl { caps: caps(cx, g.caps), body }
+            });
             ast::Item::Struct(ast::StructDecl {
                 name: text(cx, r.core),
                 shown: shown(cx, r.core, r.name),
@@ -222,11 +218,7 @@ fn data(cx: &Cx, d: DataId) -> ast::Item with Alloc, Panic, Refuse {
                 unsafe_portable: listed(cx, r.unsafe_portable),
                 invariant,
                 fields,
-                on_abort: if let Some(f) = r.on_abort {
-                    Some(text(cx, cx.prog.fn_of(f).core))
-                } else {
-                    None
-                },
+                on_abort: r.on_abort.map(|f| text(cx, cx.prog.fn_of(f).core)),
                 drop,
                 tparams: tparams(cx, r.tparams),
             })
@@ -259,7 +251,7 @@ fn data(cx: &Cx, d: DataId) -> ast::Item with Alloc, Panic, Refuse {
 }
 
 fn listed(cx: &Cx, ns: Option<Span<Name>>) -> Option<Buf<String>> with Alloc, Panic {
-    if let Some(ns) = ns { Some(texts(cx, rows(&cx.prog.names, ns))) } else { None }
+    ns.map(|ns| texts(cx, rows(&cx.prog.names, ns)))
 }
 
 pub fn tparams(cx: &Cx, ps: Span<TParam>) -> Buf<ast::TypeParam> with Alloc, Panic, Refuse {
@@ -269,14 +261,12 @@ pub fn tparams(cx: &Cx, ps: Span<TParam>) -> Buf<ast::TypeParam> with Alloc, Pan
         for c in rows(&cx.prog.canon_bounds, p.canon) {
             canon.push(ast::CanonBound { effect: effect_name(cx, c.effect), args: tys(cx, c.args) })
         };
-        let reflect = if let Some(r) = p.reflect {
-            Some(ast::ReflectBound {
+        let reflect = p.reflect.map(
+            |r| ast::ReflectBound {
                 structs_only: r.structs_only,
                 traits: effect_names(cx, r.traits),
-            })
-        } else {
-            None
-        };
+            },
+        );
         let bound = ast::TypeBoundDecl {
             sort: match p.sort {
                 Sort::Type => ast::ParamSort::Type,
@@ -291,7 +281,7 @@ pub fn tparams(cx: &Cx, ps: Span<TParam>) -> Buf<ast::TypeParam> with Alloc, Pan
             reflect,
             canon,
         };
-        let default = if let Some(t) = p.default { Some(ty(cx, t)) } else { None };
+        let default = p.default.map(|t| ty(cx, t));
         out.push(ast::TypeParam { name: text(cx, p.name), bound, default })
     };
     out
@@ -299,7 +289,7 @@ pub fn tparams(cx: &Cx, ps: Span<TParam>) -> Buf<ast::TypeParam> with Alloc, Pan
 
 pub fn caps(cx: &Cx, l: List<CapParam>) -> Buf<ast::CapParam> with Alloc, Panic, Refuse {
     let out: Buf<ast::CapParam> = Buf::new();
-    for &c in cx.types.caps.get(l) { out.push(cap_param(cx, c)) };
+    for &c in cx.types.caps.at(l) { out.push(cap_param(cx, c)) };
     out
 }
 
@@ -307,7 +297,7 @@ fn cap_param(cx: &Cx, c: CapParam) -> ast::CapParam with Alloc, Panic, Refuse {
     ast::CapParam {
         name: text(cx, c.name),
         effect: effect_name(cx, c.effect),
-        region: if let Some(r) = c.region { Some(region(cx, r)) } else { None },
+        region: c.region.map(|r| region(cx, r)),
         bound: bound(cx, c.bound),
         binder: true,
         effect_args: tys(cx, c.args),
@@ -318,7 +308,7 @@ fn cap_param(cx: &Cx, c: CapParam) -> ast::CapParam with Alloc, Panic, Refuse {
 // The capabilities of a function type or a closure literal, each that is one region's with it.
 pub fn fn_caps(cx: &Cx, l: List<CapParam>) -> Buf<ast::CapParam> with Alloc, Panic, Refuse {
     let out: Buf<ast::CapParam> = Buf::new();
-    for &c in cx.types.caps.get(l) {
+    for &c in cx.types.caps.at(l) {
         let c = c;
         if c.region.is_none() && served(cx, c.effect) { c.region = Some(Region::Ambient) };
         out.push(cap_param(cx, c))
@@ -329,12 +319,12 @@ pub fn fn_caps(cx: &Cx, l: List<CapParam>) -> Buf<ast::CapParam> with Alloc, Pan
 fn bound(cx: &Cx, b: BoundId) -> ast::BoundDecl with Alloc, Panic {
     let r = cx.types.bound_of(b);
     let kinds: Buf<ast::OpKind> = Buf::new();
-    for k in cx.types.kinds.get(r.kinds) {
+    for k in cx.types.kinds.at(r.kinds) {
         kinds.push(ast::OpKind { op: text(cx, k.op), kind: k.kind })
     };
-    let row = if let Some(l) = r.row {
+    let row = r.row.map(|l| {
         let atoms: Buf<ast::BoundRowAtom> = Buf::new();
-        for &a in cx.types.atoms.get(l) {
+        for &a in cx.types.atoms.at(l) {
             atoms.push(match a {
                 RowAtom::Effect(_) | RowAtom::Ground(_) => ast::BoundRowAtom::Name(
                     atom_name(cx, a),
@@ -349,12 +339,10 @@ fn bound(cx: &Cx, b: BoundId) -> ast::BoundDecl with Alloc, Panic {
                 },
             })
         };
-        Some(atoms)
-    } else {
-        None
-    };
+        atoms
+    });
     let inside: Buf<ast::Inside> = Buf::new();
-    for &i in cx.types.insides.get(r.inside) {
+    for &i in cx.types.insides.at(r.inside) {
         inside.push(match i {
             Inside::Name(n) => ast::Inside::Name(text(cx, n)),
             Inside::Captures => ast::Inside::Captures,
@@ -362,8 +350,8 @@ fn bound(cx: &Cx, b: BoundId) -> ast::BoundDecl with Alloc, Panic {
     };
     ast::BoundDecl {
         kinds,
-        attrs: Buf::from_slice(cx.types.attrs.get(r.attrs)),
-        opt_in: Buf::from_slice(cx.types.opt_ins.get(r.opt_in)),
+        attrs: Buf::from_slice(cx.types.attrs.at(r.attrs)),
+        opt_in: Buf::from_slice(cx.types.opt_ins.at(r.opt_in)),
         row,
         inside,
         written: b != NO_BOUND,
@@ -372,11 +360,9 @@ fn bound(cx: &Cx, b: BoundId) -> ast::BoundDecl with Alloc, Panic {
 
 pub fn limit(cx: &Cx, l: BoundExpr) -> ast::BoundExpr with Alloc, Panic {
     let terms: Buf<ast::BoundTerm> = Buf::new();
-    for &t in cx.types.terms.get(l.0) {
+    for &t in cx.types.terms.at(l.0) {
         terms.push(match t {
-            BoundTerm::Named(l) => {
-                ast::BoundTerm::Named(text(cx, cx.prog.limits[usize::from(l.0)].core))
-            },
+            BoundTerm::Named(l) => { ast::BoundTerm::Named(text(cx, cx.prog.limits.at(l).core)) },
             BoundTerm::Parts(names, ground, edges) => {
                 let names = match names {
                     None => None,
@@ -393,12 +379,12 @@ pub fn limit(cx: &Cx, l: BoundExpr) -> ast::BoundExpr with Alloc, Panic {
 
 fn term(cx: &Cx, t: Term) -> ast::FactTerm with Alloc, Panic {
     let consts: Buf<ast::FactConst> = Buf::new();
-    for a in cx.types.addends.get(t.consts) {
+    for a in cx.types.addends.at(t.consts) {
         let name = text(cx, cx.prog.const_of(a.value).core);
         consts.push(ast::FactConst { negative: a.negative, name })
     };
     ast::FactTerm {
-        path: texts(cx, cx.types.names.get(t.path)),
+        path: texts(cx, cx.types.names.at(t.path)),
         negative: t.negative,
         offset: t.offset,
         consts,
@@ -412,12 +398,10 @@ fn fact(cx: &Cx, f: Fact) -> ast::Require with Alloc, Panic {
 fn ensures(cx: &Cx, fs: Span<Fact>) -> Buf<ast::Ensure> with Alloc, Panic {
     let out: Buf<ast::Ensure> = Buf::new();
     for &f in rows(&cx.prog.facts, fs) {
-        let guard = if let Some((d, v, binder)) = f.guard {
+        let guard = f.guard.map(|(d, v, binder)| {
             let variant = text(cx, cx.prog.variant(d, v).core);
-            Some(ast::PayloadGuard { variant, binder: text(cx, binder) })
-        } else {
-            None
-        };
+            ast::PayloadGuard { variant, binder: text(cx, binder) }
+        });
         out.push(ast::Ensure { guard, fact: fact(cx, f) })
     };
     out
@@ -462,11 +446,11 @@ fn len(cx: &Cx, n: Len) -> ast::Len with Alloc, Panic {
 fn fn_ty(cx: &Cx, f: FnTyId) -> ast::FnTy with Alloc, Panic, Refuse {
     let f = cx.types.fn_of(f);
     ast::FnTy {
-        rparams: texts(cx, cx.types.names.get(f.regions)),
+        rparams: texts(cx, cx.types.names.at(f.regions)),
         caps: fn_caps(cx, f.caps),
         params: tys(cx, f.params),
         ret: ty(cx, f.ret),
-        limit: if let Some(l) = f.limit { Some(limit(cx, l)) } else { None },
+        limit: f.limit.map(|l| limit(cx, l)),
         portable: f.portable,
     }
 }
@@ -477,7 +461,7 @@ fn origin(cx: &Cx, o: Origin) -> ast::OriginPath with Alloc, Panic {
         Range::At(t) => Some(ast::OriginRange::At(term(cx, t))),
         Range::Span(lo, hi) => Some(ast::OriginRange::Span(term(cx, lo), term(cx, hi))),
     };
-    ast::OriginPath { path: texts(cx, cx.types.names.get(o.path)), range }
+    ast::OriginPath { path: texts(cx, cx.types.names.at(o.path)), range }
 }
 
 pub fn ty(cx: &Cx, t: TyId) -> CoreTy with Alloc, Panic, Refuse {
@@ -491,7 +475,7 @@ pub fn ty(cx: &Cx, t: TyId) -> CoreTy with Alloc, Panic, Refuse {
         Ty::Fixed(i) => CoreTy::Fixed(i),
         Ty::Float(f) => CoreTy::Float(f),
         Ty::Named(d, home, args) => {
-            let home = if let Some(r) = home { Some(region(cx, r)) } else { None };
+            let home = home.map(|r| region(cx, r));
             CoreTy::Named(text(cx, cx.prog.data(d).core), home, tys(cx, args))
         },
         Ty::Boxed(r, u) => CoreTy::Boxed(region(cx, r), Box::new(ty(cx, u))),

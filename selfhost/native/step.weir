@@ -13,6 +13,7 @@
 // through suspensions takes its callee's from the heap instead, or from the allocator `Chunk`
 // names, which is asked for one whether or not the callee turns out to suspend.
 use std::buf::{Buf};
+use std::id::{BitSet};
 use std::map::{HashMap};
 use native::mir::{Mir, Build, Code, Fun, FunId, Inst, Rep, Reg, Val, Slot, Label, Run, Case, Rt};
 use native::mir::{Bin, Test, Delim, STATE, SLOT, LINK, STEP, ASK, EXIT, SIZE, GROUP, HEADER};
@@ -80,9 +81,8 @@ struct Work {
     delims: HashMap<u32, usize>,
     ending: Buf<Buf<usize>>,
     passes: Buf<Bool>,
-    // For each piece, a bit for each delimiter it may ask.
-    asks: Buf<u64>,
-    words: usize,
+    // The delimiters each piece may ask.
+    asks: Buf<BitSet<usize>>,
     // Each function's component of the calls that may suspend, and of those no allocator is asked
     // a frame for: where one is, its frame ends every cycle the call is on.
     comp: Buf<Option<usize>>,
@@ -94,7 +94,7 @@ struct Work {
 pub fn split(m: &mut Mir, first: FunId) with Alloc {alloc: tail}, Panic, Refuse {
     if !m.suspends { return };
     let w = Work {
-        funs: Buf::from_slice(&m.funs),
+        funs: Buf::from_slice(m.funs.as_slice()),
         reps: Buf::from_slice(&m.reps),
         pieces: Buf::new(),
         of: Buf::new(),
@@ -108,7 +108,6 @@ pub fn split(m: &mut Mir, first: FunId) with Alloc {alloc: tail}, Panic, Refuse 
         ending: Buf::new(),
         passes: Buf::new(),
         asks: Buf::new(),
-        words: 0,
         comp: Buf::new(),
         kept: Buf::new(),
         plans: Buf::new(),
@@ -134,7 +133,7 @@ pub fn split(m: &mut Mir, first: FunId) with Alloc {alloc: tail}, Panic, Refuse 
     for u in 0..w.pieces.len() {
         let x = w.pieces[u];
         if x.of.is_none() { continue };
-        let label = m.texts[usize::from(w.funs[x.fun].label.0)].to_buf();
+        let label = m.texts.at(w.funs[x.fun].label).to_buf();
         label.extend_from_str(" with");
         w.pieces[u].into = m.reserve(&label, &[Rep::Ptr, Rep::I8], None);
         m.compiled_with(w.funs[x.fun].features)
@@ -155,7 +154,7 @@ fn delim(w: &mut Work, d: Delim) -> usize with Alloc {
 
 // Copies the code of function `f` into its pieces.
 fn cut(m: &Mir, w: &mut Work, f: usize) with Alloc, Panic {
-    let code = m.funs[f].code;
+    let code = w.funs[f].code;
     let first = w.pieces.len();
     let own = Piece {
         fun: f,
@@ -256,8 +255,7 @@ struct Edge: forget copy {
 
 // Finds what each piece may ask: its own asks, and those of the pieces it runs that end no nearer.
 fn reach(w: &mut Work) with Alloc, Panic {
-    w.words = (w.ending.len() + 63) / 64;
-    for _ in 0..w.pieces.len() * w.words { w.asks.push(0) };
+    for _ in &w.pieces { w.asks.push(BitSet::new()) };
     let edges: Buf<Edge> = Buf::new();
     let last: Buf<Option<usize>> = Buf::new();
     for _ in &w.pieces { last.push(None) };
@@ -268,7 +266,7 @@ fn reach(w: &mut Work) with Alloc, Panic {
             match w.code[k] {
                 Suspend(_, d, _) => {
                     let n = *w.delims.get(&d.0).expect("a delimiter is numbered");
-                    w.asks[u * w.words + n / 64] |= 1u64 << (u64::from(n) & 63);
+                    w.asks[u].insert(n);
                     if work.last().copied() != Some(u) { work.push(u) }
                 },
                 Inst::Call(_, _, g, _) => {
@@ -291,39 +289,24 @@ fn reach(w: &mut Work) with Alloc, Panic {
         let next = last[to];
         while let Some(e) = next {
             let x = edges[e];
-            let grew = false;
-            for k in 0..w.words {
-                let more = w.asks[to * w.words + k];
-                if let Some(n) = x.but {
-                    if n / 64 == k { more &= !(1u64 << (u64::from(n) & 63)) }
-                };
-                let had = w.asks[x.from * w.words + k];
-                if had | more != had {
-                    w.asks[x.from * w.words + k] = had | more;
-                    grew = true
-                }
-            }
-            if grew { work.push(x.from) };
+            let more = w.asks[to].clone();
+            if let Some(n) = x.but {
+                more.remove(n);
+            };
+            if w.asks[x.from].union_with(&more) { work.push(x.from) };
             next = x.next
         }
     };
     for n in 0..w.ending.len() {
         let past = false;
-        for &u in &w.ending[n] {
-            for k in 0..w.words {
-                let own = if n / 64 == k { 1u64 << (u64::from(n) & 63) } else { 0 };
-                if w.asks[u * w.words + k] & !own != 0 { past = true }
-            }
-        }
+        for &u in &w.ending[n] { for k in &w.asks[u] { past |= k != n } };
         w.passes.push(past)
     }
 }
 
 // Whether function `f` may suspend, so it is stepped.
 fn asks(w: &Work, f: usize) -> Bool with Panic {
-    let u = w.of[f].at;
-    for k in 0..w.words { if w.asks[u * w.words + k] != 0 { return true } };
-    false
+    !w.asks[w.of[f].at].is_empty()
 }
 
 fn stepped(w: &Work, f: usize) -> Bool with Panic {
@@ -345,10 +328,7 @@ fn pinned(w: &Work, m: &Mir) with Panic, Refuse {
         if let Val::Fun(g) = *v {
             let f = usize::from(g.0);
             if asks(w, f) {
-                refuse(
-                    "a suspension past the runtime, of",
-                    m.texts[usize::from(w.funs[f].label.0)].as_bytes(),
-                )
+                refuse("a suspension past the runtime, of", m.texts.at(w.funs[f].label).as_bytes())
             }
         }
     }
@@ -925,10 +905,7 @@ fn one(w: &Work, p: &Plan, at: &mut At, i: Inst) with Alloc, Panic, Code {
         Inst::Call(v, u, g, args) => {
             let to = usize::from(g.0);
             if asks(w, to) { return called(w, p, at, i, v, u, to, args) };
-            let chunk = match at.chunk {
-                Some(c) => Some((c, taken(c, 0, 1))),
-                None => None,
-            };
+            let chunk = at.chunk.map(|c| (c, taken(c, 0, 1)));
             at.chunk = None;
             Code.call(g, &values(w, p, *at, args), u, v);
             if let Some((c, frame)) = chunk { given_back(c, frame) };

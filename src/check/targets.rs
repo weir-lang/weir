@@ -280,8 +280,7 @@ impl<'p> Checker<'p> {
             .filter(|l| own.contains(l) && lies_in(l, point) || below(l))
             .filter(|l| !mutable || excl(l))
             .collect();
-        let gone = ctx.gone_past(&own);
-        own.retain(|l| !gone.contains(l));
+        own = ctx.outermost(own);
         through.extend(own.iter().copied());
         // Storage no loan lends: an `&mut` parameter's referent, a clause's frame, and a
         // handler's state, which an op result borrows without a loan of its own (decision 3893).
@@ -817,6 +816,28 @@ impl Ctx {
             work.extend(held.filter(|&x| out.insert(x)));
         }
         out
+    }
+    /// Those of `own` no other was taken through, at any depth. Two taken through each other, as
+    /// a loop's passes took them (`Ctx::last_pass`), both stay: either may be the last.
+    fn outermost(&self, mut own: Vec<usize>) -> Vec<usize> {
+        let gone = self.gone_past(&own);
+        let mut through: Vec<(usize, BTreeSet<usize>)> = Vec::new();
+        own.retain(|l| {
+            !gone.contains(l) || {
+                let past = self.gone_past(&[*l]);
+                let turns = past.contains(l);
+                through.push((*l, past));
+                turns
+            }
+        });
+        let all = own.clone();
+        own.retain(|l| {
+            let Some((_, past)) = through.iter().find(|(x, _)| x == l) else {
+                return true;
+            };
+            !(all.iter()).any(|o| !past.contains(o) && self.gone_past(&[*o]).contains(l))
+        });
+        own
     }
     /// The loans those of `own` were taken through, at every depth.
     fn gone_past(&self, own: &[usize]) -> BTreeSet<usize> {

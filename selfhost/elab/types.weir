@@ -6,9 +6,10 @@
 // parameters all at once, so a callee's `T` never meets its caller's.
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::id::{DeriveId, Id, Interner, ListInterner, Table};
 use ast::{BoundAttr, BoundOptIn, Count, Edges, GroundSpec, Kind, Lane, Mutability, RegionClass};
 use elab::name::{Name};
-use table::{Interned, List, Lists};
+use table::{List};
 use token::{FloatTy, IntTy};
 
 pub struct TyId(pub u32): forget copy;
@@ -24,14 +25,19 @@ pub struct ConstId(pub u32): forget copy;
 
 pub struct LimitId(pub u32): forget copy;
 
+impl Id for TyId = DeriveId;
 impl Eq for TyId = DeriveEq;
 impl Hash for TyId = DeriveHash;
+impl Id for DataId = DeriveId;
 impl Eq for DataId = DeriveEq;
 impl Hash for DataId = DeriveHash;
+impl Id for EffectId = DeriveId;
 impl Eq for EffectId = DeriveEq;
 impl Hash for EffectId = DeriveHash;
+impl Id for ConstId = DeriveId;
 impl Eq for ConstId = DeriveEq;
 impl Hash for ConstId = DeriveHash;
+impl Id for LimitId = DeriveId;
 impl Eq for LimitId = DeriveEq;
 impl Hash for LimitId = DeriveHash;
 
@@ -208,12 +214,14 @@ impl Eq for Term = DeriveEq;
 impl Hash for Term = DeriveHash;
 impl Eq for Addend = DeriveEq;
 impl Hash for Addend = DeriveHash;
+impl Id for FnTyId = DeriveId;
 impl Eq for FnTyId = DeriveEq;
 impl Hash for FnTyId = DeriveHash;
 impl Eq for FnTy = DeriveEq;
 impl Hash for FnTy = DeriveHash;
 impl Eq for CapParam = DeriveEq;
 impl Hash for CapParam = DeriveHash;
+impl Id for BoundId = DeriveId;
 impl Eq for BoundId = DeriveEq;
 impl Hash for BoundId = DeriveHash;
 impl Eq for Bound = DeriveEq;
@@ -266,44 +274,44 @@ pub effect Leaves {
 }
 
 pub struct Types {
-    rows: Interned<Ty>,
+    rows: Interner<TyId, Ty>,
     // What each row mentions.
-    marks: Buf<u8>,
-    tys: Lists<TyId>,
-    fns: Interned<FnTy>,
-    bounds: Interned<Bound>,
-    pub caps: Lists<CapParam>,
-    pub names: Lists<Name>,
-    pub origins: Lists<Origin>,
-    pub addends: Lists<Addend>,
-    pub effects: Lists<EffectId>,
-    pub kinds: Lists<OpKind>,
-    pub attrs: Lists<BoundAttr>,
-    pub opt_ins: Lists<BoundOptIn>,
-    pub atoms: Lists<RowAtom>,
-    pub insides: Lists<Inside>,
-    pub terms: Lists<BoundTerm>,
+    marks: Table<TyId, u8>,
+    tys: ListInterner<List<TyId>, TyId>,
+    fns: Interner<FnTyId, FnTy>,
+    bounds: Interner<BoundId, Bound>,
+    pub caps: ListInterner<List<CapParam>, CapParam>,
+    pub names: ListInterner<List<Name>, Name>,
+    pub origins: ListInterner<List<Origin>, Origin>,
+    pub addends: ListInterner<List<Addend>, Addend>,
+    pub effects: ListInterner<List<EffectId>, EffectId>,
+    pub kinds: ListInterner<List<OpKind>, OpKind>,
+    pub attrs: ListInterner<List<BoundAttr>, BoundAttr>,
+    pub opt_ins: ListInterner<List<BoundOptIn>, BoundOptIn>,
+    pub atoms: ListInterner<List<RowAtom>, RowAtom>,
+    pub insides: ListInterner<List<Inside>, Inside>,
+    pub terms: ListInterner<List<BoundTerm>, BoundTerm>,
 }
 
 impl Types {
     pub fn new() -> Types with Alloc, Panic {
         let t = Types {
-            rows: Interned::new(),
-            marks: Buf::new(),
-            tys: Lists::new(),
-            fns: Interned::new(),
-            bounds: Interned::new(),
-            caps: Lists::new(),
-            names: Lists::new(),
-            origins: Lists::new(),
-            addends: Lists::new(),
-            effects: Lists::new(),
-            kinds: Lists::new(),
-            attrs: Lists::new(),
-            opt_ins: Lists::new(),
-            atoms: Lists::new(),
-            insides: Lists::new(),
-            terms: Lists::new(),
+            rows: Interner::new(),
+            marks: Table::new(),
+            tys: ListInterner::new(),
+            fns: Interner::new(),
+            bounds: Interner::new(),
+            caps: ListInterner::new(),
+            names: ListInterner::new(),
+            origins: ListInterner::new(),
+            addends: ListInterner::new(),
+            effects: ListInterner::new(),
+            kinds: ListInterner::new(),
+            attrs: ListInterner::new(),
+            opt_ins: ListInterner::new(),
+            atoms: ListInterner::new(),
+            insides: ListInterner::new(),
+            terms: ListInterner::new(),
         };
         let slice = TyId(12);
         for (ty, id) in [
@@ -334,59 +342,59 @@ impl Types {
 
     pub fn of(&mut self, t: Ty) -> TyId with Alloc, Panic {
         let i = self.rows.id(t);
-        if usize::from(i) == self.marks.len() {
+        if i.index() == self.marks.len() {
             let m = self.mentions(t);
-            self.marks.push(m)
+            self.marks.push(m);
         };
-        TyId(i)
+        i
     }
 
     pub fn get(&self, t: TyId) -> Ty with Panic {
-        self.rows.row(t.0)
+        *self.rows.at(t)
     }
 
     // Whether `t` mentions one of `what`.
     pub fn has(&self, t: TyId, what: u8) -> Bool with Panic {
-        self.marks[usize::from(t.0)] & what != 0
+        *self.marks.at(t) & what != 0
     }
 
     pub fn list(&mut self, ts: &[TyId]) -> List<TyId> with Alloc, Panic {
-        self.tys.list(ts)
+        self.tys.id(ts)
     }
 
     pub fn tys(&self, l: List<TyId>) -> &[TyId] with Panic {
-        self.tys.get(l)
+        self.tys.at(l)
     }
 
     pub fn fn_ty(&mut self, f: FnTy) -> TyId with Alloc, Panic {
         let i = self.fns.id(f);
-        self.of(Ty::Fn(FnTyId(i)))
+        self.of(Ty::Fn(i))
     }
 
     // `f` alone, for a closure's box.
     pub fn fn_id(&mut self, f: FnTy) -> FnTyId with Alloc, Panic {
-        FnTyId(self.fns.id(f))
+        self.fns.id(f)
     }
 
     pub fn fn_of(&self, f: FnTyId) -> FnTy with Panic {
-        self.fns.row(f.0)
+        *self.fns.at(f)
     }
 
     // Origins as written, none of them (`&{} T`) included; `origins_of` reads them back.
     pub fn origins_from(&mut self, os: &[Origin]) -> Origins with Alloc, Panic {
-        Origins(self.origins.list(os).0 + 1)
+        Origins(self.origins.id(os).0 + 1)
     }
 
     pub fn origins_of(&self, o: Origins) -> &[Origin] with Panic {
-        self.origins.get(List(o.0 - 1))
+        self.origins.at(List(o.0 - 1))
     }
 
     pub fn bound(&mut self, b: Bound) -> BoundId with Alloc, Panic {
-        BoundId(self.bounds.id(b))
+        self.bounds.id(b)
     }
 
     pub fn bound_of(&self, b: BoundId) -> Bound with Panic {
-        self.bounds.row(b.0)
+        *self.bounds.at(b)
     }
 
     pub fn borrow(&mut self, m: Mutability, t: TyId) -> TyId with Alloc, Panic {
@@ -439,7 +447,7 @@ impl Types {
     }
 
     fn mark(&self, t: TyId) -> u8 with Panic {
-        self.marks[usize::from(t.0)]
+        *self.marks.at(t)
     }
 
     fn all(&self, ts: List<TyId>) -> u8 with Panic {
@@ -451,7 +459,7 @@ impl Types {
     fn fn_mark(&self, f: FnTyId) -> u8 with Panic {
         let f = self.fn_of(f);
         let m = self.all(f.params) | self.mark(f.ret);
-        for &c in self.caps.get(f.caps) {
+        for &c in self.caps.at(f.caps) {
             m |= self.all(c.args);
             if let Some(r) = c.region { m |= region_mark(r) }
         };
@@ -469,7 +477,7 @@ impl Types {
             },
             Ty::Param(n) => param(n) ?? t,
             Ty::Named(d, r, ts) => {
-                let r = if let Some(r) = r { Some(region(r)) } else { None };
+                let r = r.map(|r| region(r));
                 let ts = self.rebuild_all(ts, what);
                 self.of(Ty::Named(d, r, ts))
             },
@@ -566,16 +574,7 @@ impl Types {
         let params = self.rebuild_all(f.params, what);
         let ret = self.rebuild(f.ret, what);
         let caps = self.rebuild_caps(f.caps, what);
-        FnTyId(
-            self.fns.id(FnTy {
-                regions: f.regions,
-                caps,
-                params,
-                ret,
-                limit: f.limit,
-                portable: f.portable,
-            }),
-        )
+        self.fns.id(FnTy { caps, params, ret, ..f })
     }
 
     pub fn rebuild_caps(&mut self, l: List<CapParam>, what: u8) -> List<CapParam> with
@@ -584,13 +583,13 @@ impl Types {
         Leaves,
     {
         let out: Buf<CapParam> = Buf::new();
-        for i in 0..self.caps.get(l).len() {
-            let c = self.caps.get(l)[i];
+        for i in 0..self.caps.at(l).len() {
+            let c = self.caps.at(l)[i];
             if let Some(r) = c.region { c.region = Some(region(r)) };
             c.args = self.rebuild_all(c.args, what);
             out.push(c)
         };
-        self.caps.list(&out)
+        self.caps.id(&out)
     }
 
     // `t`, region `from` in it read as `to`.

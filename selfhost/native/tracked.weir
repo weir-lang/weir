@@ -8,7 +8,8 @@
 // lowered after the release, so such an owner's is a function of its own, written once nothing
 // else is left to lower, and again where that stored more.
 use std::buf::{Buf};
-use table::{Interned, List, Span};
+use std::id::{Interner, Table};
+use table::{List, Span};
 use native::types::{TyId, Ty, Region, Stored, ROOT, UNIT};
 use native::index::{Index, Name, Call, Block, Body, Root};
 use native::lower::{Cx, Bound, signature};
@@ -50,14 +51,14 @@ struct Emptied: forget copy {
 }
 
 pub struct Owners {
-    kinds: Interned<TyId>,
-    made: Buf<Made>,
+    kinds: Interner<u32, TyId>,
+    made: Table<u32, Made>,
     releases: Buf<Emptied>,
 }
 
 impl Owners {
     pub fn new() -> Owners with Alloc {
-        Owners { kinds: Interned::new(), made: Buf::new(), releases: Buf::new() }
+        Owners { kinds: Interner::new(), made: Table::new(), releases: Buf::new() }
     }
 }
 
@@ -83,9 +84,7 @@ pub fn owner(cx: &mut Cx, idx: &Index, tracked: Bool, c: Call, to: To) -> Option
 
 // The number of an owner made here, which stores nothing yet.
 pub fn opened(cx: &mut Cx) -> u32 with Alloc, Panic {
-    let n = u32::try_from(cx.owners.made.len()).expect("a table's rows fit 32 bits");
-    cx.owners.made.push(Made { stores: Buf::new(), parts: Buf::new(), grown: 0, glued: false });
-    n
+    cx.owners.made.push(Made { stores: Buf::new(), parts: Buf::new(), grown: 0, glued: false })
 }
 
 // What an owner that is one storing `a` or one storing `b` does.
@@ -107,7 +106,7 @@ fn holds(cx: &mut Cx, idx: &Index, n: u32, s: Stored) with Alloc, Panic, Refuse 
         },
         Stored::Here(m) => {
             if whole(cx, n).contains(&m) { return };
-            cx.owners.made[usize::from(n)].parts.push(m);
+            cx.owners.made.at_mut(n).parts.push(m);
             grew(cx, idx, n)
         },
     }
@@ -119,9 +118,7 @@ fn whole(cx: &Cx, n: u32) -> Buf<u32> with Alloc, Panic {
     all.push(n);
     let i = 0;
     while i < all.len() {
-        for &p in &cx.owners.made[usize::from(all[i])].parts {
-            if !all.contains(&p) { all.push(p) }
-        };
+        for &p in &cx.owners.made.at(all[i]).parts { if !all.contains(&p) { all.push(p) } };
         i += 1
     }
     all
@@ -129,7 +126,7 @@ fn whole(cx: &Cx, n: u32) -> Buf<u32> with Alloc, Panic {
 
 // Notes that more is stored in the owner `n` than was.
 fn grew(cx: &mut Cx, idx: &Index, n: u32) with Alloc, Panic, Refuse {
-    let m = &mut cx.owners.made[usize::from(n)];
+    let m = cx.owners.made.at_mut(n);
     m.grown += 1;
     if m.glued { cx.refuse(idx, "an owner filled after its glue is lowered, in", cx.here.unit) }
 }
@@ -203,10 +200,10 @@ fn covers(cx: &Cx, a: Stored, b: Stored) -> Bool with Alloc, Panic {
 
 // Notes that the owner made as `n` may store a `t`.
 fn noted(cx: &mut Cx, idx: &Index, n: u32, t: TyId) with Alloc, Panic, Refuse {
-    if cx.owners.made[usize::from(n)].stores.contains(&t) { return };
+    if cx.owners.made.at(n).stores.contains(&t) { return };
     // Two owners stored are of one kind, whatever each stores: the one kept is either.
-    for k in 0..cx.owners.made[usize::from(n)].stores.len() {
-        let u = cx.owners.made[usize::from(n)].stores[k];
+    for k in 0..cx.owners.made.at(n).stores.len() {
+        let u = cx.owners.made.at(n).stores[k];
         let either = match (cx.types.get(u), cx.types.get(t)) {
             (Ty::Tracked(a), Ty::Tracked(b)) => {
                 if covers(cx, a, b) { return };
@@ -218,10 +215,10 @@ fn noted(cx: &mut Cx, idx: &Index, n: u32, t: TyId) with Alloc, Panic, Refuse {
             },
             _ => continue,
         };
-        cx.owners.made[usize::from(n)].stores[k] = cx.types.of(either);
+        cx.owners.made.at_mut(n).stores[k] = cx.types.of(either);
         return grew(cx, idx, n)
     };
-    cx.owners.made[usize::from(n)].stores.push(t);
+    cx.owners.made.at_mut(n).stores.push(t);
     grew(cx, idx, n)
 }
 
@@ -274,9 +271,7 @@ pub fn may_hold(cx: &mut Cx, idx: &Index, into: TyId, from: TyId) with Alloc, Pa
 // Notes that the glue of a type that holds an owner that stores `s` is lowered: more would be
 // none of what it destroys.
 pub fn filled(cx: &mut Cx, s: Stored) with Alloc, Panic {
-    if let Stored::Here(n) = s {
-        for &m in &whole(cx, n) { cx.owners.made[usize::from(m)].glued = true }
-    }
+    if let Stored::Here(n) = s { for &m in &whole(cx, n) { cx.owners.made.at_mut(m).glued = true } }
 }
 
 // The types the tracked arena or pool of type `of` may store.
@@ -299,9 +294,7 @@ fn listed(cx: &Cx, s: Stored) -> Buf<TyId> with Alloc, Panic {
         Stored::Here(n) => {
             let out: Buf<TyId> = Buf::new();
             for &m in &whole(cx, n) {
-                for &t in &cx.owners.made[usize::from(m)].stores {
-                    if !out.contains(&t) { out.push(t) }
-                }
+                for &t in &cx.owners.made.at(m).stores { if !out.contains(&t) { out.push(t) } }
             };
             out
         },
@@ -363,13 +356,13 @@ pub fn write_releases(cx: &mut Cx, idx: &Index, m: &mut Mir) -> Bool with
     for i in 0..cx.owners.releases.len() {
         let e = cx.owners.releases[i];
         let grown: usize = 0;
-        for &n in &whole(cx, e.of) { grown += 1 + cx.owners.made[usize::from(n)].grown };
+        for &n in &whole(cx, e.of) { grown += 1 + cx.owners.made.at(n).grown };
         if e.known == Some(grown) { continue };
         cx.owners.releases[i].known = Some(grown);
         wrote = true;
         let at = cx.insts.inst(e.fun);
         begin_unit(cx, at);
-        retake_cells(cx, m.funs[usize::from(e.fun.0)].params.len);
+        retake_cells(cx, m.funs.at(e.fun).params.len);
         // The pool's own region, which an arena has none of.
         let home = cx.types.regions_of(cx.types.env_of(at.env).regions).first().copied();
         let (pooled, of) = match home {
