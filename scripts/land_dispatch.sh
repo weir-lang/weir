@@ -66,12 +66,14 @@ EOF
 # sweeps that set a landing's length, a third of its CPU-seconds, and refused none on record. The
 # recipe takes `std_demand` out where the merge moves a std module (decision 16407).
 later=" steps por incremental_sweep std_base std_demand steer fmt_widths "
+# `built <args>…`: cargo's messages of the test binaries of each `cargo test <args>`.
+built() { local a; for a; do env RUSTC_WRAPPER= CARGO_INCREMENTAL=0 cargo test -q --profile gate $a --no-run --message-format=json 2>/dev/null; done; }
 # `queue_bins <tree>`: every binary the capture under $cap/run holds but those of `later`, queued
 # as `t:<name>`.
 queue_bins() {
     local x l d
     declare -A label=()
-    while read -r x l; do [ -z "$x" ] || label[$x]=$l; done <<<"$(cd "$1" && env RUSTC_WRAPPER= CARGO_INCREMENTAL=0 cargo test -q --profile gate --no-run --message-format=json 2>/dev/null | python3 -c 'import json, sys; [print(a["executable"], {"lib": "lib", "test": a["target"]["name"]}.get(a["target"]["kind"][0], "bin-" + a["target"]["name"])) for a in map(json.loads, filter(lambda l: l.startswith("{"), sys.stdin)) if a.get("executable")]')"
+    while read -r x l; do [ -z "$x" ] || label[$x]=$l; done <<<"$(cd "$1" && built "" ${selfhost:+"$selfhost"} | python3 -c 'import json, sys; [print(a["executable"], {"lib": "lib", "test": a["target"]["name"]}.get(a["target"]["kind"][0], "bin-" + a["target"]["name"])) for a in map(json.loads, filter(lambda l: l.startswith("{"), sys.stdin)) if a.get("executable")]')"
     tleft=0
     for d in "$cap"/run/*; do
         [ -e "$d/argv" ] || continue

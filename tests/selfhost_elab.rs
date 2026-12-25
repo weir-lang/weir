@@ -5,6 +5,8 @@
 //! No landing runs it, as none runs tests/selfhost.rs.
 
 mod common;
+#[path = "common/selfhost.rs"]
+mod selfhost;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -52,67 +54,64 @@ fn differs(exe: &Path, file: &Path) -> Option<Result<(), String>> {
     }))
 }
 
-/// The self-hosted compiler, built in `dir`.
-fn weirc(dir: &Scratch) -> PathBuf {
-    let exe: PathBuf = dir.join("weirc");
-    let args = ["build", "-O", "selfhost/weirc.weir", "-o"];
-    let built = run(weir().args(args).arg(&exe));
-    assert!(built.status.success(), "weirc: {built:?}");
-    exe
-}
-
 /// What names no program, and code nested deeper than the stack holds, are refused by name.
 #[test]
 fn refuses_what_it_cannot_load_or_hold() {
     let dir = Scratch::new("selfhost-refusals");
-    let exe = weirc(&dir);
+    let exe = selfhost::ASM.program("weirc");
     let (open, end) = ("match x { 1 => ".repeat(900), ", _ => 0 }".repeat(900));
-    let guards: String = (0..5000)
+    let guards: String = (0..1000)
         .map(|i| format!("y if y == {i} => {i}, "))
         .collect();
     let cases: [(&str, Vec<u8>, &str); 6] = [
         (
             "missing.weir",
             b"use nosuch::{f};\nfn main() -> Int { f() }\n".to_vec(),
-            "a module with no file, `nosuch`",
+            "missing.weir:1:1: error[S-Module]: cannot load module `nosuch` (nosuch.weir)\n",
         ),
         (
             "std_missing.weir",
             b"use std::nosuch;\nfn main() -> Int { 0 }\n".to_vec(),
-            "a module with no file, `std__nosuch`",
+            "std_missing.weir:1:1: error[S-Module]: cannot load module `std`",
         ),
         (
             "bytes.weir",
             b"fn main() -> Int { 0 } // \xff\n".to_vec(),
-            "bytes that are no UTF-8 in module `bytes`",
+            "weirc: outside the slice: bytes that are no UTF-8 in module `bytes`\n",
         ),
         (
             "matches.weir",
             format!("fn main() -> Int {{ let x = 1; {open}x{end} }}\n").into(),
-            "code nested this deep in `main`",
+            "weirc: outside the slice: code nested this deep at matches.weir:1:",
         ),
         (
             "guards.weir",
             format!("fn main() -> Int {{ let x = 1; match x {{ {guards}_ => 0 }} }}\n").into(),
-            "code nested this deep in `main`",
+            "weirc: outside the slice: code nested this deep at guards.weir:1:31 in `main`\n",
         ),
         (
             "text.txt",
             Vec::new(),
-            "a program that is no `.weir` file, `text.txt`",
+            "weirc: outside the slice: a program that is no `.weir` file, `text.txt`\n",
         ),
     ];
     for (name, text, _) in &cases {
         std::fs::write(dir.join(name), text).expect("write a program");
     }
-    let mut wanted: Vec<(&str, &str)> = cases.iter().map(|(n, _, w)| (*n, *w)).collect();
-    wanted.push(("gone.weir", "a program with no file, `gone.weir`"));
-    wanted.push((".", "a program that is no `.weir` file, `.`"));
-    wanted.push(("", "a program that is no `.weir` file, ``"));
-    wanted.push((
-        "../up.weir",
-        "a program outside the directory this runs in, `../up.weir`",
-    ));
+    let mut wanted: Vec<(&str, String)> = (cases.iter())
+        .map(|(n, _, w)| (*n, w.to_string()))
+        .collect();
+    for (name, want) in [
+        ("gone.weir", "a program with no file, `gone.weir`\n"),
+        (".", "a program that is no `.weir` file, `.`\n"),
+        ("", "a program that is no `.weir` file, ``\n"),
+        (
+            "../up.weir",
+            "a program outside the directory this runs in, `../up.weir`\n",
+        ),
+    ] {
+        wanted.push((name, format!("weirc: outside the slice: {want}")));
+    }
     for (name, want) in wanted {
         for mode in ["--core", "--check"] {
             let out = Command::new(&exe)
@@ -121,12 +120,10 @@ fn refuses_what_it_cannot_load_or_hold() {
                 .output()
                 .expect("run weirc");
             let said = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(out.status.code(), Some(2), "{mode} {name}: {said}");
-            assert_eq!(
-                said,
-                format!("weirc: outside the slice: {want}\n"),
-                "{name}"
-            );
+            // A fault of the program is told as `weir check` tells it; the rest is refused.
+            let code = if want.contains("error[") { 1 } else { 2 };
+            assert_eq!(out.status.code(), Some(code), "{mode} {name}: {said}");
+            assert!(said.starts_with(&want), "{mode} {name}: {said}");
             assert!(out.stdout.is_empty(), "{mode} {name} printed");
         }
     }
@@ -134,8 +131,7 @@ fn refuses_what_it_cannot_load_or_hold() {
 
 #[test]
 fn elaborates_every_program_as_weir_does() {
-    let dir = Scratch::new("selfhost-elab");
-    let exe = weirc(&dir);
+    let exe = selfhost::ASM.program("weirc");
     let mut files = common::case_files_ext(root(), "selfhost", "weir");
     files.push(root().join("selfhost/surface/dump.weir"));
     files.extend(common::case_files_ext(

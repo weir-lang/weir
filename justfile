@@ -6,6 +6,10 @@
 # neither reads nor fills the user's (kept checks, runtime objects; docs/commands.md).
 test_cache := justfile_directory() / "target" / "test-cache"
 
+# The suites that hold what selfhost/ writes in Weir to the Rust it mirrors (Cargo.toml's
+# `test = false`): `just background` runs them whole, a landing that changes selfhost/ a sample.
+selfhost_suites := "selfhost selfhost_fmt selfhost_elab selfhost_native selfhost_check selfhost_run selfhost_x86 selfhost_rt selfhost_programs selfhost_tool"
+
 # Tier 1, the edit loop: the corpus, spec, examples, CLI, formatter, law tests, a 600-program
 # generator sweep, a 1000-mutant fuzzer smoke, the harness lint and its line budget's test
 # (scripts/harness_test.sh) and its guarantees check's (scripts/guarantees_test.sh, seconds), the landing recipe's test (scripts/land_test.sh, seconds), the background job's (scripts/background_test.sh, seconds), `linearize`'s (scripts/linearize_test.sh, a second),
@@ -170,7 +174,7 @@ check:
     cargo fmt --check
     cargo clippy --all-targets -- -D warnings
     # The targets `--all-targets` leaves out: Cargo.toml's `test = false`.
-    cargo clippy --test selfhost --test selfhost_fmt --test selfhost_elab --test selfhost_native --test selfhost_check --test mutate -- -D warnings
+    cargo clippy $(printf -- '--test %s ' {{selfhost_suites}}) --test mutate -- -D warnings
     # Optimized builds are never incremental (decision 3859); a line prefix, since a caller's
     # CARGO_INCREMENTAL=1 overrides the profiles' `incremental = false`.
     CARGO_INCREMENTAL=0 WEIR_GEN_START=6000 XDG_CACHE_HOME={{test_cache}} cargo test -q --profile gate
@@ -330,7 +334,10 @@ land branch: _host-room
     [ -z "$mats" ] || plan mats "just matrices $mats"
     # Every suite, not the ones a stream chose to run: a landing that skips one lands what only
     # `--test metamorphic` or another unrun binary sees (decision 7327).
-    ! changed src std tests || plan tests "cargo test --profile gate --no-fail-fast"
+    ! changed src std tests selfhost || plan tests "cargo test --profile gate --no-fail-fast"
+    # Those of selfhost/, which `cargo test` leaves out, where the merge moves what they judge: a
+    # change of the Rust side alone that selfhost/ does not mirror yet is no landing's failure.
+    selfhost=""; ! changed selfhost 'tests/selfhost*' tests/lsp-sessions || selfhost="$(printf -- '--test %s ' {{selfhost_suites}})"
     # Two faults of a std module's lowering on demand landed while no landing ran its cases
     # (decision 16407): one that moves a module runs those naming it (`WEIR_STD_DEMAND_SINCE`).
     ! changed 'std/*.weir' || later=${later/ std_demand / }
@@ -360,7 +367,7 @@ land branch: _host-room
             mmd) set -- just model-matrices-diff $mmd ;;
             mats) set -- env -u WEIR just matrices $mats ;;
             # Builds the binaries and records how cargo runs each (the runner), running none.
-            tests) set -- env RUSTC_WRAPPER= CARGO_INCREMENTAL=0 XDG_CACHE_HOME="$tree/target/test-cache" WEIR_NATIVE_SINCE="$start" WEIR_STD_DEMAND_SINCE="$start" WEIR_LAND_CAPTURE="$cap/run" cargo test -q --profile gate --no-fail-fast --config "target.$host.runner = ['$logs/runner']" ;;
+            tests) set -- env RUSTC_WRAPPER= CARGO_INCREMENTAL=0 XDG_CACHE_HOME="$tree/target/test-cache" WEIR_NATIVE_SINCE="$start" WEIR_STD_DEMAND_SINCE="$start" WEIR_LAND_CAPTURE="$cap/run" SELFHOST_SUITES="$selfhost" bash -c 'cargo test -q --profile gate --no-fail-fast "$@" && { [ -z "$SELFHOST_SUITES" ] || cargo test -q --profile gate --no-fail-fast $SELFHOST_SUITES "$@"; }' tests --config "target.$host.runner = ['$logs/runner']" ;;
             t:*) start_bin "$id" "$cpus"; return ;;
         esac
         launch "$id" "$cpus" "$tree" "$log" "$@"
@@ -538,13 +545,12 @@ _deep-steps logs base seed jobs="" *flags:
     # build, whose cached results the samples left (decision 7902): at 21e13b48c 172,686 programs,
     # 2,934 CPU-s past the samples' 268 (1,592 s on 2 hyperthreads of a loaded host).
     step "matrices (every program of tests/matrices/list.txt; a HOLE row not in known-holes.txt fails)" env WEIR= CARGO_INCREMENTAL=0 just matrices
-    # The self-hosted front end against the Rust one, in no landing and not in `check` (Cargo.toml's
+    # The self-hosted front end against the Rust one, sampled in a landing of selfhost/ and not in `check` (Cargo.toml's
     # `test = false`): syntax it does not have yet is a finding here, each file on a DRIFT line.
-    step "selfhost" env CARGO_INCREMENTAL=0 XDG_CACHE_HOME={{test_cache}} cargo test -q --profile gate --test selfhost
-    step "selfhost_fmt" env CARGO_INCREMENTAL=0 XDG_CACHE_HOME={{test_cache}} cargo test -q --profile gate --test selfhost_fmt
-    step "selfhost_elab" env CARGO_INCREMENTAL=0 XDG_CACHE_HOME={{test_cache}} cargo test -q --profile gate --test selfhost_elab
-    step "selfhost_native" env CARGO_INCREMENTAL=0 XDG_CACHE_HOME={{test_cache}} cargo test -q --profile gate --test selfhost_native
-    step "selfhost_check" env CARGO_INCREMENTAL=0 XDG_CACHE_HOME={{test_cache}} cargo test -q --profile gate --test selfhost_check
+    # Where a suite samples, this is the whole (`WEIR_SELFHOST_STEP`).
+    for s in {{selfhost_suites}}; do
+        step "$s" env WEIR_SELFHOST_STEP=1 CARGO_INCREMENTAL=0 XDG_CACHE_HOME={{test_cache}} cargo test -q --profile gate --test "$s"
+    done
     # The suites check on one thread (.cargo/config.toml): here on several, to the same verdicts.
     step "checks on 4 threads" env WEIR_CHECK_THREADS=4 CARGO_INCREMENTAL=0 XDG_CACHE_HOME={{test_cache}} cargo test -q --profile gate --test corpus --test std
     step "mutants-owed" just mutants-owed "{{base}}" "{{jobs}}" --no-defer {{flags}}
@@ -927,7 +933,9 @@ rebless but-model="": _host-room
         moved=0
         while IFS= read -r f; do
             [ -z "${seen[$f]:-}" ] || continue
-            target/release/weir interface --bless "${f%.*}.weir" >"$log" 2>&1 || { cat "$log" >&2; exit 1; }
+            # A library whose exports a program without a `main` cannot hold is blessed alone.
+            target/release/weir interface --bless "${f%.*}.weir" >"$log" 2>&1 \
+                || target/release/weir interface --bless --lib "${f%.*}.weir" >"$log" 2>&1 || { cat "$log" >&2; exit 1; }
             while IFS= read -r line; do
                 case $line in "wrote "*) line=${line#wrote } moved=1 ;; *" is current") line=${line% is current} ;; *) continue ;; esac
                 seen[$line]=1
@@ -945,7 +953,9 @@ rebless but-model="": _host-room
     facts=$(git hash-object src/stdlib/checked.txt)
     suite --lib checked_std_facts
     [ "$facts" = "$(git hash-object src/stdlib/checked.txt)" ] || cargo build -q --release
-    ifaces 'selfhost/*.iface' selfhost/weirc.weir
+    # The programs last, `asm` the very last: a module's `may diverge` depends on what else is
+    # loaded, and what a program sees is the widest.
+    ifaces 'selfhost/*.iface' selfhost/tests.weir selfhost/weir.weir selfhost/wasm.weir selfhost/asm.weir
     ifaces 'wgrep/*.iface' wgrep/main.weir
     target/release/weir elaborate tests/surface/accept/A-inline-hints.weir >"$log"
     cmp -s "$log" tests/cli/inline-hints.elab || cat "$log" >tests/cli/inline-hints.elab
@@ -1021,6 +1031,57 @@ playground-dev: playground-site
 playground-smoke: playground
     cargo build -q --release
     node playground/smoke.mjs
+
+# The suites of selfhost/, or the named ones, each run whatever an earlier one found; the ones that
+# sample take their samples (`WEIR_SELFHOST_STEP=1` before it: the whole, as `just background` does).
+selfhost *suites:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    export CARGO_INCREMENTAL=0 XDG_CACHE_HOME={{test_cache}}
+    bad=()
+    for s in {{ if suites == "" { selfhost_suites } else { suites } }}; do
+        t=$SECONDS; cargo test -q --profile gate --test "$s" || bad+=("$s")
+        echo "selfhost: $s: $((SECONDS - t)) s"
+    done
+    [ ${#bad[@]} = 0 ] && echo "selfhost: ok" || { echo "selfhost: FAILED: ${bad[*]}" >&2; exit 1; }
+
+# A program compiled by the compiler written in Weir, in seconds and with no clang past the runtime's
+# two objects: `just selfhost-build selfhost/check.weir check`. The compiler is target/selfhost/asm,
+# which the Rust `weir` builds the first time and which builds itself again after a change.
+selfhost-build main out *flags:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir=target/selfhost; mkdir -p $dir
+    libs=$(for l in libc.so.6 libm.so.6; do clang -print-file-name=$l; done)
+    by() { "$1" {{flags}} "$2" $dir/rt.o $dir/rt_dev.o $libs -o "$3"; }
+    clang -O1 -w -pthread -c src/native/rt.c -o $dir/rt.o
+    clang -O1 -w -pthread -c src/native/rt_dev.c -o $dir/rt_dev.o
+    if [ ! -x $dir/asm ] || { [ -n "$(find selfhost std -name '*.weir' -newer $dir/asm -print -quit)" ] && ! { by $dir/asm selfhost/asm.weir $dir/asm.new && mv $dir/asm.new $dir/asm; }; }; then
+        cargo build -q --release
+        target/release/weir build selfhost/asm.weir -o $dir/asm
+    fi
+    by $dir/asm "{{main}}" "{{out}}"
+
+# The toolchain written in Weir makes itself (docs/selfhosting.md): its compiler by the Rust `weir` and
+# clang, then with no C toolchain on the PATH weir1 by that, weir2 by weir1 and weir3 by weir2. Where
+# weir2 and weir3 are not one file it fails (exit 1) and names the first function that differs; where
+# weir2 refuses its own source it fails too (exit 3). The words, among them `from=<weir>`, `diverse` and
+# `diff <a> <b>`, are in scripts/bootstrap.py.
+bootstrap *words:
+    @cd "{{invocation_directory()}}" && python3 "{{justfile_directory()}}/scripts/bootstrap.py" {{words}}
+
+# The toolchain written in Weir as the page's engine, at `play/?engine=weir`: selfhost/play.weir made
+# a module by selfhost/wasm.weir, and std's files (playground/web/play/weir.js).
+playground-self:
+    cargo build -q --release
+    target/release/weir build -O selfhost/wasm.weir -o target/weir-wasm
+    target/weir-wasm -Os selfhost/play.weir -o playground/web/play/weir_self.wasm
+    cp selfhost/wasm/host.js playground/web/play/
+    node playground/pack.mjs playground/web/play/std.pack
+
+# That engine prints what the CLI prints, over the files `playground-smoke` takes.
+playground-self-smoke: playground-self
+    node playground/smoke.mjs --self
 
 # The page's state without a page or the wasm engine (playground/state.test.mjs): answers that
 # arrive after an edit, and the worker's engine across traps and failed fetches; share names

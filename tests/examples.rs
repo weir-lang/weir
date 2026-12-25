@@ -925,22 +925,22 @@ const MEANT_UNUSED: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// std, the programs of `examples/`, tests/std, selfhost/ and wgrep/, and the documents' programs
+/// std, the programs of `examples/`, tests/std and wgrep/, and the documents' programs
 /// write nothing that does nothing (`S-UnusedVar`, `S-UnusedImport`, `S-UnusedMut`,
 /// `S-UnusedItem`, `S-Match`'s unreached arm; design decision 91, v3.58), so the next unused
 /// import fails the edit loop here: each std module checked alone as a library, each example,
-/// tests/std and selfhost/ file, wgrep/main.weir with the modules it loads, and each program of
+/// tests/std file, wgrep/main.weir with the modules it loads, and each program of
 /// docs/tutorial.md, docs/reference.md and docs/idioms.md, as `weir run` loads it, or as a
 /// library without a `main`. A program whose shown output prints a warning (an example's footer,
 /// a tutorial block) pins it there on purpose, and `MEANT_UNUSED` pins the tests/std warnings
-/// kept on purpose.
+/// kept on purpose. selfhost/'s are tests/selfhost_programs.rs's, a minute's load each.
 #[derive(Clone, Copy)]
 enum Quiet {
     /// A std module, checked alone as a library.
     Module,
     /// An example, unless its footer pins a warning.
     Example,
-    /// A tests/std, selfhost/ or wgrep/ program, warning of exactly what `MEANT_UNUSED` pins.
+    /// A tests/std or wgrep/ program, warning of exactly what `MEANT_UNUSED` pins.
     Program,
 }
 
@@ -1179,12 +1179,7 @@ fn main() -> ExitCode {
             .collect(),
         tutorial: &tutorial,
         modules: sources(&["std"]),
-        programs: sources(&[
-            "tests/std",
-            "selfhost",
-            "selfhost/surface",
-            "wgrep/main.weir",
-        ]),
+        programs: sources(&["tests/std", "wgrep/main.weir"]),
         tested: (sources(&["wgrep"]).into_iter())
             .filter(|m| tests_in(m) > 0)
             .collect(),

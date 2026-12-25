@@ -561,8 +561,8 @@ fn weir_files(dirs: &[&str]) -> Vec<String> {
 /// Core W text is a program of its own (docs/architecture.md): the round trip built from its own
 /// Core W (`weir elaborate selfhost/roundtrip.weir`, then `weir build -O` of that `.w`) prints
 /// that Core W back as it is, and prints over every corpus file what the one built from its
-/// `.weir` does. Every program of `examples/`, `wgrep/` and `selfhost/`, elaborated, is a fixed
-/// point of both front ends too.
+/// `.weir` does. Every file of `examples/` and `wgrep/` and every program of `selfhost/`,
+/// elaborated, is a fixed point of both front ends too.
 #[test]
 fn the_round_trip_is_a_fixed_point_of_its_own_core_w() {
     let dir = Scratch::new("selfhost-fix");
@@ -591,7 +591,12 @@ fn the_round_trip_is_a_fixed_point_of_its_own_core_w() {
     .collect();
     no_drift("print otherwise once built from Core W", files.len(), &bad);
 
-    let programs = weir_files(&["examples", "wgrep", "selfhost"]);
+    let mut programs = weir_files(&["examples", "wgrep"]);
+    // A module of selfhost/ is in the text of the programs that hold it, each hundreds of them.
+    programs.extend((weir_files(&["selfhost"]).into_iter()).filter(|f| {
+        let src = std::fs::read_to_string(root().join(f)).expect("read a program");
+        src.contains("\nfn main(")
+    }));
     assert!(programs.len() > 80, "only {} programs", programs.len());
     let bad: Vec<(String, String)> = par_map(&programs, |f| {
         let text = String::from_utf8(weir(&["elaborate", f])).expect("UTF-8 Core W");

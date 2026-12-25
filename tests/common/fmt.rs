@@ -176,17 +176,21 @@ fn meaning(
 /// than its layout, if it does; nothing to say when it does not parse. At each width `w`, where
 /// a narrow one breaks nearly every list, row, chain and block: `x = fmt_w(src)` is `fmt_w`'s
 /// fixed point, has `src`'s tokens (trailing commas aside), comments and `weir elaborate`
-/// output, and so has `fmt(x)`, which is `fmt`'s fixed point.
+/// output, and so has `fmt(x)`, which is `fmt`'s fixed point. `elaborates` false: that output
+/// apart.
 pub fn relaid_breaks(
     path: &str,
     src: &str,
     loader: &dyn Loader,
     widths: &[usize],
+    elaborates: bool,
 ) -> Result<(), String> {
     if format(src).is_err() {
         return Ok(());
     }
-    let want = elaborated(&Analysis::new_surface(path, src, loader));
+    let meant =
+        |text: &str| elaborates.then(|| elaborated(&Analysis::new_surface(path, text, loader)));
+    let want = meant(src);
     let toks = tokens_and_comments(src);
     for &w in widths {
         let x = format_width(src, w).expect("parsed once");
@@ -198,7 +202,7 @@ pub fn relaid_breaks(
         if tokens_and_comments(&x) != toks {
             return Err(format!("at width {w}: tokens or comments changed:\n{x}"));
         }
-        if x != src && elaborated(&Analysis::new_surface(path, &x, loader)) != want {
+        if x != src && meant(&x) != want {
             return Err(format!("at width {w}: meaning changed:\n{x}"));
         }
         let y = format(&x).expect("parsed above");
@@ -208,7 +212,7 @@ pub fn relaid_breaks(
         if let Some(d) = diff("reformatted", "reformatted again", &y, &again) {
             return Err(format!("at width {w}, reformatted: not idempotent:\n{d}"));
         }
-        if y != x && y != src && elaborated(&Analysis::new_surface(path, &y, loader)) != want {
+        if y != x && y != src && meant(&y) != want {
             return Err(format!("at width {w}, reformatted: meaning changed:\n{y}"));
         }
     }

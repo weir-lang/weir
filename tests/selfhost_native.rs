@@ -8,16 +8,17 @@
 //! passed the backend's own check of its mid-level code.
 //!
 //! The `stage_` tests compile the self-hosted programs themselves: the lexer, the round trip and
-//! the backend. As tests/selfhost.rs, off every landing's path: `just background` runs it.
+//! the backend. As tests/selfhost.rs, in no landing that leaves selfhost/ as it is: `just background` runs it.
 
 mod common;
 #[allow(dead_code)] // generate.rs lints the generator
 mod generator;
+#[path = "common/selfhost.rs"]
+mod selfhost;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use common::{OutputWithin, Scratch, par_map};
@@ -27,10 +28,10 @@ use weir::Analysis;
 use weir::native::{self, BuildOpts, EmitOpts, OptLevel, compile_llvm};
 
 /// How many of `programs` the backend compiles.
-const COMPILED: usize = 2770;
+const COMPILED: usize = 2798;
 
 /// How many of `surface_programs` the whole compiler, `selfhost/weirc.weir`, compiles.
-const COMPILED_WHOLE: usize = 1979;
+const COMPILED_WHOLE: usize = 2052;
 
 /// The programs whose arena, in a struct a `with`'s state holds over a user allocator, the backend
 /// releases as R-Owner clause 10 says and `weir run` and `weir build` do not: a block fewer is left.
@@ -64,8 +65,9 @@ const OTHER_WAY: [&str; 9] = [
 ];
 
 /// The programs whose value or trace on threads is the schedule's.
-const SCHEDULED: [&str; 4] = [
+const SCHEDULED: [&str; 5] = [
     "examples/http/blocking_selftest.weir",
+    "tests/corpus/accept/A-io-timer-waits-for-sleeper.w",
     "tests/corpus/accept/A-par-backing-clause-above-ends-first.w",
     "tests/corpus/accept/A-par-handover-last-runnable.w",
     "tests/corpus/accept/A-slots-store-take-before-new.w",
@@ -87,29 +89,9 @@ fn utf8(p: &Path) -> &str {
     p.to_str().expect("a UTF-8 path")
 }
 
-/// `selfhost/compile.weir`, built by `weir build` at `-O0`: optimising it costs clang 50 CPU-s, and
-/// it compiles every program of this suite in 5.
-struct Backend {
-    exe: PathBuf,
-    /// Where `exe` is, removed with it.
-    _dir: Scratch,
-}
-
-/// The backend, built once for the tests running at the same time.
-fn backend() -> Arc<Backend> {
-    static BUILT: Mutex<Weak<Backend>> = Mutex::new(Weak::new());
-    let mut built = BUILT.lock().expect("no build panicked");
-    if let Some(b) = built.upgrade() {
-        return b;
-    }
-    let dir = Scratch::new("selfhost-native-exe");
-    let exe = dir.join("compile");
-    let out = weir(&["build", "selfhost/compile.weir", "-o", utf8(&exe)]);
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "selfhost/compile.weir: {err}");
-    let b = Arc::new(Backend { exe, _dir: dir });
-    *built = Arc::downgrade(&b);
-    b
+/// `selfhost/compile.weir`.
+fn backend() -> PathBuf {
+    selfhost::ASM.program("compile")
 }
 
 /// What a run of a compiled program did.
@@ -266,8 +248,9 @@ enum Verdict {
     Endless,
 }
 
-/// Programs `weir check` accepts that weirc's `--check` refuses as docs/core.md does.
-const CORE_REFUSED: [&str; 3] = [
+/// Programs `weir check` accepts that weirc's `--check` refuses: the first three as docs/core.md
+/// does.
+const CORE_REFUSED: [&str; 8] = [
     // Its `const end` is a name std's locals have (W-Name): `weir check` refuses its Core W too.
     "tests/selfhost_elab/const_patterns.weir",
     // `weir check` is to refuse these two: spikes/r15753-round/findings.md 45, an element of a
@@ -275,6 +258,15 @@ const CORE_REFUSED: [&str; 3] = [
     // one arm alone (clause 15).
     "tests/rust-oracle/borrowck/issue-81365-6.weir",
     "tests/surface/accept/A-surface-loan-repoint-cursor-field.weir",
+    // The rest the two checkers say apart, and which is right is open. A cursor re-pointed in a
+    // loop keeps, by weirc, the loan of the place it left:
+    "tests/rust-oracle/nll/polonius--iterating-updating-mutref--3.weir",
+    "tests/surface/accept/A-loan-loop-cursor-fields.weir",
+    // By weirc a borrow a call returns keeps the exclusive loan of what it was made from:
+    "tests/rust-oracle/borrowck/call-and-ref-option-mutate.weir",
+    "tests/rust-oracle/borrowck/two-phase-across-loop.weir",
+    // An invariant whose bound is a `const` expression gives weirc no fact at the index:
+    "tests/surface/accept/A-fact-const-expr-invariant.weir",
 ];
 
 /// The IR the backend `exe` makes of the Core W file `file` of directory `dir`, its mid-level code
@@ -330,13 +322,31 @@ fn runtime(dir: &Path) {
     clang(dir, &["-O1", "-w", "-pthread", "-c", "rt.c", "rt_dev.c"]).expect("the runtime");
 }
 
-/// `ir` as the object `<sym>.o` of `dir`, its `main` renamed `sym`.
+/// `ir` as the object `<sym>.o` of `dir`, its `main` renamed `sym` and what else it exports its
+/// own: another of the batch may export the same.
 fn object(dir: &Path, sym: &str, ir: &str) -> Result<(), String> {
     // At a line's start: the compiler's own IR holds the text in a string too.
     let main = "\ndefine i32 @main(";
     assert_eq!(ir.matches(main).count(), 1, "one C `main`");
     let file = format!("{sym}.ll");
-    let text = ir.replace(main, &format!("\ndefine i32 @{sym}("));
+    let mut text = String::with_capacity(ir.len() + 64);
+    for line in ir.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("define i32 @main(") {
+            _ = write!(text, "define i32 @{sym}({rest}");
+        } else if let Some(rest) = line.strip_prefix("define ")
+            && !rest.starts_with("internal ")
+        {
+            text.push_str("define internal ");
+            text.push_str(rest);
+        } else if line.starts_with('@')
+            && let Some((name, rest)) = line.split_once(" = global ")
+            && !name.contains(' ')
+        {
+            _ = write!(text, "{name} = internal global {rest}");
+        } else {
+            text.push_str(line);
+        }
+    }
     std::fs::write(dir.join(&file), text).expect("write the IR");
     clang(dir, &["-O0", "-Wno-override-module", "-c", &file])
 }
@@ -551,7 +561,7 @@ fn judge(programs: &[Program]) -> Vec<Verdict> {
     judge_ir(programs, |p| {
         let dir = Scratch::new("selfhost-native");
         std::fs::write(dir.join("p.w"), &p.core).expect("write the program");
-        emitted(&exe.exe, &p.name, dir.path(), "p.w")
+        emitted(&exe, &p.name, dir.path(), "p.w")
     })
 }
 
@@ -613,7 +623,22 @@ fn programs() -> Vec<PathBuf> {
     files
 }
 
-/// Every tracked `.weir` program of the suites' cases and the examples.
+/// The programs of selfhost/ whose IR takes clang minutes each: `stage_compiler_compiles_itself` and
+/// tests/selfhost_x86.rs compile what they are made of, and the other suites run them.
+const WHOLE_TOOLS: [&str; 10] = [
+    "selfhost/asm.weir",
+    "selfhost/check.weir",
+    "selfhost/lsp.weir",
+    "selfhost/play.weir",
+    "selfhost/run.weir",
+    "selfhost/tests.weir",
+    "selfhost/vet.weir",
+    "selfhost/wasm.weir",
+    "selfhost/weir.weir",
+    "selfhost/weirc.weir",
+];
+
+/// Every tracked `.weir` program of the suites' cases and the examples but those of `WHOLE_TOOLS`.
 fn surface_programs() -> Vec<PathBuf> {
     let mut files = common::surface_example_files();
     for dir in [
@@ -636,6 +661,10 @@ fn surface_programs() -> Vec<PathBuf> {
         assert!(!of.is_empty(), "no program in {dir}");
         files.extend(of);
     }
+    files.retain(|f| {
+        let f = f.strip_prefix(root()).expect("in the repository");
+        !WHOLE_TOOLS.iter().any(|t| f == Path::new(t))
+    });
     files
 }
 
@@ -665,17 +694,28 @@ fn write_refusals(mut refused: Vec<String>) {
     }
 }
 
+/// The part of `files` this run judges (`selfhost::sample`), and whether it is the whole: the counts
+/// are judged only then.
+fn sampled(files: Vec<PathBuf>) -> (Vec<PathBuf>, bool) {
+    let (first, step) = selfhost::sample();
+    (
+        files.into_iter().skip(first).step_by(step).collect(),
+        step == 1,
+    )
+}
+
 #[test]
 fn compiles_as_weir_build_or_refuses() {
-    let programs = par_map(&programs(), |f| Program::file(f));
+    let (files, whole) = sampled(programs());
+    let programs = par_map(&files, |f| Program::file(f));
     let programs: Vec<Program> = programs.into_iter().flatten().collect();
     let (compiled, refused, wrong) = sorted(&programs, judge(&programs));
     let of = compiled + refused.len();
     write_refusals(refused);
     no_drift(&wrong);
-    assert_eq!(
-        compiled, COMPILED,
-        "programs compiled, of {of}: raise `COMPILED` when it rose, never lower it"
+    assert!(
+        !whole || compiled == COMPILED,
+        "{compiled} programs compiled, of {of}: raise `COMPILED` when it rose, never lower it"
     );
 }
 
@@ -684,11 +724,9 @@ fn compiles_as_weir_build_or_refuses() {
 /// halt, or IR that clang refuses, is wrong.
 #[test]
 fn the_compiler_compiles_or_refuses_every_program() {
-    let dir = Scratch::new("selfhost-weirc");
-    let exe = dir.join("weirc");
-    let built = weir(&["build", "selfhost/weirc.weir", "-o", utf8(&exe)]);
-    assert!(built.status.success(), "weirc: {built:?}");
-    let programs = par_map(&surface_programs(), |f| Program::file(f));
+    let exe = selfhost::ASM.program("weirc");
+    let (files, whole) = sampled(surface_programs());
+    let programs = par_map(&files, |f| Program::file(f));
     let programs: Vec<Program> = programs.into_iter().flatten().collect();
     let verdicts = judge_ir(&programs, |p| {
         // It is run at the root, where `std/` is.
@@ -713,9 +751,9 @@ fn the_compiler_compiles_or_refuses_every_program() {
     let of = compiled + refused.len();
     write_refusals(refused);
     no_drift(&wrong);
-    assert_eq!(
-        compiled, COMPILED_WHOLE,
-        "programs compiled, of {of}: raise `COMPILED_WHOLE` when it rose, never lower it"
+    assert!(
+        !whole || compiled == COMPILED_WHOLE,
+        "{compiled} programs compiled, of {of}: raise `COMPILED_WHOLE` when it rose, never lower it"
     );
 }
 
@@ -803,7 +841,7 @@ fn page_aligned_slots_survive_the_optimiser() {
     let bad = par_map(&programs, |p| {
         let dir = Scratch::new("selfhost-native-page");
         let exe = dir.join("page");
-        link(&ir_of(&backend().exe, &dir, &p.name, &p.core), &exe);
+        link(&ir_of(&backend(), &dir, &p.name, &p.core), &exe);
         let said = interpreted(dir.path(), p, "").expect("it ends");
         let got = ran(&exe, "", "", Branches::Turns);
         let same = got.as_ref().is_some_and(|g| g.said == said);
@@ -843,7 +881,7 @@ fn ir_of(exe: &Path, dir: &Scratch, main: &str, core: &str) -> String {
 /// binary prints, and exits as it does.
 fn agrees_on_the_corpus(main: &str) {
     let dir = Scratch::new("selfhost-native-stage");
-    let ir = selfhost_ir(&backend().exe, &dir, main);
+    let ir = selfhost_ir(&backend(), &dir, main);
     runs_as_weir_build(&dir, main, &ir);
 }
 
@@ -893,16 +931,18 @@ fn compiled(exe: &Path, main: &str) -> String {
     String::from_utf8(out.stdout).expect("the IR is UTF-8")
 }
 
-/// From `.weir` text to a binary by a program written in Weir and clang alone. `weir build` makes
-/// the first `selfhost/weirc.weir`; it makes the second from its own source, and the second the
-/// third: the second's and the third's IR are one text. What the second makes of the lexer and the
-/// round trip runs as `weir build`'s, and what it makes of the backend compiles as `weir build`'s.
+/// From `.weir` text to a binary by a program written in Weir and clang alone. The first
+/// `selfhost/weirc.weir` makes the second from its own source, and the second the third: the
+/// second's and the third's IR are one text. What the second makes of the lexer and the round trip
+/// runs as `weir build`'s, and what it makes of the backend compiles as `backend`'s.
 #[test]
 fn stage_compiler_compiles_itself() {
+    // clang's optimiser takes a quarter of an hour over it.
+    if selfhost::sample().1 != 1 {
+        return;
+    }
     let dir = Scratch::new("selfhost-native-bootstrap");
-    let (first, second) = (dir.join("first"), dir.join("second"));
-    let built = weir(&["build", "-O", "selfhost/weirc.weir", "-o", utf8(&first)]);
-    assert!(built.status.success(), "weirc: {built:?}");
+    let (first, second) = (selfhost::ASM.program("weirc"), dir.join("second"));
     let ir = compiled(&first, "weirc");
     link(&ir, &second);
     let again = compiled(&second, "weirc");
@@ -915,20 +955,20 @@ fn stage_compiler_compiles_itself() {
     }
     let compile = dir.join("compile");
     link(&compiled(&second, "compile"), &compile);
-    let theirs = selfhost_ir(&backend().exe, &dir, "lex");
+    let theirs = selfhost_ir(&backend(), &dir, "lex");
     assert!(
         selfhost_ir(&compile, &dir, "lex") == theirs,
         "the backend it compiles makes other IR of the lexer"
     );
 }
 
-/// The backend compiled by itself is the backend: the first is `weir build`'s, the second what the
+/// The backend compiled by itself is the backend: the first is `backend`'s, the second what the
 /// first makes of the backend's own Core W, the third what the second makes; the second's and the
 /// third's IR are one text.
 #[test]
 fn stage_backend_compiles_itself() {
     let dir = Scratch::new("selfhost-native-stage");
-    let second_ir = selfhost_ir(&backend().exe, &dir, "compile");
+    let second_ir = selfhost_ir(&backend(), &dir, "compile");
     let second = dir.join("second");
     link(&second_ir, &second);
     let third_ir = selfhost_ir(&second, &dir, "compile");

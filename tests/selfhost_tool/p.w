@@ -1,0 +1,3 @@
+fn double(x: Int) -> Int { x +% x }
+
+fn main() -> Int { double(21) }

@@ -965,6 +965,9 @@ exit 9 4211.
 | `python3 scripts/guarantees.py --write\|--check` | docs/guarantees.md's numbers block, and the counts README.md, CHANGELOG.md, docs/roadmap.md and the landing page mark `<!-- n:<key> -->` (scripts/pages.py); `--write` rewrites both, owed after a corpus case, std module or core.md rule is added; `--check` (in `just harness lint`) fails naming the line on a stale number, a cited `theorem` not under model/KW, a §8 monitor with no row, or a public page's link to a missing file, heading or private record; `scripts/guarantees_test.sh` shows each refusal |
 | `just records next\|check\|fold\|placeholders` | the integrator's fold of a round's side files into the decision log and docs/backlog.md, and its checks ([below](#just-records)); `scripts/records_test.sh` in `quick` and `check` |
 | `just coverage` | tarpaulin line coverage → target/coverage; unreached lines are guaranteed survivors |
+| `just selfhost [suite…]` | the suites of `selfhost/` (`selfhost_suites`, or the ones named), which a landing runs only where it changes `selfhost/` or those suites, each a sample where the whole takes over ten minutes ([below](#just-background)) |
+| `just selfhost-build <main.weir> <out> [flags]` | a program compiled by the compiler written in Weir (`selfhost/asm.weir`), in seconds: target/selfhost/asm, which `weir build` makes the first time and which makes itself again after a change |
+| `just bootstrap [word…]` | the toolchain written in Weir makes itself: `weir1`, then `weir2` by `weir1` and `weir3` by `weir2`, which must be one file, with no C toolchain ([below](#just-bootstrap)) |
 | `just playground` | build the site into playground/web/ (static; [below](#just-playground)) |
 | `just tree-sitter` | the tree-sitter grammar (editors/tree-sitter-weir, `scripts/tree_sitter.py`): `tree-sitter generate`, `tree-sitter test` (its `test/corpus/`), then parse every tracked `.weir` file but spikes/ and the `//~ ERROR S-Parse` cases, and every ` ```weir ` program of docs/tutorial.md and docs/reference.md; each `ERROR` or `MISSING` node is listed as `file:line:col: ERROR` and fails it; last line `tree-sitter: corpus ok; <n> files and <m> doc programs parse …`. Needs the `tree-sitter` CLI (0.25 or later) and a C compiler; not part of `just check` |
 
@@ -1161,13 +1164,18 @@ The mutation pass and the long sweeps and fuzzers, off the critical path: run on
 The report is one file outside every worktree, `<git common dir>/weir-background/<commit>.md`, with `last.md` linking to the last, and the logs beside it in `<commit>/` (`<nn>.log` a step, `steps.tsv`):
 the commit, the base, the seed, whether `refs/weir/mutated` moved, a table of each step's exit status, wall seconds and log, every mutation survivor as `weir-mutants` names it (`mutants.land/<from>-<to>.txt`), or, when the pass stopped before its end (a stale `mutants/exclude.toml` entry, a failing baseline), `not judged` with `mutants-owed`'s exit and the driver's reason lines, never `none.`,
 every finding with its replay (a fuzzer `FINDING` as `WEIR_MUT_SEED=<seed> WEIR_MUT_REPLAY=<i> just mutate 600`, `check`'s fixed set with seed 1, any other failed step as its command at the commit, with its `FINDING`, `HOLE`, `FAILED` and `panicked` lines), and the logs' paths.
-Its `selfhost` step is `cargo test --profile gate --test selfhost`, the front end written in Weir (`selfhost/`) against the Rust one, which no landing, `just check` or plain `cargo test` runs (`test = false` in Cargo.toml):
+Its `selfhost` step is `cargo test --profile gate --test selfhost`, the front end written in Weir (`selfhost/`) against the Rust one, which no `just check` or plain `cargo test` runs, and a landing only where it changes `selfhost/` (`test = false` in Cargo.toml):
 syntax the Weir one lacks is that step's finding, never a landing's failure, and the report names every file on which the two differ, with the first difference.
 Its `selfhost_fmt` step is the same of the surface reader and `weir fmt`, `selfhost/surface/` against `src/surface/read/`: `cargo test --profile gate --test selfhost_fmt`.
 `selfhost/roundtrip.known` lists the corpus files known to differ (a listed file that agrees fails too) and `selfhost/std_names.weir` what the Weir one must know of std; `WEIR_BLESS=1` rewrites both.
 Its `selfhost_elab` step is `--test selfhost_elab`, the elaborator written in Weir: `weirc --core` prints what `weir elaborate` prints for every program of `selfhost/`, `examples/` and the surface accept cases.
 Its `selfhost_native` step is `--test selfhost_native`, the native backend written in Weir (`selfhost/compile.weir`) against `weir build`: every accept case and example it compiles, and generated programs, print, exit and allocate the same; and it compiles the lexer, the round trip and itself.
 That step also has `weirc` compile itself to a fixed point, and every tracked program from its source: each runs as `weir build`'s does or is refused by name.
+Its `selfhost_run` step is the interpreter written in Weir against `weir run` and `weir explore`, over every path of every corpus case but those `selfhost/run.known` lists, and its `selfhost_x86` and `selfhost_rt` steps the backend that needs no LLVM and the runtime that needs no C.
+Its `selfhost_programs` step has the Rust `weir` check every program of `selfhost/` clean and current and run its `#[test]`s.
+Its `selfhost_tool` step holds the `weir` written in Weir to the Rust one: every command line of `tests/selfhost_tool.d/*.list` (`scripts/selfhost_tool.py`) and every session of `tests/lsp-sessions/` (`scripts/lsp_replay.py`, recorded by `scripts/lsp_record.py`).
+What still differs is in `tests/selfhost_tool.d/known` and `tests/lsp-sessions/known`. What the checkers say apart is in `tests/selfhost_check/known`. A line of these lists that agrees fails too, but in a sample, which only notes it; `WEIR_BLESS=1` rewrites them, those of `selfhost_run` and `selfhost_tool` with `WEIR_SELFHOST_STEP=1`.
+`WEIR_SELFHOST_STEP=<n>` has `selfhost_run`, `selfhost_tool`, `selfhost_native` and `selfhost_programs` judge every nth case, command line, program or `#[test]`: every one in `just background`, every twentieth elsewhere. `just land` runs the ten suites where the merge changes `selfhost/` or `tests/selfhost*`, on another twentieth each landing. Whole, each of the last three takes over ten minutes. Below 1 in 1 `selfhost_native` judges neither its two counts nor `weirc`'s fixed point.
 `WEIR_NATIVE_START` and `WEIR_NATIVE_N` choose the generated programs' seeds, and `WEIR_SELFHOST_REFUSALS=<file>` writes what each refused program is refused for.
 Its `checks on 4 threads` step is `--test corpus --test std` under `WEIR_CHECK_THREADS=4`, which cargo otherwise sets to 1 for every suite (.cargo/config.toml).
 It exits 0 once it ran to its end, whatever it found: findings are the report's, filed as test gaps and backlog items at the next session's start.
@@ -1297,6 +1305,21 @@ It keeps its per-program results in a `mktemp -d` under `TMPDIR` until it writes
 
 `bun test tests/harness/`: the tests of the agent-tool extensions kept in the maintainers' records, which a maintainer's checkout links in from outside the repository; without them it runs nothing.
 
+#### just bootstrap
+
+`just bootstrap` (`scripts/bootstrap.py`; docs/selfhosting.md) prints a line a step: wall time, CPU time, peak memory, size and hash. Everything it makes is in target/bootstrap (`out=<dir>` for another).
+
+It copies `std/` and `selfhost/` first, so an edit during the run changes nothing. The Rust `weir` and clang make `asm1`, of `selfhost/asm.weir`; `asm1` makes the runtime's objects and `asm2`, which makes `weir1`. After `asm1`, `PATH` holds only stand-ins for `clang`, `cc`, `ld` and the like that record their caller and fail.
+
+- `from=<weir>`: `weir1` by that self-hosted `weir`, with no Rust and no clang;
+- `optimised`: each `weir` builds the next with `-O`, so that the optimiser too is one that it made;
+- `diverse`: a second first `weir`, `llvm1`, by the Rust `weir` and clang alone, which takes far longer; the `llvm2` it makes must be `weir2`;
+- `unchecked`: leaves out `weir2 check selfhost/weir.weir`, the last step;
+- `lines`: builds with `-g`, so that a difference names its line; `rust=<weir>`: that Rust `weir`, built already;
+- `diff <a> <b>`: compares two programs instead: the first function that differs in more than where things lie, by name, with its instructions (by `objdump`, where there is one).
+
+Exit 0 when `weir2` and `weir3` are one file and `weir2` accepts its source; 1 when two that must be one file differ; 3 when they do not and `weir2` refuses its source; 2 when a step fails or reaches for a C toolchain. On a difference it also builds each program again, to tell a compiler that differs from run to run, and looks for the smallest program of `examples/` that the two compile differently.
+
 #### just playground
 
 The landing page at its root (`just landing` alone rebuilds it: `index.html` from playground/landing/'s template and sample programs, each sample shown over the footer `tests/examples.rs` holds exact and linked into the playground),
@@ -1307,6 +1330,7 @@ and std's reference (`weir doc --std`, its `style.css` given the site's fonts) u
 - `just playground-site` the site as it ships, `playground` plus the engine's brotli-11 copy (`weir_playground.wasm.br`, which `playground` removes, so an old copy never outlives its engine; about 30 s) that the Worker serves in the engine's place;
 - `just playground-dev` on :8000 under `wrangler dev` with the Worker and a local D1 database;
 - `just playground-smoke` engine = CLI (it runs the CLI under `WEIR_DEVICE=sim`; an engine trap is a `TRAP <command> <file>: <panic message>` line, and the file's next request gets a fresh instance);
+- `just playground-self` the toolchain written in Weir as the page's engine, which `play/?engine=weir` takes (`weir_self.wasm`, selfhost/play.weir compiled by selfhost/wasm.weir, beside `std.pack`, std's files); `just playground-self-smoke` judges it against the CLI as `playground-smoke` does the other, counting apart what it says it does not have yet;
 - `just playground-test` the page's state, share names and the landing page's build under node (no wasm);
 - `just playground-deploy` applies the share database's migrations, uploads `playground-site` to Cloudflare at <https://weir-lang.org> and `www.` (playground/wrangler.jsonc), then prints the engine's encoding and size as a browser gets it (`br`, about 1.9 MB, when the copy went out);
   it ships the working tree, so deploy from a clean worktree of a commit.

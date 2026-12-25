@@ -145,7 +145,9 @@ grep -qxF -- "- src/lib.rs:1:1: replace f with ()" "$report" || fail "the surviv
 grep -qF -- "FINDING race on a: mutant 42 by swap (1 like it)" "$report" && grep -qF "replay: \`WEIR_MUT_SEED=$seed WEIR_MUT_REPLAY=42 just mutate 600\`" "$report" \
     || fail "the fuzzer finding or its replay is not named"
 grep -qF -- "- check (exit 1): replay: \`just check\`" "$report" || fail "the failed check is not listed"
-grep -qF "cargo $repo-background test -q --profile gate --test selfhost" "$BG_TEST_RAN" || fail "the self-hosted front end was not compared"
+for s in selfhost selfhost_tool; do
+    grep -qxF "cargo $repo-background test -q --profile gate --test $s" "$BG_TEST_RAN" || fail "$s was not run"
+done
 grep -qF -- "- selfhost (exit 101): 2 files on which selfhost/ and the Rust implementation differ" "$report" \
     && grep -qxF "    tests/corpus/accept/a.w: exit Some(1) for 0" "$report" \
     && grep -qxF "    examples/b.weir (elaborated): line 3" "$report" \

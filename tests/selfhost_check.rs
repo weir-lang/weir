@@ -1,6 +1,5 @@
 //! The self-hosted checker (`selfhost/check/`, docs/research/selfhost-check.md §3) against the
-//! corpus, whose cases name the exact (rule, line) pairs `weir check` reports. It judges some of the
-//! rules (`RULES`), so it is held to each case's pairs of those.
+//! corpus, whose cases name the exact (rule, line) pairs `weir check` reports.
 //!
 //! It is an oracle for `weir check` and gates nothing (docs/design.md, design decision 20): a pair
 //! only one of them reports is a defect of one, or of docs/core.md. No landing runs this suite, as
@@ -9,119 +8,25 @@
 mod common;
 #[path = "selfhost_check/mutants.rs"]
 mod mutants;
+#[path = "common/selfhost.rs"]
+mod selfhost;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Mutex, PoisonError};
 
-use common::{Scratch, par_map};
+use common::{Scratch, blessing, par_map};
 use weir::Analysis;
 
-/// The rules it judges.
-const RULES: [&str; 69] = [
-    "R-OverflowFact",
-    "R-EntryFact",
-    "R-EnsureFact",
-    "R-Edge",
-    "W-GuardMoved",
-    "R-Dyn",
-    "R-Bound",
-    "W-Name",
-    "W-Arity",
-    "W-TypeArity",
-    "W-Root",
-    "W-Cap",
-    "W-Match",
-    "W-For",
-    "W-Exit",
-    "W-Type",
-    "R-Kinds",
-    "R-Conform",
-    "R-IntLit",
-    "R-TypeBound",
-    "R-Convert",
-    "R-Char",
-    "R-Home",
-    "R-Canon",
-    "W-Const",
-    "R-Comptime",
-    "R-UnusedCap",
-    "R-NoAmbient",
-    "R-Interface",
-    "R-Array",
-    "R-Bytes",
-    "W-Cont",
-    "W-Align",
-    "W-Abort",
-    "R-Residual",
-    "R-GroundCharge",
-    "R-NoMove",
-    "W-Move",
-    "W-ExplicitDrop",
-    "R-Linear",
-    "R-Init",
-    "R-ContCapture",
-    "R-Held",
-    "R-Invariant",
-    "R-NoReentry",
-    "W-Link",
-    "R-Canonical",
-    "W-Hole",
-    "W-FnValue",
-    "R-HandOut",
-    "R-OnAbort",
-    "R-UnsafeScope",
-    "R-UnsafeOpaque",
-    "R-AtomicOrd",
-    "R-Path",
-    "R-PanicSite",
-    "R-GenCheck",
-    "R-RegionRef",
-    "R-Device",
-    "R-Sys",
-    "R-Par",
-    "R-FrameAlloc",
-    "R-Forget",
-    "W-FieldLoop",
-    "R-Reflect",
-    "R-Escape",
-    "R-Loan",
-    "R-Store",
-    "R-DropRow",
-];
-
-/// How many of the reject cases' pairs of `RULES` it reports. It only rises.
-const PAIRS: usize = 3432;
+/// What it and `weir check` say apart and nobody has a reason for: a line `missed <case> <rule>
+/// <line>`, `extra <case> <rule> <line>`, or `accepted <program> <rule>` for a pair it reports of an
+/// accepted one. It only shrinks: one that no longer holds fails too. `WEIR_BLESS=1` rewrites it.
+const KNOWN: &str = "tests/selfhost_check/known";
 
 /// Pairs it reports that `weir check` does not, each with why. `weir check` reports some faults
 /// once, or stops at another rule.
-const EXTRA: [(&str, &str, u32, &str); 17] = [
-    (
-        "R-escape-out-param-sites",
-        "R-Store",
-        25,
-        "two stores leave a local's borrow at one exit: `weir check` tells the first, line 23",
-    ),
-    (
-        "R-loan-param-stored-behind-mut",
-        "R-Loan",
-        9,
-        "what a callee left behind `p` is a loan of `*t`, which nothing `t` reaches holds: told at \
-         the read through `p`, not at the write that ends it, line 8",
-    ),
-    (
-        "R-loan-param-stored-behind-write",
-        "R-Loan",
-        12,
-        "as R-loan-param-stored-behind-mut: told at the read through `p`, not at the write, line 11",
-    ),
-    (
-        "R-loan-loop-exchange-forms",
-        "R-Loan",
-        21,
-        "told at the write through `r`, whose loan `&*j` ended, as both tell of the loop written out: \
-         `weir check` says the read of `*e`, line 22",
-    ),
+const EXTRA: [(&str, &str, u32, &str); 2] = [
     (
         "R-loop-closure-warm-loan-ill-typed",
         "R-Escape",
@@ -129,97 +34,47 @@ const EXTRA: [(&str, &str, u32, &str); 17] = [
         "told at the store that outlives the block, not at the block's end, line 26",
     ),
     (
-        "R-owner-destroy-in-new",
-        "R-Escape",
-        9,
-        "the box is in a region that has ended: `weir check` tells the owner's use alone, R-Owner, \
-         which is not judged",
-    ),
-    (
-        "R-slice-replace-field",
-        "W-Name",
-        4,
-        "a slice has no field `x`, which docs/core.md calls W-Name: `weir check` says W-Type",
-    ),
-    (
-        "R-conform-tail-suspend",
-        "R-Bound",
-        9,
-        "the capability supplied suspends, which the handler's clause may not: `weir check` stops \
-         at the clause, line 8",
-    ),
-    (
-        "R-onabort-raise-clause-bound",
-        "R-OnAbort",
-        9,
-        "told at the `finally` that throws, not where its capability is supplied, line 11",
-    ),
-    (
         "R-par-cap-not-threads-shared",
         "R-Par",
         13,
         "the tree has no line for a `par`'s capability: told at the `par`, not at line 14",
     ),
-    ("R-walk-memo-expansive-settles", "R-Linear", 8, UNREAD),
-    ("R-expansive-seen-key-cut", "R-Linear", 9, UNREAD),
-    (
-        "R-break-join-disagree",
-        "R-Linear",
-        14,
-        "two `break`s disagree: told at the second, not at the `if` that holds both, line 10",
-    ),
-    (
-        "R-model-new-inactive-region-cap",
-        "W-ExplicitDrop",
-        7,
-        "the box is owed whatever serves its region: `weir check` stops at the capability",
-    ),
-    (
-        "R-unwind-guard-break-path-dropped",
-        "W-Move",
-        17,
-        "a `break` in a guard is refused, and ends no path here",
-    ),
-    (
-        "R-terminal-dyn-glue-call-diverges",
-        "R-Conform",
-        14,
-        "told at the `destroy` that runs the glue, not where the arena is made, line 9",
-    ),
-    (
-        "R-span-cap-field",
-        "W-Name",
-        19,
-        "the tree has no line for a capability argument: told at its call, not at line 20",
-    ),
 ];
 
-const UNREAD: &str = "a linear value held an instance deeper: in a program with an expansive \
-                      type, which it refuses, `weir check` reads each declaration once";
-
-/// Accept cases, a surface one's line elaborated, it reports a pair of, each with why: docs/core.md
-/// refuses what `weir check` takes.
-const DIFFERS: [(&str, &str, u32, &str); 0] = [];
-
-/// Takes what `DIFFERS` says is reported of `file` out of `got`.
-fn take_differing(file: &Path, got: &mut Pairs) {
-    let name = file.file_stem().expect("a name").to_string_lossy();
-    for (_, r, l, _) in DIFFERS.iter().filter(|d| d.0 == name) {
-        assert!(
-            got.remove(&(r.to_string(), *l)),
-            "`DIFFERS`: {name} is not reported"
-        );
+/// Fails when `got`, what the two say apart, is not `KNOWN`'s lines of `kinds`, or rewrites those.
+fn as_known(kinds: &[&str], got: BTreeSet<String>) {
+    static LIST: Mutex<()> = Mutex::new(());
+    let _list = LIST.lock().unwrap_or_else(PoisonError::into_inner);
+    let text = std::fs::read_to_string(root().join(KNOWN)).expect("read the list");
+    let ours = |l: &&str| kinds.iter().any(|k| l.split(' ').next() == Some(k));
+    let known: BTreeSet<String> = text.lines().filter(ours).map(String::from).collect();
+    if blessing() {
+        let (head, rest): (Vec<&str>, Vec<&str>) = text.lines().partition(|l| l.starts_with('#'));
+        let kept = rest.into_iter().filter(|l| !ours(l)).map(String::from);
+        let lines: BTreeSet<String> = kept.chain(got).collect();
+        let text: String = (head.into_iter().map(String::from).chain(lines))
+            .map(|l| l + "\n")
+            .collect();
+        std::fs::write(root().join(KNOWN), text).expect("write the list");
+        return;
     }
+    for l in got.difference(&known) {
+        eprintln!("DRIFT {l}: not in {KNOWN}");
+    }
+    for l in known.difference(&got) {
+        eprintln!("DRIFT {l}: no more so: take it out of {KNOWN}");
+    }
+    assert!(got == known, "not what {KNOWN} says");
 }
 
 /// What it says of the mutants of a quarter of the accept cases (`mutants::mutant`). A case that is
 /// added moves the counts one time in four, by its own mutant.
 const MUTANTS: Tally = Tally {
-    accepted: 81,
-    refused: 448,
-    unread: 91,
-    same: 484,
-    extra: 2,
+    accepted: 86,
+    refused: 462,
+    unread: 95,
+    same: 511,
+    extra: 3,
     on_accepted: 0,
 };
 
@@ -229,9 +84,9 @@ struct Tally {
     accepted: usize,
     refused: usize,
     unread: usize,
-    /// Those of which both report the same pairs of `RULES`. It only rises.
+    /// Those of which both report the same pairs. It only rises.
     same: usize,
-    /// Pairs of `RULES` it reports of a refused one that `weir check` does not: most follow a fault
+    /// Pairs it reports of a refused one that `weir check` does not: most follow a fault
     /// both report.
     extra: usize,
     /// Accepted ones it reports a pair of: a defect of one of the two, or of docs/core.md.
@@ -300,25 +155,20 @@ fn reported(exe: &Path, dir: &Path, file: &Path) -> Result<Pairs, String> {
     Ok(pairs(String::from_utf8_lossy(&out.stdout).lines()))
 }
 
-/// The checker, built in `dir`.
-fn checker(dir: &Scratch) -> PathBuf {
-    let exe = dir.join("check");
-    let args = ["build", "-O", "selfhost/check.weir", "-o"];
-    let built = run(weir().args(args).arg(&exe));
-    assert!(built.status.success(), "check: {built:?}");
-    exe
-}
-
-/// Nothing is reported of a program `weir check` accepts: the corpus's accept cases, and what `weir
+/// Nothing is reported of a program `weir check` accepts but what `KNOWN` says: the corpus's accept cases, and what `weir
 /// elaborate` prints of every surface one.
 #[test]
 fn reports_nothing_of_an_accepted_program() {
     let dir = Scratch::new("selfhost-check-accept");
-    let exe = checker(&dir);
+    let exe = selfhost::ASM.program("check");
     let cases = common::case_files_ext(root(), "tests/corpus/accept", "w");
     let mut programs = common::surface_example_files();
-    for d in ["tests/surface/accept", "tests/std", "selfhost"] {
+    for d in ["tests/surface/accept", "tests/std"] {
         programs.extend(common::case_files_ext(root(), d, "weir"));
+    }
+    // The other programs of selfhost/ hold these, or are ten times their size.
+    for p in ["fmt", "compile", "check"] {
+        programs.push(root().join(format!("selfhost/{p}.weir")));
     }
     let numbered: Vec<(usize, PathBuf)> = programs.into_iter().enumerate().collect();
     let elaborated = par_map(&numbered, |(i, p)| {
@@ -332,32 +182,26 @@ fn reports_nothing_of_an_accepted_program() {
     });
     let elaborated: Vec<(PathBuf, PathBuf)> = elaborated.into_iter().flatten().collect();
     assert!(1500 < elaborated.len(), "{} elaborated", elaborated.len());
-    let mut wrong: Vec<String> = par_map(&cases, |c| match reported(&exe, root(), in_root(c)) {
-        Ok(mut got) => {
-            take_differing(c, &mut got);
-            (got.iter())
-                .map(|(r, l)| format!("{}:{l}: {r}", c.display()))
-                .collect()
-        }
-        Err(halt) => vec![halt],
-    })
-    .concat();
-    wrong.extend(
-        par_map(&elaborated, |(w, p)| match reported(&exe, dir.path(), w) {
-            Ok(got) if got.is_empty() => Vec::new(),
+    let told = |p: &Path, got: Pairs| -> Vec<String> {
+        let name = in_root(p).display();
+        (got.iter())
+            .map(|(r, _)| format!("accepted {name} {r}"))
+            .collect()
+    };
+    let mut wrong = par_map(&cases, |c| {
+        reported(&exe, root(), in_root(c)).map(|got| told(c, got))
+    });
+    wrong.extend(par_map(&elaborated, |(w, p)| {
+        match reported(&exe, dir.path(), w).map_err(|halt| format!("{}: {halt}", p.display()))? {
+            got if got.is_empty() => Ok(Vec::new()),
             // Not accepted as Core W: an example of a refusal, or a module, which has no `main`.
-            Ok(_) if !run(weir().arg("check").arg(dir.join(w))).status.success() => Vec::new(),
-            Ok(mut got) => {
-                take_differing(p, &mut got);
-                (got.iter())
-                    .map(|(r, l)| format!("{} elaborated, line {l}: {r}", p.display()))
-                    .collect()
-            }
-            Err(halt) => vec![format!("{} elaborated: {halt}", p.display())],
-        })
-        .concat(),
-    );
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+            _ if !run(weir().arg("check").arg(dir.join(w))).status.success() => Ok(Vec::new()),
+            got => Ok(told(p, got)),
+        }
+    }));
+    let wrong: Result<Vec<Vec<String>>, String> = wrong.into_iter().collect();
+    let wrong = wrong.unwrap_or_else(|halt| panic!("{halt}"));
+    as_known(&["accepted"], wrong.into_iter().flatten().collect());
 }
 
 /// FNV-1a, so a case's mutant is its name's alone.
@@ -372,7 +216,7 @@ fn hash(name: &str) -> u64 {
 #[test]
 fn reports_what_weir_check_does_of_mutants() {
     let dir = Scratch::new("selfhost-check-mutants");
-    let exe = checker(&dir);
+    let exe = selfhost::ASM.program("check");
     let cases = common::case_files_ext(root(), "tests/corpus/accept", "w");
     let mutants: Vec<(String, String)> = (cases.iter())
         .filter_map(|c| {
@@ -382,7 +226,7 @@ fn reports_what_weir_check_does_of_mutants() {
                 return None;
             }
             let src = std::fs::read_to_string(c).expect("read a case");
-            // It refuses a program with a `use` whole.
+            // It reads what a `use` names from `std/` where it runs, and there is none there.
             if src.lines().any(|l| l.starts_with("use ")) {
                 return None;
             }
@@ -418,9 +262,7 @@ fn reports_what_weir_check_does_of_mutants() {
             }
             _ => panic!("only one of the two parses a mutant of {of}:\n{text}"),
         };
-        let judged = |(r, _): &&(String, u32)| RULES.contains(&r.as_str());
-        let known: Pairs = theirs.iter().filter(judged).cloned().collect();
-        got.same += usize::from(known == *ours);
+        got.same += usize::from(theirs == ours);
         if theirs.is_empty() {
             got.accepted += 1;
             if !ours.is_empty() {
@@ -429,7 +271,7 @@ fn reports_what_weir_check_does_of_mutants() {
             }
         } else {
             got.refused += 1;
-            for p in ours.difference(&known) {
+            for p in ours.difference(theirs) {
                 got.extra += 1;
                 println!("extra, a mutant of {of}: {p:?}, not of {theirs:?}");
             }
@@ -438,18 +280,16 @@ fn reports_what_weir_check_does_of_mutants() {
     assert_eq!(got, MUTANTS, "pin the new counts");
 }
 
-/// On each reject case it reports the case's pairs of `RULES`, `PAIRS` of them in all, and no pair
-/// the case does not name but those of `EXTRA`.
+/// On each reject case it reports the case's pairs but what `KNOWN` says is missed, and no pair
+/// the case does not name but those of `EXTRA` and `KNOWN`.
 #[test]
 fn reports_the_pairs_of_the_reject_cases() {
-    let dir = Scratch::new("selfhost-check-reject");
-    let exe = checker(&dir);
+    let exe = selfhost::ASM.program("check");
     let cases = common::case_files_ext(root(), "tests/corpus/reject", "w");
     let judged = par_map(&cases, |c| {
         let src = std::fs::read_to_string(c).expect("read a case");
         let named: Pairs = (common::error_anns(&src))
             .map(|a| (a.rule.to_string(), a.line))
-            .filter(|(r, _)| RULES.contains(&r.as_str()))
             .collect();
         let got = reported(&exe, root(), in_root(c));
         if !src.contains("\n//~ PARSE @") {
@@ -459,42 +299,26 @@ fn reports_the_pairs_of_the_reject_cases() {
         let read = |_| Err(format!("{}: parsed", c.display()));
         (named, got.map_or_else(|_| Ok(Pairs::new()), read))
     });
-    let allowed: BTreeMap<(&str, &str, u32), &str> = EXTRA
-        .iter()
-        .map(|&(f, r, l, why)| ((f, r, l), why))
-        .collect();
-    let (mut found, mut wrong, mut met) = (0, Vec::new(), BTreeSet::new());
-    let mut missed: BTreeMap<String, usize> = BTreeMap::new();
+    let (mut apart, mut met) = (BTreeSet::new(), BTreeSet::new());
     for (c, (named, got)) in cases.iter().zip(&judged) {
         let name = c.file_stem().expect("a name").to_string_lossy();
-        let got = match got {
-            Ok(got) => got,
-            Err(halt) => {
-                wrong.push(halt.clone());
-                continue;
-            }
-        };
-        found += named.intersection(got).count();
-        for (r, _) in named.difference(got) {
-            *missed.entry(r.clone()).or_default() += 1;
+        let got = got.as_ref().unwrap_or_else(|halt| panic!("{halt}"));
+        for (r, l) in named.difference(got) {
+            apart.insert(format!("missed {name} {r} {l}"));
         }
         for (r, l) in got.difference(named) {
-            let key = (&*name, r.as_str(), *l);
-            if allowed.contains_key(&key) {
-                met.insert(EXTRA.iter().position(|e| (e.0, e.1, e.2) == key));
-            } else {
-                wrong.push(format!(
-                    "{}:{l}: {r}, which the case does not name",
-                    c.display()
-                ));
+            match EXTRA
+                .iter()
+                .position(|e| e.0 == name && e.1 == r && e.2 == *l)
+            {
+                Some(i) => _ = met.insert(i),
+                None => _ = apart.insert(format!("extra {name} {r} {l}")),
             }
         }
     }
-    println!("missed by rule: {missed:?}");
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    for (_, (f, r, l, _)) in EXTRA.iter().enumerate().filter(|(i, _)| !met.contains(i)) {
+        eprintln!("DRIFT extra {f} {r} {l}: no more so: take it out of `EXTRA`");
+    }
+    as_known(&["missed", "extra"], apart);
     assert_eq!(met.len(), EXTRA.len(), "an entry of `EXTRA` is not met");
-    assert_eq!(
-        found, PAIRS,
-        "pairs of the reject cases reported: pin the new count"
-    );
 }

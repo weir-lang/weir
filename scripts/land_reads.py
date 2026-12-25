@@ -28,7 +28,7 @@ import sys
 # that read it. A path is listed only while few suites read it: a changed one reruns its row.
 READS = {
     # A blessing writes it into the merge (scripts/land_generated.py).
-    "docs/corpus.md": "cli selfhost_fmt std_base",
+    "docs/corpus.md": "cli selfhost_fmt selfhost_tool std_base",
     "tests/cli/": "cli fmt fmt_widths lsp selfhost_fmt selfhost_native surface",
     "tests/cli.rs": "",
     "tests/examples-extra/": "examples fmt fmt_widths generate metamorphic mutate native por roundtrip"
@@ -43,7 +43,7 @@ READS = {
     "tests/rust-oracle/": "cli fmt fmt_widths rust_oracle selfhost_fmt selfhost_native",
     "tests/selfhost_check/": "selfhost_check",
     "tests/selfhost_elab/": "fmt fmt_widths selfhost_elab selfhost_fmt selfhost_native",
-    "tests/selfhost_native/": "fmt fmt_widths selfhost_fmt selfhost_native",
+    "tests/selfhost_native/": "fmt fmt_widths selfhost_fmt selfhost_native selfhost_x86",
     "tests/taste/": "fmt fmt_widths native selfhost_fmt",
     "tests/unicode/": "native unicode",
 }

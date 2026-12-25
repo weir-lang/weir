@@ -4,7 +4,8 @@
 ERROR or MISSING node.
 
 Not parsed: a file with a `//~ ERROR S-Parse` annotation, whose syntax weir rejects too, and
-spikes/, snapshots the parsers do not keep current (spikes/README.md). Needs the `tree-sitter`
+spikes/, snapshots the parsers do not keep current (spikes/README.md), and tests/selfhost_tool/, whose
+files are to be complained of. Needs the `tree-sitter`
 CLI (0.25 or later) and a C compiler.
 """
 
@@ -65,7 +66,7 @@ def main():
         lib = tmp / "weir.so"
         run(["tree-sitter", "build", "-o", lib], cwd=GRAMMAR)
 
-        tracked = run(["git", "ls-files", "--", "*.weir", ":!spikes/"], cwd=ROOT).split()
+        tracked = run(["git", "ls-files", "--", "*.weir", ":!spikes/", ":!tests/selfhost_tool/"], cwd=ROOT).split()
         files, skipped = [], 0
         for f in tracked:
             if S_PARSE.search((ROOT / f).read_text()):

@@ -101,6 +101,10 @@ const NOT_CANONICAL: &[(&str, &str)] = &[
         "the layout fixture, written off the layout on purpose",
     ),
     (
+        "tests/selfhost_tool",
+        "what the self-hosted `weir` is run on: files to lay out, that do not parse",
+    ),
+    (
         "tests/surface",
         "the surface corpus: its cases hold the layouts and parse errors they test; \
          `every_surface_file` holds the formatter's invariants over them",
@@ -200,12 +204,15 @@ fn doc_blocks_are_canonical(doc: &str) {
 
 /// Every doc test of the repository's `.weir` files (a ` ```weir ` block of a doc comment,
 /// `weir::doc::doctest`) is in the canonical layout: a reader copies an example out of the
-/// reference as `weir fmt` writes it.
+/// reference as `weir fmt` writes it. tests/selfhost_tool's are there to be told of.
 #[test]
 fn doc_tests_are_canonical() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut failures = Vec::new();
     for p in common::fmt::repository_files(root) {
+        if p.starts_with(root.join("tests/selfhost_tool")) {
+            continue;
+        }
         let src = std::fs::read_to_string(&p).expect("read program");
         let file = p.strip_prefix(root).unwrap_or(&p).display().to_string();
         for t in weir::doc::doctest::tests(&src, "") {
