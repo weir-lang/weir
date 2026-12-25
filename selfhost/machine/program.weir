@@ -1,0 +1,283 @@
+// A program's mid-level code as an `Object`: every function by the machine's own selection, texts and
+// globals as they lie in memory, and the C `main`, or what C calls of a library (`native::library`).
+use std::buf::{Buf};
+use std::iter::{Range};
+use std::wire::{put_u64_le};
+use many::{Many, cut, each};
+use native::mir::{Fun, FunId, Global, Held, Imported, Means, Mir, Rep, Static, Text, Val, Whose, bytes};
+use machine::object::{Code, Format, Object, Reloc, Section, Sym, Wire};
+use machine::place::{Plan};
+
+// How far each table's rows are from the start of `Object::syms`.
+pub struct Names: forget copy {
+    pub texts: u32,
+    pub globals: u32,
+}
+
+impl Names {
+    pub fn fun(self, f: FunId) -> Sym {
+        Sym(f.0)
+    }
+
+    pub fn text(self, t: Text) -> Sym {
+        Sym(self.texts +% t.0)
+    }
+
+    pub fn global(self, g: Global) -> Sym {
+        Sym(self.globals +% g.0)
+    }
+}
+
+// What a call of an import is.
+pub enum Outer: forget copy {
+    Calls(Sym),
+    // The address of what has this name, of the process or of each thread.
+    Whole(Sym),
+    Own(Sym),
+    // A call of the function its first argument is the address of.
+    Pointer,
+}
+
+// What the code of every function is written from.
+pub struct Work: copy {
+    pub m: &Mir,
+    pub names: Names,
+    // By their rows in `Mir::imports`.
+    pub imports: &[Outer],
+    // Whether a debugger is to find each function's frame.
+    pub traced: Bool,
+}
+
+// A function no Weir says.
+pub enum Given: forget copy {
+    // Where the system starts a program, whose C `main` is this: by the runtime alone where the second
+    // holds, else by C's library.
+    Started(Sym, Bool),
+    // C's `atexit`, which its shared file leaves to each program.
+    AtExit,
+    // The C `main`: it starts the runtime by its function `init` and runs `start`. Where that `picks`
+    // what the program starts at, it is handed the first argument, which the program's name is put
+    // over: it is not the program's to see.
+    Entry { start: Sym, init: Str, picks: Bool },
+    // The C function that is `f`, whose symbol is `to`: C hands it what a function of the program is
+    // handed, and wants its value where that has the unwind word.
+    Exported { f: Fun, to: Sym, signed: Bool },
+    // What a runtime written in Weir calls, by its number for `Machine::called`.
+    Called(usize),
+}
+
+// The machine a program is for.
+pub effect Machine default portable migrates cross {
+    fn format() -> Format;
+    // The code of the functions numbered `of`, for an object that has the symbols below `own` by now.
+    fn code(w: Work, of: Range<usize>, own: Sym) -> Code;
+    // That of `g`, whose symbol is `s`.
+    fn given(m: &Mir, s: Sym, g: Given, own: Sym) -> Code;
+    // The name of the `n`th of what a runtime written in Weir calls of the machine.
+    fn called(n: usize) -> Option<Str>;
+}
+
+// The object of the program that starts at a function, once the runtime's own that `start` names has
+// run, or of a library, its frames for a debugger to find where `traced`.
+// The functions are written in runs, several at once.
+pub fn assembled(m: &Mir, start: Option<(FunId, Str)>, traced: Bool) -> Object with
+    Machine,
+    Wire,
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
+    let o = Object::new(Machine.format());
+    o.apart = start.is_none();
+    // The rows of each table in their order, one table after another.
+    for f in m.funs.iter() {
+        o.declare(f"{m.texts.at(f.label).as_bytes()}", false);
+    };
+    let texts = o.syms.next_id().0;
+    for _ in m.texts.iter() {
+        o.declare("text", false);
+    };
+    let globals = o.syms.next_id().0;
+    for _ in m.globals.iter() {
+        o.declare("global", false);
+    };
+    let names = Names { texts, globals };
+    let imports: Buf<Outer> = Buf::new();
+    for c in m.imports.iter() { imports.push(outer(m, &mut o, *c)) };
+
+    let own = o.syms.next_id();
+    let (work, at) = (Work { m, names, imports: &imports, traced }, runs(m));
+    for c in &each(at.len(), |i| Machine.code(work, at[i], own)) { o.append(c) };
+    if let Some((start, init)) = start {
+        let main = o.shared(b"main");
+        let picks = m.funs.at(start).params.len != 0;
+        one(&mut o, m, main, Entry { start: names.fun(start), init, picks })
+    };
+    for &e in &m.exports {
+        let s = o.shared(m.texts.at(e.symbol).as_bytes());
+        let g = Exported { f: *m.funs.at(e.fun), to: names.fun(e.fun), signed: e.signed };
+        one(&mut o, m, s, g)
+    };
+
+    for t in m.texts.ids() { text(&mut o, names.text(t), m.texts.at(t).as_bytes()) }
+    for (g, s) in m.globals.enumerate() {
+        match s.value {
+            None => o.reserve(names.global(g), false, whole(s.room.size), whole(s.room.align)),
+            Some(rows) => fixed(&mut o, names, names.global(g), *s, rows.of(&m.held)),
+        }
+    }
+    o.resolve();
+    o
+}
+
+// Notes in `c` where each local of the function `f`, written last, is, `at` saying of a place on the
+// frame by which register a debugger finds it and how far past that.
+pub fn locals<F: Fn(u32) -> (u8, i32)>(c: &mut Code, m: &Mir, f: Fun, plan: &Plan, at: F) with
+    F::E,
+    Alloc,
+    Panic,
+{
+    let code = f.code;
+    for l in f.locals.of(&m.told.locals), k in f.locals.at.. {
+        let (from, to) = (l.from - code.at, (l.to ?? (code.at + code.len)) - code.at);
+        match l.at {
+            Val::Slot(s) => {
+                let place = at(plan.slot(s) + l.off.wrap::<u32>());
+                c.lives(k, from, to, place, None)
+            },
+            Val::Param(_) => {
+                if let OnFrame(place) = plan.home(l.at) {
+                    let place = at(place);
+                    c.lives(k, from, to, place, Some(l.off))
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+// The fewest instructions a task is worth.
+const LEAST: usize = 4096;
+
+// The functions of `m` in runs of about as much code each.
+fn runs(m: &Mir) -> Buf<Range<usize>> with Alloc, Panic {
+    cut(m.funs.len(), LEAST, |n| m.funs.at(FunId(n.wrap::<u32>())).code.len)
+}
+
+// Appends the function `s`.
+fn one(o: &mut Object, m: &Mir, s: Sym, g: Given) with Machine, Alloc, Panic {
+    let c = given(m, s, g, o.syms.next_id());
+    o.append(&c)
+}
+
+// What a call of the import `c` is; storage it names is made.
+fn outer(m: &Mir, o: &mut Object, c: Imported) -> Outer with Alloc, Panic {
+    let symbol = m.texts.at(c.symbol).as_bytes();
+    match c.means {
+        Means::Function => Outer::Calls(o.shared(symbol)),
+        Means::Through => Outer::Pointer,
+        Means::Address => Outer::Whole(o.shared(symbol)),
+        Kept { room, thread, whose } => {
+            let s = if whose is Whose::Own {
+                o.declare(f"{symbol}", false)
+            } else {
+                o.shared(symbol)
+            };
+            if !(whose is Theirs) { o.reserve(s, thread, whole(room.size), whole(room.align)) };
+            if thread { Outer::Own(s) } else { Outer::Whole(s) }
+        },
+    }
+}
+
+// The object the linker adds to every program: what starts it, by the runtime alone where `own`,
+// else by C's library, whose shared file leaves `atexit` to each program; and what a runtime
+// written in Weir calls and no Weir says.
+pub fn starter(own: Bool) -> Object with Machine, Alloc {alloc: tail}, Panic {
+    let o = Object::new(Machine.format());
+    o.apart = true;
+    let main = o.shared(b"main");
+    let none = Mir::new();
+    let s = o.shared(b"_start");
+    one(&mut o, &none, s, Started(main, own));
+    if !own {
+        let s = o.shared(b"atexit");
+        one(&mut o, &none, s, AtExit)
+    };
+    let k = 0usize;
+    while let Some(name) = called(k) {
+        let s = o.shared(name.as_bytes());
+        one(&mut o, &none, s, Given::Called(k));
+        k += 1
+    }
+    o
+}
+
+fn whole(n: u64) -> usize {
+    n.wrap::<usize>()
+}
+
+// Its length, its bytes, a NUL.
+fn text(o: &mut Object, s: Sym, b: &[u8]) with Alloc, Panic {
+    let out: Buf<u8> = Buf::with_capacity(b.len() + 9);
+    put_u64_le(&mut out, u64::from(b.len()));
+    out.extend_from_slice(b);
+    out.push(0);
+    o.define(s, Constant, &out, 8)
+}
+
+// A global of the value `held`, zero where that says nothing.
+fn fixed(o: &mut Object, names: Names, s: Sym, g: Static, held: &[Held]) with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    out.resize(whole(g.room.size), 0);
+    let addresses: Buf<Reloc> = Buf::new();
+    for &Held { at, rep, val } in held {
+        let at = whole(at);
+        let to = match val {
+            Val::Bits(n) => {
+                scalar(&mut out, at, rep, n);
+                continue
+            },
+            Val::Real(n) => {
+                scalar(
+                    &mut out,
+                    at,
+                    rep,
+                    if rep is Rep::F32 {
+                        u64::from(f64::from_bits(n).nearest::<f32>().to_bits())
+                    } else {
+                        n
+                    },
+                );
+                continue
+            },
+            // Past the text's length.
+            Val::Text(t) => (names.text(t), 8),
+            Val::Global(g) => (names.global(g), 0),
+            Val::Fun(f) => (names.fun(f), 0),
+            Val::Null | Val::Undef => continue,
+            _ => Panic.panic("a constant's part known before the program runs"),
+        };
+        addresses.push(Reloc {
+            section: Relocated,
+            at,
+            kind: Kind::Address,
+            to: to.0,
+            addend: to.1,
+        });
+    }
+    let section = if addresses.is_empty() { Constant } else { Relocated };
+    o.define(s, section, &out, whole(g.room.align));
+    if let Some((_, from)) = o.syms.at(s).place {
+        for &r in &addresses { o.relocs.push(Reloc { at: r.at + from, ..r }) }
+    }
+}
+
+// The low bytes of `n`, as many as an `r` has.
+fn scalar(out: &mut Buf<u8>, at: usize, r: Rep, n: u64) with Panic {
+    let n = n;
+    for k in 0..bytes(r).wrap::<usize>() {
+        out[at + k] = n.wrap::<u8>();
+        n >>= 8
+    }
+}

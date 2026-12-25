@@ -6,13 +6,15 @@
 // The rest the checker admits is a pointer: a `Str`, a borrow, a `Ptr`.
 use std::buf::{Buf};
 use table::{rows};
-use native::types::{TyId, UNIT, ROOT};
-use native::index::{Call, EffectId, ForeignId, Handler, HandlerId, Index};
+use native::types::{ROOT, Ty, TyId, UNIT};
+use native::index::{Call, EffectId, Foreign, ForeignId, Handler, HandlerId, Index, Names};
+use native::cpu::{NONE};
 use native::insts::{Cap, HandlerAt, HandlerInst, Inst, What, NO_CAPS, NO_FNS};
 use native::lower::{Cx};
 use native::expr::{Out, To, deliver, signed};
 use native::value::{arg, if_some, is_variant, some, unit, SOME};
-use native::mir::{Code, Rep, Test, Val, Cast, cast, first, load, past, second, select, test};
+use native::mir::{Code, FunId, Import, Means, Rep, Storage, Test, Val, Whose, Cast, Inst as Do};
+use native::mir::{cast, first, load, past, second, select, test};
 use refuse::{Refuse, refuse_name};
 
 // How C takes a value held as `r`, by `mir::param`'s letters.
@@ -50,7 +52,43 @@ fn taken(s: &[u8]) -> Bool with Panic {
     true
 }
 
-// The call `c` of the C function `f`, or `None` where an operand does not come back.
+// Refuses `s`, a C symbol the program names, where it is one of the backend's or of the runtime
+// that is linked beside the program.
+pub fn named(cx: &Cx, s: &[u8], unit: &[u8]) with Alloc, Panic, Refuse {
+    if taken(s) { refuse_name("a C function by a name of the backend's own,", s, unit) };
+    if !cx.library && s.starts_with(b"weir_") {
+        refuse_name(
+            "a symbol of the runtime `weir build` links into every program, as each `weir_…` is,",
+            s,
+            unit,
+        )
+    }
+}
+
+// The storage of `d`, a `static`; `None` for a function.
+pub fn kept(cx: &mut Cx, idx: &Index, d: Foreign) -> Option<Means> with Alloc, Panic, Refuse {
+    let Names::Static { thread, external, named } = d.names else { return None };
+    let t = cx.types.pointee(d.ret).expect("a `static` is its address");
+    let l = cx.layout(idx, t);
+    let whose = if external { Theirs } else if named { Whose::Named } else { Whose::Own };
+    // One of no bytes has an address no other has (W-Static clause 3).
+    Some(Means::Kept { room: Storage { size: l.size.max(1), align: l.align }, thread, whose })
+}
+
+// The address `fn_addr` answers: of the C function `symbol`.
+pub fn address(cx: &Cx, idx: &Index, symbol: &[u8]) -> Val with Alloc, Panic, Code, Refuse {
+    named(cx, symbol, idx.text(cx.here.unit));
+    answered(import(symbol, b"", Some(Rep::Ptr), Means::Address))
+}
+
+fn answered(i: Import) -> Val with Code {
+    let v = reg();
+    imported(i, &[], Some(v));
+    Val::Reg(v)
+}
+
+// The call `c` of the C function `f`, or the address of the `static` it is; `None` where an operand
+// or the call does not come back.
 pub fn foreign(cx: &mut Cx, idx: &Index, f: ForeignId, c: Call, to: To) -> Option<Out> with
     Alloc,
     Panic,
@@ -59,9 +97,12 @@ pub fn foreign(cx: &mut Cx, idx: &Index, f: ForeignId, c: Call, to: To) -> Optio
 {
     let d = *idx.foreigns.at(f);
     let symbol = idx.text(d.symbol);
-    if taken(symbol) {
-        refuse_name("a C function by a name of the backend's own,", symbol, idx.text(cx.here.unit))
+    named(cx, symbol, idx.text(cx.here.unit));
+    if let Some(means) = kept(cx, idx, d) {
+        let v = answered(import(symbol, b"", Some(Rep::Ptr), means));
+        return Some(deliver(cx, idx, d.ret, v, to))
     };
+    let means = if d.names is Names::Through { Means::Through } else { Means::Function };
     let letters: Buf<u8> = Buf::new();
     let vals: Buf<Val> = Buf::new();
     for i in 0..usize::from(d.params.len) {
@@ -80,8 +121,13 @@ pub fn foreign(cx: &mut Cx, idx: &Index, f: ForeignId, c: Call, to: To) -> Optio
         }
     };
     if d.ret == UNIT {
-        imported(import(symbol, &letters, None), &vals, None);
+        imported(import(symbol, &letters, None, means), &vals, None);
         return Some(unit(cx, idx, to))
+    };
+    if cx.types.get(d.ret) is Ty::Never {
+        imported(import(symbol, &letters, None, means), &vals, None);
+        put(Do::Unreachable);
+        return None
     };
     let r = cx.layout(idx, d.ret).rep;
     let crosses = match r {
@@ -91,7 +137,7 @@ pub fn foreign(cx: &mut Cx, idx: &Index, f: ForeignId, c: Call, to: To) -> Optio
         r => r,
     };
     let v = reg();
-    imported(import(symbol, &letters, Some(crosses)), &vals, Some(v));
+    imported(import(symbol, &letters, Some(crosses), means), &vals, Some(v));
     let v = Val::Reg(v);
     Some(match r {
         Rep::Memory => {
@@ -117,8 +163,8 @@ fn linked(idx: &Index, e: EffectId) -> Option<(HandlerId, Handler)> {
     None
 }
 
-// What the root gives `main` for its effect `e`: a capability of its own, or the effect's linked
-// handler over some, which has no state and no word.
+// What the root gives `main` or an export for its effect `e`: a capability of its own, or the effect's linked
+// handler over some, which has no state and, but over the root's `Panic`, no word.
 pub fn supplied(cx: &mut Cx, idx: &Index, e: EffectId, unit: &[u8]) -> Cap with
     Alloc,
     Panic,
@@ -126,11 +172,7 @@ pub fn supplied(cx: &mut Cx, idx: &Index, e: EffectId, unit: &[u8]) -> Cap with
 {
     if let Some(r) = idx.effect(e).root { return Cap::Root(r) };
     let Some((h, decl)) = linked(idx, e) else {
-        refuse_name(
-            "`main` given an effect the root does not handle:",
-            idx.text(idx.effect(e).name),
-            unit,
-        )
+        refuse_name("an effect the root does not handle:", idx.text(idx.effect(e).name), unit)
     };
     let caps: Buf<Cap> = Buf::new();
     for p in rows(&idx.cap_params, decl.caps) {
@@ -138,17 +180,29 @@ pub fn supplied(cx: &mut Cx, idx: &Index, e: EffectId, unit: &[u8]) -> Cap with
         caps.push(Cap::Root(r.expect("a linked handler is over the root's own")))
     };
     let caps = cx.insts.cap_list(&caps);
-    Cap::Handler(cx.insts.handler(idx, HandlerInst { handler: h, env: ROOT, caps, site: 0 }, unit))
+    Cap::Handler(
+        cx.insts.handler(
+            idx,
+            HandlerInst { handler: h, env: ROOT, caps, site: 0, level: NONE },
+            unit,
+        ),
+    )
 }
 
-// Asks for the `finally` of each handler the root installed around `main`, the innermost first.
-pub fn root_finallies(cx: &mut Cx, idx: &Index, installed: &[Cap]) with Alloc, Panic {
+// Asks for the `finally` of each handler of `installed`, the root's around `main` or an export: them,
+// the innermost first.
+pub fn root_finallies(cx: &mut Cx, idx: &Index, installed: &[Cap]) -> Buf<(FunId, HandlerAt)> with
+    Alloc,
+    Panic,
+{
+    let out: Buf<(FunId, HandlerAt)> = Buf::new();
     let hs: Buf<HandlerAt> = Buf::new();
     for c in installed { if let Cap::Handler(h) = *c { hs.push(h) } };
     while let Some(h) = hs.pop() {
         if idx.handler(cx.insts.handler_of(h).handler).finally.is_none() { continue };
         let i = Inst { what: What::Finally(h), env: ROOT, caps: NO_CAPS, fns: NO_FNS };
         let f = cx.insts.want(i);
-        cx.finallies.push(f)
+        out.push((f, h))
     }
+    out
 }

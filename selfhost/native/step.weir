@@ -2,131 +2,59 @@
 // what `check` and `emit` read holds plain functions alone, and a function no suspension reaches
 // is left as it was, row for row.
 //
-// A *piece* is code stepped as one: what a function runs itself, or one of its continuations'
-// (`Open` to `Close`). Each becomes a function of a frame's or a continuation's address and of how
-// it goes on, answering a word: null where it ended, a `with`'s frame where it unwinds, an ask's
-// address plus one where it suspends. It goes on from the number its frame's first word holds.
+// Each piece (`native::pieces`) becomes a function of a frame's or a continuation's address and of
+// how it goes on, answering a word: null where it ended, a `with`'s frame where it unwinds, an ask's
+// address plus one where it suspends. It goes on from the number its frame's first word holds, if it
+// may from more than one place. A function's own piece also takes its parameters, which say
+// something where it starts alone, and answers its value beside the word.
 //
-// All pieces of a function share one frame, a stack slot where the function itself never suspends:
-// its slots, its parameters, the registers a suspension or another piece parts from their uses,
-// and an area for each piece, where the function it calls has its frame. A call that recurses
-// through suspensions takes its callee's from the heap instead, or from the allocator `Chunk`
-// names, which is asked for one whether or not the callee turns out to suspend.
+// All pieces of a function share one frame, a stack slot where the function itself never suspends.
+// `native::frame` says what of the function has room there, and what a piece loads where it goes
+// on. A call that recurses through suspensions takes its callee's frame from the heap instead, or
+// from the allocator `Chunk` names, which is asked for one whether or not the callee turns out to
+// suspend.
 use std::buf::{Buf};
-use std::id::{BitSet};
-use std::map::{HashMap};
-use native::mir::{Mir, Build, Code, Fun, FunId, Inst, Rep, Reg, Val, Slot, Label, Run, Case, Rt};
-use native::mir::{Bin, Test, Delim, STATE, SLOT, LINK, STEP, ASK, EXIT, SIZE, GROUP, HEADER};
-use native::mir::{SHIELDED, RESUME, CANCEL, CHUNK, CHUNK_ALIGN, ask_of, bytes, each_def, each_use};
-use native::mir::{ends, is_ask, load, mapped, offset, past, test, written};
+use std::id::{Id};
+use native::frame::{Plan, Part, Place, VarId, align_of, param_at, plan, size_of};
+use native::mir::{Mir, Build, Code, FunId, Inst, Rep, Reg, Val, Slot, Label, Run, Case, Rt};
+use native::mir::{Bin, Test, Delim, STATE, SLOT, LINK, STEP, ASK, EXIT, SIZE, GROUP};
+use native::mir::{SHIELDED, RESUME, CANCEL, CHUNK, CHUNK_ALIGN, ask_of, bytes, is_ask, load, mapped};
+use native::mir::{offset, past, test, written};
+use native::pieces::{Piece, Work, cut};
+use place::{NOWHERE};
 use refuse::{Refuse, refuse};
 
 // How a function's own frame is first stepped, whatever its first word holds.
 const START: u64 = 2;
 
-struct Piece: forget copy {
-    fun: usize,
-    // A continuation's header, and the `with` it ends at.
-    of: Option<(Slot, Delim)>,
-    into: FunId,
-    // The number of its first block among its function's (`plan`).
-    starts: u32,
-    // Its rows of `Work::code`.
-    code: Run,
-    // How many places it goes on from, and where in the frame its callee's frame is, and the
-    // address of one from elsewhere and of the backing that gave it.
-    resumes: u32,
-    area: u64,
-    held: u64,
+// The frames of the functions that are run by steps.
+pub struct Frames {
+    // Of each such function, its bytes and its alignment.
+    pub of: Buf<Option<(u64, u64)>>,
+    // The calls, by caller and callee, whose frame is made apart from the caller's.
+    pub away: Buf<(usize, usize)>,
 }
 
-// A register: the block that writes it, and where in the frame it is kept.
-struct Written: forget copy {
-    rep: Rep,
-    block: u32,
-    at: Option<u64>,
-}
-
-// The frame of a function, and what of it is found there.
-struct Plan {
-    slots: Buf<Option<u64>>,
-    params: Buf<Option<u64>>,
-    regs: Buf<Option<Written>>,
-    // The piece each label is in, and where each piece's blocks start.
-    label_in: Buf<Option<usize>>,
-    // The bytes before the areas, and the frame's extent and alignment.
-    end: u64,
-    align: u64,
-    size: Option<u64>,
-}
-
-struct Work {
-    // The functions as lowering left them.
-    funs: Buf<Fun>,
-    reps: Buf<Rep>,
-    pieces: Buf<Piece>,
-    // Each function's pieces, its own code first.
-    of: Buf<Run>,
-    code: Buf<Inst>,
-    args: Buf<Val>,
-    cases: Buf<Case>,
-    // The labels each continuation's code jumps out to, by its piece.
-    exits: Buf<Buf<Label>>,
-    // Whether a function has forms to write away, and whether another gives it its frame.
-    special: Buf<Bool>,
-    seated: Buf<Bool>,
-    // The delimiters by number, the continuations that end at each, and whether one of those asks
-    // past it.
-    delims: HashMap<u32, usize>,
-    ending: Buf<Buf<usize>>,
-    passes: Buf<Bool>,
-    // The delimiters each piece may ask.
-    asks: Buf<BitSet<usize>>,
-    // Each function's component of the calls that may suspend, and of those no allocator is asked
-    // a frame for: where one is, its frame ends every cycle the call is on.
-    comp: Buf<Option<usize>>,
-    kept: Buf<Option<usize>>,
-    plans: Buf<Option<Plan>>,
-}
-
-// Splits what suspends in `m`, which C enters by `first`.
-pub fn split(m: &mut Mir, first: FunId) with Alloc {alloc: tail}, Panic, Refuse {
-    if !m.suspends { return };
-    let w = Work {
-        funs: Buf::from_slice(m.funs.as_slice()),
-        reps: Buf::from_slice(&m.reps),
-        pieces: Buf::new(),
-        of: Buf::new(),
-        code: Buf::new(),
-        args: Buf::new(),
-        cases: Buf::new(),
-        exits: Buf::new(),
-        special: Buf::new(),
-        seated: Buf::new(),
-        delims: HashMap::new(),
-        ending: Buf::new(),
-        passes: Buf::new(),
-        asks: Buf::new(),
-        comp: Buf::new(),
-        kept: Buf::new(),
-        plans: Buf::new(),
-    };
-    for _ in &m.funs { w.seated.push(false) };
-    for f in 0..m.funs.len() { cut(m, &mut w, f) };
-    reach(&mut w);
+// Splits what suspends in `m`, which C enters by `first`; the frames that takes.
+pub fn split(m: &mut Mir, first: FunId) -> Frames with Alloc {alloc: tail}, Panic, Refuse {
+    let frames = Frames { of: Buf::new(), away: Buf::new() };
+    if !m.suspends { return frames };
+    m.tracks = false;
+    let w = cut(m);
     pinned(&w, m);
     // A program that performs an op outside the body of its `with`.
-    if asks(&w, usize::from(first.0)) { refuse("a suspension no `with` is around", b"main") };
-    w.comp = components(&w, true);
-    w.kept = components(&w, false);
+    if w.asks(usize::from(first.0)) { refuse("a suspension no `with` is around", b"main") };
+    let plans: Buf<Option<Plan>> = Buf::new();
     for f in 0..w.funs.len() {
-        let p = if touched(&w, f) { Some(plan(m, &mut w, f)) } else { None };
-        w.plans.push(p)
+        plans.push(if w.touched(f) { Some(plan(m, &mut w, f)) } else { None })
     };
     for f in 0..w.funs.len() {
-        if w.plans[f].is_some() {
-            size_of(&mut w, f);
-        }
+        let laid = if plans[f].is_some() { Some(size_of(&w, &mut plans, f)) } else { None };
+        frames.of.push(if w.stepped(f) { laid } else { None })
+    };
+    for p in &plans, f in 0.. {
+        let Some(p) = p else { continue };
+        for &g in &p.apart() { frames.away.push((f, g)) }
     };
     // The functions of the continuations, numbered before any is named.
     for u in 0..w.pieces.len() {
@@ -137,187 +65,18 @@ pub fn split(m: &mut Mir, first: FunId) with Alloc {alloc: tail}, Panic, Refuse 
         w.pieces[u].into = m.reserve(&label, &[Rep::Ptr, Rep::I8], None);
         m.compiled_with(w.funs[x.fun].features)
     };
-    for f in 0..w.funs.len() {
-        if w.plans[f].is_none() { continue };
-        for u in w.of[f].at..w.of[f].at + w.of[f].len { rebuilt(m, &w, u) }
-    }
-}
-
-fn delim(w: &mut Work, d: Delim) -> usize with Alloc {
-    if let Some(&n) = w.delims.get(&d.0) { return n };
-    let n = w.ending.len();
-    w.delims.insert(d.0, n);
-    w.ending.push(Buf::new());
-    n
-}
-
-// Copies the code of function `f` into its pieces.
-fn cut(m: &Mir, w: &mut Work, f: usize) with Alloc, Panic {
-    let code = w.funs[f].code;
-    let first = w.pieces.len();
-    let own = Piece {
-        fun: f,
-        of: None,
-        into: FunId(u32::try_from(f).expect("a table's rows fit 32 bits")),
-        starts: 0,
-        code: Run { at: 0, len: 0 },
-        resumes: 0,
-        area: 0,
-        held: 0,
+    for p in &plans, f in 0.. {
+        let Some(p) = p else { continue };
+        if !w.stepped(f) { continue };
+        let params: Buf<Rep> = Buf::from_slice(&[Rep::Ptr, Rep::I8]);
+        if p.direct { params.extend_from_slice(w.funs[f].params.of(&w.reps)) };
+        let of = FunId(u32::try_from(f).expect("a table's rows fit 32 bits"));
+        m.retyped(of, &params, 2, if p.direct { w.funs[f].ret } else { None })
     };
-    w.pieces.push(own);
-    w.exits.push(Buf::new());
-    // The pieces open, each with where its code starts in `work`.
-    let open: Buf<(usize, usize)> = Buf::new();
-    open.push((first, 0));
-    let work: Buf<Inst> = Buf::new();
-    let special = false;
-    for &i in code.of(&m.code) {
-        special |= i is Inst::Open(_, _)
-            | Step(_, _, _, _, _)
-            | Suspend(_, _, _)
-            | Past(_, _, _)
-            | Cancelled(_)
-            | Inst::Left(_)
-            | Shield(_)
-            | Seat(_, _, _)
-            | StepFun(_, _, _, _)
-            | Inst::Frame(_, _, _)
-            | Chunk(_, _);
-        match i {
-            Inst::Open(s, d) => {
-                work.push(i);
-                let n = delim(w, d);
-                w.ending[n].push(w.pieces.len());
-                open.push((w.pieces.len(), work.len()));
-                w.pieces.push(Piece { of: Some((s, d)), ..own });
-                w.exits.push(Buf::new())
-            },
-            Inst::Close => {
-                let (u, from) = open.pop().expect("a continuation's code is open");
-                w.pieces[u].code = moved(&mut w.code, &mut work, from)
-            },
-            Inst::Call(v, u, g, args) => {
-                work.push(Inst::Call(v, u, g, copied(&mut w.args, m, args)))
-            },
-            Inst::Runtime(v, g, args) => {
-                work.push(Inst::Runtime(v, g, copied(&mut w.args, m, args)))
-            },
-            Inst::Foreign(v, g, args) => {
-                work.push(Inst::Foreign(v, g, copied(&mut w.args, m, args)))
-            },
-            Seat(p, g, args) => {
-                w.seated[usize::from(g.0)] = true;
-                work.push(Seat(p, g, copied(&mut w.args, m, args)))
-            },
-            StepFun(_, g, _, _) => {
-                w.seated[usize::from(g.0)] = true;
-                work.push(i)
-            },
-            Switch(r, v, cases, l) => {
-                let at = w.cases.len();
-                w.cases.extend_from_slice(cases.of(&m.cases));
-                work.push(Switch(r, v, Run { at, len: cases.len }, l))
-            },
-            Step(_, _, _, d, _) | Suspend(_, d, _) => {
-                delim(w, d);
-                work.push(i)
-            },
-            _ => work.push(i),
-        }
-    };
-    w.pieces[first].code = moved(&mut w.code, &mut work, 0);
-    w.of.push(Run { at: first, len: w.pieces.len() - first });
-    w.special.push(special)
-}
-
-fn moved(to: &mut Buf<Inst>, from: &mut Buf<Inst>, at: usize) -> Run with Alloc, Panic {
-    let r = Run { at: to.len(), len: from.len() - at };
-    to.append_from_checked(from, at);
-    r
-}
-
-fn copied(to: &mut Buf<Val>, m: &Mir, args: Run) -> Run with Alloc, Panic {
-    let r = Run { at: to.len(), len: args.len };
-    to.extend_from_slice(args.of(&m.args));
-    r
-}
-
-// A piece asks what one it runs does: `.but` apart, the delimiter it steps it up to.
-struct Edge: forget copy {
-    from: usize,
-    but: Option<usize>,
-    // The next edge of the same piece run.
-    next: Option<usize>,
-}
-
-// Finds what each piece may ask: its own asks, and those of the pieces it runs that end no nearer.
-fn reach(w: &mut Work) with Alloc, Panic {
-    for _ in &w.pieces { w.asks.push(BitSet::new()) };
-    let edges: Buf<Edge> = Buf::new();
-    let last: Buf<Option<usize>> = Buf::new();
-    for _ in &w.pieces { last.push(None) };
-    let work: Buf<usize> = Buf::new();
     for u in 0..w.pieces.len() {
-        let code = w.pieces[u].code;
-        for k in code.at..code.at + code.len {
-            match w.code[k] {
-                Suspend(_, d, _) => {
-                    let n = *w.delims.get(&d.0).expect("a delimiter is numbered");
-                    w.asks[u].insert(n);
-                    if work.last().copied() != Some(u) { work.push(u) }
-                },
-                Inst::Call(_, _, g, _) => {
-                    let to = w.of[usize::from(g.0)].at;
-                    edges.push(Edge { from: u, but: None, next: last[to] });
-                    last[to] = Some(edges.len() - 1)
-                },
-                Step(_, _, _, d, _) => {
-                    let n = *w.delims.get(&d.0).expect("a delimiter is numbered");
-                    for &to in &w.ending[n] {
-                        edges.push(Edge { from: u, but: Some(n), next: last[to] });
-                        last[to] = Some(edges.len() - 1)
-                    }
-                },
-                _ => (),
-            }
-        }
+        if plans[w.pieces[u].fun].is_some() { rebuilt(m, &w, &plans, u) }
     };
-    while let Some(to) = work.pop() {
-        let next = last[to];
-        while let Some(e) = next {
-            let x = edges[e];
-            let more = w.asks[to].clone();
-            if let Some(n) = x.but {
-                more.remove(n);
-            };
-            if w.asks[x.from].union_with(&more) { work.push(x.from) };
-            next = x.next
-        }
-    };
-    for n in 0..w.ending.len() {
-        let past = false;
-        for &u in &w.ending[n] { for k in &w.asks[u] { past |= k != n } };
-        w.passes.push(past)
-    }
-}
-
-// Whether function `f` may suspend, so it is stepped.
-fn asks(w: &Work, f: usize) -> Bool with Panic {
-    !w.asks[w.of[f].at].is_empty()
-}
-
-fn stepped(w: &Work, f: usize) -> Bool with Panic {
-    asks(w, f) || w.seated[f]
-}
-
-// Whether function `f` runs only as the continuation another function made of it.
-fn is_task(w: &Work, f: usize) -> Bool with Panic {
-    w.funs[f].task
-}
-
-fn touched(w: &Work, f: usize) -> Bool with Panic {
-    stepped(w, f) || w.special[f]
+    frames
 }
 
 // Refuses a function the runtime calls that would suspend past it.
@@ -325,469 +84,87 @@ fn pinned(w: &Work, m: &Mir) with Panic, Refuse {
     for v in &w.args {
         if let Val::Fun(g) = *v {
             let f = usize::from(g.0);
-            if asks(w, f) {
+            if w.asks(f) {
                 refuse("a suspension past the runtime, of", m.texts.at(w.funs[f].label).as_bytes())
             }
         }
     }
 }
 
-// Whether instruction `i` parts its piece: the code goes on from it later.
-fn parts(w: &Work, i: Inst) -> Bool with Panic {
-    match i {
-        Inst::Call(_, _, g, _) => asks(w, usize::from(g.0)),
-        Step(_, _, _, d, to) => to != Val::Null && passed(w, d),
-        Past(_, d, _) => passed(w, d),
-        Suspend(_, _, _) => true,
-        _ => false,
-    }
-}
-
-// Whether a continuation that ends at `d` asks past it.
-fn passed(w: &Work, d: Delim) -> Bool with Panic {
-    w.passes[*w.delims.get(&d.0).expect("a delimiter is numbered")]
-}
-
-// Numbers the strongly connected components of the calls that may suspend.
-struct Tarjan {
-    index: Buf<Option<usize>>,
-    low: Buf<usize>,
-    stack: Buf<usize>,
-    next: usize,
-    comp: Buf<Option<usize>>,
-    comps: usize,
-    // Whether the calls an allocator is asked a frame for count.
-    all: Bool,
-}
-
-fn components(w: &Work, all: Bool) -> Buf<Option<usize>> with Alloc, Panic {
-    let t = Tarjan {
-        index: Buf::new(),
-        low: Buf::new(),
-        stack: Buf::new(),
-        next: 0,
-        comp: Buf::new(),
-        comps: 0,
-        all,
-    };
-    for _ in &w.funs {
-        t.index.push(None);
-        t.low.push(0);
-        t.comp.push(None)
-    };
-    for f in 0..w.funs.len() { if t.index[f].is_none() { visit(w, &mut t, f) } };
-    let Tarjan { comp, .. } = t;
-    comp
-}
-
-fn visit(w: &Work, t: &mut Tarjan, f: usize) with Alloc, Panic {
-    t.index[f] = Some(t.next);
-    t.low[f] = t.next;
-    t.next += 1;
-    t.stack.push(f);
-    for u in w.of[f].at..w.of[f].at + w.of[f].len {
-        let code = w.pieces[u].code;
-        let marked = false;
-        for k in code.at..code.at + code.len {
-            marked |= w.code[k] is Chunk(_, _);
-            let Inst::Call(_, _, g, _) = w.code[k] else { continue };
-            let g = usize::from(g.0);
-            let counts = asks(w, g) && (t.all || !marked);
-            marked = false;
-            if !counts { continue };
-            let low = match t.index[g] {
-                None => {
-                    visit(w, t, g);
-                    t.low[g]
-                },
-                Some(_) if t.comp[g].is_some() => continue,
-                Some(i) => i,
-            };
-            if low < t.low[f] { t.low[f] = low }
-        }
-    };
-    if Some(t.low[f]) == t.index[f] {
-        while let Some(g) = t.stack.pop() {
-            t.comp[g] = Some(t.comps);
-            if g == f { break }
-        }
-        t.comps += 1
-    }
-}
-
-// Whether a call of `g` from `f` that parts it takes the callee's frame from elsewhere than `f`'s,
-// `marked` where an allocator is asked for one.
-fn recurses(w: &Work, f: usize, g: usize, marked: Bool) -> Bool with Panic {
-    let comp = if marked { &w.comp } else { &w.kept };
-    comp[f] == comp[g] && !w.funs[g].inner
-}
-
-// Where a frame holds the result and the parameters of `f`, whose caller stores them.
-fn result_at(r: Rep) -> u64 with Panic {
-    8u64.next_multiple_of(align_of(r))
-}
-
-fn param_at(w: &Work, f: usize, i: usize) -> u64 with Panic {
-    let g = w.funs[f];
-    let at = if is_task(w, f) {
-        HEADER
-    } else {
-        match g.ret {
-            Some(r) => result_at(r) + bytes(r),
-            None => 8,
-        }
-    };
-    for k in 0..i {
-        let r = w.reps[g.params.at + k];
-        at = at.next_multiple_of(align_of(r)) + bytes(r)
-    }
-    at.next_multiple_of(align_of(w.reps[g.params.at + i]))
-}
-
-fn align_of(r: Rep) -> u64 {
-    match r {
-        View => 8,
-        _ => bytes(r),
-    }
-}
-
-// Lays out the frame of `f`, but for its areas.
-fn plan(m: &Mir, w: &mut Work, f: usize) -> Plan with Alloc, Panic {
-    let g = w.funs[f];
-    let pieces = w.of[f];
-    let p = Plan {
-        slots: Buf::new(),
-        params: Buf::new(),
-        regs: Buf::new(),
-        label_in: Buf::new(),
-        end: 0,
-        align: 16,
-        size: None,
-    };
-    for _ in 0..g.slots.len { p.slots.push(None) };
-    for _ in 0..g.params.len { p.params.push(None) };
-    let own = stepped(w, f);
-    if own {
-        p.end = if is_task(w, f) { HEADER } else { 8 };
-        if let (Some(r), false) = (g.ret, is_task(w, f)) { p.end = result_at(r) + bytes(r) };
-        for i in 0..g.params.len {
-            let at = param_at(w, f, i);
-            p.params[i] = Some(at);
-            p.end = at + bytes(w.reps[g.params.at + i])
-        }
-    };
-    // The blocks, by number over all pieces: a label starts one, and so does what parts a piece.
-    let block = 0u32;
-    for u in pieces.at..pieces.at + pieces.len {
-        w.pieces[u].starts = block;
-        let resumes = 0u32;
-        for &i in w.pieces[u].code.of(&w.code) {
-            if let Inst::Label(l) = i {
-                block += 1;
-                let l = usize::from(l.0);
-                while p.label_in.len() <= l { p.label_in.push(None) };
-                p.label_in[l] = Some(u)
-            };
-            if parts(w, i) {
-                resumes += 1;
-                block += 1
-            };
-            each_def(m, i, |d, r| {
-                let d = usize::from(d.0);
-                while p.regs.len() <= d { p.regs.push(None) };
-                p.regs[d] = Some(Written { rep: r, block, at: None })
-            })
-        };
-        w.pieces[u].resumes = resumes;
-        block += 1
-    };
-    // What a piece that is stepped names of its function's is in the frame.
-    let named: Buf<Val> = Buf::new();
-    for u in pieces.at..pieces.at + pieces.len {
-        let inside = w.pieces[u].of.is_some() || own;
-        if let Some((s, _)) = w.pieces[u].of {
-            // A task's header is where its frame starts.
-            if is_task(w, f) && u == pieces.at + 1 {
-                p.slots[usize::from(s.0)] = Some(0)
-            } else {
-                frame_slot(m, g, &mut p, s)
-            }
-        };
-        if !inside { continue };
-        for &i in w.pieces[u].code.of(&w.code) {
-            names(m, w, i, &mut named);
-            while let Some(v) = named.pop() {
-                match v {
-                    Val::Slot(s) => frame_slot(m, g, &mut p, s),
-                    Val::Param(i) => {
-                        let i = usize::from(i);
-                        if p.params[i].is_none() {
-                            let r = w.reps[g.params.at + i];
-                            p.params[i] = Some(placed(&mut p, bytes(r), align_of(r)))
-                        }
-                    },
-                    _ => (),
-                }
-            }
-        }
-    };
-    for u in pieces.at..pieces.at + pieces.len {
-        if w.pieces[u].of.is_some() { leaving(w, u, &p) }
-    };
-    parted(m, w, f, &mut p, block);
-    for u in pieces.at..pieces.at + pieces.len { w.pieces[u].held = placed(&mut p, 24, 8) };
-    p
-}
-
-// Room in the frame for `size` bytes.
-fn placed(p: &mut Plan, size: u64, align: u64) -> u64 with Panic {
-    let at = p.end.next_multiple_of(align);
-    p.end = at + size;
-    if p.align < align { p.align = align };
-    at
-}
-
-fn frame_slot(m: &Mir, g: Fun, p: &mut Plan, s: Slot) with Panic {
-    let i = usize::from(s.0);
-    if p.slots[i].is_some() { return };
-    let room = m.slots[g.slots.at + i];
-    p.slots[i] = Some(placed(p, room.size, room.align))
-}
-
-// Pushes each operand of `i`, a row of `Work::code`.
-fn names(m: &Mir, w: &Work, i: Inst, out: &mut Buf<Val>) with Alloc, Panic {
-    match i {
-        Inst::Call(_, _, _, args) | Inst::Runtime(_, _, args) | Inst::Foreign(_, _, args) => {
-            out.extend_from_slice(args.of(&w.args))
-        },
-        Seat(p, _, args) => {
-            out.push(p);
-            out.extend_from_slice(args.of(&w.args))
-        },
-        _ => each_use(m, w.funs[0], i, |v, _| out.push(v)),
-    }
-}
-
-// Notes the labels the code of continuation `u` jumps out to.
-fn leaving(w: &mut Work, u: usize, p: &Plan) with Alloc, Panic {
-    let code = w.pieces[u].code;
-    for k in code.at..code.at + code.len {
-        for &l in &targets(w, w.pieces[u].fun, w.code[k]) {
-            if p.label_in[usize::from(l.0)] != Some(u) && !w.exits[u].contains(&l) {
-                w.exits[u].push(l)
-            }
-        }
-    }
-}
-
-// Where `i`, of function `f`, goes on: past a `with`, wherever its body jumped out to.
-fn targets(w: &Work, f: usize, i: Inst) -> Buf<Label> with Alloc, Panic {
-    let out: Buf<Label> = Buf::new();
-    match i {
-        Jump(l) | Suspend(_, _, l) | Past(_, _, l) => out.push(l),
-        Branch(_, a, b) | Unwinds(_, a, b) => {
-            out.push(a);
-            out.push(b)
-        },
-        Switch(_, _, cases, l) => {
-            out.push(l);
-            for c in cases.of(&w.cases) { out.push(c.to) }
-        },
-        Inst::Left(s) => out.extend_from_slice(&w.exits[piece_at(w, f, s)][..]),
-        _ => (),
-    }
-    out
-}
-
-// Keeps in the frame each register whose value is read past a suspension, or in another piece than
-// the one that writes it: one is read past a suspension where a way back from the read to the
-// write meets a block that is gone on from.
-fn parted(m: &Mir, w: &Work, f: usize, p: &mut Plan, blocks: u32) with Alloc, Panic {
-    let pieces = w.of[f];
-    let n = usize::from(blocks) + 1;
-    let (resumed, seen): (Buf<Bool>, Buf<u32>) = (Buf::new(), Buf::new());
-    // The blocks before each, as lists through `edges`.
-    let before: Buf<Option<usize>> = Buf::new();
-    for _ in 0..n {
-        resumed.push(false);
-        seen.push(0);
-        before.push(None)
-    };
-    let edges: Buf<(u32, Option<usize>)> = Buf::new();
-    let block_of: Buf<u32> = Buf::new();
-    for _ in &p.label_in { block_of.push(0) };
-    let reads: Buf<(Reg, u32)> = Buf::new();
-    let named: Buf<Val> = Buf::new();
-    let piece_of: Buf<usize> = Buf::new();
-    for _ in 0..n { piece_of.push(0) };
-    // First where each label is, then who goes there.
-    for pass in 0..2 {
-        for u in pieces.at..pieces.at + pieces.len {
-            let block = w.pieces[u].starts;
-            piece_of[usize::from(block)] = u;
-            for &i in w.pieces[u].code.of(&w.code) {
-                if let Inst::Label(l) = i {
-                    block += 1;
-                    piece_of[usize::from(block)] = u;
-                    block_of[usize::from(l.0)] = block
-                };
-                if pass == 0 {
-                    if parts(w, i) {
-                        block += 1;
-                        piece_of[usize::from(block)] = u
-                    };
-                    continue
-                };
-                names(m, w, i, &mut named);
-                // A step repeated reads what it steps again.
-                let again = i is Step(_, _, _, _, _) && parts(w, i);
-                while let Some(v) = named.pop() {
-                    let Val::Reg(r) = v else { continue };
-                    reads.push((r, block));
-                    if again { reads.push((r, block + 1)) }
-                };
-                if ends(i) && !parts(w, i) {
-                    for &l in &targets(w, f, i) {
-                        let to = usize::from(block_of[usize::from(l.0)]);
-                        edges.push((block, before[to]));
-                        before[to] = Some(edges.len() - 1)
-                    }
-                };
-                if !parts(w, i) { continue };
-                let from = block;
-                block += 1;
-                piece_of[usize::from(block)] = u;
-                if let Suspend(_, _, l) | Past(_, _, l) = i {
-                    resumed[usize::from(block_of[usize::from(l.0)])] = true
-                } else {
-                    resumed[usize::from(block)] = true;
-                    edges.push((from, before[usize::from(block)]));
-                    before[usize::from(block)] = Some(edges.len() - 1)
-                }
-            }
-        }
-    };
-    let work: Buf<u32> = Buf::new();
-    for &(r, at) in &reads, mark in 1u32.. {
-        let i = usize::from(r.0);
-        let of = p.regs[i].expect("a register read is written");
-        if of.at.is_some() || of.block == at { continue };
-        let apart = piece_of[usize::from(of.block)] != piece_of[usize::from(at)];
-        work.clear();
-        work.push(at);
-        while let Some(b) = work.pop() {
-            if apart { break };
-            if resumed[usize::from(b)] {
-                apart = true;
-                break
-            };
-            let next = before[usize::from(b)];
-            while let Some(e) = next {
-                let (from, after) = edges[e];
-                if from != of.block && seen[usize::from(from)] != mark {
-                    seen[usize::from(from)] = mark;
-                    work.push(from)
-                };
-                next = after
-            }
-        }
-        if apart {
-            of.at = Some(placed(p, bytes(of.rep), align_of(of.rep)));
-            p.regs[i] = Some(of)
-        }
-    }
-}
-
-// The extent and alignment of the frame of `f`, whose areas are laid out here: a cycle of calls
-// ends at one that takes its frame from the heap.
-fn size_of(w: &mut Work, f: usize) -> (u64, u64) with Alloc, Panic {
-    let p = w.plans[f].as_ref().expect("a function with a frame is planned");
-    if let Some(n) = p.size { return (n, p.align) };
-    let (end, align) = (p.end, p.align);
-    for u in w.of[f].at..w.of[f].at + w.of[f].len {
-        let (room, most) = (0u64, 1u64);
-        let code = w.pieces[u].code;
-        let marked = false;
-        for k in code.at..code.at + code.len {
-            marked |= w.code[k] is Chunk(_, _);
-            let Inst::Call(_, _, g, _) = w.code[k] else { continue };
-            let g = usize::from(g.0);
-            let away = recurses(w, f, g, marked);
-            marked = false;
-            if !asks(w, g) || away { continue };
-            let (n, a) = size_of(w, g);
-            room = if room < n { n } else { room };
-            most = if most < a { a } else { most }
-        }
-        let at = end.next_multiple_of(most);
-        w.pieces[u].area = at;
-        end = at + room;
-        align = if align < most { most } else { align }
-    };
-    let size = end.next_multiple_of(align);
-    let p = w.plans[f].as_mut().expect("a function with a frame is planned");
-    p.size = Some(size);
-    p.align = align;
-    (size, align)
-}
-
-// What the code being written of piece `u` knows.
-struct At: forget copy {
+// What the code being written of a piece reads.
+struct Of: forget copy {
+    w: &Work,
+    plans: &[Option<Plan>],
+    // The plan of its function.
+    p: &Plan,
     u: usize,
     piece: Piece,
-    // The frame's address, and where the step's `how` is.
+    // The slot of each variable that has a cell here.
+    cells: &[Option<Slot>],
+    // The frame's address, where the step's `how` is, and whether the piece ran on from its start or
+    // its last suspension to the call or step it is at.
     base: Val,
     how: Val,
+    fresh: Val,
     // Whether the piece is stepped, and answers its caller through the frame.
     steps: Bool,
+    // The labels of the places it goes on from, then of its jumps out, are numbered from here.
+    first: u32,
+}
+
+// Where in the piece the code being written is.
+struct At: forget copy {
     block: u32,
     shields: u32,
-    // The next of the places it goes on from, and its label's number.
+    // The next of the places it goes on from.
     resume: u32,
-    first: u32,
     // The backing the next call's frame is a chunk of.
     chunk: Option<(Val, Val)>,
 }
 
 // Writes the function piece `u` becomes.
-fn rebuilt(m: &mut Mir, w: &Work, u: usize) with Alloc {alloc: tail}, Panic {
+fn rebuilt(m: &mut Mir, w: &Work, plans: &[Option<Plan>], u: usize) with
+    Alloc {alloc: tail},
+    Panic,
+{
     let x = w.pieces[u];
-    let p = w.plans[x.fun].as_ref().expect("a function with a frame is planned");
-    let regs = u32::try_from(p.regs.len()).expect("a function's registers");
-    let labels = u32::try_from(p.label_in.len()).expect("a function's labels");
-    let g = w.funs[x.fun];
-    let steps = x.of.is_some() || stepped(w, x.fun);
-    let rooms: Buf<native::mir::Storage> = Buf::new();
-    if steps {
-        m.split(x.into, &[Rep::Ptr, Rep::I8], regs, labels)
-    } else {
-        rooms.extend_from_slice(g.slots.of(&m.slots));
-        m.resplit(x.into, regs, labels)
-    };
+    let p = plans[x.fun].as_ref().expect("a function with a frame is planned");
+    let (regs, labels) = p.counts();
+    let steps = w.steps(u);
+    m.resplit(x.into, regs, labels);
     {
         with Build(m);
-        for r in &rooms {
-            slot(r.size, r.align);
-        };
-        let at = At {
-            u,
-            piece: x,
-            base: Val::Param(0),
-            how: Val::Undef,
-            steps,
-            block: x.starts,
-            shields: 0,
-            resume: 0,
-            first: 0,
-            chunk: None,
-        };
-        if x.of.is_none() && is_task(w, x.fun) {
+        if x.of.is_none() && w.is_task(x.fun) {
             put(Inst::Unreachable)
         } else {
-            enter(w, p, &mut at);
-            for &i in x.code.of(&w.code) { one(w, p, &mut at, i) };
+            let cells: Buf<Option<Slot>> = Buf::new();
+            for v in p.cells(u).iter() {
+                while cells.len() < v.index() { cells.push(None) };
+                let a = p.var(v);
+                cells.push(Some(slot(a.size, a.align)))
+            };
+            let of = Of {
+                w,
+                plans,
+                p,
+                u,
+                piece: x,
+                cells: &cells,
+                base: Val::Param(0),
+                how: Val::Undef,
+                fresh: Val::Undef,
+                steps,
+                first: 0,
+            };
+            let of = if steps { entered(of) } else { called_plainly(of) };
+            let at = At { block: p.starts(u), shields: 0, resume: 0, chunk: None };
+            for &i in x.code.of(&w.code), &p in x.code.of(&w.places) {
+                Code.at(p);
+                one(of, &mut at, i)
+            };
+            Code.at(NOWHERE);
             for l in &w.exits[u], n in 1u64.. {
-                put(Inst::Label(Label(stub(w, at, *l))));
+                put(Inst::Label(Label(stub(of, *l))));
                 put(Inst::Store(Rep::I64, Val::Bits(n), past(Val::Param(0), EXIT), 8));
                 put(Return(Val::Null, None))
             }
@@ -796,154 +173,208 @@ fn rebuilt(m: &mut Mir, w: &Work, u: usize) with Alloc {alloc: tail}, Panic {
     m.finish()
 }
 
-// The label of the code that notes continuation `at` jumped out to `l`: the piece's exits' follow
+// The label of the code that notes that continuation `o` jumped out to `l`: the piece's exits' follow
 // its places'.
-fn stub(w: &Work, at: At, l: Label) -> u32 with Panic {
-    let n = w.exits[at.u].iter().position(|x| *x == l).expect("an exit is noted");
-    at.first + at.piece.resumes + u32::try_from(n).expect("a function's labels")
+fn stub(o: Of, l: Label) -> u32 with Panic {
+    let n = o.w.exits[o.u].iter().position(|x| *x == l).expect("an exit is noted");
+    o.first + u32::try_from(o.p.parts(o.u).len() + n).expect("a function's labels")
 }
 
-// Starts piece `at`: finds its frame, and goes on from where it was left.
-fn enter(w: &Work, p: &Plan, at: &mut At) with Alloc, Panic, Code {
-    let g = w.funs[at.piece.fun];
-    if !at.steps {
-        if let Some(n) = p.size {
-            if n != 0 && 1 < w.of[at.piece.fun].len { at.base = Val::Slot(slot(n, p.align)) }
-        };
-        for n in &p.params, i in 0.., v in 0u32.. {
-            if let Some(n) = *n {
-                let r = w.reps[g.params.at + i];
-                put(Inst::Store(r, Val::Param(v), past(at.base, n), align_of(r)))
-            }
-        }
-        return
-    };
-    at.how = Val::Slot(slot(1, 1));
-    put(Inst::Store(Rep::I8, Val::Param(1), at.how, 1));
-    if let Some((s, _)) = at.piece.of {
-        let off = p.slots[usize::from(s.0)].expect("a header is in the frame");
-        if off != 0 { at.base = offset(Val::Param(0), Val::Bits(0 -% off), 1) }
+// Starts a piece no one steps: its frame, if it has one, is on the stack, and has what its
+// continuations read of its parameters.
+fn called_plainly(o: Of) -> Of with Panic, Code {
+    let g = o.w.funs[o.piece.fun];
+    let n = size(o.p);
+    if n != 0 { o.base = Val::Slot(slot(n, o.p.align)) };
+    for &r in g.params.of(&o.w.reps), v in 0u32.. {
+        let x = o.p.var(o.p.param(v));
+        if let Some(n) = x.at { put(Inst::Store(r, Val::Param(v), past(o.base, n), x.align)) }
+    }
+    o
+}
+
+// Starts a piece that is stepped: finds its frame, and goes on from where it was left.
+fn entered(o: Of) -> Of with Alloc, Panic, Code {
+    o.how = Val::Slot(slot(1, 1));
+    o.fresh = Val::Slot(slot(1, 1));
+    put(Inst::Store(Rep::I8, Val::Param(1), o.how, 1));
+    if let Some((s, _)) = o.piece.of {
+        let off = o.p.header(s);
+        if off != 0 { o.base = offset(Val::Param(0), Val::Bits(0 -% off), 1) }
     };
     let (begins, again, none) = (label(), label(), label());
     let cases: Buf<Case> = Buf::new();
     cases.push(Case { value: 0, to: begins });
-    for i in 0..at.piece.resumes + u32::try_from(w.exits[at.u].len()).expect(
-        "a function's labels",
-    ) {
+    let resumes = o.p.parts(o.u).len();
+    for i in 0..resumes + o.w.exits[o.u].len(), value in 1u64.. {
         let l = label();
-        if i == 0 { at.first = l.0 };
-        if i < at.piece.resumes { cases.push(Case { value: u64::from(i) + 1, to: l }) }
+        if i == 0 { o.first = l.0 };
+        if i < resumes { cases.push(Case { value, to: l }) }
     };
-    if at.piece.of.is_none() {
-        put(Branch(test(Test::Eq, Rep::I8, Val::Param(1), Val::Bits(START)), begins, again))
+    let own = o.piece.of.is_none();
+    if own {
+        let to = if o.p.stateless { Label(o.first) } else { again };
+        put(Branch(test(Test::Eq, Rep::I8, Val::Param(1), Val::Bits(START)), begins, to))
     } else {
         put(Jump(again))
     };
-    put(Inst::Label(again));
-    switch(Rep::I32, load(Rep::I32, past(Val::Param(0), STATE), 4), &cases[..], none);
-    put(Inst::Label(none));
-    put(Inst::Unreachable);
-    put(Inst::Label(begins))
+    if !own || !o.p.stateless {
+        put(Inst::Label(again));
+        switch(Rep::I32, load(Rep::I32, past(Val::Param(0), STATE), 4), &cases[..], none);
+        put(Inst::Label(none));
+        put(Inst::Unreachable)
+    };
+    put(Inst::Label(begins));
+    reloaded(o, o.p.begins(o.u));
+    if own && o.p.direct {
+        for &r in o.w.funs[o.piece.fun].params.of(&o.w.reps), i in 0u32.. {
+            let v = o.p.param(i);
+            let x = o.p.var(v);
+            if let Some(n) = x.at { put(Inst::Store(r, given(i), past(o.base, n), x.align)) };
+            if o.p.cells(o.u).contains(v) { put(Inst::Store(r, given(i), cell(o, v), x.align)) }
+        }
+    };
+    o
 }
 
-// Operand `v` where piece `at` reads it now.
-fn value(w: &Work, p: &Plan, at: At, v: Val) -> Val with Panic, Code {
-    match v {
-        Val::Reg(r) => match p.regs[usize::from(r.0)] {
-            Some(Written { rep, block, at: Some(n) }) if block != at.block => {
-                load(rep, past(at.base, n), align_of(rep))
-            },
-            _ => v,
-        },
-        Val::Slot(s) => match p.slots[usize::from(s.0)] {
-            Some(n) => past(at.base, n),
-            None => v,
-        },
-        Val::Param(i) if at.steps => {
-            let k = usize::from(i);
-            let r = w.reps[w.funs[at.piece.fun].params.at + k];
-            let n = p.params[k].expect("a parameter named is in the frame");
-            load(r, past(at.base, n), align_of(r))
-        },
-        _ => v,
-    }
+// Parameter `i` of a function whose callers step it, past its frame and how it goes on.
+fn given(i: u32) -> Val with Panic {
+    Val::Param(i + 2)
 }
 
-fn values(w: &Work, p: &Plan, at: At, args: Run) -> Buf<Val> with Alloc, Panic, Code {
-    let out: Buf<Val> = Buf::new();
-    for &v in args.of(&w.args) { out.push(value(w, p, at, v)) };
-    out
+fn cell(o: Of, v: VarId) -> Val with Panic {
+    Val::Slot(o.cells[v.index()].expect("a cell is a slot of the piece's function"))
 }
 
-// Label `l` where piece `at` goes to it.
-fn there(w: &Work, p: &Plan, at: At, l: Label) -> Label with Panic {
-    if p.label_in[usize::from(l.0)] == Some(at.u) { l } else { Label(stub(w, at, l)) }
-}
-
-// Keeps what `i` wrote where a later read finds it.
-fn keep(p: &Plan, at: At, i: Inst) with Panic, Code {
-    let (a, b) = written(i);
-    for d in [a, b] {
-        let Some(r) = d else { continue };
-        if let Some(Written { rep, at: Some(n), .. }) = p.regs[usize::from(r.0)] {
-            put(Inst::Store(rep, Val::Reg(r), past(at.base, n), align_of(rep)))
+// Copies the variables `vs` from their cells to the frame, or back.
+fn copied(o: Of, vs: Run, back: Bool) with Panic, Code {
+    for &v in o.p.list(vs) {
+        let x = o.p.var(v);
+        let (here, there) = (cell(o, v), past(o.base, o.p.at(v)));
+        let (to, from) = if back { (here, there) } else { (there, here) };
+        match x.rep {
+            Some(r) => put(Inst::Store(r, load(r, from, x.align), to, x.align)),
+            None => put(Inst::Copy(to, from, Val::Bits(x.size))),
         }
     }
 }
 
-// Writes instruction `i` of piece `at`.
-fn one(w: &Work, p: &Plan, at: &mut At, i: Inst) with Alloc, Panic, Code {
+fn reloaded(o: Of, vs: Run) with Panic, Code {
+    copied(o, vs, true)
+}
+
+// Operand `v` where the code reads it now.
+fn value(o: Of, at: At, v: Val) -> Val with Panic, Code {
+    match o.p.place(o.u, at.block, o.steps, v) {
+        Here => match v {
+            Val::Param(i) if o.steps => given(i),
+            _ => v,
+        },
+        Cell(n, None) => cell(o, n),
+        Cell(n, Some(r)) => load(r, cell(o, n), align_of(r)),
+        Place::Frame(n, None) => past(o.base, n),
+        Place::Frame(n, Some(r)) => load(r, past(o.base, n), align_of(r)),
+        Again(Within(_, p, k, n)) => native::mir::within(value(o, at, p), k, n),
+        Again(Offset(_, p, k, n)) => offset(value(o, at, p), k, n),
+        Again(_) => Panic.panic("an address at a fixed offset"),
+    }
+}
+
+fn values(o: Of, at: At, args: Run) -> Buf<Val> with Alloc, Panic, Code {
+    let out: Buf<Val> = Buf::new();
+    for &v in args.of(&o.w.args) { out.push(value(o, at, v)) };
+    out
+}
+
+// Label `l` where the piece goes to it.
+fn there(o: Of, l: Label) -> Label with Panic {
+    if o.p.label_in(l) == Some(o.u) { l } else { Label(stub(o, l)) }
+}
+
+// Keeps what `i` wrote where a later read finds it.
+fn keep(o: Of, i: Inst) with Panic, Code {
+    let (a, b) = written(&i);
+    for d in [a, b] {
+        let r = d ?? continue;
+        let v = o.p.kept(r) ?? continue;
+        let x = o.p.var(v);
+        let rep = x.rep.expect("a register's variable");
+        if let Some(n) = x.at { put(Inst::Store(rep, Val::Reg(r), past(o.base, n), x.align)) };
+        if o.p.cells(o.u).contains(v) { put(Inst::Store(rep, Val::Reg(r), cell(o, v), x.align)) }
+    };
+    if let Some(v) = o.p.stored(o.u, i) {
+        let x = o.p.var(v);
+        put(Inst::Copy(past(o.base, o.p.at(v)), cell(o, v), Val::Bits(x.size)))
+    }
+}
+
+// Ends the step with word `u`, and value `v` where the function ends.
+fn answers(o: Of, u: Val, v: Val) with Panic, Code {
+    let has = o.piece.of.is_none() && o.p.direct && o.w.funs[o.piece.fun].ret is Some(_);
+    put(Return(u, if has { Some(v) } else { None }))
+}
+
+// Writes instruction `i`.
+fn one(o: Of, at: &mut At, i: Inst) with Alloc, Panic, Code {
+    let w = o.w;
     match i {
         Inst::Label(_) => {
             at.block += 1;
             put(i)
         },
+        Fresh(_) | Lent(_, _) | Over(_, _, _) => (),
         Shield(on) => { if on { at.shields += 1 } else { at.shields -= 1 } },
         Inst::Close => (),
         Inst::Call(v, u, g, args) => {
             let to = usize::from(g.0);
-            if asks(w, to) { return called(w, p, at, i, v, u, to, args) };
+            if w.asks(to) { return called(o, at, i, v, u, to, args) };
             let chunk = at.chunk.map(|c| (c, taken(c, 0, 1)));
             at.chunk = None;
-            Code.call(g, &values(w, p, *at, args), u, v);
+            Code.call(g, &values(o, *at, args), u, v);
             if let Some((c, frame)) = chunk { given_back(c, frame) };
-            keep(p, *at, i)
+            keep(o, i)
         },
-        Chunk(f, e) => at.chunk = Some((value(w, p, *at, f), value(w, p, *at, e))),
+        Chunk(f, e) => at.chunk = Some((value(o, *at, f), value(o, *at, e))),
         Inst::Runtime(v, f, args) => {
-            runtime(f, &values(w, p, *at, args), v);
-            keep(p, *at, i)
+            runtime(f, &values(o, *at, args), v);
+            keep(o, i)
         },
         Inst::Foreign(v, f, args) => {
-            imported(f, &values(w, p, *at, args), v);
-            keep(p, *at, i)
+            imported(f, &values(o, *at, args), v);
+            keep(o, i)
         },
-        Step(u, k, how, d, to) => repeated(w, p, at, i, u, k, how, d, to),
+        Step(u, k, how, d, to) => repeated(o, at, i, u, k, how, d, to),
         Suspend(a, _, on) | Past(a, _, on) => {
             // No continuation asks past this `with`.
-            if !parts(w, i) { return put(Inst::Unreachable) };
-            let a = value(w, p, *at, a);
-            pause(*at, a);
-            put(Return(offset(a, Val::Bits(1), 1), None));
-            put(Inst::Label(Label(at.first + at.resume)));
+            if !w.parts(i) { return put(Inst::Unreachable) };
+            let part = o.p.parts(o.u)[usize::from(at.resume)];
+            let a = value(o, *at, a);
+            copied(o, part.saves, false);
+            pause(o, *at, a);
+            answers(o, offset(a, Val::Bits(1), 1), Val::Undef);
+            put(Inst::Label(Label(o.first + at.resume)));
+            reloaded(o, part.loads);
             at.resume += 1;
             at.block += 1;
             put(Jump(on))
         },
+        Inst::Moved(d) => {
+            let may = Val::Bits(if o.steps { 1 } else { 0 });
+            put(Inst::Test(d, Test::Eq, Rep::I8, may, Val::Bits(1)));
+            keep(o, i)
+        },
         Cancelled(d) => {
             // Nothing cancels code that is not stepped.
-            let how = if at.steps { load(Rep::I8, at.how, 1) } else { Val::Bits(RESUME) };
+            let how = if o.steps { load(Rep::I8, o.how, 1) } else { Val::Bits(RESUME) };
             put(Inst::Test(d, Test::Eq, Rep::I8, how, Val::Bits(CANCEL)));
-            keep(p, *at, i)
+            keep(o, i)
         },
-        Inst::Open(s, _) => header(w, value(w, p, *at, Val::Slot(s)), piece_at(w, at.piece.fun, s)),
+        Inst::Open(s, _) => header(w, value(o, *at, Val::Slot(s)), w.piece_at(o.piece.fun, s)),
         Inst::Left(s) => {
-            let u = piece_at(w, at.piece.fun, s);
+            let u = w.piece_at(o.piece.fun, s);
             let cases: Buf<Case> = Buf::new();
-            for l in &w.exits[u], value in 1u64.. {
-                cases.push(Case { value, to: there(w, p, *at, *l) })
-            };
-            let k = value(w, p, *at, Val::Slot(s));
+            for l in &w.exits[u], value in 1u64.. { cases.push(Case { value, to: there(o, *l) }) };
+            let k = value(o, *at, Val::Slot(s));
             let none = label();
             switch(Rep::I64, load(Rep::I64, past(k, EXIT), 8), &cases[..], none);
             put(Inst::Label(none));
@@ -951,63 +382,50 @@ fn one(w: &Work, p: &Plan, at: &mut At, i: Inst) with Alloc, Panic, Code {
         },
         Seat(q, g, args) => {
             let f = usize::from(g.0);
-            let q = value(w, p, *at, q);
-            if is_task(w, f) {
+            let q = value(o, *at, q);
+            if w.is_task(f) {
                 header(w, q, w.of[f].at + 1)
             } else {
                 put(Inst::Store(Rep::I32, Val::Bits(0), past(q, STATE), 4))
             };
-            seated(w, f, q, &values(w, p, *at, args))
+            seated(w, f, q, &values(o, *at, args))
         },
         StepFun(u, g, q, how) => {
-            Code.call(g, &[value(w, p, *at, q), value(w, p, *at, how)], u, None);
-            keep(p, *at, i)
+            Code.call(g, &[value(o, *at, q), value(o, *at, how)], u, None);
+            keep(o, i)
         },
         Inst::Frame(n, a, g) => {
-            let q = w.plans[usize::from(g.0)].as_ref().expect(
-                "a function given a frame is planned",
-            );
-            let size = q.size.expect("a frame is laid out");
-            put(Inst::Bin(n, Bin::Add, Rep::I64, Val::Bits(size), Val::Bits(0)));
+            let q = planned(o.plans, usize::from(g.0));
+            put(Inst::Bin(n, Bin::Add, Rep::I64, Val::Bits(size(q)), Val::Bits(0)));
             put(Inst::Bin(a, Bin::Add, Rep::I64, Val::Bits(q.align), Val::Bits(0)));
-            keep(p, *at, i)
+            keep(o, i)
         },
-        Return(u, v) if at.steps => {
-            let u = value(w, p, *at, u);
-            if let (Some(r), Some(v), None) = (w.funs[at.piece.fun].ret, v, at.piece.of) {
-                if v != Val::Undef {
-                    let v = value(w, p, *at, v);
-                    put(Inst::Store(r, v, past(at.base, result_at(r)), align_of(r)))
-                }
-            };
-            put(Return(u, None))
+        Return(u, v) if o.steps => {
+            let u = value(o, *at, u);
+            answers(o, u, if let Some(v) = v { value(o, *at, v) } else { Val::Undef })
         },
-        Jump(l) => put(Jump(there(w, p, *at, l))),
-        Branch(c, a, b) => {
-            put(Branch(value(w, p, *at, c), there(w, p, *at, a), there(w, p, *at, b)))
-        },
-        Unwinds(u, a, b) => {
-            put(Unwinds(value(w, p, *at, u), there(w, p, *at, a), there(w, p, *at, b)))
-        },
+        Jump(l) => put(Jump(there(o, l))),
+        Branch(c, a, b) => put(Branch(value(o, *at, c), there(o, a), there(o, b))),
+        Unwinds(u, a, b) => put(Unwinds(value(o, *at, u), there(o, a), there(o, b))),
         Switch(r, v, cases, l) => {
-            let v = value(w, p, *at, v);
+            let v = value(o, *at, v);
             let to: Buf<Case> = Buf::new();
-            for &c in cases.of(&w.cases) { to.push(Case { to: there(w, p, *at, c.to), ..c }) };
-            switch(r, v, &to[..], there(w, p, *at, l))
+            for &c in cases.of(&w.cases) { to.push(Case { to: there(o, c.to), ..c }) };
+            switch(r, v, &to[..], there(o, l))
         },
         _ => {
-            put(mapped(i, |v| value(w, p, *at, v)));
-            keep(p, *at, i)
+            put(mapped(i, |v| value(o, *at, v)));
+            keep(o, i)
         },
     }
 }
 
-// The piece of `f` whose continuation's header is slot `s`.
-fn piece_at(w: &Work, f: usize, s: Slot) -> usize with Panic {
-    for u in w.of[f].at..w.of[f].at + w.of[f].len {
-        if let Some((t, _)) = w.pieces[u].of { if t == s { return u } }
-    }
-    Panic.panic("a continuation of the function")
+fn planned(plans: &[Option<Plan>], f: usize) -> &Plan with Panic {
+    plans[f].as_ref().expect("a function given a frame is planned")
+}
+
+fn size(p: &Plan) -> u64 with Panic {
+    p.size.expect("a frame is laid out")
 }
 
 // Makes the header at `k` that of a continuation of piece `u` not started.
@@ -1030,84 +448,115 @@ fn seated(w: &Work, f: usize, q: Val, args: &Buf<Val>) with Panic, Code {
     }
 }
 
-// Notes where piece `at` goes on from, and what a `shield` around says of the ask `a`.
-fn pause(at: At, a: Val) with Panic, Code {
+// Notes where the piece goes on from, and what a `shield` around says of the ask `a`.
+fn pause(o: Of, at: At, a: Val) with Panic, Code {
     if at.shields != 0 { put(Inst::Store(Rep::I8, Val::Bits(1), past(a, SHIELDED), 1)) };
+    if o.piece.of.is_none() && o.p.stateless { return };
     let n = u64::from(at.resume) + 1;
     put(Inst::Store(Rep::I32, Val::Bits(n), past(Val::Param(0), STATE), 4))
 }
 
-// Goes to `on` where `u` is no ask's word, else hands it on, the piece to go on from here.
-fn hand_on(at: At, u: Val, on: Label) with Panic, Code {
-    let asks = label();
-    put(Branch(is_ask(u), asks, on));
-    put(Inst::Label(asks));
-    pause(at, ask_of(u));
-    put(Return(u, None))
+// Starts what a call or a step does at once and again where the piece goes on: what is stored and
+// loaded for it depends on which it was.
+fn repeats(o: Of, at: At, part: Part) with Panic, Code {
+    let again = label();
+    let known = part.saves.len + part.loads.len != 0;
+    if known { put(Inst::Store(Rep::I8, Val::Bits(1), o.fresh, 1)) };
+    put(Jump(again));
+    put(Inst::Label(Label(o.first + at.resume)));
+    if known { put(Inst::Store(Rep::I8, Val::Bits(0), o.fresh, 1)) };
+    reloaded(o, part.again);
+    put(Jump(again));
+    put(Inst::Label(again))
+}
+
+// Copies `vs` to the frame where the code runs on since the piece was last stepped, or back where it
+// was stepped here.
+fn kept_up(o: Of, vs: Run, back: Bool) with Panic, Code {
+    if vs.len == 0 { return };
+    let (copies, on) = (label(), label());
+    let fresh = test(Test::Ne, Rep::I8, load(Rep::I8, o.fresh, 1), Val::Bits(0));
+    put(if back { Branch(fresh, on, copies) } else { Branch(fresh, copies, on) });
+    put(Inst::Label(copies));
+    copied(o, vs, back);
+    put(Jump(on));
+    put(Inst::Label(on))
+}
+
+// Suspends with the ask `a`, whose word is `u`.
+fn hand_on(o: Of, at: At, part: Part, u: Val, a: Val) with Panic, Code {
+    kept_up(o, part.saves, false);
+    pause(o, at, a);
+    answers(o, u, Val::Undef)
 }
 
 // A call of function `to` that may suspend: its frame is made and stepped until it ends.
-fn called(
-    w: &Work,
-    p: &Plan,
-    at: &mut At,
-    i: Inst,
-    v: Option<Reg>,
-    u: Reg,
-    to: usize,
-    args: Run,
-) with Alloc, Panic, Code {
-    let args = values(w, p, *at, args);
-    let q = w.plans[to].as_ref().expect("a function that suspends is planned");
-    let size = q.size.expect("a frame is laid out");
-    let heap = recurses(w, at.piece.fun, to, at.chunk is Some(_));
-    let held = past(at.base, at.piece.held);
+fn called(o: Of, at: &mut At, i: Inst, v: Option<Reg>, u: Reg, to: usize, args: Run) with
+    Alloc,
+    Panic,
+    Code,
+{
+    let part = o.p.parts(o.u)[usize::from(at.resume)];
+    let q = planned(o.plans, to);
+    if !q.direct { Panic.panic("only what has no frame of its own is seated") };
+    // They are handed to the first step, and say nothing at a later one: a register among them goes
+    // by a slot of the piece's function.
+    let args = values(o, *at, args);
+    let by: Buf<Option<(Rep, Val)>> = Buf::new();
+    for &v in &args, &r in o.w.funs[to].params.of(&o.w.reps) {
+        let c = if v is Val::Reg(_) {
+            let c = Val::Slot(slot(bytes(r), align_of(r)));
+            put(Inst::Store(r, v, c, align_of(r)));
+            Some((r, c))
+        } else {
+            None
+        };
+        by.push(c)
+    };
     let chunk = at.chunk;
     at.chunk = None;
+    let held = part.held.map(|h| o.p.at(h));
+    let away = part.area.is_none();
     let own = if let Some(c) = chunk {
-        put(Inst::Store(Rep::Ptr, c.0, past(held, 8), 8));
-        put(Inst::Store(Rep::Ptr, c.1, past(held, 16), 8));
-        Some(if heap { taken(c, size, q.align) } else { taken(c, 0, 1) })
-    } else if heap {
+        let h = held.expect("a chunk is kept");
+        put(Inst::Store(Rep::Ptr, c.0, past(o.base, h + 8), 8));
+        put(Inst::Store(Rep::Ptr, c.1, past(o.base, h + 16), 8));
+        Some(if away { taken(c, size(q), q.align) } else { taken(c, 0, 1) })
+    } else if away {
         let r = reg();
-        runtime(Rt::FrameAlloc, &[Val::Bits(size), Val::Bits(q.align)], Some(r));
+        runtime(Rt::FrameAlloc, &[Val::Bits(size(q)), Val::Bits(q.align)], Some(r));
         Some(Val::Reg(r))
     } else {
         None
     };
-    if let Some(r) = own { put(Inst::Store(Rep::Ptr, r, held, 8)) };
-    let frame = match own {
-        Some(r) if heap => r,
-        _ => past(at.base, at.piece.area),
+    if let (Some(r), Some(h)) = (own, held) { put(Inst::Store(Rep::Ptr, r, past(o.base, h), 8)) };
+    put(Inst::Store(Rep::I8, Val::Bits(START), o.how, 1));
+    repeats(o, *at, part);
+    let frame = match part.area {
+        Some(a) => past(o.base, o.p.at(a)),
+        None => load(Rep::Ptr, past(o.base, held.expect("a frame from elsewhere is kept")), 8),
     };
-    seated(w, to, frame, &args);
-    put(Inst::Store(Rep::I8, Val::Bits(START), at.how, 1));
-    let again = Label(at.first + at.resume);
-    put(Jump(again));
-    put(Inst::Label(again));
-    let frame = if heap {
-        load(Rep::Ptr, past(at.base, at.piece.held), 8)
-    } else {
-        past(at.base, at.piece.area)
-    };
-    let on = label();
+    let (asks, on) = (label(), label());
     let f = FunId(u32::try_from(to).expect("a table's rows fit 32 bits"));
-    Code.call(f, &[frame, load(Rep::I8, at.how, 1)], u, None);
-    hand_on(*at, Val::Reg(u), on);
+    let all: Buf<Val> = Buf::from_slice(&[frame, load(Rep::I8, o.how, 1)]);
+    for &v in &args, c in &by {
+        all.push(if let Some((r, c)) = *c { load(r, c, align_of(r)) } else { v })
+    };
+    Code.call(f, &all, u, v);
+    put(Branch(is_ask(Val::Reg(u)), asks, on));
+    put(Inst::Label(asks));
+    hand_on(o, *at, part, Val::Reg(u), ask_of(Val::Reg(u)));
     put(Inst::Label(on));
     at.resume += 1;
     at.block += 1;
-    if let (Some(v), Some(r)) = (v, w.funs[to].ret) {
-        put(Inst::Load(v, r, past(frame, result_at(r)), align_of(r)))
+    if let (Some(_), Some(h)) = (chunk, held) {
+        let c = (load(Rep::Ptr, past(o.base, h + 8), 8), load(Rep::Ptr, past(o.base, h + 16), 8));
+        given_back(c, load(Rep::Ptr, past(o.base, h), 8))
+    } else if away {
+        runtime(Rt::FrameFree, &[frame, Val::Bits(size(q))], None)
     };
-    if chunk is Some(_) {
-        let held = past(at.base, at.piece.held);
-        let c = (load(Rep::Ptr, past(held, 8), 8), load(Rep::Ptr, past(held, 16), 8));
-        given_back(c, load(Rep::Ptr, held, 8))
-    } else if heap {
-        runtime(Rt::FrameFree, &[frame, Val::Bits(size)], None)
-    };
-    keep(p, *at, i)
+    kept_up(o, part.loads, true);
+    keep(o, i)
 }
 
 // A chunk of the backing `c` for a frame of `size` bytes, or a request as large as one takes.
@@ -1130,49 +579,41 @@ fn given_back(c: (Val, Val), frame: Val) with Code {
 }
 
 // A step of a continuation, repeated while it asks past `d`, whose `with`'s frame is `to`.
-fn repeated(
-    w: &Work,
-    p: &Plan,
-    at: &mut At,
-    i: Inst,
-    u: Reg,
-    k: Val,
-    how: Val,
-    d: Delim,
-    to: Val,
-) with Panic, Code {
-    let n = *w.delims.get(&d.0).expect("a delimiter is numbered");
-    let how = value(w, p, *at, how);
-    if !parts(w, i) {
-        step(w, n, u, value(w, p, *at, k), how);
-        return keep(p, *at, i)
+fn repeated(o: Of, at: &mut At, i: Inst, u: Reg, k: Val, how: Val, d: Delim, to: Val) with
+    Panic,
+    Code,
+{
+    let how = value(o, *at, how);
+    if !o.w.parts(i) {
+        step(o.w, d, u, value(o, *at, k), how);
+        return keep(o, i)
     };
-    put(Inst::Store(Rep::I8, how, at.how, 1));
-    let again = Label(at.first + at.resume);
-    put(Jump(again));
-    put(Inst::Label(again));
+    let part = o.p.parts(o.u)[usize::from(at.resume)];
+    put(Inst::Store(Rep::I8, how, o.how, 1));
+    repeats(o, *at, part);
     let now = *at;
     now.block += 1;
-    step(w, n, u, value(w, p, now, k), load(Rep::I8, at.how, 1));
+    step(o.w, d, u, value(o, now, k), load(Rep::I8, o.how, 1));
     let (asks, past_it, on) = (label(), label(), label());
     put(Branch(is_ask(Val::Reg(u)), asks, on));
     put(Inst::Label(asks));
     let a = ask_of(Val::Reg(u));
-    let mine = test(Test::Eq, Rep::Ptr, load(Rep::Ptr, a, 8), value(w, p, now, to));
+    let mine = test(Test::Eq, Rep::Ptr, load(Rep::Ptr, a, 8), value(o, now, to));
     put(Branch(mine, on, past_it));
     put(Inst::Label(past_it));
-    pause(*at, a);
-    put(Return(Val::Reg(u), None));
+    hand_on(o, *at, part, Val::Reg(u), a);
     put(Inst::Label(on));
     at.resume += 1;
     at.block += 1;
-    keep(p, *at, i)
+    kept_up(o, part.loads, true);
+    keep(o, i)
 }
 
-// Steps continuation `k` of delimiter number `n`: by name where it has one piece alone.
-fn step(w: &Work, n: usize, u: Reg, k: Val, how: Val) with Panic, Code {
-    if w.ending[n].len() == 1 {
-        Code.call(w.pieces[w.ending[n][0]].into, &[k, how], u, None)
+// Steps continuation `k`, which ends at `d`: by name where it has one piece alone.
+fn step(w: &Work, d: Delim, u: Reg, k: Val, how: Val) with Panic, Code {
+    let all = w.ending(d);
+    if all.len() == 1 {
+        Code.call(w.pieces[all[0]].into, &[k, how], u, None)
     } else {
         put(CallAt(u, load(Rep::Ptr, past(k, STEP), 8), k, how))
     }

@@ -1,0 +1,265 @@
+// The entries for a debugger of a program's types and locals (`Mir::told`), in DWARF 4: those of the
+// types first, each at an offset the others name it by, then each function's own locals.
+//
+// An enum is a struct of its variants, of which its tag says one. A local that others end before is
+// in a block of its own, so of two of one name the later is found.
+use std::buf::{Buf};
+use std::cmp::{min};
+use std::iter::{Range};
+use std::wire::{put_u32_le, put_u64_le};
+use native::mir::{Form, Mir, Rep, Shape, Text, bytes};
+use machine::lines::{sleb, uleb};
+use machine::object::{Kind, Living, Object, Reloc, Section};
+
+// The kinds of entry, numbered after those of `machine::lines`.
+const BASE: u8 = 3;
+const POINTER: u8 = 4;
+const RECORD: u8 = 5;
+const MEMBER: u8 = 6;
+const ARRAY: u8 = 7;
+const COUNT: u8 = 8;
+const COUNTED: u8 = 9;
+const CHOICE: u8 = 10;
+const TAG: u8 = 11;
+const VARIANT: u8 = 12;
+const OTHERWISE: u8 = 13;
+const BLOCK: u8 = 14;
+const LOCAL: u8 = 15;
+const PARAM: u8 = 16;
+const OPAQUE: u8 = 17;
+
+// How a base type's bits are read.
+const TRUTH: u8 = 2;
+const REAL: u8 = 4;
+const SIGNED: u8 = 5;
+const UNSIGNED: u8 = 7;
+const LETTER: u8 = 16;
+
+const DEREF: u8 = 0x06;
+const PLUS: u8 = 0x23;
+// Of the register numbered 0: an address some bytes past it.
+const PAST: u8 = 0x70;
+
+// Says each kind's tag, whether entries are in it, and its attributes by their forms.
+pub fn kinds(b: &mut Buf<u8>) with Alloc {
+    let kinds: [&[u8]; 15] = [
+        // Name, size, encoding.
+        &[BASE, 0x24, 0, 0x03, 0x08, 0x0B, 0x0F, 0x3E, 0x0B],
+        // Name, size, what it leads to.
+        &[POINTER, 0x0F, 0, 0x03, 0x08, 0x0B, 0x0B, 0x49, 0x13],
+        &[RECORD, 0x13, 1, 0x03, 0x08, 0x0B, 0x0F],
+        // Name, type, offset.
+        &[MEMBER, 0x0D, 0, 0x03, 0x08, 0x49, 0x13, 0x38, 0x0F],
+        &[ARRAY, 0x01, 1, 0x49, 0x13],
+        &[COUNT, 0x21, 0, 0x37, 0x0F],
+        &[COUNTED, 0x21, 0, 0x37, 0x18],
+        // The member that says which.
+        &[CHOICE, 0x33, 1, 0x15, 0x13],
+        // Type, offset, that no one wrote it.
+        &[TAG, 0x0D, 0, 0x49, 0x13, 0x38, 0x0F, 0x34, 0x19],
+        &[VARIANT, 0x19, 1, 0x16, 0x0F],
+        &[OTHERWISE, 0x19, 1],
+        // From where, how far.
+        &[BLOCK, 0x0B, 1, 0x11, 0x01, 0x12, 0x07],
+        // Name, type, place.
+        &[LOCAL, 0x34, 0, 0x03, 0x08, 0x49, 0x13, 0x02, 0x18],
+        &[PARAM, 0x05, 0, 0x03, 0x08, 0x49, 0x13, 0x02, 0x18],
+        &[OPAQUE, 0x13, 0, 0x03, 0x08, 0x0B, 0x0F],
+    ];
+    for k in &kinds {
+        b.extend_from_slice(*k);
+        b.extend_from_slice(&[0, 0])
+    }
+}
+
+fn name(b: &mut Buf<u8>, m: &Mir, t: Text) with Alloc, Panic {
+    b.extend_from_slice(m.texts.at(t));
+    b.push(0)
+}
+
+// Where the shapes' entries are, and the places where one is named before that is known.
+struct Places {
+    at: Buf<u32>,
+    asked: Buf<(usize, u32)>,
+}
+
+impl Places {
+    // Names shape `n`.
+    fn ask(&mut self, b: &mut Buf<u8>, n: u32) with Alloc {
+        self.asked.push((b.len(), n));
+        put_u32_le(b, 0)
+    }
+}
+
+// Appends the entries of the shapes of `m`; where each is.
+pub fn shapes(b: &mut Buf<u8>, m: &Mir) -> Buf<u32> with Alloc, Panic {
+    let to = Places { at: Buf::new(), asked: Buf::new() };
+    let tags: Buf<(Rep, u32)> = Buf::new();
+    for r in [I8, I16, Rep::Ptr] {
+        tags.push((r, here(b)));
+        base(b, b"tag", bytes(r), UNSIGNED)
+    };
+    for s in &m.told.shapes {
+        to.at.push(here(b));
+        shape(b, m, *s, &tags, &mut to)
+    };
+    let Places { at, asked } = to;
+    for &(k, n) in &asked { store_le(&mut b[..], k, at[usize::from(n)]) };
+    at
+}
+
+fn here(b: &Buf<u8>) -> u32 with Panic {
+    u32::try_from(b.len()).expect("a unit below 4 GB")
+}
+
+fn base(b: &mut Buf<u8>, name: &[u8], size: u64, how: u8) with Alloc {
+    b.push(BASE);
+    b.extend_from_slice(name);
+    b.push(0);
+    uleb(b, size);
+    b.push(how)
+}
+
+fn shape(b: &mut Buf<u8>, m: &Mir, s: Shape, tags: &[(Rep, u32)], to: &mut Places) with
+    Alloc,
+    Panic,
+{
+    let Shape { name: called, size, form } = s;
+    let head = |b: &mut Buf<u8>, kind: u8| {
+        b.push(kind);
+        name(b, m, called);
+        uleb(b, size)
+    };
+    let simple = match form {
+        Truth => Some(TRUTH),
+        Letter => Some(LETTER),
+        Form::Real => Some(REAL),
+        Form::Whole(signed) => Some(if signed { SIGNED } else { UNSIGNED }),
+        _ => None,
+    };
+    if let Some(how) = simple {
+        head(b, BASE);
+        return b.push(how)
+    };
+    match form {
+        To(n) => {
+            b.push(POINTER);
+            name(b, m, called);
+            b.push(8);
+            to.ask(b, n)
+        },
+        Record(run) => {
+            head(b, RECORD);
+            for f in run.of(&m.told.members) { member(b, m, f.name, f.shape, f.at, to) };
+            b.push(0)
+        },
+        Many(count, n) => {
+            b.push(ARRAY);
+            to.ask(b, n);
+            b.push(COUNT);
+            uleb(b, count);
+            b.push(0)
+        },
+        Tail(n) => {
+            b.push(ARRAY);
+            to.ask(b, n);
+            b.push(COUNTED);
+            // Its address, less 8, and what is there.
+            b.extend_from_slice(&[4, 0x97, 0x38, 0x1C, DEREF]);
+            b.push(0)
+        },
+        Choice(_, run) | Maybe(run) => {
+            head(b, RECORD);
+            let r = if let Choice(r, _) = form { r } else { Rep::Ptr };
+            let tag = here(b);
+            b.push(TAG);
+            put_u32_le(b, tags.iter().find(|t| t.0 == r).map(|t| t.1) ?? 0);
+            uleb(b, 0);
+            b.push(CHOICE);
+            put_u32_le(b, tag);
+            for v in run.of(&m.told.variants) {
+                match v.number {
+                    Some(n) => {
+                        b.push(VARIANT);
+                        uleb(b, n)
+                    },
+                    None => b.push(OTHERWISE),
+                };
+                member(b, m, v.name, v.shape, 0, to);
+                b.push(0)
+            };
+            b.push(0);
+            b.push(0)
+        },
+        _ => head(b, OPAQUE),
+    }
+}
+
+fn member(b: &mut Buf<u8>, m: &Mir, called: Text, shape: u32, at: u64, to: &mut Places) with
+    Alloc,
+    Panic,
+{
+    b.push(MEMBER);
+    name(b, m, called);
+    to.ask(b, shape);
+    uleb(b, at)
+}
+
+// Appends the entries of the locals `rows` of `o`, all of one function's: its parameters, then the
+// others, each with those that start and end within its life in its block.
+pub fn locals(o: &mut Object, m: &Mir, shapes: &[u32], rows: Range<usize>) with Alloc, Panic {
+    let all: Buf<Living> = Buf::new();
+    for k in rows {
+        let l = o.living[k];
+        if m.told.locals[l.local].param {
+            o.info.push(PARAM);
+            place(&mut o.info, m, shapes, l)
+        } else {
+            all.push(l)
+        }
+    };
+    all.sort_by(|a, b| a.from < b.from || a.from == b.from && b.to < a.to);
+    let ends: Buf<usize> = Buf::new();
+    for &l in &all {
+        while let Some(&end) = ends.last() {
+            if l.from < end { break };
+            ends.pop();
+            o.info.push(0)
+        };
+        let to = min(l.to, ends.last().copied() ?? l.to);
+        ends.push(to);
+        o.info.push(BLOCK);
+        let start = if let Some((_, at)) = o.syms.at(l.fun).place { at } else { 0 };
+        o.relocs.push(Reloc {
+            section: Info,
+            at: o.info.len(),
+            kind: Kind::Address,
+            to: l.fun,
+            addend: (l.from - start).wrap::<i64>(),
+        });
+        put_u64_le(&mut o.info, 0);
+        put_u64_le(&mut o.info, u64::from(to - l.from));
+        o.info.push(LOCAL);
+        place(&mut o.info, m, shapes, l)
+    };
+    for _ in 0..ends.len() { o.info.push(0) }
+}
+
+// The name, the type and the place of `l`.
+fn place(b: &mut Buf<u8>, m: &Mir, shapes: &[u32], l: Living) with Alloc, Panic {
+    let local = m.told.locals[l.local];
+    name(b, m, m.told.names[local.name]);
+    put_u32_le(b, shapes[usize::from(local.ty)]);
+    let at: Buf<u8> = Buf::new();
+    at.push(PAST + l.reg);
+    sleb(&mut at, i64::from(l.disp));
+    if let Some(off) = l.through {
+        at.push(DEREF);
+        if off != 0 {
+            at.push(PLUS);
+            uleb(&mut at, off)
+        }
+    };
+    uleb(b, u64::from(at.len()));
+    b.extend_from_slice(&at)
+}

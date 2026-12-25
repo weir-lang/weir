@@ -1,0 +1,132 @@
+// `native::step` against `native::model`: a program that suspends where another answers itself does,
+// once split, what that one does. So what outlives a suspension is in the frame, and nothing in use
+// shares its room there.
+//
+//   weir test --native selfhost/native/step_test.weir
+use std::buf::{Buf};
+use std::rand::{Xoshiro, XoshiroRandom};
+use std::result::{catch};
+use std::test::{assert, assert_eq, assert_eq_ref};
+use native::check::{Fault, check};
+use native::drawn::{Kinds, Pauses, program};
+use native::mir::{ANSWER, Build, Delim, FunId, HEADER, Inst, Mir, RESUME, Rep, Rt, Val, begin};
+use native::model::{World, run};
+use native::step::{split};
+use refuse::{Refuse};
+
+handler Sound for Fault with Panic {
+    fn wrong(_f, _name, _at, what) {
+        Panic.panic(what)
+    }
+}
+
+handler All for Refuse with Panic {
+    fn outside(_what, _unit) {}
+    fn stop() {
+        Panic.panic("it can be split")
+    }
+}
+
+fn done(m: &Mir, f: FunId, strict: Bool) -> Result<World, Str> with Alloc, Panic {
+    catch(|| {
+        let w = World::new(m, strict);
+        // One that is split takes more steps.
+        if !strict { w.left *= 10 };
+        let floor = w.free;
+        run(m, &mut w, f, &[], floor);
+        w
+    })
+}
+
+// How many of `count` programs drawn from `seed` say something, each of which is held to it.
+fn all(seed: u64, count: u64, kinds: Kinds) -> usize with Alloc {alloc: tail}, Panic {
+    with Sound;
+    with All;
+    let said = 0;
+    for k in 0..count {
+        let drawn = |pauses: Pauses| {
+            with XoshiroRandom(Xoshiro::seed(seed + k));
+            program(Kinds { pauses, ..kinds })
+        };
+        let (plain, f) = drawn(Pauses::Plain);
+        let Ok(w) = done(&plain, f, true) else { continue };
+        said += 1;
+        let (m, g) = drawn(Pauses::Split);
+        assert_eq(g.0, f.0);
+        split(&mut m, g);
+        check(&m);
+        let v = match done(&m, g, false) {
+            Ok(v) => v,
+            Err(why) => Panic.panic(why),
+        };
+        assert_eq_ref(&v.heard, &w.heard);
+        assert(w.agrees(&v), "the globals differ")
+    }
+    said
+}
+
+// The first function answers nothing: whose return it is does not matter to what one reads.
+#[test]
+fn a_function_returns_what_it_had_before_it_suspended() with Alloc {alloc: tail}, Panic {
+    with Sound;
+    with All;
+    let m = Mir::new();
+    let (main, same) = (FunId(0), FunId(1));
+    let d = Delim(0);
+    m.start(b"main", &[], None);
+    {
+        with Build(&mut m);
+        let (k, frame) = (slot(HEADER, 8), slot(8, 8));
+        put(Inst::Store(Rep::Ptr, Val::Null, Val::Slot(frame), 8));
+        open(k, d);
+        let v = reg();
+        call(same, &[Val::Slot(frame), Val::Bits(7)], reg(), Some(v));
+        runtime(Rt::OutInt, &[Val::Reg(v)], None);
+        put(Inst::Return(Val::Null, None));
+        close();
+        let (again, done) = (label(), label());
+        begin(again);
+        let r = reg();
+        put(Inst::Step(r, Val::Slot(k), Val::Bits(RESUME), d, Val::Slot(frame)));
+        put(Inst::Unwinds(Val::Reg(r), again, done));
+        put(Inst::Label(done));
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    m.start(b"same", &[Rep::Ptr, I64], Some(I64));
+    {
+        with Build(&mut m);
+        let a = Val::Slot(slot(ANSWER, 8));
+        put(Inst::Store(Rep::Ptr, Param(0), a, 8));
+        // It goes on from the first to read its parameter, and from the second to return it alone.
+        for _ in 0..2 {
+            runtime(Rt::OutInt, &[Param(1)], None);
+            let on = label();
+            put(Inst::Suspend(a, d, on));
+            put(Inst::Label(on))
+        };
+        put(Inst::Return(Val::Null, Some(Param(1))))
+    };
+    m.finish();
+    split(&mut m, main);
+    check(&m);
+    match done(&m, main, false) {
+        Ok(w) => assert_eq_ref(&w.heard, &Buf::from_slice(&[7, 7, 7])),
+        Err(why) => Panic.panic(why),
+    }
+}
+
+#[test]
+fn a_program_split_does_what_it_would_have() with Alloc {alloc: tail}, Panic {
+    assert(700 < all(1000, 1000, Kinds {}), "most programs say something")
+}
+
+#[test]
+fn a_long_one_too() with Alloc {alloc: tail}, Panic {
+    assert(100 < all(2000, 200, Kinds { steps: 80 }), "most programs say something")
+}
+
+#[test]
+fn and_one_of_vectors() with Alloc {alloc: tail}, Panic {
+    assert(300 < all(3000, 500, Kinds { lanes: true }), "most programs say something")
+}

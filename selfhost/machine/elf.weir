@@ -1,0 +1,288 @@
+// An `Object` as an ELF relocatable file, which any linker for Linux reads.
+use std::buf::{Buf};
+use std::id::{IdMap};
+use std::wire::{put_i64_le, put_u16_le, put_u32_le, put_u64_le, put_u8};
+use machine::object::{Format, Kind, Object, Reloc, Section, Sym, aligned};
+
+// What a section holds: bytes of the program, none of them in the file, or relocations.
+const PROGBITS: u32 = 1;
+const NOBITS: u32 = 8;
+const RELA: u32 = 4;
+// Flags of a section: written to, given memory, run.
+const WRITE: u64 = 1;
+const ALLOC: u64 = 2;
+const RUN: u64 = 4;
+const EACH_THREAD: u64 = 0x400;
+
+// A section's header, and which section its name says.
+struct Header {
+    name: Str,
+    sort: u32 = PROGBITS,
+    flags: u64 = 0,
+    at: usize = 0,
+    size: usize = 0,
+    link: u32 = 0,
+    info: u32 = 0,
+    align: u64 = 1,
+    entry: u64 = 0,
+}
+
+// The numbers of the sections in the file, in the order `written` appends them.
+const TEXT: u16 = 1;
+const CONSTANT: u16 = 2;
+const RELOCATED: u16 = 3;
+const ZERO: u16 = 4;
+const THREAD: u16 = 5;
+const SYMBOLS: u32 = 8;
+const STRINGS: u32 = 9;
+const ABBREV: u16 = 11;
+const INFO: u16 = 12;
+const LINES: u16 = 13;
+
+fn number(s: Section) -> u16 {
+    match s {
+        Text => TEXT,
+        Constant => CONSTANT,
+        Relocated => RELOCATED,
+        Zero => ZERO,
+        Section::Thread => THREAD,
+        Abbrev => ABBREV,
+        Info => INFO,
+        Section::Lines => LINES,
+    }
+}
+
+// The psABI's number of a relocation.
+fn code(f: Format, k: Kind) -> u32 {
+    match k {
+        Address => f.address,
+        Low => f.low,
+        Coded(n) => n,
+    }
+}
+
+// A function in a section of its own: its symbol, and where its code starts and ends.
+struct Alone: forget copy {
+    sym: Sym,
+    start: usize,
+    end: usize,
+}
+
+// The functions of `o`, where each has a section of its own, in the order of their code.
+fn alone(o: &Object) -> Buf<Alone> with Alloc, Panic {
+    let all: Buf<Alone> = Buf::new();
+    if !o.apart { return all };
+    for (sym, s) in o.syms.enumerate() {
+        if let Some((Text, start)) = s.place { all.push(Alone { sym, start, end: start + s.size }) }
+    };
+    all.sort_by(|a, b| a.start < b.start);
+    all
+}
+
+// The file's bytes. The parts come first, then the table that says where each is. Where `o` is to
+// come apart, each function is in a section of its own, after those of the constants above.
+pub fn relocatable(o: &Object) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    out.resize(64, 0);
+    let heads: Buf<Header> = Buf::new();
+    let table = ALLOC | WRITE;
+    let align = u64::from(o.align);
+    heads.push(Header { name: "", sort: 0, align: 0 });
+    let alone = alone(o);
+    let code = &o.text[..if o.apart { 0 } else { o.text.len() }];
+    part(&mut out, &mut heads, Header { name: ".text", flags: ALLOC | RUN, align: 16 }, code);
+    let h = Header { name: ".rodata", flags: ALLOC, align };
+    part(&mut out, &mut heads, h, &o.constant);
+    let h = Header { name: ".data.rel.ro", flags: table, align };
+    part(&mut out, &mut heads, h, &o.relocated);
+    let h = Header { name: ".bss", sort: NOBITS, flags: table, size: o.zero, align };
+    heads.push(Header { at: out.len(), ..h });
+    let h = Header { name: ".tbss", sort: NOBITS, flags: table | EACH_THREAD, ..h };
+    heads.push(Header { at: out.len(), size: o.thread, ..h });
+    let homes: IdMap<Sym, u16> = IdMap::new();
+    let first = if o.lines.is_empty() { ABBREV } else { LINES + 3 };
+    for a in &alone, k in 0u16.. {
+        homes.insert(a.sym, first + k * 2);
+    };
+    let (names, syms, local, places) = symbols(o, &homes);
+    let h = Header { name: ".rela.text", sort: RELA, link: SYMBOLS, info: u32::from(TEXT) };
+    let h = Header { align: 8, entry: 24, ..h };
+    let fixes = if o.apart { Buf::new() } else { relocs(o, &places, Text) };
+    part(&mut out, &mut heads, h, &fixes);
+    let h = Header {
+        name: ".rela.data.rel.ro",
+        sort: RELA,
+        link: SYMBOLS,
+        info: u32::from(RELOCATED),
+        align: 8,
+        entry: 24,
+    };
+    part(&mut out, &mut heads, h, &relocs(o, &places, Relocated));
+    let h = Header { name: ".symtab", sort: 2, link: STRINGS, info: local, align: 8, entry: 24 };
+    part(&mut out, &mut heads, h, &syms);
+    part(&mut out, &mut heads, Header { name: ".strtab", sort: 3 }, &names);
+    // Its presence says no code needs to run on the stack.
+    heads.push(Header { name: ".note.GNU-stack", at: out.len() });
+    if !o.lines.is_empty() {
+        part(&mut out, &mut heads, Header { name: ".debug_abbrev" }, &o.abbrev);
+        part(&mut out, &mut heads, Header { name: ".debug_info" }, &o.info);
+        part(&mut out, &mut heads, Header { name: ".debug_line" }, &o.lines);
+        let h = Header {
+            name: ".rela.debug_info",
+            sort: RELA,
+            link: SYMBOLS,
+            info: u32::from(INFO),
+        };
+        let h = Header { align: 8, entry: 24, ..h };
+        part(&mut out, &mut heads, h, &relocs(o, &places, Info));
+        let h = Header {
+            name: ".rela.debug_line",
+            sort: RELA,
+            link: SYMBOLS,
+            info: u32::from(LINES),
+        };
+        let h = Header { align: 8, entry: 24, ..h };
+        part(&mut out, &mut heads, h, &relocs(o, &places, Section::Lines))
+    };
+    let next = 0usize;
+    for a in &alone {
+        let h = Header { name: ".text.f", flags: ALLOC | RUN, align: 16 };
+        part(&mut out, &mut heads, h, &o.text[a.start..a.end]);
+        let b: Buf<u8> = Buf::new();
+        // They are in the order the code was written in.
+        while next < o.relocs.len()
+            && (o.relocs[next].section != Text || o.relocs[next].at < a.end)
+        {
+            let r = o.relocs[next];
+            if r.section == Text {
+                put_reloc(&mut b, o.format, Reloc { at: r.at - a.start, ..r }, &places)
+            };
+            next += 1
+        };
+        let info = u32::from(homes.get(a.sym).copied() ?? 0);
+        let h = Header {
+            name: ".rela.text.f",
+            sort: RELA,
+            link: SYMBOLS,
+            info,
+            align: 8,
+            entry: 24,
+        };
+        part(&mut out, &mut heads, h, &b)
+    };
+    sections(&mut out, heads, o.format);
+    out
+}
+
+// Appends `b`, whose section `h` is.
+fn part(out: &mut Buf<u8>, heads: &mut Buf<Header>, h: Header, b: &[u8]) with Alloc {
+    out.resize(aligned(out.len(), h.align.wrap::<usize>()), 0);
+    heads.push(Header { at: out.len(), size: b.len(), ..h });
+    out.extend_from_slice(b)
+}
+
+// Appends the sections' names and headers, and writes the file's own header.
+fn sections(out: &mut Buf<u8>, heads: Buf<Header>, f: Format) with Alloc, Panic {
+    let names: Buf<u8> = Buf::new();
+    let places: Buf<usize> = Buf::new();
+    heads.push(Header { name: ".shstrtab", sort: 3 });
+    for h in &heads {
+        places.push(names.len());
+        names.extend_from_str(h.name);
+        names.push(0)
+    }
+    let last = heads.len() - 1;
+    heads[last].at = out.len();
+    heads[last].size = names.len();
+    out.extend_from_slice(&names);
+    out.resize(aligned(out.len(), 8), 0);
+    let at = out.len();
+    for h in &heads, &name in &places {
+        put_u32_le(out, name.wrap::<u32>());
+        put_u32_le(out, h.sort);
+        put_u64_le(out, h.flags);
+        put_u64_le(out, 0);
+        put_u64_le(out, u64::from(h.at));
+        put_u64_le(out, u64::from(h.size));
+        put_u32_le(out, h.link);
+        put_u32_le(out, h.info);
+        put_u64_le(out, h.align);
+        put_u64_le(out, h.entry)
+    }
+    let head: Buf<u8> = Buf::new();
+    // 64 bits, little-endian, version 1; relocatable.
+    head.extend_from_slice(b"\x7FELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+    put_u16_le(&mut head, 1);
+    put_u16_le(&mut head, f.machine);
+    put_u32_le(&mut head, 1);
+    put_u64_le(&mut head, 0);
+    put_u64_le(&mut head, 0);
+    put_u64_le(&mut head, u64::from(at));
+    put_u32_le(&mut head, 0);
+    put_u16_le(&mut head, 64);
+    put_u16_le(&mut head, 0);
+    put_u16_le(&mut head, 0);
+    put_u16_le(&mut head, 64);
+    put_u16_le(&mut head, heads.len().wrap::<u16>());
+    put_u16_le(&mut head, last.wrap::<u16>());
+    for &b in &head, i in 0.. { out[i] = b }
+}
+
+// The names, the symbols, how many of them are the file's alone, which come first, and the number
+// each symbol of the object has in the file.
+fn symbols(o: &Object, homes: &IdMap<Sym, u16>) -> (Buf<u8>, Buf<u8>, u32, IdMap<Sym, u32>) with
+    Alloc,
+    Panic,
+{
+    let names: Buf<u8> = Buf::new();
+    let out: Buf<u8> = Buf::new();
+    let places: IdMap<Sym, u32> = IdMap::new();
+    names.push(0);
+    out.resize(24, 0);
+    let count = 1u32;
+    let local = 0u32;
+    for shared in [false, true] {
+        for (n, s) in o.syms.enumerate() {
+            if s.shared != shared { continue };
+            places.insert(n, count);
+            count += 1;
+            put_u32_le(&mut out, names.len().wrap::<u32>());
+            names.extend_from_slice(o.name(s));
+            names.push(0);
+            let sort: u8 = match s.place {
+                None => 0,
+                Some((Text, _)) => 2,
+                Some((Section::Thread, _)) => 6,
+                Some(_) => 1,
+            };
+            put_u8(&mut out, if shared { 0x10 | sort } else { sort });
+            put_u8(&mut out, 0);
+            let (section, at) = match s.place {
+                Some((k, at)) => match homes.get(n) {
+                    Some(&own) => (own, 0),
+                    None => (number(k), at),
+                },
+                None => (0, 0),
+            };
+            put_u16_le(&mut out, section);
+            put_u64_le(&mut out, u64::from(at));
+            put_u64_le(&mut out, u64::from(s.size))
+        }
+        if !shared { local = count }
+    }
+    (names, out, local, places)
+}
+
+// The relocations of section `of`.
+fn relocs(o: &Object, places: &IdMap<Sym, u32>, of: Section) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    for &r in &o.relocs { if r.section == of { put_reloc(&mut out, o.format, r, places) } };
+    out
+}
+
+fn put_reloc(out: &mut Buf<u8>, f: Format, r: Reloc, places: &IdMap<Sym, u32>) with Alloc, Panic {
+    put_u64_le(out, u64::from(r.at));
+    let n = *places.get(r.to).expect("a symbol's number");
+    put_u64_le(out, u64::from(n) << 32 | u64::from(code(f, r.kind)));
+    put_i64_le(out, r.addend)
+}

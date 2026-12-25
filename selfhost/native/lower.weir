@@ -21,14 +21,18 @@ use std::string::{String};
 use ast::{InlineHint, Kind};
 use builtin::{Op};
 use table::{List, Span, rows};
+use native::authority::{Authority, NOTHING};
 use native::types::{Types, Ty, TyId, EnvId, Region, ROOT, UNIT, NEVER};
 use native::index::{Index, FnId, VarId, CapVar, LoopId, ConstId, EffectAt, CapParam, Body, Name};
 use native::index::{Block, CapUse};
+use native::frozen::{frozen};
 use native::insts::{Insts, Inst, What, Cap, ClosureAt, HandlerAt, NO_FNS};
 use native::layout::{Layouts, Layout};
-use native::mir::{Mir, Build, Code, Rep, Val, Slot, Label, Global, Inst as Do, Rt, FunId, Test};
-use native::mir::{bytes, load, test};
-use refuse::{Refuse, refuse_name};
+use native::mir::{Mir, Build, Code, Rep, Val, Slot, Label, Global, Inst as Do, Rt, FunId, Test, Text};
+use native::mir::{Until, bytes, load, test};
+use place::{NOWHERE};
+use many::{Many};
+use refuse::{Refuse, refuse_at};
 use native::expr::{block, To};
 use native::drop::{Drops, glue, release_held, discarded};
 use native::tracked::{Owners, backing, reserve_release, write_releases};
@@ -40,8 +44,8 @@ use native::constant::{initialiser, stores};
 use native::reflect::{Reflected, drop_field};
 use native::boxed::{Boxes, boxed_body, reserve, settle};
 use native::foreign::{supplied, root_finallies};
-use native::length::{measure};
 use native::suspend::{Handed, Drives, drive, redrive};
+use native::replica::{Replicas};
 use native::pool::{Pools, begin_unit, owned_by, take_cells};
 
 // A local in scope: its type, the address of its storage, and which literal it is, when it is a
@@ -88,12 +92,14 @@ pub struct Scope: forget copy {
     // Where an unwind enters it, and whether one does.
     pub pad: Label,
     pub entered: Bool,
+    // The first slot made since.
+    pub first: Slot,
 }
 
 // Where a structured exit goes once the scopes on its way have run their parts.
 pub enum Goal: forget copy {
-    // To this label, outside all but the first scopes.
-    Jump(usize, Label),
+    // To this label, outside all but the first scopes and the slots from this one on.
+    Jump(usize, Label, Slot),
     // Out of the function, with this value, or the one kept at this address.
     Return(Val),
     Kept(Val),
@@ -112,6 +118,8 @@ pub struct Loop: forget copy {
     pub depth: usize,
     pub again: Label,
     pub done: Label,
+    // The first slot made in it.
+    pub first: Slot,
     // Where a `break`'s value goes, and its type once one is known.
     pub to: Val,
     pub want: Option<TyId>,
@@ -163,8 +171,13 @@ pub struct Here {
     pub binders: Buf<Reflected>,
     // The operands that hold an arena, by type and address (`Cx::wait`).
     pub waiting: Buf<(TyId, Val)>,
-    // The frame of each handler installed here as an allocator over an arena, and that arena.
+    // The frame of each handler installed here as an allocator over another's storage, and that
+    // one's word (`Cx::storage_of`).
     pub over: Buf<(Val, Val)>,
+    // The place of the expression being lowered.
+    pub at: u32,
+    // As `Body::named`, of the body being lowered.
+    pub named: Option<usize>,
 }
 
 // A `const`'s global and its initialiser's function.
@@ -173,12 +186,25 @@ pub struct Filled: forget copy {
     pub by: FunId,
 }
 
+// A function the program may start at.
+pub struct Root {
+    pub of: FnId,
+    pub fun: FunId,
+    // What it is given, and the `finally`s of the handlers among it, the innermost first.
+    pub given: List<Cap>,
+    pub finallies: Buf<(FunId, HandlerAt)>,
+}
+
 pub struct Cx {
+    // Whether it is a library that is lowered, the runtime, whose own the `weir_…` symbols are.
+    pub library: Bool,
     pub types: Types,
     pub layouts: Layouts,
     pub insts: Insts,
     pub boxes: Boxes,
     pub drops: Drops,
+    // What `native::frozen` said of each type.
+    pub frozen: HashMap<TyId, Bool>,
     pub owners: Owners,
     pub pools: Pools,
     pub consts: HashMap<ConstId, Global>,
@@ -192,8 +218,13 @@ pub struct Cx {
     // The type of each `with` whose body its handler drives, and how many are installed.
     pub answers: HashMap<HandlerAt, TyId>,
     pub sites: u32,
-    // The `finally`s of the handlers the root installs around `main`, the innermost first.
-    pub finallies: Buf<FunId>,
+    // The text of each place that a halt may name, by its number: every instance of a function names
+    // its own again.
+    pub cited: Buf<Option<Text>>,
+    // The places of those.
+    pub citing: Buf<usize>,
+    // What the program starts at: `main`, or one of these.
+    pub roots: Buf<Root>,
     // The callbacks handed to clauses that suspend, and the `drive`s, each with how many of those
     // it was written for (`redrive`).
     pub handed: Buf<Handed>,
@@ -203,6 +234,13 @@ pub struct Cx {
     pub exited: Option<Global>,
     // The globals `native::start` has filled before `main` runs.
     pub inits: Buf<Filled>,
+    // What the device ops lowered so far need.
+    pub holds: Authority,
+    // Each place with a bound to test and the function it is in, `true` where it is tested: where they
+    // are asked for.
+    pub bounds: Option<Buf<(FunId, u32, Bool)>>,
+    // Whether it lowers for another, which knows more of the program (`native::replica`).
+    pub replica: Bool,
     pub here: Here,
 }
 
@@ -225,7 +263,12 @@ impl Here {
             held: None,
             ways: Buf::new(),
             word: Slot(0),
-            leave: Scope { part: Part::Owner(UNIT, Val::Undef), pad: Label(0), entered: false },
+            leave: Scope {
+                part: Part::Owner(UNIT, Val::Undef),
+                pad: Label(0),
+                entered: false,
+                first: Slot(0),
+            },
             outer: Buf::new(),
             after: None,
             whole: Buf::new(),
@@ -234,6 +277,8 @@ impl Here {
             binders: Buf::new(),
             waiting: Buf::new(),
             over: Buf::new(),
+            at: NOWHERE,
+            named: None,
         }
     }
 }
@@ -241,11 +286,13 @@ impl Here {
 impl Cx {
     pub fn new(types: Types) -> Cx with Alloc {
         Cx {
+            library: false,
             types,
             layouts: Layouts::new(),
             insts: Insts::new(),
             boxes: Boxes::new(),
             drops: Drops::new(),
+            frozen: HashMap::new(),
             owners: Owners::new(),
             pools: Pools::new(),
             consts: HashMap::new(),
@@ -255,14 +302,49 @@ impl Cx {
             aborted: Buf::new(),
             answers: HashMap::new(),
             sites: 0,
-            finallies: Buf::new(),
+            cited: Buf::new(),
+            citing: Buf::new(),
+            roots: Buf::new(),
             handed: Buf::new(),
             drives: Buf::new(),
             thrown: None,
             exited: None,
             inits: Buf::new(),
+            holds: NOTHING,
+            bounds: None,
+            replica: false,
             here: Here::new(),
         }
+    }
+
+    // One that starts where this one is and lowers instances apart.
+    pub fn replica(&self) -> Cx with Alloc, Panic {
+        let cx = Cx::new(self.types.copied());
+        cx.insts.cites = self.insts.cites;
+        cx.cited.resize(self.cited.len(), None);
+        cx.replica = true;
+        cx.insts.tells = true;
+        cx
+    }
+
+    // Notes the bound at hand, which the code tests or need not.
+    pub fn bounded(&mut self, tested: Bool) with Alloc {
+        let (f, at) = (self.insts.now(), self.here.at);
+        if let Some(all) = &mut self.bounds { all.push((f, at, tested)) }
+    }
+    // Leaves the instance being lowered to the lowering of the whole program, if this is not it.
+    pub fn alone(&self) with Refuse {
+        if self.replica { stop() }
+    }
+
+    // Forgets the texts and globals of the last function: the next is lowered apart.
+    pub fn forget(&mut self) with Free, Panic {
+        for &at in &self.citing { self.cited[at] = None };
+        self.citing.clear();
+        self.consts.clear();
+        self.inits.clear();
+        self.ended.clear();
+        self.aborted.clear()
     }
 
     pub fn layout(&mut self, idx: &Index, t: TyId) -> Layout with Alloc, Panic, Refuse {
@@ -284,7 +366,14 @@ impl Cx {
     }
 
     // Binds a local; a closure's are numbered past what its own function counted.
-    pub fn bind(&mut self, v: VarId, l: Local) with Alloc, Panic {
+    pub fn bind(&mut self, v: VarId, l: Local) with Alloc, Panic, Code {
+        if let Some(first) = self.here.named {
+            named(first + usize::from(v.0), l.ty.0, l.at, false)
+        };
+        self.bind_unnamed(v, l)
+    }
+
+    fn bind_unnamed(&mut self, v: VarId, l: Local) with Alloc, Panic {
         while self.here.locals.len() <= usize::from(v.0) { self.here.locals.push(None) };
         self.here.locals[usize::from(v.0)] = Some(l)
     }
@@ -325,22 +414,24 @@ impl Cx {
     }
 
     // Refuses `` <what> `<name>` `` met here.
-    pub fn refuse(&self, idx: &Index, what: Str, name: Name) -> ! with Alloc, Panic, Refuse {
-        refuse_name(what, idx.text(name), idx.text(self.here.unit))
+    pub fn refuse(&self, idx: &Index, what: Str, name: Name) -> ! with Panic, Refuse {
+        let of = idx.text(name);
+        refuse_at(f"{what} `{of}`", idx.told_at(self.here.at), idx.text(self.here.unit))
     }
 
     // Refuses built-in `o`, which has no lowering.
-    pub fn unlowered(&self, idx: &Index, o: Op) -> ! with Alloc, Panic, Refuse {
-        refuse_name("the built-in", o.name().as_bytes(), idx.text(self.here.unit))
+    pub fn unlowered(&self, idx: &Index, o: Op) -> ! with Panic, Refuse {
+        refuse_at(f"the built-in `{o.name()}`", idx.told_at(self.here.at), idx.text(self.here.unit))
     }
 
     // Refuses a form of the slice that has no lowering yet.
-    pub fn later(&self, idx: &Index, what: Str) -> ! with Alloc, Panic, Code, Refuse {
+    pub fn later(&self, idx: &Index, what: Str) -> ! with Panic, Code, Refuse {
         put(Do::Unreachable);
-        let m = String::from_str(what);
-        m.push_str(", which has no lowering yet,");
-        outside(m.as_bytes(), idx.text(self.here.unit));
-        stop()
+        refuse_at(
+            f"{what}, which has no lowering yet,",
+            idx.told_at(self.here.at),
+            idx.text(self.here.unit),
+        )
     }
 
     // Forgets the last function and starts one of `unit`, whose body numbers its binders as
@@ -348,6 +439,7 @@ impl Cx {
     pub fn enter(&mut self, unit: Name, env: EnvId, body: Body, ret: TyId) with Alloc, Code {
         self.here.unit = unit;
         self.here.env = env;
+        self.here.named = body.named;
         self.here.locals.clear();
         self.here.caps.clear();
         self.here.loops.clear();
@@ -375,13 +467,24 @@ impl Cx {
             part: Part::Owner(UNIT, Val::Undef),
             pad: label(),
             entered: false,
+            first: Slot(0),
         }
     }
 
-    // The arena whose storage `b` gives, where this body made or installed it.
-    pub fn arena_of(&self, b: Bound) -> Option<Val> {
+    // The word of the arena, or of the allocator with a region of its own, whose storage `b` gives,
+    // where this body made or installed what is over it.
+    pub fn storage_of(&self, b: Bound) -> Option<Val> {
         if b.cap == Cap::Arena { return Some(b.word) };
+        if let (Cap::Handler(h), Region::Own(r)) = (b.cap, b.region) {
+            if h.0 == r { return Some(b.word) }
+        };
         self.here.over.iter().find(|o| o.0 == b.word).map(|o| o.1)
+    }
+
+    // Whether a capability here gives the storage of region `r`.
+    pub fn in_scope(&self, r: Region) -> Bool {
+        for b in &self.here.caps { if let Some(b) = b { if b.region == r { return true } } };
+        self.here.outer.iter().any(|b| b.region == r)
     }
 
     // The pad an unwind met here goes to.
@@ -457,7 +560,7 @@ impl Cx {
     }
 
     pub fn push(&mut self, part: Part) with Alloc, Code {
-        self.here.scopes.push(Scope { part, pad: label(), entered: false })
+        self.here.scopes.push(Scope { part, pad: label(), entered: false, first: coming() })
     }
 
     // Ends the innermost scope: writes its pad when an unwind enters it. The normal way past it
@@ -474,6 +577,7 @@ impl Cx {
         self.run(idx, s.part, true);
         if live() {
             put(Do::Store(Rep::Ptr, u, Val::Slot(self.here.word), 8));
+            over(s.first, Until::Value, Val::Null);
             let next = self.unwound();
             put(Do::Jump(next))
         };
@@ -521,7 +625,7 @@ impl Cx {
     // them open for the code after it, and goes there.
     pub fn leave(&mut self, idx: &Index, goal: Goal) with Alloc, Panic, Code, Refuse {
         let depth = match goal {
-            Goal::Jump(depth, _) => depth,
+            Goal::Jump(depth, _, _) => depth,
             Goal::Return(_) | Kept(_) => 0,
         };
         let n = self.here.scopes.len();
@@ -557,7 +661,10 @@ impl Cx {
 
     fn arrive(&mut self, idx: &Index, goal: Goal) with Alloc, Panic, Code, Refuse {
         match goal {
-            Goal::Jump(_, l) => put(Do::Jump(l)),
+            Goal::Jump(_, l, first) => {
+                over(first, Until::Block, Val::Null);
+                put(Do::Jump(l))
+            },
             Goal::Return(v) => self.give_back(idx, v),
             Kept(s) => {
                 let l = self.layout(idx, self.here.ret);
@@ -581,6 +688,13 @@ impl Cx {
             put(Do::Return(u, Some(Val::Undef)))
         }
     }
+}
+
+// Notes where a function's `Memory` result goes: the number of the parameter after it.
+pub fn place_result(cx: &mut Cx, idx: &Index, ret: TyId) -> u32 with Alloc, Panic, Refuse {
+    let big = in_memory(cx, idx, ret);
+    cx.here.out = if big { Val::Param(0) } else { Val::Undef };
+    if big { 1 } else { 0 }
 }
 
 // How a function answers a value of type `t`: in a register, or `None` where there is nothing to
@@ -664,8 +778,12 @@ pub fn bind_params(
         let l = cx.layout(idx, *t);
         let v = Val::Param(at + i);
         let home = match l.rep {
-            Rep::Memory => v,
+            Rep::Memory => {
+                own(v);
+                v
+            },
             r => {
+                if frozen(cx, idx, *t) { still(v) };
                 let s = Val::Slot(slot(bytes(r), l.align));
                 put(Do::Store(r, v, s, l.align));
                 s
@@ -679,7 +797,8 @@ pub fn bind_params(
         };
         let v = VarId(first.0 + i);
         let ty = owned_by(cx, idx, v, *t, home);
-        cx.bind(v, Local { ty, at: home, closure });
+        if let Some(n) = cx.here.named { named(n + usize::from(v.0), ty.0, home, true) };
+        cx.bind_unnamed(v, Local { ty, at: home, closure });
         // Handed over, so it ends here unless the code moves it on.
         cx.hold(idx, *t, home)
     }
@@ -689,54 +808,74 @@ pub fn is_callback(cx: &Cx, t: TyId) -> Bool with Panic {
     cx.types.get(t) is Ty::Fn(_, _)
 }
 
-// Lowers the program from its `main` into `m`, `main`'s function first.
-pub fn program(cx: &mut Cx, idx: &Index, main: FnId, m: &mut Mir) with
-    Alloc {alloc: tail},
-    Panic,
+// Asks for what the program may start at, `main` or each of `from`, the first functions of `m`.
+pub fn program(cx: &mut Cx, idx: &Index, from: &[FnId], m: &mut Mir) with Alloc, Panic, Refuse {
+    m.tracks = !idx.pars.is_empty() || idx.handlers.iter().any(|h| h.drives);
+    for &of in from {
+        let caps: Buf<Cap> = Buf::new();
+        let decl = idx.fun(of);
+        for p in rows(&idx.cap_params, decl.caps) {
+            caps.push(supplied(cx, idx, p.effect.effect, idx.text(decl.name)))
+        };
+        let given = cx.insts.cap_list(&caps[..]);
+        let fun = cx.insts.want(Inst { what: What::Fn(of), env: ROOT, caps: given, fns: NO_FNS });
+        let finallies = root_finallies(cx, idx, &caps);
+        cx.roots.push(Root { of, fun, given, finallies })
+    }
+}
+
+// Lowers the instances asked for, and those they ask for, into `m`.
+pub fn wanted(cx: &mut Cx, idx: &Index, m: &mut Mir) with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic portable,
     Refuse,
 {
-    measure(cx, idx);
-    let caps: Buf<Cap> = Buf::new();
-    let decl = idx.fun(main);
-    for p in rows(&idx.cap_params, decl.caps) {
-        caps.push(supplied(cx, idx, p.effect.effect, idx.text(decl.name)))
-    };
-    let given = cx.insts.cap_list(&caps[..]);
-    cx.insts.want(Inst { what: What::Fn(main), env: ROOT, caps: given, fns: NO_FNS });
-    root_finallies(cx, idx, &caps);
+    cx.cited.resize(idx.places.count(), None);
+    let replicas = Replicas::new();
     loop {
+        // The replicas keep no notes.
+        if cx.bounds.is_none() && replicas.wave(cx, idx, m) { continue };
         let Some(i) = cx.insts.next() else {
             if redrive(cx, idx, m) || settle(cx, idx, m) || write_releases(cx, idx, m) { continue };
             break
         };
-        begin_unit(cx, i);
-        match i.what {
-            What::Fn(f) => function(cx, idx, i, f, m),
-            What::Clause(h, n) => clause(cx, idx, h, n, i.fns, None, m),
-            What::Raise(h, n, t) => clause(cx, idx, h, n, NO_FNS, Some(t), m),
-            What::Finally(h) => finally(cx, idx, h, m),
-            What::Drive(h, by) => {
-                cx.drives.push(Drives { h, by, known: cx.handed.len() });
-                drive(cx, idx, h, by, None, m)
-            },
-            What::Closure(c) if cx.insts.closure_of(c).any => reserve(cx, idx, i, m),
-            What::Closure(c) => closure_body(cx, idx, c, i, None, m),
-            What::Branch(c, t) => closure_body(cx, idx, c, i, Some(t), m),
-            What::Fork(c, t) => fork(cx, idx, c, t, m),
-            What::Task(c, h) => run(cx, idx, c, h, m),
-            What::Start(c) => start_guards(cx, idx, c, m),
-            What::Glue(t) => glue(cx, idx, t, i.caps, m),
-            What::Backing(c) => backing(cx, idx, c, m),
-            What::Const(c) => initialiser(cx, idx, c, m),
-            What::Static(e, t, unit) => stores(cx, idx, i, e, t, unit, m),
-            What::Boxed(n) => boxed_body(cx, idx, n, i.caps, m),
-            What::Dispatch(_) | What::Release(_) => reserve(cx, idx, i, m),
-            What::Emptied(n) => reserve_release(cx, idx, n, i.caps, m),
-        };
-        m.mark(inlined(cx, idx, i.what));
-        m.compiled_with(cx.insts.features(i))
+        one(cx, idx, i, m)
     };
+    replicas.end(cx, idx);
+    m.kept = cx.insts.kept.clone();
     agree(cx, idx)
+}
+
+// Lowers instance `i` as the next function of `m`.
+pub fn one(cx: &mut Cx, idx: &Index, i: Inst, m: &mut Mir) with Alloc {alloc: tail}, Panic, Refuse {
+    begin_unit(cx, i);
+    match i.what {
+        What::Fn(f) => function(cx, idx, i, f, m),
+        What::Clause(h, n) => clause(cx, idx, h, n, i.fns, None, m),
+        What::Raise(h, n, t) => clause(cx, idx, h, n, NO_FNS, Some(t), m),
+        What::Finally(h) => finally(cx, idx, h, m),
+        What::Drive(h, by) => {
+            cx.drives.push(Drives { h, by, known: cx.handed.len() });
+            drive(cx, idx, h, by, None, m)
+        },
+        What::Closure(c) if cx.insts.closure_of(c).any => reserve(cx, idx, i, m),
+        What::Closure(c) => closure_body(cx, idx, c, i, None, m),
+        What::Branch(c, t) => closure_body(cx, idx, c, i, Some(t), m),
+        What::Fork(c, t) => fork(cx, idx, c, t, m),
+        What::Task(c, h) => run(cx, idx, c, h, m),
+        What::Start(c) => start_guards(cx, idx, c, m),
+        What::Glue(t) => glue(cx, idx, t, i.caps, m),
+        What::Backing(c) => backing(cx, idx, c, m),
+        What::Const(c) => initialiser(cx, idx, c, m),
+        What::Static(e, t, unit) => stores(cx, idx, i, e, t, unit, m),
+        What::Boxed(n) => boxed_body(cx, idx, n, i.caps, m),
+        What::Dispatch(_) | What::Release(_) => reserve(cx, idx, i, m),
+        What::Emptied(n) => reserve_release(cx, idx, n, i.caps, m),
+    };
+    m.mark(inlined(cx, idx, i.what));
+    m.compiled_with(cx.insts.features(i))
 }
 
 // How the calls of an instance are inlined: as its item says, else what the source writes in line
@@ -795,9 +934,7 @@ fn function(cx: &mut Cx, idx: &Index, i: Inst, f: FnId, m: &mut Mir) with
     {
         with Build(m);
         cx.enter(decl.name, i.env, decl.body, ret);
-        let big = in_memory(cx, idx, ret);
-        let first: u32 = if big { 1 } else { 0 };
-        cx.here.out = if big { Val::Param(0) } else { Val::Undef };
+        let first = place_result(cx, idx, ret);
         let at = bind_caps(cx, idx, decl.caps, i.caps, CapVar(0), first);
         bind_params(cx, idx, &tys[..], i.fns, VarId(0), at);
         body(cx, idx, decl.body.block)

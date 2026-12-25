@@ -2,10 +2,11 @@
 // and what comes back.
 use std::buf::{Buf};
 use ast::{Kind};
+use place::{NOWHERE};
 use table::{List, Span, rows};
 use native::types::{TyId, Ty, Binds, Region, UNIT, NEVER, ROOT};
 use native::index::{Index, ExprId, FnId, VarId, Name, Call, Perform, CapUse};
-use native::index::{EffectAt, Item, bound};
+use native::index::{EffectAt, Item, Root, bound};
 use native::lower::{Cx, Bound, result_rep, in_memory, is_callback};
 use native::insts::{Inst, What, Cap, ClosureAt, NO_CAPS, NO_FNS};
 use native::root::{root_perform};
@@ -20,13 +21,31 @@ use native::tracked::{lend};
 use native::with::{answer, serve, op_env, raise_to};
 use native::suspend::{ask};
 use native::expr::{Out, To, DEAD, expr, callback_at, literal_of, read_at, deliver, through};
-use native::mir::{Code, Val, Rep, Inst as Do, FunId, load};
+use native::expr::{written_at};
+use native::mir::{Code, Val, Rep, Inst as Do, FunId, Until, load};
 use refuse::{Refuse};
+
+// `b` as the code being lowered passes it on or performs on it. A `Panic` of the root's has where the
+// program's own code did so for its word; std's and the prelude's hand on the one they were given,
+// so a halt in them names the call the program made.
+fn cited(cx: &mut Cx, idx: &Index, b: Bound) -> Bound with Alloc, Panic, Code {
+    if !(b.cap is Cap::Root(Root::Panic | Root::Fatal)) || !cx.insts.cites { return b };
+    if cx.here.at == NOWHERE { return b };
+    let at = idx.places.row(cx.here.at);
+    let known = cx.cited[at] ?? {
+        let Some(site) = idx.site(cx.here.at) else { return b };
+        let t = text(site.as_bytes());
+        cx.cited[at] = Some(t);
+        cx.citing.push(at);
+        t
+    };
+    Bound { word: Val::Text(known), ..b }
+}
 
 // The capability `c` names.
 pub fn capability(cx: &mut Cx, idx: &Index, c: CapUse) -> Bound with Alloc, Panic, Code {
     match c {
-        CapUse::Bound(v) => cx.cap(v),
+        CapUse::Bound(v) => cited(cx, idx, cx.cap(v)),
         Owner(v) => {
             let l = cx.local(v);
             let p = through(cx, Out { ty: l.ty, val: l.at });
@@ -35,6 +54,7 @@ pub fn capability(cx: &mut Cx, idx: &Index, c: CapUse) -> Bound with Alloc, Pani
             } else {
                 Cap::Arena
             };
+            lent(p.val, Until::Block);
             answer(cx, idx, c, p.val)
         },
     }
@@ -199,6 +219,7 @@ pub fn perform(cx: &mut Cx, idx: &Index, p: Perform, to: To) -> Out with
 {
     let c = own_effect(cx, idx, cx.cap(p.cap));
     if c.cap == Cap::Root(Root::Lock) { return locked(cx, idx, p, to) };
+    let c = cited(cx, idx, c);
     let Some((_, op)) = idx.op_at(c.effect.effect, p.op) else {
         cx.refuse(idx, "a perform of no op of its effect:", p.op)
     };
@@ -287,8 +308,7 @@ fn performed(
     }
 }
 
-// The variant of `IsaLevel`, `ty`, that code given `f` runs at. `Widest` proves nothing: what runs
-// under it is compiled once, for the baseline.
+// The variant of `IsaLevel`, `ty`, that code given `f` runs at.
 fn level(cx: &mut Cx, idx: &Index, f: Features, ty: TyId, to: To) -> Out with
     Alloc,
     Panic,
@@ -301,7 +321,7 @@ fn level(cx: &mut Cx, idx: &Index, f: Features, ty: TyId, to: To) -> Out with
         Value => Val::Slot(slot(l.size, l.align)),
     };
     put(Do::Store(Rep::I8, Val::Bits(f.level()), at, 1));
-    Out { ty, val: at }
+    written_at(cx, idx, ty, at, to)
 }
 
 // `c.panic(m)` of the `Panic` a built-in was given, `m` a literal.

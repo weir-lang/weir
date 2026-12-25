@@ -22,10 +22,13 @@ use native::boxed::{drop_boxed};
 use native::with::{answer, carries};
 use native::value::{store, effect_id, perform, count_to, next_turn};
 use native::mir::{Mir, Build, Code, Val, Rep, Rt, Bin, Test, Case, Label, Inst as Do};
-use native::mir::{load, past, within, bin, test, cast, select, Cast};
+use native::mir::{load, offset, past, within, bin, test, cast, select, Cast};
 use refuse::{Refuse};
 
 const UNFIT: Str = "an allocator returned a block that does not fit its request";
+
+// More bytes than any block has.
+const MOST: u64 = 9223372036854775807;
 
 // What destroying a value of a type does.
 pub struct Dropped: forget copy {
@@ -119,7 +122,7 @@ pub fn allocate_aligned(cx: &mut Cx, idx: &Index, c: Bound, size: Val, align: Va
             runtime(Rt::Malloc, &[select(Rep::I64, none, Val::Bits(1), align), size], Some(r))
         },
         Cap::Root(_) => runtime(Rt::HeapAlloc, &[size, align], Some(r)),
-        Cap::Arena => runtime(Rt::ArenaAlloc, &[c.word, size, align], Some(r)),
+        Cap::Arena => return bumped(c.word, size, align),
         Cap::Pool(_) => runtime(Rt::PoolBox, &[c.word, size, align], Some(r)),
         Cap::Handler(_) => {
             let l = Val::Slot(slot(16, 8));
@@ -130,6 +133,63 @@ pub fn allocate_aligned(cx: &mut Cx, idx: &Index, c: Bound, size: Val, align: Va
         },
     };
     Val::Reg(r)
+}
+
+// A block of `size` bytes aligned to `align` of the arena at `a`, whose first two words are where its
+// chunk is taken up to and where that ends: here where it has room, by the runtime where it has not,
+// where the block has no bytes or no address could hold them, or where the chunk may lie askew.
+pub fn bumped(a: Val, size: Val, align: Val) -> Val with Panic, Code {
+    let by = match align {
+        Bits(n) if n <= 16 => if n < 8 { 8 } else { n },
+        _ => {
+            let r = reg();
+            runtime(Rt::ArenaAlloc, &[a, size, align], Some(r));
+            return Val::Reg(r)
+        },
+    };
+    let out = Val::Slot(slot(8, 8));
+    let (fits, full, done) = (label(), label(), label());
+    let (cur, end) = (load(Rep::Ptr, a, 8), load(Rep::Ptr, past(a, 8), 8));
+    let (from, to) = (cast(Cast::PtrToInt, Rep::Ptr, Rep::I64, cur), cast(
+        Cast::PtrToInt,
+        Rep::Ptr,
+        Rep::I64,
+        end,
+    ));
+    // It is a multiple of 8, as every block's extent.
+    let (at, room, inside) = if by == 8 {
+        (cur, bin(Bin::Sub, Rep::I64, to, from), None)
+    } else {
+        let up = bin(Bin::Add, Rep::I64, from, Val::Bits(by - 1));
+        let start = bin(Bin::And, Rep::I64, up, Val::Bits(0 -% by));
+        let at = offset(cur, bin(Bin::Sub, Rep::I64, start, from), 1);
+        let inside = test(Test::LeU, Rep::I64, start, to);
+        (at, bin(Bin::Sub, Rep::I64, to, start), Some(inside))
+    };
+    let (n, some) = match size {
+        Bits(n) if 0 < n < MOST => (Val::Bits(n.next_multiple_of(8)), None),
+        _ => {
+            let up = bin(Bin::Add, Rep::I64, size, Val::Bits(7));
+            // Neither none nor too many: the count below is that of one less.
+            let less = bin(Bin::Sub, Rep::I64, size, Val::Bits(1));
+            let some = test(Test::LtU, Rep::I64, less, Val::Bits(MOST));
+            (bin(Bin::And, Rep::I64, up, Val::Bits(0 -% 8)), Some(some))
+        },
+    };
+    let ok = test(Test::LeU, Rep::I64, n, room);
+    for more in [inside, some] { if let Some(t) = more { ok = bin(Bin::And, Rep::I1, ok, t) } };
+    put(Do::Branch(ok, fits, full));
+    put(Do::Label(fits));
+    put(Do::Store(Rep::Ptr, offset(at, n, 1), a, 8));
+    put(Do::Store(Rep::Ptr, at, out, 8));
+    put(Do::Jump(done));
+    put(Do::Label(full));
+    let r = reg();
+    runtime(Rt::ArenaAlloc, &[a, size, align], Some(r));
+    put(Do::Store(Rep::Ptr, Val::Reg(r), out, 8));
+    put(Do::Jump(done));
+    put(Do::Label(done));
+    load(Rep::Ptr, out, 8)
 }
 
 // The address of the block at `m`, a `Mem` a user allocator answered: the run halts unless it
@@ -354,9 +414,9 @@ fn may_answer(cx: &mut Cx, idx: &Index, b: Bound, n: CapParam) -> Bool with Allo
     idx.serves(EffectAt { args: have, ..b.effect }, EffectAt { args: want, ..n.effect })
 }
 
-// The capability for a need that names an arena: a second one of the effect may be another
-// arena's, which only this body's own tell apart, unless the `destroy` wrote the first, which
-// stands again among those in scope.
+// The capability for a need that names an arena or an allocator's own region: a second one of the
+// effect may be another arena's, which only this body's own tell apart, unless the `destroy` wrote
+// the first, which stands again among those in scope. Of two over one storage, the first.
 fn one_of(cx: &mut Cx, idx: &Index, n: CapParam, given: &[Bound]) -> Option<Bound> with
     Alloc,
     Panic,
@@ -372,7 +432,7 @@ fn one_of(cx: &mut Cx, idx: &Index, n: CapParam, given: &[Bound]) -> Option<Boun
             None => found = Some(*b),
             Some(f) => {
                 let one = f.word == b.word || (frees && b.cap == Cap::Arena);
-                let (mine, its) = (cx.arena_of(f), cx.arena_of(*b));
+                let (mine, its) = (cx.storage_of(f), cx.storage_of(*b));
                 if f.cap == b.cap && one {
                     again = true
                 } else if mine.is_none() || mine != its {

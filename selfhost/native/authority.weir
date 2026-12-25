@@ -1,0 +1,69 @@
+// What a program holds of the root's authority, by the device ops its lowering reaches, which
+// `weir build --confine` has the kernel hold it to (docs/systems.md §26).
+//
+// It holds more than it may use, never less: an op lowered in any instance `main` reaches counts,
+// on a path that never runs or over a simulated network too. Starting a process, io_uring and
+// changes of a file's metadata are never held, since no root capability gives them; threads,
+// clocks, entropy and descriptors it was given are never refused.
+use std::string::{Display, Fmt, put_str};
+use builtin::{Device};
+
+pub struct Authority: forget copy {
+    // Sockets.
+    pub net: Bool,
+    // Files beneath the directories it is given.
+    pub files: Bool,
+}
+
+pub const NOTHING: Authority = Authority { net: false, files: false };
+
+impl Authority {
+    // What it needs or `o` does.
+    pub fn or(self, o: Authority) -> Authority {
+        Authority { net: self.net || o.net, files: self.files || o.files }
+    }
+
+    // It with what `d` needs.
+    pub fn with(self, d: Device) -> Authority {
+        match d {
+            Listen | Connect | Accept | Recv | Send | Shutdown | Sockname => {
+                Authority { net: true, ..self }
+            },
+            Cwd
+            | Preopen
+            | Openat
+            | Mkdirat
+            | Removeat
+            | Renameat
+            | Device::Size
+            | List
+            | ReadAt
+            | WriteAt
+            | Sync
+            | Statat
+            | Fstat
+            | Readlinkat
+            | Symlinkat => { Authority { files: true, ..self } },
+            Close | Device::Poll | Timeout | Now | Realtime | Getrandom => self,
+        }
+    }
+
+    // As rt_dev.c's `weir_rt_confine` reads it.
+    pub fn bits(self) -> u64 {
+        (if self.net { 1 } else { 0 }) | (if self.files { 2 } else { 0 })
+    }
+}
+
+// `holds files; refused: network, process creation, io_uring, metadata writes`.
+impl Display for Authority {
+    fn fmt(&self) with Fmt {
+        put_str(match (self.net, self.files) {
+            (false, false) => "holds nothing; refused: network, files",
+            (true, false) => "holds network; refused: files",
+            (false, true) => "holds files; refused: network",
+            (true, true) => "holds network, files; refused:",
+        });
+        if !(self.net && self.files) { put_str(",") };
+        put_str(" process creation, io_uring, metadata writes")
+    }
+}

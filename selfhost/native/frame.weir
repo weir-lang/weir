@@ -1,0 +1,1207 @@
+// Where a function `native::step` splits keeps what it names, and how its frame is laid out.
+//
+// A piece runs from one suspension to the next, and only the frame outlives that. So what it names
+// is one of three things:
+//
+// - what no suspension crosses is its own: a register, or a slot of the piece's function;
+// - a register, a parameter or a small slot that one crosses, and that is reached by its name alone,
+//   has a *cell*, a slot of the piece's function, for as long as that runs, and room in the frame
+//   across a suspension: it is stored where it is written (a slot: before the piece suspends) and
+//   loaded where the piece goes on, if it is read before it suspends again;
+// - any other slot is in the frame, at one address for as long as it is in use: a large one, one
+//   whose address is kept somewhere or crosses a suspension itself, or one two pieces name.
+//
+// What has room in the frame shares it with what is not in use at any time it is. A slot reached by
+// its name alone is in use from a write to the last read it may reach; one whose address was let
+// out, from `Fresh` to `Over` (`native::mir`). The frame of a function called is in use at that
+// call, and what a continuation keeps for as long as its header, which it follows.
+use std::buf::{Buf};
+use std::id::{BitSet, DeriveId, Id, Table};
+use native::mir::{Mir, Inst, Rep, Reg, Val, Slot, Label, Run, Until, HEADER};
+use native::mir::{bytes, each_def, ends};
+use native::pieces::{Work, Use, each_operand};
+
+// The most bytes of a slot that has a cell: it is copied whole.
+const SMALL: u64 = 16;
+
+// What a frame may have room for: a slot, by its number, then a parameter, then the registers and
+// the frames of functions called.
+pub struct VarId(u32): forget copy;
+
+impl Id for VarId = DeriveId;
+
+pub struct Var: forget copy {
+    val: Val,
+    // How it is held, of a register or a parameter.
+    pub rep: Option<Rep>,
+    pub size: u64,
+    pub align: u64,
+    // The piece it is written in, `None` until one names it, whether another names it too, and
+    // whether one that does not stand in the first.
+    home: Option<usize>,
+    shared: Bool,
+    anywhere: Bool,
+    // Whether nothing said where the slot was made.
+    unmade: Bool,
+    // How long a slot may be reached by an address let out.
+    until: Option<Until>,
+    // How many instructions write it by name, of a slot; and whether one writes a part of it or hands
+    // its address on.
+    writes: u32,
+    partly: Bool,
+    // Whether its address has to stay as it is across a suspension, and whether its value does.
+    firm: Bool,
+    crosses: Bool,
+    // Whether it has room in the frame, and once that is laid out, where.
+    kept: Bool,
+    pub at: Option<u64>,
+}
+
+// Where a register is written: in block `.block`, of piece `.piece`.
+struct Def: forget copy {
+    rep: Rep,
+    block: u32,
+    piece: usize,
+    // The instruction that makes it, where it is an address computed from another.
+    made: Option<Inst>,
+    var: Option<VarId>,
+}
+
+// A suspension: an instruction that parts its piece.
+pub struct Part: forget copy {
+    // What is stored in the frame before the piece suspends; what is loaded where it goes on, to be
+    // read by the instruction itself, run again; and what is loaded once that has ended.
+    pub saves: Run,
+    pub again: Run,
+    pub loads: Run,
+    // What the instruction reads.
+    uses: Run,
+    // The function called, whose frame is here; and where the frame from elsewhere and its
+    // allocator are kept.
+    callee: Option<usize>,
+    pub area: Option<VarId>,
+    pub held: Option<VarId>,
+}
+
+pub struct Plan {
+    // The function's first piece.
+    first: usize,
+    vars: Table<VarId, Var>,
+    slots: usize,
+    regs: Buf<Option<Def>>,
+    // The piece each label is in, and its block.
+    label_in: Buf<Option<usize>>,
+    label_at: Buf<u32>,
+    parts: Buf<Part>,
+    // By piece: its first block, its rows of `parts`, what is loaded where it starts, and what has a
+    // cell in its function.
+    starts: Buf<u32>,
+    parts_of: Buf<Run>,
+    begins: Buf<Run>,
+    cells: Buf<BitSet<VarId>>,
+    // How far past its header what a continuation keeps starts.
+    past: Buf<u64>,
+    lists: Buf<VarId>,
+    // The variables in use while each is.
+    near: Buf<BitSet<VarId>>,
+    // Whether its first piece is stepped by its callers, which hand it its arguments; and whether that
+    // suspends at one place alone, so its frame does not say where.
+    pub direct: Bool,
+    pub stateless: Bool,
+    pub size: Option<u64>,
+    pub align: u64,
+}
+
+// Where the code of a piece finds an operand.
+pub enum Place: forget copy {
+    // As it is written.
+    Here,
+    // In the slot of the piece's function that is its cell.
+    Cell(VarId, Option<Rep>),
+    // At this offset of the frame: a slot itself, or a value held so.
+    Frame(u64, Option<Rep>),
+    // By this instruction again.
+    Again(Inst),
+}
+
+impl Plan {
+    // The functions it calls whose frames are made apart from its own.
+    pub fn apart(&self) -> Buf<usize> with Alloc {
+        let out: Buf<usize> = Buf::new();
+        for x in &self.parts { if let (Some(g), None) = (x.callee, x.area) { out.push(g) } };
+        out
+    }
+
+    pub fn label_in(&self, l: Label) -> Option<usize> with Panic {
+        self.label_in[usize::from(l.0)]
+    }
+
+    pub fn starts(&self, u: usize) -> u32 with Panic {
+        self.starts[u - self.first]
+    }
+
+    // The suspensions of piece `u`, in the order of its code.
+    pub fn parts(&self, u: usize) -> &[Part] with Panic {
+        self.parts_of[u - self.first].of(&self.parts)
+    }
+
+    pub fn begins(&self, u: usize) -> Run with Panic {
+        self.begins[u - self.first]
+    }
+
+    pub fn cells(&self, u: usize) -> &BitSet<VarId> with Panic {
+        &self.cells[u - self.first]
+    }
+
+    pub fn list(&self, r: Run) -> &[VarId] with Panic {
+        r.of(&self.lists)
+    }
+
+    pub fn var(&self, v: VarId) -> Var with Panic {
+        *self.vars.at(v)
+    }
+
+    // How many registers and labels the function has.
+    pub fn counts(&self) -> (u32, u32) with Panic {
+        let few = "a function's registers and labels";
+        (u32::try_from(self.regs.len()).expect(few), u32::try_from(self.label_in.len()).expect(few))
+    }
+
+    // Where in the frame variable `v` is.
+    pub fn at(&self, v: VarId) -> u64 with Panic {
+        self.vars.at(v).at.expect("the frame has room for it")
+    }
+
+    // The slot that `i` writes whole, where its frame's room is written with its cell.
+    pub fn stored(&self, u: usize, i: Inst) -> Option<VarId> with Panic {
+        let (Store(_, _, Val::Slot(s), _) | Copy(Val::Slot(s), _, _) | Move(Val::Slot(s), _, _) | Fill(Val::Slot(s), _, _)) = i else {
+            return None
+        };
+        let n = VarId(s.0);
+        if self.cells(u).contains(n) && through(self.var(n)) { Some(n) } else { None }
+    }
+
+    // Where `v`, a register, a slot or a parameter, is for block `block` of piece `u`, which is
+    // stepped where `steps`.
+    pub fn place(&self, u: usize, block: u32, steps: Bool, v: Val) -> Place with Panic {
+        match v {
+            Val::Reg(r) => {
+                let d = self.def(r);
+                if d.block == block { return Here };
+                if let Some(i) = again(d) { return Again(i) };
+                let n = d.var ?? return Here;
+                if self.cells(u).contains(n) { return Cell(n, Some(d.rep)) };
+                if d.piece == u { Here } else { Place::Frame(self.at(n), Some(d.rep)) }
+            },
+            Val::Slot(s) => {
+                let n = VarId(s.0);
+                if self.cells(u).contains(n) {
+                    Cell(n, None)
+                } else {
+                    Place::Frame(self.at(n), None)
+                }
+            },
+            Param(i) => {
+                if !steps { return Here };
+                let n = self.param(i);
+                let r = self.vars.at(n).rep;
+                if self.cells(u).contains(n) { return Cell(n, r) };
+                if self.direct && u == self.first { Here } else { Place::Frame(self.at(n), r) }
+            },
+            _ => Here,
+        }
+    }
+
+    // The variable register `r` is, if it has one.
+    pub fn kept(&self, r: Reg) -> Option<VarId> with Panic {
+        self.def(r).var
+    }
+
+    pub fn param(&self, i: u32) -> VarId with Panic {
+        VarId(u32::try_from(self.slots).expect("a function's slots") + i)
+    }
+
+    // Where the header of the continuation at slot `s` is.
+    pub fn header(&self, s: Slot) -> u64 with Panic {
+        self.at(VarId(s.0))
+    }
+
+    fn def(&self, r: Reg) -> Def with Panic {
+        self.regs[usize::from(r.0)].expect("a register read is written")
+    }
+
+    // What `v` is computed from again in block `block`, or itself.
+    fn seen(&self, v: Val, block: u32) -> Val with Panic {
+        let v = v;
+        while let Val::Reg(r) = v {
+            let d = self.def(r);
+            if d.block == block { return v };
+            let Some(Within(_, b, _, _) | Offset(_, b, _, _)) = again(d) else { return v };
+            v = b
+        }
+        v
+    }
+
+    // The slot that the address `v` is in, if its making says.
+    fn under(&self, v: Val) -> Option<Slot> with Panic {
+        let v = v;
+        while let Val::Reg(r) = v {
+            let Some(Within(_, b, _, _) | Offset(_, b, _, _)) = self.def(r).made else {
+                return None
+            };
+            v = b
+        }
+        if let Val::Slot(s) = v { Some(s) } else { None }
+    }
+
+    // The variable of `v`, a register, a slot or a parameter.
+    fn var_of(&mut self, v: Val) -> Option<VarId> with Alloc, Panic {
+        match v {
+            Val::Slot(s) => Some(VarId(s.0)),
+            Param(i) => Some(self.param(i)),
+            Val::Reg(r) => {
+                let d = self.def(r);
+                if d.var.is_some() { return d.var };
+                let x = Var { val: v, rep: Some(d.rep), ..room(bytes(d.rep), align_of(d.rep)) };
+                d.var = Some(self.vars.push(Var { home: Some(d.piece), ..x }));
+                self.regs[usize::from(r.0)] = Some(d);
+                d.var
+            },
+            _ => None,
+        }
+    }
+}
+
+// The instruction that makes `d`, where it is cheaper than a load: a fixed offset.
+fn again(d: Def) -> Option<Inst> {
+    match d.made? {
+        Within(_, _, Bits(_), _) | Offset(_, _, Bits(_), _) => d.made,
+        _ => None,
+    }
+}
+
+fn room(size: u64, align: u64) -> Var {
+    Var {
+        val: Val::Undef,
+        rep: None,
+        size,
+        align,
+        home: None,
+        shared: false,
+        anywhere: false,
+        unmade: false,
+        until: None,
+        writes: 0,
+        partly: false,
+        firm: false,
+        crosses: false,
+        kept: false,
+        at: None,
+    }
+}
+
+pub fn align_of(r: Rep) -> u64 {
+    match r {
+        View => 8,
+        _ => bytes(r),
+    }
+}
+
+// Where a frame holds the parameters of `f`, which is seated.
+pub fn param_at(w: &Work, f: usize, i: usize) -> u64 with Panic {
+    let g = w.funs[f];
+    let at = if w.is_task(f) { HEADER } else { 8 };
+    for k in 0..i {
+        let r = w.reps[g.params.at + k];
+        at = at.next_multiple_of(align_of(r)) + bytes(r)
+    }
+    if i < g.params.len { at.next_multiple_of(align_of(w.reps[g.params.at + i])) } else { at }
+}
+
+// What an instruction does to a variable, in the order it does it.
+enum Act: forget copy {
+    Reads(VarId),
+    // Whether it writes all of it.
+    Writes(VarId, Bool),
+    // It holds nothing before here.
+    Made(VarId),
+    // It is in use from here, and no more, whoever names it.
+    Starts(VarId),
+    Ends(VarId),
+    // The suspension of this row.
+    Parts(usize),
+}
+
+struct Edge: forget copy {
+    from: u32,
+    to: u32,
+    // Whether the function called may come back at once, with nothing suspended.
+    runs_on: Bool,
+    // The next edge from the same block, and to the same one.
+    after: Option<usize>,
+    before: Option<usize>,
+}
+
+// The blocks of a function's pieces, numbered over all of them: a label starts one, and so does
+// what follows a suspension.
+struct Scan {
+    // Rows of `Work::code`.
+    code: Buf<Run>,
+    acts: Buf<Act>,
+    acts_of: Buf<Run>,
+    edges: Buf<Edge>,
+    after: Buf<Option<usize>>,
+    before: Buf<Option<usize>>,
+    // By piece: the variables it, or one that stands in it, names of one it stands in.
+    names: Buf<BitSet<VarId>>,
+}
+
+// What is in use where each block starts and where it ends.
+struct Sets {
+    ins: Buf<BitSet<VarId>>,
+    outs: Buf<BitSet<VarId>>,
+}
+
+// The plan of `f`'s frame but for the frames of what it calls, whose sizes are not known yet.
+pub fn plan(m: &Mir, w: &mut Work, f: usize) -> Plan with Alloc, Panic {
+    let g = w.funs[f];
+    let pieces = w.of[f];
+    let p = Plan {
+        first: pieces.at,
+        vars: Table::new(),
+        slots: g.slots.len,
+        regs: Buf::new(),
+        label_in: Buf::new(),
+        label_at: Buf::new(),
+        parts: Buf::new(),
+        starts: Buf::new(),
+        parts_of: Buf::new(),
+        begins: Buf::new(),
+        cells: Buf::new(),
+        past: Buf::new(),
+        lists: Buf::new(),
+        near: Buf::new(),
+        direct: w.stepped(f) && !w.is_seated(f),
+        stateless: false,
+        size: None,
+        align: 16,
+    };
+    for s in g.slots.of(&m.slots), i in 0u32.. {
+        p.vars.push(Var { val: Val::Slot(Slot(i)), ..room(s.size, s.align) });
+    };
+    for &r in g.params.of(&w.reps), i in 0u32.. {
+        let x = Var { val: Param(i), rep: Some(r), ..room(bytes(r), align_of(r)) };
+        p.vars.push(Var { home: Some(pieces.at), ..x });
+    };
+    let s = Scan {
+        code: Buf::new(),
+        acts: Buf::new(),
+        acts_of: Buf::new(),
+        edges: Buf::new(),
+        after: Buf::new(),
+        before: Buf::new(),
+        names: Buf::new(),
+    };
+    for u in pieces.at..pieces.at + pieces.len {
+        blocks(m, w, u, &mut p, &mut s);
+        s.names.push(BitSet::new());
+        p.past.push(0)
+    };
+    for u in pieces.at..pieces.at + pieces.len {
+        if w.pieces[u].of.is_some() { leaving(w, u, &p) }
+    };
+    for u in pieces.at..pieces.at + pieces.len { named(m, w, u, &mut p, &mut s) };
+    for u in pieces.at..pieces.at + pieces.len { outlived(w, u, &mut p) };
+    for u in pieces.at..pieces.at + pieces.len {
+        let from = p.parts.len();
+        acts(m, w, u, &mut p, &mut s);
+        p.parts_of.push(Run { at: from, len: p.parts.len() - from })
+    };
+    p.stateless = p.direct && p.parts(p.first).len() == 1;
+    joined(w, f, &p, &mut s);
+    let across: Buf<BitSet<VarId>> = Buf::new();
+    for _ in &p.parts { across.push(BitSet::new()) };
+    let (read, held): (Buf<Sets>, Buf<Sets>) = (Buf::new(), Buf::new());
+    for u in pieces.at..pieces.at + pieces.len {
+        let span = span_of(&p, &s, u);
+        read.push(read_later(&s, span, true));
+        held.push(held_open(&s, span));
+        crossed(&mut p, &s, span, &read[u - pieces.at], &held[u - pieces.at], &mut across)
+    };
+    settled(w, f, &mut p);
+    for _ in 0..p.vars.len() { p.near.push(BitSet::new()) };
+    for u in pieces.at..pieces.at + pieces.len {
+        let k = u - pieces.at;
+        beside(&mut p, &s, u, &read[k], &held[k]);
+        loaded(w, &mut p, &s, u, &across)
+    };
+    for v in p.vars.ids() {
+        let of = p.near[v.index()].clone();
+        for o in &of {
+            p.near[o.index()].insert(v);
+        }
+    };
+    p
+}
+
+// The blocks of piece `u`.
+fn span_of(p: &Plan, s: &Scan, u: usize) -> Run with Panic {
+    let k = u - p.first;
+    let at = usize::from(p.starts[k]);
+    let end = if k + 1 < p.starts.len() { usize::from(p.starts[k + 1]) } else { s.code.len() };
+    Run { at, len: end - at }
+}
+
+// Finds the blocks of piece `u`, its labels and where each of its registers is written.
+fn blocks(m: &Mir, w: &Work, u: usize, p: &mut Plan, s: &mut Scan) with Alloc, Panic {
+    let code = w.pieces[u].code;
+    let block = u32::try_from(s.code.len()).expect("a function's blocks");
+    p.starts.push(block);
+    let from = code.at;
+    for k in code.at..code.at + code.len {
+        let i = w.code[k];
+        if let Inst::Label(l) = i {
+            s.code.push(Run { at: from, len: k - from });
+            from = k;
+            block += 1;
+            let l = usize::from(l.0);
+            while p.label_in.len() <= l {
+                p.label_in.push(None);
+                p.label_at.push(0)
+            };
+            p.label_in[l] = Some(u);
+            p.label_at[l] = block
+        };
+        if w.parts(i) {
+            s.code.push(Run { at: from, len: k + 1 - from });
+            from = k + 1;
+            block += 1
+        };
+        each_def(m, i, |d, rep| {
+            let d = usize::from(d.0);
+            while p.regs.len() <= d { p.regs.push(None) };
+            let made = if i is Within(_, _, _, _) | Offset(_, _, _, _) { Some(i) } else { None };
+            p.regs[d] = Some(Def { rep, block, piece: u, made, var: None })
+        });
+        if let Inst::Fresh(n) = i { p.vars.at_mut(VarId(n.0)).home = Some(u) }
+    };
+    s.code.push(Run { at: from, len: code.at + code.len - from })
+}
+
+// Notes the labels the code of continuation `u` jumps out to.
+fn leaving(w: &mut Work, u: usize, p: &Plan) with Alloc, Panic {
+    let code = w.pieces[u].code;
+    for k in code.at..code.at + code.len {
+        for &l in &w.targets(w.pieces[u].fun, w.code[k]) {
+            if p.label_in(l) != Some(u) && !w.exits[u].contains(&l) { w.exits[u].push(l) }
+        }
+    }
+}
+
+// Notes that piece `u` names variable `n`.
+fn name(w: &Work, p: &mut Plan, s: &mut Scan, u: usize, n: VarId) with Alloc, Panic {
+    let x = p.vars.at_mut(n);
+    let home = x.home ?? {
+        x.home = Some(u);
+        x.unmade = true;
+        return
+    };
+    if home == u { return };
+    x.shared = true;
+    if !w.inside(u, home) {
+        x.anywhere = true;
+        return
+    };
+    let at = u;
+    while at != home {
+        s.names[at - p.first].insert(n);
+        at = w.pieces[at].around ?? break
+    }
+}
+
+// Has slot `s` reached by its address up to `until`, if not longer already.
+fn lengthened(m: &Mir, p: &mut Plan, s: Slot, until: Until) with Panic {
+    let until = match until {
+        Until::Closure(c) => if m.kept.contains(c) { Until::End } else { Until::Value },
+        _ => until,
+    };
+    let x = p.vars.at_mut(VarId(s.0));
+    if let Some(t) = x.until { if until.within(t) { return } };
+    x.until = Some(until)
+}
+
+// Finds which variables piece `u` names, and of which slots an address gets out.
+fn named(m: &Mir, w: &Work, u: usize, p: &mut Plan, s: &mut Scan) with Alloc, Panic {
+    let ops: Buf<(Val, Use)> = Buf::new();
+    let span = span_of(p, s, u);
+    for b in span.at..span.at + span.len {
+        let block = u32::try_from(b).expect("a function's blocks");
+        for &i in s.code[b].of(&w.code) {
+            match i {
+                Inst::Lent(v, until) => {
+                    if let Some(n) = p.under(v) { lengthened(m, p, n, until) };
+                    continue
+                },
+                Inst::Open(k, _) => {
+                    lengthened(m, p, k, Until::Block);
+                    name(w, p, s, u, VarId(k.0));
+                    p.vars.at_mut(VarId(k.0)).shared = true
+                },
+                _ => (),
+            };
+            let parts = w.parts(i);
+            each_operand(m, w, i, |v, how| ops.push((v, how)));
+            while let Some((v, how)) = ops.pop() {
+                if let Some(n) = p.under(v) {
+                    name(w, p, s, u, VarId(n.0));
+                    let x = p.vars.at_mut(VarId(n.0));
+                    match how {
+                        Seen | Read => (),
+                        Use::Written(k) => {
+                            x.writes += 1;
+                            x.partly |= !whole(*x, v, k)
+                        },
+                        Kept => lengthened(m, p, n, Until::Block),
+                        Handed => {
+                            x.partly = true;
+                            x.firm |= parts
+                        },
+                    }
+                };
+                let at = read_at(i, parts, block);
+                let v = p.seen(v, at);
+                let far = match v {
+                    Val::Reg(r) => p.def(r).block != at,
+                    Val::Slot(_) | Param(_) => true,
+                    _ => false,
+                };
+                if far { if let Some(n) = p.var_of(v) { name(w, p, s, u, n) } }
+            }
+        }
+    }
+}
+
+// Whether writing `k` bytes at `v`, an address in slot `x`, writes all of it.
+fn whole(x: Var, v: Val, k: Val) -> Bool {
+    if let (Val::Slot(_), Bits(k)) = (v, k) { x.size <= k } else { false }
+}
+
+// What the value of a `with`, or a task, may lead to outlives the continuation that made it.
+fn outlived(w: &Work, u: usize, p: &mut Plan) with Panic {
+    if w.pieces[u].of.is_some() {
+        for v in p.vars.ids() {
+            let x = p.vars.at_mut(v);
+            if x.until is Some(Until::End) && x.home == Some(u) {
+                x.shared = true;
+                x.anywhere = true
+            }
+        }
+    };
+    for &i in w.pieces[u].code.of(&w.code) {
+        let Inst::Over(a, z, Until::Block) = i else { continue };
+        for n in a.0..z.0 {
+            let x = p.vars.at_mut(VarId(n));
+            if x.until is Some(Until::Value) && x.home.is_some() && x.home != Some(u) {
+                x.shared = true;
+                x.anywhere = true
+            }
+        }
+    }
+}
+
+// The block instruction `i` of block `block` reads its operands in: a step is repeated with them where
+// its piece goes on.
+fn read_at(i: Inst, parts: Bool, block: u32) -> u32 with Panic {
+    if parts && i is Step(_, _, _, _, _) { block + 1 } else { block }
+}
+
+// Writes down what the code of piece `u` does to its variables, and its suspensions.
+fn acts(m: &Mir, w: &Work, u: usize, p: &mut Plan, s: &mut Scan) with Alloc, Panic {
+    let ops: Buf<(Val, Use)> = Buf::new();
+    // The registers a call that parts its block writes, where the next one starts.
+    let late: Buf<VarId> = Buf::new();
+    let span = span_of(p, s, u);
+    let chunk = false;
+    for b in span.at..span.at + span.len {
+        let block = u32::try_from(b).expect("a function's blocks");
+        let from = s.acts.len();
+        while let Some(n) = late.pop() { s.acts.push(Writes(n, true)) };
+        if b == span.at {
+            // One never said to be made may hold something from the start.
+            for (n, x) in p.vars.enumerate() {
+                if x.home == Some(u) && x.unmade && x.until is Some(_) { s.acts.push(Starts(n)) };
+                if u == p.first && p.direct && x.val is Param(_) { s.acts.push(Writes(n, true)) }
+            }
+        };
+        for k in s.code[b].at..s.code[b].at + s.code[b].len {
+            let i = w.code[k];
+            match i {
+                Inst::Fresh(n) => {
+                    let n = VarId(n.0);
+                    s.acts.push(if p.vars.at(n).until.is_some() { Starts(n) } else { Made(n) });
+                    continue
+                },
+                Inst::Lent(_, _) => continue,
+                Inst::Over(a, z, until) => {
+                    ended(w, u, p, s, a, z, until);
+                    continue
+                },
+                Inst::Open(k, _) => {
+                    let inner = s.names[w.piece_at(w.pieces[u].fun, k) - p.first].clone();
+                    for n in &inner {
+                        let x = p.vars.at(n);
+                        if x.home == Some(u) && x.until.is_none() {
+                            s.acts.push(Reads(n));
+                            s.acts.push(Starts(n))
+                        }
+                    };
+                    continue
+                },
+                Chunk(_, _) => chunk = true,
+                _ => (),
+            };
+            each_operand(m, w, i, |v, how| ops.push((v, how)));
+            let parts = w.parts(i);
+            let uses = Run { at: p.lists.len(), len: 0 };
+            let writes: Buf<Act> = Buf::new();
+            while let Some((v, how)) = ops.pop() {
+                if let Some(n) = p.under(v) {
+                    let n = VarId(n.0);
+                    let x = *p.vars.at(n);
+                    if x.until.is_none() {
+                        match how {
+                            Seen => (),
+                            Read | Handed | Kept => s.acts.push(Reads(n)),
+                            Use::Written(k) => writes.push(Writes(n, whole(x, v, k))),
+                        }
+                    };
+                    if parts && !(how is Seen) { p.lists.push(n) }
+                };
+                let v = p.seen(v, read_at(i, parts, block));
+                let n = match v {
+                    Val::Reg(r) => p.def(r).var ?? continue,
+                    Param(i) => p.param(i),
+                    _ => continue,
+                };
+                if parts && i is Step(_, _, _, _, _) && !(how is Seen) { p.lists.push(n) };
+                s.acts.push(Reads(n))
+            };
+            s.acts.append(&mut writes);
+            each_def(m, i, |d, _| {
+                if let Some(n) = p.def(d).var {
+                    if parts { late.push(n) } else { s.acts.push(Writes(n, true)) }
+                }
+            });
+            if parts {
+                uses.len = p.lists.len() - uses.at;
+                s.acts.push(Parts(p.parts.len()));
+                let part = suspension(w, u, p, i, uses, chunk);
+                p.parts.push(part)
+            };
+            if i is Inst::Call(_, _, _, _) { chunk = false }
+        };
+        s.acts_of.push(Run { at: from, len: s.acts.len() - from })
+    }
+}
+
+// What the suspension at `i` of piece `u` needs room for: a call's frame, or where it is.
+fn suspension(w: &Work, u: usize, p: &mut Plan, i: Inst, uses: Run, chunk: Bool) -> Part with
+    Alloc,
+    Panic,
+{
+    let none = Run { at: 0, len: 0 };
+    let part = Part {
+        saves: none,
+        again: none,
+        loads: none,
+        uses,
+        callee: None,
+        area: None,
+        held: None,
+    };
+    let Inst::Call(_, _, g, _) = i else { return part };
+    let g = usize::from(g.0);
+    let away = w.recurses(w.pieces[u].fun, g, chunk);
+    let own = Var { home: Some(u), kept: true, ..room(24, 8) };
+    if away || chunk { part.held = Some(p.vars.push(own)) };
+    if !away {
+        part.callee = Some(g);
+        part.area = Some(p.vars.push(own))
+    };
+    part
+}
+
+// The slots from `a` up to `z` that last no longer than `until` are over in piece `u`, and what the
+// continuations headed at one named.
+fn ended(w: &Work, u: usize, p: &Plan, s: &mut Scan, a: Slot, z: Slot, until: Until) with
+    Alloc,
+    Panic,
+{
+    for c in p.first + 1..p.first + p.starts.len() {
+        let Some((k, _)) = w.pieces[c].of else { continue };
+        if k.0 < a.0 || z.0 <= k.0 || w.pieces[c].around != Some(u) { continue };
+        let inner = s.names[c - p.first].clone();
+        for n in &inner {
+            let x = p.vars.at(n);
+            if x.home == Some(u) && x.until.is_none() { s.acts.push(Ends(n)) }
+        }
+    };
+    for n in a.0..z.0 {
+        let n = VarId(n);
+        if let Some(t) = p.vars.at(n).until { if t.within(until) { s.acts.push(Ends(n)) } }
+    }
+}
+
+// Finds where each block goes on.
+fn joined(w: &Work, f: usize, p: &Plan, s: &mut Scan) with Alloc, Panic {
+    for _ in &s.code {
+        s.after.push(None);
+        s.before.push(None)
+    };
+    for b in 0..s.code.len() {
+        let code = s.code[b];
+        if code.len == 0 { continue };
+        let i = w.code[code.at + code.len - 1];
+        let from = u32::try_from(b).expect("a function's blocks");
+        if w.parts(i) && !(i is Suspend(_, _, _) | Past(_, _, _)) {
+            edge(s, from, from + 1, true);
+            continue
+        };
+        if !ends(&i) { continue };
+        for &l in &w.targets(f, i) {
+            // One out of the piece ends its step.
+            let to = p.label_at[usize::from(l.0)];
+            if piece_of(p, to) == piece_of(p, from) { edge(s, from, to, !w.parts(i)) }
+        }
+    }
+}
+
+fn piece_of(p: &Plan, block: u32) -> usize with Panic {
+    let k = 0;
+    while k + 1 < p.starts.len() && p.starts[k + 1] <= block { k += 1 };
+    k
+}
+
+fn edge(s: &mut Scan, from: u32, to: u32, runs_on: Bool) with Alloc, Panic {
+    let (a, b) = (usize::from(from), usize::from(to));
+    s.edges.push(Edge { from, to, runs_on, after: s.after[a], before: s.before[b] });
+    s.after[a] = Some(s.edges.len() - 1);
+    s.before[b] = Some(s.edges.len() - 1)
+}
+
+fn sets(s: &Scan) -> Sets with Alloc {
+    let all = Sets { ins: Buf::new(), outs: Buf::new() };
+    for _ in &s.code {
+        all.ins.push(BitSet::new());
+        all.outs.push(BitSet::new())
+    };
+    all
+}
+
+// What of the blocks `span` is read later, past a suspension too where `across`, else only until the
+// piece suspends.
+fn read_later(s: &Scan, span: Run, across: Bool) -> Sets with Alloc, Panic {
+    let all = sets(s);
+    let stale: Buf<Bool> = Buf::new();
+    stale.resize(s.code.len(), true);
+    let more = true;
+    while more {
+        more = false;
+        for b in (span.at..span.at + span.len).iter().rev() {
+            if !stale[b] { continue };
+            stale[b] = false;
+            let live = all.outs[b].clone();
+            for a in s.acts_of[b].of(&s.acts).iter().rev() {
+                match *a {
+                    Reads(n) => {
+                        live.insert(n);
+                    },
+                    Writes(n, true) | Made(n) => {
+                        live.remove(n);
+                    },
+                    Writes(_, false) | Starts(_) | Ends(_) | Parts(_) => (),
+                }
+            };
+            let next = s.before[b];
+            while let Some(e) = next {
+                let x = s.edges[e];
+                next = x.before;
+                let to = usize::from(x.from);
+                if (across || x.runs_on) && all.outs[to].union_with(&live) {
+                    stale[to] = true;
+                    more = true
+                }
+            };
+            all.ins[b] = live
+        }
+    };
+    all
+}
+
+// What of the blocks `span` is in use between its `Starts` and its `Ends`.
+fn held_open(s: &Scan, span: Run) -> Sets with Alloc, Panic {
+    let all = sets(s);
+    let stale: Buf<Bool> = Buf::new();
+    stale.resize(s.code.len(), true);
+    let more = true;
+    while more {
+        more = false;
+        for b in span.at..span.at + span.len {
+            if !stale[b] { continue };
+            stale[b] = false;
+            let open = all.ins[b].clone();
+            for a in s.acts_of[b].of(&s.acts) {
+                match *a {
+                    Starts(n) => {
+                        open.insert(n);
+                    },
+                    Ends(n) => {
+                        open.remove(n);
+                    },
+                    Reads(_) | Writes(_, _) | Made(_) | Parts(_) => (),
+                }
+            };
+            let next = s.after[b];
+            while let Some(e) = next {
+                let x = s.edges[e];
+                next = x.after;
+                let to = usize::from(x.to);
+                if all.ins[to].union_with(&open) {
+                    stale[to] = true;
+                    more = true
+                }
+            };
+            all.outs[b] = open
+        }
+    };
+    all
+}
+
+// The suspension that ends block `b`, if one does.
+fn part_of(s: &Scan, b: usize) -> Option<usize> with Panic {
+    let Parts(n) = *s.acts_of[b].of(&s.acts).last()? else { return None };
+    Some(n)
+}
+
+// Notes what crosses each suspension of the blocks `span`.
+fn crossed(
+    p: &mut Plan,
+    s: &Scan,
+    span: Run,
+    read: &Sets,
+    held: &Sets,
+    across: &mut Buf<BitSet<VarId>>,
+) with Alloc, Panic {
+    for b in span.at..span.at + span.len {
+        let Some(n) = part_of(s, b) else { continue };
+        let all = read.outs[b].clone();
+        all.union_with(&held.outs[b]);
+        for &v in p.parts[n].uses.of(&p.lists) {
+            all.insert(v);
+        };
+        for v in &all {
+            p.vars.at_mut(v).crosses = true;
+            // An address kept in the frame leads to what stays where it is.
+            let of = p.vars.at(v).val;
+            if let (Val::Reg(_), Some(k)) = (of, p.under(of)) {
+                p.vars.at_mut(VarId(k.0)).firm = true
+            }
+        };
+        across[n] = all
+    }
+}
+
+// Says of each variable of `f` whether the frame has room for it.
+fn settled(w: &Work, f: usize, p: &mut Plan) with Panic {
+    for v in p.vars.ids() {
+        let x = p.vars.at_mut(v);
+        x.kept |= x.shared || x.crosses;
+        if let (Param(i), true) = (x.val, w.is_seated(f)) {
+            x.kept = true;
+            x.at = Some(param_at(w, f, usize::from(i)))
+        }
+    }
+}
+
+// Whether slot `x` is in the frame alone.
+fn resident(x: Var) -> Bool {
+    x.kept && (x.shared || x.firm || x.until is Some(_) || SMALL < x.size)
+}
+
+// Whether slot `x`, which has a cell, is stored in the frame where it is written: once, and whole.
+fn through(x: Var) -> Bool {
+    x.crosses && x.writes == 1 && !x.partly
+}
+
+// Notes which variables of piece `u` are in use at one time.
+fn beside(p: &mut Plan, s: &Scan, u: usize, read: &Sets, held: &Sets) with Alloc, Panic {
+    let span = span_of(p, s, u);
+    let own: BitSet<VarId> = BitSet::new();
+    for v in p.vars.ids() {
+        let x = p.vars.at(v);
+        if x.kept && !x.anywhere && x.home == Some(u) {
+            own.insert(v);
+        }
+    };
+    if own.is_empty() { return };
+    // What holds something where the piece starts was written by whoever started it.
+    let all = read.ins[span.at].clone();
+    all.union_with(&held.ins[span.at]);
+    for v in &all { meets(p, &own, v, &all) };
+    for b in span.at..span.at + span.len {
+        let open = held.ins[b].clone();
+        let acts = s.acts_of[b].of(&s.acts);
+        // Which `Starts` and `Ends` changed something, to go back over them.
+        let changed: Buf<Bool> = Buf::new();
+        for a in acts {
+            changed.push(match *a {
+                Starts(n) => open.insert(n),
+                Ends(n) => open.remove(n),
+                _ => false,
+            })
+        };
+        let live = read.outs[b].clone();
+        for i in (0..acts.len()).iter().rev() {
+            match acts[i] {
+                Reads(n) => {
+                    live.insert(n);
+                },
+                Writes(n, whole) => {
+                    meets(p, &own, n, &live);
+                    meets(p, &own, n, &open);
+                    if whole {
+                        live.remove(n);
+                    }
+                },
+                Made(n) => {
+                    if live.contains(n) {
+                        meets(p, &own, n, &live);
+                        meets(p, &own, n, &open)
+                    };
+                    live.remove(n);
+                },
+                Starts(n) => {
+                    meets(p, &own, n, &live);
+                    meets(p, &own, n, &open);
+                    if changed[i] {
+                        open.remove(n);
+                    }
+                },
+                Ends(n) => {
+                    if changed[i] {
+                        open.insert(n);
+                    }
+                },
+                Parts(n) => {
+                    let part = p.parts[n];
+                    let all = live.clone();
+                    all.union_with(&open);
+                    for &v in part.uses.of(&p.lists) {
+                        all.insert(v);
+                    };
+                    for v in [part.area, part.held] {
+                        if let Some(v) = v {
+                            meets(p, &own, v, &all);
+                            all.insert(v);
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+// Variable `v`, one of `own` or of no matter, is in use at one time with those of `own` in `with`.
+fn meets(p: &mut Plan, own: &BitSet<VarId>, v: VarId, others: &BitSet<VarId>) with Alloc, Panic {
+    if !own.contains(v) { return };
+    let near = &mut p.near[v.index()];
+    near.union_with(others);
+    near.intersect_with(own);
+    near.remove(v);
+}
+
+// Finds what of piece `u` has a cell, and what is stored and loaded at each of its suspensions.
+fn loaded(w: &Work, p: &mut Plan, s: &Scan, u: usize, across: &Buf<BitSet<VarId>>) with
+    Alloc,
+    Panic,
+{
+    let span = span_of(p, s, u);
+    let steps = w.steps(u);
+    let cells: BitSet<VarId> = BitSet::new();
+    for b in span.at..span.at + span.len {
+        for a in s.acts_of[b].of(&s.acts) {
+            let (Reads(n) | Writes(n, _)) = *a else { continue };
+            let x = *p.vars.at(n);
+            let has = match x.val {
+                Val::Reg(_) => { if x.home == Some(u) { x.crosses } else { !x.anywhere } },
+                Param(_) => steps && (x.crosses || !p.direct || u != p.first),
+                _ => false,
+            };
+            if has {
+                cells.insert(n);
+            }
+        }
+    };
+    for v in 0..p.slots {
+        let x = p.vars.as_slice()[v];
+        if x.home == Some(u) && !resident(x) {
+            if let Some(v) = VarId::of(v) {
+                cells.insert(v);
+            }
+        }
+    };
+    let soon = read_later(s, span, false);
+    let from = p.lists.len();
+    if steps { listed(p, &cells, &soon.ins[span.at]) };
+    p.begins.push(Run { at: from, len: p.lists.len() - from });
+    for b in span.at..span.at + span.len {
+        let Some(n) = part_of(s, b) else { continue };
+        let part = p.parts[n];
+        let again: BitSet<VarId> = BitSet::new();
+        for &v in part.uses.of(&p.lists) {
+            if p.vars.at(v).val is Val::Reg(_) | Param(_) && cells.contains(v) {
+                again.insert(v);
+            }
+        };
+        part.again.at = p.lists.len();
+        for v in &again { p.lists.push(v) };
+        part.again.len = p.lists.len() - part.again.at;
+        // Of what a call answers, nothing is loaded.
+        let on = s.after[b].expect("a piece goes on where it suspended");
+        let needed = soon.ins[usize::from(s.edges[on].to)].clone();
+        needed.difference_with(&again);
+        part.saves.at = p.lists.len();
+        for v in &across[n] {
+            let x = *p.vars.at(v);
+            if x.val is Val::Slot(_) && cells.contains(v) && !through(x) { p.lists.push(v) }
+        };
+        part.saves.len = p.lists.len() - part.saves.at;
+        part.loads = part.saves;
+        listed(p, &cells, &needed);
+        part.loads.len = p.lists.len() - part.loads.at;
+        p.parts[n] = part
+    };
+    p.cells.push(cells)
+}
+
+// Lists the variables of `of` that have cells, and are in the frame wherever they are in use.
+fn listed(p: &mut Plan, cells: &BitSet<VarId>, of: &BitSet<VarId>) with Alloc, Panic {
+    for v in of {
+        let x = *p.vars.at(v);
+        if cells.contains(v) && (!(x.val is Val::Slot(_)) || through(x)) { p.lists.push(v) }
+    }
+}
+
+// The extent and alignment of the frame of `f`, which is laid out here: a cycle of calls ends at one
+// that takes its frame from the heap.
+pub fn size_of(w: &Work, plans: &mut Buf<Option<Plan>>, f: usize) -> (u64, u64) with Alloc, Panic {
+    let p = plans[f].as_ref().expect("a function with a frame is planned");
+    if let Some(n) = p.size { return (n, p.align) };
+    let calls: Buf<(usize, VarId)> = Buf::new();
+    for x in &p.parts { if let (Some(g), Some(v)) = (x.callee, x.area) { calls.push((g, v)) } };
+    for &(g, v) in &calls {
+        let (size, align) = size_of(w, plans, g);
+        let p = plans[f].as_mut().expect("a function with a frame is planned");
+        let x = p.vars.at_mut(v);
+        x.size = size;
+        x.align = align
+    };
+    let p = plans[f].as_mut().expect("a function with a frame is planned");
+    laid_out(w, f, p)
+}
+
+fn laid_out(w: &Work, f: usize, p: &mut Plan) -> (u64, u64) with Alloc, Panic {
+    // The word where a function goes on is its frame's first.
+    let low = if w.stepped(f) && !p.stateless { 8 } else { 0 };
+    let end = if w.is_seated(f) { param_at(w, f, w.funs[f].params.len) } else { low };
+    // What any piece may use at any time is beside everything.
+    let always: Buf<(u64, u64)> = Buf::new();
+    for v in p.vars.ids() {
+        let x = p.vars.at_mut(v);
+        if !x.kept || !x.anywhere { continue };
+        let at = end.next_multiple_of(x.align);
+        x.at = Some(at);
+        end = at + x.size;
+        always.push((at, end));
+        if p.align < x.align { p.align = x.align }
+    };
+    let task = w.is_task(f);
+    if task {
+        // Its header is where its frame starts, and what it keeps goes last.
+        let (k, _) = w.pieces[p.first + 1].of.expect("a task is one continuation");
+        p.vars.at_mut(VarId(k.0)).at = Some(0)
+    };
+    let (n, align) = placed(w, p, p.first, if task { end } else { low }, &always);
+    end = end.max(n);
+    if p.align < align { p.align = align };
+    if task {
+        let (n, align) = placed(w, p, p.first + 1, 0, &Buf::new());
+        let at = end.next_multiple_of(align);
+        p.past[1] = at;
+        end = at + n;
+        if p.align < align { p.align = align }
+    };
+    moved(w, p, p.first, 0);
+    let size = end.next_multiple_of(p.align);
+    p.size = Some(size);
+    (size, p.align)
+}
+
+// Gives each variable of piece `u` its room, past the first `low` bytes and beside `always`, the
+// largest first; and after each header what its continuation keeps. Their extent and alignment.
+fn placed(w: &Work, p: &mut Plan, u: usize, low: u64, always: &Buf<(u64, u64)>) -> (u64, u64) with
+    Alloc,
+    Panic,
+{
+    for c in u + 1..p.first + p.starts.len() {
+        if w.pieces[c].around != Some(u) { continue };
+        let Some((k, _)) = w.pieces[c].of else { continue };
+        if p.vars.at(VarId(k.0)).at.is_some() { continue };
+        let (n, align) = placed(w, p, c, 0, &Buf::new());
+        let past = HEADER.next_multiple_of(align);
+        p.past[c - p.first] = past;
+        let x = p.vars.at_mut(VarId(k.0));
+        x.size = past + n;
+        x.align = if align < 8 { 8 } else { align }
+    };
+    let mine: Buf<VarId> = Buf::new();
+    let (end, most) = (low, 1u64);
+    for v in p.vars.ids() {
+        let x = p.vars.at(v);
+        if !x.kept || x.anywhere || x.home != Some(u) { continue };
+        if x.at.is_none() { mine.push(v) }
+    };
+    mine.sort_by(|a, b| p.vars.at(*b).size < p.vars.at(*a).size);
+    for &v in &mine {
+        let x = *p.vars.at(v);
+        // The rooms it may not touch, in order.
+        let taken = always.clone();
+        for o in &p.near[v.index()] {
+            let y = p.vars.at(o);
+            if let Some(at) = y.at { taken.push((at, at + y.size)) }
+        };
+        taken.sort_by(|a, b| a.0 < b.0);
+        let at = low.next_multiple_of(x.align);
+        for &(from, to) in &taken {
+            if at + x.size <= from { break };
+            if at < to { at = to.next_multiple_of(x.align) }
+        };
+        p.vars.at_mut(v).at = Some(at);
+        if end < at + x.size { end = at + x.size };
+        if most < x.align { most = x.align }
+    };
+    (end, most)
+}
+
+// Moves what piece `u` keeps, and what stands in it, to start at `by`.
+fn moved(w: &Work, p: &mut Plan, u: usize, by: u64) with Panic {
+    for v in p.vars.ids() {
+        let x = p.vars.at_mut(v);
+        if x.kept && !x.anywhere && x.home == Some(u) { x.at = x.at.map(|at| at + by) }
+    };
+    for c in u + 1..p.first + p.starts.len() {
+        if w.pieces[c].around != Some(u) { continue };
+        let Some((k, _)) = w.pieces[c].of else { continue };
+        moved(w, p, c, p.at(VarId(k.0)) + p.past[c - p.first])
+    }
+}

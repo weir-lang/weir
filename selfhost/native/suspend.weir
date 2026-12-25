@@ -22,7 +22,7 @@ use native::task::{over};
 use native::value::{arg, store, unit, room_for};
 use native::with::{caught, clause_of, ended_by, enter, laid_from, run_finally, suspends};
 use native::pool::{begin_unit, hand_cells, moved, take_cells};
-use native::slots::{completed, holds, holds_table, ran_in, runs, task_of};
+use native::slots::{completed, holds, holds_table, ran_in, running, task_of};
 use native::mir::{Mir, Build, Code, Val, Rep, Rt, Test, Case, Label, Slot, Delim};
 use native::mir::{FunId, Inst as Do};
 use native::mir::{LINK, ASK, EXIT, VALUE, HEADER, ASKED, SHIELDED, ANSWER};
@@ -33,7 +33,8 @@ use refuse::{Refuse};
 const CANCELLED: u64 = 18446744073709551615;
 
 // The type of the `with` handler `h` is installed by.
-pub fn answer_of(cx: &Cx, h: HandlerAt) -> TyId with Panic {
+pub fn answer_of(cx: &Cx, h: HandlerAt) -> TyId with Panic, Refuse {
+    cx.alone();
     let t = cx.answers.get(&h).copied().expect("a clause runs for a `with` lowered before it");
     // One that never ends is left with nothing.
     if t == NEVER { UNIT } else { t }
@@ -45,15 +46,23 @@ fn answer_at(cx: &mut Cx, idx: &Index, t: TyId) -> u64 with Alloc, Panic, Refuse
 }
 
 // Where an ask of op `n` of `h`, answered with a `ret`, holds its arguments, and its extent and
-// alignment.
+// alignment. The answer goes where they were: the clause takes them out before it can answer.
 fn asked(cx: &mut Cx, idx: &Index, h: HandlerAt, n: u32, ret: TyId) -> (Buf<Placed>, u64, u64) with
     Alloc,
     Panic,
     Refuse,
 {
     let l = cx.layout(idx, ret);
-    let at = answer_at(cx, idx, ret) + l.size;
-    laid_from(cx, idx, h, n, at, if l.align < 8 { 8 } else { l.align })
+    let end = answer_at(cx, idx, ret) + l.size;
+    let (parts, size, align) = laid_from(
+        cx,
+        idx,
+        h,
+        n,
+        ANSWER,
+        if l.align < 8 { 8 } else { l.align },
+    );
+    (parts, size.max(end), align)
 }
 
 // The literals `fns` a perform of op `n` of `h` handed its clause. The clause runs in the handler's
@@ -117,6 +126,7 @@ pub fn ask(
     ret: TyId,
     to: To,
 ) -> Out with Alloc, Panic, Code, Refuse {
+    cx.alone();
     let (parts, size, align) = asked(cx, idx, h, n, ret);
     let a = Val::Slot(slot(size, align));
     put(Do::Store(Rep::Ptr, word, a, 8));
@@ -143,7 +153,10 @@ pub fn ask(
 
 // The code of a continuation, being written: what leaves it ends the step.
 #[on_abort = unended]
-pub struct Stepped: linear {}
+pub struct Stepped: linear {
+    // The unwind word's of the code around: the two may unwind at one time.
+    around: Slot,
+}
 
 fn unended(s: Stepped) {
     discard s
@@ -153,17 +166,20 @@ fn unended(s: Stepped) {
 pub fn opened(cx: &mut Cx, k: Slot, h: HandlerAt) -> Stepped with Alloc, Code {
     open(k, Delim(h.0));
     cx.push(Part::Driven);
-    Stepped {}
+    let around = cx.here.word;
+    cx.here.word = slot(8, 8);
+    Stepped { around }
 }
 
 pub fn closed(cx: &mut Cx, code: Stepped) with Panic, Code {
-    discard code;
+    let Stepped { around } = code;
     put(Do::Return(Val::Null, None));
     let s = cx.here.scopes.pop().expect("the continuation's scope is open");
     if s.entered {
         put(Do::Label(s.pad));
         put(Do::Return(load(Rep::Ptr, Val::Slot(cx.here.word), 8), None))
     };
+    cx.here.word = around;
     close()
 }
 
@@ -288,20 +304,36 @@ pub fn drive(
             stops: if decl.executor { Some(Val::Slot(slot(1, 1))) } else { None },
             again: label(),
             by,
-            was: None,
+            ran: None,
         };
         put(Do::Store(Rep::Ptr, Val::Param(1), d.k, 8));
         put(Do::Store(Rep::I8, Val::Param(2), d.how, 1));
         if let Some(s) = d.stops { put(Do::Store(Rep::I8, Val::Bits(0), s, 1)) };
-        d.was = ran_in(cx, idx, h, word, Val::Param(1)).map(|t| {
-            let at = Val::Slot(slot(8, 8));
-            put(Do::Store(Rep::Ptr, t, at, 8));
-            at
+        d.ran = running(cx, idx, h, word).map(|at| {
+            let (cell, was) = (Val::Slot(slot(8, 8)), Val::Slot(slot(8, 8)));
+            put(Do::Store(Rep::Ptr, at, cell, 8));
+            put(Do::Store(Rep::Ptr, ran_in(at, Val::Param(1)), was, 8));
+            Ran { cell, was }
         });
         steps(cx, idx, d);
         cx.close()
     };
     m.finish()
+}
+
+// What a `drive` knows of the task it is run in, where its handler asks: the slots that hold where
+// this thread says which task it runs, which is another thread's once the `drive` has suspended,
+// and which that was before (`native::slots::ran_in`).
+struct Ran: forget copy {
+    cell: Val,
+    was: Val,
+}
+
+impl Ran {
+    // Says that this thread runs `task`.
+    fn runs(self, task: Val) with Code {
+        put(Do::Store(Rep::Ptr, task, load(Rep::Ptr, self.cell, 8), 8))
+    }
 }
 
 // What the parts of a `drive` share.
@@ -320,14 +352,26 @@ struct Driver: forget copy {
     stops: Option<Val>,
     again: Label,
     by: Caller,
-    // Where the task this is run in is kept, where the handler asks (`native::slots::ran_in`).
-    was: Option<Val>,
+    ran: Option<Ran>,
 }
 
 // Ends the `drive` with word `u`.
-fn end(cx: &mut Cx, idx: &Index, d: Driver, u: Val) with Alloc, Panic, Code, Refuse {
-    if let Some(at) = d.was { runs(cx, idx, d.h, d.word, load(Rep::Ptr, at, 8)) };
+fn end(d: Driver, u: Val) with Code {
+    if let Some(r) = d.ran { r.runs(load(Rep::Ptr, r.was, 8)) };
     put(Do::Return(u, None))
+}
+
+// Finds again where this thread says which task it runs, past what may have suspended.
+fn moved_on(cx: &mut Cx, idx: &Index, d: Driver) with Alloc, Panic, Code, Refuse {
+    let Some(r) = d.ran else { return };
+    let (asks, on, moved) = (label(), label(), reg());
+    put(Do::Moved(moved));
+    put(Do::Branch(Val::Reg(moved), asks, on));
+    put(Do::Label(asks));
+    let at = running(cx, idx, d.h, d.word).expect("a handler that says which task runs");
+    put(Do::Store(Rep::Ptr, at, r.cell, 8));
+    put(Do::Jump(on));
+    put(Do::Label(on))
 }
 
 fn steps(cx: &mut Cx, idx: &Index, d: Driver) with Alloc, Panic, Code, Refuse {
@@ -341,11 +385,10 @@ fn steps(cx: &mut Cx, idx: &Index, d: Driver) with Alloc, Panic, Code, Refuse {
     put(Do::Store(Rep::I64, Val::Bits(CANCELLED), past(k, EXIT), 8));
     put(Do::Jump(step));
     put(Do::Label(step));
-    let to = match d.was {
+    let to = match d.ran {
         None => d.word,
-        Some(at) => {
-            let task = task_of(k, load(Rep::Ptr, at, 8));
-            runs(cx, idx, d.h, d.word, task);
+        Some(r) => {
+            r.runs(task_of(k, load(Rep::Ptr, r.was, 8)));
             // What it asks past the `with` is handed on below.
             Val::Null
         },
@@ -363,12 +406,12 @@ fn steps(cx: &mut Cx, idx: &Index, d: Driver) with Alloc, Panic, Code, Refuse {
     put(Do::Branch(test(Test::Eq, Rep::I64, e, Val::Bits(0)), whole, out));
     // The body jumped out of the `with`: this unwinds to it.
     put(Do::Label(out));
-    end(cx, idx, d, d.word);
+    end(d, d.word);
     put(Do::Label(whole));
     taken(cx, idx, d, load(Rep::Ptr, past(k, VALUE), 8));
     over(cx, idx, k, true);
     stopped(d);
-    end(cx, idx, d, Val::Null);
+    end(d, Val::Null);
     put(Do::Label(gone));
     let e = load(Rep::I64, past(k, EXIT), 8);
     let (mine, past_it) = (label(), label());
@@ -376,7 +419,7 @@ fn steps(cx: &mut Cx, idx: &Index, d: Driver) with Alloc, Panic, Code, Refuse {
     put(Do::Label(past_it));
     over(cx, idx, k, false);
     stopped(d);
-    end(cx, idx, d, u);
+    end(d, u);
     put(Do::Label(mine));
     over(cx, idx, k, true);
     stopped(d);
@@ -388,39 +431,41 @@ fn steps(cx: &mut Cx, idx: &Index, d: Driver) with Alloc, Panic, Code, Refuse {
         let size = cx.layout(idx, d.ty).size;
         put(Do::Fill(d.out, Val::Bits(0), Val::Bits(size)))
     };
-    end(cx, idx, d, Val::Null);
+    end(d, Val::Null);
     put(Do::Label(thrown));
     let (aborted, ended) = (label(), label());
     caught(cx, idx, d.h, d.decl, d.word, d.ty, d.out, aborted, ended);
     put(Do::Label(aborted));
     stopped(d);
     taken(cx, idx, d, load(Rep::Ptr, d.word, 8));
-    end(cx, idx, d, Val::Null);
+    end(d, Val::Null);
     put(Do::Label(ended));
-    end(cx, idx, d, Val::Null);
+    // The `raise` clause may have suspended.
+    moved_on(cx, idx, d);
+    end(d, Val::Null);
     put(Do::Label(asks));
     let a = ask_of(u);
-    if let Some(at) = d.was {
+    if let Some(r) = d.ran {
         let (mine, past_it) = (label(), label());
         put(Do::Branch(test(Test::Eq, Rep::Ptr, load(Rep::Ptr, a, 8), d.word), mine, past_it));
         put(Do::Label(past_it));
-        handed_on(cx, idx, d, k, a, at, step);
+        handed_on(cx, idx, d, k, a, r, step);
         put(Do::Label(mine));
         // The clause runs in the task that asks, and in none where the body does.
-        runs(cx, idx, d.h, d.word, task_of(k, Val::Null))
+        r.runs(task_of(k, Val::Null))
     };
     asked_of(cx, idx, d, k, a)
 }
 
 // Hands on ask `a` of continuation `k`, past the `with`, and steps `k` again at `step`, on whichever
 // thread goes on: this one runs again what it did before, kept at `was`, and that one `k`.
-fn handed_on(cx: &mut Cx, idx: &Index, d: Driver, k: Val, a: Val, was: Val, step: Label) with
+fn handed_on(cx: &mut Cx, idx: &Index, d: Driver, k: Val, a: Val, r: Ran, step: Label) with
     Alloc,
     Panic,
     Code,
     Refuse,
 {
-    runs(cx, idx, d.h, d.word, load(Rep::Ptr, was, 8));
+    r.runs(load(Rep::Ptr, r.was, 8));
     let on = label();
     put(Do::Past(a, Delim(d.h.0), on));
     put(Do::Label(on));
@@ -428,7 +473,8 @@ fn handed_on(cx: &mut Cx, idx: &Index, d: Driver, k: Val, a: Val, was: Val, step
     put(Do::Cancelled(c));
     let how = select(Rep::I8, Val::Reg(c), Val::Bits(CANCEL), Val::Bits(RESUME));
     put(Do::Store(Rep::I8, how, d.how, 1));
-    if let Some(t) = ran_in(cx, idx, d.h, d.word, k) { put(Do::Store(Rep::Ptr, t, was, 8)) };
+    moved_on(cx, idx, d);
+    put(Do::Store(Rep::Ptr, ran_in(load(Rep::Ptr, r.cell, 8), k), r.was, 8));
     put(Do::Jump(step))
 }
 
@@ -505,6 +551,7 @@ fn asked_of(cx: &mut Cx, idx: &Index, d: Driver, k: Val, a: Val) with Alloc, Pan
         let f = cx.insts.want(i);
         if let (Clause, Some(c)) = (d.by, d.decl.frames) { mark(cx, cx.cap(c)) };
         let o = invoke(cx, idx, f, &args[..], d.ty, To::Value);
+        moved_on(cx, idx, d);
         let (on, ends) = (label(), label());
         let to = load(Rep::Ptr, d.next, 8);
         put(Do::Branch(test(Test::Ne, Rep::Ptr, to, Val::Null), on, ends));
@@ -515,7 +562,7 @@ fn asked_of(cx: &mut Cx, idx: &Index, d: Driver, k: Val, a: Val) with Alloc, Pan
         put(Do::Label(ends));
         stopped(d);
         if d.ty != UNIT { store(cx, idx, d.ty, o.val, d.out) };
-        end(cx, idx, d, Val::Null)
+        end(d, Val::Null)
     }
 }
 

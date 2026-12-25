@@ -4,7 +4,7 @@ use native::types::{TyId, BOOL};
 use native::index::{Index, Name, Root};
 use native::lower::{Cx, Bound};
 use native::insts::{Cap};
-use native::expr::{Out, To, DEAD, deliver};
+use native::expr::{Out, To, DEAD, deliver, written_at};
 use native::drop::{allocate_aligned, release};
 use native::value::{room_for, unit};
 use native::mir::{Bin, Code, Val, Rep, Rt, Test, Inst as Do, bin, load, past, first, second, test};
@@ -36,7 +36,7 @@ pub fn root_perform(
     match root {
         Root::Alloc | Root::Free | Root::Comptime => storage(cx, idx, c, op, args, ret, to),
         Root::Panic | Root::Fatal => {
-            runtime(Rt::Fatal, &[args[0], Val::Null], None);
+            runtime(Rt::Fatal, &[args[0], c.word], None);
             put(Do::Unreachable);
             DEAD
         },
@@ -78,7 +78,7 @@ pub fn root_perform(
                 _ => Panic.panic("an op of `Stdin`"),
             };
             runtime(Rt::StdinRead, &[first(args[0]), second(args[0]), Val::Bits(line), at], None);
-            Out { ty: ret, val: at }
+            written_at(cx, idx, ret, at, to)
         },
         Root::Terminal => {
             let fd: u64 = match name {
@@ -95,6 +95,7 @@ pub fn root_perform(
         Root::Env => environment(cx, idx, op, args, ret, to),
         // The payload waits in a global whose address the unwind names; `main` reads it.
         Root::Throw => {
+            cx.alone();
             let g = cx.thrown ?? global(8, 8);
             cx.thrown = Some(g);
             put(Do::Store(Rep::Ptr, args[0], Val::Global(g), 8));
@@ -102,6 +103,7 @@ pub fn root_perform(
             DEAD
         },
         Root::Exit => {
+            cx.alone();
             let g = cx.exited ?? global(8, 8);
             cx.exited = Some(g);
             put(Do::Store(Rep::I8, args[0], Val::Global(g), 8));
@@ -120,8 +122,13 @@ pub fn root_perform(
 
 // Whether the runtime found `f` in the CPU.
 pub fn detected(f: Feature) -> Val with Code {
+    has_all(f.bit())
+}
+
+// Whether the runtime found every feature of `bits`.
+pub fn has_all(bits: u64) -> Val with Code {
     let found = load(Rep::I64, Val::Runtime(Rt::Cpu), 8);
-    test(Test::Ne, Rep::I64, bin(Bin::And, Rep::I64, found, Val::Bits(f.bit())), Val::Bits(0))
+    test(Test::Eq, Rep::I64, bin(Bin::And, Rep::I64, found, Val::Bits(bits)), Val::Bits(bits))
 }
 
 // `try_write(b)` of stdout (`stream` 0) or stderr: the runtime writes the `Result`.
@@ -133,7 +140,7 @@ fn try_write(cx: &mut Cx, idx: &Index, stream: u64, args: &[Val], ret: TyId, to:
 {
     let at = room_for(cx, idx, ret, to);
     runtime(Rt::StreamTry, &[first(args[0]), second(args[0]), Val::Bits(stream), at], None);
-    Out { ty: ret, val: at }
+    written_at(cx, idx, ret, at, to)
 }
 
 // The ops of `Env`, whose last operand is the buffer the runtime copies into.
@@ -153,7 +160,7 @@ fn environment(cx: &mut Cx, idx: &Index, op: Name, args: &[Val], ret: TyId, to: 
         b"program" => runtime(Rt::EnvProgram, &[b, cap, at], None),
         _ => Panic.panic("an op of `Env`"),
     };
-    Out { ty: ret, val: at }
+    written_at(cx, idx, ret, at, to)
 }
 
 // `alloc(l)`, `free(m)` and `resize(m, l)`, `l` a `Layout` and `m` a `Mem`, by their addresses:
@@ -174,7 +181,7 @@ fn storage(
             let at = room_for(cx, idx, ret, to);
             put(Do::Store(Rep::Ptr, p, at, 8));
             put(Do::Store(Rep::I64, size, past(at, 8), 8));
-            Out { ty: ret, val: at }
+            written_at(cx, idx, ret, at, to)
         },
         b"free" => {
             release(cx, idx, c, load(Rep::Ptr, args[0], 8), load(Rep::I64, past(args[0], 8), 8));

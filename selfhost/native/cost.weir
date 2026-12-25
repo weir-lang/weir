@@ -1,0 +1,691 @@
+// What each function of a program costs (docs/commands.md "`--cost-report`"): what lowering made it of
+// and the storage, the checks and the copies that its code asks for, all read off the mid-level code
+// before a backend does; and what of that it reaches by its calls.
+//
+// Names are Core W's: tool/cost.weir puts them as the author wrote them, and the places into lines.
+use std::buf::{Buf};
+use std::id::{BitSet};
+use std::string::{String};
+use ast::{Count, Kind};
+use table::{List, rows};
+use native::index::{Index, Root};
+use native::insts::{Cap, HandlerAt, What};
+use native::instances::{item};
+use native::lower::{Cx};
+use native::mir::{CHUNK, CHUNK_ALIGN, FunId, Inst, Means, Mir, Rt, Val, each_use};
+use native::step::{Frames};
+use native::types::{Access, Ty, TyId};
+use place::{NOWHERE};
+
+// The least a copy moves for it to be told.
+pub const COPIES: u64 = 64;
+
+// What a function was lowered from.
+pub enum Made: forget copy {
+    Fn,
+    // A clause of this kind, run where its op is performed or by its handler's drive.
+    Clause { kind: Kind, driven: Bool },
+    Finally,
+    Glue,
+    Closure,
+    // The body of a `with` that its handler drives: its code stands in the function around, whose frame
+    // has what it keeps.
+    Body,
+    Task,
+    Branch,
+    // What lowering makes for itself, by what it is.
+    Helper(Str),
+}
+
+// A line of the report, at a place by its number: `NOWHERE` where the compiler made the code.
+pub struct Asked {
+    pub at: u32,
+    pub what: String,
+    // The allocator it goes to.
+    pub by: String,
+    pub count: u32,
+}
+
+pub struct Moved: forget copy {
+    pub at: u32,
+    // `None`: known as the program runs.
+    pub bytes: Option<u64>,
+    pub how: Str,
+}
+
+pub struct Suspends {
+    pub what: String,
+    pub at: u32,
+    // The functions on the way to the one that does.
+    pub via: Buf<u32>,
+}
+
+// Where a function's frame is made: by which function, and where its bytes are.
+pub struct Started {
+    pub by: u32,
+    pub at: u32,
+    pub backing: String,
+    pub per_call: Bool,
+    pub count: u32,
+}
+
+pub struct Frame {
+    pub bytes: u64,
+    pub align: u64,
+    pub starts: Buf<Started>,
+}
+
+pub enum Allocates {
+    No,
+    Yes,
+    // What the nearest call that is not followed is, in the function of this number.
+    Unknown(String, u32),
+}
+
+pub struct Cost {
+    pub made: Made,
+    // The item's name as `Count` has it, empty for what is no item's.
+    pub item: Buf<u8>,
+    // It with its type arguments and the handlers it is given; empty where there are none.
+    pub spec: String,
+    pub label: Buf<u8>,
+    // The first place of its code.
+    pub at: u32,
+    pub suspends: Option<Suspends>,
+    pub frame: Option<Frame>,
+    pub allocates: Allocates,
+    pub allocs: Buf<Asked>,
+    // The sites of the functions it reaches, and how many of those have some.
+    pub sites: u32,
+    pub through: u32,
+    // The places with a bound tested as the program runs, and how many have one that needs no test.
+    pub checks: Buf<u32>,
+    pub proved: u32,
+    pub copies: Buf<Moved>,
+}
+
+// What is known of a function from its own code alone.
+struct Own {
+    allocs: Buf<Asked>,
+    calls: Buf<u32>,
+    // What it calls that names no function of the program, the first.
+    unknown: Option<String>,
+    // Where it hands an ask on by itself.
+    asks: Option<u32>,
+    // The bodies of its `with`s that run as continuations: where each begins, and where it first asks
+    // or calls what may.
+    bodies: Buf<(u32, Option<u32>)>,
+    starts: Buf<(u32, u32, Option<String>)>,
+    copies: Buf<Moved>,
+}
+
+// The costs of the functions lowered for the program, by their numbers. It reads `m` before what
+// suspends in it is split.
+pub struct Costs {
+    own: Buf<Own>,
+    all: Buf<Cost>,
+}
+
+// `bounds`: the places with a bound to test, each with the function it is in and whether it is tested.
+pub fn read(cx: &Cx, idx: &Index, m: &Mir, bounds: &[(FunId, u32, Bool)]) -> Costs with
+    Alloc,
+    Panic,
+{
+    let c = Costs { own: Buf::new(), all: Buf::new() };
+    let n = cx.insts.count();
+    for f in 0..n {
+        let of = FunId(f.wrap::<u32>());
+        let own = own(cx, idx, m, of);
+        let (checks, sure): (Buf<u32>, Buf<u32>) = (Buf::new(), Buf::new());
+        for &(g, at, tested) in bounds { if g == of && tested { add(&mut checks, at) } };
+        for &(g, at, _) in bounds { if g == of && !checks.contains(&at) { add(&mut sure, at) } };
+        let (item, spec) = (named(cx, idx, of), String::new());
+        put_spec(cx, idx, of, &item, &mut spec);
+        let code = m.funs.at(of).code;
+        c.all.push(Cost {
+            made: made(cx, idx, of),
+            item,
+            spec,
+            label: m.texts.at(m.funs.at(of).label).to_buf(),
+            at: first_place(m, code.at, code.len),
+            suspends: None,
+            frame: None,
+            allocates: Allocates::No,
+            allocs: Buf::new(),
+            sites: 0,
+            through: 0,
+            checks,
+            proved: sure.len().wrap::<u32>(),
+            copies: own.copies.clone(),
+        });
+        c.own.push(own)
+    };
+    c
+}
+
+impl Costs {
+    // The costs, once it is known which functions are run by steps and what their frames take.
+    pub fn told(self, frames: &Frames) -> Buf<Cost> with Alloc, Panic {
+        let Costs { own, all } = self;
+        for f in 0..own.len() {
+            let Some((bytes, align)) = frames.of.as_slice().get(f).copied().flatten() else {
+                continue
+            };
+            all[f].frame = Some(Frame {
+                bytes,
+                align,
+                starts: started(&own, frames, f, bytes, align),
+            });
+            all[f].suspends = Some(way(&own, frames, f))
+        };
+        for f in 0..own.len() {
+            for &(at, asks) in &own[f].bodies {
+                all.push(Cost {
+                    made: Body,
+                    item: Buf::new(),
+                    spec: String::new(),
+                    label: all[f].label.clone(),
+                    at,
+                    suspends: Some(Suspends {
+                        what: String::from_str("its own ask or call"),
+                        at: asks ?? NOWHERE,
+                        via: Buf::new(),
+                    }),
+                    frame: None,
+                    allocates: Allocates::No,
+                    allocs: Buf::new(),
+                    sites: 0,
+                    through: 0,
+                    checks: Buf::new(),
+                    proved: 0,
+                    copies: Buf::new(),
+                })
+            };
+            let (sites, through, unknown) = reached(&own, f);
+            let c = &mut all[f];
+            c.sites = sites;
+            c.through = through;
+            c.allocates = if !own[f].allocs.is_empty() || sites != 0 {
+                Yes
+            } else if let Some((what, at)) = unknown {
+                Unknown(what, at)
+            } else {
+                No
+            };
+        };
+        // The bodies come after the functions.
+        for f in 0..own.len() { all[f].allocs = replace(&mut own[f].allocs, Buf::new()) };
+        all
+    }
+}
+
+// Where the frame of `f`, of so many bytes, is made: in its caller's or by itself.
+fn started(own: &[Own], frames: &Frames, f: usize, bytes: u64, align: u64) -> Buf<Started> with
+    Alloc,
+    Panic,
+{
+    let out: Buf<Started> = Buf::new();
+    for o in own, by in 0u32.. {
+        for (g, at, chunk) in &o.starts {
+            if usize::from(*g) != f { continue };
+            let away = frames.away.contains(&(usize::from(by), f));
+            let backing = match chunk {
+                Some(from) if away => String::from_fmt(
+                    f"{chunks(bytes, align)} from {from}, per call",
+                ),
+                _ if away => String::from_fmt(f"{block(bytes)}, per call"),
+                _ => {
+                    let whose = if frames.of.as_slice().get(
+                        usize::from(by),
+                    ).copied().flatten().is_some() {
+                        "the caller's frame"
+                    } else {
+                        "the caller's stack"
+                    };
+                    String::from_fmt(f"a local of the caller, in {whose}, one per start")
+                },
+            };
+            let same = out.iter().position(|s| {
+                s.by == by && s.at == *at && s.backing.as_bytes() == backing.as_bytes()
+            });
+            if let Some(k) = same {
+                out[k].count += 1;
+                continue
+            };
+            out.push(Started { by, at: *at, backing, per_call: away, count: 1 })
+        }
+    };
+    out
+}
+
+// What a frame of `bytes` aligned to `align` asks an allocator for (R-FrameAlloc).
+fn chunks(bytes: u64, align: u64) -> String with Alloc, Panic {
+    if bytes <= CHUNK && align <= CHUNK_ALIGN { return String::from_fmt(f"1 chunk of {CHUNK}") };
+    let n = bytes.div_ceil(CHUNK);
+    String::from_fmt(f"{n} chunk{if n == 1 { "" } else { "s" }} of {CHUNK} in one request")
+}
+
+// The largest frame the runtime's pool has a class for.
+const POOLED: u64 = 16384;
+
+// What one of `bytes` asks the runtime for: a class of its pool, which go by 16 bytes up to 512 and then
+// by an eighth of the power of two below.
+fn block(bytes: u64) -> String with Alloc, Panic {
+    if POOLED < bytes { return String::from_fmt(f"a {bytes}-byte block of the root heap") };
+    let least = bytes.max(32);
+    let step: u64 = if least <= 512 { 16 } else { 1 << (60 - (least - 1).leading_zeros()) };
+    let class = least.next_multiple_of(step);
+    String::from_fmt(f"a {class}-byte block of the runtime's frame pool")
+}
+
+// Why `f` suspends: where it asks, or by which of its calls it is suspended.
+fn way(own: &[Own], frames: &Frames, f: usize) -> Suspends with Alloc, Panic {
+    let (at, via): (usize, Buf<u32>) = (f, Buf::new());
+    loop {
+        if let Some(place) = own[at].asks {
+            return Suspends { what: String::from_str("its own ask"), at: place, via }
+        };
+        let next = own[at].starts.iter().find(|s| {
+            let g = usize::from(s.0);
+            g != f
+                && !via.contains(&s.0)
+                && frames.of.as_slice().get(g).copied().flatten().is_some()
+        });
+        let Some(g) = next.map(|s| s.0) else {
+            let what = "it is a body a suspending handler drives or a task, run as a frame";
+            return Suspends { what: String::from_str(what), at: NOWHERE, via }
+        };
+        via.push(g);
+        at = usize::from(g)
+    }
+}
+
+// The sites of what `f` calls, in how many functions, and what the nearest call that is not followed
+// is.
+fn reached(own: &[Own], f: usize) -> (u32, u32, Option<(String, u32)>) with Alloc, Panic {
+    let (sites, through) = (0u32, 0u32);
+    let unknown: Option<(String, u32)> = None;
+    let seen: BitSet<usize> = BitSet::new();
+    let work: Buf<usize> = Buf::new();
+    seen.insert(f);
+    work.push(f);
+    let k = 0;
+    while k < work.len() {
+        let g = work[k];
+        k += 1;
+        if unknown.is_none() {
+            unknown = own[g].unknown.as_ref().map(|what| (what.clone(), g.wrap::<u32>()))
+        };
+        for &h in &own[g].calls {
+            let h = usize::from(h);
+            if own.len() <= h || !seen.insert(h) { continue };
+            work.push(h);
+            let n = own[h].allocs.len().wrap::<u32>();
+            sites += n;
+            if n != 0 { through += 1 }
+        }
+    };
+    (sites, through, unknown)
+}
+
+fn first_place(m: &Mir, at: usize, len: usize) -> u32 with Panic {
+    for k in at..at + len {
+        let p = m.place_of(k);
+        if p != NOWHERE { return p }
+    };
+    NOWHERE
+}
+
+fn made(cx: &Cx, idx: &Index, f: FunId) -> Made with Panic {
+    match cx.insts.inst(f).what {
+        What::Fn(_) => Made::Fn,
+        What::Clause(h, n) | Raise(h, n, _) => {
+            let decl = idx.handler(cx.insts.handler_of(h).handler);
+            let c = rows(&idx.clauses, decl.clauses)[usize::from(n)];
+            Made::Clause { kind: c.kind, driven: decl.drives && c.takes }
+        },
+        What::Finally(_) => Made::Finally,
+        What::Glue(_) => Made::Glue,
+        What::Closure(_) => Made::Closure,
+        Drive(_, _) => Helper("drive"),
+        What::Task(_, _) => Made::Task,
+        What::Branch(_, _) | Fork(_, _) => Made::Branch,
+        What::Start(_) => Helper("the guards of a task that never starts"),
+        What::Backing(_) => Helper("an allocator's backing"),
+        What::Const(_) => Helper("a const's value"),
+        Static(_, _, _) => Helper("a constant's storage"),
+        What::Boxed(_) => Helper("dyn literal"),
+        Dispatch(_) => Helper("dyn call"),
+        What::Release(_) => Helper("dyn drop"),
+        Emptied(_) => Helper("a tracked arena's release"),
+    }
+}
+
+// The item function `f` is of; none of what lowering made.
+fn named(cx: &Cx, idx: &Index, f: FunId) -> Buf<u8> with Alloc, Panic {
+    if let Some((name, _)) = item(cx, idx, f) { name } else { Buf::new() }
+}
+
+// Adds to `to` what instance `f` of `item` is specialised to.
+fn put_spec(cx: &Cx, idx: &Index, f: FunId, item: &[u8], to: &mut String) with Alloc, Panic {
+    let i = cx.insts.inst(f);
+    match i.what {
+        What::Fn(_) => {
+            let args = cx.types.env_of(i.env).types;
+            if cx.types.tys(args).is_empty() && cx.insts.caps_of(i.caps).is_empty() { return };
+            to.push_utf8_lossy(item);
+            put_args(cx, idx, args, to);
+            put_caps(cx, idx, i.caps, to)
+        },
+        What::Clause(h, _) | Raise(h, _, _) | What::Finally(h) | Drive(h, _) => {
+            put_handler(cx, idx, h, to)
+        },
+        What::Glue(t) => {
+            put_ty(cx, idx, t, to);
+            put_caps(cx, idx, i.caps, to)
+        },
+        _ => (),
+    }
+}
+
+fn put_args(cx: &Cx, idx: &Index, args: List<TyId>, to: &mut String) with Alloc, Panic {
+    let args = cx.types.tys(args);
+    if args.is_empty() { return };
+    to.push_str("<");
+    put_tys(cx, idx, args, to);
+    to.push_str(">")
+}
+
+fn put_tys(cx: &Cx, idx: &Index, ts: &[TyId], to: &mut String) with Alloc, Panic {
+    for &t in ts, k in 0.. {
+        if k != 0 { to.push_str(", ") };
+        put_ty(cx, idx, t, to)
+    }
+}
+
+fn put_caps(cx: &Cx, idx: &Index, caps: List<Cap>, to: &mut String) with Alloc, Panic {
+    let caps = cx.insts.caps_of(caps);
+    if caps.is_empty() { return };
+    to.push_str("[");
+    for &c in caps, k in 0.. {
+        if k != 0 { to.push_str(", ") };
+        put_cap(cx, idx, c, to)
+    };
+    to.push_str("]")
+}
+
+fn put_cap(cx: &Cx, idx: &Index, c: Cap, to: &mut String) with Alloc, Panic {
+    match c {
+        Cap::Root(r) => {
+            let r = if r is Root::Comptime { Root::Alloc } else { r };
+            for e in idx.effects.iter() {
+                if e.root == Some(r) { return to.push_utf8_lossy(idx.text(e.name)) }
+            };
+            to.push_str("the root")
+        },
+        Cap::Arena => to.push_str("arena"),
+        Cap::Pool(_) => to.push_str("pool"),
+        Cap::Handler(h) => put_handler(cx, idx, h, to),
+    }
+}
+
+fn put_handler(cx: &Cx, idx: &Index, h: HandlerAt, to: &mut String) with Alloc, Panic {
+    let i = cx.insts.handler_of(h);
+    to.push_utf8_lossy(idx.text(idx.handler(i.handler).name));
+    put_args(cx, idx, cx.types.env_of(i.env).types, to);
+    put_caps(cx, idx, i.caps, to)
+}
+
+fn put_ty(cx: &Cx, idx: &Index, t: TyId, to: &mut String) with Alloc, Panic {
+    let one = |name: Str, u: TyId| {
+        to.push_str(name);
+        to.push_str("<");
+        put_ty(cx, idx, u, &mut *to);
+        to.push_str(">")
+    };
+    let word = match cx.types.get(t) {
+        Ty::Unit => "()",
+        Ty::Int => "Int",
+        Ty::Bool => "Bool",
+        Ty::Char => "char",
+        Ty::Str => "Str",
+        Ty::Never => "!",
+        Ty::Fixed(i) => i.name(),
+        Ty::Float(x) => x.name(),
+        Ty::Named(d, _, args) => {
+            to.push_utf8_lossy(idx.text(idx.data(d).name));
+            return put_args(cx, idx, args, to)
+        },
+        Ty::Boxed(_, u) => return one("Box", u),
+        Ty::Counted(Plain, _, u) => return one("Rc", u),
+        Ty::Counted(Count::Atomic, _, u) => return one("Arc", u),
+        Ty::Dyn(_, s) => {
+            to.push_str("Box<dyn ");
+            put_ty(cx, idx, s, to);
+            ">"
+        },
+        Ty::Sig(_, _, ps, r) | Ty::Fn(ps, r) => {
+            to.push_str("fn(");
+            put_tys(cx, idx, cx.types.tys(ps), to);
+            to.push_str(") -> ");
+            return put_ty(cx, idx, r, to)
+        },
+        Ty::Borrow(how, u) => {
+            to.push_str(if how is Access::Mut { "&mut " } else { "&" });
+            return put_ty(cx, idx, u, to)
+        },
+        Ty::Slice(u) => {
+            to.push_str("[");
+            put_ty(cx, idx, u, to);
+            "]"
+        },
+        Ty::Array(n, u) => {
+            to.push_str("[");
+            put_ty(cx, idx, u, to);
+            return to.push_fmt(f"; {n}]")
+        },
+        Ty::Simd(n, u) => {
+            to.push_str("Simd<");
+            put_ty(cx, idx, u, to);
+            return to.push_fmt(f", {n}>")
+        },
+        Ty::Mask(n, u) => {
+            to.push_str("Mask<");
+            put_ty(cx, idx, u, to);
+            return to.push_fmt(f", {n}>")
+        },
+        Ty::Ptr(_, u) => return one("Ptr", u),
+        Ty::InRegion(_, u) => return one("Ref", u),
+        Ty::Atomic(u) => return one("Atomic", u),
+        Ty::Mutex(u) => return one("Mutex", u),
+        Ty::Cont(u) => return one("Cont", u),
+        Ty::Queue(u) => return one("Queue", u),
+        Ty::Slots(u) => return one("Slots", u),
+        Ty::Gen(_, u) => return one("Gen", u),
+        Ty::Fd => "Fd",
+        Ty::Arena => "Arena",
+        Ty::Tracked(_) => "TrackedArena",
+        Ty::Pool(_, _) => "Pool",
+        Ty::Waker => "Waker",
+        Ty::Group => "Group",
+        Ty::Mem(_) => "Mem",
+        _ => "_",
+    };
+    to.push_str(word)
+}
+
+// What a runtime function takes or gives back, and by which allocator; `None`: nothing, or what
+// another line tells.
+fn asked(f: Rt) -> Option<(Str, Str)> {
+    let (arena, pool, slots) = ("its arena's backing", "its pool's backing", "its slots table's backing");
+    Some(match f {
+        Rt::HeapAlloc => ("alloc", "the root heap"),
+        Rt::HeapRealloc => ("resize", "the root heap"),
+        Rt::HeapFree => ("free", "the root heap"),
+        Rt::ArenaAlloc => ("alloc", "an arena"),
+        Rt::ArenaResize => ("resize", "an arena"),
+        Rt::PoolAlloc | Rt::PoolBox => ("alloc", "a pool"),
+        Rt::ArenaDestroy => ("weir_rt_arena_destroy", arena),
+        Rt::PoolNodeFree => ("weir_rt_pool_node_free", pool),
+        Rt::PoolRelease => ("weir_rt_pool_release", pool),
+        Rt::SlotNew => ("weir_rt_slot_new", slots),
+        Rt::SlotGroup => ("weir_rt_slot_group", slots),
+        Rt::SlotDrop => ("weir_rt_slot_drop", slots),
+        Rt::SlotsInit => ("slots table", "the allocator it is given"),
+        Rt::RootBacking => ("weir_rt_root_backing", "runtime"),
+        Rt::DiskUnsynced => ("weir_rt_disk_unsynced", "runtime"),
+        Rt::DiskSettle => ("weir_rt_disk_settle", "runtime"),
+        Rt::DiskLose => ("weir_rt_disk_lose", "runtime"),
+        Rt::Comm => ("weir_rt_comm", "runtime"),
+        Rt::Par => ("weir_rt_par", "runtime"),
+        Rt::SlotPark => ("weir_rt_slot_park", "runtime"),
+        Rt::SlotParkGroup => ("weir_rt_slot_park_group", "runtime"),
+        Rt::SlotWake => ("weir_rt_slot_wake", "runtime"),
+        Rt::SlotPushReady => ("weir_rt_slot_push_ready", "runtime"),
+        Rt::SlotNext => ("weir_rt_slot_next", "runtime"),
+        Rt::SlotTake => ("weir_rt_slot_take", "runtime"),
+        Rt::SlotSubmit => ("weir_rt_slot_submit", "runtime"),
+        Rt::SlotReap => ("weir_rt_slot_reap", "runtime"),
+        Rt::SlotReapAt => ("weir_rt_slot_reap_at", "runtime"),
+        Rt::SlotFailAt => ("weir_rt_slot_fail_at", "runtime"),
+        Rt::SlotShortAt => ("weir_rt_slot_short_at", "runtime"),
+        Rt::SlotCancel => ("weir_rt_slot_cancel", "runtime"),
+        Rt::SlotCancelAll => ("weir_rt_slot_cancel_all", "runtime"),
+        Rt::SlotKill => ("weir_rt_slot_kill", "runtime"),
+        Rt::SlotGroupJoin => ("weir_rt_slot_group_join", "runtime"),
+        Rt::SlotGroupCancel => ("weir_rt_slot_group_cancel", "runtime"),
+        Rt::SysRun => ("weir_rt_sys_run", "runtime"),
+        Rt::SysTry => ("weir_rt_sys_try", "runtime"),
+        Rt::SysRunIn => ("weir_rt_sys_run_in", "runtime"),
+        _ => return None,
+    })
+}
+
+// The op of an allocator that function `f` is the clause for, and the handler.
+fn serves(cx: &Cx, idx: &Index, f: FunId) -> Option<(&[u8], HandlerAt)> with Panic {
+    if cx.insts.count() <= usize::from(f.0) { return None };
+    let What::Clause(h, n) = cx.insts.inst(f).what else { return None };
+    let e = idx.effect(idx.handler(cx.insts.handler_of(h).handler).effect.effect);
+    let serves = rows(&idx.effect_ids, e.includes).iter().any(|&i| {
+        idx.effect(i).root is Some(Root::Alloc | Root::Free)
+    });
+    if !serves { return None };
+    let op = idx.text(rows(&idx.op_decls, e.ops)[usize::from(n)].name);
+    if op is b"alloc" | b"free" | b"resize" { Some((op, h)) } else { None }
+}
+
+fn own(cx: &Cx, idx: &Index, m: &Mir, f: FunId) -> Own with Alloc, Panic {
+    let o = Own {
+        allocs: Buf::new(),
+        calls: Buf::new(),
+        unknown: None,
+        asks: None,
+        bodies: Buf::new(),
+        starts: Buf::new(),
+        copies: Buf::new(),
+    };
+    let of = *m.funs.at(f);
+    // The allocator the next call's frame is a chunk of.
+    let chunk: Option<String> = None;
+    // The bodies the code is in, by their rows, the innermost last.
+    let within: Buf<usize> = Buf::new();
+    for k in of.code.at..of.code.at + of.code.len {
+        let (i, at) = (m.code[k], m.place_of(k));
+        if at != NOWHERE {
+            for &b in &within { if o.bodies[b].0 == NOWHERE { o.bodies[b].0 = at } }
+        };
+        match i {
+            Inst::Runtime(_, r, _) => {
+                if let Some((what, by)) = asked(r) {
+                    site(&mut o, at, what.as_bytes(), String::from_str(by))
+                };
+                if r is Rt::HeapRealloc { o.copies.push(Moved { at, bytes: None, how: "memmove" }) }
+            },
+            Inst::Call(_, _, g, _) => {
+                o.calls.push(g.0);
+                if let Some((op, h)) = serves(cx, idx, g) {
+                    let by = String::from_str("handler `");
+                    put_handler(cx, idx, h, &mut by);
+                    by.push_str("`");
+                    site(&mut o, at, op, by)
+                };
+                o.starts.push((g.0, at, chunk.take()))
+            },
+            Inst::Seat(_, g, _) | StepFun(_, g, _, _) => {
+                o.calls.push(g.0);
+                o.starts.push((g.0, at, chunk.take()))
+            },
+            Chunk(from, _) => chunk = Some(backing(cx, idx, from)),
+            CallAt(_, _, _, _) if o.unknown.is_none() => {
+                o.unknown = Some(String::from_str("a step of a continuation"))
+            },
+            Inst::Foreign(_, x, _) => {
+                let c = *m.imports.at(x);
+                match c.means {
+                    Means::Function if o.unknown.is_none() => {
+                        let name = m.texts.at(c.symbol).as_bytes();
+                        o.unknown = Some(String::from_fmt(f"extern `{name}`, called"))
+                    },
+                    Means::Through if o.unknown.is_none() => {
+                        o.unknown = Some(String::from_str("a call through a pointer"))
+                    },
+                    _ => (),
+                }
+            },
+            Inst::Open(_, _) => {
+                within.push(o.bodies.len());
+                o.bodies.push((NOWHERE, None))
+            },
+            Inst::Close => {
+                within.pop();
+            },
+            Suspend(_, _, _) => match within.last() {
+                Some(&b) => o.bodies[b].1 = o.bodies[b].1.or(Some(at)),
+                None => o.asks = o.asks.or(Some(at)),
+            },
+            Copy(_, _, n) => copied(&mut o, at, n, "move"),
+            Move(_, _, n) => copied(&mut o, at, n, "memmove"),
+            _ => (),
+        };
+        each_use(m, of, i, |v, _| if let Val::Fun(g) = v { o.calls.push(g.0) })
+    };
+    o
+}
+
+fn copied(o: &mut Own, at: u32, n: Val, how: Str) with Alloc {
+    match n {
+        Val::Bits(n) => if COPIES < n { o.copies.push(Moved { at, bytes: Some(n), how }) },
+        _ => o.copies.push(Moved { at, bytes: None, how: "memmove" }),
+    }
+}
+
+fn add(to: &mut Buf<u32>, at: u32) with Alloc {
+    if !to.contains(&at) { to.push(at) }
+}
+
+fn site(o: &mut Own, at: u32, what: &[u8], by: String) with Alloc, Panic {
+    for a in &mut o.allocs {
+        if a.at == at && a.what.as_bytes() == what && a.by.as_bytes() == by.as_bytes() {
+            a.count += 1;
+            return
+        }
+    };
+    o.allocs.push(Asked { at, what: String::from_utf8_lossy(what), by, count: 1 })
+}
+
+// Whose storage a chunk's backing, a function, takes it from.
+fn backing(cx: &Cx, idx: &Index, from: Val) -> String with Alloc, Panic {
+    match from {
+        Val::Runtime(Rt::ArenaBacking) => String::from_str("an arena"),
+        Val::Runtime(Rt::PoolBacking) => String::from_str("a pool"),
+        Val::Fun(f) => {
+            let s = String::from_str("handler `");
+            if usize::from(f.0) < cx.insts.count() {
+                if let What::Backing(c) = cx.insts.inst(f).what { put_cap(cx, idx, c, &mut s) }
+            };
+            s.push_str("`");
+            s
+        },
+        _ => String::from_str("the backing its slots table holds"),
+    }
+}

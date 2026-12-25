@@ -12,14 +12,14 @@ use std::buf::{Buf};
 use table::{List, rows};
 use native::types::{Binds, TyId, Ty, EnvId, Region, ROOT, UNIT, NO_TYS};
 use native::index::{Index, Closure, VarId, CapVar, Body};
-use native::lower::{Cx, Local, signature, result_rep, in_memory, bind_caps, bind_params, body};
-use native::lower::{is_callback};
+use native::lower::{Cx, Local, signature, result_rep, bind_caps, bind_params, body};
+use native::lower::{is_callback, place_result};
 use native::drop::{emptied};
 use native::expr::{To, block};
 use native::insts::{Cap, ClosureAt, ClosureInst, Inst, NO_CAPS, NO_FNS};
-use native::pool::{moved_here, take_cells};
+use native::pool::{carried, moved_here, take_cells};
 use native::with::{answer, carries};
-use native::mir::{Mir, Build, Code, Val, Rep, Inst as Do, load, past};
+use native::mir::{Mir, Build, Code, Val, Rep, Inst as Do, Until, load, past};
 use refuse::{Refuse};
 
 // How many instances of one literal a closure captures, one in another, each known.
@@ -99,7 +99,7 @@ pub fn closure(cx: &mut Cx, idx: &Index, c: Closure, at: u32) -> Local with
     for v in rows(&idx.vars, c.vars) {
         let l = cx.local(*v);
         if let Some(f) = l.closure {
-            if !held && cx.insts.nested(f, at) >= NESTS { l = any_of(cx, l, f) }
+            if !held && cx.insts.nested(f, at) >= NESTS { l = any_of(cx, idx, l, f) }
         };
         tys.push(l.ty);
         from.push(l.at);
@@ -121,7 +121,10 @@ pub fn closure(cx: &mut Cx, idx: &Index, c: Closure, at: u32) -> Local with
         any: false,
     };
     let e = laid(cx, idx, i);
+    let unit = cx.here.unit;
+    let made = cx.insts.closure(i, idx.text(unit));
     let place = Val::Slot(slot(e.size, e.align));
+    lent(place, Until::Closure(made.0));
     for t in &tys, p in &from, x in &e.vars {
         let to = past(place, x.0);
         if x.1 {
@@ -143,17 +146,22 @@ pub fn closure(cx: &mut Cx, idx: &Index, c: Closure, at: u32) -> Local with
         p += 8
     };
     if let Some((_, word)) = cx.here.frame { put(Do::Store(Rep::Ptr, word, past(place, p), 8)) };
-    let unit = cx.here.unit;
-    let made = cx.insts.closure(i, idx.text(unit));
     let cell = Val::Slot(slot(8, 8));
+    lent(cell, Until::Closure(made.0));
     put(Do::Store(Rep::Ptr, place, cell, 8));
     Local { ty: cx.types.of(Ty::Fn(params, ret)), at: cell, closure: Some(made) }
 }
 
 // The callback `l`, whose literal's instance is `f`, as whichever instance of that literal.
-fn any_of(cx: &mut Cx, l: Local, f: ClosureAt) -> Local with Alloc, Panic, Code, Refuse {
+fn any_of(cx: &mut Cx, idx: &Index, l: Local, f: ClosureAt) -> Local with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
     let i = cx.insts.closure_of(f);
     if i.any { return l };
+    cx.alone();
     let any = ClosureInst {
         vars: NO_TYS,
         given: NO_CAPS,
@@ -164,10 +172,15 @@ fn any_of(cx: &mut Cx, l: Local, f: ClosureAt) -> Local with Alloc, Panic, Code,
         ..i
     };
     let any = cx.insts.closure(any, &[]);
+    // Which one it is, only its value says.
+    cx.insts.keep(f);
     let pair = Val::Slot(slot(16, 8));
+    lent(pair, Until::End);
     put(Do::Store(Rep::I64, Val::Bits(u64::from(cx.boxes.number(any, f))), pair, 8));
-    put(Do::Store(Rep::Ptr, load(Rep::Ptr, l.at, 8), past(pair, 8), 8));
+    let env = carried(cx, idx, f, load(Rep::Ptr, l.at, 8));
+    put(Do::Store(Rep::Ptr, env, past(pair, 8), 8));
     let cell = Val::Slot(slot(8, 8));
+    lent(cell, Until::End);
     put(Do::Store(Rep::Ptr, pair, cell, 8));
     Local { ty: l.ty, at: cell, closure: Some(any) }
 }
@@ -182,14 +195,9 @@ pub fn called(
     caps: List<Cap>,
     own: &[Region],
 ) -> EnvId with Alloc, Panic {
-    if l.caps.len == 0 && own.is_empty() { return env };
+    let env = with_regions(cx, l, env, own);
+    if l.caps.len == 0 { return env };
     let e = cx.types.env_of(env);
-    if !own.is_empty() {
-        let regions: Buf<Region> = Buf::from_slice(cx.types.regions_of(e.regions));
-        while regions.len() < usize::from(l.region) { regions.push(Region::Elsewhere) };
-        regions.extend_from_slice(own);
-        e.regions = cx.types.region_list(&regions)
-    };
     let regions: Buf<Region> = Buf::new();
     for r in cx.types.regions_of(e.caps) { regions.push(*r) };
     // A capability's row is its number, and those a `with` binds have no region a type names.
@@ -206,6 +214,20 @@ pub fn called(
         )
     };
     e.caps = cx.types.region_list(&regions[..]);
+    cx.types.env(e)
+}
+
+// `env`, where the literal `l` is written, where `l`'s region parameters are `own`.
+pub fn with_regions(cx: &mut Cx, l: Closure, env: EnvId, own: &[Region]) -> EnvId with
+    Alloc,
+    Panic,
+{
+    if own.is_empty() { return env };
+    let e = cx.types.env_of(env);
+    let regions: Buf<Region> = Buf::from_slice(cx.types.regions_of(e.regions));
+    while regions.len() < usize::from(l.region) { regions.push(Region::Elsewhere) };
+    regions.extend_from_slice(own);
+    e.regions = cx.types.region_list(&regions);
     cx.types.env(e)
 }
 
@@ -282,11 +304,10 @@ pub fn closure_body(
     {
         with Build(m);
         // Its binders are numbered with the enclosing body's; each is made room for as it is bound.
-        cx.enter(i.unit, env, Body { block: l.body, vars: 0, caps: 0, loops: 0 }, ret);
+        let code = Body { block: l.body, vars: 0, caps: 0, loops: 0, named: Some(l.named) };
+        cx.enter(i.unit, env, code, ret);
         cx.here.in_branch = width is Some(_);
-        let big = in_memory(cx, idx, ret);
-        let first: u32 = if big { 1 } else { 0 };
-        cx.here.out = if big { Val::Param(0) } else { Val::Undef };
+        let first = place_result(cx, idx, ret);
         captures(cx, idx, c, Val::Param(first));
         let at = bind_caps(cx, idx, l.caps, caps, l.cap, first + 1);
         // A closure takes no callback (W-FnValue).

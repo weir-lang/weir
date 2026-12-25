@@ -12,6 +12,8 @@ use ast::{InlineHint};
 use native::mir::{Mir, Fun, FunId, Inst, Rep, Run, Val, Bin, Un, Test, Cast, Trap, Rt, Reg, param};
 use native::mir::{Static, Rmw, bytes, each_use, lane};
 use native::cpu::{Feature, Features, NONE};
+use native::library::{attributes, called, declared, exported, says};
+use native::options::{Options};
 
 // How an operation on two operands is written.
 enum Form: forget copy {
@@ -241,22 +243,57 @@ fn leave(t: Name, r: Rep, v: Val, p: Name, align: u64) with Fmt {
 }
 
 // Writes the module: the program's functions and the C `main`, which starts the runtime and runs
-// `start`.
-pub fn module(m: &Mir, start: FunId) with Fmt, Panic {
+// `start`, or a library's, which has none, and what C calls of it.
+pub fn module(m: &Mir, start: Option<FunId>, of: &Options) with Fmt, Panic {
+    before(m, start.is_some(), of);
+    for f in m.funs.iter(), i in 0.. {
+        head(m, *f, i, of);
+        opening(m, *f);
+        for k in f.code.at..f.code.at + f.code.len { inst(m, *f, k, m.code[k]) }
+        put_str("}\n")
+    }
+    for &e in &m.exports { exported(m, e) };
+    if let Some(start) = start {
+        put_str(MAIN);
+        put_str(" {\n");
+        entry(m, start, of);
+        put_str("}\n")
+    };
+    put_str(RARE)
+}
+
+// What comes before the functions.
+pub fn before(m: &Mir, starts: Bool, of: &Options) with Fmt, Panic {
+    if starts { f"declare void @weir_rt_{of.init()}(i32, ptr)\n".fmt() };
     declarations(m);
     for t in m.texts.iter(), i in 0.. { text(i, t.as_bytes()) }
     for g in m.globals.iter(), i in 0.. { global(m, i, *g) }
-    for f in m.funs.iter(), i in 0.. { function(m, *f, i) }
-    put_str("\ndefine i32 @main(i32 %argc, ptr %argv) nounwind \"probe-stack\"=\"inline-asm\" {\n");
-    put_str("  call void @weir_rt_init(i32 %argc, ptr %argv)\n");
-    f"  %u = call ptr @f{start.0}()\n  ret i32 0\n}}\n".fmt();
-    // An unwind is rare.
-    put_str("\n!0 = !{!\"branch_weights\", i32 1, i32 2000}\n")
 }
+
+pub const MAIN: Str = "\ndefine i32 @main(i32 %argc, ptr %argv) nounwind \"probe-stack\"=\"inline-asm\"";
+
+// The lines of the C `main`.
+pub fn entry(m: &Mir, start: FunId, of: &Options) with Fmt, Panic {
+    // The program's name is put over the argument that says what to start at, which is not its own.
+    let (count, args, which) = if m.funs.at(start).params.len == 0 {
+        ("argc", "argv", "")
+    } else {
+        put_str("  %args = getelementptr i8, ptr %argv, i64 8\n");
+        put_str("  %which = load ptr, ptr %args, align 8\n");
+        put_str("  %name = load ptr, ptr %argv, align 8\n");
+        put_str("  store ptr %name, ptr %args, align 8\n");
+        put_str("  %n = sub i32 %argc, 1\n");
+        ("n", "args", "ptr %which")
+    };
+    f"  call void @weir_rt_{of.init()}(i32 %{count}, ptr %{args})\n".fmt();
+    f"  %u = call ptr @f{start.0}({which})\n  ret i32 0\n".fmt()
+}
+
+// The weights of a branch on an unwind, which is rare.
+pub const RARE: Str = "\n!0 = !{!\"branch_weights\", i32 1, i32 2000}\n";
 
 // Declares each runtime function the program calls or names.
 fn declarations(m: &Mir) with Fmt, Panic {
-    put_str("declare void @weir_rt_init(i32, ptr)\n");
     // By each one's place in `Rt`.
     let named = [false; 128];
     for f in &m.funs {
@@ -270,29 +307,25 @@ fn declarations(m: &Mir) with Fmt, Panic {
             })
         }
     }
-    comptime for v in variants::<Rt>() { if named[v.index] { declare([v] {}) } };
-    for c in &m.imports {
-        put_str("declare ");
-        result(c.ret);
-        f" @{m.texts.at(c.symbol).as_bytes()}".fmt();
-        letters(m.texts.at(c.params).as_bytes());
-        put_str("\n")
-    }
+    let library = m.library;
+    if says(m, b"weir_rt_cpu") { named[Rt::Cpu.ordinal()] = false };
+    comptime for v in variants::<Rt>() { if named[v.index] { declare([v] {}, library) } };
+    for (i, c) in m.imports.enumerate() { declared(m, i, *c) }
 }
 
-fn declare(g: Rt) with Fmt, Panic {
+fn declare(g: Rt, library: Bool) with Fmt, Panic {
     let s = g.sig();
     // Its one variable.
     if g is Rt::Cpu { return f"@weir_rt_{s.name} = external global i64\n".fmt() };
     put_str("declare ");
     result(s.ret);
-    f" @{g.prefix()}{s.name}".fmt();
+    f" @{g.prefix(library)}{s.name}".fmt();
     letters(s.params);
     f"{g.attributes()}\n".fmt()
 }
 
 // The parameters `ps` says, by `param`'s letters.
-fn letters(ps: &[u8]) with Fmt, Panic {
+pub fn letters(ps: &[u8]) with Fmt, Panic {
     put_str("(");
     for &c in ps, i in 0.. {
         let (r, more) = param(c);
@@ -302,7 +335,7 @@ fn letters(ps: &[u8]) with Fmt, Panic {
 }
 
 // The operands `args` of a call that takes `ps`.
-fn operands(m: &Mir, ps: &[u8], args: Run) with Fmt, Panic {
+pub fn operands(m: &Mir, ps: &[u8], args: Run) with Fmt, Panic {
     put_str("(");
     for &c in ps, j in 0.. {
         let (r, _) = param(c);
@@ -311,7 +344,7 @@ fn operands(m: &Mir, ps: &[u8], args: Run) with Fmt, Panic {
     put_str(")\n")
 }
 
-fn result(r: Option<Rep>) with Fmt {
+pub fn result(r: Option<Rep>) with Fmt {
     match r {
         Some(r) => r.fmt(),
         None => put_str("void"),
@@ -412,7 +445,14 @@ fn room(n: Name, r: Rep) with Fmt {
 // `alloca` and probe the stack into a `switch` arm, past which its jump table goes.
 const PAGE: u64 = 4096;
 
-fn function(m: &Mir, f: Fun, i: usize) with Fmt, Panic {
+// Whether every bit of an `r` was written: an integer may be a value with padding, or an enum of a
+// smaller variant.
+fn whole(r: Rep) -> Bool {
+    !(r is I8 | I16 | I32 | I64)
+}
+
+// The line that begins function `i`, up to its brace.
+pub fn head(m: &Mir, f: Fun, i: usize, of: &Options) with Fmt, Panic {
     put_str("\ndefine internal ");
     answer(m, f.ret);
     f" @f{i}(".fmt();
@@ -422,16 +462,25 @@ fn function(m: &Mir, f: Fun, i: usize) with Fmt, Panic {
         if !first { put_str(", ") };
         first = false;
         let r = m.reps[f.params.at + k];
-        if apart(m, r) { f"ptr noundef {Given(k)}".fmt() } else { f"{r} noundef %p{k}".fmt() }
+        if apart(m, r) {
+            f"ptr noundef {Given(k)}".fmt()
+        } else {
+            f"{r}{if k < f.sure && whole(r) { " noundef" } else { "" }} %p{k}".fmt()
+        }
     }
-    let hint = match f.inline {
+    let hint = match if of.hints { f.inline } else { None } {
         Some(Inline) => " inlinehint",
         Some(Always) => " alwaysinline",
         Some(InlineHint::Never) => " noinline",
+        Some(Cold) => " cold noinline",
         None => "",
     };
-    f") nounwind \"probe-stack\"=\"inline-asm\"{hint}".fmt();
-    features(f);
+    f") nounwind \"probe-stack\"=\"inline-asm\"{attributes(m)}{of.attributes()}{hint}".fmt();
+    features(f)
+}
+
+// From the brace to the function's own code: its slots, and what it takes from memory.
+pub fn opening(m: &Mir, f: Fun) with Fmt, Panic {
     f" {{ ; {m.texts.at(f.label).as_bytes()}\n".fmt();
     for k in 0..f.slots.len {
         let s = m.slots[f.slots.at + k];
@@ -450,12 +499,10 @@ fn function(m: &Mir, f: Fun, i: usize) with Fmt, Panic {
             if apart(m, *r) { fetch(Param(i), *r, Given(k), bytes(*r)) }
         }
     }
-    for k in f.code.at..f.code.at + f.code.len { inst(m, f, k, m.code[k]) }
-    put_str("}\n")
 }
 
 // Instruction `k` of the module, in `f`.
-fn inst(m: &Mir, f: Fun, k: usize, i: Inst) with Fmt, Panic {
+pub fn inst(m: &Mir, f: Fun, k: usize, i: Inst) with Fmt, Panic {
     match i {
         Inst::Label(l) => f"{l}:\n".fmt(),
         Load(d, r, p, a) => fetch(Val::Reg(d), r, Of(p), a),
@@ -548,11 +595,12 @@ fn inst(m: &Mir, f: Fun, k: usize, i: Inst) with Fmt, Panic {
                 None => put_str("  call "),
             };
             result(s.ret);
-            f" @{g.prefix()}{s.name}".fmt();
+            f" @{g.prefix(m.library)}{s.name}".fmt();
             operands(m, s.params, args)
         },
         Inst::Foreign(value, g, args) => {
             let c = *m.imports.at(g);
+            if called(m, value, c, args) { return };
             match value {
                 Some(v) => f"  {v} = call ".fmt(),
                 None => put_str("  call "),
@@ -562,13 +610,19 @@ fn inst(m: &Mir, f: Fun, k: usize, i: Inst) with Fmt, Panic {
             operands(m, m.texts.at(c.params).as_bytes(), args)
         },
         CallAt(u, g, a, how) => f"  {u} = call ptr {g}(ptr {a}, i8 {how})\n".fmt(),
-        Open(_, _) | Close | Step(_, _, _, _, _) | Suspend(_, _, _) | Cancelled(_) | Left(_) => {
-            Panic.panic("`native::step` splits what suspends")
-        },
+        Inst::Moved(_)
+        | Open(_, _)
+        | Close
+        | Step(_, _, _, _, _)
+        | Suspend(_, _, _)
+        | Cancelled(_)
+        | Left(_) => { Panic.panic("`native::step` splits what suspends") },
         Past(_, _, _) => Panic.panic("`native::step` splits what suspends"),
         Shield(_) | Seat(_, _, _) | StepFun(_, _, _, _) | Inst::Frame(_, _, _) | Chunk(_, _) => {
             Panic.panic("`native::step` splits what suspends")
         },
+        // Of slots, which LLVM lays out by its own account.
+        Fresh(_) | Lent(_, _) | Over(_, _, _) => (),
         Jump(l) => f"  br label %{l}\n".fmt(),
         Branch(c, a, b) => f"  br i1 {c}, label %{a}, label %{b}\n".fmt(),
         Unwinds(u, a, b) => {

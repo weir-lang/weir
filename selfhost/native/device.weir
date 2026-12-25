@@ -11,7 +11,7 @@ use builtin::{Op, Device, Sys, Disk};
 use native::insts::{Cap};
 use native::slots::{awaits, mark, note_shield, reached, table};
 use native::lower::{Cx};
-use native::expr::{Out, To, DEAD, expr, deliver};
+use native::expr::{Out, To, DEAD, expr, deliver, written_at};
 use native::value::{arg, arg_id, given, prelude_ty, room_for, unit, if_some, some};
 use native::mir::{Code, Val, Rep, Rt, Bin, Cast, Test, Inst as Do};
 use native::mir::{first, second, load, bin, cast, select, test};
@@ -97,7 +97,10 @@ fn operation(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Option<(TyId, [Val;
     };
     let op = rows(&idx.calls, op)[0];
     let (number, answers) = match op.callee {
-        Callee::Op(Op::Device(d)) => (code(d), answer(cx, idx, d)),
+        Callee::Op(Op::Device(d)) => {
+            cx.holds = cx.holds.with(d);
+            (code(d), answer(cx, idx, d))
+        },
         Callee::Op(Op::Sys(Sys::ParkTimeout)) => (PARK_TIMEOUT, BOOL),
         _ => cx.refuse(idx, "a device op, in", cx.here.unit),
     };
@@ -145,7 +148,7 @@ pub fn sys_run(cx: &mut Cx, idx: &Index, c: Call, to: To) -> Out with Alloc, Pan
     };
     let at = if t == INT { Val::Slot(slot(8, 8)) } else { room_for(cx, idx, t, to) };
     runtime(Rt::SysRun, &[op, fd, b, n, b2, n2, x, y, at], None);
-    if t != INT { return Out { ty: t, val: at } };
+    if t != INT { return written_at(cx, idx, t, at, to) };
     let v = load(Rep::I64, at, 8);
     deliver(cx, idx, t, v, to)
 }

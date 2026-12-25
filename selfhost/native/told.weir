@@ -1,0 +1,180 @@
+// What a debugger is told of the program's locals beside where they are: their names, and what is in
+// the bytes of a value of each of their types, as `native::layout` lays it out.
+use std::buf::{Buf};
+use std::bytes::{is_ascii_digit};
+use std::map::{HashMap};
+use table::{rows};
+use native::index::{Index, Sort};
+use native::layout::{guarded, int_bits};
+use native::lower::{Cx};
+use native::mir::{Form, Member, Mir, Run, Shape, Variant};
+use native::reflect::{write_type};
+use native::types::{Ty, TyId};
+use refuse::{Refuse};
+
+// A type whose name is no use to a reader has none.
+handler Nameless for Refuse -> Bool {
+    fn outside(_what, _unit) {}
+    fn stop() {
+        false
+    }
+}
+
+struct Teller {
+    // The shape of each type met.
+    known: HashMap<TyId, u32>,
+    // Those of a count, and of what a `Str` is the address of.
+    count: u32,
+    text: u32,
+}
+
+// Gives the locals of `m` their names and the shapes of their types.
+pub fn tell(cx: &mut Cx, idx: &Index, m: &mut Mir) with Alloc, Panic, Refuse {
+    let count = add(m, b"usize", 8, Form::Whole(false));
+    let byte = add(m, b"u8", 1, Form::Whole(false));
+    let text = add(m, b"", 0, Tail(byte));
+    let t = Teller { known: HashMap::new(), count, text };
+    for k in 0..m.told.locals.len() {
+        let l = m.told.locals[k];
+        let name = m.text(idx.text(idx.locals[l.name]));
+        m.told.names.push(name);
+        let ty = t.shape(cx, idx, m, TyId(l.ty));
+        m.told.locals[k].name = k;
+        m.told.locals[k].ty = ty
+    }
+}
+
+impl Teller {
+    // The number of `t`'s shape.
+    fn shape(&mut self, cx: &mut Cx, idx: &Index, m: &mut Mir, t: TyId) -> u32 with
+        Alloc,
+        Panic,
+        Refuse,
+    {
+        if let Some(&n) = self.known.get(&t) { return n };
+        let name: Buf<u8> = Buf::new();
+        let said = {
+            with Nameless;
+            write_type(cx, idx, t, &mut name);
+            true
+        };
+        if !said { name = b"?".to_buf() };
+        let size = cx.layout(idx, t).size;
+        // Its number is taken first: what it holds may lead back to it.
+        let n = add(m, &name, size, Opaque);
+        self.known.insert(t, n);
+        let form = self.form(cx, idx, m, t, &name);
+        m.told.shapes[usize::from(n)].form = form;
+        n
+    }
+
+    fn form(&mut self, cx: &mut Cx, idx: &Index, m: &mut Mir, t: TyId, name: &[u8]) -> Form with
+        Alloc,
+        Panic,
+        Refuse,
+    {
+        match cx.types.get(t) {
+            Ty::Bool => Truth,
+            Ty::Char => Letter,
+            Ty::Float(_) => Form::Real,
+            Ty::Int => Form::Whole(true),
+            Ty::Fixed(i) => Form::Whole(int_bits(i).1),
+            Ty::Fd | Ty::Gen(_, _) => Form::Whole(false),
+            Ty::Str => To(self.text),
+            Ty::Borrow(_, u) => match cx.types.view_of(t) {
+                Some(e) => {
+                    let e = self.shape(cx, idx, m, e);
+                    let first = add(m, b"", 8, To(e));
+                    fields(m, &[("data_ptr", 0, first), ("length", 8, self.count)])
+                },
+                None => To(self.shape(cx, idx, m, u)),
+            },
+            Ty::Boxed(_, u) | Ty::Ptr(_, u) | Ty::InRegion(_, u) => {
+                To(self.shape(cx, idx, m, u))
+            },
+            Ty::Atomic(u) => {
+                let n = self.shape(cx, idx, m, u);
+                m.told.shapes[usize::from(n)].form
+            },
+            Ty::Mutex(u) => {
+                let at = guarded(cx.layout(idx, u));
+                let value = self.shape(cx, idx, m, u);
+                fields(m, &[("word", 0, self.count), ("value", at, value)])
+            },
+            Ty::Array(n, u) => Many(n, self.shape(cx, idx, m, u)),
+            Ty::Simd(n, u) => Many(u64::from(n), self.shape(cx, idx, m, u)),
+            Ty::Named(_, _, _) => self.data(cx, idx, m, t, name),
+            _ => Opaque,
+        }
+    }
+
+    // The form of the struct or enum `t`.
+    fn data(&mut self, cx: &mut Cx, idx: &Index, m: &mut Mir, t: TyId, name: &[u8]) -> Form with
+        Alloc,
+        Panic,
+        Refuse,
+    {
+        let Ty::Named(d, _, _) = cx.types.get(t) else { return Opaque };
+        let decl = idx.data(d);
+        let tag = cx.layouts.tag(t);
+        let size = cx.layout(idx, t).size;
+        let all: Buf<Variant> = Buf::new();
+        for v in 0..decl.variants.len {
+            let variant = idx.variant(d, v);
+            let of: Buf<Member> = Buf::new();
+            for f in rows(&idx.fields, variant.fields), i in 0u32.. {
+                let part = cx.layouts.part(idx, &mut cx.types, t, v, i);
+                let shape = self.shape(cx, idx, m, part.ty);
+                let field = idx.text(f.name);
+                // One that has a number for a name is a Rust debugger's `__0`.
+                let numbered: Buf<u8> = Buf::new();
+                if field.first().is_some_and(|b| is_ascii_digit(*b)) {
+                    numbered.extend_from_str("__")
+                };
+                numbered.extend_from_slice(field);
+                let field = m.text(&numbered);
+                of.push(Member { name: field, at: part.at, shape })
+            };
+            let members = Run { at: m.told.members.len(), len: of.len() };
+            m.told.members.extend_from_slice(&of);
+            if decl.sort is Sort::Struct { return Record(members) };
+            let short = idx.text(variant.shown);
+            let whole = name.to_buf();
+            whole.extend_from_str("::");
+            whole.extend_from_slice(short);
+            let shape = add(m, &whole, size, Record(members));
+            let number = match tag {
+                Null(empty) => if v == empty { Some(0) } else { None },
+                _ => Some(u64::from(v)),
+            };
+            all.push(Variant { name: m.text(short), number, shape })
+        };
+        let run = Run { at: m.told.variants.len(), len: all.len() };
+        m.told.variants.extend_from_slice(&all);
+        match tag {
+            Stored(r) => Choice(r, run),
+            Null(_) => Maybe(run),
+            // One variant alone.
+            Implied => match all.first() {
+                Some(v) => m.told.shapes[usize::from(v.shape)].form,
+                None => Opaque,
+            },
+        }
+    }
+}
+
+fn add(m: &mut Mir, name: &[u8], size: u64, form: Form) -> u32 with Alloc, Panic {
+    let name = m.text(name);
+    let n = u32::try_from(m.told.shapes.len()).expect("the types of a program");
+    m.told.shapes.push(Shape { name, size, form });
+    n
+}
+
+fn fields(m: &mut Mir, all: &[(Str, u64, u32)]) -> Form with Alloc, Panic {
+    let at = m.told.members.len();
+    for &(name, at, shape) in all {
+        let name = m.text(name.as_bytes());
+        m.told.members.push(Member { name, at, shape })
+    };
+    Record(Run { at, len: all.len() })
+}

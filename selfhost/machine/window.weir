@@ -1,0 +1,246 @@
+// Registers for stretches of the lives that `machine::place` left on the frame.
+//
+// The scan gives a value one home for all its life, so one that waits long for its next reader is on
+// the frame where it is read often too. Here such a value, if written once, has a register from one
+// read or its write to another, wherever one is free all that while: its place on the frame says the
+// same, so nothing is written back, and what comes in from elsewhere reads it from there again.
+use std::buf::{Buf};
+use std::cmp::{max, min};
+
+// Value `value` is in `reg` from `from` to `to`, in the units of `machine::place`'s lives.
+pub struct Window: forget copy {
+    pub value: usize,
+    pub reg: u8,
+    pub from: u32,
+    pub to: u32,
+    // The next one of the same value.
+    next: u32,
+}
+
+// A read or a write of a value on the frame, and what a register for it there saves.
+struct Touch: forget copy {
+    value: usize,
+    at: u32,
+    weight: i64,
+    // Of a value's write, the end of its life; of a variable's, once that is done.
+    until: u32,
+}
+
+// The code's loops, by where each starts and ends, in order, and how many calls are made up to each
+// instruction.
+struct Code {
+    loops: &[(u32, u32)],
+    calls: &[u32],
+}
+
+// Reads of one value, `count` of `touches` from the `first`th on, that one register may serve.
+struct Run: forget copy {
+    first: usize,
+    count: usize,
+    // Whether they are all there are.
+    whole: Bool,
+    from: u32,
+    to: u32,
+    gain: i64,
+    // Whether a call is made between them.
+    crossed: Bool,
+}
+
+const NONE: u32 = 0xFFFF_FFFF;
+
+pub struct Windows {
+    pub all: Buf<Window>,
+    // The values that have one from their write to their last read, and so need no place.
+    pub whole: Buf<(usize, u8)>,
+    first: Buf<u32>,
+    touches: Buf<Touch>,
+    runs: Buf<Run>,
+    // When each register is taken, by its number, in order.
+    busy: Buf<Buf<(u32, u32)>>,
+}
+
+impl Windows {
+    pub fn new() -> Windows with Alloc {
+        let busy: Buf<Buf<(u32, u32)>> = Buf::new();
+        for _ in 0..32 { busy.push(Buf::new()) };
+        Windows {
+            all: Buf::new(),
+            whole: Buf::new(),
+            first: Buf::new(),
+            touches: Buf::new(),
+            runs: Buf::new(),
+            busy,
+        }
+    }
+
+    // For a function of `count` values.
+    pub fn start(&mut self, count: usize) with Alloc {
+        self.all.clear();
+        self.whole.clear();
+        self.first.clear();
+        self.first.resize(count, NONE);
+        self.touches.clear();
+        self.runs.clear();
+        for b in &mut self.busy { b.clear() }
+    }
+
+    // Register `g` is another value's from `from` to `to`; said in the order of `from`.
+    pub fn take(&mut self, g: u8, from: u32, to: u32) with Alloc, Panic {
+        self.busy[usize::from(g)].push((from, to))
+    }
+
+    // `value` is read or written at `at`, in the order of the code.
+    pub fn touch(&mut self, value: usize, at: u32, weight: i64, until: u32) with Alloc {
+        self.touches.push(Touch { value, at, weight, until })
+    }
+
+    // Finds the windows, for code of these `loops`, each its first and last instruction, and `calls`,
+    // how many are made up to each. `lost` are the registers that a call does not keep, `kept` those
+    // it does and the function saves already.
+    pub fn find(&mut self, loops: &[(u32, u32)], calls: &[u32], lost: &[u8], kept: &[u8]) with
+        Alloc,
+        Panic,
+    {
+        if self.touches.is_empty() { return };
+        let code = &Code { loops, calls };
+        for b in &mut self.busy { b.sort_by(|x, y| x.0 < y.0) };
+        self.touches.sort_by(|a, b| a.value < b.value || a.value == b.value && a.at < b.at);
+        let k = 0usize;
+        while k < self.touches.len() {
+            let n = 1usize;
+            while k + n < self.touches.len() && self.touches[k + n].value == self.touches[k].value {
+                n += 1
+            };
+            self.split(k, n, code);
+            k += n
+        };
+        // What is read most over the shortest time has the first choice.
+        self.runs.sort_by(
+            |a, b| b.gain * i64::from(a.to - a.from + 1) < a.gain * i64::from(b.to - b.from + 1),
+        );
+        let k = 0usize;
+        while k < self.runs.len() {
+            let r = self.runs[k];
+            k += 1;
+            let g = if 0 < r.gain { self.free(r, lost, kept) } else { None };
+            if let Some(g) = g { self.put(r, g) } else { self.halve(r, code) }
+        };
+        self.all.sort_by(|a, b| a.from < b.from);
+        for k in (0..self.all.len()).iter().rev() {
+            let v = self.all[k].value;
+            self.all[k].next = self.first[v];
+            self.first[v] = k.wrap::<u32>()
+        }
+    }
+
+    // Makes a run of the `n` touches from the `k`th on, all there are of one value.
+    fn split(&mut self, k: usize, n: usize, code: &Code) with Alloc, Panic {
+        if n < 2 { return };
+        let r = self.run(k, n, code);
+        // Code that reads it may stand before what writes it.
+        if r.from % 2 == 0 { return self.runs.push(r) };
+        // A home for all its life is one to the end of it, which may be past the last read.
+        let to = max(r.to, self.touches[k].until);
+        self.runs.push(Run { whole: true, to, crossed: is_crossed(code.calls, r.from, to), ..r })
+    }
+
+    // The run of the `n` touches from the `k`th on.
+    fn run(&self, k: usize, n: usize, code: &Code) -> Run with Panic {
+        let from = self.touches[k].at;
+        let loops = code.loops;
+        let next = loops.partition_point(|l| l.0 * 2 <= from);
+        let (to, gain) = (0u32, 0i64);
+        for t in &self.touches[k..k + n] {
+            to = max(to, if t.at % 2 == 0 { max(t.at, t.until) } else { t.at });
+            // A loop the run is not in from its start on comes round to it again.
+            while next < loops.len() && loops[next].0 * 2 <= t.at {
+                if t.at <= loops[next].1 * 2 { to = max(to, loops[next].1 * 2) };
+                next += 1
+            };
+            gain += t.weight
+        };
+        // The first, if a read, is one from the frame all the same.
+        gain -= max(self.touches[k].weight, 0);
+        Run {
+            first: k,
+            count: n,
+            whole: false,
+            from,
+            to,
+            gain,
+            crossed: is_crossed(code.calls, from, to),
+        }
+    }
+
+    // Makes two of a run that no register is free for, where the most calls or the longest wait is.
+    fn halve(&mut self, r: Run, code: &Code) with Alloc, Panic {
+        if r.count < 3 { return };
+        let calls = code.calls;
+        let (at, most) = (0usize, 0u64);
+        for k in r.first + 1..r.first + r.count {
+            let (a, b) = (self.touches[k - 1].at, self.touches[k].at);
+            let made = calls[usize::from(max(b / 2, 1)) - 1] - calls[min(
+                usize::from(a / 2),
+                usize::from(max(b / 2, 1)) - 1,
+            )];
+            let wait = u64::from(b - a) + (if made != 0 { 0x1_0000_0000 } else { 0 });
+            if most < wait || at == 0 {
+                most = wait;
+                at = k
+            }
+        };
+        let n = at - r.first;
+        if 2 <= n {
+            let x = self.run(r.first, n, code);
+            self.runs.push(x)
+        };
+        if 2 <= r.count - n {
+            let x = self.run(at, r.count - n, code);
+            self.runs.push(x)
+        }
+    }
+
+    fn free(&self, r: Run, lost: &[u8], kept: &[u8]) -> Option<u8> with Panic {
+        if !r.crossed { for &g in lost { if self.is_free(g, r) { return Some(g) } } };
+        for &g in kept { if self.is_free(g, r) { return Some(g) } };
+        None
+    }
+
+    fn is_free(&self, g: u8, r: Run) -> Bool with Panic {
+        let b = &self.busy[usize::from(g)];
+        let k = b.partition_point(|x| x.0 <= r.to);
+        // Those that start before it ends are over before it starts. None is in another.
+        k == 0 || b[k - 1].1 < r.from
+    }
+
+    fn put(&mut self, r: Run, reg: u8) with Alloc, Panic {
+        let b = &mut self.busy[usize::from(reg)];
+        let k = b.partition_point(|x| x.0 <= r.from);
+        b.insert(k, (r.from, r.to));
+        let value = self.touches[r.first].value;
+        if r.whole { return self.whole.push((value, reg)) };
+        self.all.push(Window { value, reg, from: r.from, to: r.to, next: NONE })
+    }
+
+    // The register `value` has at instruction `n`, if any.
+    pub fn at(&self, value: usize, n: u32) -> Option<u8> with Panic {
+        let k = self.first[value];
+        while k != NONE {
+            let w = &self.all[usize::from(k)];
+            if w.from <= n * 2 + 1 && n * 2 <= w.to { return Some(w.reg) };
+            k = w.next
+        }
+        None
+    }
+
+    // `value` stands for `other` alone.
+    pub fn share(&mut self, value: usize, other: usize) with Panic {
+        self.first[value] = self.first[other]
+    }
+}
+
+// Whether a call is made after `from` and before `to`.
+fn is_crossed(calls: &[u32], from: u32, to: u32) -> Bool with Panic {
+    let (a, b) = (usize::from(from / 2), usize::from(to / 2));
+    a < b && calls[a] < calls[b - 1]
+}

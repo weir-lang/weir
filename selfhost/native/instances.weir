@@ -1,0 +1,82 @@
+// How many functions of the binary each item of a program became: one for each choice of its type
+// arguments, handlers and closure literals.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::string::{Display, String};
+use table::{List, rows};
+use ast::{InlineHint};
+use native::facts::{Count, Insistent};
+use native::index::{Index};
+use native::insts::{HandlerAt, What};
+use native::lower::{Cx};
+use native::mir::{FunId, Mir};
+use native::types::{Ty, TyId};
+
+// Those of all that was lowered, the items with the most first. A closure, a task and what lowering
+// makes for itself are nobody's.
+pub fn counts(cx: &Cx, idx: &Index) -> Buf<Count> with Alloc, Panic {
+    let by_item: HashMap<Buf<u8>, Buf<(List<TyId>, u32)>> = HashMap::new();
+    for k in 0..cx.insts.count().wrap::<u32>() {
+        let (item, args) = item(cx, idx, FunId(k)) ?? continue;
+        let of = by_item.get_or_insert_with(item, || Buf::new());
+        match of.iter().position(|c| c.0.0 == args.0) {
+            Some(at) => of[at].1 += 1,
+            None => of.push((args, 1)),
+        }
+    };
+    let out: Buf<Count> = Buf::new();
+    for (item, of) in &by_item {
+        let (total, most) = (0u32, 0u32);
+        for c in of {
+            total += c.1;
+            most = most.max(c.1)
+        };
+        out.push(Count { item: item.clone(), total, most })
+    };
+    out.sort_by(|a, b| {
+        b.total < a.total || a.total == b.total && a.item.as_bytes() < b.item.as_bytes()
+    });
+    out
+}
+
+// Those whose author asks that every call of them be inlined, by their numbers.
+pub fn insistent(cx: &Cx, idx: &Index, mir: &Mir) -> Buf<Insistent> with Alloc, Panic {
+    let out: Buf<Insistent> = Buf::new();
+    for k in 0..cx.insts.count().wrap::<u32>() {
+        if !(mir.funs.at(FunId(k)).inline is Some(InlineHint::Always)) { continue };
+        if let Some((item, _)) = item(cx, idx, FunId(k)) { out.push(Insistent { fun: k, item }) }
+    };
+    out
+}
+
+// The name of the item that function `f` is an instance of, and its type arguments.
+pub fn item(cx: &Cx, idx: &Index, f: FunId) -> Option<(Buf<u8>, List<TyId>)> with Alloc, Panic {
+    let i = cx.insts.inst(f);
+    match i.what {
+        What::Fn(f) => Some(
+            (Buf::from_slice(idx.text(idx.fun(f).name)), cx.types.env_of(i.env).types),
+        ),
+        What::Clause(h, n) | What::Raise(h, n, _) => {
+            let effect = idx.effect(idx.handler(cx.insts.handler_of(h).handler).effect.effect);
+            let op = rows(&idx.op_decls, effect.ops)[usize::from(n)].name;
+            Some(of_handler(cx, idx, h, f".{idx.text(op)}"))
+        },
+        What::Finally(h) => Some(of_handler(cx, idx, h, " finally")),
+        What::Glue(t) => {
+            let Ty::Named(d, _, args) = cx.types.get(t) else { return None };
+            let name = String::from_fmt(f"drop {idx.text(idx.data(d).name)}");
+            Some((Buf::from_slice(name.as_bytes()), args))
+        },
+        _ => None,
+    }
+}
+
+// The name of a part of handler `h`, `part` after its own, and its type arguments.
+fn of_handler<T: Display>(cx: &Cx, idx: &Index, h: HandlerAt, part: &T) -> (
+    Buf<u8>,
+    List<TyId>,
+) with Alloc, Panic {
+    let i = cx.insts.handler_of(h);
+    let name = String::from_fmt(f"{idx.text(idx.handler(i.handler).name)}{part}");
+    (Buf::from_slice(name.as_bytes()), cx.types.env_of(i.env).types)
+}

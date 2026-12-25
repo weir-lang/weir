@@ -10,10 +10,11 @@
 // reach and writes them away, so `check` and `emit` read none.
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, DeriveOrdinal, Eq, Ordinal};
-use std::id::{DeriveId, Id, Interner, Table};
+use std::id::{BitSet, DeriveId, Id, Interner, Table};
 use ast::{InlineHint};
 use std::string::{Display, Fmt, put_str};
 use native::cpu::{Features, NONE};
+use place::{NOWHERE};
 
 // How a value is held in a register; `Memory` is not: it is handled by address and copied.
 pub enum Rep: forget copy {
@@ -92,6 +93,11 @@ impl Id for Global = DeriveId;
 impl Eq for Global = DeriveEq;
 impl Eq for Rt = DeriveEq;
 impl Eq for Val = DeriveEq;
+impl Ordinal for Rep = DeriveOrdinal;
+impl Ordinal for Bin = DeriveOrdinal;
+impl Ordinal for Un = DeriveOrdinal;
+impl Ordinal for Test = DeriveOrdinal;
+impl Ordinal for Cast = DeriveOrdinal;
 
 pub enum Bin: forget copy {
     // These wrap.
@@ -287,6 +293,7 @@ pub enum Rt: forget copy {
     LockRelease,
     Unwind,
     Exit,
+    Confine,
     OutUnit,
     OutInt,
     OutUint,
@@ -441,6 +448,7 @@ impl Rt {
             LockRelease => Sig { name: "lock_release", ret: None, params: b"p" },
             Unwind => Sig { name: "unwind", ret: None, params: b"p" },
             Rt::Exit => Sig { name: "exit", ret: None, params: b"u" },
+            Confine => Sig { name: "confine", ret: None, params: b"l" },
             OutUnit => Sig { name: "out_unit", ret: None, params: b"" },
             OutInt => Sig { name: "out_int", ret: None, params: b"l" },
             OutUint => Sig { name: "out_uint", ret: None, params: b"l" },
@@ -524,10 +532,12 @@ impl Rt {
         }
     }
 
-    // What its symbol begins with, before its `Sig::name`.
-    pub fn prefix(self) -> Str {
+    // What its symbol begins with, before its `Sig::name`. A library's heap is not the program's:
+    // what the runtime allocates for itself, no count of the run's sees.
+    pub fn prefix(self, library: Bool) -> Str {
         match self {
             Malloc | MallocFree => "",
+            HeapAlloc | HeapRealloc | HeapFree if library => "weir_rt_own_",
             _ => "weir_rt_",
         }
     }
@@ -549,11 +559,43 @@ pub struct Import(pub u32): forget copy;
 
 impl Id for Import = DeriveId;
 
+// Whose storage is: the program's alone, the program's by a C name, or C's.
+pub enum Whose: forget copy {
+    Own,
+    Named,
+    Theirs,
+}
+
+// What a call of an import does.
+pub enum Means: forget copy {
+    // Calls the C function of its symbol.
+    Function,
+    // Calls the one whose address its first operand is.
+    Through,
+    // Answers the address of that function.
+    Address,
+    // Answers that of storage, zeroed at first, each thread's own or not.
+    Kept { room: Storage, thread: Bool, whose: Whose },
+}
+
+impl Eq for Whose = DeriveEq;
+impl Eq for Means = DeriveEq;
+
 // Its symbol, its parameters by `param`'s letters, and what it answers.
 pub struct Imported: forget copy {
     pub symbol: Text,
     pub params: Text,
     pub ret: Option<Rep>,
+    pub means: Means,
+}
+
+impl Eq for Imported = DeriveEq;
+
+// A function C calls by `symbol` (`native::library`), and whether its result is a signed integer.
+pub struct Export: forget copy {
+    pub symbol: Text,
+    pub fun: FunId,
+    pub signed: Bool,
 }
 
 pub struct Case: forget copy {
@@ -646,6 +688,8 @@ pub enum Inst: forget copy {
     Suspend(Val, Delim, Label),
     // Whether the code goes on, or starts, to be cancelled: an `I1`.
     Cancelled(Reg),
+    // Whether the function may have suspended, and so be on another thread than it began on: an `I1`.
+    Moved(Reg),
     // Goes where the code that ran as the continuation of this slot jumped out of it.
     Left(Slot),
     // What suspends from here to the matching end cannot be cancelled.
@@ -672,6 +716,33 @@ pub enum Inst: forget copy {
     Past(Val, Delim, Label),
     // a C function's result, the function, its arguments
     Foreign(Option<Reg>, Import, Run),
+    // What `native::frame` alone reads, to know how long a frame has to keep a slot: this one holds
+    // nothing yet; the one this address is in may be reached by it until then, handed to a call or
+    // not; and those from the first up to the second hold nothing any more, but what lasts longer.
+    Fresh(Slot),
+    Lent(Val, Until),
+    Over(Slot, Slot, Until),
+}
+
+// Up to where a slot may be reached by an address that was let out: the end of the block it was
+// made in; of the innermost one whose value has no address in it, for what a closure's value leads
+// to; or of the function. What closure `.0` leads to is one of the last two, as `Mir::kept` says.
+pub enum Until: forget copy {
+    Block,
+    Value,
+    End,
+    Closure(u32),
+}
+
+impl Until {
+    // Whether what lasts up to this is gone where what lasts up to `o` is.
+    pub fn within(self, o: Until) -> Bool {
+        match self {
+            Until::Block => true,
+            Until::Value => !(o is Until::Block),
+            Until::End | Until::Closure(_) => o is Until::End,
+        }
+    }
 }
 
 // How far the function being built was: what a trial wrote past it is taken back. It is `linear`
@@ -679,6 +750,9 @@ pub enum Inst: forget copy {
 #[on_abort = kept]
 pub struct Trial: linear {
     code: usize,
+    places: usize,
+    placed: Option<u32>,
+    place: u32,
     args: usize,
     cases: usize,
     slots: usize,
@@ -697,6 +771,8 @@ pub struct Storage: forget copy {
     pub align: u64,
 }
 
+impl Eq for Storage = DeriveEq;
+
 // A scalar of a global's first value, at its offset.
 pub struct Held: forget copy {
     pub at: u64,
@@ -708,6 +784,83 @@ pub struct Static: forget copy {
     pub room: Storage,
     // Its value for good, zero where no row says; else it starts zeroed and is written to.
     pub value: Option<Run>,
+}
+
+// A local the source names: from which instruction to which, by their places in `Mir::code`, it is
+// `off` bytes into the slot `at`, or past the address that parameter is.
+pub struct Local: forget copy {
+    // Its row of `Index::locals`, and of `Told::names` in the end.
+    pub name: usize,
+    // Its type's number, and its shape's in the end.
+    pub ty: u32,
+    pub param: Bool,
+    pub at: Val,
+    pub off: u64,
+    pub from: usize,
+    pub to: Option<usize>,
+}
+
+// What a debugger is told of the locals: them, and what the types of those are.
+pub struct Told {
+    pub locals: Buf<Local>,
+    pub names: Buf<Text>,
+    pub shapes: Buf<Shape>,
+    pub members: Buf<Member>,
+    pub variants: Buf<Variant>,
+}
+
+// A type as it lies in memory, by its name, its bytes and what is in them.
+pub struct Shape: forget copy {
+    pub name: Text,
+    pub size: u64,
+    pub form: Form,
+}
+
+pub enum Form: forget copy {
+    // Nothing more is known of it.
+    Opaque,
+    Truth,
+    Letter,
+    Real,
+    // Whether signed.
+    Whole(Bool),
+    // The address of one of this shape.
+    To(u32),
+    // Rows of `members`.
+    Record(Run),
+    // As many of a shape, one after another.
+    Many(u64, u32),
+    // As many as the word before the first says.
+    Tail(u32),
+    // Rows of `variants`, each of its number at the start, held so; or the one that is null, all
+    // else being the other.
+    Choice(Rep, Run),
+    Maybe(Run),
+}
+
+pub struct Member: forget copy {
+    pub name: Text,
+    pub at: u64,
+    pub shape: u32,
+}
+
+// A variant: its number, or `None` of any other than those said, and the shape of its fields.
+pub struct Variant: forget copy {
+    pub name: Text,
+    pub number: Option<u64>,
+    pub shape: u32,
+}
+
+impl Told {
+    fn new() -> Told with Alloc {
+        Told {
+            locals: Buf::new(),
+            names: Buf::new(),
+            shapes: Buf::new(),
+            members: Buf::new(),
+            variants: Buf::new(),
+        }
+    }
 }
 
 // A function's signature and its rows. A `Memory` result is written through a first parameter.
@@ -722,6 +875,18 @@ pub struct Fun: forget copy {
     pub inner: Bool,
     // Whether its one piece is a task, whose frame starts with its header.
     pub task: Bool,
+    // How many of its first parameters always say something: a step past the first is handed no others.
+    pub sure: usize,
+    // A bit for each of its first 64 parameters that is the address of a value handed over, whose
+    // memory no one else reads or writes while it runs.
+    pub own: u64,
+    // The same of each that is a shared borrow of what no one writes to while it runs, nor to what is
+    // reached from there.
+    pub frozen: u64,
+    // Whether its address is a value, by which the runtime calls it: a function of C's then.
+    pub cited: Bool,
+    // The rows of `Told::locals` of its locals.
+    pub locals: Run,
     // The CPU features it is compiled with past the baseline: it runs where they were found alone.
     pub features: Features,
 }
@@ -744,8 +909,8 @@ pub const VALUE: u64 = 72;
 pub const HEADER: u64 = 80;
 
 // An ask: the `with`'s frame, the op's place among its effect's, whether a `shield` is around it,
-// how a device op submitted for it completes (`native::slots`); then the value it is resumed with,
-// at the first multiple of its alignment, and the arguments.
+// how a device op submitted for it completes (`native::slots`); then, at the first multiple of its
+// alignment, the arguments, and once those are taken the value it is resumed with.
 pub const ASKED: u64 = 8;
 pub const SHIELDED: u64 = 16;
 pub const COMPLETES: u64 = 17;
@@ -762,6 +927,10 @@ pub const CANCEL: u64 = 1;
 pub struct Mir {
     pub funs: Table<FunId, Fun>,
     pub code: Buf<Inst>,
+    // Where the code is from: each row the first instruction of a run, by its index in `code`, and the
+    // number of its place in `Index::places`, `NOWHERE` for what the compiler made. In order; a
+    // function's first instruction starts a run.
+    pub places: Buf<(usize, u32)>,
     pub reps: Buf<Rep>,
     pub slots: Buf<Storage>,
     pub args: Buf<Val>,
@@ -769,18 +938,33 @@ pub struct Mir {
     pub globals: Table<Global, Static>,
     // The globals' scalars, by offset within each.
     pub held: Buf<Held>,
+    // Whether it says where the locals are, and that.
+    pub tells: Bool,
+    pub told: Told,
     pub texts: Interner<Text, Buf<u8>>,
     pub imports: Table<Import, Imported>,
+    // What C calls of it.
+    pub exports: Buf<Export>,
+    // Whether it is a library (`native::library`).
+    pub library: Bool,
     // Whether any function is compiled with CPU features of its own.
     pub featured: Bool,
     // Whether any code names a continuation or shields one: `native::step` has work.
     pub suspends: Bool,
+    // Whether a function may have a frame, so `Fresh`, `Lent` and `Over` are written.
+    pub tracks: Bool,
+    // The closures whose environment a task may read, long after the call that was handed them.
+    pub kept: BitSet<u32>,
     // The function being built: its number, how many registers and labels it has, and whether the
     // code written now can be reached.
     at: FunId,
     regs: u32,
     labels: u32,
     live: Bool,
+    // The place of what is written next, and that of the last row of `places` where the function
+    // has one.
+    place: u32,
+    placed: Option<u32>,
 }
 
 // Writes the function being built. Lowering performs it instead of taking a builder: an
@@ -792,10 +976,27 @@ pub effect Code {
     // A stack slot; `size_slot` may set its size once the type it holds is known.
     fn slot(size: u64, align: u64) -> Slot;
     fn size_slot(s: Slot, size: u64, align: u64);
+    // The number the next slot has.
+    fn coming() -> Slot;
+    // The slot `p` is in may be reached by an address kept past the call it is handed to.
+    fn lent(p: Val, until: Until);
+    // The memory at `p`, a parameter, is the function's alone: a value handed over.
+    fn own(p: Val);
+    // Nothing `p`, a parameter, leads to is written while the function runs.
+    fn still(p: Val);
+    // From here on the local of row `name` of `Index::locals`, of type `ty`, is at `at`.
+    fn named(name: usize, ty: u32, at: Val, param: Bool);
+    // How many were named so far, and the end of what those after the `from`th name.
+    fn names() -> usize;
+    fn end_names(from: usize);
+    // The slots from the `from`th on hold nothing any more, `but` and what lasts longer apart.
+    fn over(from: Slot, until: Until, but: Val);
     // A global of the program's, zeroed at first, and one whose value is `held`, in order.
     fn global(size: u64, align: u64) -> Global;
     fn fixed(size: u64, align: u64, held: &[Held]) -> Global;
     fn text(b: &[u8]) -> Text;
+    // Has what is written from here on be from this place, by its number.
+    fn at(place: u32);
     // The next instruction; nothing is written while no code here is reached. A `Label` starts
     // reached code, a terminator ends it.
     fn put(i: Inst);
@@ -803,8 +1004,8 @@ pub effect Code {
     // A call and a runtime call, each with the register its result goes in, if it has one.
     fn call(f: FunId, args: &[Val], unwind: Reg, value: Option<Reg>);
     fn runtime(f: Rt, args: &[Val], value: Option<Reg>);
-    // The C function `symbol`, its parameters by `param`'s letters, and a call of it.
-    fn import(symbol: &[u8], params: &[u8], ret: Option<Rep>) -> Import;
+    // What `symbol` is of C's, its parameters by `param`'s letters, and a call of it.
+    fn import(symbol: &[u8], params: &[u8], ret: Option<Rep>, means: Means) -> Import;
     fn imported(f: Import, args: &[Val], value: Option<Reg>);
     fn seat(frame: Val, f: FunId, args: &[Val]);
     // `Open`, its `Close`, and `Shield`, which stand where they are written whether that is
@@ -822,8 +1023,8 @@ pub effect Code {
 }
 
 // Whether an instruction ends its block.
-pub fn ends(i: Inst) -> Bool {
-    i is Inst::Jump(_)
+pub fn ends(i: &Inst) -> Bool {
+    *i is Inst::Jump(_)
         | Inst::Branch(_, _, _)
         | Inst::Switch(_, _, _, _)
         | Inst::Return(_, _)
@@ -839,25 +1040,60 @@ impl Mir {
         Mir {
             funs: Table::new(),
             code: Buf::new(),
+            places: Buf::new(),
             reps: Buf::new(),
             slots: Buf::new(),
             args: Buf::new(),
             cases: Buf::new(),
             globals: Table::new(),
             held: Buf::new(),
+            tells: false,
+            told: Told::new(),
             texts: Interner::new(),
             imports: Table::new(),
+            exports: Buf::new(),
+            library: false,
             featured: false,
             suspends: false,
+            tracks: false,
+            kept: BitSet::new(),
             at: FunId(0),
             regs: 0,
             labels: 0,
             live: false,
+            place: NOWHERE,
+            placed: None,
         }
+    }
+
+    // Appends `i` to the code.
+    fn write(&mut self, i: Inst) with Alloc {
+        if self.placed != Some(self.place) {
+            self.places.push((self.code.len(), self.place));
+            self.placed = Some(self.place)
+        };
+        self.code.push(i)
+    }
+
+    // The place of instruction `k`, by its number.
+    pub fn place_of(&self, k: usize) -> u32 with Panic {
+        if self.places.is_empty() { NOWHERE } else { self.places[self.row_of(k)].1 }
+    }
+
+    // The row of `places` that instruction `k` is in, for a reader of those after it.
+    pub fn row_of(&self, k: usize) -> usize with Panic {
+        let after = self.places.partition_point(|&(first, _)| first <= k);
+        if after == 0 { 0 } else { after - 1 }
     }
 
     pub fn text(&mut self, b: &[u8]) -> Text with Alloc, Panic {
         self.texts.id_view(b, |b| b.to_buf())
+    }
+
+    // The import `i`, one for each as it is said.
+    pub fn import(&mut self, i: Imported) -> Import with Alloc, Panic {
+        for (n, c) in self.imports.enumerate() { if *c == i { return n } };
+        self.imports.push(i)
     }
 
     // Starts the next function; `Build` writes it and `finish` ends it. Its number is the count
@@ -869,11 +1105,30 @@ impl Mir {
         let code = Run { at: self.code.len(), len: 0 };
         let slots = Run { at: self.slots.len(), len: 0 };
         let (inline, inner, task, features) = (None, false, false, NONE);
-        let f = Fun { label, params: run, ret, code, slots, inline, inner, task, features };
+        let sure = params.len();
+        let locals = Run { at: self.told.locals.len(), len: 0 };
+        let f = Fun {
+            label,
+            params: run,
+            ret,
+            code,
+            slots,
+            inline,
+            inner,
+            task,
+            sure,
+            features,
+            own: 0,
+            frozen: 0,
+            cited: false,
+            locals,
+        };
         self.at = self.funs.push(f);
         self.regs = 0;
         self.labels = 0;
-        self.live = true
+        self.live = true;
+        self.place = NOWHERE;
+        self.placed = None
     }
 
     // Asks for the calls of the function last started to be inlined as `how`.
@@ -907,18 +1162,23 @@ impl Mir {
         self.funs.at_mut(self.at).task = true
     }
 
-    // Starts the code of function `f` afresh as one that takes `params` and answers a word alone,
-    // its registers and labels numbered past the first `regs` and `labels`.
-    pub fn split(&mut self, f: FunId, params: &[Rep], regs: u32, labels: u32) with Alloc, Panic {
-        self.again(f);
-        self.funs.at_mut(self.at).params = Run { at: self.reps.len(), len: params.len() };
-        self.reps.extend_from_slice(params);
-        self.funs.at_mut(self.at).ret = None;
-        self.regs = regs;
-        self.labels = labels
+    // Has function `f` take `params`, of which all but the first `sure` may say nothing, and answer a
+    // `ret`.
+    pub fn retyped(&mut self, f: FunId, params: &[Rep], sure: usize, ret: Option<Rep>) with
+        Alloc,
+        Panic,
+    {
+        let f = self.funs.at_mut(f);
+        f.sure = sure;
+        f.own = 0;
+        f.frozen = 0;
+        f.params = Run { at: self.reps.len(), len: params.len() };
+        f.ret = ret;
+        self.reps.extend_from_slice(params)
     }
 
-    // `split` for one that keeps its parameters and its result.
+    // Starts the code of function `f` afresh, its registers and labels numbered past the first
+    // `regs` and `labels`.
     pub fn resplit(&mut self, f: FunId, regs: u32, labels: u32) with Panic {
         self.again(f);
         self.regs = regs;
@@ -931,15 +1191,56 @@ impl Mir {
         let f = self.funs.at_mut(f);
         f.code = Run { at: self.code.len(), len: 0 };
         f.slots = Run { at: self.slots.len(), len: 0 };
+        f.locals = Run { at: self.told.locals.len(), len: 0 };
         self.regs = 0;
         self.labels = 0;
-        self.live = true
+        self.live = true;
+        self.place = NOWHERE;
+        self.placed = None
+    }
+
+    fn next_slot(&self) -> Slot with Panic {
+        let f = self.funs.at(self.at);
+        Slot(u32::try_from(self.slots.len() - f.slots.at).expect("a function's slots"))
     }
 
     pub fn finish(&mut self) with Panic {
         let f = self.funs.at_mut(self.at);
         f.code.len = self.code.len() - f.code.at;
-        f.slots.len = self.slots.len() - f.slots.at
+        f.slots.len = self.slots.len() - f.slots.at;
+        f.locals.len = self.told.locals.len() - f.locals.at
+    }
+
+    // Notes which functions are `cited`, once all are written.
+    pub fn cite(&mut self) with Alloc, Panic {
+        let all: Buf<FunId> = Buf::new();
+        for h in &self.held { if let Val::Fun(g) = h.val { all.push(g) } };
+        for f in self.funs.iter() {
+            for i in f.code.of(&self.code) {
+                if *i is Inst::Fresh(_) | Inst::Lent(_, _) | Inst::Over(_, _, _) { continue };
+                each_use(self, *f, *i, |v, _| if let Val::Fun(g) = v { all.push(g) })
+            }
+        };
+        for &g in &all { self.funs.at_mut(g).cited = true }
+    }
+
+    // The slot or the parameter that `v` is some bytes past, and those: by the instructions that
+    // made it, if they are few.
+    fn root(&self, v: Val) -> Option<(Val, u64)> with Panic {
+        let (v, off, k) = (v, 0u64, self.code.len());
+        let first = self.funs.at(self.at).code.at;
+        for _ in 0..32 {
+            let Val::Reg(r) = v else { break };
+            if k == first { return None };
+            k -= 1;
+            if let Inst::Within(d, p, Val::Bits(n), s) | Inst::Offset(d, p, Val::Bits(n), s) = self.code[k] {
+                if d == r {
+                    off = off +% n *% s;
+                    v = p
+                }
+            }
+        };
+        if v is Val::Slot(_) | Val::Param(_) { Some((v, off)) } else { None }
     }
 }
 
@@ -956,10 +1257,52 @@ pub handler Build(mut m: &mut Mir) for Code with Alloc, Panic {
         Label(l)
     }
     fn slot(size, align) {
-        let f = self.m.funs.at(self.m.at);
-        let n = u32::try_from(self.m.slots.len() - f.slots.at).expect("a function's slots");
+        let n = self.m.next_slot();
         self.m.slots.push(Storage { size, align });
-        Slot(n)
+        if self.m.tracks && self.m.live { self.m.code.push(Inst::Fresh(n)) };
+        n
+    }
+    fn coming() {
+        self.m.next_slot()
+    }
+    fn lent(p, until) {
+        if self.m.tracks && self.m.live && p is Val::Slot(_) | Val::Reg(_) {
+            self.m.code.push(Inst::Lent(p, until))
+        }
+    }
+    fn own(p) {
+        let Val::Param(n) = p else { return };
+        if n < 64 { self.m.funs.at_mut(self.m.at).own |= 1 << n }
+    }
+    fn still(p) {
+        let Val::Param(n) = p else { return };
+        if n < 64 { self.m.funs.at_mut(self.m.at).frozen |= 1 << n }
+    }
+    fn named(name, ty, at, param) {
+        if !self.m.tells || !self.m.live { return };
+        if let Some((at, off)) = self.m.root(at) {
+            let from = self.m.code.len();
+            self.m.told.locals.push(Local { name, ty, param, at, off, from, to: None })
+        }
+    }
+    fn names() {
+        self.m.told.locals.len()
+    }
+    fn end_names(from) {
+        let to = Some(self.m.code.len());
+        for l in &mut self.m.told.locals[from..] { if l.to is None { l.to = to } }
+    }
+    fn over(from, until, but) {
+        if !self.m.tracks || !self.m.live { return };
+        let end = self.m.next_slot();
+        let from = from;
+        if let Val::Slot(s) = but {
+            if from.0 <= s.0 {
+                if from.0 < s.0 { self.m.code.push(Inst::Over(from, s, until)) };
+                from = Slot(s.0 + 1)
+            }
+        };
+        if from.0 < end.0 { self.m.code.push(Inst::Over(from, end, until)) }
     }
     fn size_slot(s, size, align) {
         let f = self.m.funs.at(self.m.at);
@@ -976,10 +1319,13 @@ pub handler Build(mut m: &mut Mir) for Code with Alloc, Panic {
     fn text(b) {
         self.m.text(b)
     }
+    fn at(place) {
+        self.m.place = place
+    }
     fn put(i) {
         if let Inst::Label(_) = i { self.m.live = true };
-        if self.m.live { self.m.code.push(i) };
-        if ends(i) { self.m.live = false }
+        if self.m.live { self.m.write(i) };
+        if ends(&i) { self.m.live = false }
     }
     fn live() {
         self.m.live
@@ -988,67 +1334,67 @@ pub handler Build(mut m: &mut Mir) for Code with Alloc, Panic {
         if self.m.live {
             let run = Run { at: self.m.args.len(), len: args.len() };
             self.m.args.extend_from_slice(args);
-            self.m.code.push(Inst::Call(value, unwind, f, run))
+            self.m.write(Inst::Call(value, unwind, f, run))
         }
     }
     fn runtime(f, args, value) {
         if self.m.live {
             let run = Run { at: self.m.args.len(), len: args.len() };
             self.m.args.extend_from_slice(args);
-            self.m.code.push(Inst::Runtime(value, f, run))
+            self.m.write(Inst::Runtime(value, f, run))
         }
     }
-    fn import(symbol, params, ret) {
-        let symbol = self.m.text(symbol);
-        // Every `extern` that links it has this C signature (W-Link clause 3).
-        for (n, c) in self.m.imports.enumerate() { if c.symbol == symbol { return n } };
-        let params = self.m.text(params);
-        self.m.imports.push(Imported { symbol, params, ret })
+    fn import(symbol, params, ret, means) {
+        let (symbol, params) = (self.m.text(symbol), self.m.text(params));
+        self.m.import(Imported { symbol, params, ret, means })
     }
     fn imported(f, args, value) {
         if self.m.live {
             let run = Run { at: self.m.args.len(), len: args.len() };
             self.m.args.extend_from_slice(args);
-            self.m.code.push(Inst::Foreign(value, f, run))
+            self.m.write(Inst::Foreign(value, f, run))
         }
     }
     fn open(k, to) {
         self.m.suspends = true;
-        self.m.code.push(Inst::Open(k, to))
+        self.m.write(Inst::Open(k, to))
     }
     fn close() {
-        self.m.code.push(Inst::Close);
+        self.m.write(Inst::Close);
         self.m.live = true
     }
     fn chunk(backing, given) {
         if self.m.live {
             self.m.suspends = true;
-            self.m.code.push(Inst::Chunk(backing, given))
+            self.m.write(Inst::Chunk(backing, given))
         }
     }
     fn shielding(on) {
         self.m.suspends = true;
-        self.m.code.push(Inst::Shield(on))
+        self.m.write(Inst::Shield(on))
     }
     fn seat(frame, f, args) {
         if self.m.live {
             let run = Run { at: self.m.args.len(), len: args.len() };
             self.m.args.extend_from_slice(args);
             self.m.suspends = true;
-            self.m.code.push(Inst::Seat(frame, f, run))
+            self.m.write(Inst::Seat(frame, f, run))
         }
     }
     fn switch(r, on, cases, otherwise) {
         if self.m.live {
             let run = Run { at: self.m.cases.len(), len: cases.len() };
             self.m.cases.extend_from_slice(cases);
-            self.m.code.push(Inst::Switch(r, on, run, otherwise));
+            self.m.write(Inst::Switch(r, on, run, otherwise));
             self.m.live = false
         }
     }
     fn trial() {
         Trial {
             code: self.m.code.len(),
+            places: self.m.places.len(),
+            placed: self.m.placed,
+            place: self.m.place,
             args: self.m.args.len(),
             cases: self.m.cases.len(),
             slots: self.m.slots.len(),
@@ -1059,8 +1405,11 @@ pub handler Build(mut m: &mut Mir) for Code with Alloc, Panic {
         }
     }
     fn undo(t) {
-        let Trial { code, args, cases, slots, regs, labels, live, suspends } = t;
+        let Trial { code, places, placed, place, args, cases, slots, regs, labels, live, suspends } = t;
         self.m.code.truncate(code);
+        self.m.places.truncate(places);
+        self.m.placed = placed;
+        self.m.place = place;
         self.m.args.truncate(args);
         self.m.cases.truncate(cases);
         self.m.slots.truncate(slots);
@@ -1313,7 +1662,10 @@ pub fn each_use<F: Fn(Val, Rep)>(m: &Mir, of: Fun, i: Inst, f: F) with F::E, Pan
             f(w, Rep::Ptr)
         },
         Suspend(p, _, _) | Past(p, _, _) => f(p, Rep::Ptr),
-        Open(_, _) | Close | Cancelled(_) | Left(_) | Shield(_) | Inst::Frame(_, _, _) => (),
+        Open(_, _) | Close | Cancelled(_) | Inst::Moved(_) => (),
+        Left(_) | Shield(_) | Inst::Frame(_, _, _) => (),
+        Fresh(_) | Over(_, _, _) => (),
+        Lent(p, _) => f(p, Rep::Ptr),
         Seat(p, g, args) => {
             let callee = *m.funs.at(g);
             f(p, Rep::Ptr);
@@ -1344,8 +1696,8 @@ pub fn each_use<F: Fn(Val, Rep)>(m: &Mir, of: Fun, i: Inst, f: F) with F::E, Pan
 }
 
 // The registers `i` writes.
-pub fn written(i: Inst) -> (Option<Reg>, Option<Reg>) {
-    match i {
+pub fn written(i: &Inst) -> (Option<Reg>, Option<Reg>) {
+    match *i {
         Inst::Trap(a, b, _, _, _, _) | Inst::Frame(a, b, _) => (Some(a), Some(b)),
         Inst::Trade { was, ok, .. } => (Some(was), Some(ok)),
         Inst::Call(v, u, _, _) => (Some(u), v),
@@ -1358,13 +1710,14 @@ pub fn written(i: Inst) -> (Option<Reg>, Option<Reg>) {
         MulAdd(d, _, _, _, _) | LoadAtomic(d, _, _, _) => (Some(d), None),
         Exchange(d, _, _, _, _, _) | Pair(d, _, _) | First(d, _) | Second(d, _) => (Some(d), None),
         CallAt(d, _, _, _) | Step(d, _, _, _, _) | StepFun(d, _, _, _) => (Some(d), None),
-        Cancelled(d) => (Some(d), None),
+        Cancelled(d) | Inst::Moved(d) => (Some(d), None),
         Inst::Label(_) | Store(_, _, _, _) | Copy(_, _, _) | Move(_, _, _) | Fill(_, _, _) => {
             (None, None)
         },
         StoreAtomic(_, _, _, _) | Inst::Fence(_, _) | Prefetch(_, _) => (None, None),
         Open(_, _) | Close | Suspend(_, _, _) | Left(_) | Shield(_) => (None, None),
         Seat(_, _, _) | Chunk(_, _) | Past(_, _, _) => (None, None),
+        Fresh(_) | Lent(_, _) | Over(_, _, _) => (None, None),
         Jump(_) | Branch(_, _, _) | Unwinds(_, _, _) | Switch(_, _, _, _) => (None, None),
         Return(_, _) | Unreachable => (None, None),
     }
@@ -1420,10 +1773,17 @@ pub fn mapped<F: Fn(Val) -> Val>(i: Inst, f: F) -> Inst with F::E, Panic {
             Panic.panic("an instruction with rows of its own")
         },
         Inst::Foreign(_, _, _) => Panic.panic("an instruction with rows of its own"),
-        Open(_, _) | Close | Step(_, _, _, _, _) | Suspend(_, _, _) | Cancelled(_) | Left(_) => {
+        Inst::Moved(_)
+        | Open(_, _)
+        | Close
+        | Step(_, _, _, _, _)
+        | Suspend(_, _, _)
+        | Cancelled(_)
+        | Left(_) => { Panic.panic("a form `native::step` writes away") },
+        Shield(_) | StepFun(_, _, _, _) | Inst::Frame(_, _, _) | Chunk(_, _) | Past(_, _, _) => {
             Panic.panic("a form `native::step` writes away")
         },
-        Shield(_) | StepFun(_, _, _, _) | Inst::Frame(_, _, _) | Chunk(_, _) | Past(_, _, _) => {
+        Fresh(_) | Lent(_, _) | Over(_, _, _) => {
             Panic.panic("a form `native::step` writes away")
         },
     }
@@ -1473,13 +1833,14 @@ pub fn each_def<F: Fn(Reg, Rep)>(m: &Mir, i: Inst, f: F) with F::E, Panic {
         Inst::Runtime(v, g, _) => { if let Some(v) = v { f(v, g.sig().ret ?? Memory) } },
         Inst::Foreign(v, g, _) => { if let Some(v) = v { f(v, m.imports.at(g).ret ?? Memory) } },
         CallAt(u, _, _, _) | Step(u, _, _, _, _) | StepFun(u, _, _, _) => f(u, Rep::Ptr),
-        Cancelled(d) => f(d, I1),
+        Cancelled(d) | Inst::Moved(d) => f(d, I1),
         Inst::Frame(n, a, _) => {
             f(n, I64);
             f(a, I64)
         },
         Open(_, _) | Close | Suspend(_, _, _) | Left(_) | Shield(_) => (),
         Seat(_, _, _) | Chunk(_, _) | Past(_, _, _) => (),
+        Fresh(_) | Lent(_, _) | Over(_, _, _) => (),
         Inst::Label(_) | Store(_, _, _, _) | Copy(_, _, _) | Move(_, _, _) | Fill(_, _, _) => (),
         Jump(_) | Branch(_, _, _) | Unwinds(_, _, _) | Switch(_, _, _, _) | Return(_, _) => (),
         Unreachable => (),

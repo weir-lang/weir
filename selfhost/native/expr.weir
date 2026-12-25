@@ -14,7 +14,8 @@ use native::lower::{Cx, Goal, Local, Loop, Part, in_memory, is_callback};
 use native::suspend::{cancel_it, resume_with};
 use native::layout::{Tag, int_bits};
 use native::mir::{Code, Rep, Val, Bin, Test, Case, Label, Inst as Do, load, past, bin, test, pair};
-use refuse::{Refuse, refuse};
+use native::mir::{Slot, Until};
+use refuse::{Refuse, refuse_at};
 use native::call::{call, consume, callback, perform};
 use native::with::{with_handler, state, abort_to};
 use native::closure::{closure};
@@ -85,6 +86,20 @@ pub fn read_at(cx: &mut Cx, idx: &Index, ty: TyId, p: Val, to: To) -> Out with
     }
 }
 
+// The value of type `ty` written at `p`, where `to` had it go.
+pub fn written_at(cx: &mut Cx, idx: &Index, ty: TyId, p: Val, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let l = cx.layout(idx, ty);
+    match (l.rep, to) {
+        (Rep::Memory, _) | (_, At(_)) => Out { ty, val: p },
+        (r, Value) => Out { ty, val: load(r, p, l.align) },
+    }
+}
+
 // Where the arms of an `if`, a `match` or a loop leave their value, whose type the first arm that
 // has one says: `NEVER` until one does. It is `linear` until it is read, so arms left without the
 // place they meet do not compile.
@@ -147,7 +162,7 @@ pub fn block(cx: &mut Cx, idx: &Index, b: Block, want: Option<TyId>, to: To) -> 
     Code,
     Refuse,
 {
-    let outside = cx.here.scopes.len();
+    let (outside, first, named) = (cx.here.scopes.len(), coming(), names());
     statements(cx, idx, b);
     let out = match b.tail {
         _ if !live() => DEAD,
@@ -156,7 +171,26 @@ pub fn block(cx: &mut Cx, idx: &Index, b: Block, want: Option<TyId>, to: To) -> 
     };
     // The arenas the block's locals own end with it, the last bound first.
     cx.end_scopes(idx, outside);
-    if live() { out } else { DEAD }
+    end_names(named);
+    if !live() { return DEAD };
+    ended(cx, idx, first, out, to);
+    out
+}
+
+// The slots from the `first`th on were made in code that ends here with the value `o`.
+pub fn ended(cx: &mut Cx, idx: &Index, first: Slot, o: Out, to: To) with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    // It may be in one of them.
+    if to is To::Value && o.val is Val::Reg(_) && in_memory(cx, idx, o.ty) { return };
+    let no_address = match cx.types.get(o.ty) {
+        Unit | Int | Bool | Char | Never | Ty::Fixed(_) | Ty::Float(_) => true,
+        _ => false,
+    };
+    over(first, if no_address { Until::Value } else { Until::Block }, o.val)
 }
 
 fn statements(cx: &mut Cx, idx: &Index, b: Block) with Alloc, Panic, Code, Refuse {
@@ -229,6 +263,7 @@ fn bind_let(cx: &mut Cx, idx: &Index, v: VarId, t: Option<TyId>, e: Option<ExprI
     if let Some(l) = callback_at(cx, idx, e) {
         // A name for a closure, or another for a callback.
         let cell = Val::Slot(slot(8, 8));
+        if let Some(c) = l.closure { lent(cell, Until::Closure(c.0)) };
         put(Do::Store(Rep::Ptr, load(Rep::Ptr, l.at, 8), cell, 8));
         cx.bind(v, Local { at: cell, ..l });
         return
@@ -330,6 +365,24 @@ pub fn expr(cx: &mut Cx, idx: &Index, e: ExprId, want: Option<TyId>, to: To) -> 
     Code,
     Refuse,
 {
+    let around = moved_to(cx, idx.sites[usize::from(e.0)]);
+    let o = form(cx, idx, e, want, to);
+    moved_to(cx, around);
+    o
+}
+
+// Has what is lowered and written next be from place `at`; the place it was at before.
+fn moved_to(cx: &mut Cx, at: u32) -> u32 with Code {
+    Code.at(at);
+    replace(&mut cx.here.at, at)
+}
+
+fn form(cx: &mut Cx, idx: &Index, e: ExprId, want: Option<TyId>, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
     let x = idx.expr(e);
     match x {
         Expr::Unit => deliver(cx, idx, UNIT, Val::Bits(0), to),
@@ -413,7 +466,7 @@ pub fn expr(cx: &mut Cx, idx: &Index, e: ExprId, want: Option<TyId>, to: To) -> 
         Expr::Break(l, v) => leave_loop(cx, idx, l, v),
         Expr::Continue(l) => {
             let l = cx.looped(l);
-            cx.leave(idx, Goal::Jump(l.depth, l.again));
+            cx.leave(idx, Goal::Jump(l.depth, l.again, l.first));
             DEAD
         },
         Expr::Return(v) => give_back(cx, idx, v),
@@ -460,7 +513,7 @@ pub fn expr(cx: &mut Cx, idx: &Index, e: ExprId, want: Option<TyId>, to: To) -> 
             o
         },
         Expr::Par(p) => par(cx, idx, rows(&idx.pars, p)[0], to),
-        Expr::Beyond(what) => refuse(what, idx.text(cx.here.unit)),
+        Expr::Beyond(what) => { refuse_at(&what, idx.told_at(cx.here.at), idx.text(cx.here.unit)) },
     }
 }
 
@@ -506,7 +559,13 @@ fn place_in(cx: &mut Cx, idx: &Index, e: ExprId, read: Bool) -> Out with
             let Some(t) = cx.types.pointee(p.ty) else { Panic.panic("a `*` of no pointer") };
             Out { ty: t, val: p.val }
         },
-        Expr::Node(caps, g) => node_place(cx, idx, caps, g),
+        Expr::Node(caps, g) => {
+            // Its check may halt here.
+            let around = moved_to(cx, idx.sites[usize::from(e.0)]);
+            let o = node_place(cx, idx, caps, g);
+            moved_to(cx, around);
+            o
+        },
         Expr::Field(b, n) => field(cx, idx, b, n, read),
         Expr::BinderField(b, f) => binder_field(cx, idx, b, f),
         _ => {
@@ -609,6 +668,8 @@ fn borrow(cx: &mut Cx, idx: &Index, a: Access, p: Out, to: To) -> Out with
     Refuse,
 {
     let ty = cx.types.of(Ty::Borrow(a, p.ty));
+    // The address in a view was let out as the view was made.
+    if cx.types.view_of(ty).is_none() { lent(p.val, Until::Block) };
     deliver(cx, idx, ty, p.val, to)
 }
 
@@ -779,8 +840,7 @@ fn make(cx: &mut Cx, idx: &Index, m: Make, want: Option<TyId>, to: To) -> Out wi
     cx.handed(idx, outside);
     tag(cx, ty, m.variant, p);
     let ty = named(cx, m, &b, b.home ?? home);
-    cx.layout(idx, ty);
-    Out { ty, val: p }
+    written_at(cx, idx, ty, p, to)
 }
 
 // The type `m` makes at the arguments `b` binds, in `home`.
@@ -828,7 +888,7 @@ fn infer(cx: &mut Cx, idx: &Index, m: Make, b: &mut Binds, ambient: Region, to: 
         store(cx, idx, o.ty, o.val, past(p, part.at))
     };
     tag(cx, ty, m.variant, p);
-    Out { ty, val: p }
+    written_at(cx, idx, ty, p, to)
 }
 
 // Writes that the value of type `ty` at `p` is variant `v`.
@@ -979,7 +1039,7 @@ fn endless(cx: &mut Cx, idx: &Index, l: LoopId, b: Block, want: Option<TyId>, to
     let j = join(to);
     let (again, done) = (label(), label());
     let depth = cx.here.scopes.len();
-    cx.bind_loop(l, Loop { depth, again, done, to: j.at, want, ty: None });
+    cx.bind_loop(l, Loop { depth, again, done, first: coming(), to: j.at, want, ty: None });
     put(Do::Jump(again));
     put(Do::Label(again));
     let o = block(cx, idx, b, None, To::Value);
@@ -1008,7 +1068,16 @@ fn counted(cx: &mut Cx, idx: &Index, f: For, to: To) -> Out with Alloc, Panic, C
     put(Do::Store(r, lo, count, l.align));
     let (again, enter, step, done) = (label(), label(), label(), label());
     let depth = cx.here.scopes.len();
-    cx.bind_loop(f.id, Loop { depth, again: step, done, to: Val::Undef, want: None, ty: None });
+    let first = coming();
+    cx.bind_loop(f.id, Loop {
+        depth,
+        again: step,
+        done,
+        first,
+        to: Val::Undef,
+        want: None,
+        ty: None,
+    });
     put(Do::Jump(again));
     put(Do::Label(again));
     let i = load(r, count, l.align);
@@ -1035,7 +1104,8 @@ fn counted(cx: &mut Cx, idx: &Index, f: For, to: To) -> Out with Alloc, Panic, C
         put(Do::Branch(last, done, next));
         put(Do::Label(next))
     };
-    let n = bin(Bin::Add, r, i, Val::Bits(1));
+    // Read again: a register would be kept across what the body suspends at, beside the slot.
+    let n = bin(Bin::Add, r, load(r, count, l.align), Val::Bits(1));
     put(Do::Store(r, n, count, l.align));
     put(Do::Jump(again));
     put(Do::Label(done));
@@ -1061,7 +1131,7 @@ fn leave_loop(cx: &mut Cx, idx: &Index, l: LoopId, v: Option<ExprId>) -> Out wit
     if let Some(t) = now.ty { alike(cx, idx, t, o.ty) };
     now.ty = Some(if let Some(t) = now.ty { met(cx, idx, t, o.ty) } else { o.ty });
     cx.bind_loop(l, now);
-    cx.leave(idx, Goal::Jump(at.depth, at.done));
+    cx.leave(idx, Goal::Jump(at.depth, at.done, at.first));
     DEAD
 }
 

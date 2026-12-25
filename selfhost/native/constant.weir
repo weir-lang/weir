@@ -17,7 +17,7 @@ use native::layout::{Tag};
 use native::expr::{Out, To, block, deliver, expr, literal_ty, read_at};
 use native::mir::{Mir, Build, Code, Held, Global, Rep, Val};
 use native::value::{arg_id, type_arg};
-use native::length::{length_of};
+use native::length::{evaluated, length_of};
 use refuse::{Refuse};
 
 // How many elements an `array_repeat` in a global's own bytes writes: a longer one is filled in by
@@ -217,11 +217,14 @@ fn known(cx: &mut Cx, idx: &Index, c: ConstId, ty: TyId, at: u64, out: &mut Buf<
     Refuse,
 {
     let b = idx.constant(c).value.block;
-    if b.stmts.len != 0 { return false };
-    match b.tail {
-        Some(e) => literal(cx, idx, e, ty, at, out),
-        None => true,
-    }
+    if b.stmts.len == 0 {
+        let Some(e) = b.tail else { return true };
+        if literal(cx, idx, e, ty, at, out) { return true }
+    };
+    if !(cx.types.get(ty) is Ty::Int | Ty::Fixed(_) | Ty::Bool) { return false };
+    let Some(n) = evaluated(cx, idx, c) else { return false };
+    if n != 0 { out.push(Held { at, rep: cx.layout(idx, ty).rep, val: Val::Bits(n) }) };
+    true
 }
 
 // As `known`, of the expression `e`.

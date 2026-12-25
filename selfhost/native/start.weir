@@ -1,17 +1,21 @@
 // The program's first function, which the C `main` runs once the runtime is started: it fills the
 // `const`s' globals, calls the program's `main`, and reports how that ended, a value by its type.
+// Of a program with several to start at it is handed the argument that says which.
 use std::buf::{Buf};
 use std::id::{BitSet, IdMap};
 use std::string::{String};
 use ast::{Count};
-use table::{rows};
+use table::{List, rows};
 use native::types::{TyId, Ty, ROOT};
-use native::index::{Index, FnId, Sort};
-use native::lower::{Cx, Filled, in_memory, result_rep};
+use native::index::{Index, Sort};
+use native::lower::{Cx, Filled, Root, in_memory, result_rep};
+use native::value::{address_of};
 use native::layout::{Tag};
+use native::insts::{Cap, HandlerAt};
+use native::with::{linked_word};
 use native::expr::{signed};
-use native::mir::{Mir, Build, Code, FunId, Global, Rep, Val, Cast, Test, Rt, Case, Inst as Do};
-use native::mir::{cast, load, past, select, test, each_use};
+use native::mir::{Mir, Build, Code, FunId, Global, Rep, Val, Bin, Cast, Test, Rt, Case, Inst as Do};
+use native::mir::{bin, cast, load, offset, past, select, test, each_use};
 use refuse::{Refuse, refuse};
 
 // How a value that is no enum or array is reported.
@@ -30,51 +34,128 @@ enum Shown: forget copy {
     Named(TyId),
 }
 
-// Writes the function into `m`, which holds every function `main` reaches, `main`'s first; its
-// number.
-pub fn start(cx: &mut Cx, idx: &Index, main: FnId, m: &mut Mir) -> FunId with
+// Writes the function into `m`, which holds every function the roots reach; its number. Where
+// `confine`, the kernel refuses the run what the program does not hold first of all.
+pub fn start(cx: &mut Cx, idx: &Index, confine: Bool, m: &mut Mir) -> FunId with
     Alloc {alloc: tail},
     Panic,
     Refuse,
 {
     let f = m.funs.next_id();
-    let ret = cx.types.subst(idx.fun(main).ret, ROOT);
     let first = order(m, &cx.inits);
-    let none: Buf<Rep> = Buf::new();
-    m.start(b"start", &none, None);
+    let roots = replace(&mut cx.roots, Buf::new());
+    let params: &[Rep] = if roots.len() == 1 { &[] } else { &[Rep::Ptr] };
+    m.start(b"start", params, None);
     {
         with Build(m);
+        if confine { runtime(Rt::Confine, &[Val::Bits(cx.holds.bits())], None) };
         // An initialiser has no `Throw` to unwind by.
         for i in &first { Code.call(*i, &[], reg(), None) };
-        let big = in_memory(cx, idx, ret);
-        let v = if big { cx.room(idx, ret) } else { Val::Bits(0) };
-        let value = if result_rep(cx, idx, ret).is_some() { Some(reg()) } else { None };
-        let u = reg();
-        if big { Code.call(FunId(0), &[v], u, value) } else { Code.call(FunId(0), &[], u, value) };
-        let u = ended(Val::Reg(u), &cx.finallies);
-        let (left, back) = (label(), label());
-        put(Do::Unwinds(u, left, back));
-        put(Do::Label(left));
-        unwound(cx, u);
-        put(Do::Label(back));
-        let v = match value {
-            Some(r) => Val::Reg(r),
-            None => v,
-        };
-        report(cx, idx, ret, v);
-        put(Do::Return(Val::Null, None))
+        if let [root] = &roots[..] {
+            run(cx, idx, root)
+        } else {
+            let (which, none) = (picked(), label());
+            let cases: Buf<Case> = Buf::new();
+            for value in 0..u64::from(roots.len()) { cases.push(Case { value, to: label() }) };
+            Code.switch(Rep::I64, which, &cases, none);
+            for r in &roots, c in &cases {
+                put(Do::Label(c.to));
+                run(cx, idx, r)
+            }
+            put(Do::Label(none));
+            put(Do::Unreachable)
+        }
     };
     m.finish();
     f
 }
 
-// Runs `finallies`, the root's around `main`, which left with the word `u`, unwinding or not: the
-// word they leave with, their own where one unwinds.
-fn ended(u: Val, finallies: &[FunId]) -> Val with Code {
+// The number that the function's argument is the decimal digits of.
+fn picked() -> Val with Code {
+    let (at, n) = (Val::Slot(slot(8, 8)), Val::Slot(slot(8, 8)));
+    put(Do::Store(Rep::I64, Val::Bits(0), at, 8));
+    put(Do::Store(Rep::I64, Val::Bits(0), n, 8));
+    let (again, digit, done) = (label(), label(), label());
+    put(Do::Jump(again));
+    put(Do::Label(again));
+    let i = load(Rep::I64, at, 8);
+    let c = load(Rep::I8, offset(Val::Param(0), i, 1), 1);
+    put(Do::Branch(test(Test::Eq, Rep::I8, c, Val::Bits(0)), done, digit));
+    put(Do::Label(digit));
+    let tens = bin(Bin::Mul, Rep::I64, load(Rep::I64, n, 8), Val::Bits(10));
+    let ones = bin(
+        Bin::Sub,
+        Rep::I64,
+        cast(Cast::ExtU, Rep::I8, Rep::I64, c),
+        Val::Bits(u64::from(b'0')),
+    );
+    put(Do::Store(Rep::I64, bin(Bin::Add, Rep::I64, tens, ones), n, 8));
+    put(Do::Store(Rep::I64, bin(Bin::Add, Rep::I64, i, Val::Bits(1)), at, 8));
+    put(Do::Jump(again));
+    put(Do::Label(done));
+    load(Rep::I64, n, 8)
+}
+
+// Calls `r`, reports how that ended, and returns.
+fn run(cx: &mut Cx, idx: &Index, r: &Root) with Alloc, Panic, Code, Refuse {
+    let ret = cx.types.subst(idx.fun(r.of).ret, ROOT);
+    let big = in_memory(cx, idx, ret);
+    let v = if big { cx.room(idx, ret) } else { Val::Bits(0) };
+    let value = if result_rep(cx, idx, ret).is_some() { Some(reg()) } else { None };
+    let u = reg();
+    let args: Buf<Val> = Buf::new();
+    if big { args.push(v) };
+    let laid = supply(cx, idx, r.given, &mut args);
+    Code.call(r.fun, &args, u, value);
+    let u = ended(Val::Reg(u), &r.finallies, &laid);
+    let (left, back) = (label(), label());
+    put(Do::Unwinds(u, left, back));
+    put(Do::Label(left));
+    unwound(cx, u);
+    put(Do::Label(back));
+    let v = match value {
+        Some(r) => Val::Reg(r),
+        None => v,
+    };
+    report(cx, idx, ret, v);
+    put(Do::Return(Val::Null, None))
+}
+
+// Adds to `args` the words of `caps`, what the root gives `main` or an export, and lays out the
+// handlers among them: each that has a word, and it.
+pub fn supply(cx: &mut Cx, idx: &Index, caps: List<Cap>, args: &mut Buf<Val>) -> Buf<(
+    HandlerAt,
+    Val,
+)> with Alloc, Panic, Code, Refuse {
+    let laid: Buf<(HandlerAt, Val)> = Buf::new();
+    for i in 0..cx.insts.caps_of(caps).len() {
+        let c = cx.insts.caps_of(caps)[i];
+        if !cx.insts.held(c) { continue };
+        let word = if let Cap::Handler(h) = c {
+            let w = linked_word(cx, idx, h);
+            laid.push((h, w));
+            w
+        } else {
+            Val::Null
+        };
+        args.push(word)
+    };
+    laid
+}
+
+// Runs `finallies`, the root's around `main` or an export, which left with the word `u`, unwinding
+// or not: the word they leave with, their own where one unwinds. `laid`: the handlers' words, of
+// those that have one.
+pub fn ended(u: Val, finallies: &[(FunId, HandlerAt)], laid: &[(HandlerAt, Val)]) -> Val with
+    Alloc,
+    Code,
+{
     let u = u;
-    for f in finallies {
+    for &(f, h) in finallies {
         let own = reg();
-        Code.call(*f, &[], own, None);
+        let args: Buf<Val> = Buf::new();
+        for &(g, w) in laid { if g == h { args.push(w) } };
+        Code.call(f, &args, own, None);
         let unwinds = test(Test::Ne, Rep::Ptr, Val::Reg(own), Val::Null);
         u = select(Rep::Ptr, unwinds, Val::Reg(own), u)
     }
@@ -195,8 +276,10 @@ fn words(cx: &Cx, idx: &Index, s: Shown) -> Val with Alloc, Panic, Code {
 
 // Reports `v`, `main`'s value of type `t` (its address, when in memory).
 fn report(cx: &mut Cx, idx: &Index, t: TyId, v: Val) with Alloc, Panic, Code, Refuse {
+    let v = v;
     match cx.types.get(t) {
         Ty::Named(d, _, _) => {
+            v = address_of(cx, idx, t, v);
             if let Sort::Enum = idx.data(d).sort { return variant(cx, idx, t, v) }
         },
         Ty::Array(_, _) => return array(cx, idx, t, v),

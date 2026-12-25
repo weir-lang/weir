@@ -1,0 +1,60 @@
+// Copies from registers to others, made at once, since one may be on its way out of the register
+// another is to be in: what a call's arguments and a function's parameters ask.
+use std::cmp::{Eq};
+
+// A register's value on its way to another, and the bytes added to it there.
+struct Move<G: copy + owned>: copy {
+    to: G,
+    from: G,
+    more: i32,
+}
+
+// At most one for each register an argument may be in, and one for the callee's address.
+pub struct Moves<G: copy + owned>: copy {
+    all: [Move<G>; 9],
+    len: usize,
+}
+
+impl<G: copy + Eq + owned> Moves<G> {
+    // None yet; `any` is some register.
+    pub fn new(any: G) -> Moves<G> {
+        Moves { all: [Move { to: any, from: any, more: 0 }; 9], len: 0 }
+    }
+
+    // Has `to` be `more` past `from`.
+    pub fn add(&mut self, to: G, from: G, more: i32) with Panic {
+        let n = self.len;
+        self.all[n] = Move { to, from, more };
+        self.len = n + 1
+    }
+
+    // Has `write` make the moves, `to` as far past `from` as the last says, by way of `spare` where
+    // some wait for each other in a ring.
+    pub fn run<F: Fn(G, G, i32)>(self, spare: G, write: F) with F::E, Panic {
+        let left = self;
+        while 0 < left.len {
+            let ready: Option<usize> = None;
+            for k in 0..left.len {
+                let waits = false;
+                for j in 0..left.len { waits |= j != k && left.all[j].from == left.all[k].to };
+                if !waits { ready = Some(k) }
+            }
+            match ready {
+                Some(k) => {
+                    let Move { to, from, more } = left.all[k];
+                    if more != 0 || to != from { write(to, from, more) };
+                    left.len -= 1;
+                    let last = left.all[left.len];
+                    left.all[k] = last
+                },
+                None => {
+                    let held = left.all[0].to;
+                    write(spare, held, 0);
+                    for j in 0..left.len {
+                        if left.all[j].from == held { left.all[j].from = spare }
+                    }
+                },
+            }
+        }
+    }
+}

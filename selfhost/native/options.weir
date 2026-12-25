@@ -1,0 +1,90 @@
+// What a build asks of the backend, by the flags of `weir build` (docs/commands.md).
+
+use place::{Sources};
+
+pub enum Size: forget copy {
+    // As fast as the level makes it.
+    Any,
+    // `-Os`, and `-Oz`.
+    Small,
+    Smallest,
+}
+
+const MAIN: [&[u8]; 1] = [b"main"];
+
+pub struct Options {
+    // The Core W names of the functions the binary runs one of: `main`, or a program's `#[test]`s. Of
+    // several its first argument, which it does not see, says which, by its number here.
+    pub entries: &[&[u8]],
+    // Whether the mid-level code is checked before anything is written of it.
+    pub checked: Bool,
+    // Whether the binary has the kernel refuse what the program holds no authority for.
+    pub confine: Bool,
+    pub size: Size,
+    // Whether this toolchain's own optimiser runs, where no LLVM does.
+    pub short: Bool = false,
+    pub tsan: Bool,
+    // Whether `#[inline]` and its kin are kept: at `-O0` the copies cost clang more than the calls.
+    pub hints: Bool,
+    // Whether the runtime leaves the environment's WEIR_ variables unread.
+    pub sealed: Bool,
+    // Whether the IR says of each instruction the line it is of, and how.
+    pub lines: Option<Lines>,
+    // Whether what each function costs is told.
+    pub costs: Bool,
+    // Whether the mid-level code says where each local is (`Mir::told`).
+    pub tells: Bool = false,
+}
+
+// What the lines of the IR are for.
+pub enum Purpose: forget copy {
+    // A table of them in the binary: `-g`.
+    Table,
+    // LLVM's words about what it did, which name them; the binary has none.
+    Remarks,
+}
+
+pub struct Lines: forget copy {
+    pub purpose: Purpose,
+    // Whether LLVM optimises, which debuggers are told of each function.
+    pub optimised: Bool,
+    // The directory the names of files are from, and the one std's are in on disk.
+    pub dir: &[u8],
+    pub std: &[u8],
+    // The program's, std's with their text, which the index has not.
+    pub texts: &Sources,
+}
+
+impl Options {
+    // Of a program's `main`, nothing asked.
+    pub fn plain(checked: Bool) -> Options {
+        Options {
+            entries: &MAIN,
+            checked,
+            confine: false,
+            size: Size::Any,
+            tsan: false,
+            hints: true,
+            sealed: false,
+            lines: None,
+            costs: false,
+        }
+    }
+
+    // What `main` calls first of the runtime, after `weir_rt_`.
+    pub fn init(&self) -> Str {
+        if self.sealed { "init_sealed" } else { "init" }
+    }
+
+    // What LLVM reads on each function: `-Os`, `-Oz` and the sanitizer act on those that say so.
+    pub fn attributes(&self) -> Str {
+        match (self.size, self.tsan) {
+            (Size::Any, false) => "",
+            (Small, false) => " optsize",
+            (Smallest, false) => " minsize optsize",
+            (Size::Any, true) => " sanitize_thread",
+            (Small, true) => " optsize sanitize_thread",
+            (Smallest, true) => " minsize optsize sanitize_thread",
+        }
+    }
+}

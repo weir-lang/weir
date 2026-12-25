@@ -1,0 +1,236 @@
+// What one lowering knows by a number, told to another: a type, an environment, a handler or a closure
+// instance of the one is found, or made, in the other by what it is and not by its number.
+//
+// Two lowerings that start from the same types have the same numbers for those, and each then numbers
+// what it meets as it meets it (`native::replica`). What is made of numbers is carried part by part,
+// which `DeriveCarry` writes for each type; the four kinds of numbers remember their answers in `Way`.
+use std::id::{IdMap};
+use ast::{Count};
+use refuse::{Refuse};
+use table::{List};
+use token::{FloatTy, IntTy};
+use native::cpu::{Features};
+use native::index::{ConstId, ExprId, FnId, HandlerId, Index, Name, Root};
+use native::insts::{Caller, Cap, ClosureAt, ClosureInst, HandlerAt, HandlerInst, Inst, What};
+use native::lower::{Cx};
+use native::types::{Access, Beyond, DataId, Elements, Env, EnvId, Region, Renamed, Stored, Ty, TyId};
+use std::buf::{Buf};
+
+// What the numbers of one lowering are in another.
+pub struct Way {
+    // The numbers below these are the same in both.
+    tys: u32,
+    envs: u32,
+    ty: IdMap<TyId, TyId>,
+    env: IdMap<EnvId, EnvId>,
+    handler: IdMap<HandlerAt, HandlerAt>,
+    closure: IdMap<ClosureAt, ClosureAt>,
+}
+
+impl Way {
+    // Between `cx` and what is copied of it now.
+    pub fn new(cx: &Cx) -> Way with Alloc {
+        let (tys, envs) = cx.types.counts();
+        Way {
+            tys,
+            envs,
+            ty: IdMap::new(),
+            env: IdMap::new(),
+            handler: IdMap::new(),
+            closure: IdMap::new(),
+        }
+    }
+
+    // The closure instances carried so far.
+    pub fn closures(&self) -> &IdMap<ClosureAt, ClosureAt> {
+        &self.closure
+    }
+}
+
+// Where a value is carried from.
+pub struct From: copy {
+    pub idx: &Index,
+    pub cx: &Cx,
+}
+
+pub trait Carry {
+    // This value of `of`'s as `to` knows it. What `of` alone numbers for the whole program is
+    // refused.
+    fn carried(&self, by: &mut Way, of: From, to: &mut Cx) -> Self with Alloc, Panic, Refuse;
+}
+
+// The same number in every lowering, or none.
+impl Plain<T: copy> Carry for T {
+    fn carried(&self, _by: &mut Way, _of: From, _to: &mut Cx) -> T {
+        *self
+    }
+}
+
+impl DeriveCarry<T: reflect(Carry) + copy> Carry for T {
+    fn carried(&self, by: &mut Way, of: From, to: &mut Cx) -> T with Alloc, Panic, Refuse {
+        comptime match self { [v](a) => [v] { [f]: a.[f].carried(by, of, to) } }
+    }
+}
+
+impl Carry for Bool = Plain;
+impl Carry for u32 = Plain;
+impl Carry for u64 = Plain;
+impl Carry for IntTy = Plain;
+impl Carry for FloatTy = Plain;
+impl Carry for Count = Plain;
+impl Carry for Access = Plain;
+impl Carry for Beyond = Plain;
+impl Carry for Elements = Plain;
+impl Carry for Features = Plain;
+impl Carry for Caller = Plain;
+impl Carry for Root = Plain;
+impl Carry for DataId = Plain;
+impl Carry for Name = Plain;
+impl Carry for FnId = Plain;
+impl Carry for HandlerId = Plain;
+impl Carry for ConstId = Plain;
+impl Carry for ExprId = Plain;
+
+impl Carry for Ty = DeriveCarry;
+impl Carry for Env = DeriveCarry;
+impl Carry for Renamed = DeriveCarry;
+impl Carry for HandlerInst = DeriveCarry;
+impl Carry for ClosureInst = DeriveCarry;
+impl Carry for Cap = DeriveCarry;
+impl Carry for Inst = DeriveCarry;
+
+impl<T: Carry + copy> Carry for Option<T> {
+    fn carried(&self, by: &mut Way, of: From, to: &mut Cx) -> Option<T> with Alloc, Panic, Refuse {
+        match self {
+            Some(x) => Some(x.carried(by, of, to)),
+            None => None,
+        }
+    }
+}
+
+impl Carry for Region {
+    fn carried(&self, by: &mut Way, of: From, to: &mut Cx) -> Region with Alloc, Panic, Refuse {
+        if let Region::Own(h) = *self {
+            Region::Own(HandlerAt(h).carried(by, of, to).0)
+        } else {
+            *self
+        }
+    }
+}
+
+impl Carry for Stored {
+    fn carried(&self, by: &mut Way, of: From, to: &mut Cx) -> Stored with Alloc, Panic, Refuse {
+        match *self {
+            Stored::Written(ts) => Stored::Written(ts.carried(by, of, to)),
+            // A row of `native::tracked::Owners`.
+            Stored::Here(_) => stop(),
+        }
+    }
+}
+
+impl Carry for What {
+    fn carried(&self, by: &mut Way, of: From, to: &mut Cx) -> What with Alloc, Panic, Refuse {
+        match *self {
+            // By rows of `native::boxed::Boxes` and of `native::tracked::Owners`.
+            What::Boxed(_) | What::Emptied(_) => stop(),
+            What::Fn(_) | What::Const(_) => *self,
+            What::Clause(h, n) => What::Clause(h.carried(by, of, to), n),
+            What::Raise(h, n, t) => What::Raise(h.carried(by, of, to), n, t.carried(by, of, to)),
+            What::Finally(h) => What::Finally(h.carried(by, of, to)),
+            What::Drive(h, c) => What::Drive(h.carried(by, of, to), c),
+            What::Closure(c) => What::Closure(c.carried(by, of, to)),
+            What::Task(c, h) => What::Task(c.carried(by, of, to), h.carried(by, of, to)),
+            What::Start(c) => What::Start(c.carried(by, of, to)),
+            What::Branch(c, t) => What::Branch(c.carried(by, of, to), t.carried(by, of, to)),
+            What::Fork(c, t) => What::Fork(c.carried(by, of, to), t.carried(by, of, to)),
+            What::Glue(t) => What::Glue(t.carried(by, of, to)),
+            What::Backing(c) => What::Backing(c.carried(by, of, to)),
+            What::Static(e, t, unit) => What::Static(e, t.carried(by, of, to), unit),
+            What::Dispatch(t) => What::Dispatch(t.carried(by, of, to)),
+            What::Release(t) => What::Release(t.carried(by, of, to)),
+        }
+    }
+}
+
+impl Carry for TyId {
+    fn carried(&self, by: &mut Way, of: From, to: &mut Cx) -> TyId with Alloc, Panic, Refuse {
+        if self.0 < by.tys { return *self };
+        if let Some(&t) = by.ty.get(*self) { return t };
+        let row = of.cx.types.row(*self).carried(by, of, to);
+        let t = to.types.of(row);
+        by.ty.insert(*self, t);
+        t
+    }
+}
+
+impl Carry for EnvId {
+    fn carried(&self, by: &mut Way, of: From, to: &mut Cx) -> EnvId with Alloc, Panic, Refuse {
+        if self.0 < by.envs { return *self };
+        if let Some(&e) = by.env.get(*self) { return e };
+        let row = of.cx.types.env_of(*self).carried(by, of, to);
+        let e = to.types.env(row);
+        by.env.insert(*self, e);
+        e
+    }
+}
+
+impl Carry for HandlerAt {
+    fn carried(&self, by: &mut Way, of: From, to: &mut Cx) -> HandlerAt with Alloc, Panic, Refuse {
+        if let Some(&h) = by.handler.get(*self) { return h };
+        let row = of.cx.insts.handler_of(*self).carried(by, of, to);
+        let unit = of.idx.text(of.idx.handler(row.handler).name);
+        let h = to.insts.handler(of.idx, row, unit);
+        by.handler.insert(*self, h);
+        h
+    }
+}
+
+impl Carry for ClosureAt {
+    fn carried(&self, by: &mut Way, of: From, to: &mut Cx) -> ClosureAt with Alloc, Panic, Refuse {
+        if let Some(&c) = by.closure.get(*self) { return c };
+        let row = of.cx.insts.closure_of(*self).carried(by, of, to);
+        let c = to.insts.closure(row, of.idx.text(row.unit));
+        by.closure.insert(*self, c);
+        c
+    }
+}
+
+impl Carry for List<TyId> {
+    fn carried(&self, by: &mut Way, of: From, to: &mut Cx) -> List<TyId> with Alloc, Panic, Refuse {
+        let xs: Buf<TyId> = Buf::new();
+        for &x in of.cx.types.tys(*self) { xs.push(x.carried(by, of, to)) };
+        to.types.list(&xs)
+    }
+}
+
+impl Carry for List<Region> {
+    fn carried(&self, by: &mut Way, of: From, to: &mut Cx) -> List<Region> with
+        Alloc,
+        Panic,
+        Refuse,
+    {
+        let xs: Buf<Region> = Buf::new();
+        for &x in of.cx.types.regions_of(*self) { xs.push(x.carried(by, of, to)) };
+        to.types.region_list(&xs)
+    }
+}
+
+impl Carry for List<Cap> {
+    fn carried(&self, by: &mut Way, of: From, to: &mut Cx) -> List<Cap> with Alloc, Panic, Refuse {
+        let xs: Buf<Cap> = Buf::new();
+        for &x in of.cx.insts.caps_of(*self) { xs.push(x.carried(by, of, to)) };
+        to.insts.cap_list(&xs)
+    }
+}
+
+impl Carry for List<ClosureAt> {
+    fn carried(&self, by: &mut Way, of: From, to: &mut Cx) -> List<ClosureAt> with
+        Alloc,
+        Panic,
+        Refuse,
+    {
+        let xs: Buf<ClosureAt> = Buf::new();
+        for &x in of.cx.insts.fns_of(*self) { xs.push(x.carried(by, of, to)) };
+        to.insts.fn_list(&xs)
+    }
+}

@@ -4,43 +4,144 @@ use std::string::{ToBuf};
 use ast::{Program};
 use fill::{fill_homes};
 use front::{given};
+use many::{Many};
 use native::check::{Fault, check};
+use native::cost;
 use native::emit::{module};
+use native::facts::{Facts};
 use native::flatten::{flatten};
-use native::index::{Index, Item};
+use native::index::{FnId, Index, Item};
+use native::instances::{counts, insistent};
+use native::library::{enter, exports};
+use native::length::{measure};
+use native::lines::{located};
 use native::lower;
-use native::mir::{Mir};
+use native::mir::{FunId, Mir};
+use native::options::{Options};
 use native::start::{start};
 use native::step::{split};
+use native::told::{tell};
 use native::types::{Types};
-use parse::{Diag};
+use place::{Sources};
 use refuse::{Refuse, refuse};
 
-// The prelude's and the program's declarations and bodies as lowering reads them.
-pub fn index(prog: &mut Program) -> (Index, Types) with Alloc, Panic, Diag {
+// The prelude's and the program's declarations and bodies as lowering reads them; `texts`: those its
+// places are of. Neither loses anything: a tree may be compiled again, from another function.
+pub fn index(prog: &mut Program, texts: &Sources) -> (Index, Types) with Alloc, Panic {
     let given = given();
     fill_homes(&mut given);
     fill_homes(prog);
-    flatten(&given, prog)
+    let (idx, types) = flatten(&given, prog);
+    idx.places = prog.places.clone();
+    idx.texts = texts.cited();
+    (idx, types)
 }
 
-// The IR of a program. Where `checked`, its mid-level code is checked before any is written.
-pub fn compiled(idx: &Index, types: Types, checked: Bool) -> Buf<u8> with
-    Alloc {alloc: tail},
-    Panic,
+// The mid-level code of a program and the function it starts at.
+pub fn lowered(idx: &Index, types: Types, of: &Options) -> (Mir, FunId, Facts) with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic portable,
     Refuse,
     Fault,
 {
-    let Some(Item::Fn(main)) = idx.item(b"main") else { refuse("a program with no `main`", b"") };
+    let from: Buf<FnId> = Buf::new();
+    for name in of.entries {
+        match idx.item(*name) {
+            Some(Item::Fn(f)) => from.push(f),
+            _ => refuse("a program with no function to start at,", *name),
+        }
+    };
     let cx = lower::Cx::new(types);
     let mir = Mir::new();
-    lower::program(&mut cx, idx, main, &mut mir);
-    let first = start(&mut cx, idx, main, &mut mir);
-    split(&mut mir, first);
+    if of.costs { cx.bounds = Some(Buf::new()) };
+    mir.tells = of.tells;
+    measure(&mut cx, idx);
+    lower::program(&mut cx, idx, &from, &mut mir);
+    // C calls the exports of the program built, and none of a test's, which is no `main`'s.
+    let built = of.entries.len() == 1 && of.entries[0] == b"main";
+    let given = if built { exports(&mut cx, idx) } else { Buf::new() };
+    lower::wanted(&mut cx, idx, &mut mir);
+    let first = start(&mut cx, idx, of.confine, &mut mir);
+    enter(&mut cx, idx, &given, &mut mir);
+    let costs = cx.bounds.take().map(|b| cost::read(&cx, idx, &mir, &b));
+    let frames = split(&mut mir, first);
+    mir.cite();
+    if of.checked { check(&mir) };
+    if of.tells { tell(&mut cx, idx, &mut mir) };
+    let facts = Facts {
+        holds: cx.holds,
+        counts: counts(&cx, idx),
+        insistent: if of.lines.is_some() { insistent(&cx, idx, &mir) } else { Buf::new() },
+        costs: match costs {
+            Some(c) => c.told(&frames),
+            None => Buf::new(),
+        },
+    };
+    (mir, first, facts)
+}
+
+// The IR of a program, and what its build knows of it.
+pub fn compiled(idx: &Index, types: Types, of: &Options) -> (Buf<u8>, Facts) with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+    Refuse,
+    Fault,
+{
+    let (mir, first, facts) = lowered(idx, types, of);
+    let ir = match of.lines {
+        Some(l) => located(&mir, first, of, l, &idx.places),
+        None => written(&mir, Some(first), of),
+    };
+    (ir, facts)
+}
+
+// The mid-level code of a library (`native::library`), which C starts and calls: it has no `const`
+// to fill first and nothing that suspends.
+pub fn lowered_library(idx: &Index, types: Types, checked: Bool) -> Mir with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+    Refuse,
+    Fault,
+{
+    let cx = lower::Cx::new(types);
+    cx.library = true;
+    cx.insts.cites = false;
+    let mir = Mir::new();
+    measure(&mut cx, idx);
+    let given = exports(&mut cx, idx);
+    if given.is_empty() { refuse("a library with no function C calls", b"") };
+    lower::wanted(&mut cx, idx, &mut mir);
+    enter(&mut cx, idx, &given, &mut mir);
+    mir.library = true;
+    if !cx.inits.is_empty() { refuse("a library's `const` filled as it starts", b"") };
+    if mir.suspends { refuse("a library's function that suspends", b"") };
+    mir.cite();
     if checked { check(&mir) };
+    mir
+}
+
+// The IR of a library.
+pub fn library(idx: &Index, types: Types, checked: Bool) -> Buf<u8> with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+    Refuse,
+    Fault,
+{
+    written(&lowered_library(idx, types, checked), None, &Options::plain(checked))
+}
+
+fn written(mir: &Mir, first: Option<FunId>, of: &Options) -> Buf<u8> with Alloc, Panic {
     // The IR text, whole before any of it is written.
     let out: Buf<u8> = Buf::new();
     with ToBuf(&mut out);
-    module(&mir, first);
+    module(mir, first, of);
     out
 }

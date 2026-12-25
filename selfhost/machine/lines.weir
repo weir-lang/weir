@@ -1,0 +1,280 @@
+// Where the code is from, for a debugger: DWARF 4's table of lines, and one unit that names the
+// program and its functions.
+//
+// Each function is a sequence of its own, at its symbol's address, so a linker may place it
+// anywhere. What the compiler made is at line 0, which a debugger steps over.
+use std::buf::{Buf};
+use std::id::{IdMap};
+use std::wire::{put_u16_le, put_u32_le, put_u64_le};
+use native::mir::{Mir};
+use place::{Loc, NO_LOC, Places, Sources};
+use machine::object::{Kind, Object, Reloc, Section, Sym};
+use machine::told;
+
+// The standard's names for what is written here.
+const COMPILE_UNIT: u8 = 0x11;
+const SUBPROGRAM: u8 = 0x2E;
+const NAME: u8 = 0x03;
+const STMT_LIST: u8 = 0x10;
+const LOW_PC: u8 = 0x11;
+const HIGH_PC: u8 = 0x12;
+const LANGUAGE: u8 = 0x13;
+const COMP_DIR: u8 = 0x1B;
+const PRODUCER: u8 = 0x25;
+const FRAME_BASE: u8 = 0x40;
+const ADDR: u8 = 0x01;
+const DATA2: u8 = 0x05;
+const DATA8: u8 = 0x07;
+const STRING: u8 = 0x08;
+const SEC_OFFSET: u8 = 0x17;
+const EXPRLOC: u8 = 0x18;
+// A line program's steps: to write a row, to move on, and to say what the next rows are of.
+const ADVANCE_PC: u8 = 2;
+const ADVANCE_LINE: u8 = 3;
+const SET_FILE: u8 = 4;
+const SET_COLUMN: u8 = 5;
+const END_SEQUENCE: u8 = 1;
+const SET_ADDRESS: u8 = 2;
+// One byte that moves on by a few bytes of code and a few lines and writes a row: from this many
+// lines back, over so many, numbered after the steps above and the standard's others.
+const BACK: i32 = -5;
+const RANGE: i32 = 14;
+const FIRST: i32 = 13;
+
+pub fn uleb(b: &mut Buf<u8>, n: u64) with Alloc {
+    let n = n;
+    loop {
+        let low = (n & 0x7F).wrap::<u8>();
+        n >>= 7;
+        if n == 0 { return b.push(low) };
+        b.push(low | 0x80)
+    }
+}
+
+pub fn sleb(b: &mut Buf<u8>, n: i64) with Alloc {
+    let n = n;
+    loop {
+        let low = (n & 0x7F).wrap::<u8>();
+        n >>= 7;
+        if n == 0 && low & 0x40 == 0 || n == -1 && low & 0x40 != 0 { return b.push(low) };
+        b.push(low | 0x80)
+    }
+}
+
+fn text(b: &mut Buf<u8>, s: &[u8]) with Alloc {
+    b.extend_from_slice(s);
+    b.push(0)
+}
+
+// Describes the code of `o`, whose rows name places of `places` in `texts`, compiled in `dir`,
+// with std's files in the directory `std`.
+pub fn describe(
+    o: &mut Object,
+    m: &Mir,
+    places: &Places,
+    texts: &Sources,
+    dir: &[u8],
+    std: &[u8],
+) with Alloc, Panic {
+    let functions: Buf<Sym> = Buf::new();
+    for (s, at) in o.syms.enumerate() { if let Some((Text, _)) = at.place { functions.push(s) } };
+    functions.sort_by(|a, b| start(o, *a) < start(o, *b));
+    let lines = o.symbol_of(Section::Lines);
+    let abbrev = o.symbol_of(Abbrev);
+    table(o, places, texts, std, &functions);
+    kinds(&mut o.abbrev);
+    unit(o, m, texts, dir, &functions, lines, abbrev)
+}
+
+fn start(o: &Object, s: Sym) -> usize with Panic {
+    match o.syms.at(s).place {
+        Some((_, at)) => at,
+        None => 0,
+    }
+}
+
+// The kinds of entry: the unit, a function, and those of `machine::told`.
+fn kinds(b: &mut Buf<u8>) with Alloc {
+    b.extend_from_slice(&[1, COMPILE_UNIT, 1, PRODUCER, STRING, LANGUAGE, DATA2, NAME, STRING]);
+    b.extend_from_slice(&[COMP_DIR, STRING, LOW_PC, ADDR, STMT_LIST, SEC_OFFSET, 0, 0]);
+    b.extend_from_slice(&[2, SUBPROGRAM, 1, NAME, STRING, LOW_PC, ADDR, HIGH_PC, DATA8]);
+    b.extend_from_slice(&[FRAME_BASE, EXPRLOC, 0, 0]);
+    told::kinds(b);
+    b.push(0)
+}
+
+fn unit(
+    o: &mut Object,
+    m: &Mir,
+    texts: &Sources,
+    dir: &[u8],
+    functions: &[Sym],
+    lines: Sym,
+    abbrev: Sym,
+) with Alloc, Panic {
+    let refer = |o: &mut Object, kind: Kind, to: Sym| {
+        o.relocs.push(Reloc { section: Info, at: o.info.len(), kind, to, addend: 0 });
+        match kind {
+            Kind::Address => put_u64_le(&mut o.info, 0),
+            _ => put_u32_le(&mut o.info, 0),
+        }
+    };
+    // Its length, written at the end.
+    put_u32_le(&mut o.info, 0);
+    put_u16_le(&mut o.info, 4);
+    refer(o, Kind::Low, abbrev);
+    o.info.push(8);
+    o.info.push(1);
+    text(&mut o.info, b"weir");
+    // No language of the standard's is Weir: Rust, by whose rules a debugger writes an enum as the
+    // variant it is and a slice as what is in it.
+    put_u16_le(&mut o.info, 0x001C);
+    text(&mut o.info, if texts.count() == 0 { b"" } else { texts.at(0).name.as_bytes() });
+    text(&mut o.info, dir);
+    put_u64_le(&mut o.info, 0);
+    refer(o, Kind::Low, lines);
+    let shapes = told::shapes(&mut o.info, m);
+    let row = 0usize;
+    for &s in functions {
+        let e = *o.syms.at(s);
+        o.info.push(2);
+        o.info.extend_from_slice(&o.names[e.name..e.name + e.name_len]);
+        o.info.push(0);
+        refer(o, Kind::Address, s);
+        put_u64_le(&mut o.info, u64::from(e.size));
+        // The frame is this register's, the first of which has the number 0x50.
+        o.info.push(1);
+        o.info.push(0x50 + o.format.frame);
+        while row < o.living.len() && start(o, o.living[row].fun) < start(o, s) { row += 1 };
+        let from = row;
+        while row < o.living.len() && o.living[row].fun == s { row += 1 };
+        told::locals(o, m, &shapes, from..row);
+        o.info.push(0)
+    }
+    o.info.push(0);
+    let len = (o.info.len() - 4).wrap::<u32>();
+    store_le(&mut o.info[..], 0, len)
+}
+
+fn table(o: &mut Object, places: &Places, texts: &Sources, std: &[u8], functions: &[Sym]) with
+    Alloc,
+    Panic,
+{
+    // The files the rows name, numbered from 1.
+    let files: IdMap<usize, u64> = IdMap::new();
+    let names: Buf<u8> = Buf::new();
+    let count = 0u64;
+    let b: Buf<u8> = Buf::new();
+    let addresses: Buf<(usize, Sym)> = Buf::new();
+    let row = 0usize;
+    for &s in functions {
+        let e = *o.syms.at(s);
+        let from = start(o, s);
+        b.push(0);
+        b.push(9);
+        b.push(SET_ADDRESS);
+        addresses.push((b.len(), s));
+        put_u64_le(&mut b, 0);
+        let (at, file, loc) = (from, 1u64, Loc { line: 1, col: 0 });
+        while row < o.rows.len() && o.rows[row].0 < from { row += 1 };
+        while row < o.rows.len() && o.rows[row].0 < from + e.size {
+            let (here, place) = o.rows[row];
+            row += 1;
+            let next = match places.get(place) {
+                Some(p) => {
+                    let n = if let Some(&n) = files.get(usize::from(p.file)) {
+                        n
+                    } else {
+                        count += 1;
+                        let name = texts.at(p.file).name.as_bytes();
+                        // std's by where a debugger can open it.
+                        if let Some(rest) = name.strip_prefix(b"<std>") {
+                            names.extend_from_slice(std);
+                            text(&mut names, rest)
+                        } else {
+                            text(&mut names, name)
+                        };
+                        // No directory, time or length.
+                        names.extend_from_slice(&[0, 0, 0]);
+                        files.insert(usize::from(p.file), count);
+                        count
+                    };
+                    if n != file {
+                        b.push(SET_FILE);
+                        uleb(&mut b, n);
+                        file = n
+                    };
+                    texts.loc(p)
+                },
+                None => NO_LOC,
+            };
+            if next.col != loc.col {
+                b.push(SET_COLUMN);
+                uleb(&mut b, u64::from(next.col))
+            };
+            moved(
+                &mut b,
+                here - at,
+                i32::try_from(next.line).expect("a line") - i32::try_from(loc.line).expect(
+                    "a line",
+                ),
+            );
+            loc = next;
+            at = here
+        };
+        b.push(ADVANCE_PC);
+        uleb(&mut b, u64::from(from + e.size - at));
+        b.push(0);
+        b.push(1);
+        b.push(END_SEQUENCE)
+    }
+    if count == 0 {
+        text(&mut names, b"?");
+        names.extend_from_slice(&[0, 0, 0])
+    };
+    let out = &mut o.lines;
+    put_u32_le(out, 0);
+    put_u16_le(out, 4);
+    // The header's length from here on, then: a step of 1 byte, one operation in each, each row a
+    // place to stop at, and what one byte may move by.
+    let rest = 6 + 12 + 1 + names.len() + 1;
+    put_u32_le(out, rest.wrap::<u32>());
+    out.extend_from_slice(&[1, 1, 1, BACK.wrap::<u8>(), RANGE.wrap::<u8>(), FIRST.wrap::<u8>()]);
+    // How many operands each step of the standard's has.
+    out.extend_from_slice(&[0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]);
+    // No directories.
+    out.push(0);
+    out.extend_from_slice(&names);
+    out.push(0);
+    let start = out.len();
+    out.extend_from_slice(&b);
+    let len = (out.len() - 4).wrap::<u32>();
+    store_le(&mut out[..], 0, len);
+    for &(at, s) in &addresses {
+        o.relocs.push(Reloc {
+            section: Section::Lines,
+            at: start + at,
+            kind: Kind::Address,
+            to: s,
+            addend: 0,
+        })
+    }
+}
+
+// Writes a row `far` bytes of code and `lines` lines after the last one.
+fn moved(b: &mut Buf<u8>, far: usize, lines: i32) with Alloc, Panic {
+    let (far, lines) = (far, lines);
+    if lines < BACK || BACK + RANGE <= lines {
+        b.push(ADVANCE_LINE);
+        sleb(b, i64::from(lines));
+        lines = 0
+    };
+    let most = (255 - FIRST - (lines - BACK)) / RANGE;
+    if usize::try_from(most).expect("a small number") < far {
+        b.push(ADVANCE_PC);
+        uleb(b, u64::from(far));
+        far = 0
+    };
+    let far = i32::try_from(far).expect("a small number");
+    b.push((lines - BACK + RANGE * far + FIRST).wrap::<u8>())
+}

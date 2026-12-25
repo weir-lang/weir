@@ -1,0 +1,313 @@
+// The linker read back: objects drawn at random, written by `machine::elf` and linked, and each address
+// their code and data were to hold looked for in the program as the kernel loads it.
+use std::buf::{Buf};
+use std::rand::{Random, Xoshiro, XoshiroRandom, below, coin, index};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use std::wire::{put_u64_le};
+use machine::build::{linked};
+use machine::target::{Target};
+use machine::elf::{relocatable};
+use machine::object::{Kind, Object, Reloc, Section, Sym};
+use x86::wire::{CALL, FORMAT, NEAR, OWN, WORD, Wired};
+
+// What a symbol of the text or of the data starts with, beside its number.
+const MARK: u64 = 0xF0E1_D2C3 << 32;
+
+// A symbol of one of the objects.
+struct Drawn {
+    file: usize,
+    sym: Sym,
+    name: String,
+    shared: Bool,
+    section: Section,
+    size: usize,
+    align: usize,
+}
+
+// An address left open in symbol `of`, `at` bytes into it.
+struct Wanted {
+    of: usize,
+    at: usize,
+    kind: Kind,
+    to: usize,
+    addend: i64,
+}
+
+struct Program {
+    objects: Buf<Object>,
+    symbols: Buf<Drawn>,
+    wanted: Buf<Wanted>,
+}
+
+fn is_thread(s: Section) -> Bool {
+    s is Section::Thread
+}
+
+// Objects with symbols of every section, those of the text and of `Relocated` with places for the
+// addresses of any others an object may name: its own, and what another shares.
+fn drawn() -> Program with Alloc, Panic, Random {
+    let p = Program { objects: Buf::new(), symbols: Buf::new(), wanted: Buf::new() };
+    let files = below(4).wrap::<usize>() + 1;
+    for _ in 0..files { p.objects.push(Object::new(FORMAT)) };
+    for n in 0..below(40) + 2 {
+        let file = if n < 2 { 0 } else { index(files).expect("an object") };
+        let section = match below(6) {
+            _ if n < 2 => Section::Text,
+            0 | 1 => Section::Text,
+            2 => Section::Constant,
+            3 => Section::Relocated,
+            4 => Zero,
+            _ => Section::Thread,
+        };
+        let shared = n < 2 || coin();
+        let name = String::from_fmt(f"s{if shared { n } else { 0 }}");
+        if n == 0 { name = String::from_str("main") };
+        if n == 1 { name = String::from_str("weir_rt_start") };
+        let o = &mut p.objects[file];
+        let sym = o.declare(&name, shared);
+        // Code is aligned to 16 bytes and no more.
+        let align = 1usize << if section is Text { below(5) } else { below(8) };
+        let size = 32usize;
+        if section is Zero | Section::Thread {
+            size = (below(200) + 1).wrap::<usize>();
+            o.reserve(sym, is_thread(section), size, align)
+        } else {
+            let b: Buf<u8> = Buf::new();
+            put_u64_le(&mut b, MARK | n);
+            // The access of a word that holds an address, for the linker to do without.
+            b.extend_from_slice(if coin() { b"\x90\x48\x8B\x05" } else { b"\x90\x48\x3B\x05" });
+            b.resize(size, 0);
+            o.define(sym, section, &b, align)
+        };
+        p.symbols.push(Drawn { file, sym, name, shared, section, size, align })
+    };
+    for of in 0..p.symbols.len() {
+        let (file, section) = (p.symbols[of].file, p.symbols[of].section);
+        let places: &[(usize, Kind)] = match section {
+            Text => &[
+                (12, Coded(WORD)),
+                (16, Coded(NEAR)),
+                (20, Coded(CALL)),
+                (24, Coded(OWN)),
+                (28, Low),
+            ],
+            Relocated => &[(16, Address), (24, Address)],
+            _ => &[],
+        };
+        for &(at, kind) in places {
+            let to = index(p.symbols.len()).expect("a symbol");
+            let t = &p.symbols[to];
+            if t.file != file && !t.shared { continue };
+            if is_thread(t.section) != (kind is Coded(OWN)) { continue };
+            if kind is Coded(CALL) && !(t.section is Text) { continue };
+            let addend = if kind is Coded(WORD | CALL) { -4 } else { below(64).wrap::<i64>() - 32 };
+            let o = &mut p.objects[file];
+            let named = if t.file == file { t.sym } else { o.shared(t.name.as_bytes()) };
+            let (_, start) = o.syms.at(p.symbols[of].sym).place.expect("a place");
+            o.relocs.push(Reloc { section, at: start + at, kind, to: named, addend });
+            p.wanted.push(Wanted { of, at, kind, to, addend })
+        }
+    }
+    p
+}
+
+fn files(p: &mut Program) -> Buf<Buf<u8>> with Alloc, Panic {
+    let out: Buf<Buf<u8>> = Buf::new();
+    with Wired;
+    for o in p.objects.iter_mut() {
+        o.resolve();
+        out.push(relocatable(o))
+    };
+    out
+}
+
+// A part of the file in memory: `room` bytes, the first `size` from the file.
+struct Load: copy {
+    flags: u32,
+    at: usize,
+    address: usize,
+    size: usize,
+    room: usize,
+}
+
+struct Image {
+    file: Buf<u8>,
+    loads: Buf<Load>,
+    thread: Option<Load>,
+}
+
+fn word(b: &[u8], at: usize) -> usize with Panic {
+    load_le::<u64>(b, at).wrap::<usize>()
+}
+
+impl Image {
+    fn read(file: Buf<u8>) -> Image with Alloc, Panic {
+        let loads: Buf<Load> = Buf::new();
+        let thread: Option<Load> = None;
+        assert(file.starts_with(b"\x7FELF\x02\x01\x01"), "an ELF file of 64 bits");
+        assert_eq((load_le::<u16>(&file, 16), load_le::<u16>(&file, 18)), (2, 62));
+        let table = word(&file, 32);
+        for k in 0..usize::from(load_le::<u16>(&file, 56)) {
+            let h = &file[table + 56 * k..table + 56 * k + 56];
+            let l = Load {
+                flags: load_le::<u32>(h, 4),
+                at: word(h, 8),
+                address: word(h, 16),
+                size: word(h, 32),
+                room: word(h, 40),
+            };
+            assert(l.size <= l.room && l.at + l.size <= file.len(), "its bytes are in the file");
+            match load_le::<u32>(h, 0) {
+                1 => loads.push(l),
+                7 => thread = Some(l),
+                _ => (),
+            }
+        }
+        Image { file, loads, thread }
+    }
+
+    // Holds the program to what the kernel asks of it, and no page to be written and run.
+    fn check(&self) with Panic {
+        let last = 0;
+        for l in &self.loads {
+            assert(l.at % 4096 == l.address % 4096, "a page of the file is a page of memory");
+            assert(last <= l.address / 4096, "no page is of two parts");
+            assert(l.flags & 3 != 3, "none is written to and run");
+            last = (l.address + l.room).div_ceil(4096)
+        }
+        let entry = word(&self.file, 24);
+        assert(self.part(entry).flags == 5, "it starts in what runs")
+    }
+
+    fn part(&self, address: usize) -> Load with Panic {
+        *self.loads.iter().find(|l| l.address <= address && address < l.address + l.room).expect(
+            "an address of the program",
+        )
+    }
+
+    // Where in the file what lies at `address` is.
+    fn at(&self, address: usize) -> usize with Panic {
+        let l = self.part(address);
+        assert(address < l.address + l.size, "it is in the file");
+        l.at + (address - l.address)
+    }
+
+    // The addresses of the first `n` symbols, those that have a mark.
+    fn marked(&self, n: usize) -> Buf<Option<i64>> with Alloc, Panic {
+        let out: Buf<Option<i64>> = Buf::new();
+        out.resize(n, None);
+        for l in &self.loads {
+            for k in l.at + 7..l.at + l.size {
+                if self.file[k] != 0xF0 { continue };
+                let mark = load_le::<u64>(&self.file, k - 7);
+                let of = (mark ^ MARK).wrap::<usize>();
+                if n <= of { continue };
+                assert(out[of].is_none(), "it is there once");
+                out[of] = Some((l.address + (k - 7 - l.at)).wrap::<i64>())
+            }
+        }
+        out
+    }
+}
+
+// Holds the ones of `section` that were found to be in `lo..hi`, aligned and none over another.
+fn apart(p: &Program, at: &[Option<i64>], section: Section, lo: i64, hi: i64) with Alloc, Panic {
+    let all: Buf<(i64, i64)> = Buf::new();
+    for s in &p.symbols, &a in at {
+        let Some(a) = a else { continue };
+        if s.section != section { continue };
+        let end = a + s.size.wrap::<i64>();
+        assert(lo <= a && end <= hi, "it is in its part");
+        assert_eq(a & (s.align.wrap::<i64>() - 1), 0);
+        all.push((a, end))
+    }
+    all.sort_by_key(|x| x.0);
+    for k in 1..all.len() { assert(all[k - 1].1 <= all[k].0, "each has its own") }
+}
+
+#[test]
+fn every_address_is_that_of_its_symbol() with Alloc {alloc: tail}, Panic {
+    with XoshiroRandom(Xoshiro::seed(1));
+    for _ in 0..200 {
+        let p = drawn();
+        let i = match linked(X86_64, files(&mut p)) {
+            Ok(b) => Image::read(b),
+            Err(_) => Panic.panic("it links"),
+        };
+        i.check();
+        // Where each symbol is: a marked one by its mark, another where the first that names it says.
+        let at = i.marked(p.symbols.len());
+        for s in &p.symbols, &a in &at {
+            assert_eq(a.is_none(), s.section is Zero | Section::Thread);
+            if let Some(a) = a {
+                assert_eq(a & (s.align.wrap::<i64>() - 1), 0);
+                assert(
+                    (s.section is Text) == (i.part(a.wrap::<usize>()).flags == 5),
+                    "text runs, data not",
+                )
+            }
+        };
+        for w in &p.wanted {
+            let place = at[w.of].expect("a marked symbol") + w.at.wrap::<i64>();
+            let here = i.at(place.wrap::<usize>());
+            let near = i64::from(load_le::<i32>(&i.file, here));
+            let to = match w.kind {
+                Coded(NEAR | CALL) => near + place - w.addend,
+                Address => load_le::<i64>(&i.file, here) - w.addend,
+                Kind::Low => i64::from(load_le::<u32>(&i.file, here)) - w.addend,
+                Coded(OWN) => near - w.addend,
+                // The address itself where `mov` became `lea`, else that of a word that holds it.
+                Coded(_) => {
+                    let held = near + place - w.addend;
+                    if i.file[here - 2] == 0x8D {
+                        held
+                    } else {
+                        load_le::<i64>(&i.file, i.at(held.wrap::<usize>()))
+                    }
+                },
+            };
+            assert_eq(to, *at[w.to].get_or_insert(to))
+        }
+        for l in &i.loads {
+            if l.flags & 2 == 0 { continue };
+            let end = (l.address + l.room).wrap::<i64>();
+            apart(&p, &at, Zero, (l.address + l.size).wrap::<i64>(), end)
+        };
+        let own = i.thread.map(|l| l.room) ?? 0;
+        // Below the thread's register, by no more than its storage brought up to its alignment.
+        apart(&p, &at, Section::Thread, -(own.next_multiple_of(128).wrap::<i64>()), 0)
+    }
+}
+
+#[test]
+fn a_name_defined_twice_or_never_is_said() with Alloc {alloc: tail}, Panic {
+    let made = |name: Str, needs: Str| {
+        let o = Object::new(FORMAT);
+        let s = o.declare(&name, true);
+        o.define(s, Section::Text, &[0; 16], 16);
+        let to = o.shared(needs.as_bytes());
+        o.relocs.push(Reloc { section: Section::Text, at: 4, kind: Coded(NEAR), to, addend: 0 });
+        {
+            with Wired;
+            o.resolve()
+        };
+        relocatable(&o)
+    };
+    let link = |a: Buf<u8>, b: Buf<u8>| {
+        let all: Buf<Buf<u8>> = Buf::new();
+        all.push(made("main", "weir_rt_start"));
+        all.push(a);
+        all.push(b);
+        match linked(X86_64, all) {
+            Ok(_) => String::from_str("it links"),
+            Err(why) => why,
+        }
+    };
+    let start = || made("weir_rt_start", "main");
+    for (name, needs, said) in [
+        ("one", "main", "it links"),
+        ("main", "main", "`main` is defined twice"),
+        ("one", "two", "nothing defines `two`"),
+    ] { assert_eq(link(start(), made(name, needs)), String::from_str(said)) }
+}

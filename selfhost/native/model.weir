@@ -1,0 +1,884 @@
+// What a `Mir` program does, said once and as plainly as can be: the reference that `opt` and the
+// backends are held to by their tests (`opt::same_test`, `x86::same_test`).
+//
+// A value is the bits of what it is, whatever the machine it later runs on: an integer or a float
+// in its own width, an address in a memory of 64 KB, a view's two words, a vector's lanes as they
+// lie there. What the code may not do (read what nothing wrote, divide by zero, a sum said to fit
+// that does not) is thrown, so a test draws such a program again and holds no one to it.
+use std::buf::{Buf};
+use std::cmp::{max, min};
+use std::id::{IdMap};
+use native::mir::{Bin, Cast, FunId, Inst, Label, Mir, Reg, Rep, Rmw, Test, Trap, Un};
+use native::mir::{Val, bytes, lane, truth};
+
+pub struct Word(pub [u64; 8]): copy;
+
+pub const NOTHING: Word = Word([0; 8]);
+
+pub fn word(n: u64) -> Word {
+    Word([n, 0, 0, 0, 0, 0, 0, 0])
+}
+
+impl Word {
+    pub fn low(self) -> u64 {
+        self.0[0]
+    }
+
+    // Lane `k` of those `bits` wide.
+    fn lane(self, k: u32, bits: u32) -> u64 with Panic {
+        let at = k * bits;
+        self.0[usize::from(at / 64)] >> u64::from(at % 64) & ones(bits)
+    }
+
+    fn put(&mut self, k: u32, bits: u32, n: u64) with Panic {
+        let at = k * bits;
+        let (w, by) = (usize::from(at / 64), u64::from(at % 64));
+        self.0[w] = self.0[w] & !(ones(bits) << by) | (n & ones(bits)) << by
+    }
+}
+
+pub fn ones(bits: u32) -> u64 {
+    if bits < 64 { (1 << bits) -% 1 } else { u64::MAX }
+}
+
+pub fn signed(n: u64, bits: u32) -> i64 with Panic {
+    let up = 64 - bits;
+    (n << up).wrap::<i64>() >> i64::from(up)
+}
+
+// How many bits a scalar of `r` has.
+pub fn bits(r: Rep) -> u32 {
+    match r {
+        I1 => 1,
+        I8 => 8,
+        I16 => 16,
+        I32 | F32 => 32,
+        _ => 64,
+    }
+}
+
+fn is_real(r: Rep) -> Bool {
+    r is F32 | F64
+}
+
+// ── Memory, and what is told the runtime ──
+
+pub const ROOM: usize = 1 << 16;
+
+// Where the first global lies: what is below is nobody's.
+const FIRST: usize = 4096;
+
+// Where functions are, past all memory, 16 bytes each.
+pub const CODE: u64 = 1 << 32;
+
+// What nothing wrote reads as.
+const JUNK: u8 = 0xA5;
+
+pub struct World {
+    bytes: Buf<u8>,
+    // Whether anything wrote each byte.
+    said: Buf<Bool>,
+    pub globals: Buf<u64>,
+    // Where each text's bytes are, its length before them.
+    pub texts: Buf<u64>,
+    // Where what the program itself has starts.
+    pub free: u64,
+    // What it told the runtime.
+    pub heard: Buf<u64>,
+    // How many more instructions it may run.
+    pub left: usize,
+    // Whether what it may not do ends it.
+    strict: Bool,
+}
+
+pub fn aligned(n: u64, to: u64) -> u64 with Panic {
+    (n + to - 1) / to * to
+}
+
+impl World {
+    // The memory `m`'s program starts with.
+    pub fn new(m: &Mir, strict: Bool) -> World with Alloc, Panic, Throw<Str> {
+        let w = World {
+            bytes: Buf::new(),
+            said: Buf::new(),
+            globals: Buf::new(),
+            texts: Buf::new(),
+            free: u64::from(FIRST),
+            heard: Buf::new(),
+            left: 20_000,
+            strict,
+        };
+        w.bytes.resize(ROOM, JUNK);
+        w.said.resize(ROOM, false);
+        for g in m.globals.iter() {
+            let at = w.take(g.room.size, g.room.align);
+            for k in 0..g.room.size { w.write(at + k, 1, 0) };
+            w.globals.push(at)
+        }
+        for t in m.texts.iter() {
+            let b = t.as_bytes();
+            let at = w.take(u64::from(b.len()) + 9, 8);
+            w.write(at, 8, u64::from(b.len()));
+            for &c in b, k in 0u64.. { w.write(at + 8 + k, 1, u64::from(c)) };
+            w.write(at + 8 + u64::from(b.len()), 1, 0);
+            w.texts.push(at + 8)
+        }
+        for g in m.globals.iter(), n in 0.. {
+            let Some(run) = g.value else { continue };
+            for h in run.of(&m.held) {
+                let to = w.globals[n] + h.at;
+                let v = w.constant(h.val, h.rep);
+                w.write(to, bytes(h.rep).wrap::<u32>(), v.low())
+            }
+        }
+        w
+    }
+
+    fn take(&mut self, size: u64, align: u64) -> u64 with Panic {
+        let at = aligned(self.free, align);
+        self.free = at + size;
+        at
+    }
+
+    // Forgets what `size` bytes hold.
+    fn blank(&mut self, at: u64, size: u64) with Panic, Throw<Str> {
+        let from = self.place(at, size);
+        for k in from..from + usize::try_from(size).expect("a size") {
+            self.bytes[k] = JUNK;
+            self.said[k] = false
+        }
+    }
+
+    fn place(&self, at: u64, n: u64) -> usize with Panic, Throw<Str> {
+        if at < u64::from(FIRST) || u64::from(ROOM) < at +| n { throw("an access of no memory") };
+        usize::try_from(at).expect("a place")
+    }
+
+    // The `n` bytes at `at`, up to 8, as one number.
+    pub fn read(&self, at: u64, n: u32) -> u64 with Panic, Throw<Str> {
+        let from = self.place(at, u64::from(n));
+        let v = 0u64;
+        for k in 0..usize::from(n) {
+            if self.strict && !self.said[from + k] { throw("a read of what nothing wrote") };
+            v |= u64::from(self.bytes[from + k]) << u64::from(8 * k)
+        }
+        v
+    }
+
+    pub fn write(&mut self, at: u64, n: u32, v: u64) with Panic, Throw<Str> {
+        let from = self.place(at, u64::from(n));
+        for k in 0..usize::from(n) {
+            self.bytes[from + k] = (v >> u64::from(8 * k)).wrap::<u8>();
+            self.said[from + k] = true
+        }
+    }
+
+    // Copies `n` bytes, what nothing wrote with the rest.
+    pub fn copy(&mut self, to: u64, from: u64, n: u64) with Panic, Throw<Str> {
+        if n == 0 { return };
+        let (a, b) = (self.place(to, n), self.place(from, n));
+        let n = usize::try_from(n).expect("a size");
+        for j in 0..n {
+            let k = if a <= b { j } else { n - 1 - j };
+            self.bytes[a + k] = self.bytes[b + k];
+            self.said[a + k] = self.said[b + k]
+        }
+    }
+
+    pub fn fill(&mut self, to: u64, b: u64, n: u64) with Panic, Throw<Str> {
+        for k in 0..n { self.write(to + k, 1, b) }
+    }
+
+    // Whether the globals hold what `o`'s do, wherever this one's program wrote.
+    pub fn agrees(&self, o: &World) -> Bool with Panic {
+        for k in FIRST..usize::try_from(self.free).expect("a place") {
+            if self.said[k] && self.bytes[k] != o.bytes[k] { return false }
+        }
+        true
+    }
+
+    // The byte at `at`, where anything wrote it.
+    pub fn byte(&self, at: u64) -> Option<u8> with Panic {
+        let k = usize::try_from(at).expect("a place");
+        if self.said[k] { Some(self.bytes[k]) } else { None }
+    }
+
+    // The value `v` is by itself, held as `r`.
+    fn constant(&self, v: Val, r: Rep) -> Word with Panic, Throw<Str> {
+        match v {
+            Val::Bits(n) => word(n & ones(bits(r))),
+            Val::Real(n) => word(
+                if r is F32 { u64::from(f64::from_bits(n).nearest::<f32>().to_bits()) } else { n },
+            ),
+            Val::Null => NOTHING,
+            Val::Text(t) => word(self.texts[t.index()]),
+            Val::Global(g) => word(self.globals[g.index()]),
+            Val::Fun(f) => word(CODE + 16 * u64::from(f.0)),
+            _ => throw("no constant"),
+        }
+    }
+
+    // What the runtime does for the functions a drawn program calls.
+    pub fn told(&mut self, name: Str, args: &[u64]) with Alloc, Panic, Throw<Str> {
+        match name {
+            "out_int" | "out_uint" => self.heard.push(args[0]),
+            _ => throw("a function of the runtime no test draws"),
+        }
+    }
+}
+
+// ── The operations ──
+
+// The one bit pattern a NaN has here: which one an operation answers, no program may ask.
+fn whole(x: f64, r: Rep) -> u64 {
+    if x.is_nan() { return if r is F32 { 0x7FC0_0000 } else { 0x7FF8_0000_0000_0000 } };
+    if r is F32 { u64::from(x.nearest::<f32>().to_bits()) } else { x.to_bits() }
+}
+
+fn single(n: u64) -> f32 {
+    f32::from_bits(n.wrap::<u32>())
+}
+
+// The float whose bits are `n`, each `f32` an `f64`.
+pub fn real(n: u64, r: Rep) -> f64 {
+    if r is F32 { f64::from(single(n)) } else { f64::from_bits(n) }
+}
+
+// `o` of two scalars of `r`. That each result of `f32`s is right though it is rounded twice, an
+// `f64` having more than twice the digits says; but for `mul_add`.
+pub fn binary(o: Bin, r: Rep, a: u64, b: u64) -> u64 with Panic, Throw<Str> {
+    if is_real(r) {
+        let (x, y) = (real(a, r), real(b, r));
+        return whole(
+            match o {
+                Bin::FAdd => x + y,
+                Bin::FSub => x - y,
+                Bin::FMul => x * y,
+                Bin::FDiv => x / y,
+                Bin::FRem => x % y,
+                Bin::FMin => x.min(y),
+                Bin::FMax => x.max(y),
+                _ => throw("an operation of integers"),
+            },
+            r,
+        )
+    };
+    let n = bits(r);
+    let top = ones(n);
+    let (a, b) = (a & top, b & top);
+    let (p, q) = (signed(a, n), signed(b, n));
+    // The exact result, which 8 bytes may not hold.
+    let fits = |v: Option<i64>| {
+        let v = v ?? throw("a result said to fit that does not");
+        if signed(v.wrap::<u64>(), n) != v { throw("a result said to fit that does not") };
+        v.wrap::<u64>()
+    };
+    let fits_u = |v: Option<u64>| {
+        let v = v ?? throw("a result said to fit that does not");
+        if v & top != v { throw("a result said to fit that does not") };
+        v
+    };
+    let (least, most) = (-1i64 - (top >> 1).wrap::<i64>(), (top >> 1).wrap::<i64>());
+    let shift = |k: u64| {
+        if u64::from(n) <= k { throw("a shift past the width") };
+        k
+    };
+    let v = match o {
+        Bin::Add => a +% b,
+        Bin::Sub => a -% b,
+        Bin::Mul => a *% b,
+        Bin::FitAddS => fits(p.checked_add(q)),
+        Bin::FitAddU => fits_u(a.checked_add(b)),
+        Bin::FitSubS => fits(p.checked_sub(q)),
+        Bin::FitSubU => fits_u(a.checked_sub(b)),
+        Bin::FitMulS => fits(p.checked_mul(q)),
+        Bin::FitMulU => fits_u(a.checked_mul(b)),
+        Bin::DivS => fits(p.checked_div(q)),
+        Bin::RemS => {
+            fits(p.checked_div(q));
+            (p.checked_rem(q) ?? throw("a division by zero")).wrap::<u64>()
+        },
+        Bin::DivU => a.checked_div(b) ?? throw("a division by zero"),
+        Bin::RemU => a.checked_rem(b) ?? throw("a division by zero"),
+        Bin::Shl => a << shift(b),
+        Bin::ShrU => a >> shift(b),
+        Bin::ShrS => (p >> shift(b).wrap::<i64>()).wrap::<u64>(),
+        Bin::And => a & b,
+        Bin::Or => a | b,
+        Bin::Xor => a ^ b,
+        Bin::SatAddS => min(max(p +| q, least), most).wrap::<u64>(),
+        Bin::SatSubS => min(max(p -| q, least), most).wrap::<u64>(),
+        Bin::SatAddU => min(a +| b, top),
+        Bin::SatSubU => a -| b,
+        Bin::RotateLeft | Bin::RotateRight => {
+            let k = b % u64::from(n);
+            let k = if o is Bin::RotateLeft || k == 0 { k } else { u64::from(n) - k };
+            if k == 0 { a } else { a << k | a >> (u64::from(n) - k) }
+        },
+        Bin::MulHighS => if n == 64 {
+            p.mul_high(q).wrap::<u64>()
+        } else {
+            (p *% q >> i64::from(n)).wrap::<u64>()
+        },
+        Bin::MulHighU => if n == 64 { a.mul_high(b) } else { a *% b >> u64::from(n) },
+        Bin::CarrylessMul => {
+            let v = 0u64;
+            for k in 0u64..64 { if b >> k & 1 == 1 { v ^= a << k } };
+            v
+        },
+        _ => throw("an operation of floats"),
+    };
+    v & top
+}
+
+pub fn unary(o: Un, r: Rep, a: u64) -> u64 with Panic, Throw<Str> {
+    if is_real(r) {
+        // These two are of the bits alone.
+        let sign = 1u64 << u64::from(bits(r) - 1);
+        if o is Un::FNeg { return a ^ sign };
+        if o is Un::FAbs { return a & !sign };
+        let x = real(a, r);
+        return whole(
+            match o {
+                Un::FSqrt => x.sqrt(),
+                Un::FFloor => x.floor(),
+                Un::FCeil => x.ceil(),
+                Un::FTrunc => x.trunc(),
+                Un::FRound => x.round(),
+                _ => throw("an operation of integers"),
+            },
+            r,
+        )
+    };
+    let n = bits(r);
+    let a = a & ones(n);
+    let v = match o {
+        Un::Not => !a,
+        Un::CountOnes => {
+            let k = 0u64;
+            for j in 0..u64::from(n) { k += a >> j & 1 };
+            k
+        },
+        Un::LeadingZeros => {
+            let k = 0u32;
+            while k < n && a >> u64::from(n - 1 - k) & 1 == 0 { k += 1 };
+            u64::from(k)
+        },
+        Un::TrailingZeros => {
+            let k = 0u32;
+            while k < n && a >> u64::from(k) & 1 == 0 { k += 1 };
+            u64::from(k)
+        },
+        Un::SwapBytes => {
+            let v = 0u64;
+            for j in 0..n / 8 { v |= (a >> u64::from(8 * j) & 0xFF) << u64::from(n - 8 - 8 * j) };
+            v
+        },
+        _ => throw("an operation of floats"),
+    };
+    v & ones(n)
+}
+
+pub fn test(o: Test, r: Rep, a: u64, b: u64) -> Bool with Panic {
+    let n = bits(r);
+    let (a, b) = (a & ones(n), b & ones(n));
+    let (x, y) = (real(a, r), real(b, r));
+    match o {
+        Test::Eq => a == b,
+        Test::Ne => a != b,
+        Test::LtS => signed(a, n) < signed(b, n),
+        Test::LeS => signed(a, n) <= signed(b, n),
+        Test::LtU => a < b,
+        Test::LeU => a <= b,
+        Test::FEq => x == y,
+        Test::FNe => x != y,
+        Test::FLt => x < y,
+        Test::FLe => x <= y,
+    }
+}
+
+// The wrapped result of an arithmetic, and whether it is not the exact one.
+pub fn trapped(o: Trap, r: Rep, a: u64, b: u64) -> (u64, Bool) with Panic {
+    let n = bits(r);
+    let top = ones(n);
+    let (a, b) = (a & top, b & top);
+    let (p, q) = (signed(a, n), signed(b, n));
+    let of = |v: Option<i64>, w: u64| (w & top, match v {
+        Some(v) => signed(v.wrap::<u64>(), n) != v,
+        None => true,
+    });
+    let of_u = |v: Option<u64>, w: u64| (w & top, match v {
+        Some(v) => v & top != v,
+        None => true,
+    });
+    match o {
+        Trap::AddS => of(p.checked_add(q), a +% b),
+        Trap::SubS => of(p.checked_sub(q), a -% b),
+        Trap::MulS => of(p.checked_mul(q), a *% b),
+        Trap::AddU => of_u(a.checked_add(b), a +% b),
+        Trap::SubU => of_u(a.checked_sub(b), a -% b),
+        Trap::MulU => of_u(a.checked_mul(b), a *% b),
+    }
+}
+
+// The integer of `n` bits nearest to `x` toward zero, 0 for a NaN.
+fn nearest(x: f64, n: u32, is_signed: Bool) -> u64 with Panic {
+    if x.is_nan() { return 0 };
+    let x = x.trunc();
+    let two = |k: u32| f64::from_bits((1023 + u64::from(k)) << 52);
+    if is_signed {
+        if two(n - 1) <= x { return ones(n - 1) };
+        if x <= -two(n - 1) { return 1 << u64::from(n - 1) };
+        return (x.sat::<i64>()).wrap::<u64>() & ones(n)
+    };
+    if x <= 0.0 { return 0 };
+    if two(n) <= x { ones(n) } else { x.sat::<u64>() }
+}
+
+pub fn cast(o: Cast, from: Rep, to: Rep, a: u64) -> u64 with Panic {
+    let (n, k) = (bits(from), bits(to));
+    let a = a & ones(n);
+    match o {
+        Cast::Trunc | Cast::ExtU | Cast::Same | Cast::PtrToInt | Cast::IntToPtr => a & ones(k),
+        Cast::ExtS => signed(a, n).wrap::<u64>() & ones(k),
+        Cast::FToS => nearest(real(a, from), k, true),
+        Cast::FToU => nearest(real(a, from), k, false),
+        // Once: an `f64` in between would round twice.
+        Cast::SToF => {
+            let v = signed(a, n);
+            if to is F32 {
+                u64::from(v.nearest::<f32>().to_bits())
+            } else {
+                v.nearest::<f64>().to_bits()
+            }
+        },
+        Cast::UToF => {
+            if to is F32 {
+                u64::from(a.nearest::<f32>().to_bits())
+            } else {
+                a.nearest::<f64>().to_bits()
+            }
+        },
+        Cast::FTrunc | Cast::FExt => whole(real(a, from), to),
+    }
+}
+
+// `a * b + c`, rounded once.
+pub fn fused(r: Rep, a: u64, b: u64, c: u64) -> u64 {
+    if r is F32 {
+        let x = single(a).mul_add(single(b), single(c));
+        return if x.is_nan() { 0x7FC0_0000 } else { u64::from(x.to_bits()) }
+    };
+    whole(f64::from_bits(a).mul_add(f64::from_bits(b), f64::from_bits(c)), r)
+}
+
+// What an exchange leaves where `a` was.
+pub fn exchanged(how: Rmw, r: Rep, a: u64, b: u64) -> u64 with Panic, Throw<Str> {
+    match how {
+        Rmw::Swap => b,
+        Rmw::Add => binary(Bin::Add, r, a, b),
+        Rmw::Sub => binary(Bin::Sub, r, a, b),
+        Rmw::And => a & b,
+        Rmw::Or => a | b,
+        Rmw::Xor => a ^ b,
+        Rmw::MaxS => if test(Test::LtS, r, a, b) { b } else { a },
+        Rmw::MaxU => if test(Test::LtU, r, a, b) { b } else { a },
+        Rmw::MinS => if test(Test::LtS, r, b, a) { b } else { a },
+        Rmw::MinU => if test(Test::LtU, r, b, a) { b } else { a },
+    }
+}
+
+// ── Vectors ──
+
+// How many lanes `r` has and how wide each is; a scalar is one lane. A register's truths are a bit
+// each.
+fn lanes(r: Rep) -> (u32, u32) {
+    match r {
+        Lanes(n, w) | Reals(n, w) => (n, w),
+        Truths(n, _) => (n, 1),
+        _ => (1, bits(r)),
+    }
+}
+
+fn is_vector(r: Rep) -> Bool {
+    r is Lanes(_, _) | Reals(_, _) | Truths(_, _)
+}
+
+// How a lane of `r` is held.
+fn one(r: Rep) -> Rep with Panic {
+    if r is Truths(_, _) { I1 } else { lane(r) }
+}
+
+fn binary_all(o: Bin, r: Rep, a: Word, b: Word) -> Word with Panic, Throw<Str> {
+    let (n, w) = lanes(r);
+    let v = NOTHING;
+    match o {
+        Bin::Lookup16 | Bin::LookupWide => for k in 0..n {
+            let row = if o is Bin::LookupWide { k / 16 * 16 } else { 0 };
+            v.put(k, 8, b.lane(row + (a.lane(k, 8) & 15).wrap::<u32>(), 8))
+        },
+        Bin::Madd => for k in 0..n / 2 {
+            let sum = 0i64;
+            for j in 2 * k..2 * k + 2 { sum += signed(a.lane(j, w), w) * signed(b.lane(j, w), w) };
+            v.put(k, 2 * w, sum.wrap::<u64>())
+        },
+        Bin::MaddSat => for k in 0..n / 2 {
+            let sum = 0i64;
+            for j in 2 * k..2 * k + 2 {
+                sum += a.lane(j, w).wrap::<i64>() * signed(b.lane(j, w), w)
+            };
+            v.put(k, 2 * w, min(max(sum, -0x8000), 0x7FFF).wrap::<u64>())
+        },
+        _ => for k in 0..n { v.put(k, w, binary(o, one(r), a.lane(k, w), b.lane(k, w))) },
+    };
+    v
+}
+
+fn unary_all(o: Un, r: Rep, a: Word) -> Word with Panic, Throw<Str> {
+    let (n, w) = lanes(r);
+    let v = NOTHING;
+    let by = match o {
+        Un::Splat => {
+            for k in 0..n { v.put(k, w, a.low()) };
+            return v
+        },
+        Un::Reverse => {
+            for k in 0..n { v.put(k, w, a.lane(n - 1 - k, w)) };
+            return v
+        },
+        Un::AnyLane => return word(if a.low() & ones(n) != 0 { 1 } else { 0 }),
+        Un::AllLanes => return word(if a.low() & ones(n) == ones(n) { 1 } else { 0 }),
+        Un::LaneBits => return word(a.low() & ones(n)),
+        Un::ReduceAdd => Rmw::Add,
+        Un::ReduceAnd => Rmw::And,
+        Un::ReduceOr => Rmw::Or,
+        Un::ReduceXor => Rmw::Xor,
+        Un::ReduceMinS => Rmw::MinS,
+        Un::ReduceMinU => Rmw::MinU,
+        Un::ReduceMaxS => Rmw::MaxS,
+        Un::ReduceMaxU => Rmw::MaxU,
+        Un::ReduceFAdd | Un::ReduceFMin | Un::ReduceFMax => {
+            let by = match o {
+                Un::ReduceFAdd => Bin::FAdd,
+                Un::ReduceFMin => Bin::FMin,
+                _ => Bin::FMax,
+            };
+            let n = n;
+            while 1 < n {
+                n /= 2;
+                for k in 0..n { a.put(k, w, binary(by, one(r), a.lane(k, w), a.lane(k + n, w))) }
+            }
+            return word(a.lane(0, w))
+        },
+        _ => {
+            for k in 0..n { v.put(k, w, unary(o, one(r), a.lane(k, w))) };
+            return v
+        },
+    };
+    let x = a.lane(0, w);
+    for k in 1..n { x = exchanged(by, one(r), x, a.lane(k, w)) & ones(w) };
+    word(x)
+}
+
+fn cast_all(o: Cast, from: Rep, to: Rep, a: Word) -> Word with Panic {
+    if o is Cast::Same { return a };
+    let ((n, v), (_, w)) = (lanes(from), lanes(to));
+    let out = NOTHING;
+    for k in 0..n { out.put(k, w, cast(o, one(from), one(to), a.lane(k, v))) };
+    out
+}
+
+// ── Code ──
+
+// What a function answered: its unwind word, and its value where that is null.
+pub struct Answer: copy {
+    pub unwind: u64,
+    pub value: Word,
+}
+
+struct Frame {
+    args: &[Word],
+    regs: IdMap<Reg, Word>,
+    slots: Buf<u64>,
+}
+
+impl Frame {
+    fn value(&self, w: &World, v: Val, r: Rep) -> Word with Panic, Throw<Str> {
+        match v {
+            Val::Reg(d) => match self.regs.get(d) {
+                Some(&v) => v,
+                None if w.strict => throw("a register nothing wrote"),
+                None => word(u64::from(JUNK)),
+            },
+            Val::Param(n) => self.args[usize::from(n)],
+            Val::Slot(s) => word(self.slots[usize::from(s.0)]),
+            _ => w.constant(v, r),
+        }
+    }
+
+    fn low(&self, w: &World, v: Val, r: Rep) -> u64 with Panic, Throw<Str> {
+        self.value(w, v, r).low()
+    }
+}
+
+fn loaded(w: &World, r: Rep, at: u64) -> Word with Panic, Throw<Str> {
+    match r {
+        View => {
+            let v = word(w.read(at, 8));
+            v.0[1] = w.read(at + 8, 8);
+            v
+        },
+        Truths(n, b) => {
+            let v = NOTHING;
+            for k in 0..n {
+                let x = w.read(at + u64::from(k * b / 8), b / 8);
+                if w.strict && x != 0 && x != ones(b) { throw("a lane that is no truth") };
+                v.put(k, 1, x)
+            };
+            v
+        },
+        Lanes(n, b) | Reals(n, b) => {
+            let v = NOTHING;
+            for k in 0..n { v.put(k, b, w.read(at + u64::from(k * b / 8), b / 8)) };
+            v
+        },
+        _ => {
+            let v = w.read(at, bytes(r).wrap::<u32>());
+            if w.strict && r is I1 && 1 < v { throw("a byte that is no truth") };
+            word(if r is I1 { v & 1 } else { v })
+        },
+    }
+}
+
+fn stored(w: &mut World, r: Rep, at: u64, v: Word) with Panic, Throw<Str> {
+    match r {
+        View => {
+            w.write(at, 8, v.0[0]);
+            w.write(at + 8, 8, v.0[1])
+        },
+        Truths(n, b) => for k in 0..n {
+            w.write(at + u64::from(k * b / 8), b / 8, if v.lane(k, 1) == 1 { u64::MAX } else { 0 })
+        },
+        Lanes(n, b) | Reals(n, b) => for k in 0..n {
+            w.write(at + u64::from(k * b / 8), b / 8, v.lane(k, b))
+        },
+        _ => w.write(at, bytes(r).wrap::<u32>(), v.low()),
+    }
+}
+
+// Runs `f` with `args`, its slots from `floor` on.
+pub fn run(m: &Mir, w: &mut World, f: FunId, args: &[Word], floor: u64) -> Answer with
+    Alloc,
+    Panic,
+    Throw<Str>,
+{
+    let g = *m.funs.at(f);
+    let e = Frame { args, regs: IdMap::new(), slots: Buf::new() };
+    let top = floor;
+    for s in g.slots.of(&m.slots) {
+        let at = aligned(top, s.align);
+        w.blank(at, s.size);
+        e.slots.push(at);
+        top = at + s.size
+    }
+    let code = g.code.of(&m.code);
+    let labels: IdMap<Label, usize> = IdMap::new();
+    for &i in code, at in 0.. {
+        if let Inst::Label(l) = i {
+            labels.insert(l, at);
+        }
+    };
+    let at = 0usize;
+    loop {
+        if w.left == 0 { throw("a program that goes on") };
+        w.left -= 1;
+        let i = code[at];
+        at += 1;
+        let to: Label = match i {
+            Inst::Label(_) => continue,
+            Inst::Jump(l) => l,
+            Inst::Branch(c, a, b) => if e.low(w, c, I1) & 1 == 1 { a } else { b },
+            Inst::Unwinds(u, a, b) => if e.low(w, u, Rep::Ptr) != 0 { a } else { b },
+            Inst::Switch(r, v, cases, l) => {
+                let n = e.low(w, v, r);
+                let to = l;
+                for c in cases.of(&m.cases) {
+                    if c.value & ones(bits(r)) == n {
+                        to = c.to;
+                        break
+                    }
+                }
+                to
+            },
+            Inst::Return(u, v) => {
+                let unwind = e.low(w, u, Rep::Ptr);
+                let value = match (v, g.ret) {
+                    (Some(v), Some(r)) if unwind == 0 => e.value(w, v, r),
+                    _ => NOTHING,
+                };
+                return Answer { unwind, value }
+            },
+            Inst::Unreachable => throw("code said not to be reached"),
+            Inst::Call(v, u, h, row) => {
+                let given: Buf<Word> = Buf::new();
+                for &x in row.of(&m.args), &r in m.funs.at(h).params.of(&m.reps) {
+                    given.push(e.value(w, x, r))
+                }
+                let a = run(m, w, h, &given, top);
+                e.regs.insert(u, word(a.unwind));
+                if let (Some(v), true) = (v, a.unwind == 0) {
+                    e.regs.insert(v, a.value);
+                };
+                continue
+            },
+            Inst::Runtime(_, h, row) => {
+                let given: Buf<u64> = Buf::new();
+                for &x in row.of(&m.args) { given.push(e.low(w, x, I64)) };
+                w.told(h.sig().name, &given);
+                continue
+            },
+            _ => {
+                effect(w, &e, i);
+                let (d, o) = made(w, &e, i);
+                let (x, y) = native::mir::written(&i);
+                if let Some(x) = x {
+                    e.regs.insert(x, d);
+                };
+                if let Some(y) = y {
+                    e.regs.insert(y, o);
+                };
+                continue
+            },
+        };
+        at = *(labels.get(to) ?? throw("a jump to no label"))
+    }
+}
+
+// Does what `i` does to memory and answers nothing of.
+fn effect(w: &mut World, e: &Frame, i: Inst) with Panic, Throw<Str> {
+    let at = |v: Val| e.low(w, v, Rep::Ptr);
+    match i {
+        Inst::Store(r, v, p, _) | Inst::StoreAtomic(r, v, p, _) => {
+            let (to, v) = (at(p), e.value(w, v, r));
+            stored(w, r, to, v)
+        },
+        Inst::Copy(p, q, n) | Inst::Move(p, q, n) => {
+            let (to, from, n) = (at(p), at(q), e.low(w, n, I64));
+            w.copy(to, from, n)
+        },
+        Inst::Fill(p, b, n) => {
+            let (to, b, n) = (at(p), e.low(w, b, I8), e.low(w, n, I64));
+            w.fill(to, b, n)
+        },
+        _ => (),
+    }
+}
+
+// What `i` writes in its registers.
+fn made(w: &mut World, e: &Frame, i: Inst) -> (Word, Word) with Panic, Throw<Str> {
+    let v = match i {
+        Inst::Load(_, r, p, _) | Inst::LoadAtomic(_, r, p, _) => loaded(
+            w,
+            r,
+            e.low(w, p, Rep::Ptr),
+        ),
+        Inst::Offset(_, p, k, s) | Inst::Within(_, p, k, s) => {
+            word(e.low(w, p, Rep::Ptr) +% e.low(w, k, I64) *% s)
+        },
+        Inst::Bin(_, o, r, a, b) => {
+            let row = if o is Bin::Lookup16 { Rep::Lanes(16, 8) } else { r };
+            let (a, b) = (e.value(w, a, r), e.value(w, b, row));
+            if is_vector(r) { binary_all(o, r, a, b) } else { word(binary(o, r, a.low(), b.low())) }
+        },
+        Inst::Un(_, o, r, a) => {
+            let a = e.value(w, a, if o is Un::Splat { one(r) } else { r });
+            if is_vector(r) { unary_all(o, r, a) } else { word(unary(o, r, a.low())) }
+        },
+        Inst::Test(_, o, r, a, b) => {
+            let (a, b) = (e.value(w, a, r), e.value(w, b, r));
+            let (n, b_) = lanes(r);
+            let v = NOTHING;
+            for k in 0..n {
+                let so = test(o, one(r), a.lane(k, b_), b.lane(k, b_));
+                v.put(k, 1, if so { 1 } else { 0 })
+            };
+            v
+        },
+        Inst::Cast(_, o, from, to, a) => {
+            let a = e.value(w, a, from);
+            if is_vector(from) || is_vector(to) {
+                cast_all(o, from, to, a)
+            } else {
+                word(cast(o, from, to, a.low()))
+            }
+        },
+        Inst::Select(_, r, c, a, b) => {
+            let c = e.value(w, c, truth(r));
+            let (a, b) = (e.value(w, a, r), e.value(w, b, r));
+            if !is_vector(r) {
+                if c.low() & 1 == 1 { a } else { b }
+            } else {
+                let (n, b_) = lanes(r);
+                let v = NOTHING;
+                for k in 0..n {
+                    v.put(k, b_, if c.lane(k, 1) == 1 { a.lane(k, b_) } else { b.lane(k, b_) })
+                };
+                v
+            }
+        },
+        Inst::MulAdd(_, r, a, b, c) => {
+            let (a, b, c) = (e.value(w, a, r), e.value(w, b, r), e.value(w, c, r));
+            let (n, b_) = lanes(r);
+            let v = NOTHING;
+            for k in 0..n {
+                v.put(k, b_, fused(one(r), a.lane(k, b_), b.lane(k, b_), c.lane(k, b_)))
+            };
+            v
+        },
+        Inst::Trap(_, _, o, r, a, b) => {
+            let (a, b) = (e.value(w, a, r), e.value(w, b, r));
+            let (n, b_) = lanes(r);
+            let (v, past) = (NOTHING, NOTHING);
+            for k in 0..n {
+                let (x, over) = trapped(o, one(r), a.lane(k, b_), b.lane(k, b_));
+                v.put(k, b_, x);
+                past.put(k, 1, if over { 1 } else { 0 })
+            };
+            return (v, past)
+        },
+        Inst::Exchange(_, how, r, p, v, _) => {
+            let (at, v) = (e.low(w, p, Rep::Ptr), e.low(w, v, r));
+            let was = loaded(w, r, at);
+            let next = exchanged(how, r, was.low(), v);
+            stored(w, r, at, word(next));
+            was
+        },
+        Inst::Trade { rep, cell, old, next, .. } => {
+            let (at, old, next) = (e.low(w, cell, Rep::Ptr), e.low(w, old, rep), e.low(
+                w,
+                next,
+                rep,
+            ));
+            let was = loaded(w, rep, at);
+            let ok = was.low() == old;
+            if ok { stored(w, rep, at, word(next)) };
+            return (was, word(if ok { 1 } else { 0 }))
+        },
+        Inst::Pair(_, p, n) => {
+            let v = word(e.low(w, p, Rep::Ptr));
+            v.0[1] = e.low(w, n, I64);
+            v
+        },
+        Inst::First(_, v) => word(e.low(w, v, View)),
+        Inst::Second(_, v) => word(e.value(w, v, View).0[1]),
+        Inst::Store(_, _, _, _)
+        | Inst::StoreAtomic(_, _, _, _)
+        | Inst::Copy(_, _, _)
+        | Inst::Move(_, _, _)
+        | Inst::Fill(_, _, _)
+        | Inst::Fence(_, _)
+        | Inst::Prefetch(_, _) => NOTHING,
+        _ => throw("a form no finished program has"),
+    };
+    (v, NOTHING)
+}

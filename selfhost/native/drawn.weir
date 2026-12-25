@@ -1,0 +1,1223 @@
+// Random programs of mid-level code for `native::model` to run and a pass or a backend to be held to
+// it: functions that call the ones before them, of branches, loops and switches, over scalars,
+// views, slots, globals and, where asked, vectors.
+//
+// A program says nothing that depends on where memory is: an address is compared with null alone
+// and is stored only where no copy takes it to a global. Nor does it say which NaN one is. A value
+// is named only where the block that writes it is on every way there; what two ways have in common
+// goes through a slot, as lowering has it.
+use std::buf::{Buf};
+use std::cmp::{min};
+use std::rand::{Random, below, chance, choose, coin, index, next_u64};
+use native::mir::{Bin, Build, Case, Cast, Code, FunId, Global, Inst, Label, Mir, Rep, Rmw, Rt};
+use native::mir::{ANSWER, ASKED, Delim, HEADER, RESUME, SHIELDED, Slot, Test, Trap, Un, Val};
+use native::mir::{ask_of, begin, bin, bytes, cast, first, lane, load, mul_add, offset, pair, past};
+use native::mir::{second, select, test, truth, un, within};
+
+// What a program does where it hands a number on and goes on with what comes back for it.
+pub enum Pauses: copy {
+    // It has no such places.
+    None,
+    // It answers itself, there and then.
+    Plain,
+    // It suspends to a `with` that answers alike, in the function around it or in one that calls it:
+    // so once `native::step` has split it, it says what the plain one does.
+    Split,
+}
+
+// What a program may have.
+pub struct Kinds: copy {
+    pub pauses: Pauses = Pauses::None,
+    // Vectors and what is of them.
+    pub lanes: Bool = false,
+    // About how many instructions a function has, before its branches multiply them.
+    pub steps: usize = 24,
+}
+
+// An address and how many bytes from there on hold scalars, all written.
+struct Spot: copy {
+    at: Val,
+    room: u64,
+    // Whether it outlives the function.
+    lasts: Bool,
+}
+
+// A slot of fields, whose padding nothing writes.
+struct Record {
+    slot: Slot,
+    layout: usize,
+}
+
+struct Known {
+    fun: FunId,
+    params: Buf<Rep>,
+    ret: Option<Rep>,
+    unwinds: Bool,
+}
+
+struct Draw {
+    kinds: Kinds,
+    funs: &[Known],
+    vals: Buf<(Val, Rep)>,
+    spots: Buf<Spot>,
+    vars: Buf<(Slot, Rep)>,
+    records: Buf<Record>,
+    // How many steps may still be drawn, and how deep the code is.
+    left: usize,
+    deep: u32,
+    ret: Option<Rep>,
+    unwinds: Bool,
+    // The `with` in this function whose body is being drawn: its number and its frame.
+    around: Option<(Delim, Slot)>,
+    withs: u32,
+}
+
+const WORDS: [Rep; 5] = [I1, I8, I16, I32, I64];
+const SCALARS: [Rep; 9] = [I1, I8, I16, I32, I64, I64, F32, F64, Rep::Ptr];
+const VECTORS: [Rep; 8] = [
+    Lanes(16, 8),
+    Lanes(8, 16),
+    Lanes(4, 32),
+    Lanes(2, 64),
+    Lanes(32, 8),
+    Lanes(8, 8),
+    Reals(4, 32),
+    Reals(2, 64),
+];
+
+// The fields of a record: how many bytes it has, and each one's place and how it is held.
+const LAYOUTS: [(u64, [(u64, Rep); 4]); 4] = [
+    (32, [(0, Rep::View), (16, Rep::I64), (24, Rep::I32), (28, Rep::I1)]),
+    (24, [(0, Rep::I8), (4, Rep::I32), (8, Rep::F64), (16, Rep::Ptr)]),
+    (16, [(0, Rep::I16), (2, Rep::I8), (4, Rep::F32), (8, Rep::I64)]),
+    (40, [(0, Rep::I64), (8, Rep::View), (24, Rep::I8), (32, Rep::Ptr)]),
+];
+
+fn of<T: copy>(all: &[T]) -> T with Random, Panic {
+    *choose(all).expect("one to choose")
+}
+
+// One of the first `n` numbers, 0 where there is none.
+fn under(n: usize) -> usize with Random {
+    index(n) ?? 0
+}
+
+fn width(r: Rep) -> u64 {
+    match r {
+        I1 => 1,
+        I8 => 8,
+        I16 => 16,
+        I32 => 32,
+        _ => 64,
+    }
+}
+
+fn ones(w: u64) -> u64 {
+    if w < 64 { (1 << w) -% 1 } else { u64::MAX }
+}
+
+// A constant's bits: often one at an end of a width.
+fn constant() -> u64 with Random, Panic {
+    match below(10) {
+        0 => 0,
+        1 => 1,
+        2 => u64::MAX,
+        3 => 1 << below(64),
+        4 => (1 << below(64)) -% 1,
+        5 => 0 -% (1 << below(64)),
+        6 | 7 => below(20),
+        8 => next_u64() >> below(64),
+        _ => next_u64(),
+    }
+}
+
+fn float() -> u64 with Random, Panic {
+    let x = of(&[0.0, -0.0, 1.0, -1.0, 0.5, 1.5, 2.5, -2.5, 255.5, -129.0, 65536.0, 2147483648.0]);
+    let y = of(&[1.0, 1.0, 1.0, 3.0, 0.1, 4294967296.0, 1e30, 1e-30, 1e300, 1.0 / 0.0]);
+    (x * y).to_bits()
+}
+
+impl Draw {
+    // ── Values ──
+
+    fn known(&self, r: Rep) -> Option<Val> with Random {
+        let (n, found) = (0u64, None);
+        for (v, s) in &self.vals {
+            if *s == r {
+                n +%= 1;
+                // The last written are the likeliest.
+                if n < 2 || chance(0.4) { found = Some(*v) }
+            }
+        }
+        found
+    }
+
+    fn value(&mut self, r: Rep) -> Val with Code, Random, Alloc, Panic {
+        if chance(0.75) { if let Some(v) = self.known(r) { return v } };
+        if chance(0.4) {
+            for (s, q) in &self.vars { if *q == r && coin() { return load(r, Val::Slot(*s), 1) } }
+        };
+        match r {
+            I1 => Val::Bits(below(2)),
+            I8 | I16 | I32 | I64 => Val::Bits(constant()),
+            F32 | F64 => Val::Real(float()),
+            Rep::Ptr => self.address(16, 1).0,
+            View => {
+                let p = self.value(Rep::Ptr);
+                let n = self.value(I64);
+                pair(p, n)
+            },
+            Truths(_, w) if w is 32 | 64 && coin() => {
+                let Truths(n, _) = r else { Panic.panic("truths") };
+                let v = Reals(n, w);
+                let (a, b) = (self.value(v), self.value(v));
+                test(of(&[Test::FEq, Test::FNe, Test::FLt, Test::FLe]), v, a, b)
+            },
+            Truths(n, w) => {
+                let v = Lanes(n, w);
+                let (a, b) = (self.value(v), self.value(v));
+                test(self.asked(), v, a, b)
+            },
+            Lanes(n, w) if coin() => {
+                let (p, _) = self.address(u64::from(n * w / 8), 1);
+                self.keep(load(r, p, 1), r)
+            },
+            Lanes(_, _) | Reals(_, _) => {
+                let x = self.value(lane(r));
+                self.keep(un(Un::Splat, r, x), r)
+            },
+            Memory => Panic.panic("no value is memory"),
+        }
+    }
+
+    fn keep(&mut self, v: Val, r: Rep) -> Val with Alloc {
+        self.vals.push((v, r));
+        v
+    }
+
+    fn asked(&self) -> Test with Random, Panic {
+        of(&[Test::Eq, Test::Ne, Test::LtS, Test::LeS, Test::LtU, Test::LeU])
+    }
+
+    // An address with `size` written bytes after it, and whether they outlive the function.
+    fn address(&mut self, size: u64, align: u64) -> (Val, Bool) with Code, Random, Alloc, Panic {
+        // A pointer in hand has 16.
+        if size <= 16 && align == 1 && chance(0.2) {
+            if let Some(p) = self.known(Rep::Ptr) { return (p, true) }
+        };
+        let from = under(self.spots.len());
+        let k = 0usize;
+        let found = self.spots[0];
+        for s in &self.spots {
+            if size <= s.room && (k <= from || found.room < size) { found = *s };
+            k += 1
+        }
+        let spare = found.room - size;
+        let way = below(4);
+        let p = if spare < align || way == 0 {
+            found.at
+        } else if way == 1 {
+            // At an index the code computes.
+            let stride = if align == 1 { of(&[1u64, 2, 3, 4, 8, 12]) } else { align };
+            let most = spare / stride;
+            let mask = if 7 <= most {
+                7u64
+            } else if 3 <= most {
+                3
+            } else if 1 <= most {
+                1
+            } else {
+                0
+            };
+            let i = self.value(I64);
+            let i = bin(Bin::And, I64, i, Val::Bits(mask));
+            if coin() { within(found.at, i, stride) } else { offset(found.at, i, stride) }
+        } else {
+            let far = u64::from(under(usize::try_from(spare / align + 1).expect("a room")));
+            past(found.at, far * align)
+        };
+        (p, found.lasts)
+    }
+
+    // The float `v` where it is a number, else 0: which NaN one is, no program says.
+    fn number(&self, v: Val, r: Rep) -> Val with Code {
+        select(r, test(Test::FEq, r, v, v), v, Val::Real(0))
+    }
+
+    // ── Instructions ──
+
+    fn int(&mut self) with Code, Random, Alloc, Panic {
+        let r = of(&WORDS);
+        let w = width(r);
+        let (a, b) = (self.value(r), self.value(r));
+        if r is I1 {
+            let v = bin(of(&[Bin::And, Bin::Or, Bin::Xor]), r, a, b);
+            self.keep(v, r);
+            return
+        };
+        let v = match below(8) {
+            0 | 1 => {
+                let o = of(&[Bin::Add, Bin::Sub, Bin::Mul, Bin::And, Bin::Or, Bin::Xor]);
+                bin(o, r, a, b)
+            },
+            2 => {
+                let o = of(
+                    &[
+                        Bin::SatAddS,
+                        Bin::SatAddU,
+                        Bin::SatSubS,
+                        Bin::SatSubU,
+                        Bin::RotateLeft,
+                        Bin::RotateRight,
+                        Bin::MulHighS,
+                        Bin::MulHighU,
+                        Bin::CarrylessMul,
+                    ],
+                );
+                bin(o, r, a, b)
+            },
+            3 => {
+                let k = bin(Bin::And, r, b, Val::Bits(w - 1));
+                bin(of(&[Bin::Shl, Bin::ShrS, Bin::ShrU]), r, a, k)
+            },
+            4 => {
+                let o = of(&[Bin::DivS, Bin::RemS, Bin::DivU, Bin::RemU]);
+                let b = bin(Bin::And, r, b, Val::Bits(ones(w) >> 1));
+                bin(o, r, a, bin(Bin::Or, r, b, Val::Bits(1)))
+            },
+            5 => {
+                // Of numbers small enough, or one below the middle from one above it.
+                let few = |k: u64, v: Val| bin(Bin::And, r, v, Val::Bits(ones(k)));
+                match below(6) {
+                    0 => bin(Bin::FitAddS, r, few(w - 2, a), few(w - 2, b)),
+                    1 => bin(Bin::FitAddU, r, few(w - 1, a), few(w - 1, b)),
+                    2 => bin(Bin::FitSubS, r, few(w - 1, a), few(w - 1, b)),
+                    3 => bin(
+                        Bin::FitSubU,
+                        r,
+                        bin(Bin::Or, r, a, Val::Bits(1 << (w - 1))),
+                        few(w - 1, b),
+                    ),
+                    4 => bin(Bin::FitMulS, r, few(w / 2 - 1, a), few(w / 2 - 1, b)),
+                    _ => bin(Bin::FitMulU, r, few(w / 2, a), few(w / 2, b)),
+                }
+            },
+            6 => un(of(&[Un::Not, Un::CountOnes, Un::LeadingZeros, Un::TrailingZeros]), r, a),
+            _ if w == 8 => un(Un::Not, r, a),
+            _ => un(Un::SwapBytes, r, a),
+        };
+        self.keep(v, r);
+    }
+
+    fn float(&mut self) with Code, Random, Alloc, Panic {
+        let r = of(&[F32, F64]);
+        let (a, b) = (self.value(r), self.value(r));
+        let v = match below(8) {
+            0..=3 => {
+                let o = of(
+                    &[Bin::FAdd, Bin::FSub, Bin::FMul, Bin::FDiv, Bin::FRem, Bin::FMin, Bin::FMax],
+                );
+                bin(o, r, a, b)
+            },
+            4 => {
+                let c = self.value(r);
+                mul_add(r, a, b, c)
+            },
+            _ => un(
+                of(&[Un::FNeg, Un::FAbs, Un::FSqrt, Un::FFloor, Un::FCeil, Un::FTrunc, Un::FRound]),
+                r,
+                a,
+            ),
+        };
+        self.keep(v, r);
+    }
+
+    fn compare(&mut self) with Code, Random, Alloc, Panic {
+        let r = of(&[I8, I16, I32, I64, I1, F32, F64, Rep::Ptr]);
+        let a = self.value(r);
+        let v = match r {
+            Rep::Ptr => test(of(&[Test::Eq, Test::Ne]), r, a, Val::Null),
+            F32 | F64 => {
+                let b = self.value(r);
+                test(of(&[Test::FEq, Test::FNe, Test::FLt, Test::FLe]), r, a, b)
+            },
+            _ => {
+                let b = self.value(r);
+                // A truth has no sign, and lowering asks for none.
+                let o = if r is I1 {
+                    of(&[Test::Eq, Test::Ne, Test::LtU, Test::LeU])
+                } else {
+                    self.asked()
+                };
+                test(o, r, a, b)
+            },
+        };
+        self.keep(v, I1);
+    }
+
+    fn convert(&mut self) with Code, Random, Alloc, Panic {
+        let (from, to) = (of(&WORDS), of(&WORDS));
+        match below(6) {
+            0 => {
+                let r = of(&[F32, F64]);
+                if to is I1 { return };
+                let a = self.value(r);
+                let v = cast(of(&[Cast::FToS, Cast::FToU]), r, to, a);
+                self.keep(v, to);
+            },
+            1 => {
+                let r = of(&[F32, F64]);
+                if from is I1 { return };
+                let a = self.value(from);
+                let v = cast(of(&[Cast::SToF, Cast::UToF]), from, r, a);
+                self.keep(v, r);
+            },
+            2 => {
+                let (r, s, o) = of(&[(F32, F64, Cast::FExt), (F64, F32, Cast::FTrunc)]);
+                let a = self.value(r);
+                self.keep(cast(o, r, s, a), s);
+            },
+            3 => {
+                let (r, s) = of(&[(F32, I32), (F64, I64)]);
+                let a = self.value(r);
+                self.keep(cast(Cast::Same, r, s, self.number(a, r)), s);
+            },
+            _ => {
+                if width(from) == width(to) { return };
+                let o = if width(to) < width(from) {
+                    Cast::Trunc
+                } else {
+                    of(&[Cast::ExtS, Cast::ExtU])
+                };
+                let a = self.value(from);
+                self.keep(cast(o, from, to, a), to);
+            },
+        }
+    }
+
+    fn choice(&mut self) with Code, Random, Alloc, Panic {
+        let r = if self.kinds.lanes && coin() {
+            of(&VECTORS)
+        } else if chance(0.2) {
+            View
+        } else {
+            of(&SCALARS)
+        };
+        let (c, a, b) = (self.value(truth(r)), self.value(r), self.value(r));
+        self.keep(select(r, c, a, b), r);
+    }
+
+    fn checked(&mut self) with Code, Random, Alloc, Panic {
+        let r = of(&[I8, I16, I32, I64]);
+        let (a, b) = (self.value(r), self.value(r));
+        let o = of(&[Trap::AddS, Trap::AddU, Trap::SubS, Trap::SubU, Trap::MulS, Trap::MulU]);
+        let (d, past) = (reg(), reg());
+        put(Inst::Trap(d, past, o, r, a, b));
+        if coin() {
+            self.keep(Val::Reg(d), r);
+        };
+        if coin() {
+            // Asked at once, as lowering has it.
+            let (bad, ok) = (label(), label());
+            put(Inst::Branch(Val::Reg(past), bad, ok));
+            put(Inst::Label(bad));
+            self.nested(1);
+            if live() && coin() { self.leave() };
+            begin(ok)
+        } else {
+            self.keep(Val::Reg(past), I1);
+        }
+    }
+
+    // A read or a write of a scalar in memory that is not a variable's.
+    fn access(&mut self) with Code, Random, Alloc, Panic {
+        let r = of(&[I8, I16, I32, I64, I64]);
+        let (p, _) = self.address(bytes(r), 1);
+        if coin() {
+            let v = load(r, p, 1);
+            self.keep(v, r);
+            return
+        };
+        if chance(0.2) {
+            let s = of(&[F32, F64]);
+            let (p, _) = self.address(bytes(s), 1);
+            let v = self.value(s);
+            return put(Inst::Store(s, self.number(v, s), p, 1))
+        };
+        let v = self.value(r);
+        put(Inst::Store(r, v, p, 1))
+    }
+
+    fn variable(&mut self) with Code, Random, Alloc, Panic {
+        if self.vars.is_empty() || chance(0.15) {
+            let r = if chance(0.15) { View } else { of(&SCALARS) };
+            let v = self.value(r);
+            let s = slot(bytes(r), if r is View { 8 } else { bytes(r) });
+            put(Inst::Store(r, v, Val::Slot(s), 1));
+            return self.vars.push((s, r))
+        };
+        let (s, r) = of(&self.vars);
+        if coin() {
+            let v = load(r, Val::Slot(s), 1);
+            self.keep(v, r);
+            return
+        };
+        let v = self.value(r);
+        put(Inst::Store(r, v, Val::Slot(s), 1))
+    }
+
+    fn record(&mut self) with Code, Random, Alloc, Panic {
+        if self.records.len() < 2 || chance(0.1) {
+            let n = under(LAYOUTS.len());
+            let (size, fields) = LAYOUTS[n];
+            let s = slot(size, 8);
+            for (at, r) in fields {
+                let v = self.value(r);
+                put(Inst::Store(r, v, past(Val::Slot(s), at), 1))
+            }
+            return self.records.push(Record { slot: s, layout: n })
+        };
+        let k = under(self.records.len());
+        let (s, n) = (self.records[k].slot, self.records[k].layout);
+        let (size, fields) = LAYOUTS[n];
+        let (at, r) = of(&fields);
+        match below(3) {
+            0 => {
+                let v = load(r, past(Val::Slot(s), at), 1);
+                self.keep(v, r);
+            },
+            1 => {
+                let v = self.value(r);
+                put(Inst::Store(r, v, past(Val::Slot(s), at), 1))
+            },
+            _ => {
+                for o in &self.records {
+                    if o.layout == n && o.slot != s {
+                        put(Inst::Copy(Val::Slot(s), Val::Slot(o.slot), Val::Bits(size)));
+                        return
+                    }
+                };
+                // One made whole of another.
+                let t = slot(size, 8);
+                put(Inst::Copy(Val::Slot(t), Val::Slot(s), Val::Bits(size)));
+                self.records.push(Record { slot: t, layout: n })
+            },
+        }
+    }
+
+    // Moves bytes from one place to another.
+    fn bulk(&mut self) with Code, Random, Alloc, Panic {
+        let n = of(&[0u64, 1, 2, 3, 4, 7, 8, 12, 15, 16, 16, 24, 31, 32, 40, 144]);
+        let n = if chance(0.2) { 144 } else { n };
+        // As many as there are at both ends.
+        let most = self.spots[0].room;
+        for s in &self.spots { if most < s.room { most = s.room } };
+        let n = if most < n { 16 } else { n };
+        let (p, _) = self.address(n, 1);
+        let len = if n is 16 | 32 && coin() {
+            let k = self.value(I64);
+            bin(Bin::And, I64, k, Val::Bits(15))
+        } else {
+            Val::Bits(n)
+        };
+        match below(3) {
+            0 => {
+                let b = self.value(I8);
+                put(Inst::Fill(p, b, len))
+            },
+            1 => {
+                let (q, _) = self.address(n, 1);
+                put(Inst::Move(p, q, len))
+            },
+            // Of two that do not overlap: from one that nothing else reaches.
+            _ => {
+                let s = slot(n + 8, 8);
+                put(Inst::Fill(Val::Slot(s), Val::Bits(below(256)), Val::Bits(n + 8)));
+                if coin() {
+                    let v = self.value(I32);
+                    put(Inst::Store(I32, v, past(Val::Slot(s), below(n + 5)), 1))
+                };
+                put(Inst::Copy(p, Val::Slot(s), len))
+            },
+        }
+    }
+
+    fn atomic(&mut self) with Code, Random, Alloc, Panic {
+        let r = of(&[I8, I16, I32, I64]);
+        let (p, _) = self.address(bytes(r), bytes(r));
+        match below(4) {
+            0 => {
+                let d = reg();
+                put(Inst::LoadAtomic(d, r, p, SeqCst));
+                self.keep(Val::Reg(d), r);
+            },
+            1 => {
+                let v = self.value(r);
+                put(Inst::StoreAtomic(r, v, p, if coin() { SeqCst } else { Release }))
+            },
+            2 => {
+                let v = self.value(r);
+                let how = of(
+                    &[
+                        Rmw::Swap,
+                        Rmw::Add,
+                        Rmw::Sub,
+                        Rmw::And,
+                        Rmw::Or,
+                        Rmw::Xor,
+                        Rmw::MaxS,
+                        Rmw::MaxU,
+                        Rmw::MinS,
+                        Rmw::MinU,
+                    ],
+                );
+                let d = reg();
+                put(Inst::Exchange(d, how, r, p, v, SeqCst));
+                self.keep(Val::Reg(d), r);
+            },
+            _ => {
+                let old = if coin() { load(r, p, 1) } else { self.value(r) };
+                let next = self.value(r);
+                let (was, ok) = (reg(), reg());
+                put(Inst::Trade {
+                    was,
+                    ok,
+                    rep: r,
+                    cell: p,
+                    old,
+                    next,
+                    order: SeqCst,
+                    failed: SeqCst,
+                    weak: false,
+                });
+                self.keep(Val::Reg(was), r);
+                self.keep(Val::Reg(ok), I1);
+            },
+        }
+    }
+
+    fn view(&mut self) with Code, Random, Alloc, Panic {
+        let v = self.value(View);
+        match below(3) {
+            0 => self.keep(v, View),
+            1 => {
+                let p = first(v);
+                self.keep(p, Rep::Ptr)
+            },
+            _ => {
+                let n = second(v);
+                self.keep(n, I64)
+            },
+        };
+    }
+
+    fn vector(&mut self) with Code, Random, Alloc, Panic {
+        let r = of(&VECTORS);
+        match r {
+            Reals(_, _) => {
+                let (a, b) = (self.value(r), self.value(r));
+                let v = match below(4) {
+                    0 | 1 => {
+                        let o = of(
+                            &[Bin::FAdd, Bin::FSub, Bin::FMul, Bin::FDiv, Bin::FMin, Bin::FMax],
+                        );
+                        bin(o, r, a, b)
+                    },
+                    2 => un(of(&[Un::FNeg, Un::FAbs, Un::FSqrt, Un::FFloor, Un::Reverse]), r, a),
+                    _ => {
+                        let v = un(of(&[Un::ReduceFAdd, Un::ReduceFMin, Un::ReduceFMax]), r, a);
+                        self.keep(v, lane(r));
+                        return
+                    },
+                };
+                self.keep(v, r);
+            },
+            Lanes(n, w) => {
+                let a = self.value(r);
+                match below(9) {
+                    0..=2 => {
+                        let b = self.value(r);
+                        let o = of(
+                            &[
+                                Bin::Add,
+                                Bin::Sub,
+                                Bin::Mul,
+                                Bin::And,
+                                Bin::Or,
+                                Bin::Xor,
+                                Bin::SatAddS,
+                                Bin::SatAddU,
+                                Bin::SatSubS,
+                                Bin::SatSubU,
+                            ],
+                        );
+                        self.keep(bin(o, r, a, b), r);
+                    },
+                    3 => {
+                        let k = self.value(lane(r));
+                        let k = bin(Bin::And, lane(r), k, Val::Bits(u64::from(w) - 1));
+                        let k = un(Un::Splat, r, k);
+                        self.keep(bin(of(&[Bin::Shl, Bin::ShrS, Bin::ShrU]), r, a, k), r);
+                    },
+                    4 => {
+                        self.keep(
+                            un(of(&[Un::Not, Un::Reverse, Un::CountOnes, Un::TrailingZeros]), r, a),
+                            r,
+                        );
+                    },
+                    5 => {
+                        let o = of(
+                            &[
+                                Un::ReduceAdd,
+                                Un::ReduceAnd,
+                                Un::ReduceOr,
+                                Un::ReduceXor,
+                                Un::ReduceMinS,
+                                Un::ReduceMinU,
+                                Un::ReduceMaxS,
+                                Un::ReduceMaxU,
+                            ],
+                        );
+                        self.keep(un(o, r, a), lane(r));
+                    },
+                    6 => {
+                        let t = self.value(truth(r));
+                        self.keep(t, truth(r));
+                        match below(3) {
+                            0 => self.keep(un(Un::AnyLane, truth(r), t), I1),
+                            1 => self.keep(un(Un::AllLanes, truth(r), t), I1),
+                            _ => self.keep(un(Un::LaneBits, truth(r), t), I64),
+                        };
+                    },
+                    7 => match w {
+                        8 if coin() => {
+                            let row = self.value(Lanes(16, 8));
+                            self.keep(bin(Bin::Lookup16, r, a, row), r);
+                        },
+                        8 | 16 => {
+                            let b = self.value(r);
+                            let o = if w == 8 { Bin::MaddSat } else { Bin::Madd };
+                            self.keep(bin(o, r, a, b), Lanes(n / 2, w * 2));
+                        },
+                        _ => (),
+                    },
+                    _ => {
+                        let (p, _) = self.address(bytes(r), 1);
+                        put(Inst::Store(r, a, p, 1))
+                    },
+                }
+            },
+            _ => (),
+        }
+    }
+
+    // ── Control ──
+
+    // A few steps whose values nothing after them names.
+    fn nested(&mut self, most: usize) with Code, Random, Alloc, Panic {
+        let (a, b, c, d) = (self.vals.len(), self.spots.len(), self.vars.len(), self.records.len());
+        self.deep += 1;
+        for _ in 0..under(most) + 1 { if live() { self.step() } };
+        self.deep -= 1;
+        self.vals.truncate(a);
+        self.spots.truncate(b);
+        self.vars.truncate(c);
+        self.records.truncate(d)
+    }
+
+    // Hands a number on, to be answered by the nearest `with` or by the whole program's.
+    fn pause(&mut self) with Code, Random, Alloc, Panic {
+        let v = self.value(I64);
+        let far = coin();
+        if self.kinds.pauses is Pauses::Plain {
+            self.keep(answered(v), I64);
+            return
+        };
+        let (to, frame) = match self.around {
+            Some((d, s)) if !far => (d, Val::Slot(s)),
+            _ => (OUTER, Val::Global(Global(0))),
+        };
+        let a = Val::Slot(slot(ANSWER + 8, 8));
+        put(Inst::Store(Rep::Ptr, frame, a, 8));
+        put(Inst::Store(I64, Val::Bits(0), past(a, ASKED), 8));
+        put(Inst::Store(I8, Val::Bits(0), past(a, SHIELDED), 1));
+        put(Inst::Store(I64, v, past(a, ANSWER), 8));
+        let on = label();
+        put(Inst::Suspend(a, to, on));
+        put(Inst::Label(on));
+        self.keep(load(I64, past(a, ANSWER), 8), I64);
+    }
+
+    // Some steps that are the body of a `with` where the program is one to split. They name what is
+    // in memory alone: a register is no more another's than the body is its function's.
+    fn with_body(&mut self) with Code, Random, Alloc, Panic {
+        let was = self.around;
+        self.withs += 1;
+        let d = Delim(self.withs * 1000 + self.funs.len().wrap::<u32>());
+        let vals = replace(&mut self.vals, Buf::new());
+        let spots = self.spots.clone();
+        self.spots.retain(|s| s.at is Val::Slot(_) | Val::Global(_));
+        let split = self.kinds.pauses is Pauses::Split;
+        // The plain one has them too, for the slots of both to be the same.
+        let (k, frame) = (slot(HEADER, 8), slot(8, 8));
+        put(Inst::Store(Rep::Ptr, Val::Null, Val::Slot(frame), 8));
+        self.around = Some((d, frame));
+        if split { open(k, d) };
+        self.nested(6);
+        self.around = was;
+        self.vals = vals;
+        self.spots = spots;
+        if !split { return };
+        put(Inst::Return(Val::Null, None));
+        close();
+        driven(k, d, Val::Slot(frame))
+    }
+
+    // Ends the function here.
+    fn leave(&mut self) with Code, Random, Alloc, Panic {
+        // The body of a `with` ends at its end alone.
+        if self.around.is_some() { return };
+        if self.unwinds && chance(0.4) {
+            return put(Inst::Return(Val::Global(Global(0)), self.ret.map(|_| Val::Undef)))
+        };
+        let known = self.vals.len();
+        let v = match self.ret {
+            // Of what outlives it.
+            Some(Rep::Ptr) => {
+                let at = self.spots.iter().find(|s| s.lasts && 16 <= s.room).expect("a global").at;
+                Some(at)
+            },
+            Some(r) => Some(self.value(r)),
+            None => None,
+        };
+        self.vals.truncate(known);
+        put(Inst::Return(Val::Null, v))
+    }
+
+    fn fork(&mut self) with Code, Random, Alloc, Panic {
+        let c = self.value(I1);
+        let (yes, no, end) = (label(), label(), label());
+        let both = coin();
+        put(Inst::Branch(c, yes, if both { no } else { end }));
+        put(Inst::Label(yes));
+        self.nested(4);
+        if live() && chance(0.15) { self.leave() };
+        if both {
+            if live() { put(Inst::Jump(end)) };
+            put(Inst::Label(no));
+            self.nested(4)
+        };
+        begin(end)
+    }
+
+    fn turns(&mut self) with Code, Random, Alloc, Panic {
+        let r = of(&[I8, I32, I64, I64]);
+        let n = slot(bytes(r), bytes(r));
+        put(Inst::Store(r, Val::Bits(0), Val::Slot(n), bytes(r)));
+        let (head, body, out) = (label(), label(), label());
+        let most = Val::Bits(below(4));
+        if coin() {
+            // Asked at the top.
+            begin(head);
+            let k = load(r, Val::Slot(n), bytes(r));
+            let c = test(of(&[Test::LtU, Test::LtS, Test::Ne]), r, k, most);
+            put(Inst::Branch(c, body, out));
+            put(Inst::Label(body));
+            if chance(0.85) {
+                self.vals.push((k, r));
+                self.nested(4);
+                self.vals.pop();
+            };
+            if live() {
+                let k = load(r, Val::Slot(n), bytes(r));
+                put(Inst::Store(r, bin(Bin::Add, r, k, Val::Bits(1)), Val::Slot(n), bytes(r)));
+                put(Inst::Jump(head))
+            }
+        } else {
+            // And at the bottom.
+            begin(body);
+            self.nested(4);
+            if live() {
+                if chance(0.3) {
+                    let c = self.value(I1);
+                    put(Inst::Branch(c, out, head));
+                    put(Inst::Label(head))
+                };
+                let k = load(r, Val::Slot(n), bytes(r));
+                let k = bin(Bin::Add, r, k, Val::Bits(1));
+                put(Inst::Store(r, k, Val::Slot(n), bytes(r)));
+                put(Inst::Branch(test(Test::LtU, r, k, most), body, out))
+            }
+        };
+        put(Inst::Label(out))
+    }
+
+    fn ways(&mut self) with Code, Random, Alloc, Panic {
+        let r = of(&[I8, I16, I32, I64]);
+        let n = below(7) + 1;
+        let v = self.value(r);
+        // Few enough that a way is often taken.
+        let v = if chance(0.7) { bin(Bin::And, r, v, Val::Bits(7)) } else { v };
+        let from = if chance(0.7) { 0u64 } else { constant() };
+        let step = of(&[1u64, 1, 2, 9]);
+        let (cases, to): (Buf<Case>, Buf<Label>) = (Buf::new(), Buf::new());
+        let (other, end) = (label(), label());
+        for k in 0..n {
+            let l = if 0 < k && chance(0.2) { of(&to) } else { label() };
+            if !to.contains(&l) { to.push(l) };
+            cases.push(Case { value: (from +% k *% step) & ones(width(r)), to: l })
+        }
+        switch(r, v, &cases, other);
+        for &l in &to {
+            put(Inst::Label(l));
+            self.nested(2);
+            if live() { put(Inst::Jump(if chance(0.2) { other } else { end })) }
+        }
+        put(Inst::Label(other));
+        self.nested(2);
+        begin(end)
+    }
+
+    fn call_one(&mut self) with Code, Random, Alloc, Panic {
+        let funs = self.funs;
+        if funs.is_empty() { return };
+        let g = &funs[under(funs.len())];
+        if g.unwinds && self.around.is_some() { return };
+        let args: Buf<Val> = Buf::new();
+        for &r in &g.params { args.push(self.value(r)) };
+        let u = reg();
+        // Lowering names each result; `opt` may drop it.
+        let v = if g.ret.is_some() { Some(reg()) } else { None };
+        call(g.fun, &args, u, v);
+        if self.around.is_none() && (g.unwinds || coin()) {
+            let (bad, ok) = (label(), label());
+            put(Inst::Unwinds(Val::Reg(u), bad, ok));
+            put(Inst::Label(bad));
+            if self.unwinds && coin() {
+                put(Inst::Return(Val::Reg(u), self.ret.map(|_| Val::Undef)))
+            } else {
+                self.nested(2);
+                // The value is of no use here, so the two ways do not meet.
+                if live() { self.leave() }
+            };
+            put(Inst::Label(ok))
+        };
+        if let (Some(v), Some(r)) = (v, g.ret) {
+            self.keep(Val::Reg(v), r);
+        }
+    }
+
+    fn tell(&mut self) with Code, Random, Alloc, Panic {
+        let r = of(&WORDS);
+        let v = self.value(r);
+        let v = if r is I64 { v } else { cast(of(&[Cast::ExtS, Cast::ExtU]), r, I64, v) };
+        runtime(Rt::OutInt, &[v], None)
+    }
+
+    fn step(&mut self) with Code, Random, Alloc, Panic {
+        if self.left == 0 { return };
+        self.left -= 1;
+        let flat = 3 <= self.deep;
+        if !(self.kinds.pauses is Pauses::None) && live() {
+            if chance(0.2) { self.pause() };
+            if !flat && chance(0.05) { self.with_body() };
+            if !live() { return }
+        };
+        match below(100) {
+            0..=19 => self.int(),
+            20..=26 => self.float(),
+            27..=33 => self.compare(),
+            34..=41 => self.convert(),
+            42..=46 => self.choice(),
+            47..=51 => self.checked(),
+            52..=60 => self.access(),
+            61..=68 => self.variable(),
+            69..=74 => self.record(),
+            75..=78 => self.bulk(),
+            79..=81 => self.atomic(),
+            82..=83 => self.view(),
+            84..=86 => self.tell(),
+            87..=90 => self.call_one(),
+            91..=94 if !flat => self.fork(),
+            95..=97 if !flat => self.turns(),
+            98..=99 if !flat => self.ways(),
+            _ => self.int(),
+        };
+        if self.kinds.lanes && live() && chance(0.4) { self.vector() }
+    }
+
+    // The code of a function of `params`.
+    fn function(&mut self, params: &[Rep]) with Code, Random, Alloc, Panic {
+        for &r in params, k in 0u32.. {
+            self.vals.push((Val::Param(k), r));
+            if r is Rep::Ptr { self.spots.push(Spot { at: Val::Param(k), room: 16, lasts: false }) }
+        }
+        // A slot whose address goes about, written by one of several ways.
+        for _ in 0..below(3) {
+            let size = of(&[8u64, 16, 24, 32, 64, 160]);
+            let s = Val::Slot(slot(size, of(&[8u64, 16, 32])));
+            if coin() {
+                put(Inst::Fill(s, Val::Bits(below(256)), Val::Bits(size)))
+            } else {
+                for at in 0..size / 8 {
+                    let v = self.value(I64);
+                    put(Inst::Store(I64, v, past(s, at * 8), 8))
+                }
+            };
+            self.spots.push(Spot { at: s, room: size, lasts: false })
+        };
+        // Known by an address above it, as a frame is by what is in its middle.
+        if chance(0.3) {
+            let c = self.value(I1);
+            let above = select(
+                Rep::Ptr,
+                c,
+                past(Val::Global(Global(0)), 48),
+                past(Val::Global(Global(1)), 96),
+            );
+            self.spots.push(Spot {
+                at: offset(above, Val::Bits(0 -% 48), 1),
+                room: 64,
+                lasts: true,
+            })
+        };
+        while 0 < self.left && live() { self.step() };
+        if !live() { return };
+        for r in [I8, I16, I32, I64] {
+            let v = self.value(r);
+            let v = if r is I64 { v } else { cast(Cast::ExtU, r, I64, v) };
+            runtime(Rt::OutUint, &[v], None)
+        }
+        self.leave()
+    }
+}
+
+// The `with` around the whole of a program.
+const OUTER: Delim = Delim(0);
+
+// What is handed on is told, and something made of it comes back.
+fn answered(v: Val) -> Val with Code {
+    runtime(Rt::OutInt, &[v], None);
+    bin(Bin::Add, I64, bin(Bin::Mul, I64, v, Val::Bits(3)), Val::Bits(1))
+}
+
+// Runs the continuation headed at `k` to its end, answering what it hands on to this `with`.
+fn driven(k: Slot, d: Delim, frame: Val) with Code {
+    let (again, asks, done) = (label(), label(), label());
+    begin(again);
+    let r = reg();
+    put(Inst::Step(r, Val::Slot(k), Val::Bits(RESUME), d, frame));
+    put(Inst::Unwinds(Val::Reg(r), asks, done));
+    put(Inst::Label(asks));
+    let a = past(ask_of(Val::Reg(r)), ANSWER);
+    put(Inst::Store(I64, answered(load(I64, a, 8)), a, 8));
+    put(Inst::Jump(again));
+    put(Inst::Label(done))
+}
+
+// Ends the program `m` with a function that runs `f` as the body of the `with` around it all.
+fn outermost(m: &mut Mir, f: FunId, split: Bool) with Alloc, Panic {
+    m.start(b"main", &[], None);
+    {
+        with Build(m);
+        let k = slot(HEADER, 8);
+        if split { open(k, OUTER) };
+        call(f, &[], reg(), None);
+        put(Inst::Return(Val::Null, None));
+        if split {
+            close();
+            driven(k, OUTER, Val::Global(Global(0)));
+            put(Inst::Return(Val::Null, None))
+        }
+    };
+    m.finish()
+}
+
+// A program of one function whose `count` blocks go to each other as chance has it, into the middle
+// of a loop too, as code that `native::step` split does. Each says that it ran and goes on by what
+// a variable holds, for a few hundred turns. Where `crowd` is not 0 few say so, so few call, and
+// they read that many values, half of them alive to the end, the others only to the first block.
+pub fn knot(count: usize, crowd: u64) -> (Mir, FunId) with Random, Alloc {alloc: tail}, Panic {
+    let m = Mir::new();
+    m.start(b"f", &[], None);
+    {
+        with Build(&mut m);
+        let word = slot(8, 8);
+        let left = slot(4, 4);
+        put(Inst::Store(I64, Val::Bits(next_u64()), Val::Slot(word), 8));
+        put(Inst::Store(I32, Val::Bits(below(300) + 1), Val::Slot(left), 4));
+        let all: Buf<Val> = Buf::new();
+        for k in 0..crowd {
+            let v = load(I64, Val::Slot(word), 8);
+            all.push(bin(Bin::Mul, I64, v, Val::Bits(2 * k + 3)))
+        };
+        // These took registers that the blocks may have.
+        for &v in &all.split_off(all.len() / 2) {
+            let sum = bin(Bin::Xor, I64, load(I64, Val::Slot(word), 8), v);
+            put(Inst::Store(I64, sum, Val::Slot(word), 8))
+        };
+        let blocks: Buf<Label> = Buf::new();
+        for _ in 0..count { blocks.push(label()) };
+        let out = label();
+        let go = |c: Val| match below(4) {
+            0 => put(Inst::Jump(of(&blocks))),
+            1 | 2 => put(Inst::Branch(c, of(&blocks), of(&blocks))),
+            _ => {
+                let cases: Buf<Case> = Buf::new();
+                let v = load(I64, Val::Slot(word), 8);
+                for k in 0..below(6) + 1 { cases.push(Case { value: k, to: of(&blocks) }) };
+                switch(I64, bin(Bin::And, I64, v, Val::Bits(7)), &cases, of(&blocks))
+            },
+        };
+        go(Val::Bits(1));
+        for &l in &blocks, k in 0u64.. {
+            put(Inst::Label(l));
+            if crowd == 0 || chance(0.2) { runtime(Rt::OutUint, &[Val::Bits(k)], None) };
+            let v = load(I64, Val::Slot(word), 8);
+            for _ in 0..min(crowd, 3) {
+                v = bin(Bin::Xor, I64, v, *choose(&all).expect("a value"))
+            };
+            let v = bin(
+                Bin::Add,
+                I64,
+                bin(Bin::Mul, I64, v, Val::Bits(0x5851_F42D_4C95_7F2D)),
+                Val::Bits(k | 1),
+            );
+            put(Inst::Store(I64, bin(Bin::RotateLeft, I64, v, Val::Bits(23)), Val::Slot(word), 8));
+            let n = bin(Bin::Sub, I32, load(I32, Val::Slot(left), 4), Val::Bits(1));
+            put(Inst::Store(I32, n, Val::Slot(left), 4));
+            let on = label();
+            put(Inst::Branch(test(Test::Eq, I32, n, Val::Bits(0)), out, on));
+            put(Inst::Label(on));
+            go(test(Test::LtS, I64, v, Val::Bits(0)))
+        }
+        put(Inst::Label(out));
+        runtime(Rt::OutUint, &[load(I64, Val::Slot(word), 8)], None);
+        for &v in &all { runtime(Rt::OutUint, &[v], None) };
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    (m, FunId(0))
+}
+
+// A program that says of numbers at the ends of what they can be, and beside what each of some
+// constants divides, whether it divides them, or, where `whole`, how often and what is left.
+pub fn divided(whole: Bool) -> (Mir, FunId) with Alloc {alloc: tail}, Panic {
+    let by = [3u64, 6, 7, 10, 100, 641, 0x7FFF_FFFF];
+    let m = Mir::new();
+    m.start(b"asked", &[I64], None);
+    {
+        with Build(&mut m);
+        let x = Val::Param(0);
+        for (r, x) in [(I64, x), (I32, cast(Cast::Trunc, I64, I32, x))] {
+            for &n in &by {
+                if whole {
+                    for o in [Bin::RemS, Bin::DivS, Bin::DivU, Bin::RemU] {
+                        let v = bin(o, r, x, Val::Bits(n));
+                        runtime(
+                            Rt::OutUint,
+                            &[if r is I32 { cast(Cast::ExtU, I32, I64, v) } else { v }],
+                            None,
+                        )
+                    };
+                    continue
+                };
+                for (o, t) in [(Bin::RemS, Test::Eq), (Bin::RemU, Test::Ne)] {
+                    let says = test(t, r, bin(o, r, x, Val::Bits(n)), Val::Bits(0));
+                    let says = select(I64, says, Val::Bits(1), Val::Bits(0));
+                    runtime(Rt::OutUint, &[says], None)
+                }
+            }
+        };
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    m.start(b"f", &[], None);
+    {
+        with Build(&mut m);
+        for top in [0u64, 1 << 63, 1 << 31, 1 << 32] {
+            for near in 0u64..2 {
+                call(FunId(0), &[Val::Bits(top +% near)], reg(), None);
+                call(FunId(0), &[Val::Bits(top -% near)], reg(), None)
+            };
+            for &n in &by {
+                // The multiple below it, and as far below 0.
+                let whole = top / n * n;
+                for x in [whole, 0 -% whole] { call(FunId(0), &[Val::Bits(x)], reg(), None) }
+            }
+        };
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    (m, FunId(1))
+}
+
+// A program and the function it starts at, which takes and answers nothing and never unwinds.
+pub fn program(kinds: Kinds) -> (Mir, FunId) with Random, Alloc {alloc: tail}, Panic {
+    let m = Mir::new();
+    let funs: Buf<Known> = Buf::new();
+    let count = below(4) + 1;
+    for n in 0..count {
+        let last = n + 1 == count;
+        let params: Buf<Rep> = Buf::new();
+        if !last {
+            for _ in 0..below(9) {
+                params.push(
+                    if kinds.lanes && chance(0.15) {
+                        of(&VECTORS)
+                    } else if chance(0.15) {
+                        View
+                    } else {
+                        of(&SCALARS)
+                    },
+                )
+            }
+        };
+        let ret = if last || chance(0.15) {
+            None
+        } else if chance(0.1) {
+            Some(View)
+        } else if kinds.lanes && chance(0.2) {
+            Some(of(&VECTORS))
+        } else {
+            Some(of(&SCALARS))
+        };
+        // A view it answers may hold an address of its own.
+        let ret = if ret is Some(View) { Some(I32) } else { ret };
+        let unwinds = !last && chance(0.4);
+        m.start(b"f", &params, ret);
+        {
+            with Build(&mut m);
+            let spots: Buf<Spot> = Buf::new();
+            if n == 0 {
+                // Global 0 is an unwind word too, and never null.
+                global(64, 16);
+                global(200, 8);
+            };
+            for (k, room) in [(0u32, 64u64), (1, 200)] {
+                spots.push(Spot { at: Val::Global(Global(k)), room, lasts: true })
+            };
+            let d = Draw {
+                kinds,
+                funs: &funs,
+                vals: Buf::new(),
+                spots,
+                vars: Buf::new(),
+                records: Buf::new(),
+                left: under(kinds.steps) + 1,
+                deep: 0,
+                ret,
+                unwinds,
+                around: None,
+                withs: 0,
+            };
+            d.function(&params)
+        };
+        m.finish();
+        funs.push(Known { fun: FunId(n.wrap::<u32>()), params, ret, unwinds })
+    }
+    let last = FunId((count - 1).wrap::<u32>());
+    if kinds.pauses is Pauses::None { return (m, last) };
+    outermost(&mut m, last, kinds.pauses is Pauses::Split);
+    (m, FunId(last.0 + 1))
+}

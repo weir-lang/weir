@@ -1,0 +1,480 @@
+// A program's machine code before a file holds it: four sections, the symbols in them or missing
+// from them, and where in them an address is still to be written. `machine::elf` writes it for a
+// linker to read, `machine::link` as a program.
+//
+// A call of a function of the program is resolved here: only what crosses sections or leaves the
+// program is a `Reloc`.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq, max};
+use std::id::{DeriveId, Id, IdMap, Table};
+use std::map::{HashMap};
+use std::string::{Display, Fmt, append_fmt};
+
+// What the linker gives an address: a row of `Object::syms`.
+pub struct Sym(pub u32): forget copy;
+
+impl Id for Sym = DeriveId;
+impl Eq for Sym = DeriveEq;
+
+// A place in the function being written.
+pub struct Mark(pub u32): forget copy;
+
+impl Id for Mark = DeriveId;
+impl Eq for Mark = DeriveEq;
+
+// As the assembler's text for a backend's table of encodings has them.
+impl Display for Sym {
+    fn fmt(&self) with Fmt {
+        f"s{self.0}".fmt()
+    }
+}
+
+impl Display for Mark {
+    fn fmt(&self) with Fmt {
+        f"m{self.0}".fmt()
+    }
+}
+
+pub enum Section: forget copy {
+    Text,
+    // What is never written: texts, and constants without an address in them.
+    Constant,
+    // Constants the loader puts addresses in before the program starts.
+    Relocated,
+    // Zero at first; no byte of it is in the file.
+    Zero,
+    // Each thread's own, zero at first.
+    Thread,
+    // For a debugger, in no program's memory (`machine::lines`).
+    Abbrev,
+    Info,
+    Lines,
+}
+
+impl Eq for Section = DeriveEq;
+
+pub enum Kind: forget copy {
+    // Eight bytes, the symbol's address plus the addend; four, the same.
+    Address,
+    Low,
+    // One that code has, by the number the machine's ABI gives it (`Wire`).
+    Coded(u32),
+}
+
+impl Eq for Kind = DeriveEq;
+
+pub struct Reloc: forget copy {
+    pub section: Section,
+    pub at: usize,
+    pub kind: Kind,
+    pub to: Sym,
+    pub addend: i64,
+}
+
+pub struct Symbol: forget copy {
+    // Its name's place in `Object::names`.
+    pub name: usize,
+    pub name_len: usize,
+    // Where it is; none is another file's.
+    pub place: Option<(Section, usize)>,
+    pub size: usize,
+    // Whether other files may name it.
+    pub shared: Bool,
+}
+
+// Where a local is while the code from `from` up to `to` runs, by its row of `Told::locals`.
+pub struct Living: forget copy {
+    pub local: usize,
+    pub fun: Sym,
+    pub from: usize,
+    pub to: usize,
+    // Its place, `disp` bytes past the register a debugger numbers `reg`, or the address of where its
+    // place is so many bytes past.
+    pub reg: u8,
+    pub disp: i32,
+    pub through: Option<u64>,
+}
+
+// What a file for a machine says of it.
+pub struct Format: forget copy {
+    pub name: Str,
+    // ELF's number of it.
+    pub machine: u16,
+    // The relocations by which data holds an address, in eight bytes and in four, and the one by
+    // which the loader writes a word that holds an import's.
+    pub address: u32,
+    pub low: u32,
+    pub import: u32,
+    // The loader's path, for a program that needs one.
+    pub loader: Str,
+    // The largest page a kernel for it has.
+    pub page: usize,
+    // A byte that code of nothing but it is a trap, for the room between functions.
+    pub fill: u8,
+    // The bytes of a step to a library's function, a jump to where its word says.
+    pub step: usize,
+    // The register a debugger finds a function's locals from, by DWARF's number of it.
+    pub frame: u8,
+}
+
+// What an open address is the address of.
+pub enum Meaning: forget copy {
+    // Nothing: it is a note alone.
+    Nothing,
+    // The symbol, plus the addend.
+    Whole,
+    // The same, or the step to it of one that a library has; its distance alone says it.
+    Near,
+    // The word that holds its address; and the one that holds how far it is from the thread's
+    // register.
+    Word,
+    OwnWord,
+    // How far it is from the thread's register.
+    Own,
+}
+
+// How a machine's code holds the addresses that are left open in it.
+pub effect Wire {
+    fn meaning(kind: u32) -> Option<Meaning>;
+    // Writes `to` where the bytes at `at` of `out` hold it, `place` being their own address; `false`
+    // where it has no room.
+    fn put(kind: u32, out: &mut [u8], at: usize, to: i64, place: i64) -> Bool;
+    // Whether an access of `Word` at `at` of `b` may be made one of the symbol itself, and that, done:
+    // what kind it is then.
+    fn relaxes(kind: u32, b: &[u8], at: usize) -> Bool;
+    fn relax(kind: u32, out: &mut [u8], at: usize) -> u32;
+    // Writes the step at `at`, whose address is `place`, to where the word at `word` says.
+    fn step(out: &mut [u8], at: usize, place: i64, word: i64);
+    // Where the first byte of each thread's storage is from the thread's register, that storage being
+    // of `size` bytes, aligned to `align`.
+    fn storage(size: usize, align: usize) -> i64;
+}
+
+pub struct Object {
+    pub format: Format,
+    pub text: Buf<u8>,
+    pub constant: Buf<u8>,
+    pub relocated: Buf<u8>,
+    // Where the text is from: each row the first byte of a run of it, and the number of its place.
+    pub rows: Buf<(usize, u32)>,
+    // Where the locals are, those of a function together.
+    pub living: Buf<Living>,
+    pub abbrev: Buf<u8>,
+    pub info: Buf<u8>,
+    pub lines: Buf<u8>,
+    // The bytes of `Zero` and of `Thread`.
+    pub zero: usize,
+    pub thread: usize,
+    // The most any symbol is aligned to.
+    pub align: usize,
+    // Whether a linker may leave out the functions nothing asks for, which no call then has for
+    // granted.
+    pub apart: Bool,
+    pub syms: Table<Sym, Symbol>,
+    pub names: Buf<u8>,
+    pub relocs: Buf<Reloc>,
+    // The symbols other files may name, by their names.
+    known: HashMap<Buf<u8>, Sym>,
+}
+
+// What a function's first instruction is aligned to.
+const FUNCTION: usize = 16;
+
+// `n` brought up to a multiple of `align`, a power of two.
+pub fn aligned(n: usize, align: usize) -> usize {
+    (n +% align -% 1) & !(align -% 1)
+}
+
+fn padded(b: &mut Buf<u8>, align: usize) with Alloc {
+    b.resize(aligned(b.len(), align), 0)
+}
+
+impl Object {
+    pub fn new(format: Format) -> Object with Alloc {
+        Object {
+            format,
+            text: Buf::new(),
+            constant: Buf::new(),
+            relocated: Buf::new(),
+            rows: Buf::new(),
+            living: Buf::new(),
+            abbrev: Buf::new(),
+            info: Buf::new(),
+            lines: Buf::new(),
+            zero: 0,
+            thread: 0,
+            align: 64,
+            apart: false,
+            syms: Table::new(),
+            names: Buf::new(),
+            relocs: Buf::new(),
+            known: HashMap::new(),
+        }
+    }
+
+    // The symbol other files know by `name`, whichever of them has it.
+    pub fn shared(&mut self, name: &[u8]) -> Sym with Alloc, Panic {
+        if let Some(&s) = self.known.get_view(name) { return s };
+        let s = self.declare(f"{name}", true);
+        self.known.insert(name.to_buf(), s);
+        s
+    }
+
+    // A symbol of no place yet.
+    pub fn declare<T: Display>(&mut self, name: &T, shared: Bool) -> Sym with Alloc, Panic {
+        let at = self.names.len();
+        append_fmt(&mut self.names, name);
+        let len = self.names.len() - at;
+        self.syms.push(Symbol { name: at, name_len: len, place: None, size: 0, shared })
+    }
+
+    // A symbol of the start of `s`.
+    pub fn symbol_of(&mut self, s: Section) -> Sym with Alloc, Panic {
+        let n = self.declare("debug", false);
+        self.syms.at_mut(n).place = Some((s, 0));
+        n
+    }
+
+    pub fn name(&self, s: &Symbol) -> &[u8] with Panic {
+        &self.names[s.name..s.name + s.name_len]
+    }
+
+    // Puts `s` at the end of its section, `b` its bytes.
+    pub fn define(&mut self, s: Sym, to: Section, b: &[u8], align: usize) with Alloc, Panic {
+        let into = match to {
+            Text => &mut self.text,
+            Constant => &mut self.constant,
+            Relocated => &mut self.relocated,
+            _ => Panic.panic("a section of values"),
+        };
+        padded(into, align);
+        self.align = max(self.align, align);
+        let at = into.len();
+        into.extend_from_slice(b);
+        let s = self.syms.at_mut(s);
+        s.place = Some((to, at));
+        s.size = b.len()
+    }
+
+    // Puts `s` in `Zero`, or in `Thread` where each has its own.
+    pub fn reserve(&mut self, s: Sym, own: Bool, size: usize, align: usize) with Panic {
+        let end = if own { &mut self.thread } else { &mut self.zero };
+        let at = aligned(*end, align);
+        *end = at + size;
+        self.align = max(self.align, align);
+        let s = self.syms.at_mut(s);
+        s.place = Some((if own { Section::Thread } else { Zero }, at));
+        s.size = size
+    }
+
+    // Puts the functions of `c` after those here.
+    pub fn append(&mut self, c: &Code) with Alloc, Panic {
+        let own: Buf<Sym> = Buf::with_capacity(c.named.len());
+        for &(prefix, name) in &c.named {
+            let whole = prefix.as_bytes().to_buf();
+            whole.extend_from_str(name);
+            own.push(self.shared(&whole))
+        };
+        // Nothing runs into what is between.
+        let from = aligned(self.text.len(), FUNCTION);
+        self.text.resize(from, self.format.fill);
+        self.text.extend_from_slice(&c.text);
+        for &(s, at, size) in &c.funs {
+            let s = self.syms.at_mut(s);
+            s.place = Some((Text, from + at));
+            s.size = size
+        };
+        for &(at, place) in &c.places {
+            // No code came of what was here.
+            if self.rows.last().is_some_and(|r| r.0 == from + at) {
+                self.rows.pop();
+            };
+            self.rows.push((from + at, place))
+        };
+        for &l in &c.living {
+            self.living.push(Living { from: from + l.from, to: from + l.to, ..l })
+        };
+        for &r in &c.relocs {
+            let to = if r.to.0 < c.own { r.to } else { own[usize::from(r.to.0 - c.own)] };
+            self.relocs.push(Reloc { at: from + r.at, to, ..r })
+        }
+    }
+
+    // Resolves the calls within the program, when each of its functions is written.
+    pub fn resolve(&mut self) with Wire, Alloc, Panic {
+        if self.apart { return };
+        let all = replace(&mut self.relocs, Buf::new());
+        for &r in &all {
+            let done = match (r.section, r.kind, self.syms.at(r.to).place) {
+                (Text, Coded(kind), Some((Text, at))) => {
+                    meaning(kind) is Some(Near)
+                        && put(kind, &mut self.text, r.at, r.addend + to_i64(at), to_i64(r.at))
+                },
+                _ => false,
+            };
+            if !done { self.relocs.push(r) }
+        }
+    }
+}
+
+fn to_i64(n: usize) -> i64 {
+    n.wrap::<i64>()
+}
+
+// The machine code of a run of functions, apart from the object it is to be in. A symbol of the
+// object's has its number there; one met here first has one of `Code`'s own, past them, until
+// `Object::append` gives it the object's: so runs may be written at once, and the object is the one
+// they would have made in turn.
+//
+// It knows no instruction: what a jump is, and what the code of a function comes to once its jumps
+// are placed, is the machine's, whose handler of `Asm` writes `text` and `relocs`.
+pub struct Code {
+    pub text: Buf<u8>,
+    pub relocs: Buf<Reloc>,
+    fill: u8,
+    // Each function: its symbol, where it starts and its size.
+    funs: Buf<(Sym, usize, usize)>,
+    // The functions of the runtime and of C named so far, by their prefixes and names, in the
+    // order met, the first of them numbered `own`.
+    own: u32,
+    named: Buf<(Str, Str)>,
+    ours: HashMap<Str, Sym>,
+    c: HashMap<Str, Sym>,
+    // Of the function being written, where each mark is bound.
+    marks: IdMap<Mark, usize>,
+    next: u32,
+    // As `Object::rows` and `Object::living`.
+    places: Buf<(usize, u32)>,
+    living: Buf<Living>,
+    // Of the function being written, where the code of each instruction starts, if it is asked.
+    starts: Buf<usize>,
+}
+
+// Where what was written at `at` is after `moves`, each by how much all from a place on moves, in the
+// order of the places.
+pub fn moved(moves: &[(usize, i64)], at: usize) -> usize with Panic {
+    let k = moves.partition_point(|m| m.0 <= at);
+    if k == 0 { at } else { (to_i64(at) + moves[k - 1].1).wrap::<usize>() }
+}
+
+impl Code {
+    // For the object `format` is of, which has the symbols below `own` by now.
+    pub fn new(format: Format, own: Sym) -> Code with Alloc {
+        Code {
+            text: Buf::new(),
+            relocs: Buf::new(),
+            fill: format.fill,
+            funs: Buf::new(),
+            own: own.0,
+            named: Buf::new(),
+            ours: HashMap::new(),
+            c: HashMap::new(),
+            marks: IdMap::new(),
+            next: 0,
+            places: Buf::new(),
+            living: Buf::new(),
+            starts: Buf::new(),
+        }
+    }
+
+    // Starts the code of `s`, whose first `marks` marks its writer numbers.
+    pub fn begin(&mut self, s: Sym, marks: u32) with Alloc {
+        self.marks.clear();
+        self.starts.clear();
+        self.next = marks;
+        // Nothing runs into what is between.
+        self.text.resize(aligned(self.text.len(), FUNCTION), self.fill);
+        self.funs.push((s, self.text.len(), 0))
+    }
+
+    // Where the function last begun starts.
+    pub fn start(&self) -> usize {
+        self.funs.last().map(|f| f.1) ?? 0
+    }
+
+    // Ends the code of the function last begun, as long as it is now.
+    pub fn end(&mut self) with Panic {
+        let end = self.text.len();
+        let f = self.funs.last_mut().expect("a function begun");
+        f.2 = end - f.1
+    }
+
+    // Has what was written of the function last begun be where `moves` puts it, once its code is.
+    pub fn moved(&mut self, moves: &[(usize, i64)]) with Panic {
+        let start = self.start();
+        for at in &mut self.starts { *at = moved(moves, *at) };
+        for k in (0..self.places.len()).iter().rev() {
+            let (at, place) = self.places[k];
+            if at < start { break };
+            self.places[k] = (moved(moves, at), place)
+        }
+    }
+
+    // A mark yet to be bound.
+    pub fn mark(&mut self) -> Mark with Panic {
+        let m = self.next;
+        self.next = m + 1;
+        Mark(m)
+    }
+
+    // Binds `m` to `at`.
+    pub fn bind(&mut self, m: Mark, at: usize) with Alloc {
+        self.marks.insert(m, at);
+    }
+
+    // Where `m` is bound.
+    pub fn bound(&self, m: Mark) -> usize with Panic {
+        *self.marks.get(m).expect("a jump to a place never bound")
+    }
+
+    // What is written next is from the source's place of this number.
+    pub fn from(&mut self, place: u32) with Alloc {
+        let at = self.text.len();
+        let start = self.start();
+        if let Some(last) = self.places.last_mut() {
+            if last.1 == place && start <= last.0 { return };
+            // No code came of what was here.
+            if last.0 == at {
+                last.1 = place;
+                return
+            }
+        };
+        self.places.push((at, place))
+    }
+
+    // What is written next is the code of the function's next instruction.
+    pub fn here(&mut self) with Alloc {
+        self.starts.push(self.text.len())
+    }
+
+    // Notes where local `local` of the function last ended is, as `Living` says: from its instruction
+    // `from` on, up to that numbered `to` or its end.
+    pub fn lives(
+        &mut self,
+        local: usize,
+        from: usize,
+        to: usize,
+        at: (u8, i32),
+        through: Option<u64>,
+    ) with Alloc, Panic {
+        let (fun, start, size) = *self.funs.last().expect("a function");
+        let end = start + size;
+        let place = |n: usize| if n < self.starts.len() { self.starts[n] } else { end };
+        let (from, to) = (place(from), place(to));
+        if from < to {
+            self.living.push(Living { local, fun, from, to, reg: at.0, disp: at.1, through })
+        }
+    }
+
+    // The symbol of a function another file may define: what its name begins with, the runtime's alike
+    // and nothing C's, and the rest.
+    pub fn outside(&mut self, prefix: Str, name: Str) -> Sym with Alloc, Panic {
+        // A program has one prefix for each name of the runtime's.
+        let all = if prefix.is_empty() { &self.c } else { &self.ours };
+        if let Some(&s) = all.get(&name) { return s };
+        let s = Sym(self.own + u32::try_from(self.named.len()).expect("a run's symbols"));
+        self.named.push((prefix, name));
+        if prefix.is_empty() { self.c.insert(name, s) } else { self.ours.insert(name, s) };
+        s
+    }
+}

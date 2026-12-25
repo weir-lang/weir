@@ -7,15 +7,15 @@
 use std::buf::{Buf};
 use std::string::{append_fmt};
 use ast::{Count};
-use table::{Span, rows};
-use native::types::{TyId, Ty, DataId, EnvId, STR, USIZE, NEVER};
+use table::{List, Span, rows};
+use native::types::{TyId, Ty, Access, DataId, EnvId, Region, Stored, STR, USIZE, NEVER};
 use native::index::{Index, ExprId, FieldLoop, View, Build, Binder, Domain, CapUse};
 use native::layout::{Part as Placed};
 use native::lower::{Cx, Local, Loop, Bound, Part};
 use native::drop::{destroy_at, dropped};
 use native::call::{capability};
 use native::expr::{Out, To, DEAD, block, expr, place, through, deliver, dispatch};
-use native::expr::{join, arm, joined_at};
+use native::expr::{join, arm, joined_at, written_at};
 use native::value::{room_for, mark, is_variant, unit};
 use native::mir::{Code, Val, Rep, Label, Inst as Do, past};
 use refuse::{Refuse};
@@ -105,7 +105,16 @@ pub fn field_loop(cx: &mut Cx, idx: &Index, l: FieldLoop, to: To) -> Out with
     let done = label();
     for r in &range(cx, idx, l.over) {
         let again = label();
-        cx.bind_loop(l.id, Loop { depth, again, done, to: Val::Undef, want: None, ty: None });
+        let first = coming();
+        cx.bind_loop(l.id, Loop {
+            depth,
+            again,
+            done,
+            first,
+            to: Val::Undef,
+            want: None,
+            ty: None,
+        });
         let outside = begin(cx, idx, l.binder, *r);
         block(cx, idx, l.body, None, To::Value);
         end(cx, outside);
@@ -200,7 +209,7 @@ pub fn build(cx: &mut Cx, idx: &Index, b: Build, to: To) -> Out with Alloc, Pani
         return DEAD
     };
     mark(cx, r.of, r.variant, p);
-    Out { ty: r.of, val: p }
+    written_at(cx, idx, r.of, p, to)
 }
 
 // Destroys the field of type `t` at `at` of a literal left before it was whole.
@@ -226,7 +235,7 @@ pub fn binder_variant(cx: &mut Cx, idx: &Index, b: u32, to: To) -> Out with
     let p = room_for(cx, idx, r.of, to);
     cx.layout(idx, r.of);
     mark(cx, r.of, r.variant, p);
-    Out { ty: r.of, val: p }
+    written_at(cx, idx, r.of, p, to)
 }
 
 // The type of field `f`'s place in a value of type `t`.
@@ -291,7 +300,7 @@ pub fn type_text(cx: &mut Cx, idx: &Index, t: TyId, to: To) -> Out with Alloc, P
 }
 
 // Writes `t`, every region `_`.
-fn write_type(cx: &Cx, idx: &Index, t: TyId, out: &mut Buf<u8>) with Alloc, Panic, Refuse {
+pub fn write_type(cx: &Cx, idx: &Index, t: TyId, out: &mut Buf<u8>) with Alloc, Panic, Refuse {
     match cx.types.get(t) {
         Ty::Unit => out.extend_from_str("Unit"),
         Ty::Int => out.extend_from_str("Int"),
@@ -326,22 +335,61 @@ fn write_type(cx: &Cx, idx: &Index, t: TyId, out: &mut Buf<u8>) with Alloc, Pani
         Ty::Array(n, u) => write_lanes(cx, idx, "Array[", n, u, out),
         Ty::Simd(n, u) => write_lanes(cx, idx, "Simd[", u64::from(n), u, out),
         Ty::Mask(n, u) => write_lanes(cx, idx, "Mask[", u64::from(n), u, out),
+        Ty::Atomic(u) => {
+            write_after(cx, idx, "Atomic[", u, out);
+            out.push(b']')
+        },
+        Ty::Mutex(u) => {
+            write_after(cx, idx, "Mutex[", u, out);
+            out.push(b']')
+        },
+        Ty::Waker => out.extend_from_str("Waker"),
+        Ty::Group => out.extend_from_str("Group"),
+        Ty::Pool(_, Stored::Written(ts)) => write_list(cx, idx, "Pool[", ts, "]", out),
+        Ty::Tracked(Stored::Written(ts)) => write_list(cx, idx, "Tracked[", ts, "]", out),
+        Ty::Fn(ps, u) => {
+            write_list(cx, idx, "fn(", ps, ") -> ", out);
+            write_type(cx, idx, u, out)
+        },
+        Ty::Dyn(_, s) => {
+            let Ty::Sig(a, cs, ps, u) = cx.types.get(s) else { unnamed(cx, idx) };
+            let regions: Buf<Region> = Buf::new();
+            cx.types.places(s, &mut regions);
+            let brings = regions.iter().any(|r| *r is Region::Brought(_));
+            if brings || !cx.types.tys(cs).is_empty() { unnamed(cx, idx) };
+            let head = if a is Access::Mut { "Box[_] dyn mut fn(" } else { "Box[_] dyn fn(" };
+            write_list(cx, idx, head, ps, ") -> ", out);
+            write_type(cx, idx, u, out)
+        },
         Ty::Param(_) => Panic.panic("a parameter no instance bound"),
         Ty::Sized(_, _, _) => Panic.panic("lengths are found before a type is named"),
-        Ty::Fn(_, _)
-        | Ty::Dyn(_, _)
-        | Ty::Tracked(_)
-        | Ty::Pool(_, _)
-        | Ty::Atomic(_)
-        | Ty::Mutex(_)
+        Ty::Tracked(Stored::Here(_))
+        | Ty::Pool(_, Stored::Here(_))
         | Ty::Cont(_)
         | Ty::Queue(_)
         | Ty::Slots(_)
-        | Ty::Waker
-        | Ty::Group
-        | Ty::Beyond(_) => { cx.refuse(idx, "the name of such a type, in", cx.here.unit) },
+        | Ty::Beyond(_) => unnamed(cx, idx),
         Ty::Sig(_, _, _, _) | Ty::Needs(_, _, _) => Panic.panic("a signature is no value's"),
     }
+}
+
+// Its name says what a `TyId` does not: a continuation's kind, or what a box calls its capabilities
+// and the regions its calls bring.
+fn unnamed(cx: &Cx, idx: &Index) -> ! with Panic, Refuse {
+    cx.refuse(idx, "the name of such a type, in", cx.here.unit)
+}
+
+fn write_list(cx: &Cx, idx: &Index, open: Str, ts: List<TyId>, close: Str, out: &mut Buf<u8>) with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    out.extend_from_str(open);
+    for t in cx.types.tys(ts), i in 0.. {
+        if i != 0 { out.extend_from_str(", ") };
+        write_type(cx, idx, *t, out)
+    };
+    out.extend_from_str(close)
 }
 
 fn write_after(cx: &Cx, idx: &Index, head: Str, t: TyId, out: &mut Buf<u8>) with

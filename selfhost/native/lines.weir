@@ -1,0 +1,250 @@
+// The IR with the line each instruction is of, as LLVM's metadata: what `-g` makes the binary's line
+// table from, and what LLVM's remarks name.
+//
+// Every function is a subprogram, since LLVM drops the lines of what it inlines into one that is
+// not, and every instruction in it has a location: code the compiler made has its function's first.
+// The unit is DWARF 4: at DWARF 5 LLVM gives a unit whose functions are all in its own file a file
+// table of that file 0 alone, which binutils' `addr2line` calls mangled.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::string::{ToBuf, append_fmt};
+use native::emit::{MAIN, RARE, before, entry, head, inst, opening};
+use native::mir::{Fun, FunId, Mir};
+use native::options::{Lines, Options, Purpose};
+use place::{Places, Sources};
+
+// `!0` is the weights of an unwind.
+const FIRST: u32 = 1;
+
+// A function's node, and where the function is.
+struct Sub: forget copy {
+    id: u32,
+    file: u32,
+    line: u32,
+}
+
+// The metadata as it is made: each node's text, numbered from `FIRST`.
+struct Meta {
+    nodes: Buf<u8>,
+    next: u32,
+    unit: u32,
+    routine: u32,
+    // The node of each file, 0 for one with none yet.
+    files: Buf<u32>,
+    // Of a subprogram and another file than its own, the scope of what it has from there.
+    scopes: HashMap<(u32, u32), u32>,
+    // Of a scope, a line and a column.
+    places: HashMap<(u32, u32, u32), u32>,
+}
+
+// The IR of the program `m`, started at `start`, whose places are `places`.
+pub fn located(m: &Mir, start: FunId, of: &Options, how: Lines, places: &Places) -> Buf<u8> with
+    Alloc {alloc: tail},
+    Panic,
+{
+    let texts = how.texts;
+    let out: Buf<u8> = Buf::new();
+    let meta = Meta::new(how, texts);
+    with ToBuf(&mut out) { before(m, true, of) };
+    // One instruction's lines.
+    let lines: Buf<u8> = Buf::new();
+    let main = Sub { id: 0, file: 0, line: 0 };
+    for f in m.funs.iter(), i in 0.. {
+        let sub = meta.function(m, *f, places, texts, how);
+        if of.entries.first().is_some_and(|n| *n == m.texts.at(f.label).as_bytes()) { main = sub };
+        with ToBuf(&mut out) {
+            head(m, *f, i, of);
+            f" !dbg !{sub.id}".fmt();
+            opening(m, *f)
+        };
+        let first = meta.line(sub.id, sub.line, 0);
+        for k in f.code.at..f.code.at + f.code.len {
+            lines.clear();
+            with ToBuf(&mut lines) { inst(m, *f, k, m.code[k]) };
+            let at = meta.at(sub, m.place_of(k), places, texts, how) ?? first;
+            marked(&lines, at, &mut out)
+        };
+        out.extend_from_str("}\n")
+    };
+    // Around the call of the program's own `main`, at whose first line it reads as being.
+    let wrapper = meta.subprogram(b"main", main, "flags: DIFlagArtificial, ", "", texts, how);
+    let at = meta.line(wrapper, main.line, 0);
+    append_fmt(&mut out, f"{MAIN} !dbg !{wrapper} {{\n");
+    lines.clear();
+    with ToBuf(&mut lines) { entry(m, start, of) };
+    marked(&lines, at, &mut out);
+    out.extend_from_str("}\n");
+    out.extend_from_str(RARE);
+    meta.finish(&mut out);
+    out
+}
+
+// Appends `lines`, each instruction with its location `at`.
+fn marked(lines: &[u8], at: u32, out: &mut Buf<u8>) with Alloc {
+    for l in lines.lines() {
+        out.extend_from_slice(l);
+        // A label has none.
+        if l.starts_with(b"  ") { append_fmt(out, f", !dbg !{at}") };
+        out.push(b'\n')
+    }
+}
+
+impl Meta {
+    fn new(how: Lines, texts: &Sources) -> Meta with Alloc, Panic {
+        let files: Buf<u32> = Buf::new();
+        files.resize(texts.count(), 0);
+        let m = Meta {
+            nodes: Buf::new(),
+            next: FIRST,
+            unit: 0,
+            routine: 0,
+            files,
+            scopes: HashMap::new(),
+            places: HashMap::new(),
+        };
+        let file = m.file(0, texts, how);
+        let kind = match how.purpose {
+            Purpose::Table => "LineTablesOnly",
+            Purpose::Remarks => "NoDebug",
+        };
+        m.unit = m.node();
+        append_fmt(
+            &mut m.nodes,
+            f"distinct !DICompileUnit(language: DW_LANG_C, file: !{file}, producer: \"weir 0.1.0\", isOptimized: {how.optimised}, runtimeVersion: 0, emissionKind: {kind})\n",
+        );
+        m.routine = m.node();
+        append_fmt(&mut m.nodes, f"!DISubroutineType(types: !{{}})\n");
+        m
+    }
+
+    // Begins the next node; its number.
+    fn node(&mut self) -> u32 with Alloc {
+        let id = self.next;
+        self.next +%= 1;
+        append_fmt(&mut self.nodes, f"!{id} = ");
+        id
+    }
+
+    fn file(&mut self, file: u32, texts: &Sources, how: Lines) -> u32 with Alloc, Panic {
+        let k = usize::from(file);
+        if self.files[k] != 0 { return self.files[k] };
+        let id = self.node();
+        self.files[k] = id;
+        self.nodes.extend_from_str("!DIFile(filename: \"");
+        // std's by where a debugger can open it.
+        let name = texts.at(file).name.as_bytes();
+        match name.strip_prefix(b"<std>") {
+            Some(rest) => {
+                quoted(how.std, &mut self.nodes);
+                quoted(rest, &mut self.nodes)
+            },
+            None => quoted(name, &mut self.nodes),
+        };
+        self.nodes.extend_from_str("\", directory: \"");
+        quoted(how.dir, &mut self.nodes);
+        self.nodes.extend_from_str("\")\n");
+        id
+    }
+
+    // The subprogram of `f`, at the first of its places.
+    fn function(
+        &mut self,
+        m: &Mir,
+        f: Fun,
+        places: &Places,
+        texts: &Sources,
+        how: Lines,
+    ) -> Sub with Alloc, Panic {
+        let at = Sub { id: 0, file: 0, line: 0 };
+        for k in f.code.at..f.code.at + f.code.len {
+            let Some(p) = places.get(m.place_of(k)) else { continue };
+            at = Sub { id: 0, file: p.file, line: texts.loc(p).line };
+            break
+        };
+        let id = self.subprogram(m.texts.at(f.label), at, "", "DISPFlagLocalToUnit | ", texts, how);
+        Sub { id, ..at }
+    }
+
+    fn subprogram(
+        &mut self,
+        name: &[u8],
+        at: Sub,
+        flags: Str,
+        local: Str,
+        texts: &Sources,
+        how: Lines,
+    ) -> u32 with Alloc, Panic {
+        let file = self.file(at.file, texts, how);
+        let id = self.node();
+        self.nodes.extend_from_str("distinct !DISubprogram(name: \"");
+        quoted(name, &mut self.nodes);
+        let optimised = if how.optimised { " | DISPFlagOptimized" } else { "" };
+        let (routine, unit) = (self.routine, self.unit);
+        append_fmt(
+            &mut self.nodes,
+            f"\", scope: !{file}, file: !{file}, line: {at.line}, type: !{routine}, scopeLine: {at.line}, {flags}spFlags: {local}DISPFlagDefinition{optimised}, unit: !{unit})\n",
+        );
+        id
+    }
+
+    // The location of place `at` in the code of `sub`; `None` for what the compiler made.
+    fn at(
+        &mut self,
+        sub: Sub,
+        at: u32,
+        places: &Places,
+        texts: &Sources,
+        how: Lines,
+    ) -> Option<u32> with Alloc, Panic {
+        let p = places.get(at)?;
+        let loc = texts.loc(p);
+        if p.file == sub.file { return Some(self.line(sub.id, loc.line, loc.col)) };
+        let scope = match self.scopes.get(&(sub.id, p.file)) {
+            Some(s) => *s,
+            None => {
+                let file = self.file(p.file, texts, how);
+                let s = self.node();
+                append_fmt(
+                    &mut self.nodes,
+                    f"!DILexicalBlockFile(scope: !{sub.id}, file: !{file}, discriminator: 0)\n",
+                );
+                self.scopes.insert((sub.id, p.file), s);
+                s
+            },
+        };
+        Some(self.line(scope, loc.line, loc.col))
+    }
+
+    fn line(&mut self, scope: u32, line: u32, col: u32) -> u32 with Alloc {
+        if let Some(id) = self.places.get(&(scope, line, col)) { return *id };
+        let id = self.node();
+        append_fmt(&mut self.nodes, f"!DILocation(line: {line}, column: {col}, scope: !{scope})\n");
+        self.places.insert((scope, line, col), id);
+        id
+    }
+
+    // Appends the metadata LLVM looks for by name, the flags of a module that has lines, and the
+    // nodes.
+    fn finish(self, out: &mut Buf<u8>) with Alloc {
+        let dwarf = self.node();
+        append_fmt(&mut self.nodes, f"!{{i32 7, !\"Dwarf Version\", i32 4}}\n");
+        let version = self.node();
+        append_fmt(&mut self.nodes, f"!{{i32 2, !\"Debug Info Version\", i32 3}}\n");
+        append_fmt(
+            out,
+            f"!llvm.dbg.cu = !{{!{self.unit}}}\n!llvm.module.flags = !{{!{dwarf}, !{version}}}\n",
+        );
+        out.extend_from_slice(&self.nodes)
+    }
+}
+
+// Appends `text` as between quotes in the IR.
+fn quoted(text: &[u8], out: &mut Buf<u8>) with Alloc {
+    for &c in text {
+        if c in b' '..=b'~' && c != b'"' && c != b'\\' {
+            out.push(c)
+        } else {
+            append_fmt(out, f"\\{c:02X}")
+        }
+    }
+}

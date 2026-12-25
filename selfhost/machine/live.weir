@@ -1,0 +1,256 @@
+// Which stack slots of a function are variables, and from where to where each holds something.
+//
+// Lowering keeps every local in a slot. One that code only loads and stores whole, always as the
+// same scalar or view, needs no memory: it is a value written more than once, and `machine::place`
+// gives it a home as it does any other. What it holds is read later on some path from each point
+// between the ends of its span: the blocks' reads and writes, solved backward to a fixed point.
+use std::buf::{Buf};
+use std::cmp::{max, min};
+use std::id::{IdMap};
+use native::mir::{Fun, Inst, Label, Mir, Rep, Slot, Val, bytes, each_use};
+use machine::regs::{is_vector};
+
+// The first position of a span and its last: instruction `n`, from 1, reads at `2 * n` and writes
+// at `2 * n + 1`.
+pub struct Span: forget copy {
+    pub from: u32,
+    pub to: u32,
+}
+
+const NOTHING: Span = Span { from: 0xFFFF_FFFF, to: 0 };
+
+impl Span {
+    fn take(&mut self, at: u32) {
+        self.from = min(self.from, at);
+        self.to = max(self.to, at)
+    }
+}
+
+// What a slot is, as far as it is known.
+enum Sort: forget copy {
+    Unseen,
+    // Only loaded and stored as this.
+    Whole(Rep),
+    Memory,
+}
+
+pub struct Vars {
+    sorts: Buf<Sort>,
+    spans: Buf<Span>,
+    // Each variable's place among them, by its slot, and its slot.
+    places: Buf<usize>,
+    slots: Buf<usize>,
+    // The blocks' first and last instructions, and how many of `next` each goes to.
+    blocks: Buf<(u32, u32)>,
+    block_of: IdMap<Label, usize>,
+    next: Buf<Label>,
+    ends: Buf<usize>,
+    // Rows of `width` words, one for each block, a bit for each variable: read before the block
+    // writes it, written by the block, and holding something as it starts.
+    width: usize,
+    reads: Buf<u64>,
+    writes: Buf<u64>,
+    starts: Buf<u64>,
+}
+
+// Whether `i` is a note for `native::frame`, which no code comes of.
+pub fn is_note(i: Inst) -> Bool {
+    i is Inst::Fresh(_) | Inst::Lent(_, _) | Inst::Over(_, _, _)
+}
+
+// Hands `f` each label `i` may go to.
+pub fn each_target<F: Fn(Label)>(m: &Mir, i: Inst, f: F) with F::E, Panic {
+    match i {
+        Inst::Jump(l) => f(l),
+        Branch(_, a, b) | Unwinds(_, a, b) => {
+            f(a);
+            f(b)
+        },
+        Switch(_, _, cases, l) => {
+            for c in cases.of(&m.cases) { f(c.to) };
+            f(l)
+        },
+        _ => (),
+    }
+}
+
+impl Vars {
+    pub fn new() -> Vars with Alloc {
+        Vars {
+            sorts: Buf::new(),
+            spans: Buf::new(),
+            places: Buf::new(),
+            slots: Buf::new(),
+            blocks: Buf::new(),
+            block_of: IdMap::new(),
+            next: Buf::new(),
+            ends: Buf::new(),
+            width: 0,
+            reads: Buf::new(),
+            writes: Buf::new(),
+            starts: Buf::new(),
+        }
+    }
+
+    // How slot `s` is held, where it is a variable.
+    pub fn rep(&self, s: Slot) -> Option<Rep> with Panic {
+        if let Whole(r) = self.sorts[usize::from(s.0)] { Some(r) } else { None }
+    }
+
+    // Whether slot `s` is memory, which its address may be asked of.
+    pub fn is_memory(&self, s: Slot) -> Bool with Panic {
+        self.sorts[usize::from(s.0)] is Memory
+    }
+
+    // From where to where the variable `s` holds something.
+    pub fn span(&self, s: Slot) -> Span with Panic {
+        self.spans[usize::from(s.0)]
+    }
+
+    pub fn make(&mut self, m: &Mir, f: Fun) with Alloc, Panic {
+        self.sort(m, f);
+        self.places.clear();
+        self.slots.clear();
+        self.spans.clear();
+        for s in &self.sorts, k in 0.. {
+            self.places.push(self.slots.len());
+            self.spans.push(NOTHING);
+            if s is Whole(_) { self.slots.push(k) }
+        }
+        if self.slots.is_empty() { return };
+        self.gather(m, f);
+        self.solve();
+        self.stretch()
+    }
+
+    // Tells the variables from memory.
+    fn sort(&mut self, m: &Mir, f: Fun) with Alloc, Panic {
+        self.sorts.clear();
+        self.sorts.resize(f.slots.len, Unseen);
+        let slots = f.slots.of(&m.slots);
+        for &i in f.code.of(&m.code) {
+            match i {
+                Load(_, r, Val::Slot(s), _) => self.whole(s, r, slots[usize::from(s.0)].size),
+                Store(r, v, Val::Slot(s), _) => {
+                    self.whole(s, r, slots[usize::from(s.0)].size);
+                    if let Val::Slot(t) = v { self.sorts[usize::from(t.0)] = Memory }
+                },
+                _ if is_note(i) => (),
+                _ => each_use(m, f, i, |v, _| {
+                    if let Val::Slot(t) = v { self.sorts[usize::from(t.0)] = Memory }
+                }),
+            }
+        };
+        // A debugger looks for a local where it is told that is.
+        for l in f.locals.of(&m.told.locals) {
+            if let Val::Slot(s) = l.at { self.sorts[usize::from(s.0)] = Memory }
+        }
+    }
+
+    // Slot `s`, of `size` bytes, is accessed as `r`.
+    fn whole(&mut self, s: Slot, r: Rep, size: u64) with Panic {
+        let k = usize::from(s.0);
+        self.sorts[k] = match self.sorts[k] {
+            Unseen if bytes(r) == size && !is_vector(r) => Whole(r),
+            Whole(q) if q == r => Whole(r),
+            _ => Memory,
+        }
+    }
+
+    // Reads the blocks off the code.
+    fn gather(&mut self, m: &Mir, f: Fun) with Alloc, Panic {
+        self.blocks.clear();
+        self.block_of.clear();
+        self.next.clear();
+        self.ends.clear();
+        self.reads.clear();
+        self.writes.clear();
+        self.width = (self.slots.len() + 63) / 64;
+        for &i in f.code.of(&m.code), at in 1u32.. {
+            if at == 1 || i is Inst::Label(_) {
+                if let Inst::Label(l) = i {
+                    self.block_of.insert(l, self.blocks.len());
+                };
+                self.blocks.push((at, at));
+                self.ends.push(0);
+                self.reads.resize(self.reads.len() + self.width, 0);
+                self.writes.resize(self.writes.len() + self.width, 0)
+            };
+            let b = self.blocks.len() - 1;
+            self.blocks[b].1 = at;
+            match i {
+                Load(_, _, Val::Slot(s), _) if self.rep(s).is_some() => {
+                    let k = usize::from(s.0);
+                    self.spans[k].take(at * 2);
+                    let (w, bit) = self.bit(b, k);
+                    if self.writes[w] & bit == 0 { self.reads[w] |= bit }
+                },
+                Store(_, _, Val::Slot(s), _) if self.rep(s).is_some() => {
+                    let k = usize::from(s.0);
+                    self.spans[k].take(at * 2 + 1);
+                    let (w, bit) = self.bit(b, k);
+                    self.writes[w] |= bit
+                },
+                _ => each_target(m, i, |l| self.next.push(l)),
+            };
+            self.ends[b] = self.next.len()
+        }
+    }
+
+    // The word and the bit of slot `k` in the row of block `b`.
+    fn bit(&self, b: usize, k: usize) -> (usize, u64) with Panic {
+        let n = self.places[k];
+        (b * self.width + n / 64, 1 << (n % 64).wrap::<u32>())
+    }
+
+    fn solve(&mut self) with Alloc, Panic {
+        self.starts.clear();
+        self.starts.extend_from_slice(&self.reads);
+        let more = true;
+        while more {
+            more = false;
+            for b in (0..self.blocks.len()).iter().rev() {
+                for w in 0..self.width {
+                    let at = b * self.width + w;
+                    let v = self.starts[at] | self.end(b, w) & !self.writes[at];
+                    if v != self.starts[at] {
+                        self.starts[at] = v;
+                        more = true
+                    }
+                }
+            }
+        }
+    }
+
+    // Word `w` of what holds something as block `b` ends.
+    fn end(&self, b: usize, w: usize) -> u64 with Panic {
+        let v = 0u64;
+        let from = if b == 0 { 0 } else { self.ends[b - 1] };
+        for &l in &self.next[from..self.ends[b]] {
+            if let Some(&to) = self.block_of.get(l) { v |= self.starts[to * self.width + w] }
+        }
+        v
+    }
+
+    // Stretches each span over the blocks its variable holds something at the start or the end of.
+    fn stretch(&mut self) with Panic {
+        for b in 0..self.blocks.len() {
+            let (first, last) = self.blocks[b];
+            for w in 0..self.width {
+                let start = self.starts[b * self.width + w];
+                let end = self.end(b, w);
+                self.each(w, start, first * 2);
+                self.each(w, end, last * 2 + 1)
+            }
+        }
+    }
+
+    fn each(&mut self, w: usize, bits: u64, at: u32) with Panic {
+        let left = bits;
+        while left != 0 {
+            let n = w * 64 + left.trailing_zeros().wrap::<usize>();
+            self.spans[self.slots[n]].take(at);
+            left &= left - 1
+        }
+    }
+}

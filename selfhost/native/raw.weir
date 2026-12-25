@@ -9,8 +9,9 @@ use builtin::{Raw};
 use native::lower::{Cx, Bound};
 use native::insts::{Cap};
 use native::layout::{Layout};
-use native::drop::{allocate, release, destroy_at, align_gap};
+use native::drop::{allocate, bumped, release, destroy_at, align_gap};
 use native::expr::{Out, To, DEAD, deliver, place, read_at, through};
+use native::foreign::{address};
 use native::length::{length_of};
 use native::tracked::{track};
 use native::value::{arg, arg_id, type_arg, given, store, room_for, unit, prelude_ty, perform};
@@ -64,7 +65,7 @@ fn aligned(cx: &mut Cx, idx: &Index, c: Call, i: usize, own: u64) -> u64 with Al
     let es: &[ExprId] = rows(&idx.args, c.args);
     if es.len() <= i { return own };
     let n = length_of(cx, idx, es[i]);
-    if own < n { n } else { own }
+    own.max(n)
 }
 
 // The region a pointer made of an address names: the one wanted, else the one around.
@@ -220,6 +221,25 @@ fn raw_op(cx: &mut Cx, idx: &Index, o: Raw, c: Call, want: Option<TyId>, to: To)
             let p = cast(Cast::IntToPtr, Rep::I64, Rep::Ptr, a);
             deliver(cx, idx, ty, p, to)
         },
+        Raw::PtrAddr => {
+            let p = pointer(cx, idx, c, 0)?;
+            let a = cast(Cast::PtrToInt, Rep::Ptr, Rep::I64, p.at);
+            deliver(cx, idx, USIZE, a, to)
+        },
+        Raw::PtrCast => {
+            let t = type_arg(cx, idx, c, 0);
+            let p = pointer(cx, idx, c, 0)?;
+            let ty = cx.types.of(Ty::Ptr(Region::Elsewhere, t));
+            deliver(cx, idx, ty, p.at, to)
+        },
+        Raw::FnAddr => {
+            let Expr::Str(s) = idx.expr(arg_id(idx, c, 0)) else {
+                Panic.panic("`fn_addr` takes a symbol")
+            };
+            let p = address(cx, idx, idx.text(s));
+            let ty = cx.types.of(Ty::Ptr(Region::Elsewhere, U8));
+            deliver(cx, idx, ty, p, to)
+        },
         // The owner is the place named, never a copy of it.
         Raw::AllocRef | Raw::LeakRef => {
             let e = arg_id(idx, c, 1);
@@ -236,17 +256,16 @@ fn raw_op(cx: &mut Cx, idx: &Index, o: Raw, c: Call, want: Option<TyId>, to: To)
                 cx.refuse(idx, "a reference to a pool's storage, in", cx.here.unit)
             };
             let l = cx.layout(idx, v.ty);
-            let r = reg();
-            runtime(Rt::ArenaAlloc, &[a.val, Val::Bits(l.size), Val::Bits(l.align)], Some(r));
-            store(cx, idx, v.ty, v.val, Val::Reg(r));
+            let p = bumped(a.val, Val::Bits(l.size), Val::Bits(l.align));
+            store(cx, idx, v.ty, v.val, p);
             match (o, cx.types.get(a.ty)) {
                 (Raw::AllocRef, Ty::Tracked(_)) => {
-                    track(cx, idx, Rt::TrackedRegister, a, v.ty, Val::Reg(r))
+                    track(cx, idx, Rt::TrackedRegister, a, v.ty, p)
                 },
                 (_, _) => (),
             };
             let ty = cx.types.of(Ty::InRegion(Region::Arena, v.ty));
-            deliver(cx, idx, ty, Val::Reg(r), to)
+            deliver(cx, idx, ty, p, to)
         },
         Raw::PtrAlignOffset => {
             let p = pointer(cx, idx, c, 0)?;

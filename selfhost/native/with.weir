@@ -9,22 +9,24 @@
 use std::buf::{Buf};
 use ast::{Kind};
 use table::{List, rows};
-use native::types::{TyId, Ty, Binds, Env, EnvId, Region, NEVER, UNIT};
+use native::types::{TyId, Ty, Binds, Env, EnvId, Region, NEVER, ROOT, UNIT};
+use native::cpu::{LEVELS, NONE};
 use native::index::{Index, With, Handler, EffectAt, EffectId, HandlerId, CapVar, VarId, OpDecl};
 use native::index::{CapParam, Installed, Root, Clause, bound};
 use native::tracked::{lend};
-use native::lower::{Cx, Here, Local, Bound, Part, signature, result_rep, in_memory, is_callback, bind_params};
-use native::lower::{body};
+use native::lower::{Cx, Here, Local, Bound, Part, signature, result_rep, is_callback, bind_params};
+use native::lower::{body, place_result};
 use native::layout::{Part as Placed};
 use native::insts::{Inst, What, Cap, HandlerAt, HandlerInst, ClosureAt, NO_CAPS, NO_FNS};
-use native::expr::{Out, To, Join, DEAD, expr, block, join, arm, joined};
+use native::expr::{Out, To, Join, DEAD, expr, block, join, arm, joined, joined_at, ended};
 use native::call::{capability, invoke};
-use native::root::{detected};
+use native::root::{detected, has_all};
 use native::suspend::{answer_of, driven};
 use native::pool::{branded, take_cells};
 use native::value::{store};
 use native::slots::{cover, watched};
-use native::mir::{Mir, Build, Code, Val, Rep, Test, Case, Inst as Do, Label, load, past, test};
+use native::mir::{Mir, Build, Code, Val, Rep, Test, Case, Inst as Do, Label, Until};
+use native::mir::{load, past, test};
 use refuse::{Refuse};
 
 // The offsets of a handler instance's frame; each run starts where `Cx::offsets` says.
@@ -57,7 +59,7 @@ pub fn frame(cx: &mut Cx, idx: &Index, h: HandlerAt) -> Frame with Alloc, Panic,
         at = at.next_multiple_of(l.align);
         cx.offsets.push(at);
         at += l.size;
-        align = if align < l.align { l.align } else { align }
+        align = align.max(l.align)
     };
     at = at.next_multiple_of(8);
     let caps = cx.offsets.len();
@@ -76,11 +78,11 @@ pub fn frame(cx: &mut Cx, idx: &Index, h: HandlerAt) -> Frame with Alloc, Panic,
     for c in rows(&idx.clauses, decl.clauses), n in 0u32.. {
         if is_raise(c.kind) {
             let (_, end, a) = raised(cx, idx, h, n);
-            most = if most < a { a } else { most };
-            size = if size < end { end } else { size }
+            most = most.max(a);
+            size = size.max(end)
         }
     };
-    align = if align < most { most } else { align };
+    align = align.max(most);
     let start = at.next_multiple_of(most);
     let f = Frame { size: start + size, align, fields, caps, raised: start, running };
     cx.frames.insert(h, f);
@@ -136,7 +138,7 @@ pub fn laid_from(cx: &mut Cx, idx: &Index, h: HandlerAt, n: u32, at: u64, align:
         at = at.next_multiple_of(l.align);
         out.push(Placed { at, ty });
         at += l.size;
-        align = if align < l.align { l.align } else { align }
+        align = align.max(l.align)
     };
     (out, at, align)
 }
@@ -208,6 +210,7 @@ fn lay(cx: &mut Cx, idx: &Index, h: HandlerAt, words: &[Val]) -> Val with
     if !cx.insts.held(Cap::Handler(h)) { return Val::Null };
     let f = frame(cx, idx, h);
     let at = Val::Slot(slot(f.size, f.align));
+    lent(at, Until::Block);
     let i = cx.insts.handler_of(h);
     for k in 0..words.len() {
         if !cx.insts.held(cx.insts.caps_of(i.caps)[k]) { continue };
@@ -217,9 +220,17 @@ fn lay(cx: &mut Cx, idx: &Index, h: HandlerAt, words: &[Val]) -> Val with
     if let Some(c) = idx.handler(i.handler).serves {
         let k = usize::from(c.0);
         let under = answer(cx, idx, cx.insts.caps_of(i.caps)[k], words[k]);
-        if let Some(a) = cx.arena_of(under) { cx.here.over.push((at, a)) }
+        if let Some(a) = cx.storage_of(under) { cx.here.over.push((at, a)) }
     };
     at
+}
+
+// The word of the linked handler `h` that the root gives `main`: over the root's own, whose words are
+// null before the program's code passes one on.
+pub fn linked_word(cx: &mut Cx, idx: &Index, h: HandlerAt) -> Val with Alloc, Panic, Code, Refuse {
+    let words: Buf<Val> = Buf::new();
+    words.resize(cx.insts.caps_of(cx.insts.handler_of(h).caps).len(), Val::Null);
+    lay(cx, idx, h, &words)
 }
 
 // `at`'s canonical handler, installed with the capabilities `given` for its trait row (R-Canon
@@ -253,7 +264,7 @@ pub fn canonical(cx: &mut Cx, idx: &Index, at: EffectAt, given: &[Bound]) -> Bou
     let env = cx.types.env(e);
     let caps = cx.insts.cap_list(&caps[..]);
     let unit = cx.here.unit;
-    let i = HandlerInst { handler: r.handler, env, caps, site: 0 };
+    let i = HandlerInst { handler: r.handler, env, caps, site: 0, level: NONE };
     let h = cx.insts.handler(idx, i, idx.text(unit));
     let word = lay(cx, idx, h, &words[..]);
     answered(cx, idx, h, word)
@@ -283,11 +294,7 @@ pub fn serve(idx: &Index, b: &mut Binds, p: CapParam, c: Bound) with Alloc, Pani
 }
 
 // The first of `given` that serves `want`.
-fn serving(cx: &Cx, idx: &Index, want: EffectAt, given: &[Bound]) -> Bound with
-    Alloc,
-    Panic,
-    Refuse,
-{
+fn serving(cx: &Cx, idx: &Index, want: EffectAt, given: &[Bound]) -> Bound with Panic, Refuse {
     for b in given { if idx.serves(b.effect, want) { return *b } };
     cx.refuse(idx, "a canonical handler not given", idx.effect(want.effect).name)
 }
@@ -299,9 +306,13 @@ pub fn with_handler(cx: &mut Cx, idx: &Index, w: With, want: Option<TyId>, to: T
     Code,
     Refuse,
 {
+    let first = coming();
     let given: Buf<Bound> = Buf::new();
     for u in rows(&idx.cap_uses, w.caps) { given.push(capability(cx, idx, *u)) };
     let b = match w.handler {
+        Installed::Handler(h, _) if is_widest(idx, idx.handler(h)) => {
+            return widest(cx, idx, w, h, want, to)
+        },
         Installed::Handler(h, ts) => {
             let Some(b) = install(cx, idx, w, h, ts, &given[..]) else { return DEAD };
             b
@@ -311,7 +322,46 @@ pub fn with_handler(cx: &mut Cx, idx: &Index, w: With, want: Option<TyId>, to: T
             canonical(cx, idx, EffectAt { args, ..at }, &given[..])
         },
     };
-    handled(cx, idx, w, b, want, to)
+    let o = handled(cx, idx, w, b, want, to);
+    if live() { ended(cx, idx, first, o, to) };
+    o
+}
+
+// Whether `h` is the prelude's `Widest`: `Isa.level` has no clause to answer it there alone.
+fn is_widest(idx: &Index, h: Handler) -> Bool with Panic {
+    h.clauses.len == 0 && idx.effect(h.effect.effect).root == Some(Root::Isa)
+}
+
+// `with c = Widest { b }`: `b` once for each level behind the runtime's word on its features, then
+// once for the build's own. Each is under an instance of its own, so what it calls with `c` is
+// compiled for its level (docs/systems.md §18.4).
+fn widest(cx: &mut Cx, idx: &Index, w: With, h: HandlerId, want: Option<TyId>, to: To) -> Out with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let (j, done) = (join(to), label());
+    let env = cx.types.env(Env { ambient: cx.around(), ..cx.types.env_of(ROOT) });
+    for level in LEVELS {
+        let next = label();
+        if level != NONE {
+            let has = label();
+            put(Do::Branch(has_all(level.bits()), has, next));
+            put(Do::Label(has))
+        };
+        let i = HandlerInst { handler: h, env, caps: NO_CAPS, site: 0, level };
+        let unit = cx.here.unit;
+        let at = cx.insts.handler(idx, i, idx.text(unit));
+        let word = lay(cx, idx, at, &[]);
+        let known = if j.ty == NEVER { want } else { Some(j.ty) };
+        let b = answered(cx, idx, at, word);
+        let o = handled(cx, idx, w, b, known, To::At(j.at));
+        j = arm(cx, idx, j, o);
+        if live() { put(Do::Jump(done)) };
+        if level != NONE { put(Do::Label(next)) }
+    };
+    joined_at(cx, idx, j, done)
 }
 
 // Handler `h` installed by `w`: its arguments evaluated, then its frame laid. `None` when one of
@@ -372,12 +422,22 @@ fn install(
     let unit = cx.here.unit;
     // The continuations of two `with`s have two functions to run them.
     let site = if decl.drives {
+        cx.alone();
         cx.sites += 1;
         cx.sites
     } else {
         0
     };
-    let at = cx.insts.handler(idx, HandlerInst { handler: h, env, caps, site }, idx.text(unit));
+    let i = HandlerInst { handler: h, env, caps, site, level: NONE };
+    let at = cx.insts.handler(idx, i, idx.text(unit));
+    if decl.serves.is_none() && carries(idx, decl.effect.effect) {
+        // An allocator with a region of its own, inside another of its instance: one more, so that
+        // what a type says of its storage tells them apart.
+        while cx.in_scope(Region::Own(at.0)) {
+            i.site += 1;
+            at = cx.insts.handler(idx, i, idx.text(unit))
+        }
+    };
     let word = lay(cx, idx, at, &words[..]);
     if !args.is_empty() {
         let fr = frame(cx, idx, at);
@@ -756,9 +816,7 @@ pub fn clause(
     {
         with Build(m);
         cx.enter(decl.name, i.env, c.body, ret);
-        let big = in_memory(cx, idx, ret);
-        let first: u32 = if big { 1 } else { 0 };
-        cx.here.out = if big { Val::Param(0) } else { Val::Undef };
+        let first = place_result(cx, idx, ret);
         enter(cx, idx, h, if own { Val::Param(first) } else { Val::Null });
         bind_params(cx, idx, &tys[..], fns, VarId(0), if own { first + 1 } else { first });
         cx.here.clause = Some(c.kind);

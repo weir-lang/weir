@@ -1,0 +1,251 @@
+// A function's instructions in order, and which registers hold what the frame has too on the way:
+// at each label what every jump to it left there, past each call what that keeps, in a window from
+// its first read on.
+//
+// None is looked at with another, but a comparison with the branch that alone reads it, and a jump
+// back to a loop's question, which is asked where the jump would be. What an instruction comes to is
+// `Writes`'s, each machine's own.
+use std::buf::{Buf};
+use std::cmp::{min};
+use std::id::{IdMap};
+use native::mir::{Fun, Inst, Label, Mir, Val, written};
+use machine::live::{each_target, is_note};
+use machine::place::{Plan, Save};
+use machine::regs::{Home, Registers, Selects};
+use machine::window::{Window};
+
+// Which registers hold the value they share with a place on the frame, by their numbers, the
+// floats' past the 32 of integers; and whether none is to be read back now.
+pub struct Held: forget copy {
+    pub regs: u64,
+    pub still: Bool,
+}
+
+pub const NOTHING: Held = Held { regs: 0, still: false };
+
+// Where a register is in `Held`.
+pub fn bit(g: u8) -> u64 {
+    1 << u64::from(g & 31)
+}
+
+pub fn float_bit(x: u8) -> u64 {
+    bit(x) << 32
+}
+
+// The registers of `home` that the frame has too.
+pub fn registers(home: Home<u8, u8>) -> u64 {
+    match home {
+        AlsoGpr(g, _) => bit(g),
+        AlsoTwo(a, b, _) => bit(a) | bit(b),
+        AlsoReal(x, _, _) => float_bit(x),
+        _ => 0,
+    }
+}
+
+// The registers of `r` that a call keeps.
+fn kept(r: Registers) -> u64 {
+    let all = 0;
+    for &g in r.kept.row() { all |= bit(g) };
+    all
+}
+
+// Writes the function whose instructions are walked.
+pub effect Writes {
+    fn held() -> Held;
+    fn hold(h: Held);
+    // As `Asm`'s: the source's place of what is next, and that the next instruction's code is.
+    fn from(place: u32);
+    fn here();
+    // The function's first instructions.
+    fn enter();
+    // The code of `i`, instruction `at`, which `next` follows.
+    fn step(at: u32, i: Inst, next: Inst);
+    // No code comes of the instruction after the last, so none reads what that left.
+    fn skip();
+    // Puts what `s` is of on the frame before a call.
+    fn save(s: Save);
+    // Reads it back.
+    fn restore(s: Save);
+}
+
+// Writes the function `f` as `plan` has it.
+pub fn walk(m: &Mir, f: Fun, plan: &Plan) with Writes, Selects, Alloc, Panic {
+    from(m.place_of(f.code.at));
+    enter();
+    let code = f.code.of(&m.code);
+    let row = m.row_of(f.code.at);
+    let ways = Ways { plan, came: IdMap::new(), next: 0, now: Buf::new() };
+    for &i in code, k in 1u32.. {
+        let n = usize::from(k);
+        if m.tells { here() };
+        while row < m.places.len() && m.places[row].0 <= f.code.at + n - 1 {
+            from(m.places[row].1);
+            row += 1
+        };
+        ways.come(k);
+        opened(plan, k);
+        let next = if n < code.len() { code[n] } else { Inst::Unreachable };
+        if let Inst::Jump(l) = i {
+            // A loop that starts by asking whether to go on asks it at its end too.
+            let start = plan.at(l);
+            if let Some(asked) = asks(code, usize::from(start), n) {
+                // As it does there, with what is said to be in registers there.
+                hold(Held { regs: ways.came.get(l).copied().map(|c| c.regs) ?? 0, still: false });
+                for &j in asked, by in 0u32.. {
+                    let to = usize::from(by) + 1;
+                    let next = if to < asked.len() { asked[to] } else { next };
+                    opened(plan, start + by + 1);
+                    one(plan, start + by + 1, j, next)
+                };
+                continue
+            }
+        };
+        if let Inst::Label(l) = i { hold(Held { regs: ways.bound(l, k), still: false }) };
+        let over = calls(i) && !(next is Inst::Unreachable);
+        if over { for &s in &plan.saves { if s.is_over(k) { save(s) } } };
+        one(plan, k, i, next);
+        if over {
+            for &s in &plan.saves { if s.is_over(k) && !answers(plan, k, s, i) { restore(s) } }
+        };
+        let regs = held().regs;
+        each_target(m, i, |l| ways.leaves(l, regs, k))
+    }
+}
+
+// Whether the call `i` answers to the register `s` is of.
+fn answers(plan: &Plan, at: u32, s: Save, i: Inst) -> Bool with Panic {
+    let (x, y) = written(&i);
+    for d in [x, y] {
+        let same = match (s.home, plan.home_at(Val::Reg(d ?? continue), at)) {
+            (InGpr(a), InGpr(b)) => a == b,
+            (InTwo(a, _), InTwo(b, _)) => a == b,
+            (InReal(a), InReal(b)) => a == b,
+            _ => false,
+        };
+        if same { return true }
+    };
+    false
+}
+
+// Forgets what is in the registers that are a value's from its read on by instruction `n`.
+fn opened(plan: &Plan, n: u32) with Writes, Panic {
+    let (all, at) = (&plan.windows.all, n * 2);
+    let k = all.partition_point(|w| w.from < at);
+    while k < all.len() && all[k].from == at {
+        let h = held();
+        hold(Held { regs: h.regs & !bit(all[k].reg), ..h });
+        k += 1
+    }
+}
+
+// Writes `i`, instruction `at`, which `next` follows: one that nothing reads is not written and asks
+// nothing.
+fn one(plan: &Plan, at: u32, i: Inst, next: Inst) with Writes, Selects, Panic {
+    if is_note(i) { return };
+    if plan.free_of_code(i) || is_unread(plan, at, i) { return skip() };
+    if !calls(i) { return step(at, i, next) };
+    // Its arguments' registers are not to be written while they are passed; what it answers is
+    // all that is in one after it.
+    hold(Held { still: true, ..held() });
+    step(at, i, next);
+    let left = kept(plan.regs);
+    let (x, y) = written(&i);
+    for d in [x, y] { left |= registers(plan.home_at(Val::Reg(d ?? continue), at)) };
+    hold(Held { regs: held().regs & left, still: false })
+}
+
+// Whether `i` does nothing but write what nothing reads.
+fn is_unread(plan: &Plan, at: u32, i: Inst) -> Bool with Panic {
+    let pure = i is Load(_, _, _, _)
+        | Inst::Offset(_, _, _, _)
+        | Within(_, _, _, _)
+        | Inst::Bin(_, _, _, _, _)
+        | Inst::Un(_, _, _, _)
+        | Inst::Test(_, _, _, _, _)
+        | Inst::Cast(_, _, _, _, _)
+        | Inst::Select(_, _, _, _, _)
+        | Pair(_, _, _)
+        | First(_, _)
+        | Second(_, _);
+    let (Some(d), _) = written(&i) else { return false };
+    pure && plan.home_at(Val::Reg(d), at) is Nowhere
+}
+
+// How many instructions a loop's question may have to be written twice.
+const ASKED: usize = 8;
+
+// The code from the label at `from` on, instruction `at` being a jump back to it, if it is short
+// and does nothing but ask which way to go.
+fn asks(code: &[Inst], from: usize, at: usize) -> Option<&[Inst]> with Panic {
+    if at < from { return None };
+    for k in 0..min(ASKED, code.len() - from) {
+        match code[from + k] {
+            Branch(_, _, _) => return Some(&code[from..from + k + 1]),
+            Load(_, _, _, _) | Inst::Test(_, _, _, _, _) | Inst::Offset(_, _, _, _) => (),
+            Within(_, _, _, _) | Inst::Bin(_, _, _, _, _) | Inst::Cast(_, _, _, _, _) => (),
+            First(_, _) | Second(_, _) => (),
+            _ => return None,
+        }
+    }
+    None
+}
+
+// What came to a label: the registers that hold what the frame has too on every jump to it so far,
+// and the first of those jumps; then, once it is written, those said to there.
+struct Came: forget copy {
+    regs: u64,
+    from: u32,
+}
+
+struct Ways {
+    plan: &Plan,
+    came: IdMap<Label, Came>,
+    // The windows open at the instruction being written, and the next to open.
+    next: usize,
+    now: Buf<Window>,
+}
+
+impl Ways {
+    // Comes to instruction `n`.
+    fn come(&mut self, n: u32) with Alloc, Panic {
+        let all = &self.plan.windows.all;
+        if self.next == all.len() && self.now.is_empty() { return };
+        self.now.retain(|w| n * 2 <= w.to);
+        while self.next < all.len() && all[self.next].from <= n * 2 + 1 {
+            self.now.push(all[self.next]);
+            self.next += 1
+        }
+    }
+
+    // What is in the registers at the label `l`, instruction `n`.
+    fn bound(&mut self, l: Label, n: u32) -> u64 with Alloc, Panic {
+        let c = self.came.get(l).copied() ?? Came { regs: 0, from: 0 };
+        // A loop comes back with what its last call left: what a call keeps. One entered elsewhere
+        // may come back with nothing.
+        let regs = if self.plan.is_entered(l) {
+            0
+        } else if self.plan.is_broken(l) {
+            c.regs & kept(self.plan.regs)
+        } else {
+            c.regs
+        };
+        regs &= !self.strange(n, c.from);
+        self.came.insert(l, Came { regs, from: c.from });
+        regs
+    }
+
+    // The registers that at the label at instruction `n` are another value's than on some way there:
+    // one from instruction `from`, or back from the end of the loop it starts.
+    fn strange(&self, n: u32, from: u32) -> u64 with Panic {
+        let end = self.plan.end_of(n) ?? n;
+        let all = 0;
+        for w in &self.now { if from * 2 + 1 < w.from || w.to < end * 2 { all |= bit(w.reg) } };
+        all
+    }
+
+    // Instruction `n` goes to `l` with what `regs` hold.
+    fn leaves(&mut self, l: Label, regs: u64, n: u32) with Alloc {
+        let c = self.came.get(l).copied() ?? Came { regs, from: n };
+        self.came.insert(l, Came { regs: c.regs & regs, ..c });
+    }
+}

@@ -1,0 +1,71 @@
+// What a shared borrow freezes: whether anyone may write, while a function runs, to what one of its
+// parameters leads to.
+//
+// R-Loan has nothing written behind an `&` but by what is made for it: a lock, an atomic, a handle.
+// So a type that holds none of them reaches only memory that stays as it is, through its boxes and
+// its borrows; and through a raw pointer where the struct that holds it says that threads may share
+// it (`unsafe portable`), since what one of them wrote behind an `&` would then be a race.
+use std::buf::{Buf};
+use native::index::{Index};
+use native::lower::{Cx};
+use native::types::{Access, DataId, Ty, TyId};
+use refuse::{Refuse};
+
+// Whether a borrow of type `t` leads to such memory alone.
+pub fn frozen(cx: &mut Cx, idx: &Index, t: TyId) -> Bool with Alloc, Panic, Refuse {
+    let Ty::Borrow(Access::Shared, u) = cx.types.get(t) else { return false };
+    let met: Buf<TyId> = Buf::new();
+    let is = stays(cx, idx, u, false, &mut met);
+    // Each was taken to be so while what it holds was looked at, which may have led back to it.
+    if !is {
+        for t in &met {
+            if cx.frozen.get(t).copied() ?? false {
+                cx.frozen.remove(t);
+            }
+        }
+    };
+    is
+}
+
+// Whether what a value of type `t` reaches is so; `shared`, where the struct it is a field of is.
+// The data types `met` were not known to be.
+fn stays(cx: &mut Cx, idx: &Index, t: TyId, shared: Bool, met: &mut Buf<TyId>) -> Bool with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    match cx.types.get(t) {
+        Unit | Ty::Int | Ty::Bool | Ty::Char | Ty::Str | Ty::Never => true,
+        Fixed(_) | Float(_) | Simd(_, _) | Mask(_, _) | Fd | Group => true,
+        Borrow(_, u) | Boxed(_, u) | Slice(u) | Array(_, u) => stays(cx, idx, u, false, met),
+        Ptr(_, u) => shared && stays(cx, idx, u, false, met),
+        Named(d, _, _) => {
+            if let Some(&is) = cx.frozen.get(&t) { return is };
+            met.push(t);
+            cx.frozen.insert(t, true);
+            let is = holds(cx, idx, t, d, met);
+            if !is {
+                cx.frozen.insert(t, false);
+            };
+            is
+        },
+        _ => false,
+    }
+}
+
+// Whether each field of `t`, of the data type `d`, is so.
+fn holds(cx: &mut Cx, idx: &Index, t: TyId, d: DataId, met: &mut Buf<TyId>) -> Bool with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    cx.layout(idx, t);
+    let shared = idx.data(d).shared;
+    for v in 0..idx.data(d).variants.len {
+        for i in 0..idx.variant(d, v).fields.len {
+            let f = cx.layouts.part(idx, &mut cx.types, t, v, i).ty;
+            if !stays(cx, idx, f, shared, met) { return false }
+        }
+    }
+    true
+}

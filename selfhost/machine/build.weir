@@ -1,0 +1,141 @@
+// A program from its tables: the object of its code, and the file that runs.
+use std::buf::{Buf};
+use std::fs::{Blocking, named};
+use std::string::{String};
+use many::{Many};
+use native::check::{Fault, check};
+use native::index::{Index};
+use native::mir::{FunId, Mir};
+use native::options::{Options};
+use native::program::{lowered, lowered_library};
+use native::types::{Types};
+use opt::program::{shortened};
+use place::{Sources};
+use refuse::{Refuse};
+use machine::elf::{relocatable};
+use machine::lines::{describe};
+use machine::link;
+use machine::object::{Object};
+use machine::program;
+use machine::target::{Target};
+use arm64::program::{Arm64};
+use arm64::wire;
+use x86::program::{X86};
+use x86::wire::{Wired};
+
+// The object of `m` for it (`machine::program`).
+pub fn assembled(t: Target, m: &Mir, start: Option<(FunId, Str)>, traced: Bool) -> Object with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
+    match t {
+        X86_64 => {
+            with X86;
+            with Wired;
+            program::assembled(m, start, traced)
+        },
+        Aarch64 => {
+            with Arm64;
+            with wire::Wired;
+            program::assembled(m, start, traced)
+        },
+    }
+}
+
+// The program for it that the objects and libraries `files` make, or what keeps them from it.
+pub fn linked(t: Target, files: Buf<Buf<u8>>) -> Result<Buf<u8>, String> with
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
+    match t {
+        X86_64 => {
+            with X86;
+            with Wired;
+            link::linked(files)
+        },
+        Aarch64 => {
+            with Arm64;
+            with wire::Wired;
+            link::linked(files)
+        },
+    }
+}
+
+// What an object is made of and how.
+pub struct Wanted {
+    pub target: Target,
+    // A file C calls, not a program.
+    pub library: Bool,
+    // Longer to make, faster to run.
+    pub short: Bool,
+    pub options: Options,
+    // Whether it says for a debugger which lines its code is from.
+    pub lines: Bool,
+}
+
+// The object of the program of `idx`, whose places are in `texts`.
+pub fn object(idx: &Index, types: Types, texts: &Sources, of: &Wanted) -> Buf<u8> with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+    Refuse,
+    Fault,
+{
+    let checked = of.options.checked;
+    let (mir, start) = if of.library {
+        (lowered_library(idx, types, checked), None)
+    } else {
+        // Where a local is once the code is shorter, no pass says.
+        let options = Options { tells: of.lines && !of.short, ..of.options };
+        let (mir, first, _) = lowered(idx, types, &options);
+        (mir, Some((first, of.options.init())))
+    };
+    if of.short {
+        shortened(&mut mir, start.map(|s| s.0));
+        if checked { check(&mir) }
+    };
+    let o = assembled(of.target, &mir, start, of.lines);
+    if of.lines { describe(&mut o, &mir, &idx.places, texts, b".", b"std") };
+    relocatable(&o)
+}
+
+pub fn whole(path: &[u8]) -> Option<Buf<u8>> with Sys portable, Alloc portable {
+    with Blocking;
+    let (d, rest) = named(path).ok()?;
+    d.read_all(rest).ok()
+}
+
+extern "C" fn chmod(path: &u8, mode: u32) -> i32 link "chmod" {
+    0
+}
+
+// Links the object `o` with the files `others` names, objects and shared libraries, into the
+// program `to` for `t`.
+pub fn program(t: Target, o: Buf<u8>, others: &[Buf<u8>], to: &[u8]) -> Result<(), String> with
+    Sys portable,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
+    let files: Buf<Buf<u8>> = Buf::new();
+    files.push(o);
+    for path in others {
+        let Some(b) = whole(path) else { return Err(String::from_fmt(f"cannot read {path}")) };
+        files.push(b)
+    }
+    let made = linked(t, files)?;
+    let done = {
+        with Blocking;
+        match named(to) {
+            Ok((d, rest)) => d.write_all(rest, &made).is_ok(),
+            Err(_) => false,
+        }
+    };
+    // The file system's interface makes no file that runs.
+    let path = to.to_buf();
+    path.push(0);
+    if done && chmod(&path[0], 0o755) == 0 { return Ok(()) };
+    Err(String::from_fmt(f"cannot write {to}"))
+}

@@ -1,0 +1,98 @@
+// One function's mid-level code, written apart, put into a program's: what it names by the numbers of
+// its own tables is given the program's.
+use std::buf::{Buf};
+use std::id::{IdMap};
+use native::insts::{ClosureAt};
+use native::mir::{Fun, FunId, Global, Held, Import, Inst, Mir, Run, Text, Until, Val, mapped};
+
+// What the numbers of the function's tables are in the program.
+pub struct Links: copy {
+    pub texts: &[Text],
+    pub globals: &[Global],
+    pub imports: &[Import],
+    pub funs: &IdMap<FunId, FunId>,
+    pub closures: &IdMap<ClosureAt, ClosureAt>,
+}
+
+impl Links {
+    pub fn fun(self, f: FunId) -> FunId with Panic {
+        *self.funs.get(f).expect("a function named is asked for")
+    }
+
+    pub fn value(self, v: Val) -> Val with Panic {
+        match v {
+            Val::Text(t) => Val::Text(self.texts[usize::from(t.0)]),
+            Val::Global(g) => Val::Global(self.globals[usize::from(g.0)]),
+            Val::Fun(f) => Val::Fun(self.fun(f)),
+            _ => v,
+        }
+    }
+
+    fn until(self, u: Until) -> Until with Panic {
+        let Until::Closure(c) = u else { return u };
+        Until::Closure(self.closures.get(ClosureAt(c)).expect("a closure lent is known").0)
+    }
+
+    // `i`, whose rows of arguments and cases are `args` and `cases` further on.
+    fn inst(self, i: Inst, args: usize, cases: usize) -> Inst with Panic {
+        let on = |r: Run, by: usize| Run { at: r.at + by, ..r };
+        match i {
+            Inst::Call(v, u, f, run) => Inst::Call(v, u, self.fun(f), on(run, args)),
+            Inst::Runtime(v, f, run) => Inst::Runtime(v, f, on(run, args)),
+            Inst::Foreign(v, f, run) => {
+                Inst::Foreign(v, self.imports[usize::from(f.0)], on(run, args))
+            },
+            Inst::Switch(r, v, run, l) => Inst::Switch(r, self.value(v), on(run, cases), l),
+            Fresh(_) => i,
+            Lent(p, u) => Lent(self.value(p), self.until(u)),
+            Over(a, b, u) => Over(a, b, self.until(u)),
+            _ => mapped(i, |v| self.value(v)),
+        }
+    }
+}
+
+// Whether `i` is a form of a suspension, which names a `with` of the program.
+pub fn suspends(i: Inst) -> Bool {
+    i is Open(_, _)
+        | Close
+        | Step(_, _, _, _, _)
+        | Suspend(_, _, _)
+        | Cancelled(_)
+        | Left(_)
+        | Shield(_)
+        | Seat(_, _, _)
+        | StepFun(_, _, _, _)
+        | Inst::Frame(_, _, _)
+        | Chunk(_, _)
+        | Past(_, _, _)
+}
+
+// Appends the one function of `of` as the next of `m`.
+pub fn append(m: &mut Mir, of: &Mir, by: Links) with Alloc, Panic {
+    let f = *of.funs.at(FunId(0));
+    let (args, cases, code) = (m.args.len(), m.cases.len(), m.code.len());
+    let reps = Run { at: m.reps.len(), len: f.params.len };
+    m.reps.extend_from_slice(f.params.of(&of.reps));
+    let slots = Run { at: m.slots.len(), len: f.slots.len };
+    m.slots.extend_from_slice(f.slots.of(&of.slots));
+    for &v in &of.args { m.args.push(by.value(v)) };
+    m.cases.extend_from_slice(&of.cases);
+    for &(at, place) in &of.places { m.places.push((code + at, place)) };
+    m.code.reserve(f.code.len);
+    for &i in &of.code { m.code.push(by.inst(i, args, cases)) };
+    m.funs.push(Fun {
+        label: by.texts[usize::from(f.label.0)],
+        params: reps,
+        code: Run { at: code, len: f.code.len },
+        slots,
+        ..f
+    });
+    m.featured |= of.featured
+}
+
+// The rows `run` of a global's first value in `of`, as the next of `m`.
+pub fn held(m: &mut Mir, of: &Mir, run: Run, by: Links) -> Run with Alloc, Panic {
+    let at = m.held.len();
+    for &h in run.of(&of.held) { m.held.push(Held { val: by.value(h.val), ..h }) };
+    Run { at, ..run }
+}

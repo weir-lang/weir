@@ -8,17 +8,19 @@
 // A name costs one hash wherever it stands. An item is a row by its number, and a binder in scope
 // is `seen`'s row `scope` gives for it, which remembers the one it shadows.
 use std::buf::{Buf};
-use std::string::{append_fmt};
+use std::string::{String, append_fmt};
 use std::cmp::{Order};
 use ast::{BoundDecl, Program, Item as Tree, FnDecl, StructDecl, EnumDecl, EffectDecl, HandlerDecl, CanonDecl};
 use ast::{ConstDecl, DropDecl, TypeParam, ParamSort, CapParam as TreeCap, CapArg};
 use ast::{Call as TreeCall, Closure as TreeClosure, MatchArm, MatchMode, VariantMatch, LoopDomain};
 use ast::{Mutability, Len, BinOp, Param, Lane, NewExpr, NewInit, FieldInit, Guard, ReflectQuery};
 use ast::{PerformExpr, WithExpr, ForExpr, ExternDecl, DynExpr, ParExpr, Kind, Held, OriginPath};
+use place::{NOWHERE};
 use table::{List, Span, put, put_from, rows, end, since};
 use native::types::{TyId, Ty, Stored, Types, DataId, Region, Access, Beyond, Env, NEVER, UNIT};
 use native::index::{Index, Name, FnId, EffectId, HandlerId, ConstId, ExprId, VarId, CapVar, LoopId};
-use native::index::{Foreign, ForeignId};
+use ast::{ExternLink, Store};
+use native::index::{Foreign, ForeignId, Names};
 use native::types::{Elements, LANES};
 use native::cpu::{proved};
 use native::index::{Item, Generics, Root, EffectAt, CapParam, Block, Stmt, Body, Fn, Field};
@@ -100,13 +102,19 @@ struct Flat {
     // name.
     regions: u32,
     owners: Buf<(VarId, Region)>,
+    // How many regions the calls of the boxes whose signature a type is in bring.
+    brought: u32,
     // How many type parameters, and `comptime` binders, are in scope.
     params: u32,
     binders: u32,
+    // The row of `Index::locals` of the body's first variable.
+    named: usize,
     // How many of each binder the body has numbered.
     vars: u32,
     caps: u32,
     loops: u32,
+    // The place of the expression being read.
+    at: u32,
 }
 
 fn count(n: usize) -> u32 with Panic {
@@ -150,11 +158,14 @@ pub fn flatten(prelude: &Program, prog: &Program) -> (Index, Types) with Alloc, 
         ambient: Region::Ambient,
         regions: 0,
         owners: Buf::new(),
+        brought: 0,
         params: 0,
         binders: 0,
+        named: 0,
         vars: 0,
         caps: 0,
         loops: 0,
+        at: NOWHERE,
     };
     builtin::each(|o| f.idx.define(o.name().as_bytes(), Item::Op(o)));
     let at = Next { fns: 0, datas: 0, effects: 0, handlers: 0, consts: 0, foreigns: 0 };
@@ -331,6 +342,7 @@ impl Flat {
     fn renumber(&mut self) with Free {
         self.owners.clear();
         self.vars = 0;
+        self.named = self.idx.locals.len();
         self.caps = 0;
         self.loops = 0
     }
@@ -387,6 +399,7 @@ impl Flat {
             drop: None,
             consumer,
             copy: d.copy,
+            shared: d.unsafe_portable.is_some(),
         });
     }
 
@@ -430,6 +443,7 @@ impl Flat {
             drop: None,
             consumer: None,
             copy: d.copy,
+            shared: false,
         });
     }
 
@@ -460,9 +474,7 @@ impl Flat {
                 if !includes.contains(x) { includes.push(*x) }
             };
             for o in rows(&self.idx.op_decls, up.ops) {
-                let known = false;
-                for x in &ops { if x.name == o.name { known = true } };
-                if !known { ops.push(*o) }
+                if !ops.iter().any(|x| x.name == o.name) { ops.push(*o) }
             }
         };
         let row: Buf<EffectId> = Buf::new();
@@ -632,7 +644,7 @@ impl Flat {
 
     fn body(&mut self, b: &ast::Block) -> Body with Alloc, Panic {
         let block = self.block(b);
-        Body { block, vars: self.vars, caps: self.caps, loops: self.loops }
+        Body { block, vars: self.vars, caps: self.caps, loops: self.loops, named: Some(self.named) }
     }
 
     // What is written from here on, until `ran`.
@@ -656,16 +668,34 @@ impl Flat {
         let body = self.body(&d.body);
         let name = self.idx.name(d.name.as_bytes());
         let ran = self.ran(from);
-        self.idx.fns.push(Fn { name, inline: d.inline, generics, caps, params, ret, body, ran });
+        let export = d.export.as_ref().map(|s| self.idx.name(s));
+        let inline = d.inline;
+        self.idx.fns.push(Fn { name, export, inline, generics, caps, params, ret, body, ran });
     }
 
     fn external(&mut self, d: &ExternDecl) with Alloc, Panic {
         let from = self.from_here();
         let params = self.bind_params(&d.params);
         let ret = self.ty(&d.ret);
-        if let Some(s) = &d.link {
-            let symbol = self.idx.name(s);
-            self.idx.foreigns.push(Foreign { symbol, params, ret });
+        if let Some(l) = &d.link {
+            let (names, symbol) = match l {
+                Symbol(s) => (Names::Function, self.idx.name(s)),
+                Through(_) => (Names::Through, self.idx.name(b"")),
+                ExternLink::Static(Store { thread, sym, external }) => {
+                    let names = Names::Static {
+                        thread: *thread,
+                        external: *external,
+                        named: sym.is_some(),
+                    };
+                    let symbol = match sym {
+                        Some(s) => self.idx.name(s),
+                        // No C identifier has a `.`.
+                        None => self.idx.name(String::from_fmt(f"s.{d.name}").as_bytes()),
+                    };
+                    (names, symbol)
+                },
+            };
+            self.idx.foreigns.push(Foreign { names, symbol, params, ret });
             return
         };
         let Some(b) = &d.body else { Panic.panic("an `extern` has a body or a `link`") };
@@ -674,7 +704,8 @@ impl Flat {
         let generics = Generics { types: 0, regions: 0 };
         let caps = Span::none();
         let ran = self.ran(from);
-        self.idx.fns.push(Fn { name, inline: None, generics, caps, params, ret, body, ran });
+        let fresh = Fn { name, export: None, inline: None, generics, caps, params, ret, body, ran };
+        self.idx.fns.push(fresh);
     }
 
     // A clause and `finally` each number their own binders after the handler's capabilities.
@@ -849,6 +880,8 @@ impl Flat {
     fn bind_var(&mut self, n: &[u8]) -> VarId with Alloc, Panic {
         let v = VarId(self.vars);
         self.vars += 1;
+        let name = self.idx.name(n);
+        self.idx.locals.push(name);
         self.bind(n, Bound::Var(v));
         v
     }
@@ -1018,7 +1051,8 @@ impl Flat {
                             self.idx.home(d);
                             Ty::Named(d, self.region(r.as_bytes()), args)
                         },
-                        None => Ty::Named(d, Region::Ambient, args),
+                        // It has no home, so it says nothing of the region around.
+                        None => Ty::Named(d, Region::Heap, args),
                     }
                 },
             },
@@ -1070,12 +1104,16 @@ impl Flat {
             ast::Ty::Mutex(u) => Ty::Mutex(self.ty(u)),
             ast::Ty::Dyn(r, m, _, f) => {
                 let home = self.region(r.as_bytes());
-                let outside = self.seen.len();
-                for r in &f.rparams { self.bind(r.as_bytes(), Bound::Region(Region::Elsewhere)) };
+                let (outside, brought) = (self.seen.len(), self.brought);
+                for r in &f.rparams {
+                    self.bind(r.as_bytes(), Bound::Region(Region::Brought(self.brought)));
+                    self.brought += 1
+                };
                 let caps = self.needs(&f.caps);
                 let ps = self.tys(&f.params);
                 let ret = self.ty(&f.ret);
                 self.close(outside);
+                self.brought = brought;
                 Ty::Dyn(home, self.types.of(Ty::Sig(access(*m), caps, ps, ret)))
             },
             ast::Ty::Group => Ty::Group,
@@ -1132,6 +1170,7 @@ impl Flat {
                     };
                     let init = match &l.init {
                         ast::Expr::Uninit => None,
+                        ast::Expr::At(_, e) if **e is ast::Expr::Uninit => None,
                         e => Some(self.expr(e)),
                     };
                     Stmt::Let(self.bind_var(l.name.as_bytes()), ty, init)
@@ -1158,7 +1197,7 @@ impl Flat {
 
     fn cap_use(&mut self, c: &CapArg) -> CapUse with Alloc, Panic {
         let n = match c {
-            CapArg::Name(n) | CapArg::Region(n, _) => n,
+            CapArg::Name(n, _) | CapArg::Region(n, _, _) => n,
         };
         match self.lookup(n.as_bytes()) {
             Some(Bound::Cap(c)) => CapUse::Bound(self.capability(c)),
@@ -1507,6 +1546,7 @@ impl Flat {
             vars,
             given,
             moves,
+            named: self.named,
         };
         Expr::Closure(one(&mut self.idx.closures, row))
     }
@@ -1519,8 +1559,7 @@ impl Flat {
                 let v = self.var(x.as_bytes());
                 let none: Buf<CapArg> = Buf::new();
                 let uses = self.drop_uses(&none);
-                let c = one(&mut self.idx.exprs, Expr::Consume(v, uses));
-                Block { stmts: Span::none(), tail: Some(ExprId(c.at)) }
+                Block { stmts: Span::none(), tail: Some(self.node(Expr::Consume(v, uses))) }
             },
         }
     }
@@ -1556,6 +1595,7 @@ impl Flat {
             vars,
             given,
             moves: Span::none(),
+            named: self.named,
         };
         let body = one(&mut self.idx.closures, row);
         Expr::Par(one(&mut self.idx.pars, Par { threads, count, body }))
@@ -1655,12 +1695,18 @@ impl Flat {
     fn node(&mut self, x: Expr) -> ExprId with Alloc, Panic {
         let at = count(self.idx.exprs.len());
         self.idx.exprs.push(x);
+        self.idx.sites.push(self.at);
         ExprId(at)
     }
 
     fn expr(&mut self, e: &ast::Expr) -> ExprId with Alloc, Panic {
         let x = match e {
-            ast::Expr::At(_, e) => return self.expr(e),
+            ast::Expr::At(at, e) => {
+                let around = replace(&mut self.at, *at);
+                let n = self.expr(e);
+                self.at = around;
+                return n
+            },
             ast::Expr::Unit => Expr::Unit,
             ast::Expr::Bool(b) => Expr::Bool(*b),
             ast::Expr::Char(c) => Expr::Char(u32::from(*c)),

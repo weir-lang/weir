@@ -1,0 +1,262 @@
+// Lowering on many cores. The instances a program asks for come in waves: those that `main` asks for,
+// those that these ask for, and so on, each thousands wide but the first and the last. A wave's are
+// lowered at once, by replicas of the lowering that started from the same types (`native::carry`),
+// each instance to a function apart (`native::link`); then taken in the order they were asked for.
+// Taking one asks for what it asked for, in its order, so every function, text and global has the
+// number it has where one lowering does all.
+//
+// What the whole program numbers as it is lowered (which box is of which literal, what an owner
+// stores, which continuations there are) a replica does not know: it stops there (`Cx::alone`), and
+// the instance is lowered again, in its turn, by the one that does. So is one that is refused, whose
+// refusal is then told in the order of the program.
+use std::buf::{Buf};
+use std::id::{IdMap};
+use std::map::{HashMap};
+use many::{Many, apart, each, taken};
+use refuse::{Refuse};
+use native::carry::{From, Way};
+use native::index::{ConstId, Index};
+use native::insts::{ClosureAt, HandlerAt, Inst, What};
+use native::link::{Links, append, held, suspends};
+use native::lower;
+use native::lower::{Cx, Filled};
+use native::mir::{FunId, Global, Import, Imported, Inst as Do, Mir, Static, Text, Until};
+use native::types::{TyId};
+
+// The instances a wave has at least for it to be worth the threads.
+const WAVE: usize = 64;
+
+// An instance lowered apart, by its replica's numbers.
+struct Piece {
+    mir: Mir,
+    // What it asked for, in its order.
+    asked: Buf<FunId>,
+    // The globals it made: a `const`'s, and those an initialiser fills.
+    consts: HashMap<ConstId, Global>,
+    inits: Buf<Filled>,
+    ended: Buf<(HandlerAt, TyId)>,
+    aborted: Buf<(HandlerAt, TyId)>,
+}
+
+struct Replica {
+    cx: Cx,
+    // From the lowering it is a replica of, and back.
+    down: Way,
+    back: Back,
+    // What became of its instances of the wave, by their order.
+    pieces: Buf<Option<Piece>>,
+}
+
+// What the numbers of a replica are in the lowering it is one of.
+struct Back {
+    way: Way,
+    funs: IdMap<FunId, FunId>,
+}
+
+pub struct Replicas {
+    all: Buf<Replica>,
+}
+
+// An instance a replica cannot lower is left to the one lowering that can.
+handler Left for Refuse -> Option<Piece> {
+    fn outside(_what, _unit) {}
+    fn stop() {
+        None
+    }
+}
+
+impl Replicas {
+    // None yet: the first wave makes them.
+    pub fn new() -> Replicas with Alloc {
+        Replicas { all: Buf::new() }
+    }
+
+    // Lowers the instances asked for and not lowered, where that is work for many. Whether it was.
+    pub fn wave(&mut self, cx: &mut Cx, idx: &Index, m: &mut Mir) -> Bool with
+        Many,
+        Lock portable,
+        Alloc {alloc: tail} portable,
+        Panic portable,
+        Refuse,
+    {
+        let n = width();
+        // A pool's number is the program's, and so is every region it is named by. And a type's is
+        // where `Mir::told` names it.
+        if n < 2 || idx.pooled || m.tells { return false };
+        let (from, to) = (m.funs.len(), cx.insts.count());
+        if to - from < WAVE { return false };
+        while self.all.len() < n { self.all.push(Replica::new(cx)) };
+        let (of, tracks) = (From { idx, cx }, m.tracks);
+        let cells = apart(&mut self.all);
+        self.all = each(n, |k| {
+            let r = taken(&cells[k]);
+            r.lower(of, from + k, to, n, tracks);
+            r
+        });
+        for i in from..to {
+            let next = cx.insts.next().expect("an instance of the wave");
+            if !self.all[(i - from) % n].tells((i - from) / n, cx, idx, m) {
+                lower::one(cx, idx, next, m)
+            }
+        };
+        true
+    }
+
+    // Tells `cx` what the replicas learnt that is of no one instance.
+    pub fn end(&mut self, cx: &mut Cx, idx: &Index) with Alloc, Panic, Refuse {
+        for r in &mut self.all { r.ends(cx, idx) }
+    }
+}
+
+impl Replica {
+    fn new(cx: &Cx) -> Replica with Alloc, Panic {
+        Replica {
+            cx: cx.replica(),
+            down: Way::new(cx),
+            back: Back { way: Way::new(cx), funs: IdMap::new() },
+            pieces: Buf::new(),
+        }
+    }
+
+    // Lowers each `step`th instance of `of` from `from` up to `to`.
+    fn lower(&mut self, of: From, from: usize, to: usize, step: usize, tracks: Bool) with
+        Alloc {alloc: tail},
+        Panic,
+    {
+        self.pieces.clear();
+        let i = from;
+        while i < to {
+            let p = with Left { self.piece(of, of.cx.insts.inst(FunId(i.wrap::<u32>())), tracks) };
+            self.cx.forget();
+            self.pieces.push(p);
+            i += step
+        }
+    }
+
+    // Puts its `n`th instance of the wave into the program, if it lowered that.
+    fn tells(&mut self, n: usize, cx: &mut Cx, idx: &Index, m: &mut Mir) -> Bool with
+        Alloc,
+        Panic,
+        Refuse,
+    {
+        let p = self.pieces[n].take() ?? return false;
+        give(p, &self.cx, &mut self.back, cx, idx, m);
+        true
+    }
+
+    fn ends(&mut self, cx: &mut Cx, idx: &Index) with Alloc, Panic, Refuse {
+        kept(&self.cx, &mut self.back.way, cx, idx);
+        cx.holds = cx.holds.or(self.cx.holds)
+    }
+
+    fn piece(&mut self, of: From, i: Inst, tracks: Bool) -> Option<Piece> with
+        Alloc {alloc: tail},
+        Panic,
+        Refuse,
+    {
+        // Each of these is written with what the whole program has.
+        match i.what {
+            What::Fn(_) | What::Clause(_, _) | What::Raise(_, _, _) | What::Finally(_) => (),
+            What::Glue(_) | What::Backing(_) => (),
+            What::Closure(c) if !of.cx.insts.closure_of(c).any => (),
+            _ => return None,
+        };
+        let i = i.carried(&mut self.down, of, &mut self.cx);
+        self.cx.insts.asked.clear();
+        let mir = Mir::new();
+        mir.tracks = tracks;
+        lower::one(&mut self.cx, of.idx, i, &mut mir);
+        if mir.code.iter().any(|i| suspends(*i)) { return None };
+        Some(Piece {
+            mir,
+            asked: self.cx.insts.asked.clone(),
+            consts: replace(&mut self.cx.consts, HashMap::new()),
+            inits: replace(&mut self.cx.inits, Buf::new()),
+            ended: replace(&mut self.cx.ended, Buf::new()),
+            aborted: replace(&mut self.cx.aborted, Buf::new()),
+        })
+    }
+}
+
+// Puts `p`, which `own` lowered, into the program as the next function of `m`.
+fn give(p: Piece, own: &Cx, back: &mut Back, cx: &mut Cx, idx: &Index, m: &mut Mir) with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let texts: Buf<Text> = Buf::with_capacity(p.mir.texts.len());
+    for t in p.mir.texts.iter() { texts.push(m.text(t.as_bytes())) };
+    let of = From { idx, cx: own };
+    for &f in &p.asked {
+        if back.funs.contains_key(f) { continue };
+        let i = own.insts.inst(f).carried(&mut back.way, of, cx);
+        back.funs.insert(f, cx.insts.want(i));
+    };
+    let imports: Buf<Import> = Buf::new();
+    for c in p.mir.imports.iter() {
+        let (symbol, params) = (texts[c.symbol.index()], texts[c.params.index()]);
+        imports.push(m.import(Imported { symbol, params, ..*c }))
+    };
+    for &i in &p.mir.code {
+        if let Do::Lent(_, Until::Closure(c)) | Do::Over(_, _, Until::Closure(c)) = i {
+            ClosureAt(c).carried(&mut back.way, of, cx);
+        }
+    };
+    let globals: Buf<Global> = Buf::new();
+    for (g, s) in p.mir.globals.enumerate() {
+        let by = links(&texts, &globals, &imports, back);
+        let g = global_of(&p, g, cx, by) ?? made(&p, g, *s, cx, m, by);
+        globals.push(g)
+    };
+    append(m, &p.mir, links(&texts, &globals, &imports, back));
+    for &(h, t) in &p.ended {
+        let at = (h.carried(&mut back.way, of, cx), t.carried(&mut back.way, of, cx));
+        cx.ended.push(at)
+    };
+    for &(h, t) in &p.aborted {
+        let at = (h.carried(&mut back.way, of, cx), t.carried(&mut back.way, of, cx));
+        cx.aborted.push(at)
+    }
+}
+
+// Has `cx` keep the closures that `own` found a task may lead to.
+fn kept(own: &Cx, way: &mut Way, cx: &mut Cx, idx: &Index) with Alloc, Panic, Refuse {
+    let of = From { idx, cx: own };
+    for c in own.insts.kept.iter() {
+        let c = ClosureAt(c).carried(way, of, cx);
+        cx.insts.keep(c)
+    }
+}
+
+fn links(texts: &[Text], globals: &[Global], imports: &[Import], back: &Back) -> Links {
+    Links { texts, globals, imports, funs: &back.funs, closures: back.way.closures() }
+}
+
+// The `const` whose global `g` of `p` is.
+fn const_of(p: &Piece, g: Global) -> Option<ConstId> {
+    for (&c, &at) in p.consts.iter() { if at == g { return Some(c) } };
+    None
+}
+
+// The program's global that is `g` of `p`, where another function made it.
+fn global_of(p: &Piece, g: Global, cx: &Cx, by: Links) -> Option<Global> with Panic {
+    if let Some(c) = const_of(p, g) { if let Some(&g) = cx.consts.get(&c) { return Some(g) } };
+    let f = by.fun(p.inits.iter().find(|f| f.global == g)?.by);
+    Some(cx.inits.iter().find(|i| i.by == f)?.global)
+}
+
+// Global `g` of `p` made the program's.
+fn made(p: &Piece, g: Global, s: Static, cx: &mut Cx, m: &mut Mir, by: Links) -> Global with
+    Alloc,
+    Panic,
+{
+    let value = if let Some(run) = s.value { Some(held(m, &p.mir, run, by)) } else { None };
+    let own = m.globals.push(Static { value, ..s });
+    if let Some(f) = p.inits.iter().find(|f| f.global == g) {
+        cx.inits.push(Filled { global: own, by: by.fun(f.by) })
+    };
+    if let Some(c) = const_of(p, g) {
+        cx.consts.insert(c, own);
+    };
+    own
+}

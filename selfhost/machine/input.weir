@@ -1,0 +1,188 @@
+// An ELF file as the linker reads it: an object to link, or a shared library whose names it uses.
+// Nothing is copied: a table's row is read where it lies.
+use std::buf::{Buf};
+
+// What a part of the file, a section, is.
+pub const PROGBITS: u32 = 1;
+pub const SYMTAB: u32 = 2;
+pub const RELA: u32 = 4;
+pub const NOTE: u32 = 7;
+pub const NOBITS: u32 = 8;
+pub const DYNSYM: u32 = 11;
+pub const INIT_ARRAY: u32 = 14;
+const DYNAMIC: u32 = 6;
+const VERSIONS: u32 = 0x6FFF_FFFD;
+const VERSIONED: u32 = 0x6FFF_FFFF;
+
+pub struct Part: forget copy {
+    name: usize,
+    pub sort: u32,
+    pub flags: u64,
+    pub at: usize,
+    pub size: usize,
+    pub link: usize,
+    pub info: usize,
+    pub align: usize,
+}
+
+pub struct File {
+    // Whether it is a shared library.
+    pub library: Bool,
+    pub bytes: Buf<u8>,
+    pub parts: Buf<Part>,
+    // Where the parts' names are, and the part that holds the symbols.
+    names: usize,
+    symbols: Option<Part>,
+}
+
+// A symbol: its section is 0 where another file has it.
+pub struct Entry: forget copy {
+    pub name: usize,
+    pub weak: Bool,
+    pub shared: Bool,
+    // 1 data, 2 a function, 3 a section, 4 a file's name, 6 a thread's own.
+    pub sort: u8,
+    pub section: usize,
+    pub value: u64,
+    pub size: u64,
+}
+
+pub struct Fix: forget copy {
+    pub at: usize,
+    pub kind: u32,
+    pub symbol: usize,
+    pub addend: i64,
+}
+
+fn word(b: &[u8], at: usize) -> usize with Panic {
+    load_le::<u64>(b, at).wrap::<usize>()
+}
+
+fn half(b: &[u8], at: usize) -> usize with Panic {
+    usize::from(load_le::<u16>(b, at))
+}
+
+fn four(b: &[u8], at: usize) -> usize with Panic {
+    usize::from(load_le::<u32>(b, at))
+}
+
+// The bytes from `at` to the next NUL.
+fn string(b: &[u8], at: usize) -> &[u8] with Panic {
+    let rest = &b[at..];
+    &rest[..rest.find_byte(0) ?? rest.len()]
+}
+
+impl File {
+    // The file `bytes`; `None` where they are no ELF file of `machine`, by its number there.
+    pub fn read(bytes: Buf<u8>, machine: u16) -> Option<File> with Alloc, Panic {
+        let b = &bytes[..];
+        if b.len() < 64
+            || !b.starts_with(b"\x7FELF\x02\x01")
+            || half(b, 18) != usize::from(machine)
+        {
+            return None
+        };
+        let parts: Buf<Part> = Buf::new();
+        let (table, count) = (word(b, 40), half(b, 60));
+        let symbols: Option<Part> = None;
+        for k in 0..count {
+            let h = &b[table + 64 * k..table + 64 * k + 64];
+            let p = Part {
+                name: four(h, 0),
+                sort: load_le::<u32>(h, 4),
+                flags: load_le::<u64>(h, 8),
+                at: word(h, 24),
+                size: word(h, 32),
+                link: four(h, 40),
+                info: four(h, 44),
+                align: word(h, 48),
+            };
+            // A library's are those its versions number.
+            if p.sort == DYNSYM || p.sort == SYMTAB && symbols is None { symbols = Some(p) };
+            parts.push(p)
+        }
+        let names = if 0 < count { parts[half(b, 62)].at } else { 0 };
+        Some(File { library: half(b, 16) == 3, bytes, parts, names, symbols })
+    }
+
+    pub fn part_name(&self, p: Part) -> &[u8] with Panic {
+        string(&self.bytes, self.names + p.name)
+    }
+
+    // How many symbols it has, and how many of them, the first, are its own alone.
+    pub fn count(&self) -> (usize, usize) {
+        if let Some(p) = self.symbols { (p.size / 24, p.info) } else { (0, 0) }
+    }
+
+    pub fn entry(&self, n: usize) -> Entry with Panic {
+        let p = self.symbols.expect("a file with symbols");
+        let at = p.at + 24 * n;
+        let e = &self.bytes[at..at + 24];
+        Entry {
+            name: self.parts[p.link].at + four(e, 0),
+            weak: e[4] >> 4 == 2,
+            shared: e[4] >> 4 != 0,
+            sort: e[4] & 15,
+            section: half(e, 6),
+            value: load_le::<u64>(e, 8),
+            size: load_le::<u64>(e, 16),
+        }
+    }
+
+    pub fn name(&self, e: Entry) -> &[u8] with Panic {
+        string(&self.bytes, e.name)
+    }
+
+    // Relocation `n` of the part `p`.
+    pub fn fix(&self, p: Part, n: usize) -> Fix with Panic {
+        let at = p.at + 24 * n;
+        let e = &self.bytes[at..at + 24];
+        Fix {
+            at: word(e, 0),
+            kind: load_le::<u32>(e, 8),
+            symbol: four(e, 12),
+            addend: load_le::<i64>(e, 16),
+        }
+    }
+
+    fn part(&self, sort: u32) -> Option<Part> {
+        self.parts.iter().find(|p| p.sort == sort).copied()
+    }
+
+    // The name a program asks for the library by.
+    pub fn soname(&self) -> Option<&[u8]> with Panic {
+        let p = self.part(DYNAMIC)?;
+        for n in 0..p.size / 16 {
+            let row = p.at + 16 * n;
+            if word(&self.bytes, row) == 14 {
+                let at = self.parts[p.link].at + word(&self.bytes, row + 8);
+                return Some(string(&self.bytes, at))
+            }
+        }
+        None
+    }
+
+    // The version symbol `n` of a library has, by its number, where it has one; `None` for one of
+    // an older version than the name alone means.
+    pub fn version(&self, n: usize) -> Option<usize> with Panic {
+        let p = self.part(VERSIONED) ?? return Some(1);
+        let v = half(&self.bytes, p.at + 2 * n);
+        if v & 0x8000 == 0 { Some(v) } else { None }
+    }
+
+    // The name of version `v`.
+    pub fn version_name(&self, v: usize) -> Option<&[u8]> with Panic {
+        let p = self.part(VERSIONS)?;
+        let b = &self.bytes[..];
+        let at = p.at;
+        loop {
+            if half(b, at + 4) == v {
+                let first = at + four(b, at + 12);
+                return Some(string(b, self.parts[p.link].at + four(b, first)))
+            };
+            let next = four(b, at + 16);
+            if next == 0 { return None };
+            at += next
+        }
+    }
+}

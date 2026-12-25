@@ -7,7 +7,7 @@ use native::index::{Index, ExprId, Call, CapUse, Item, Name, EffectId};
 use native::lower::{Cx, Bound};
 use native::layout::{Tag};
 use native::insts::{Cap};
-use native::expr::{Out, To, expr};
+use native::expr::{Out, To, expr, written_at};
 use native::call::{capability, perform_on};
 use native::pool::{moved};
 use native::mir::{Code, Val, Rep, Rt, Test, Label, Inst as Do, load, past, test, first, second};
@@ -27,6 +27,20 @@ pub fn store(cx: &mut Cx, idx: &Index, t: TyId, v: Val, p: Val) with Alloc, Pani
         r => put(Do::Store(r, v, p, l.align)),
     };
     if l.pools { moved(cx, idx, t, p) }
+}
+
+// The address of `v` of type `t`: a slot of its own for one held in a register.
+pub fn address_of(cx: &mut Cx, idx: &Index, t: TyId, v: Val) -> Val with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let l = cx.layout(idx, t);
+    if l.rep is Rep::Memory { return v };
+    let at = Val::Slot(slot(l.size, l.align));
+    put(Do::Store(l.rep, v, at, l.align));
+    at
 }
 
 // Where a `Memory` value of type `t` for `to` is written.
@@ -95,6 +109,7 @@ pub fn is_variant(cx: &Cx, t: TyId, v: u32, p: Val) -> Val with Panic, Code {
 pub struct Choice: linear {
     ty: TyId,
     at: Val,
+    to: To,
     none: Label,
     done: Label,
 }
@@ -115,12 +130,12 @@ pub fn if_some(cx: &mut Cx, idx: &Index, elem: TyId, ok: Val, to: To) -> Choice 
     let (then, none, done) = (label(), label(), label());
     put(Do::Branch(ok, then, none));
     put(Do::Label(then));
-    Choice { ty, at, none, done }
+    Choice { ty, at, to, none, done }
 }
 
 // `Some(v)` where the code `if_some` started ends, else `None`.
 pub fn some(cx: &mut Cx, idx: &Index, c: Choice, v: Val) -> Out with Alloc, Panic, Code, Refuse {
-    let Choice { ty, at, none, done } = c;
+    let Choice { ty, at, to, none, done } = c;
     cx.layout(idx, ty);
     let f = cx.layouts.part(idx, &mut cx.types, ty, SOME, 0);
     store(cx, idx, f.ty, v, past(at, f.at));
@@ -130,7 +145,7 @@ pub fn some(cx: &mut Cx, idx: &Index, c: Choice, v: Val) -> Out with Alloc, Pani
     mark(cx, ty, NONE, at);
     put(Do::Jump(done));
     put(Do::Label(done));
-    Out { ty, val: at }
+    written_at(cx, idx, ty, at, to)
 }
 
 // A loop over `0..n`, in the turn whose index is `at`, which `next_turn` ends.
@@ -159,8 +174,13 @@ pub fn count_to(n: Val) -> Turn with Code {
 }
 
 pub fn next_turn(t: Turn) with Code {
-    let Turn { at, count, again, done } = t;
-    let i = native::mir::bin(native::mir::Bin::Add, Rep::I64, at, Val::Bits(1));
+    let Turn { count, again, done, .. } = t;
+    let i = native::mir::bin(
+        native::mir::Bin::Add,
+        Rep::I64,
+        load(Rep::I64, count, 8),
+        Val::Bits(1),
+    );
     put(Do::Store(Rep::I64, i, count, 8));
     put(Do::Jump(again));
     put(Do::Label(done))
@@ -233,8 +253,9 @@ pub fn panic_bounds(cx: &mut Cx, idx: &Index, c: Bound, i: Val, n: Val) with
     Code,
     Refuse,
 {
+    cx.bounded(true);
     if is_root(c) {
-        runtime(Rt::FatalBounds, &[i, n, Val::Null], None);
+        runtime(Rt::FatalBounds, &[i, n, c.word], None);
         put(Do::Unreachable)
     } else {
         panic_with(cx, idx, c, Val::Text(text(OOB.as_bytes())))
@@ -249,7 +270,7 @@ pub fn panic_detail(cx: &mut Cx, idx: &Index, c: Bound, m: Val, p: Val, n: Val) 
     Refuse,
 {
     if is_root(c) {
-        runtime(Rt::FatalDetail, &[m, p, n, Val::Null], None);
+        runtime(Rt::FatalDetail, &[m, p, n, c.word], None);
         put(Do::Unreachable)
     } else {
         panic_with(cx, idx, c, m)
@@ -279,7 +300,7 @@ pub fn trap_bounds(cx: &mut Cx, idx: &Index, c: Option<Bound>, i: Val, n: Val) w
     Code,
     Refuse,
 {
-    let c = c ?? return;
+    let Some(c) = c else { return cx.bounded(false) };
     let (trap, on) = (label(), label());
     put(Do::Branch(test(Test::LeU, Rep::I64, n, i), trap, on));
     put(Do::Label(trap));

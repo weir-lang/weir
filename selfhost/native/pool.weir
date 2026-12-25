@@ -12,15 +12,17 @@
 // number for two pools, and a recursion that hands on a handle of a pool of its own needs no more
 // numbers than are in view at once, so its instances are finitely many.
 use std::buf::{Buf};
+use std::id::{BitSet};
 use std::map::{HashMap};
 use table::{Span, List, rows};
 use builtin::{Generational};
-use native::types::{TyId, Ty, Region, Names, EnvId, Stored, POOLS, BOOL, NEVER, ROOT};
-use native::index::{Index, Call, CapUse, ExprId, VarId, Sort};
+use native::types::{TyId, Ty, Region, EnvId, Stored, BOOL, NEVER, ROOT};
+use native::index::{Index, Call, CapUse, Closure, ExprId, VarId, Sort};
 use native::insts::{Cap, ClosureAt, HandlerAt, Inst, What};
 use native::lower::{Cx, Part};
 use native::layout::{guarded};
 use native::call::{capability};
+use native::closure::{with_regions};
 use native::drop::{dropped};
 use native::expr::{Out, To, DEAD, deliver, dispatch, expr, holder, place, read_at, through};
 use native::tracked::{backing_of, joined, kind_of, may_hold, note, opened};
@@ -40,13 +42,13 @@ const NODE: u64 = 8;
 
 // The pools the unit being lowered knows, and where the cell of each it may read is.
 pub struct Pools {
-    known: Names,
+    known: BitSet<u32>,
     cells: Buf<Cell>,
     // The unit's pools whose cells it is handed.
-    handed: Names,
+    handed: BitSet<u32>,
     // What each handler and closure instance reaches.
-    handlers: HashMap<HandlerAt, Names>,
-    closures: HashMap<ClosureAt, Names>,
+    handlers: HashMap<HandlerAt, BitSet<u32>>,
+    closures: HashMap<ClosureAt, BitSet<u32>>,
 }
 
 struct Cell: forget copy {
@@ -57,86 +59,111 @@ struct Cell: forget copy {
 impl Pools {
     pub fn new() -> Pools with Alloc {
         Pools {
-            known: Names::NONE,
+            known: BitSet::new(),
             cells: Buf::new(),
-            handed: Names::NONE,
+            handed: BitSet::new(),
             handlers: HashMap::new(),
             closures: HashMap::new(),
         }
     }
 }
 
-// The pools a unit names through its handlers `caps`.
-fn through_caps(cx: &mut Cx, caps: List<Cap>) -> Names with Alloc, Panic {
-    let n = Names::NONE;
+// Each of these adds to `out` the pools a unit names through what it is given: its handlers
+// `caps`.
+fn through_caps(cx: &mut Cx, caps: List<Cap>, out: &mut BitSet<u32>) with Alloc, Panic {
     for i in 0..cx.insts.caps_of(caps).len() {
         let c = cx.insts.caps_of(caps)[i];
-        n = n.union(of_cap(cx, c))
+        of_cap(cx, c, out)
     }
-    n
 }
 
-fn of_cap(cx: &mut Cx, c: Cap) -> Names with Alloc, Panic {
+fn of_cap(cx: &mut Cx, c: Cap, out: &mut BitSet<u32>) with Alloc, Panic {
     match c {
-        Cap::Handler(h) => of_handler(cx, h),
-        Cap::Pool(p) => Names::one(p),
-        Cap::Root(_) | Cap::Arena => Names::NONE,
+        Cap::Handler(h) => of_handler(cx, h, out),
+        Cap::Pool(p) => {
+            out.insert(p);
+        },
+        Cap::Root(_) | Cap::Arena => (),
     }
 }
 
-fn through_fns(cx: &mut Cx, fns: List<ClosureAt>) -> Names with Alloc, Panic {
-    let n = Names::NONE;
+fn through_fns(cx: &mut Cx, fns: List<ClosureAt>, out: &mut BitSet<u32>) with Alloc, Panic {
     for i in 0..cx.insts.fns_of(fns).len() {
         let c = cx.insts.fns_of(fns)[i];
-        n = n.union(of_closure(cx, c))
+        of_closure(cx, c, out)
     }
-    n
 }
 
-fn of_handler(cx: &mut Cx, h: HandlerAt) -> Names with Alloc, Panic {
-    if let Some(&n) = cx.pools.handlers.get(&h) { return n };
+fn of_handler(cx: &mut Cx, h: HandlerAt, out: &mut BitSet<u32>) with Alloc, Panic {
+    if let Some(n) = cx.pools.handlers.get(&h) {
+        out.union_with(n);
+        return
+    };
     let i = cx.insts.handler_of(h);
     let env = cx.types.env_of(i.env);
-    let n = cx.types.names_of(env).union(through_caps(cx, i.caps));
+    let n: BitSet<u32> = BitSet::new();
+    cx.types.names_of(env, &mut n);
+    through_caps(cx, i.caps, &mut n);
+    out.union_with(&n);
     cx.pools.handlers.insert(h, n);
-    n
 }
 
-fn of_closure(cx: &mut Cx, c: ClosureAt) -> Names with Alloc, Panic {
-    if let Some(&n) = cx.pools.closures.get(&c) { return n };
+// One that is whichever of its literal's names none: its value holds the cells (`carried`).
+fn of_closure(cx: &mut Cx, c: ClosureAt, out: &mut BitSet<u32>) with Alloc, Panic {
+    if cx.insts.closure_of(c).any { return };
+    if let Some(n) = cx.pools.closures.get(&c) {
+        out.union_with(n);
+        return
+    };
     let i = cx.insts.closure_of(c);
     let env = cx.types.env_of(i.env);
-    let n = cx.types.names_of(env).union(through_caps(cx, i.given)).union(through_fns(cx, i.fns));
+    let n: BitSet<u32> = BitSet::new();
+    cx.types.names_of(env, &mut n);
+    through_caps(cx, i.given, &mut n);
+    through_fns(cx, i.fns, &mut n);
     for k in 0..cx.types.tys(i.vars).len() {
         let t = cx.types.tys(i.vars)[k];
-        n = n.union(cx.types.names(t))
+        cx.types.names(t, &mut n)
     };
-    if let Some(h) = i.frame { n = n.union(of_handler(cx, h)) };
+    if let Some(h) = i.frame { of_handler(cx, h, &mut n) };
+    out.union_with(&n);
     cx.pools.closures.insert(c, n);
-    n
 }
 
 // The pools instance `i` names, however deep.
-fn reached(cx: &mut Cx, i: Inst) -> Names with Alloc, Panic {
-    if !cx.types.numbered { return Names::NONE };
+fn reached(cx: &mut Cx, i: Inst) -> BitSet<u32> with Alloc, Panic {
+    let n: BitSet<u32> = BitSet::new();
+    if !cx.types.numbered { return n };
     let env = cx.types.env_of(i.env);
-    let n = cx.types.names_of(env).union(through_caps(cx, i.caps)).union(through_fns(cx, i.fns));
-    n.union(match i.what {
-        What::Clause(h, _) | What::Finally(h) | What::Drive(h, _) => of_handler(cx, h),
-        What::Backing(c) => of_cap(cx, c),
-        What::Raise(h, _, t) => of_handler(cx, h).union(cx.types.names(t)),
+    cx.types.names_of(env, &mut n);
+    through_caps(cx, i.caps, &mut n);
+    through_fns(cx, i.fns, &mut n);
+    match i.what {
+        What::Clause(h, _) | What::Finally(h) | What::Drive(h, _) => of_handler(cx, h, &mut n),
+        What::Backing(c) => of_cap(cx, c, &mut n),
+        What::Raise(h, _, t) => {
+            of_handler(cx, h, &mut n);
+            cx.types.names(t, &mut n)
+        },
         What::Closure(c) | What::Branch(c, _) | What::Fork(c, _) | What::Start(c) => {
-            of_closure(cx, c)
+            of_closure(cx, c, &mut n)
         },
-        What::Task(c, h) => of_closure(cx, c).union(of_handler(cx, h)),
-        What::Glue(t) | What::Static(_, t, _) => cx.types.names(t),
-        What::Boxed(n) => {
-            let env = cx.types.env_of(cx.boxes.written_in(n));
-            cx.types.names_of(env)
+        What::Task(c, h) => {
+            of_closure(cx, c, &mut n);
+            of_handler(cx, h, &mut n)
         },
-        What::Fn(_) | What::Const(_) | What::Dispatch(_) | What::Release(_) => Names::NONE,
-        What::Emptied(_) => Names::NONE,
-    })
+        What::Glue(t) | What::Static(_, t, _) => cx.types.names(t, &mut n),
+        What::Boxed(b) => {
+            let env = cx.types.env_of(cx.boxes.written_in(b));
+            cx.types.names_of(env, &mut n)
+        },
+        What::Fn(_)
+        | What::Const(_)
+        | What::Dispatch(_)
+        | What::Release(_)
+        | What::Emptied(_) => (),
+    };
+    n
 }
 
 // The environment of the release of an owner whose values are at home in region `home`, an arena's
@@ -145,22 +172,101 @@ pub fn reaching(cx: &mut Cx, home: Option<Region>) -> EnvId with Alloc, Panic {
     if !cx.types.numbered && home is None { return ROOT };
     let regions: Buf<Region> = Buf::new();
     regions.push(home ?? Region::Arena);
-    for name in 0..POOLS {
-        if cx.pools.cells.iter().any(|c| c.name == name) { regions.push(Region::Pool(name)) }
+    let here: BitSet<u32> = BitSet::new();
+    for c in &cx.pools.cells {
+        here.insert(c.name);
     };
+    for name in here.iter() { regions.push(Region::Pool(name)) };
     let e = cx.types.env_of(ROOT);
     e.regions = cx.types.region_list(&regions);
     cx.types.env(e)
 }
 
-// Those of `reached` whose cells its function takes: none where the runtime, or a call that does
-// not know which function it is of, makes the call.
-fn handed(cx: &mut Cx, i: Inst) -> Names with Alloc, Panic {
+// Those of `reached` whose cells its function takes: none where the runtime makes the call, and
+// where a call does not know which literal it is of, those its handlers name. Such a call says
+// the others by their places in its signature (`tabled`).
+fn handed(cx: &mut Cx, i: Inst) -> BitSet<u32> with Alloc, Panic {
     match i.what {
-        What::Backing(_) | What::Const(_) | What::Static(_, _, _) | What::Fork(_, _) => Names::NONE,
-        What::Boxed(_) | What::Dispatch(_) | What::Release(_) => Names::NONE,
+        What::Backing(_) | What::Const(_) | What::Static(_, _, _) | What::Fork(_, _) => {
+            BitSet::new()
+        },
+        What::Boxed(_) | What::Dispatch(_) | What::Release(_) => {
+            let n: BitSet<u32> = BitSet::new();
+            if cx.types.numbered { through_caps(cx, i.caps, &mut n) };
+            n
+        },
         _ => reached(cx, i),
     }
+}
+
+// A call of a box of parameters `params` and result `ret`, whose arguments' types are `given`:
+// where the cell of the region at each of the signature's places is, and the result's type here. A
+// region no pool here is known by has a cell of its own, for an owner that is handed over.
+pub fn tabled(cx: &mut Cx, idx: &Index, params: List<TyId>, ret: TyId, given: &[TyId]) -> (
+    Val,
+    TyId,
+) with Alloc, Panic, Code, Refuse {
+    let (at, bound): (Buf<Region>, Buf<Region>) = (Buf::new(), Buf::new());
+    let (said, here): (Buf<Region>, Buf<Region>) = (Buf::new(), Buf::new());
+    for t in given, k in 0.. {
+        if let Ty::Gen(r, _) = cx.types.get(*t) { if !(r is Region::Pool(_)) { unknown(cx, idx) } };
+        said.clear();
+        here.clear();
+        cx.types.places(cx.types.tys(params)[k], &mut said);
+        cx.types.places(*t, &mut here);
+        for r in &said, j in 0.. {
+            // A value that fixes no region is of the one the signature says.
+            let known = if here.len() == said.len() { here[j] } else { *r };
+            if *r is Region::Pool(_) && !(known is Region::Pool(_)) { known = *r };
+            if let Region::Brought(i) = *r {
+                let i = usize::from(i);
+                while bound.len() <= i { bound.push(Region::Elsewhere) };
+                if !(bound[i] is Region::Pool(_)) { bound[i] = known }
+            };
+            at.push(known)
+        }
+    };
+    let ret = cx.types.brought(ret, &bound);
+    if !idx.pooled { return (Val::Null, ret) };
+    cx.types.places(ret, &mut at);
+    if at.is_empty() { return (Val::Null, ret) };
+    let table = Val::Slot(slot(8 * u64::from(at.len()), 8));
+    for r in &at, i in 0u64.. {
+        let c = if let Region::Pool(n) = *r { cell(cx, idx, n) } else { Val::Slot(slot(8, 8)) };
+        put(Do::Store(Rep::Ptr, c, past(table, 8 * i), 8))
+    };
+    (table, ret)
+}
+
+// Takes from `table`, which `tabled` made, the cells of the pools that the types `tys` name, a
+// box's parameters and its result.
+pub fn untabled(cx: &mut Cx, tys: &[TyId], table: Val) with Alloc, Panic, Code {
+    let at: Buf<Region> = Buf::new();
+    for t in tys { cx.types.places(*t, &mut at) };
+    let seen: BitSet<u32> = BitSet::new();
+    for r in &at, i in 0u64.. {
+        let Region::Pool(name) = *r else { continue };
+        if !seen.insert(name) { continue };
+        cx.pools.cells.push(Cell { name, at: load(Rep::Ptr, past(table, 8 * i), 8) })
+    }
+}
+
+// The environment `env` of the boxed literal `l` in the function that is its body: each region a
+// call brings has a number of its own, as has a pool that `env` knows by a number the handlers of
+// the call have for one of theirs.
+pub fn boxed_env(cx: &mut Cx, idx: &Index, l: Closure, env: EnvId) -> EnvId with Alloc, Panic {
+    if !idx.pooled { return env };
+    let names: BitSet<u32> = BitSet::new();
+    let e = cx.types.env_of(env);
+    cx.types.names_of(e, &mut names);
+    for n in names.iter() {
+        if !cx.pools.handed.contains(n) { continue };
+        let to = fresh(cx);
+        env = cx.types.renamed_env(env, Region::Pool(n), to)
+    };
+    let own: Buf<Region> = Buf::new();
+    for _ in 0..l.regions { own.push(fresh(cx)) };
+    with_regions(cx, l, env, &own)
 }
 
 // Forgets the last unit's pools and starts with those instance `i` names.
@@ -172,8 +278,7 @@ pub fn begin_unit(cx: &mut Cx, i: Inst) with Alloc, Panic {
 
 // Ends the parameters `params` of the unit's function with its cells.
 pub fn take_cells(cx: &mut Cx, params: &mut Buf<Rep>) with Alloc, Panic {
-    let left = cx.pools.handed;
-    while let Some(name) = left.pop() {
+    for name in cx.pools.handed.iter() {
         let at = Val::Param(u32::try_from(params.len()).expect("few parameters"));
         cx.pools.cells.push(Cell { name, at });
         params.push(Rep::Ptr)
@@ -184,10 +289,9 @@ pub fn take_cells(cx: &mut Cx, params: &mut Buf<Rep>) with Alloc, Panic {
 // many of them are before its cells.
 pub fn retake_cells(cx: &mut Cx, params: usize) -> u32 with Alloc, Panic {
     let at = u32::try_from(params).expect("few parameters");
-    let own = at - cx.pools.handed.count();
+    let own = at - u32::try_from(cx.pools.handed.len()).expect("few cells");
     let next = own;
-    let left = cx.pools.handed;
-    while let Some(name) = left.pop() {
+    for name in cx.pools.handed.iter() {
         cx.pools.cells.push(Cell { name, at: Val::Param(next) });
         next += 1
     };
@@ -202,7 +306,7 @@ pub fn hand_cells(cx: &mut Cx, idx: &Index, f: FunId, args: &mut Buf<Val>) with
 {
     if !cx.types.numbered { return };
     let names = handed(cx, cx.insts.inst(f));
-    while let Some(n) = names.pop() { args.push(cell(cx, idx, n)) }
+    for n in names.iter() { args.push(cell(cx, idx, n)) }
 }
 
 // The one word the runtime hands a call of `f`, whose environment is `env`: that, or where it is
@@ -213,21 +317,78 @@ pub fn bundled(cx: &mut Cx, idx: &Index, f: FunId, env: Val) -> Val with
     Code,
     Refuse,
 {
-    let all: Buf<Val> = Buf::new();
-    all.push(env);
-    hand_cells(cx, idx, f, &mut all);
-    if all.len() == 1 { return env };
-    let p = Val::Slot(slot(8 * u64::from(all.len()), 8));
-    for v in &all, i in 0u64.. { put(Do::Store(Rep::Ptr, *v, past(p, 8 * i), 8)) };
-    p
+    let names = handed(cx, cx.insts.inst(f));
+    bundle(cx, idx, &names, env)
 }
 
 // The environment in what `bundled` made for `f`, whose cells are this unit's from here on.
 pub fn unbundled(cx: &mut Cx, f: FunId, p: Val) -> Val with Alloc, Panic, Code {
     let names = handed(cx, cx.insts.inst(f));
+    unbundle(cx, &names, p)
+}
+
+// As `bundled`, of the environment of closure `c` and the cells of the pools it names, for code
+// that does not know it is that one.
+pub fn carried(cx: &mut Cx, idx: &Index, c: ClosureAt, env: Val) -> Val with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let names: BitSet<u32> = BitSet::new();
+    of_closure(cx, c, &mut names);
+    bundle(cx, idx, &names, env)
+}
+
+// The environment in what `carried` made for `c`, which a call of the instance `at` is on. Its
+// cells are this unit's until `keep_cells` is told how many it had: `held`, before.
+pub fn uncarried(cx: &mut Cx, idx: &Index, c: ClosureAt, at: Inst, p: Val) -> Val with
+    Alloc,
+    Panic,
+    Code,
+    Refuse,
+{
+    let names: BitSet<u32> = BitSet::new();
+    of_closure(cx, c, &mut names);
+    // One number for two pools: the closure's, and one the call hands it.
+    for n in reached(cx, at).iter() {
+        if names.contains(n) {
+            cx.refuse(idx, "a callback that holds a pool and is handed another, in", cx.here.unit)
+        }
+    };
+    unbundle(cx, &names, p)
+}
+
+// How many cells the unit has.
+pub fn held(cx: &Cx) -> usize {
+    cx.pools.cells.len()
+}
+
+// Forgets the unit's cells past the first `n`.
+pub fn keep_cells(cx: &mut Cx, n: usize) {
+    while n < cx.pools.cells.len() {
+        cx.pools.cells.pop();
+    }
+}
+
+fn bundle(cx: &Cx, idx: &Index, names: &BitSet<u32>, env: Val) -> Val with Panic, Code, Refuse {
+    if names.is_empty() { return env };
+    let p = Val::Slot(slot(8 * u64::from(names.len() + 1), 8));
+    // The callback that holds it may leave this block.
+    lent(p, Until::End);
+    put(Do::Store(Rep::Ptr, env, p, 8));
+    let at = 8u64;
+    for n in names.iter() {
+        put(Do::Store(Rep::Ptr, cell(cx, idx, n), past(p, at), 8));
+        at += 8
+    };
+    p
+}
+
+fn unbundle(cx: &mut Cx, names: &BitSet<u32>, p: Val) -> Val with Alloc, Panic, Code {
     if names.is_empty() { return p };
     let at = 8u64;
-    while let Some(name) = names.pop() {
+    for name in names.iter() {
         cx.pools.cells.push(Cell { name, at: load(Rep::Ptr, past(p, at), 8) });
         at += 8
     };
@@ -238,14 +399,17 @@ pub fn unbundled(cx: &mut Cx, f: FunId, p: Val) -> Val with Alloc, Panic, Code {
 // one it was handed, whose function may have returned.
 pub fn moved_here(cx: &mut Cx, idx: &Index, t: TyId, p: Val) with Alloc, Panic, Code, Refuse {
     if !cx.layout(idx, t).pools { return };
-    let names = cx.types.names(t);
-    while let Some(name) = names.pop() {
-        cx.pools.cells.push(Cell { name, at: Val::Slot(slot(8, 8)) })
+    let names: BitSet<u32> = BitSet::new();
+    cx.types.names(t, &mut names);
+    for name in names.iter() {
+        let at = Val::Slot(slot(8, 8));
+        lent(at, Until::End);
+        cx.pools.cells.push(Cell { name, at })
     };
     moved(cx, idx, t, p)
 }
 
-fn cell(cx: &Cx, idx: &Index, name: u32) -> Val with Alloc, Panic, Refuse {
+fn cell(cx: &Cx, idx: &Index, name: u32) -> Val with Panic, Refuse {
     for c in cx.pools.cells.iter().rev() { if c.name == name { return c.at } };
     cx.refuse(
         idx,
@@ -255,20 +419,36 @@ fn cell(cx: &Cx, idx: &Index, name: u32) -> Val with Alloc, Panic, Refuse {
 }
 
 // Names the pool whose header is at `at`, which has no name here yet: its region.
-fn name(cx: &mut Cx, idx: &Index, at: Val) -> Region with Alloc, Panic, Code, Refuse {
-    let Some(name) = cx.pools.known.free() else {
-        cx.refuse(idx, "over 64 pools known at once, in", cx.here.unit)
-    };
-    cx.types.numbered = true;
-    cx.pools.known = cx.pools.known.union(Names::one(name));
+fn name(cx: &mut Cx, at: Val) -> Region with Alloc, Panic, Code {
+    let r = fresh(cx);
+    let Region::Pool(name) = r else { Panic.panic("a pool's number") };
     let c = Val::Slot(slot(8, 8));
+    // A value of the pool's region may leave the block it was named in.
+    lent(c, Until::End);
     put(Do::Store(Rep::Ptr, at, c, 8));
     cx.pools.cells.push(Cell { name, at: c });
+    r
+}
+
+// The region of a pool by the least number the unit does not know, which it knows from here on.
+fn fresh(cx: &mut Cx) -> Region with Alloc, Panic {
+    let name = 0u32;
+    while cx.pools.known.contains(name) { name += 1 };
+    cx.types.numbered = true;
+    cx.pools.known.insert(name);
     Region::Pool(name)
 }
 
-// Where in the struct `t` the pool that owns its home is, if one does (R-Home clause 15).
+fn unknown(cx: &Cx, idx: &Index) -> ! with Panic, Refuse {
+    cx.refuse(idx, "a handle whose pool nothing here names, in", cx.here.unit)
+}
+
+// Where in the struct `t` the pool that owns its home is, if one does (R-Home clause 15); in an
+// array, that of its element: two would be of two regions, and so of two types.
 fn owner_in(cx: &mut Cx, idx: &Index, t: TyId) -> Option<u64> with Alloc, Panic, Refuse {
+    if let Ty::Array(n, u) = cx.types.get(t) {
+        return if n == 0 { None } else { owner_in(cx, idx, u) }
+    };
     let Ty::Named(d, _, _) = cx.types.get(t) else { return None };
     if !(idx.data(d).sort is Sort::Struct) || !cx.layout(idx, t).pools { return None };
     for i in 0..idx.variant(d, 0).fields.len {
@@ -276,7 +456,8 @@ fn owner_in(cx: &mut Cx, idx: &Index, t: TyId) -> Option<u64> with Alloc, Panic,
         let part = cx.layouts.part(idx, &mut cx.types, t, 0, i);
         match declared {
             Ty::Pool(Region::Home, _) => return Some(part.at),
-            Ty::Named(_, Region::Home, _) => {
+            Ty::Named(_, Region::Home, _) | Ty::Array(_, _) => {
+                if !at_home(cx, declared) { continue };
                 if let Some(at) = owner_in(cx, idx, part.ty) { return Some(part.at + at) }
             },
             _ => (),
@@ -285,12 +466,22 @@ fn owner_in(cx: &mut Cx, idx: &Index, t: TyId) -> Option<u64> with Alloc, Panic,
     None
 }
 
+// Whether the field type `t` is a struct at its holder's home, or an array of them.
+fn at_home(cx: &Cx, t: Ty) -> Bool with Panic {
+    match t {
+        Ty::Named(_, r, _) => r is Region::Home,
+        Ty::Array(_, u) => at_home(cx, cx.types.get(u)),
+        _ => false,
+    }
+}
+
 // Whether a value of type `t` owns, or leads by borrows to, a pool with no name.
 fn unnamed(cx: &mut Cx, idx: &Index, t: TyId) -> Bool with Alloc, Panic, Refuse {
     match cx.types.get(t) {
         Ty::Pool(r, _) => !(r is Region::Pool(_)),
         Ty::Named(_, r, _) => !(r is Region::Pool(_)) && owner_in(cx, idx, t).is_some(),
         Ty::Borrow(_, u) => unnamed(cx, idx, u),
+        Ty::Array(n, u) => n != 0 && unnamed(cx, idx, u),
         _ => false,
     }
 }
@@ -304,13 +495,17 @@ fn named_at(cx: &mut Cx, idx: &Index, t: TyId, p: Val) -> TyId with Alloc, Panic
             cx.types.of(Ty::Borrow(a, u))
         },
         Ty::Pool(_, s) => {
-            let r = name(cx, idx, p);
+            let r = name(cx, p);
             cx.types.of(Ty::Pool(r, s))
         },
         Ty::Named(d, _, ts) => {
             let at = owner_in(cx, idx, t).expect("a struct that owns its home");
-            let r = name(cx, idx, past(p, at));
+            let r = name(cx, past(p, at));
             cx.types.of(Ty::Named(d, r, ts))
+        },
+        Ty::Array(n, u) => {
+            let u = named_at(cx, idx, u, p);
+            cx.types.of(Ty::Array(n, u))
         },
         _ => t,
     }
@@ -341,7 +536,7 @@ pub fn owned_by(cx: &mut Cx, idx: &Index, v: VarId, t: TyId, p: Val) -> TyId wit
     if !idx.pooled || t == NEVER || !live() { return t };
     let t = named_at(cx, idx, t, p);
     let of = t;
-    while let Ty::Borrow(_, u) = cx.types.get(of) { of = u };
+    while let Ty::Borrow(_, u) | Ty::Array(_, u) = cx.types.get(of) { of = u };
     let (Ty::Pool(r, _) | Ty::Named(_, r, _)) = cx.types.get(of) else { return t };
     if !(r is Region::Pool(_)) { return t };
     let e = cx.types.env_of(cx.here.env);
@@ -355,13 +550,17 @@ pub fn owned_by(cx: &mut Cx, idx: &Index, v: VarId, t: TyId, p: Val) -> TyId wit
 
 // The value of type `t`, which holds a pool, now lies at `p`: its named pools' cells say so.
 pub fn moved(cx: &mut Cx, idx: &Index, t: TyId, p: Val) with Alloc, Panic, Code, Refuse {
-    if !live() || !cx.layout(idx, t).pools || cx.types.names(t).is_empty() { return };
+    if !live() || !cx.layout(idx, t).pools { return };
+    let names: BitSet<u32> = BitSet::new();
+    cx.types.names(t, &mut names);
+    if names.is_empty() { return };
     match cx.types.get(t) {
         Ty::Pool(Region::Pool(n), _) => put(Do::Store(Rep::Ptr, p, cell(cx, idx, n), 8)),
         Ty::Mutex(u) => {
             let at = guarded(cx.layout(idx, u));
             moved(cx, idx, u, past(p, at))
         },
+        Ty::Array(n, u) => if n != 0 { moved(cx, idx, u, p) },
         Ty::Named(d, _, _) => {
             let n = idx.data(d).variants.len;
             if n == 1 { return fields_moved(cx, idx, t, 0, p) };
@@ -438,10 +637,8 @@ fn handle(cx: &Cx, t: TyId) -> (Region, TyId) with Panic {
 }
 
 // Where the pool of region `r` is.
-fn pool_of(cx: &mut Cx, idx: &Index, r: Region) -> Val with Alloc, Panic, Code, Refuse {
-    let Region::Pool(n) = r else {
-        cx.refuse(idx, "a handle whose pool nothing here names, in", cx.here.unit)
-    };
+fn pool_of(cx: &mut Cx, idx: &Index, r: Region) -> Val with Panic, Code, Refuse {
+    let Region::Pool(n) = r else { unknown(cx, idx) };
     load(Rep::Ptr, cell(cx, idx, n), 8)
 }
 

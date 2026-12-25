@@ -10,7 +10,9 @@ use std::buf::{Buf};
 use std::map::{HashMap};
 use std::cmp::{Eq, Hash, DeriveEq, DeriveHash};
 use std::id::{BitSet, DeriveId, Id, IdMap, Interner, Table};
+use std::string::{String};
 use ast::{InlineHint, Kind};
+use place::{Places, Shown, Sources};
 use token::{IntTy, FloatTy};
 use table::{List, Span, rows};
 use native::types::{TyId, Ty, DataId, Region, Access, Types, Binds, Env, EnvId, NEVER, UNIT, NO_TYS};
@@ -152,6 +154,8 @@ pub struct Body: forget copy {
     pub vars: u32,
     pub caps: u32,
     pub loops: u32,
+    // The row of `Index::locals` of its first variable, where it has any the source names.
+    pub named: Option<usize> = None,
 }
 
 // The calls and `with`s written in a function or handler, closures' included.
@@ -162,6 +166,8 @@ pub struct Ran: forget copy {
 
 pub struct Fn: forget copy {
     pub name: Name,
+    // The symbol C calls it by.
+    pub export: Option<Name>,
     pub inline: Option<InlineHint>,
     pub generics: Generics,
     pub caps: Span<CapParam>,
@@ -208,6 +214,8 @@ pub struct Data: forget copy {
     pub consumer: Option<Name>,
     // Whether it is declared `copy`, which its arguments' types may still deny it.
     pub copy: Bool,
+    // Whether it is declared `unsafe portable`: threads may share it, whatever its pointers lead to.
+    pub shared: Bool,
 }
 
 pub struct OpDecl: forget copy {
@@ -272,9 +280,19 @@ pub struct Handler: forget copy {
     pub proves: Option<Feature>,
 }
 
-// An `extern` linked to C's.
+// What an `extern` that has no body names.
+pub enum Names: forget copy {
+    // C's function.
+    Function,
+    // The one whose address its first argument is.
+    Through,
+    // Storage, each thread's own or not: C's, or the program's, which C sees where it is `named`.
+    Static { thread: Bool, external: Bool, named: Bool },
+}
+
+// An `extern` linked to C's, or a `static`.
 pub struct Foreign: forget copy {
-    // The function's name in C.
+    pub names: Names,
     pub symbol: Name,
     pub params: Span<TyId>,
     pub ret: TyId,
@@ -462,6 +480,8 @@ pub struct Closure: forget copy {
     pub vars: Span<VarId>,
     pub given: Span<CapVar>,
     pub moves: Span<Moved>,
+    // As the enclosing body's `Body::named`.
+    pub named: usize,
 }
 
 // A local a closure moves in, among its `vars`, and what consumes it in a task that never starts.
@@ -627,12 +647,18 @@ pub struct Index {
     pub effect_ids: Buf<EffectId>,
     pub tys: Buf<TyId>,
     pub exprs: Buf<Expr>,
+    // The number of each expression's place in `places`, 0 for the prelude's.
+    pub sites: Buf<u32>,
+    pub places: Places,
+    pub texts: Sources,
     pub stmts: Buf<Stmt>,
     pub blocks: Buf<Block>,
     pub args: Buf<ExprId>,
     pub inits: Buf<Init>,
     pub cap_uses: Buf<CapUse>,
     pub vars: Buf<VarId>,
+    // The names of the variables of each body, in the order of their numbers.
+    pub locals: Buf<Name>,
     pub cap_vars: Buf<CapVar>,
     pub arms: Buf<Arm>,
     pub arm_variants: Buf<u32>,
@@ -686,12 +712,16 @@ impl Index {
             effect_ids: Buf::new(),
             tys: Buf::new(),
             exprs: Buf::new(),
+            sites: Buf::new(),
+            places: Places::new(),
+            texts: Sources::new(),
             stmts: Buf::new(),
             blocks: Buf::new(),
             args: Buf::new(),
             inits: Buf::new(),
             cap_uses: Buf::new(),
             vars: Buf::new(),
+            locals: Buf::new(),
             cap_vars: Buf::new(),
             arms: Buf::new(),
             arm_variants: Buf::new(),
@@ -780,6 +810,27 @@ impl Index {
 
     pub fn expr(&self, e: ExprId) -> Expr with Panic {
         self.exprs[usize::from(e.0)]
+    }
+
+    // Place `at` as a halt names it: `line:col`, after its file's name but in the program's first.
+    // None for one in the prelude or std, where the call into it that the program made is named.
+    pub fn site(&self, at: u32) -> Option<String> with Alloc, Panic {
+        let p = self.places.get(at)?;
+        let of = self.texts.at(p.file);
+        if of.library { return None };
+        Some(
+            if p.file == 0 {
+                String::from_fmt(&of.loc(p.lo))
+            } else {
+                String::from_fmt(&self.texts.shown(p))
+            },
+        )
+    }
+
+    // The same for a refusal, its file named whichever that is.
+    pub fn told_at(&self, at: u32) -> Option<Shown> with Panic {
+        let p = self.places.get(at)?;
+        if self.texts.at(p.file).library { None } else { Some(self.texts.shown(p)) }
     }
 
     // The place of field `n` in variant `v` of `d`.

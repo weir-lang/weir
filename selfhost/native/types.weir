@@ -6,12 +6,13 @@
 // arena's, or that of an allocator one of the instance's own capability parameters is.
 use std::buf::{Buf};
 use std::map::{HashMap};
+use std::clone::{Clone, CopyClone};
 use std::cmp::{Eq, Hash, DeriveEq, DeriveHash};
-use std::id::{DeriveId, Id, Interner, ListInterner};
+use std::id::{BitSet, DeriveId, Id, Interner, ListInterner};
 use std::slice;
 use ast::{Count};
 use token::{IntTy, FloatTy};
-use table::{List};
+use table::{List, again, relisted};
 
 pub struct TyId(pub u32): forget copy;
 
@@ -31,8 +32,9 @@ pub enum Region: forget copy {
     Arena,
     // The region of the allocator that is the unit's `i`th capability, until an instance binds it.
     Cap(u32),
-    // Handler instance `i`'s own. Two installations of one instance share it, so a destroy that
-    // finds both is refused (`native::drop::answering`).
+    // Handler instance `i`'s own. An installation inside another is of another instance
+    // (`native::with::install`); where a closure's body meets both all the same, a destroy that
+    // finds two is refused (`native::drop::answering`).
     Own(u32),
     // One no capability of the instance frees; destroying a box there is refused. Of a pool, one
     // no binder has named yet (`native::pool`).
@@ -42,6 +44,8 @@ pub enum Region: forget copy {
     // The region of the owner that the body's `i`th local is, borrows or holds, until an instance
     // binds it.
     Local(u32),
+    // In a box's signature, the `i`th region that each call of it brings.
+    Brought(u32),
 }
 
 pub enum Access: forget copy {
@@ -178,6 +182,8 @@ pub struct Env: forget copy {
     pub home: Region,
     // The regions of the pools its locals are or reach, by their numbers.
     pub locals: List<Region> = List(0),
+    // The regions a call of a box brought.
+    pub brought: List<Region> = List(0),
     // For a type of an instance: its one region that is read as another.
     pub renamed: Option<Renamed> = None,
 }
@@ -189,50 +195,6 @@ pub struct Renamed: forget copy {
 }
 
 pub struct EnvId(pub u32): forget copy;
-
-// A set of the pools a unit knows by number, all below `POOLS`.
-pub struct Names(u64): forget copy;
-
-// The most pools a unit knows at once.
-pub const POOLS: u32 = 64;
-
-impl Names {
-    pub const NONE: Names = Names(0);
-
-    pub fn one(n: u32) -> Names with Panic {
-        Names(1 << u64::from(n))
-    }
-
-    pub fn has(self, n: u32) -> Bool with Panic {
-        self.0 >> u64::from(n) & 1 != 0
-    }
-
-    pub fn union(self, o: Names) -> Names {
-        Names(self.0 | o.0)
-    }
-
-    pub fn is_empty(self) -> Bool {
-        self.0 == 0
-    }
-
-    pub fn count(self) -> u32 {
-        self.0.count_ones().wrap::<u32>()
-    }
-
-    // Takes its least number out.
-    pub fn pop(&mut self) -> Option<u32> {
-        if self.0 == 0 { return None };
-        let n = self.0.trailing_zeros().wrap::<u32>();
-        self.0 &= self.0 -% 1;
-        Some(n)
-    }
-
-    // The least number it lacks, if any is left.
-    pub fn free(self) -> Option<u32> {
-        let n = self.0.trailing_ones().wrap::<u32>();
-        if n < POOLS { Some(n) } else { None }
-    }
-}
 
 // `main`'s environment: no parameters, everything on the heap.
 pub const ROOT: EnvId = EnvId(0);
@@ -253,6 +215,8 @@ impl Eq for EnvId = DeriveEq;
 impl Hash for EnvId = DeriveHash;
 impl Eq for Read = DeriveEq;
 impl Hash for Read = DeriveHash;
+impl Clone for Read = CopyClone;
+impl Clone for TyId = CopyClone;
 
 pub struct Types {
     rows: Interner<TyId, Ty>,
@@ -264,7 +228,7 @@ pub struct Types {
     // The lengths found, by their `const`'s number.
     lengths: HashMap<u32, u64>,
     // `names`' answers, once a pool has a number.
-    pools: HashMap<TyId, Names>,
+    pools: HashMap<TyId, BitSet<u32>>,
     pub numbered: Bool,
 }
 
@@ -311,6 +275,30 @@ impl Types {
             home: no_ones,
         });
         t
+    }
+
+    // The same types by the same numbers.
+    pub fn copied(&self) -> Types with Alloc, Panic {
+        Types {
+            rows: again(&self.rows),
+            lists: relisted(&self.lists),
+            regions: relisted(&self.regions),
+            envs: again(&self.envs),
+            read: self.read.clone(),
+            lengths: self.lengths.clone(),
+            pools: self.pools.clone(),
+            numbered: self.numbered,
+        }
+    }
+
+    // How many types there are, and how many environments.
+    pub fn counts(&self) -> (u32, u32) {
+        (self.rows.len().wrap::<u32>(), self.envs.len().wrap::<u32>())
+    }
+
+    // `t` as it was made: of the length a `const` says, whether or not that is known by now.
+    pub fn row(&self, t: TyId) -> Ty with Panic {
+        *self.rows.at(t)
     }
 
     pub fn of(&mut self, t: Ty) -> TyId with Alloc, Panic {
@@ -365,6 +353,7 @@ impl Types {
             Region::Cap(i) => self.nth(e.caps, i) ?? Region::Elsewhere,
             // One that is no pool's is an arena's, the only other owner.
             Region::Local(i) => self.nth(e.locals, i) ?? Region::Arena,
+            Region::Brought(i) => self.nth(e.brought, i) ?? r,
             Region::Heap
             | Region::Arena
             | Region::Own(_)
@@ -388,6 +377,76 @@ impl Types {
             renamed: Some(Renamed { from, to }),
         });
         self.subst(t, env)
+    }
+
+    // `e`, of an instance, with region `from` read as `to`.
+    pub fn renamed_env(&mut self, e: EnvId, from: Region, to: Region) -> EnvId with Alloc, Panic {
+        let e = self.env_of(e);
+        let types: Buf<TyId> = Buf::new();
+        for i in 0..self.tys(e.types).len() {
+            let t = self.tys(e.types)[i];
+            types.push(self.renamed(t, from, to))
+        };
+        e.types = self.list(&types);
+        e.regions = self.renamed_list(e.regions, from, to);
+        e.caps = self.renamed_list(e.caps, from, to);
+        e.locals = self.renamed_list(e.locals, from, to);
+        if e.ambient == from { e.ambient = to };
+        if e.home == from { e.home = to };
+        self.env(e)
+    }
+
+    fn renamed_list(&mut self, l: List<Region>, from: Region, to: Region) -> List<Region> with
+        Alloc,
+        Panic,
+    {
+        let out: Buf<Region> = Buf::from_slice(self.regions.at(l));
+        for r in &mut out { if *r == from { *r = to } };
+        self.region_list(&out)
+    }
+
+    // `t`, of an instance, with the regions a call of a box brings read as `by` has them.
+    pub fn brought(&mut self, t: TyId, by: &[Region]) -> TyId with Alloc, Panic {
+        if by.is_empty() { return t };
+        let brought = self.region_list(by);
+        let env = self.env(Env { brought, ..self.env_of(ROOT) });
+        self.subst(t, env)
+    }
+
+    // Adds to `out` the region at each place of `t` that has one, in an order that types which are
+    // one up to regions share.
+    pub fn places(&self, t: TyId, out: &mut Buf<Region>) with Alloc, Panic {
+        match self.get(t) {
+            Ty::Named(_, r, ts) => {
+                out.push(r);
+                for u in self.tys(ts) { self.places(*u, out) }
+            },
+            Ty::Boxed(r, u)
+            | Ty::Counted(_, r, u)
+            | Ty::Dyn(r, u)
+            | Ty::Ptr(r, u)
+            | Ty::InRegion(r, u)
+            | Ty::Gen(r, u) => {
+                out.push(r);
+                self.places(u, out)
+            },
+            Ty::Sig(_, _, ps, u) | Ty::Fn(ps, u) => {
+                for p in self.tys(ps) { self.places(*p, out) };
+                self.places(u, out)
+            },
+            Ty::Borrow(_, u)
+            | Ty::Slice(u)
+            | Ty::Array(_, u)
+            | Ty::Atomic(u)
+            | Ty::Mutex(u)
+            | Ty::Cont(u)
+            | Ty::Queue(u)
+            | Ty::Slots(u)
+            | Ty::Sized(_, _, u) => self.places(u, out),
+            // What an owner stores is written, or known only where it was made.
+            Ty::Mem(r) | Ty::Pool(r, _) => out.push(r),
+            _ => (),
+        }
     }
 
     // `t` with its parameters as `env` binds them.
@@ -538,31 +597,50 @@ impl Types {
         self.subst_list(l, BARE)
     }
 
-    // The pools `t` names.
-    pub fn names(&mut self, t: TyId) -> Names with Alloc, Panic {
-        if !self.numbered { return Names::NONE };
-        if let Some(&n) = self.pools.get(&t) { return n };
-        let n = match self.get(t) {
-            Ty::Named(_, r, ts) => named(r).union(self.names_in(ts)),
-            Ty::Boxed(r, u) | Ty::Counted(_, r, u) | Ty::Dyn(r, u) | Ty::Ptr(r, u) => {
-                named(r).union(self.names(u))
+    // Adds to `out` the pools `t` names, each by the number the unit knows it by.
+    pub fn names(&mut self, t: TyId, out: &mut BitSet<u32>) with Alloc, Panic {
+        if !self.numbered { return };
+        if let Some(n) = self.pools.get(&t) {
+            out.union_with(n);
+            return
+        };
+        let n: BitSet<u32> = BitSet::new();
+        match self.get(t) {
+            Ty::Named(_, r, ts) | Ty::Needs(_, r, ts) | Ty::Pool(r, Stored::Written(ts)) => {
+                named(r, &mut n);
+                self.names_in(ts, &mut n)
             },
-            Ty::InRegion(r, u) | Ty::Gen(r, u) => named(r).union(self.names(u)),
+            Ty::Boxed(r, u)
+            | Ty::Counted(_, r, u)
+            | Ty::Dyn(r, u)
+            | Ty::Ptr(r, u)
+            | Ty::InRegion(r, u)
+            | Ty::Gen(r, u) => {
+                named(r, &mut n);
+                self.names(u, &mut n)
+            },
             Ty::Sig(_, cs, ps, u) => {
-                self.names_in(cs).union(self.names_in(ps)).union(self.names(u))
+                self.names_in(cs, &mut n);
+                self.names_in(ps, &mut n);
+                self.names(u, &mut n)
             },
-            Ty::Needs(_, r, ts) => named(r).union(self.names_in(ts)),
-            Ty::Borrow(_, u) | Ty::Slice(u) | Ty::Array(_, u) | Ty::Atomic(u) | Ty::Mutex(u) => {
-                self.names(u)
+            Ty::Borrow(_, u)
+            | Ty::Slice(u)
+            | Ty::Array(_, u)
+            | Ty::Atomic(u)
+            | Ty::Mutex(u)
+            | Ty::Cont(u)
+            | Ty::Queue(u)
+            | Ty::Slots(u)
+            | Ty::Sized(_, _, u) => self.names(u, &mut n),
+            // What the code that made a pool stores in it is that code's to destroy.
+            Ty::Mem(r) | Ty::Pool(r, Stored::Here(_)) => named(r, &mut n),
+            Ty::Tracked(Stored::Written(ts)) => self.names_in(ts, &mut n),
+            Ty::Tracked(Stored::Here(_)) => (),
+            Ty::Fn(ps, u) => {
+                self.names_in(ps, &mut n);
+                self.names(u, &mut n)
             },
-            Ty::Cont(u) | Ty::Queue(u) | Ty::Slots(u) | Ty::Sized(_, _, u) => self.names(u),
-            Ty::Mem(r) => named(r),
-            Ty::Tracked(Stored::Written(ts)) => self.names_in(ts),
-            Ty::Pool(r, Stored::Written(ts)) => named(r).union(self.names_in(ts)),
-            // What the code that made one stores in it is that code's to destroy.
-            Ty::Tracked(Stored::Here(_)) => Names::NONE,
-            Ty::Pool(r, Stored::Here(_)) => named(r),
-            Ty::Fn(ps, u) => self.names_in(ps).union(self.names(u)),
             Ty::Unit
             | Ty::Int
             | Ty::Bool
@@ -572,35 +650,32 @@ impl Types {
             | Ty::Fixed(_)
             | Ty::Float(_)
             | Ty::Simd(_, _)
-            | Ty::Mask(_, _) => Names::NONE,
-            Ty::Arena
+            | Ty::Mask(_, _)
+            | Ty::Arena
             | Ty::Fd
             | Ty::Param(_)
             | Ty::Waker
             | Ty::Group
-            | Ty::Beyond(_) => Names::NONE,
+            | Ty::Beyond(_) => (),
         };
+        out.union_with(&n);
         self.pools.insert(t, n);
-        n
     }
 
-    fn names_in(&mut self, l: List<TyId>) -> Names with Alloc, Panic {
-        let n = Names::NONE;
+    fn names_in(&mut self, l: List<TyId>, out: &mut BitSet<u32>) with Alloc, Panic {
         for i in 0..self.tys(l).len() {
             let t = self.tys(l)[i];
-            n = n.union(self.names(t))
+            self.names(t, out)
         }
-        n
     }
 
-    // The pools environment `e` names.
-    pub fn names_of(&mut self, e: Env) -> Names with Alloc, Panic {
-        if !self.numbered { return Names::NONE };
-        let n = self.names_in(e.types).union(named(e.ambient)).union(named(e.home));
-        for l in [e.regions, e.caps, e.locals] {
-            for &r in self.regions.at(l) { n = n.union(named(r)) }
-        }
-        n
+    // Adds to `out` the pools environment `e` names.
+    pub fn names_of(&mut self, e: Env, out: &mut BitSet<u32>) with Alloc, Panic {
+        if !self.numbered { return };
+        self.names_in(e.types, out);
+        named(e.ambient, out);
+        named(e.home, out);
+        for l in [e.regions, e.caps, e.locals] { for &r in self.regions.at(l) { named(r, out) } }
     }
 
     // `t` where it is stored by value as a type argument: a pool's owner has no name there.
@@ -629,6 +704,10 @@ impl Types {
                 self.of(Ty::Gen(met(r, s), v))
             },
             (Ty::Pool(r, t), Ty::Pool(s, _)) => self.of(Ty::Pool(met(r, s), t)),
+            (Ty::Array(n, t), Ty::Array(_, u)) => {
+                let v = self.meet(t, u);
+                self.of(Ty::Array(n, v))
+            },
             (Ty::Borrow(k, t), Ty::Borrow(_, u)) => {
                 let v = self.meet(t, u);
                 self.of(Ty::Borrow(k, v))
@@ -692,7 +771,7 @@ impl Types {
 }
 
 fn vague(r: Region) -> Bool {
-    r == Region::Arena || r == Region::Elsewhere
+    r is Region::Arena | Region::Elsewhere | Region::Brought(_)
 }
 
 // Whether storage in `r` goes with its owner: a `free` of it there does nothing.
@@ -700,8 +779,10 @@ pub fn owned(r: Region) -> Bool {
     r is Region::Arena | Region::Pool(_)
 }
 
-fn named(r: Region) -> Names with Panic {
-    if let Region::Pool(n) = r { Names::one(n) } else { Names::NONE }
+fn named(r: Region, out: &mut BitSet<u32>) with Alloc {
+    if let Region::Pool(n) = r {
+        out.insert(n);
+    }
 }
 
 fn met(a: Region, b: Region) -> Region {

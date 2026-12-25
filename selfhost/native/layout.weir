@@ -6,7 +6,7 @@
 use std::buf::{Buf};
 use std::map::{HashMap};
 use token::{IntTy, FloatTy};
-use native::types::{Types, TyId, Ty, DataId, Region, Beyond, Env};
+use native::types::{Types, TyId, Ty, DataId, Region, Beyond, Env, UNIT, NEVER};
 use table::{List};
 use native::index::{Index};
 use native::mir::{Rep};
@@ -65,16 +65,7 @@ pub fn int_rep(t: IntTy) -> Rep {
 
 // The bits of an integer type's values, and whether they are signed.
 pub fn int_bits(t: IntTy) -> (u32, Bool) {
-    match t {
-        IntTy::I8 => (8, true),
-        IntTy::I16 => (16, true),
-        IntTy::I32 => (32, true),
-        IntTy::I64 | Isize => (64, true),
-        U8 => (8, false),
-        U16 => (16, false),
-        U32 => (32, false),
-        U64 | Usize => (64, false),
-    }
+    (t.bits(), t.is_signed())
 }
 
 // What a refusal calls a construct whose values the slice does not lay out.
@@ -199,6 +190,8 @@ impl Layouts {
         let (bytes, align) = (0u64, 1u64);
         let empty: Option<u32> = None;
         let (pointer, owns, pools) = (false, false, false);
+        // How the last field is held, but for a `()`, which nothing reads.
+        let last = Rep::Memory;
         for v in 0..n {
             let at = 0u64;
             let count = idx.fields_of(d, v).len();
@@ -208,13 +201,14 @@ impl Layouts {
                 at = at.next_multiple_of(l.align);
                 within.push(at);
                 at += l.size;
-                align = if align < l.align { l.align } else { align };
+                align = align.max(l.align);
                 if count == 1 && never_null(ts, ft) { pointer = true };
+                last = if ft == UNIT || ft == NEVER { Rep::Memory } else { l.rep };
                 if l.owns { owns = true };
                 if l.pools { pools = true }
             }
             if count == 0 && empty.is_none() { empty = Some(v) };
-            bytes = if bytes < at { at } else { bytes }
+            bytes = bytes.max(at)
         }
         let tag = match empty {
             Some(v) if n == 2 && pointer => Tag::Null(v),
@@ -239,13 +233,32 @@ impl Layouts {
         let at = self.offsets.len();
         for w in &within { self.offsets.push(payload + *w) };
         self.placed.insert(t, Placed { tag, at });
-        let natural = if align < tag_bytes { tag_bytes } else { align };
+        let natural = align.max(tag_bytes);
         let least = if payload + bytes == 0 { 1 } else { payload + bytes };
-        let raised = if natural < decl.align { decl.align } else { natural };
+        let raised = natural.max(decl.align);
+        let size = least.next_multiple_of(natural).next_multiple_of(raised);
+        // What is one scalar whole goes in a register as that does: a struct of one field and an
+        // enum that is a pointer or null. So does another of a register's size, as its bits.
+        let rep = match tag {
+            Implied if within.len() == 1 => last,
+            Null(_) => Rep::Ptr,
+            Implied if within.is_empty() => Rep::Memory,
+            Implied | Stored(_) => match size {
+                1 => Rep::I8,
+                2 => Rep::I16,
+                4 => Rep::I32,
+                8 => Rep::I64,
+                _ => Rep::Memory,
+            },
+        };
         Layout {
-            size: least.next_multiple_of(natural).next_multiple_of(raised),
+            size,
             align: raised,
-            rep: Rep::Memory,
+            rep: if native::mir::bytes(rep) == size && raised == natural {
+                rep
+            } else {
+                Rep::Memory
+            },
             owns,
             pools,
         }

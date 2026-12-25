@@ -1,0 +1,222 @@
+// What a machine's registers are to the code that gives them out (`machine::place`): numbers, those
+// of integers and of floats apart, in lists that say which a value may stay in and where a call
+// hands over what. A backend reads a `Home` and a `Spot` by the names it has for them (`named`).
+//
+// A function answers its unwind word where its machine says, and its value beside it: an integer or
+// an address in one register, a view in two, a float in the first of the floats'. A view is two
+// arguments. A vector is an argument in memory, by its address, and a result where the first
+// argument says.
+use native::mir::{Fun, Inst, Rep, Val};
+
+// Some registers, in an order.
+pub struct List: forget copy {
+    all: [u8; 16],
+    count: usize,
+}
+
+impl List {
+    // The first 16 of `of`.
+    pub fn new(of: &[u8]) -> List {
+        let all = [0u8; 16];
+        for i in 0..of.len() { if i < 16 { all[i] = of[i] } };
+        List { all, count: if of.len() < 16 { of.len() } else { 16 } }
+    }
+
+    pub fn row(&self) -> &[u8] {
+        if self.count <= 16 { &self.all[..self.count] } else { &self.all[..] }
+    }
+}
+
+pub struct Registers: forget copy {
+    // Those a value may stay in, in the order they are taken: a call does not keep the first list
+    // and keeps the second. The others, and the floats before `floats`, are selection's own.
+    pub lost: List,
+    pub kept: List,
+    // The one of `kept` that says where the frame is, in a function that has one say so.
+    pub frame: u8,
+    // The first of the floats' that a value may stay in, and the one past the last: no call keeps
+    // one.
+    pub floats: (u8, u8),
+    // Where arguments go, in order: C's, and those of the program's own functions; and how many
+    // floats.
+    pub args: List,
+    pub own_args: List,
+    pub float_args: usize,
+    // Where a value is answered: to the runtime, which may call a function whose address is taken,
+    // and to the program.
+    pub answers: [u8; 2],
+    pub own_answers: [u8; 2],
+    // The bytes below the stack's pointer that a function which calls none may use as they are.
+    pub below: u32,
+    // What a call pushes past a multiple of 16 bytes, in a function that keeps no frame register.
+    pub pushed: u32,
+}
+
+// What the scan asks of selection, each of one instruction.
+pub effect Selects {
+    // Whether its code calls a function, which keeps only some registers.
+    fn calls(i: Inst) -> Bool;
+    // Whether it reads and makes its vectors in registers; all else is done to them in memory.
+    fn in_registers(i: Inst) -> Bool;
+    // Whether a vector of `r` fills one register, and so may stay in it.
+    fn fills(r: Rep) -> Bool;
+    // The operands it can read from memory, the one it does so at least cost first, and what they
+    // must have been loaded as.
+    fn folds(i: Inst) -> ([Option<Val>; 2], Rep);
+}
+
+// Where a value is held, its registers called by `G` and those of the floats by `X`.
+pub enum Home<G, X>: forget copy {
+    // Of a value never used.
+    Nowhere,
+    InGpr(G),
+    // A view's address and its count.
+    InTwo(G, G),
+    InReal(X),
+    // Bytes into the frame.
+    OnFrame(u32),
+    // Always on the frame, and in the register too from where it is made or read back up to the
+    // next call. The last says of a float's whether it is a vector.
+    AlsoGpr(G, u32),
+    AlsoTwo(G, G, u32),
+    AlsoReal(X, u32, Bool),
+    // This many bytes past the address, whose own home is another.
+    Past(Val, i32),
+    // An address and this many times an index past it, of the same kind.
+    Indexed(Val, Val, u8),
+    // A view whose halves are these.
+    Apart(Val, Val),
+    // The flags the instruction before its one use, a branch, leaves.
+    Flags,
+    // Still in the memory at this address, where its one use reads it.
+    InMemory(Val),
+}
+
+impl<G: copy, X: copy> Home<G, X> {
+    pub fn named<H, Y, F: Fn(G) -> H, K: Fn(X) -> Y>(self, f: F, k: K) -> Home<H, Y> with
+        F::E,
+        K::E,
+    {
+        match self {
+            Nowhere => Nowhere,
+            InGpr(g) => InGpr(f(g)),
+            InTwo(a, b) => InTwo(f(a), f(b)),
+            InReal(x) => InReal(k(x)),
+            OnFrame(at) => OnFrame(at),
+            AlsoGpr(g, at) => AlsoGpr(f(g), at),
+            AlsoTwo(a, b, at) => AlsoTwo(f(a), f(b), at),
+            AlsoReal(x, at, vector) => AlsoReal(k(x), at, vector),
+            Past(v, n) => Past(v, n),
+            Indexed(p, n, scale) => Indexed(p, n, scale),
+            Apart(p, n) => Apart(p, n),
+            Flags => Flags,
+            InMemory(p) => InMemory(p),
+        }
+    }
+}
+
+// Where one argument is.
+pub enum Spot<G, X>: forget copy {
+    Int(G),
+    Both(G, G),
+    Float(X),
+    // The `n`th 8 bytes on the stack, and the one after for a view.
+    Stack(u32),
+}
+
+impl<G: copy, X: copy> Spot<G, X> {
+    pub fn named<H, Y, F: Fn(G) -> H, K: Fn(X) -> Y>(self, f: F, k: K) -> Spot<H, Y> with
+        F::E,
+        K::E,
+    {
+        match self {
+            Spot::Int(g) => Spot::Int(f(g)),
+            Spot::Both(a, b) => Spot::Both(f(a), f(b)),
+            Spot::Float(x) => Spot::Float(k(x)),
+            Stack(n) => Stack(n),
+        }
+    }
+}
+
+pub fn is_vector(r: Rep) -> Bool {
+    r is Rep::Lanes(_, _) | Rep::Truths(_, _) | Rep::Reals(_, _)
+}
+
+// Whether the value of a function that answers `ret` is written where its caller says.
+pub fn answers_apart(ret: Option<Rep>) -> Bool {
+    if let Some(r) = ret { is_vector(r) } else { false }
+}
+
+impl Registers {
+    // Where `f` answers a value of `r` that is no vector.
+    pub fn answer(self, f: Fun, r: Rep) -> Spot<u8, u8> {
+        let [a, b] = if f.cited { self.answers } else { self.own_answers };
+        match r {
+            Rep::View => Spot::Both(a, b),
+            Rep::F32 | Rep::F64 => Spot::Float(0),
+            _ => Spot::Int(a),
+        }
+    }
+
+    // Where the arguments of a call of C's go.
+    pub fn taken(self) -> Taken {
+        Taken { args: self.args, most: self.float_args }
+    }
+
+    // Where those of the program's function `f` do.
+    pub fn taken_by(self, f: Fun) -> Taken {
+        Taken { args: if f.cited { self.args } else { self.own_args }, most: self.float_args }
+    }
+}
+
+// What the arguments so far have taken.
+pub struct Taken: forget copy {
+    args: List,
+    most: usize,
+    ints: usize = 0,
+    floats: usize = 0,
+    // The 8 bytes of stack.
+    pub words: u32 = 0,
+}
+
+impl Taken {
+    // Whether one register for integers is left.
+    pub fn one_left(self) -> Bool {
+        self.ints +% 1 == self.args.count
+    }
+
+    // Where the next argument, held as `r`, is.
+    pub fn next(&mut self, r: Rep) -> Spot<u8, u8> {
+        let args = self.args;
+        let args = args.row();
+        match r {
+            Rep::F32 | Rep::F64 => {
+                let n = self.floats;
+                if n < self.most {
+                    self.floats = n +% 1;
+                    return Spot::Float(n.wrap::<u8>())
+                }
+            },
+            Rep::View => {
+                let n = self.ints;
+                if 0 < args.len() && n < args.len() - 1 {
+                    self.ints = n + 2;
+                    return Spot::Both(args[n], args[n + 1])
+                };
+                let at = self.words;
+                self.words = at +% 2;
+                return Stack(at)
+            },
+            _ => {
+                let n = self.ints;
+                if n < args.len() {
+                    self.ints = n + 1;
+                    return Spot::Int(args[n])
+                }
+            },
+        };
+        let at = self.words;
+        self.words = at +% 1;
+        Stack(at)
+    }
+}

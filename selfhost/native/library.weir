@@ -1,0 +1,263 @@
+// What C calls of a program, its `export "C" fn`s (docs/core.md W-Export), and what it names of C's:
+// functions, called by symbol or through a pointer, and storage (W-Link, W-Static).
+//
+// A library is a program with no `main`, whose exports are its roots. The one there is so far is the
+// runtime itself (selfhost/rt/, docs/research/selfhost-rt.md): the root's `Alloc` is its own there,
+// C's heap, which no count of a run sees.
+use std::buf::{Buf};
+use std::string::{Fmt, put_str};
+use table::{List, rows};
+use native::emit::{letters, operands, result};
+use native::expr::{signed};
+use native::index::{FnId, Index};
+use native::insts::{Cap, HandlerAt, Inst as Instance, NO_FNS, What};
+use native::foreign::{kept, named, root_finallies, supplied};
+use native::lower::{Cx, result_rep};
+use native::mir::{Build, Code, Export, FunId, Import, Imported, Inst, Means, Mir, Reg, Rep, Run};
+use native::mir::{Storage as Room, Val, Whose};
+use native::start::{ended, supply};
+use native::types::{ROOT};
+use refuse::{Refuse, refuse_name};
+
+// A function C calls, asked for: its symbol, the instance that runs, what the root gives it, and the
+// `finally`s of the handlers among that.
+pub struct Entry {
+    symbol: Buf<u8>,
+    of: FnId,
+    fun: FunId,
+    caps: List<Cap>,
+    finallies: Buf<(FunId, HandlerAt)>,
+}
+
+// Asks for each function C calls.
+pub fn exports(cx: &mut Cx, idx: &Index) -> Buf<Entry> with Alloc, Panic, Refuse {
+    let out: Buf<Entry> = Buf::new();
+    for (f, d) in idx.fns.enumerate() {
+        let name = idx.text(d.name);
+        if let Some(s) = d.export {
+            let symbol = idx.text(s);
+            named(cx, symbol, name);
+            out.push(export(cx, idx, f, name, symbol.to_buf()))
+        }
+    };
+    out
+}
+
+// Writes into `m`, which holds every function, what C knows of the program: what it calls each of
+// `entries` by, the function itself where the root gives it nothing at run time, else one that
+// installs that around a call; and the storage it names.
+pub fn enter(cx: &mut Cx, idx: &Index, entries: &[Entry], m: &mut Mir) with
+    Alloc {alloc: tail},
+    Panic,
+    Refuse,
+{
+    for e in entries {
+        let given = false;
+        for &c in cx.insts.caps_of(e.caps) { given |= cx.insts.held(c) };
+        let fun = if given || !e.finallies.is_empty() { installed(cx, idx, e, m) } else { e.fun };
+        let signed = signed(cx, idx.fun(e.of).ret);
+        m.exports.push(Export { symbol: m.text(&e.symbol), fun, signed })
+    };
+    // Storage with a C name is there for C whether or not anything here names it.
+    for d in idx.foreigns.iter() {
+        let Some(means) = kept(cx, idx, *d) else { continue };
+        if !(means is Kept { whose: Whose::Named, .. }) { continue };
+        let (symbol, params) = (m.text(idx.text(d.symbol)), m.text(b""));
+        m.import(Imported { symbol, params, ret: Some(Rep::Ptr), means });
+    }
+}
+
+fn installed(cx: &mut Cx, idx: &Index, e: &Entry, m: &mut Mir) -> FunId with
+    Alloc {alloc: tail},
+    Panic,
+    Refuse,
+{
+    let f = m.funs.next_id();
+    let d = idx.fun(e.of);
+    let reps: Buf<Rep> = Buf::new();
+    for &t in rows(&idx.tys, d.params) { reps.push(cx.layout(idx, t).rep) };
+    let ret = result_rep(cx, idx, d.ret);
+    m.start(&e.symbol, &reps, ret);
+    {
+        with Build(m);
+        let args: Buf<Val> = Buf::new();
+        let laid = supply(cx, idx, e.caps, &mut args);
+        for k in 0..d.params.len { args.push(Val::Param(k)) };
+        let value = if ret.is_some() { Some(reg()) } else { None };
+        let u = reg();
+        Code.call(e.fun, &args, u, value);
+        // Nothing the root gives an export unwinds.
+        ended(Val::Reg(u), &e.finallies, &laid);
+        put(Inst::Return(Val::Null, value.map(|v| Val::Reg(v))))
+    };
+    m.finish();
+    f
+}
+
+fn export(cx: &mut Cx, idx: &Index, f: FnId, name: &[u8], symbol: Buf<u8>) -> Entry with
+    Alloc,
+    Panic,
+    Refuse,
+{
+    let d = *idx.fns.at(f);
+    if d.generics.types +% d.generics.regions != 0 {
+        refuse_name("a generic function given to C,", name, name)
+    };
+    let caps: Buf<Cap> = Buf::new();
+    for p in rows(&idx.cap_params, d.caps) { caps.push(supplied(cx, idx, p.effect.effect, name)) };
+    let finallies = root_finallies(cx, idx, &caps);
+    let caps = cx.insts.cap_list(&caps);
+    for &t in rows(&idx.tys, d.params) {
+        if cx.layout(idx, t).rep is Rep::Memory {
+            refuse_name("a value in memory taken from C by", name, name)
+        }
+    };
+    if cx.layout(idx, d.ret).rep is Rep::Memory | Rep::View {
+        refuse_name("a value in memory given to C by", name, name)
+    };
+    let fun = cx.insts.want(Instance { what: What::Fn(f), env: ROOT, caps, fns: NO_FNS });
+    Entry { symbol, of: f, fun, caps, finallies }
+}
+
+// The symbol an import of `m` declares, and how much it says of it: that it is a function's, its
+// type, or what is there.
+fn declares(m: &Mir, c: Imported) -> Option<(&[u8], u8)> with Panic {
+    let much = match c.means {
+        Means::Address => 0,
+        Means::Function | Kept { whose: Theirs, .. } => 1,
+        Kept { whose: Whose::Named, .. } => 2,
+        Means::Through | Kept { whose: Whose::Own, .. } => return None,
+    };
+    Some((m.texts.at(c.symbol).as_bytes(), much))
+}
+
+// Whether something of `m` besides its import `i`, of `symbol`, declares that: what it exports, or
+// the first of the imports that say more than `i`, which says `much`, or as much.
+fn is_known(m: &Mir, i: Import, symbol: &[u8], much: u8) -> Bool with Panic {
+    if m.exports.iter().any(|e| m.texts.at(e.symbol).as_bytes() == symbol) { return true };
+    for (n, c) in m.imports.enumerate() {
+        let Some((s, says)) = declares(m, *c) else { continue };
+        if s == symbol && (much < says || says == much && n.0 < i.0) { return true }
+    };
+    false
+}
+
+// Whether an import of `m` declares `symbol`.
+pub fn says(m: &Mir, symbol: &[u8]) -> Bool with Panic {
+    for &c in m.imports.iter() {
+        if let Some((s, _)) = declares(m, c) { if s == symbol { return true } }
+    };
+    false
+}
+
+// Declares the import `i` of `m`, `c`.
+pub fn declared(m: &Mir, i: Import, c: Imported) with Fmt, Panic {
+    if let Some((s, much)) = declares(m, c) { if is_known(m, i, s, much) { return } };
+    let of = m.texts.at(c.symbol).as_bytes();
+    match c.means {
+        Means::Function => {
+            put_str("declare ");
+            result(c.ret);
+            f" @{of}".fmt();
+            letters(m.texts.at(c.params).as_bytes());
+            put_str("\n")
+        },
+        Means::Through => (),
+        Means::Address => f"declare void @{of}()\n".fmt(),
+        Kept { thread, whose: Theirs, .. } => {
+            let how = if thread { "thread_local(initialexec) " } else { "" };
+            f"@{of} = external {how}global i8\n".fmt()
+        },
+        Kept { room: Room { size, align }, thread, whose } => {
+            let internal = if whose is Whose::Own { "internal " } else { "" };
+            let how = if thread { "thread_local(localexec) " } else { "" };
+            f"@{of} = {internal}{how}global [{size} x i8] zeroinitializer, align {align}\n".fmt()
+        },
+    }
+}
+
+// Writes a call of `c`, where that is no C function; `false` where it is.
+pub fn called(m: &Mir, value: Option<Reg>, c: Imported, args: Run) -> Bool with Fmt, Panic {
+    match c.means {
+        Means::Function => return false,
+        Means::Through => {
+            if let Some(v) = value { f"  {v} = call ".fmt() } else { put_str("  call ") };
+            result(c.ret);
+            f" {m.args[args.at]}".fmt();
+            let letters = m.texts.at(c.params).as_bytes();
+            operands(m, &letters[1..], Run { at: args.at + 1, len: args.len - 1 })
+        },
+        Means::Address | Kept { .. } => if let Some(v) = value {
+            f"  {v} = getelementptr i8, ptr @{m.texts.at(c.symbol).as_bytes()}, i64 0\n".fmt()
+        },
+    };
+    true
+}
+
+// What LLVM is told of each function: in a library that is C's `memcpy`, not to make a loop a call of
+// that.
+pub fn attributes(m: &Mir) -> Str with Panic {
+    let copies = m.exports.iter().any(|e| m.texts.at(e.symbol).as_bytes() == b"memcpy");
+    if copies { " \"no-builtins\"" } else { "" }
+}
+
+// Writes the C function `e`: its arguments as Weir has them, its result as C does.
+pub fn exported(m: &Mir, e: Export) with Fmt, Panic {
+    let f = *m.funs.at(e.fun);
+    let reps = f.params.of(&m.reps);
+    put_str("\ndefine ");
+    match f.ret {
+        None => put_str("void"),
+        Some(r) => {
+            let how = if e.signed { "signext " } else { "zeroext " };
+            f"{if r is I1 | I8 | I16 { how } else { "" }}{crossing(r)}".fmt()
+        },
+    };
+    f" @{m.texts.at(e.symbol).as_bytes()}(".fmt();
+    for &r in reps, k in 0.. {
+        if 0 < k { put_str(", ") };
+        match r {
+            View => f"ptr %p{k}, i64 %n{k}".fmt(),
+            _ => f"{crossing(r)} %p{k}".fmt(),
+        }
+    }
+    f") nounwind \"probe-stack\"=\"inline-asm\"{attributes(m)} {{\n".fmt();
+    for &r in reps, k in 0.. {
+        match r {
+            I1 => f"  %a{k} = icmp ne i8 %p{k}, 0\n".fmt(),
+            View => {
+                f"  %v{k} = insertvalue {{ ptr, i64 }} poison, ptr %p{k}, 0\n".fmt();
+                f"  %a{k} = insertvalue {{ ptr, i64 }} %v{k}, i64 %n{k}, 1\n".fmt()
+            },
+            _ => (),
+        }
+    };
+    put_str("  %u = call ");
+    match f.ret {
+        Some(r) => f"{{ ptr, {r} }}".fmt(),
+        None => put_str("ptr"),
+    };
+    f" @f{e.fun.0}(".fmt();
+    for &r in reps, k in 0.. {
+        let name = if r is I1 | View { "a" } else { "p" };
+        f"{if k == 0 { "" } else { ", " }}{r} %{name}{k}".fmt()
+    }
+    put_str(")\n");
+    match f.ret {
+        None => put_str("  ret void\n"),
+        Some(r) => {
+            f"  %r = extractvalue {{ ptr, {r} }} %u, 1\n".fmt();
+            if r is I1 {
+                put_str("  %b = zext i1 %r to i8\n  ret i8 %b\n")
+            } else {
+                f"  ret {r} %r\n".fmt()
+            }
+        },
+    };
+    put_str("}\n")
+}
+
+// How C has a value held as `r`: a truth is a byte.
+fn crossing(r: Rep) -> Rep {
+    if r is I1 { I8 } else { r }
+}
