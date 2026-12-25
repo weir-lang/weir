@@ -1,0 +1,387 @@
+// The machine's turn: one op, or what a frame does with the value of what ended above it. A run is
+// turns until its stack is empty.
+use std::buf::{Buf};
+use interp::arith;
+use interp::array;
+use interp::builtin;
+use interp::bytes;
+use interp::call;
+use interp::chunk;
+use interp::code::{NO_ARM, Op, Reg, Waste};
+use interp::comptime;
+use interp::destroy;
+use interp::handler;
+use interp::machine::{Leaving, Machine, Mode, On, Unwind};
+use interp::memory::{End, Is};
+use interp::own;
+use interp::own::{As};
+use interp::place;
+use interp::raw;
+use interp::region;
+use interp::rest;
+use interp::statics;
+use interp::stop::{Limit, Monitor, Stopped, ill, later, moved_out, violation};
+use interp::suspend;
+use interp::task;
+use interp::thread;
+use interp::unwind;
+use interp::value::{Value};
+use interp::watch::{Noted, Typed, Watch};
+use interp::world::{Choose, World};
+
+// How a run's stack came to its end.
+pub enum Ended: forget copy {
+    Value(Value),
+    // An abort to an instance the root made.
+    Raised(Unwind),
+}
+
+// Turns until the running stack is empty, or `None` once the run rests (`Machine::rests`).
+pub fn run(m: &mut Machine) -> Option<Ended> with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    loop {
+        if m.fuel < m.rests { return None };
+        match m.mode {
+            Mode::Run => step(m),
+            Mode::Give(v) => {
+                if m.top.is_none() { return Some(Ended::Value(v)) };
+                given(m, v)
+            },
+            Mode::Down(u) => {
+                if m.top.is_none() { return Some(Ended::Raised(u)) };
+                unwind::down(m, u)
+            },
+        }
+    }
+}
+
+// What the top frame does with `v`, the value of what ended above it.
+fn given(m: &mut Machine, v: Value) with Alloc, Panic, Throw<Stopped>, Watch, Choose, World {
+    let f = m.frame();
+    match f.on {
+        On::With(i, how) => {
+            if how is Leaving::No { m.leave(Leaving::With(v)) };
+            handler::leave(m, i)
+        },
+        On::Down(u) => {
+            m.pop();
+            m.mode = Mode::Down(*m.pending.at(u))
+        },
+        On::Again => {
+            m.pop();
+            // An owner's clause answers `()`; what it answers otherwise is ended here.
+            if !own::dropped(m, v) { later("an owner answered by an allocator's clause") };
+            m.mode = match m.frame().on {
+                On::With(_, _) | On::Down(_) | On::Rest(_, _) => Mode::Give(Value::Unit),
+                _ => Mode::Run,
+            }
+        },
+        On::Rest(whose, n) => rest::given(m, whose, n, v),
+        On::Resumed(k) => suspend::returned(m, k, v),
+        On::Base(i, n) => task::ended(m, i, n, Mode::Give(v)),
+        On::Join(n) => thread::joined(m, n),
+        On::Call
+        | On::Clause { .. }
+        | On::Body(_)
+        | On::Finally(_)
+        | On::Guard(_)
+        | On::Cleanup(_)
+        | On::Shield
+        | On::Within(_)
+        | On::Glue(_)
+        | On::Branch(_) => {
+            m.set(f.to, v);
+            m.mode = Mode::Run
+        },
+    }
+}
+
+// Whether `v`, which nothing takes, is ended. Where code runs first, the running op is to be done
+// again after.
+fn quietly(m: &mut Machine, v: Value, why: Waste) -> Bool with Alloc, Panic, Throw<Stopped>, Watch {
+    m.pc -= 1;
+    if !own::dropped_as(m, v, As::What(why.name())) { return false };
+    m.pc += 1;
+    true
+}
+
+// Whether the frame of the running code, which ends with the op that runs, is given back. Where code
+// runs for it first, the op is to be done again after.
+fn let_go(m: &mut Machine) -> Bool with Alloc, Panic, Throw<Stopped>, Watch {
+    m.pc -= 1;
+    if !chunk::is_back(m, On::Again) { return false };
+    m.pc += 1;
+    true
+}
+
+fn step(m: &mut Machine) with Alloc, Panic, Throw<Stopped>, Watch, Choose, World {
+    let c = m.code;
+    let at = usize::from(m.ops + m.pc);
+    m.pc += 1;
+    let op = c.ops[at];
+    // What only moves values between registers is no step of the program's; every loop has others.
+    if !(op is Op::Lit(_, _) | Op::Move(_, _) | Op::Fit(_, _) | Op::End(_, _) | Op::Drop(_, _)) {
+        m.pay(1)
+    };
+    // Std's code and the prelude's is where the program's own called it.
+    if c.lines[at] != 0 { m.line = c.lines[at] };
+    if c.begun[at] != 0 { m.begun = c.begun[at] };
+    match op {
+        Op::Lit(r, k) => m.set(r, *c.lits.at(k)),
+        Op::Read(r, x) => place::read(m, x).to(m, r),
+        Op::Move(r, x) => m.take(x).to(m, r),
+        Op::Load(r, p) => place::load(m, p).to(m, r),
+        Op::Store(p, x) => {
+            let v = m.take(x);
+            let old = place::store(m, p, v);
+            m.set(x, old)
+        },
+        Op::Lend(r, how, p) => place::lend(m, how, p).to(m, r),
+        Op::Fit(r, t) => arith::fitted(c, m.reg(r), t).to(m, r),
+        Op::Settle(r, n) => {
+            let v = m.take(r);
+            Value::Local(own::stored(m, Is::Local(Some(n)), &[v])).to(m, r)
+        },
+        Op::End(r, n) => ends(m, r, n),
+        Op::Drop(r, why) => {
+            let v = m.reg(r);
+            if v.is_scalar() || quietly(m, v, why) { m.set(r, Value::Void) }
+        },
+        Op::Binary(op, r, a, b) => arith::binary(m, op, m.reg(a), m.reg(b)).to(m, r),
+        Op::Jump(p) => m.pc = p.0,
+        Op::Unless(r, p) => match m.reg(r) {
+            Value::Bool(true) => (),
+            Value::Bool(false) => m.pc = p.0,
+            _ => ill("an `if` condition is not a `Bool`"),
+        },
+        Op::Count(r) => {
+            let (a, b) = arith::agreed(m.reg(r), m.reg(r.after(1)));
+            m.set(r, a);
+            m.set(r.after(1), b)
+        },
+        Op::Next(r, x, out, counted) => {
+            let next = m.reg(r);
+            let bound = m.reg(r.after(1));
+            let turn = if next is Value::Void { None } else { arith::turn(next, bound, counted) };
+            match turn {
+                None => m.pc = out.0,
+                Some(after) => {
+                    m.set(x, next);
+                    m.set(r, after ?? Value::Void)
+                },
+            }
+        },
+        Op::Empty(r, p, out, counted) => {
+            if raw::is_emptied(m, m.reg(p), m.reg(r), m.reg(r.after(1)), counted) { m.pc = out.0 }
+        },
+        Op::Make(r, s, from) => {
+            let vals = m.take_all(from, c.shape(s).arity);
+            Value::Obj(own::stored(m, Is::Data(s), &vals)).to(m, r)
+        },
+        Op::Array(r, from, n, t) => {
+            let vals = m.take_all(from, n);
+            array::made(m, &vals, t).to(m, r)
+        },
+        Op::Switch(r, at, d) => {
+            let (o, by) = place::on(m, m.reg(r));
+            let Is::Data(s) = m.mem.obj(o).is else {
+                ill(f"`match` on `{m.mem.called(o)}`, which is not an enum")
+            };
+            let s = c.shape(s);
+            if s.variant.is_none() && by.is_some() { ill("a struct is taken apart by value only") };
+            let p = if s.data == d { c.arms[usize::from(at + (s.variant ?? 0))] } else { NO_ARM };
+            if p == NO_ARM {
+                let n = if s.variant.is_none() { s.name } else { s.variant_name };
+                ill(f"`match` has no arm for variant `{c.names.text(n)}`")
+            };
+            m.pc = p.0
+        },
+        Op::Open(r, x, n) => {
+            let v = m.take(x);
+            let Value::Obj(o) = v else { place::unmatched(m, v) };
+            if m.mem.obj(o).len != n { ill("a pattern does not bind every payload") };
+            for i in 0..n {
+                let part = m.mem.put(o.at(i), Value::Void);
+                if part is Value::Void { moved_out() };
+                Watch.used(m, part);
+                let part = own::detached(m, part);
+                m.set(r.after(i), part)
+            };
+            own::finish(m, o, End::Destroyed)
+        },
+        Op::Part(r, x, i) => place::part_of(m, m.reg(x), i).to(m, r),
+        Op::Project(r, x, n) => {
+            m.pc -= 1;
+            if let Some(v) = destroy::project(m, x, n) {
+                m.pc += 1;
+                m.set(r, v)
+            }
+        },
+        Op::Call(p, r, from) => {
+            m.await_in(r);
+            call::enter(m, p, from)
+        },
+        Op::Invoke(i) => call::invoke(m, *c.invokes.at(i)),
+        Op::Perform(i) => {
+            let p = *c.performs.at(i);
+            m.await_in(p.to);
+            let args = m.take_all(p.from, p.args);
+            handler::perform(m, m.reg(p.cap), p.op, &args).to(m, p.to)
+        },
+        Op::Builtin(i) => {
+            let b = *c.builtins.at(i);
+            m.await_in(b.to);
+            builtin::call(m, b).to(m, b.to)
+        },
+        Op::New(i) => {
+            let n = *c.news.at(i);
+            m.await_in(n.to);
+            region::new(m, n).to(m, n.to)
+        },
+        Op::Lambda(r, l) => call::closure(m, l).to(m, r),
+        Op::Dyn(r, l, cap) => {
+            m.await_in(r);
+            region::boxed(m, l, m.reg(cap)).to(m, r)
+        },
+        Op::Callee(r, x) => call::callee(m, x).to(m, r),
+        Op::Return => if let_go(m) { call::returned(m) },
+        Op::Event(r) => {
+            let v = m.take(r);
+            if !(v is Value::Str(_) | Value::Ref(_, _) | Value::View(_, _, _)) {
+                ill("`event` takes a `Str` or a borrow of bytes")
+            };
+            let t: Buf<u8> = Buf::new();
+            bytes::text(m, v, &mut t);
+            m.out.trace.push(t);
+            Watch.noted(m, Noted::Says)
+        },
+        Op::OwnerCap(r, x, which, active) => region::cap(m, x, which, active).to(m, r),
+        Op::Fresh(i) => region::guarded(m, *c.freshes.at(i)),
+        Op::With(i) => handler::install(m, *c.withs.at(i)),
+        Op::Yield(r) => {
+            let v = m.take(r);
+            handler::yields(m, v)
+        },
+        Op::Quit => handler::quits(m),
+        Op::Guard(p, floor) => {
+            m.push(On::Guard(p), floor);
+        },
+        Op::Escape => violation(Monitor::CleanupEscape, "a `break` or a `return` escaped a guard"),
+        Op::Guarded => match m.frame().on {
+            On::Cleanup(u) => {
+                m.pop();
+                let u = *m.pending.at(u);
+                Watch.noted(m, Noted::Guarded(u));
+                m.mode = Mode::Down(u)
+            },
+            _ => ill("a guard ends that did not begin"),
+        },
+        Op::Shield(floor) => {
+            m.push(On::Shield, floor);
+        },
+        Op::Within(l, floor) => {
+            m.push(On::Within(l), floor);
+        },
+        Op::Typed(r, t) => {
+            let v = m.reg(r);
+            if !v.is_scalar() { typed(m, v, Typed::Written(t)) }
+        },
+        Op::Given(ts) => Watch.given(m, ts),
+        Op::Hand(r, l) => call::handed(m, m.reg(r), l).to(m, r),
+        Op::Pop => {
+            let pc = m.pc;
+            m.pop();
+            m.pc = pc
+        },
+        Op::Abort(r) => {
+            let v = m.take(r);
+            handler::aborts(m, v)
+        },
+        Op::Framed(p, r, from) => {
+            m.await_in(r);
+            chunk::enter(m, p, from)
+        },
+        Op::Resume(_, _, _, Last) | Op::Cancel(_, _, Last) if !let_go(m) => (),
+        Op::Resume(k, x, r, _) => {
+            m.await_in(r);
+            let v = m.take(x);
+            let k = place::consumed(m, k);
+            suspend::resume(m, k, Some(v))
+        },
+        Op::Cancel(k, r, _) => {
+            m.await_in(r);
+            let k = place::consumed(m, k);
+            suspend::cancellable(m, k);
+            suspend::resume(m, k, None)
+        },
+        Op::Driven(r, k) => {
+            let k = place::consumed(m, k);
+            suspend::undriven(m, k);
+            m.set(r, k)
+        },
+        Op::Activate(r) => {
+            region::named_owner(m, r);
+        },
+        Op::Discard(r, n) => {
+            let v = place::consumed(m, r);
+            destroy::discard(m, v, n)
+        },
+        Op::Forget(r, n) => {
+            let v = place::consumed(m, r);
+            destroy::forget(m, v, n)
+        },
+        Op::Destroy(i) => {
+            let d = *c.destroys.at(i);
+            m.await_in(d.to);
+            let v = place::consumed(m, d.var);
+            let supply = destroy::supply(m, &[], d.caps);
+            destroy::begin(m, v, supply, Value::Unit)
+        },
+        Op::Unbuild(i, n) => {
+            let d = *c.destroys.at(i);
+            m.await_in(d.to);
+            let vals = m.take_all(d.var, n);
+            let supply = destroy::supply(m, &[], d.caps);
+            destroy::unbuild(m, &vals, supply)
+        },
+        Op::Consume(i) => {
+            let d = *c.destroys.at(i);
+            m.await_in(d.to);
+            let v = place::consumed(m, d.var);
+            destroy::consume(m, v, d.caps)
+        },
+        Op::Par(i) => thread::par(m, *c.pars.at(i)),
+        Op::Hold(r) => task::hold(m, m.reg(r)).to(m, r),
+        Op::Const(r, k) => comptime::value(m, k).to(m, r),
+        Op::Static(r, k, how) => comptime::lent(m, k, how).to(m, r),
+        Op::Storage(r, k) => statics::address(m, k).to(m, r),
+        Op::Bytes(r, t) => bytes::written(m, t).to(m, r),
+        Op::Endless => throw(Stopped::Limit(Limit::Depth)),
+        Op::Ill(t) => ill(f"{c.text(t)}"),
+        Op::Later(t) => later(f"{c.text(t)}"),
+    }
+}
+
+// Ends the locals in the `n` registers from `r` on, the last first. A register is empty once its
+// value is ended, so the op done again goes on where it was.
+fn ends(m: &mut Machine, r: Reg, n: u32) with Alloc, Panic, Throw<Stopped>, Watch {
+    let i = n;
+    while 0 < i {
+        i -= 1;
+        let x = r.after(i);
+        let v = m.reg(x);
+        if v is Value::Void { continue };
+        if !v.is_scalar() {
+            m.pc -= 1;
+            if !unwind::end_local(m, v, As::Reg(x)) { return };
+            m.pc += 1
+        };
+        m.set(x, Value::Void)
+    }
+}

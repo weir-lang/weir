@@ -1,0 +1,312 @@
+// The order an exploration runs its paths in, each by what it is told to answer first: all of them,
+// the deepest first or the least deviating, or some drawn from a seed (docs/commands.md
+// "weir explore").
+use std::buf::{Buf};
+use std::deque::{Deque};
+use std::set::{HashSet};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use interp::explore::path::{Answer, coins, deviations};
+use interp::world::{Choice};
+
+pub enum Next {
+    Path(Buf<Bool>),
+    // There is no other.
+    Done,
+    // Draws gave no new one for too long.
+    Spent,
+}
+
+pub effect Order {
+    // A path answered `made`, the first `given` of them as told.
+    fallible fn went(made: Buf<Answer>, given: usize);
+    fallible fn next() -> Next;
+    // Adds to `to` the paths that `next` is sure to answer next, whatever those before them do, `most`
+    // of them at most.
+    fallible fn ahead(most: usize, to: &mut Buf<Buf<Bool>>);
+}
+
+// The answers `made`, and the rarer one after them.
+pub fn turned(made: &[Answer]) -> Buf<Bool> with Alloc {
+    let out: Buf<Bool> = Buf::with_capacity(made.len() +% 1);
+    for a in made { out.push(a.yes) };
+    out.push(true);
+    out
+}
+
+// A path not run yet: that of `run` up to its answer `at`, which goes the other way.
+struct Child: forget copy {
+    run: usize,
+    at: usize,
+}
+
+// Those that deviate least go first, and among them the ones met first: a queue for each number of
+// deviations.
+pub handler Fewest(mut runs: Buf<Buf<Answer>>, mut levels: Buf<Deque<Child>>) for Order with
+    Alloc,
+    Panic,
+{
+    fallible fn went(made, given) {
+        // Past what it was told a path only goes the ordinary way.
+        let so_far = deviations(&made[..given]);
+        let run = self.runs.len();
+        for at in given..made.len() {
+            if made[at].settled { continue };
+            let level = if made[at].continues() { so_far } else { so_far + 1 };
+            while self.levels.len() <= level { self.levels.push(Deque::new()) };
+            self.levels[level].push_back(Child { run, at })
+        };
+        self.runs.push(made)
+    }
+    fallible fn next() {
+        for level in &mut self.levels {
+            if let Some(Child { run, at }) = level.pop_front() {
+                return Next::Path(turned(&self.runs[run][..at]))
+            }
+        };
+        Next::Done
+    }
+    // A path leaves none that deviates less than it does, and those that deviate as much go last.
+    fallible fn ahead(most, to) {
+        let Some(level) = self.levels.iter().find(|l| !l.is_empty()) else { return };
+        for &Child { run, at } in level.iter().take(most) { to.push(turned(&self.runs[run][..at])) }
+    }
+}
+
+// How many paths `--sample` draws ahead, which no result shows.
+const AHEAD: usize = 256;
+
+// After this many draws in a row that were drawn before, the sample is spent.
+pub const SPENT: usize = 10_000;
+
+// The paths of a generation of `--grow`, and how many of a later one are drawn afresh, each one
+// deviation of the default path, so that a parent no path grew from yet keeps coming.
+const GENERATION: usize = 64;
+
+const FRESH: usize = GENERATION / 4;
+
+// Among how many answers past its last deviation a path is grown: the second fault that matters lies
+// in the window that the first one opened.
+const WINDOW: usize = 32;
+
+// A path that may be grown: its answers up to the end of its window, and the ones in the window, each
+// with its class. There is one at least.
+struct Parent {
+    made: Buf<Bool>,
+    open: Buf<(usize, u32)>,
+}
+
+// Draws paths from a seed (docs/research/explore-steer.md). An answer is drawn by its class first, so a
+// kind of choice met twice comes as often as one met a hundred times.
+struct Draws {
+    // The state of SplitMix64 [from Steele, Lea and Flood, OOPSLA 2014].
+    state: u64,
+    // The most deviations of a path.
+    most: usize,
+    // The answers of the default path by their classes, those in the order it met them.
+    classes: Buf<Buf<usize>>,
+    waiting: Deque<Buf<Bool>>,
+    drawn: HashSet<Buf<Bool>>,
+    misses: usize,
+    // Of `--grow`, those run so far.
+    parents: Option<Buf<Parent>>,
+}
+
+pub handler Drawn(mut d: Draws) for Order with Alloc, Panic {
+    fallible fn went(made, given) {
+        if given == 0 { self.d.begin(&made) } else { self.d.keep(&made, given) }
+    }
+    fallible fn next() {
+        self.d.next()
+    }
+    fallible fn ahead(most, to) {
+        for p in self.d.waiting.iter().take(most) { to.push(p.clone()) }
+    }
+}
+
+// Paths of 1 to `most` deviations drawn from `seed`; `grow`: by generations, each grown from the paths
+// before it.
+pub fn draws(seed: u64, most: usize, grow: Bool) -> Draws with Alloc {
+    Draws {
+        state: seed,
+        most,
+        classes: Buf::new(),
+        waiting: Deque::new(),
+        drawn: HashSet::new(),
+        misses: 0,
+        parents: if grow { Some(Buf::new()) } else { None },
+    }
+}
+
+impl Draws {
+    // One of `0..n`.
+    fn below(&mut self, n: usize) -> usize with Panic {
+        self.state +%= 0x9e37_79b9_7f4a_7c15;
+        let z = self.state;
+        z = (z ^ (z >> 30)) *% 0xbf58_476d_1ce4_e5b9;
+        z = (z ^ (z >> 27)) *% 0x94d0_49bb_1331_11eb;
+        z = z ^ (z >> 31);
+        usize::try_from(z % u64::from(n)).expect("a remainder of a `usize`")
+    }
+
+    // The default path answered `made`.
+    fn begin(&mut self, made: &[Answer]) with Alloc, Panic {
+        let met: Buf<u32> = Buf::new();
+        for a in made, i in 0.. {
+            if a.settled { continue };
+            match met.iter().position(|x| *x == a.class) {
+                Some(k) => self.classes[k].push(i),
+                None => {
+                    met.push(a.class);
+                    self.classes.push(Buf::from_slice(&[i]))
+                },
+            }
+        };
+        if self.parents.is_some() { self.generation() } else { self.fill() }
+    }
+
+    fn next(&mut self) -> Next with Alloc, Panic {
+        if self.waiting.is_empty() && self.parents.is_some() { self.generation() };
+        let next = self.waiting.pop_front();
+        if self.parents.is_none() { self.fill() };
+        match next {
+            Some(p) => Next::Path(p),
+            None => if self.misses == SPENT { Next::Spent } else { Next::Done },
+        }
+    }
+
+    // Draws ahead, unless nothing new comes.
+    fn fill(&mut self) with Alloc, Panic {
+        let open: usize = 0;
+        for x in &self.classes { open += x.len() };
+        while self.waiting.len() != AHEAD && self.misses != SPENT && open != 0 {
+            let n = 1 + self.below(self.most.min(open));
+            let at: Buf<usize> = Buf::new();
+            while at.len() < n {
+                let a = self.answer();
+                if !at.contains(&a) { at.push(a) }
+            };
+            let last = at.iter().copied().max() ?? 0;
+            let path: Buf<Bool> = Buf::new();
+            path.resize(last + 1, false);
+            for &a in &at { path[a] = true };
+            self.offer(path)
+        }
+    }
+
+    // An answer of the default path, which has one.
+    fn answer(&mut self) -> usize with Panic {
+        let k = self.below(self.classes.len());
+        let j = self.below(self.classes[k].len());
+        self.classes[k][j]
+    }
+
+    // `path` waits its turn, unless it was drawn before.
+    fn offer(&mut self, path: Buf<Bool>) with Alloc {
+        if self.drawn.insert(path.clone()) {
+            self.misses = 0;
+            self.waiting.push_back(path)
+        } else {
+            self.misses +|= 1
+        }
+    }
+
+    // Draws the next generation: single deviations, and past the first one paths grown from a parent.
+    fn generation(&mut self) with Alloc, Panic {
+        let Some(parents) = self.parents.take() else { return };
+        let fresh = if parents.is_empty() { GENERATION } else { FRESH };
+        self.misses = 0;
+        while !self.classes.is_empty() && self.waiting.len() < fresh && self.misses != SPENT {
+            let path: Buf<Bool> = Buf::new();
+            path.resize(self.answer(), false);
+            path.push(true);
+            self.offer(path)
+        };
+        if !parents.is_empty() { self.misses = 0 };
+        while !parents.is_empty() && self.waiting.len() < GENERATION && self.misses != SPENT {
+            let k = self.below(parents.len());
+            let path = self.grown(&parents[k]);
+            self.offer(path)
+        };
+        self.parents = Some(parents)
+    }
+
+    // `p` up to an answer in its window, which goes the other way.
+    fn grown(&mut self, p: &Parent) -> Buf<Bool> with Alloc, Panic {
+        let kinds: HashSet<u32> = HashSet::new();
+        for (_, class) in &p.open {
+            kinds.insert(*class);
+        };
+        let k = self.below(kinds.len());
+        let kind = kinds.iter().nth(k).copied();
+        let of: Buf<usize> = Buf::new();
+        for (j, class) in &p.open { if Some(*class) == kind { of.push(*j) } };
+        let j = of[self.below(of.len())];
+        let path = Buf::from_slice(&p.made[..j]);
+        path.push(true);
+        path
+    }
+
+    // A drawn path answered `made`, the first `given` of them as told: a later one may grow from it if
+    // one more deviation is allowed.
+    fn keep(&mut self, made: &[Answer], given: usize) with Alloc, Panic {
+        let Some(parents) = &mut self.parents else { return };
+        if self.most <= made[..given].iter().filter(|a| a.yes).count() { return };
+        let end = made.len().min(given + WINDOW);
+        let open: Buf<(usize, u32)> = Buf::new();
+        for i in given..end { if !made[i].settled { open.push((i, made[i].class)) } };
+        if open.is_empty() { return };
+        let answers: Buf<Bool> = Buf::new();
+        for a in &made[..end] { answers.push(a.yes) };
+        parents.push(Parent { made: answers, open })
+    }
+}
+
+// The paths of a program that asks `a` coins and, where the first is `true`, a `choice(3)` after them,
+// as `next` hands them out, each by its coins; `n` at most.
+fn walked(a: usize, n: usize) -> String with Alloc, Order, Panic {
+    let out = String::new();
+    let given: Buf<Bool> = Buf::new();
+    for _ in 0..n {
+        let made: Buf<Answer> = Buf::new();
+        loop {
+            let asks = if made.len() < a {
+                Some(Choice::Coin)
+            } else if !made[0].yes || a + 2 <= made.len() {
+                None
+            } else if made.len() == a {
+                Some(Choice::Arm)
+            } else if made[a].yes {
+                Some(Choice::Further)
+            } else {
+                None
+            };
+            let Some(what) = asks else { break };
+            let yes = given.as_slice().get(made.len()).copied() ?? false;
+            made.push(Answer { what, yes, class: if what is Choice::Coin { 0 } else { 1 } })
+        };
+        out.push_fmt(f"{coins(&made)};");
+        went(made, given.len());
+        let Next::Path(p) = next() else { return out };
+        given = p
+    };
+    out
+}
+
+#[test]
+fn each_path_runs_once_the_least_deviating_first() with Alloc, Panic {
+    let fewest = with Fewest(Buf::new(), Buf::new()) { walked(2, 99) };
+    assert_eq(fewest, String::from_str("(none);0;1;0,1;0,2;0,2,3;0,1,2;0,1,2,3;"))
+}
+
+#[test]
+fn a_sample_is_its_seeds_and_ends_when_nothing_new_comes() with Alloc, Panic {
+    let one = with Drawn(draws(7, 2, false)) { walked(2, 99) };
+    let again = with Drawn(draws(7, 2, false)) { walked(2, 99) };
+    assert_eq(one.as_bytes(), again.as_bytes());
+    // Of the default path's two coins there are three paths past it, one of them with an answer the
+    // default path has not.
+    assert_eq(one.as_bytes().count(b";"), 4);
+    let grown = with Drawn(draws(7, 2, true)) { walked(2, 99) };
+    assert(grown.as_bytes().find(b"0,2;").is_some(), "a choice the default path does not make")
+}

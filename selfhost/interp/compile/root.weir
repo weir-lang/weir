@@ -1,0 +1,168 @@
+// Where a run starts (docs/core.md W-Root): `main` under the capabilities the root makes. A foreign
+// effect of `main`'s is served by its `model` handler, installed around the call as a `with` would
+// be, over capabilities of the root's own.
+use std::buf::{Buf};
+use std::set::{HashSet};
+use ast::{Foreign, Item};
+use check::decl::{CapParam, EffectAt, FnId, HandlerId, Item as Declared};
+use check::types::{EffectId, INT, UNIT, USIZE};
+use check::types::{ERROR, Inst};
+use elab::name;
+use elab::name::{Name};
+use interp::code::{Answers, Entry, HandlerAt, Linked, Op, Pc, ProcId, RESULT, Reg, Wanted, What};
+use interp::code::{With};
+use interp::compile::call::{instance};
+use interp::compile::cx::{Cx, Here, count};
+use interp::compile::shape;
+use interp::compile::uses::{named};
+use interp::trees::{Trees};
+use table::{List, Row, Span, put, rows};
+
+pub fn entry(cc: &mut Cx, t: &Trees, f: FnId) -> Entry with Alloc, Panic {
+    let decl = cc.decls.prog.fun(f);
+    let proc = instance(cc, f, List(0));
+    let wants = effects(cc, decl.caps);
+    let models: Buf<Option<HandlerAt>> = Buf::new();
+    let some = false;
+    for w in &wants {
+        let e = w.of.effect;
+        let h = handles(cc, e, Foreign::Model).map(|h| shape::handler(cc, h, List(0)));
+        if let Some(h) = h {
+            some = true;
+            links(cc, t, e, h)
+        };
+        models.push(h)
+    };
+    if !some { return Entry { proc, caps: put(&mut cc.out.wanted, &wants) } };
+    // The root gives what `main` takes of it, and then what each model does.
+    let caps: Buf<Wanted> = Buf::new();
+    for &e in &wants, h in &models { if h.is_none() { caps.push(e) } };
+    for h in &models {
+        let Some(h) = *h else { continue };
+        let takes = cc.decls.prog.handler(cc.out.handler(h).decl).caps;
+        caps.extend_from_slice(&effects(cc, takes))
+    };
+    let proc = around(cc, proc, &models, count(caps.len()));
+    Entry { proc, caps: put(&mut cc.out.wanted, &caps) }
+}
+
+// The code that installs `models`, the first outermost, and calls `main` in them, given the root's
+// capabilities: those that `main` takes where no model is, then the models'.
+fn around(cc: &mut Cx, main: ProcId, models: &Buf<Option<HandlerAt>>, takes: u32) -> ProcId with
+    Alloc,
+    Panic,
+{
+    let p = cc.proc(name::NONE, What::Closure);
+    cc.here = Here::new(Inst::new(), ERROR);
+    cc.here.own = false;
+    let given = cc.temps(takes);
+    let own: u32 = 0;
+    for h in models { if h.is_none() { own += 1 } };
+    // Where each of `main`'s capabilities is.
+    let caps: Buf<Reg> = Buf::new();
+    let opened: Buf<(Row<With>, Reg)> = Buf::new();
+    let (next, theirs) = (given, given.after(own));
+    let to = RESULT;
+    for h in models {
+        let Some(h) = *h else {
+            caps.push(next);
+            next = next.after(1);
+            continue
+        };
+        let cap = cc.temp();
+        let n = cc.out.handler(h).caps;
+        let from = cc.temps(n);
+        for i in 0..n { cc.emit(Op::Read(from.after(i), theirs.after(i))) };
+        theirs = theirs.after(n);
+        let row = cc.out.withs.push(With {
+            handler: h,
+            cap,
+            from,
+            to,
+            after: Pc(0),
+            canonical: false,
+        });
+        cc.emit(Op::With(row));
+        cc.free(from);
+        caps.push(cap);
+        to = cc.temp();
+        opened.push((row, to))
+    };
+    let from = cc.temps(count(caps.len()));
+    for &r in &caps, i in 0u32.. { cc.emit(Op::Read(from.after(i), r)) };
+    cc.emit(Op::Call(main, to, from));
+    while let Some((row, r)) = opened.pop() {
+        cc.emit(Op::Yield(r));
+        cc.out.withs.at_mut(row).after = cc.pc()
+    };
+    cc.emit(Op::Return);
+    cc.finish(p, takes, 0);
+    p
+}
+
+// The effects that `caps` are of, at their arguments.
+fn effects(cc: &mut Cx, caps: Span<CapParam>) -> Buf<Wanted> with Alloc, Panic {
+    let out: Buf<Wanted> = Buf::new();
+    for i in 0..caps.count() {
+        let row = rows(&cc.decls.prog.caps, caps)[i];
+        if let Some(ty) = row.ty {
+            let of = EffectAt { effect: ty.effect, args: cc.decls.types.bare_all(ty.args) };
+            out.push(Wanted { name: row.name, of })
+        }
+    };
+    out
+}
+
+// The first handler of effect `e` that is declared `how`.
+fn handles(cc: &Cx, e: EffectId, how: Foreign) -> Option<HandlerId> with Panic {
+    for h in &cc.decls.prog.handlers, i in 0u32.. {
+        let is = match h.foreign {
+            Some(Link) => how is Foreign::Link,
+            Some(Model) => how is Foreign::Model,
+            None => false,
+        };
+        if is && h.effect.is_some_and(|x| x.effect == e) { return Some(HandlerId(i)) }
+    };
+    None
+}
+
+// Notes which externs each clause of the `link` handler of `e` calls, itself or through functions,
+// for `model` to stand for.
+fn links(cc: &mut Cx, t: &Trees, e: EffectId, model: HandlerAt) with Alloc, Panic {
+    let Some(h) = handles(cc, e, Foreign::Link) else { return };
+    let name = cc.decls.prog.handler(h).name;
+    let Some(&at) = cc.items.get(&name) else { return };
+    let Item::Handler(d) = t.item(at) else { return };
+    for cl in &d.clauses {
+        let op = cc.name(&cl.op);
+        let left = named(&mut cc.decls.names, &cl.body);
+        let met: HashSet<Name> = HashSet::new();
+        while let Some(n) = left.iter().next().copied() {
+            left.remove(&n);
+            if !met.insert(n) { continue };
+            let Some(Declared::Fn(f)) = cc.decls.prog.item(n) else { continue };
+            if cc.decls.prog.fun(f).foreign.is_some() {
+                cc.out.linked.push(Linked { model, op, calls: f });
+                continue
+            };
+            let Some(&at) = cc.items.get(&n) else { continue };
+            let Item::Fn(g) = t.item(at) else { continue };
+            for x in &named(&mut cc.decls.names, &g.body) {
+                left.insert(*x);
+            }
+        }
+    }
+}
+
+// The enums that the root's ops answer.
+pub fn answers(cc: &mut Cx) -> Answers with Alloc, Panic {
+    let counted = shape::prelude(cc, name::RESULT, &[USIZE, INT]);
+    let done = shape::prelude(cc, name::RESULT, &[UNIT, INT]);
+    let level = cc.decls.names.of(b"IsaLevel");
+    let level = shape::prelude(cc, level, &[]);
+    Answers {
+        counted: shape::variants(cc, counted),
+        done: shape::variants(cc, done),
+        level: shape::variants(cc, level),
+    }
+}

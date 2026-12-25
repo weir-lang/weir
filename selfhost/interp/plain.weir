@@ -1,0 +1,199 @@
+// The built-ins of no family of their own (`replace`, `swap`, `unwrap`, `expect`), and what every
+// other uses: a panic through the capability given, and a value of the enum a built-in answers
+// (docs/core.md R-Replace, R-PanicSite).
+use std::buf::{Buf};
+use std::string::{Display, String};
+use builtin::{Op};
+use elab::name;
+use elab::name::{Name};
+use interp::arith::{fitted};
+use interp::bytes;
+use interp::code::{Builtin, ShapeId};
+use interp::handler;
+use interp::machine::{Machine, Next, Of};
+use interp::memory::{End, Is};
+use interp::own;
+use interp::place;
+use interp::place::{Spot, follow};
+use interp::stop::{Monitor, Stopped, ill, moved_out, violation};
+use interp::value::{Value};
+use interp::watch::{Watch};
+use interp::world::{Choose, World};
+use table::{Span, rows};
+
+// The variant called `which` of the enum whose variants are `of`, holding `parts`.
+pub fn made(m: &mut Machine, of: Span<ShapeId>, which: Name, parts: &[Value]) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let c = m.code;
+    let s = rows(&c.variants, of).iter().find(|s| c.shape(**s).variant_name == which);
+    let s = s ?? ill(f"an enum has no variant `{c.names.text(which)}` to answer");
+    Value::Obj(own::stored(m, Is::Data(*s), parts))
+}
+
+// Panics with `why` through the first of `caps`.
+pub fn panics<T: Display>(m: &mut Machine, caps: &Buf<Value>, why: &T) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    let p = caps.first().copied() ?? {
+        violation(Monitor::Ambient, f"panic `{why}` with no `Panic` capability supplied")
+    };
+    let t = m.mem.say(String::from_fmt(why).as_bytes());
+    handler::perform(m, p, name::PANIC_OP, &[Value::Str(t)])
+}
+
+// Panics as index `i` past the `len` there are: a halt at the root tells both.
+pub fn out_of_bounds<I: Display>(m: &mut Machine, caps: &Buf<Value>, i: &I, len: u32) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    let what = "index out of bounds";
+    if at_root(m, caps) {
+        let told = String::from_fmt(f"{what}: the len is {len} but the index is {i}");
+        return panics(m, caps, &told)
+    };
+    panics(m, caps, what)
+}
+
+fn at_root(m: &Machine, caps: &Buf<Value>) -> Bool with Panic {
+    if let Some(&Value::Cap(i)) = caps.first() { m.inst(i).of is Of::Root } else { false }
+}
+
+// The bytes of a panic's detail that a halt tells.
+const DETAIL: u32 = 4096;
+
+pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    match b.op {
+        Op::Replace => {
+            let f = follow(m, args[0]);
+            let old = place::held(m, f.spot);
+            if old is Value::Void { place::missing(m, f.spot) };
+            Watch.used(m, old);
+            // A copy is read before it is written over; what is moved is written once.
+            if let Spot::At(a) = f.spot {
+                if own::copyable(m, old) { own::accessed(m, a, false, f.zone.by) }
+            };
+            let was = place::put(m, f, args[1]);
+            // An array that is copied leaves as a copy; a view of it is of the one that was there.
+            let Value::Obj(o) = was else { return Next::Value(was) };
+            let row = m.mem.obj(o);
+            if !row.lent || !(row.is is Is::Array(_)) || !own::copyable(m, was) {
+                return Next::Value(was)
+            };
+            let v = own::copy(m, was);
+            own::finish(m, o, End::Scope);
+            Next::Value(v)
+        },
+        Op::Swap => {
+            swap(m, args[0], args[1]);
+            Next::Value(Value::Unit)
+        },
+        Op::Unwrap | Op::Expect => unwrap(m, b, args, caps),
+        Op::PanicBounds => {
+            let (Some(i), Some(n)) = (bytes::number(args[0]), bytes::number(args[1])) else {
+                ill("`panic_bounds` takes an index and a length")
+            };
+            out_of_bounds(m, caps, f"{i}", u32::try_from(n) ?? u32::MAX)
+        },
+        Op::PanicDetail => {
+            let Value::Str(t) = args[0] else {
+                ill("`panic_detail` takes a `Str` and a byte view")
+            };
+            let what = String::from_utf8_lossy(m.text(t));
+            if !at_root(m, caps) { return panics(m, caps, &what) };
+            let detail: Buf<u8> = Buf::new();
+            let v = bytes::span(m, args[1]);
+            bytes::read(m, bytes::Span { len: v.len.min(DETAIL), ..v }, &mut detail);
+            let more = if DETAIL < v.len { "…" } else { "" };
+            let told: Buf<u8> = Buf::new();
+            bytes::shown(&detail, &mut told);
+            panics(m, caps, f"{what}: {String::from_utf8_lossy(&told)}{more}")
+        },
+        Op::SelectUnpredictable => match args[0] {
+            Value::Bool(x) => Next::Value(if x { args[1] } else { args[2] }),
+            _ => ill("`select_unpredictable`'s condition is not a `Bool`"),
+        },
+        _ => ill(f"`{b.op.name()}` is no built-in of its own"),
+    }
+}
+
+// Exchanges what the borrows `a` and `b` are of. What is borrowed inside either stays the place it
+// is (interp::own `exchanged`).
+fn swap(m: &mut Machine, a: Value, b: Value) with Alloc, Panic, Throw<Stopped>, Watch {
+    if a is Value::View(_, _, _) || b is Value::View(_, _, _) { moved_out() };
+    let (f, g) = (follow(m, a), follow(m, b));
+    let (Spot::At(x), Spot::At(y)) = (f.spot, g.spot) else { return };
+    let (old, other) = (m.mem.get(x), m.mem.get(y));
+    if old is Value::Void { place::missing(m, f.spot) };
+    if other is Value::Void { place::missing(m, g.spot) };
+    Watch.used(m, old);
+    Watch.used(m, other);
+    if x == y {
+        // What left the one place is missed at the other.
+        if !own::copyable(m, old) { m.mem.empty(y) };
+        return
+    };
+    // The one that something borrows inside keeps its storage, and takes the other's contents.
+    let kept = |v: Value| if let Value::Obj(o) = v { m.mem.obj(o).lent } else { false };
+    let (first, second, y, other) = if kept(other) { (g, f, x, old) } else { (f, g, y, other) };
+    m.mem.tick();
+    own::accessed(m, y, true, second.zone.by);
+    m.mem.put(y, Value::Void);
+    let was = place::put(m, first, other);
+    place::put(m, second, was);
+}
+
+// `unwrap` and `expect`: what an `Option` holds, or a panic.
+fn unwrap(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    let c = m.code;
+    let Value::Obj(o) = args[0] else { ill(f"`{b.op.name()}` takes an `Option`") };
+    m.mem.alive(o);
+    let which = if let Is::Data(s) = m.mem.obj(o).is {
+        c.shape(s).variant_name
+    } else {
+        name::NONE
+    };
+    if which == name::NONE_VARIANT {
+        own::finish(m, o, End::Destroyed);
+        if b.op is Op::Unwrap {
+            return panics(m, caps, "called `Option::unwrap()` on a `None` value")
+        };
+        let Value::Str(t) = args[1] else { ill("`expect`'s message is not a `Str`") };
+        let why = String::from_utf8_lossy(m.text(t));
+        return panics(m, caps, &why)
+    };
+    if which != name::SOME { ill(f"`{b.op.name()}` takes an `Option`") };
+    let v = m.mem.put(o.at(0), Value::Void);
+    if v is Value::Void { moved_out() };
+    Watch.used(m, v);
+    let v = own::detached(m, v);
+    own::finish(m, o, End::Destroyed);
+    let t = rows(&c.tys, b.types).first().copied();
+    Next::Value(if let Some(t) = t { fitted(c, v, t) } else { v })
+}

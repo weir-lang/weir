@@ -1,0 +1,150 @@
+// The `migration` monitor (docs/core.md §8.12) and `lock-thread` (§8.21): a value or an instance that
+// stays with its thread is used on another one, and a mutex is given up on one that did not take it.
+use std::clone::{Clone, DeriveClone};
+use std::id::{IdMap};
+use ast::{Count};
+use interp::called;
+use interp::code::{Code};
+use interp::machine::{Machine, Of};
+use interp::memory::{Is};
+use interp::stop::{Monitor, Stopped, violation};
+use interp::sync;
+use interp::value::{InstId, MutexId, ObjId, Value};
+use interp::watch::{Charge, Watch};
+
+// What it learnt in the run so far.
+pub struct State {
+    // Whether another worker than the first ran anything.
+    many: Bool,
+    // Of what stays with its thread, the worker that made it.
+    made: IdMap<ObjId, u32>,
+    // The worker that took each mutex held.
+    holds: IdMap<MutexId, u32>,
+}
+
+impl Clone for State = DeriveClone;
+
+impl State {
+    pub fn new() -> State with Alloc {
+        State { many: false, made: IdMap::new(), holds: IdMap::new() }
+    }
+
+    // Whether anything can be on another worker than its own.
+    fn apart(&mut self, m: &Machine) -> Bool {
+        self.many |= m.tasks.worker != 0;
+        self.many
+    }
+
+    // The thread that made `o`, where that is another one than the running one and keeps it.
+    fn elsewhere(&self, m: &Machine, o: ObjId) -> Option<u32> with Panic {
+        let &w = self.made.get(o)?;
+        // No thread owns what is there for the whole run.
+        if w == m.tasks.worker || m.mem.obj(m.mem.root(o)).is is Is::Static { return None };
+        Some(w)
+    }
+
+    // The running thread may use `o` itself; `does`: how it does.
+    fn judge(&self, m: &Machine, o: ObjId, does: Str) with Alloc, Panic, Throw<Stopped> {
+        let w = self.elsewhere(m, o) ?? return;
+        let what = f"non-portable `{called::object(m, o)}` created on thread {w} is {does} on thread";
+        violation(Monitor::Migration, f"{what} {m.tasks.worker}")
+    }
+
+    // A slot of `o` is reached, and so what holds `o` in place. A handler's own code reaches its state
+    // wherever it goes on: its instance is judged where an op is performed on it.
+    fn reached(&self, m: &Machine, o: ObjId) with Alloc, Panic, Throw<Stopped> {
+        let o = o;
+        loop {
+            if m.mem.obj(o).is is Is::State(_) { return };
+            self.judge(m, o, "accessed");
+            o = (m.mem.home(o) ?? return).obj
+        }
+    }
+
+    // `v` is used, and with it what it owns.
+    fn used(&self, m: &Machine, v: Value) with Alloc, Panic, Throw<Stopped> {
+        match v {
+            Value::Obj(o) | Value::Box(o) => {
+                self.judge(m, o, "used");
+                if m.mem.obj(o).is is Is::Array(_) | Is::Vector(_) | Is::Data(_) | Is::Box {
+                    for i in 0..m.mem.obj(o).len {
+                        let x = m.mem.get(o.at(i));
+                        if !x.is_scalar() { self.used(m, x) }
+                    }
+                }
+            },
+            Value::Rc(o) => self.judge(m, o, "used"),
+            Value::Mutex(x) => if let Some(v) = sync::guarded(m, x) { self.used(m, v) },
+            _ => (),
+        }
+    }
+
+    // An op is performed on `i`, whose token is its thread's where its clauses write its state.
+    fn performed(&self, m: &Machine, i: InstId) with Alloc, Panic, Throw<Stopped> {
+        let c = m.code;
+        let inst = m.inst(i);
+        let (Of::Handler(h), Some(o)) = (inst.of, inst.state) else { return };
+        let w = self.elsewhere(m, o) ?? return;
+        let what = f"exclusive handler `{c.names.text(c.handler(h).name)}` created on thread {w}";
+        violation(Monitor::Migration, f"{what} is used on thread {m.tasks.worker}")
+    }
+}
+
+// Whether `o` stays with the thread that makes it.
+fn stays(m: &Machine, o: ObjId) -> Bool with Panic {
+    let c = m.code;
+    match m.mem.obj(o).is {
+        Is::Data(s) => c.shape(s).affine,
+        Is::Counted(Count::Plain) => true,
+        // The token of an instance whose clauses take its state for themselves (R-ShareCap clause 1).
+        Is::State(i) => m.is_exclusive(i),
+        _ => false,
+    }
+}
+
+pub handler Migrate(mut st: &mut State) for Watch with outer: Watch, Alloc, Panic, Throw<Stopped> {
+    fallible fn begun(m, o) {
+        self.st.apart(m);
+        if stays(m, o) {
+            self.st.made.insert(o, m.tasks.worker);
+        } else {
+            self.st.made.remove(o);
+        };
+        outer.begun(m, o)
+    }
+    fallible fn read(m, a, n, by) {
+        if self.st.apart(m) { self.st.reached(m, a.obj) };
+        outer.read(m, a, n, by)
+    }
+    fallible fn write(m, a, n, by) {
+        if self.st.apart(m) { self.st.reached(m, a.obj) };
+        outer.write(m, a, n, by)
+    }
+    fallible fn passed(m, a, by) {
+        if self.st.apart(m) { self.st.reached(m, a.obj) };
+        outer.passed(m, a, by)
+    }
+    fallible fn used(m, v) {
+        if self.st.apart(m) { self.st.used(m, v) };
+        outer.used(m, v)
+    }
+    fallible fn charged(m, x) {
+        if let Charge::Op(i, _) = x { if self.st.apart(m) { self.st.performed(m, i) } };
+        outer.charged(m, x)
+    }
+    fallible fn locked(m, x, taken) {
+        let now = m.tasks.worker;
+        if taken {
+            self.st.holds.insert(x, now);
+        } else if let Some(w) = self.st.holds.remove(x) {
+            if w != now {
+                violation(
+                    Monitor::LockThread,
+                    f"a mutex locked on thread {w} is released on thread {now}",
+                )
+            }
+        };
+        outer.locked(m, x, taken)
+    }
+    ..outer
+}

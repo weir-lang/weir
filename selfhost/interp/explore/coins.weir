@@ -1,0 +1,111 @@
+// A path through a run's choices, as `weir explore` prints it after `coin:` and `--coins` reads it
+// (docs/commands.md "weir run"): which answers go the rarer way, by their place among the answers of
+// their space. Every other answer, and every one past the last, goes the ordinary way, so these are
+// the whole path.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::bytes::{parse_u32};
+use std::cmp::{DeriveEq, Eq};
+use std::string::{Display, Fmt, String};
+use std::test::{assert, assert_eq};
+use interp::world::{Choice};
+
+// Answers are counted apart where a native run has no such choice, so that it replays the others.
+pub enum Space: forget copy {
+    Coins,
+    Pauses,
+    Weak,
+}
+
+impl Eq for Space = DeriveEq;
+
+pub fn space(what: Choice) -> Space {
+    match what {
+        Pause => Space::Pauses,
+        StaleRead | StoreOrder | Older => Space::Weak,
+        Coin | Arm | Further | ExecutorCancel | Preempt | Schedule => Space::Coins,
+        Device | DeviceOldest | DeviceCancel | DeviceFault | Short | WouldBlock => Space::Coins,
+    }
+}
+
+// Answer `at` of `space`.
+pub struct Coin: forget copy {
+    pub space: Space,
+    pub at: u32,
+}
+
+impl Eq for Coin = DeriveEq;
+
+impl Display for Coin {
+    fn fmt(&self) with Fmt {
+        match self.space {
+            Coins => self.at.fmt(),
+            Pauses => f"p{self.at}".fmt(),
+            Weak => f"w{self.at}".fmt(),
+        }
+    }
+}
+
+// The answers that go the rarer way, the ones of a space in order.
+pub struct Coins {
+    pub yes: Buf<Coin>,
+}
+
+impl Clone for Coins = DeriveClone;
+
+impl Coins {
+    pub fn has(&self, c: Coin) -> Bool {
+        self.yes.iter().any(|&y| y == c)
+    }
+}
+
+// Writes the coins', the pauses' and the weak ones, in that order.
+impl Display for Coins {
+    fn fmt(&self) with Fmt {
+        if self.yes.is_empty() { return "(none)".fmt() };
+        let some = false;
+        for space in [Space::Coins, Space::Pauses, Space::Weak] {
+            for &y in &self.yes {
+                if y.space != space { continue };
+                if some { ",".fmt() };
+                y.fmt();
+                some = true
+            }
+        }
+    }
+}
+
+// The path `text` writes; `Err` is its first item that is no answer after the one before it.
+pub fn parse(text: &[u8]) -> Result<Coins, &{text} [u8]> with Alloc {
+    let out = Coins { yes: Buf::new() };
+    let text = text.trim();
+    if text.is_empty() || text == b"(none)" { return Ok(out) };
+    for item in text.split(b',') {
+        let item = item.trim();
+        let (space, digits) = match item {
+            [b'p', d @ ..] => (Space::Pauses, d),
+            [b'w', d @ ..] => (Space::Weak, d),
+            _ => (Space::Coins, item),
+        };
+        let at = parse_u32(digits).ok() ?? return Err(item);
+        let after = out.yes.iter().rfind(|y| y.space == space);
+        if let Some(y) = after { if at <= y.at { return Err(item) } };
+        out.yes.push(Coin { space, at })
+    }
+    Ok(out)
+}
+
+#[test]
+fn a_path_reads_as_it_prints() with Alloc, Panic {
+    for text in ["(none)", "0", "7,13,p2,w0,w4"] {
+        let c = parse(text.as_bytes()).ok().expect("a path");
+        assert_eq(String::from_fmt(f"{c}"), String::from_str(text))
+    };
+    let c = parse(b" 1, 3 ,w0").ok().expect("spaces are allowed");
+    assert(c.has(Coin { space: Space::Coins, at: 3 }), "answer 3 is one of them");
+    assert(!c.has(Coin { space: Space::Weak, at: 3 }), "each space has its own numbers");
+    for (text, item) in [("3,1", "1"), ("1,1", "1"), ("0,,2", ""), ("p", "p"), ("w2,w1,5", "w1")] {
+        let Err(bad) = parse(text.as_bytes()) else { panic("a path") };
+        assert_eq(String::from_utf8_lossy(bad), String::from_str(item))
+    }
+}

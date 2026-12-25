@@ -1,0 +1,444 @@
+// What happens before what (docs/core.md §4 *Happens-before*). A strand is code that runs in one
+// sequence: `main`, a branch of a `par`, a device op, a task of a `cross` handler. Its clock says how
+// much of every strand's work it comes after. Whoever hands on work, or a value others may see,
+// releases its strand's clock into one the hand-over keeps; whoever takes it acquires that one.
+//
+// While `main` is alone nothing is counted: what it does then is before everything that starts later.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::id::{DeriveId, Id, Table};
+use interp::value::{BoardId};
+
+pub struct StrandId(pub u32): forget copy;
+
+// A clock that a cell, a slot or a continuation keeps, a row of its holder's own.
+pub struct ClockId(pub u32): forget copy;
+
+impl Id for StrandId = DeriveId;
+impl Eq for StrandId = DeriveEq;
+impl Hash for StrandId = DeriveHash;
+impl Id for ClockId = DeriveId;
+impl Eq for ClockId = DeriveEq;
+
+pub const MAIN: StrandId = StrandId(0);
+
+// The clock nothing was released into. No row of its own: a release into it makes one.
+pub const EMPTY: ClockId = ClockId(0);
+
+// Where code runs: the strand its accesses are told on, and the strand of the code that runs it,
+// another one while a worker runs a task.
+pub struct Run: forget copy {
+    pub strand: StrandId,
+    pub worker: StrandId,
+}
+
+impl Run {
+    // Code that no task runs.
+    pub fn own(s: StrandId) -> Run {
+        Run { strand: s, worker: s }
+    }
+
+    // The strand of the task that runs, if one does.
+    pub fn task(self) -> Option<StrandId> {
+        if self.strand == self.worker { None } else { Some(self.strand) }
+    }
+}
+
+// A moment of a strand, by its own count.
+pub struct Moment: forget copy {
+    pub strand: StrandId,
+    pub time: u32,
+}
+
+impl Eq for Moment = DeriveEq;
+
+// The task whose code a strand runs: its table, and the strand it began on.
+struct Task: forget copy {
+    table: BoardId,
+    first: StrandId,
+}
+
+struct Strand {
+    clock: ClockId,
+    // Of every strand forked while the task runs too, and of those it goes on on.
+    task: Option<Task>,
+    // The tables it, or what it was forked from, took a task from: it runs as their worker.
+    works: Buf<BoardId>,
+    // What its last release fence knew, which its later atomic writes hand on.
+    fenced: ClockId,
+    // What its atomic reads that acquire nothing met, which its next acquire fence acquires.
+    heard: ClockId,
+}
+
+// Where a continuation goes on.
+pub enum Taken: forget copy {
+    // On the strand of the code that resumes it, or on the task's, which nothing else runs.
+    Here,
+    // On new strand `.0`; `.1`: the task strand it was captured on, whose frames go along.
+    Anew(StrandId, Option<StrandId>),
+}
+
+pub struct Strands {
+    rows: Table<StrandId, Strand>,
+    clocks: Table<ClockId, Buf<u32>>,
+    // Clocks whose holders are gone.
+    spare: Buf<ClockId>,
+    // Where the running code runs.
+    pub here: Run,
+    // The simulated thread that runs, and where the others go on, by their number.
+    thread: u32,
+    runs: Buf<Run>,
+}
+
+impl Clone for Strand = DeriveClone;
+impl Clone for Strands = DeriveClone;
+
+impl Strands {
+    pub fn new() -> Strands with Alloc, Panic {
+        let s = Strands {
+            rows: Table::new(),
+            clocks: Table::new(),
+            spare: Buf::new(),
+            here: Run::own(MAIN),
+            thread: 0,
+            runs: Buf::new(),
+        };
+        s.clocks.push(Buf::new());
+        let clock = s.fresh();
+        s.clocks.at_mut(clock).push(1);
+        s.row(clock, None, Buf::new());
+        s
+    }
+
+    fn row(&mut self, clock: ClockId, task: Option<Task>, works: Buf<BoardId>) -> StrandId with
+        Alloc,
+        Panic,
+    {
+        self.rows.push(Strand { clock, task, works, fenced: EMPTY, heard: EMPTY })
+    }
+
+    // Whether a second strand ever started.
+    pub fn many(&self) -> Bool {
+        1 < self.rows.len()
+    }
+
+    fn fresh(&mut self) -> ClockId with Alloc, Panic {
+        match self.spare.pop() {
+            Some(l) => {
+                self.clocks.at_mut(l).clear();
+                l
+            },
+            None => self.clocks.push(Buf::new()),
+        }
+    }
+
+    // Holder of `l` is gone.
+    pub fn give_back(&mut self, l: ClockId) with Alloc {
+        if l != EMPTY { self.spare.push(l) }
+    }
+
+    // A clock of its own that says what `l` does.
+    pub fn copied(&mut self, l: ClockId) -> ClockId with Alloc, Panic {
+        if l == EMPTY { return EMPTY };
+        let to = self.fresh();
+        let row: Buf<u32> = replace(&mut *self.clocks.at_mut(to), Buf::new());
+        row.extend_from_slice(self.clocks.at(l));
+        *self.clocks.at_mut(to) = row;
+        to
+    }
+
+    fn at(&self, l: ClockId, s: usize) -> u32 with Panic {
+        self.clocks.at(l).as_slice().get(s).copied() ?? 0
+    }
+
+    // `to` learns what `from` says.
+    fn raise(&mut self, to: ClockId, from: ClockId) with Alloc, Panic {
+        // Out of its row meanwhile: one table lends no two at once.
+        let had: Buf<u32> = replace(&mut *self.clocks.at_mut(to), Buf::new());
+        let says = self.clocks.at(from);
+        if had.len() < says.len() { had.resize(says.len(), 0) };
+        for x in &mut had[..says.len()], &t in &says[..] { if *x < t { *x = t } };
+        *self.clocks.at_mut(to) = had
+    }
+
+    // `to` learns what `from` says.
+    pub fn joined(&mut self, to: &mut ClockId, from: ClockId) with Alloc, Panic {
+        if from == EMPTY { return };
+        if *to == EMPTY { *to = self.fresh() };
+        self.raise(*to, from)
+    }
+
+    fn own(&self) -> ClockId with Panic {
+        self.rows.at(self.here.strand).clock
+    }
+
+    // The next moment of the running strand: what it does from now on is not what it released.
+    fn step(&mut self) with Panic {
+        let s = self.here.strand;
+        let l = self.rows.at(s).clock;
+        self.clocks.at_mut(l)[usize::from(s.0)] += 1
+    }
+
+    pub fn now(&self) -> Moment with Panic {
+        let s = self.here.strand;
+        Moment { strand: s, time: self.at(self.rows.at(s).clock, usize::from(s.0)) }
+    }
+
+    // Whether `x` happens before what the running strand does now.
+    pub fn knows(&self, x: Moment) -> Bool with Panic {
+        x.time <= self.at(self.own(), usize::from(x.strand.0))
+    }
+
+    // Whether acquiring `a` leaves the running strand knowing what acquiring `b` does.
+    pub fn alike(&self, a: ClockId, b: ClockId) -> Bool with Panic {
+        let own = self.own();
+        for i in 0..self.clocks.at(a).len().max(self.clocks.at(b).len()) {
+            let had = self.at(own, i);
+            if self.at(a, i).max(had) != self.at(b, i).max(had) { return false }
+        };
+        true
+    }
+
+    // Whether `a` and `b` say the same.
+    pub fn same(&self, a: ClockId, b: ClockId) -> Bool with Panic {
+        for i in 0..self.clocks.at(a).len().max(self.clocks.at(b).len()) {
+            if self.at(a, i) != self.at(b, i) { return false }
+        };
+        true
+    }
+
+    // `l` learns everything the running strand did so far.
+    pub fn release(&mut self, l: &mut ClockId) with Alloc, Panic {
+        if !self.many() { return };
+        let own = self.own();
+        self.joined(l, own);
+        self.step()
+    }
+
+    pub fn released(&mut self) -> ClockId with Alloc, Panic {
+        let l = EMPTY;
+        self.release(&mut l);
+        l
+    }
+
+    // What the running strand does from now on comes after what `l` says.
+    pub fn acquire(&mut self, l: ClockId) with Alloc, Panic {
+        if l == EMPTY { return };
+        let own = self.own();
+        self.raise(own, l)
+    }
+
+    // What the running strand does from now on comes after what strand `s` did so far.
+    pub fn join(&mut self, s: StrandId) with Alloc, Panic {
+        let l = self.rows.at(s).clock;
+        self.acquire(l)
+    }
+
+    // A strand that starts knowing what `from` says, which it keeps.
+    fn start(&mut self, from: ClockId, task: Option<Task>, works: Buf<BoardId>) -> StrandId with
+        Alloc,
+        Panic,
+    {
+        let clock = if from == EMPTY { self.fresh() } else { from };
+        // What `main` did alone is before everything.
+        let n = self.rows.len();
+        let row = self.clocks.at_mut(clock);
+        row.resize(n + 1, 0);
+        if row[0] == 0 { row[0] = 1 };
+        row[n] = 1;
+        self.row(clock, task, works)
+    }
+
+    // A strand beside the running one, whose code goes on with what that runs.
+    pub fn fork(&mut self) -> StrandId with Alloc, Panic {
+        let own = self.own();
+        let from = self.copied(own);
+        let row = self.rows.at(self.here.strand);
+        let (task, works) = (row.task, Buf::from_slice(&row.works));
+        let s = self.start(from, task, works);
+        self.step();
+        s
+    }
+
+    // The strand of a new task of table `t`, which the running code makes.
+    pub fn spawn(&mut self, t: BoardId) -> StrandId with Alloc, Panic {
+        let from = EMPTY;
+        let alone = !self.many();
+        self.release_to(&mut from, t, None);
+        let s = self.task(from, t);
+        if alone { self.step() };
+        s
+    }
+
+    fn task(&mut self, from: ClockId, t: BoardId) -> StrandId with Alloc, Panic {
+        let first = self.rows.next_id();
+        self.start(from, Some(Task { table: t, first }), Buf::new())
+    }
+
+    // The clock of strand `s`, for a holder.
+    pub fn clock_of(&mut self, s: StrandId) -> ClockId with Alloc, Panic {
+        let l = self.rows.at(s).clock;
+        self.copied(l)
+    }
+
+    // The running strand took a task out of table `t`.
+    pub fn works_for(&mut self, t: BoardId) with Alloc, Panic {
+        let works = &mut self.rows.at_mut(self.here.strand).works;
+        if !works.contains(&t) { works.push(t) }
+    }
+
+    // `l`, which reaches a task of table `t`, the one on strand `to` if that is known, learns what
+    // the running strand did so far. A worker of `t` knows what the tasks it ran did, and keeps that
+    // to itself: two tasks one worker runs are ordered by their table alone, as on two workers.
+    pub fn release_to(&mut self, l: &mut ClockId, t: BoardId, to: Option<StrandId>) with
+        Alloc,
+        Panic,
+    {
+        if !self.many() { return };
+        if !self.rows.at(self.here.strand).works.contains(&t) { return self.release(l) };
+        if *l == EMPTY { *l = self.fresh() };
+        let kept: Option<StrandId> = if let Some(s) = to {
+            self.rows.at(s).task.map(|x| x.first)
+        } else {
+            None
+        };
+        let own = self.own();
+        let n = self.clocks.at(own).len();
+        if self.clocks.at(*l).len() < n { self.clocks.at_mut(*l).resize(n, 0) };
+        for i in 0..n {
+            if let Some(x) = self.rows.at(StrandId(small(i))).task {
+                if x.table == t && kept != Some(x.first) { continue }
+            };
+            let now = self.at(own, i);
+            let old = &mut self.clocks.at_mut(*l)[i];
+            *old = now.max(*old)
+        };
+        self.step()
+    }
+
+    // A continuation is captured: what its capture releases, and the task strand it is of.
+    pub fn captured(&mut self) -> (ClockId, Option<StrandId>) with Alloc, Panic {
+        (self.released(), self.here.task())
+    }
+
+    // A continuation goes on, captured on task strand `on` if any, with what `l`, now this call's,
+    // says; `table`: whose task it is that a worker took out. The running code is where it goes on
+    // from now on. `resume` is a call, so what it runs knows what the code that resumes it did.
+    pub fn resume(&mut self, table: Option<BoardId>, on: Option<StrandId>, l: ClockId) -> Taken with
+        Alloc,
+        Panic,
+    {
+        if !self.many() {
+            // A worker's first task starts a strand all the same.
+            let t = table ?? return Taken::Here;
+            let s = self.task(l, t);
+            self.step();
+            self.here = Run { strand: s, ..self.here };
+            return Taken::Anew(s, None)
+        };
+        if let Some(t) = table {
+            self.release_to(&mut l, t, on);
+            if let Some(s) = on { return self.take_up(s, l) };
+            let s = self.task(l, t);
+            self.here = Run { strand: s, ..self.here };
+            return Taken::Anew(s, None)
+        };
+        match on {
+            Some(s) if s != self.here.strand => {
+                self.release(&mut l);
+                self.take_up(s, l)
+            },
+            _ => {
+                self.acquire(l);
+                self.give_back(l);
+                Taken::Here
+            },
+        }
+    }
+
+    // Code that knows `l` goes on with what strand `s` ran: there, if `l` knows all `s` did. If not,
+    // `s` may still run what handed the continuation on, and it goes on beside that.
+    fn take_up(&mut self, s: StrandId, l: ClockId) -> Taken with Alloc, Panic {
+        let i = usize::from(s.0);
+        if self.at(self.rows.at(s).clock, i) <= self.at(l, i) {
+            self.here = Run { strand: s, ..self.here };
+            self.acquire(l);
+            self.give_back(l);
+            return Taken::Here
+        };
+        let row = self.rows.at(s);
+        let (task, works) = (row.task, Buf::from_slice(&row.works));
+        let n = self.start(l, task, works);
+        self.here = Run { strand: n, ..self.here };
+        Taken::Anew(n, Some(s))
+    }
+
+    // Simulated thread `t`, which has not run yet, starts at `at`.
+    pub fn starts(&mut self, t: u32, at: Run) with Alloc, Panic {
+        let i = usize::from(t);
+        if self.runs.len() <= i { self.runs.resize(i + 1, Run::own(MAIN)) };
+        self.runs[i] = at
+    }
+
+    // Simulated thread `t` runs from now on.
+    pub fn turns(&mut self, t: u32) with Alloc, Panic {
+        if t == self.thread { return };
+        self.starts(self.thread, self.here);
+        self.thread = t;
+        self.here = self.runs[usize::from(t)]
+    }
+
+    // A `resume` returns to the code that ran at `back`, which comes after all it ran.
+    pub fn back(&mut self, back: Run) with Alloc, Panic {
+        let from = self.here.strand;
+        self.here = back;
+        if from != back.strand { self.join(from) }
+    }
+
+    // `fence`: C++20's (docs/core.md §4 *Happens-before*, fence).
+    pub fn fence(&mut self, o: Ordering) with Alloc, Panic {
+        if !self.many() { return };
+        let s = self.here.strand;
+        if acquires(o) {
+            let heard = replace(&mut self.rows.at_mut(s).heard, EMPTY);
+            self.acquire(heard);
+            self.give_back(heard)
+        };
+        if releases(o) {
+            let was = self.rows.at(s).fenced;
+            self.give_back(was);
+            let now = self.released();
+            self.rows.at_mut(s).fenced = now
+        }
+    }
+
+    // An atomic write under `o` puts into `l`, which its store carries, what a read of it acquires.
+    pub fn carried(&mut self, o: Ordering, l: &mut ClockId) with Alloc, Panic {
+        if releases(o) { return self.release(l) };
+        let fenced = self.rows.at(self.here.strand).fenced;
+        self.joined(l, fenced)
+    }
+
+    // An atomic read under `o` met a store that carries `l`.
+    pub fn met(&mut self, o: Ordering, l: ClockId) with Alloc, Panic {
+        if l == EMPTY { return };
+        if acquires(o) { return self.acquire(l) };
+        let s = self.here.strand;
+        let heard = self.rows.at(s).heard;
+        self.joined(&mut heard, l);
+        self.rows.at_mut(s).heard = heard
+    }
+}
+
+pub fn acquires(o: Ordering) -> Bool {
+    o is Acquire | AcqRel | SeqCst
+}
+
+pub fn releases(o: Ordering) -> Bool {
+    o is Release | AcqRel | SeqCst
+}
+
+fn small(n: usize) -> u32 with Panic {
+    u32::try_from(n).expect("a run has fewer than 2^32 strands")
+}

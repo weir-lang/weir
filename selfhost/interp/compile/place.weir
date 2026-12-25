@@ -1,0 +1,144 @@
+// Places: what an expression names that is storage already, reached by a local and the steps from it,
+// and what is read, borrowed and stored there.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{Expr, Mutability};
+use check::decl::{Item};
+use check::types::{ERROR, TyId};
+use elab::name::{Name};
+use interp::code::{Fresh, Op, PlaceId, RESULT, Reg};
+use interp::code::{Step, Waste};
+use interp::compile::call;
+use interp::compile::cx::{Bind, Cx};
+use interp::compile::expr::{expr, field_ty, fit};
+use interp::compile::reflect;
+use interp::compile::uses::{bare};
+use table::{rows};
+
+// Whether `e` is written as a place that starts at a local.
+pub fn is_place(cc: &mut Cx, e: &Expr) -> Bool with Alloc, Panic {
+    match bare(e) {
+        Expr::Var(n) => {
+            let n = cc.name(n);
+            cc.lookup(n) is Some(Bind::Local(_, _))
+        },
+        Expr::Field(x, _) | Expr::Deref(x, _) | Expr::ReflectField(x, _) => is_place(cc, x),
+        _ => false,
+    }
+}
+
+// The place `e` writes, and its type.
+pub fn place(cc: &mut Cx, e: &Expr) -> (PlaceId, TyId) with Alloc, Panic {
+    let steps: Buf<Step> = Buf::new();
+    let (base, ty) = stepped(cc, e, &mut steps);
+    (cc.place(base, &steps), ty)
+}
+
+// The access at `p`, which stores `val` if anything, panics first where it goes through a stale
+// handle.
+fn guarded(cc: &mut Cx, p: PlaceId, val: Option<Reg>) with Alloc, Panic {
+    let steps = cc.out.places.at(p).steps;
+    if !rows(&cc.out.steps, steps).iter().any(|s| *s is Step::Deref(Some(_))) { return };
+    let scope = cc.caps_in();
+    let row = cc.out.freshes.push(Fresh { place: p, val, scope });
+    cc.emit(Op::Fresh(row));
+}
+
+// Reads the place `e` writes into `to`; its type.
+pub fn load(cc: &mut Cx, e: &Expr, to: Reg) -> TyId with Alloc, Panic {
+    let mark = cc.mark();
+    let (p, ty) = place(cc, e);
+    guarded(cc, p, None);
+    cc.emit(Op::Load(to, p));
+    cc.free(mark);
+    ty
+}
+
+// Borrows the place `x` writes into `to`; the place's type.
+pub fn lend(cc: &mut Cx, m: Mutability, x: &Expr, to: Reg) -> TyId with Alloc, Panic {
+    let mark = cc.mark();
+    let (p, ty) = place(cc, x);
+    guarded(cc, p, None);
+    cc.emit(Op::Lend(to, m, p));
+    cc.free(mark);
+    ty
+}
+
+// `p = x`: the value first, and the place where it is stored.
+pub fn assigned(cc: &mut Cx, p: &Expr, x: &Expr, to: Reg) -> TyId with Alloc, Panic {
+    let r = cc.temp();
+    let mark = cc.mark();
+    let ty = place_ty(cc, p);
+    let got = expr(cc, x, Some(ty), r);
+    fit(cc, r, ty, got);
+    let (at, _) = place(cc, p);
+    guarded(cc, at, Some(r));
+    cc.emit(Op::Store(at, r));
+    cc.emit(Op::Drop(r, Waste::Stored));
+    cc.free(mark);
+    cc.free(r);
+    cc.unit(to)
+}
+
+fn stepped(cc: &mut Cx, e: &Expr, out: &mut Buf<Step>) -> (Reg, TyId) with Alloc, Panic {
+    match e {
+        Expr::At(_, x) => stepped(cc, x, out),
+        Expr::Var(n) => {
+            let n = cc.name(n);
+            if let Some(Bind::Local(r, ty)) = cc.lookup(n) { return (r, ty) };
+            let what = String::from_fmt(f"`{cc.text(n)}` is not a place in scope");
+            (RESULT, cc.ill(&what))
+        },
+        Expr::Field(x, f) => {
+            let f = cc.name(f);
+            let (r, ty) = stepped(cc, x, out);
+            out.push(Step::Field(f));
+            if let Some(u) = state_ty(cc, x, f) { return (r, u) };
+            (r, field_ty(cc, ty, f))
+        },
+        Expr::Deref(x, caps) => {
+            let (r, ty) = stepped(cc, x, out);
+            let panics = if let Some(c) = caps.first() { call::cap_reg(cc, c) } else { None };
+            out.push(Step::Deref(panics));
+            (r, cc.decls.types.pointee(ty) ?? ERROR)
+        },
+        Expr::ReflectField(x, f) => {
+            let (r, _) = stepped(cc, x, out);
+            (r, reflect::step(cc, f, out))
+        },
+        _ => (RESULT, cc.ill("a place is a variable, a field or a dereference")),
+    }
+}
+
+// The type of the place `e` writes, as far as it is known before it is walked.
+fn place_ty(cc: &mut Cx, e: &Expr) -> TyId with Alloc, Panic {
+    match e {
+        Expr::At(_, x) => place_ty(cc, x),
+        Expr::Var(n) => {
+            let n = cc.name(n);
+            if let Some(Bind::Local(_, ty)) = cc.lookup(n) { ty } else { ERROR }
+        },
+        Expr::Field(x, f) => {
+            let f = cc.name(f);
+            if let Some(u) = state_ty(cc, x, f) { return u };
+            let ty = place_ty(cc, x);
+            field_ty(cc, ty, f)
+        },
+        Expr::Deref(x, _) => {
+            let ty = place_ty(cc, x);
+            cc.decls.types.pointee(ty) ?? ERROR
+        },
+        Expr::ReflectField(_, f) => reflect::field_ty(cc, f) ?? ERROR,
+        _ => ERROR,
+    }
+}
+
+// The type of field `f` of `x`, the state of the handler whose code this is.
+fn state_ty(cc: &mut Cx, x: &Expr, f: Name) -> Option<TyId> with Alloc, Panic {
+    let Expr::Var(n) = bare(x) else { return None };
+    if n.as_bytes() != b"self" { return None };
+    let h = cc.out.handler(cc.here.handler?);
+    let ps = cc.decls.prog.handler(h.decl).fields;
+    let ty = rows(&cc.decls.prog.params, ps).iter().find(|p| p.name == f).map(|p| p.ty)?;
+    Some(cc.at(ty))
+}

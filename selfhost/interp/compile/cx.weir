@@ -1,0 +1,523 @@
+// The state of compiling a program's tree to interp::code: the declarations, what is compiled and
+// what still is to be, and the proc whose body is read, with its registers and the names in scope.
+//
+// Declarations and written types are the checker's (check::read, check::types): this reads them of a
+// program the checker may refuse, so what is wrong with one is kept to be met at run time, an
+// `Op::Ill` where the code is, and nothing here is reported.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::id::{IdMap};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::string::{Display, String};
+use ast;
+use ast::{Mutability};
+use check::cx;
+use check::decl::{EffectAt, FnId, HandlerId, Param, TParam};
+use check::report::{Quiet};
+use check::types::{ConstId, ERROR, Inst, Len, Ty, TyId, Types, UNIT};
+use check::written::{written};
+use elab::name::{Name, Names};
+use interp::code::{Code, Constant, Destroy, HandlerAt, Limit, Op, Pc, PlaceId, Proc, ProcId, RESULT, Reg, ShapeId, Step};
+use interp::code::{Mark, Named, What};
+use interp::trees::{Site};
+use interp::value::{TextId, Value};
+use table::{List, Row, Span, put, rows};
+
+// The names that a variant was written with: its own, and its fields', if they have any.
+pub struct Called {
+    pub own: Name,
+    pub fields: Buf<Name>,
+}
+
+// What is left to compile, which names its proc already.
+pub enum Job: forget copy {
+    Fn(FnId, List<TyId>),
+    Clause(HandlerAt, u32),
+    Finally(HandlerAt),
+    Glue(ShapeId),
+    // The initialiser of a `const`, written there.
+    Const(ConstId, Site),
+}
+
+pub struct FnKey: forget copy {
+    pub f: FnId,
+    pub args: List<TyId>,
+}
+
+impl Eq for FnKey = DeriveEq;
+impl Hash for FnKey = DeriveHash;
+
+pub struct HandlerKey: forget copy {
+    pub h: HandlerId,
+    pub args: List<TyId>,
+}
+
+impl Eq for HandlerKey = DeriveEq;
+impl Hash for HandlerKey = DeriveHash;
+
+pub struct ShapeKey: forget copy {
+    pub ty: TyId,
+    pub variant: Option<u32>,
+}
+
+impl Eq for ShapeKey = DeriveEq;
+impl Hash for ShapeKey = DeriveHash;
+
+// What a name in scope is.
+pub enum Bind: forget copy {
+    Local(Reg, TyId),
+    Cap(Reg, Option<EffectAt>),
+    // `with r { … }` around the code activates the owner that this local is.
+    Active,
+}
+
+pub struct Seen: forget copy {
+    pub name: Name,
+    pub is: Bind,
+}
+
+// What of the proc a `break`, a `return` or an end goes through, the innermost last.
+pub enum Around: forget copy {
+    // A loop whose value goes to `to` and whose code starts at register `base`; the ops that leave it
+    // are listed in `Here::leaves` with its number.
+    Loop { label: Option<Name>, to: Reg, base: Reg, id: u32 },
+    // A frame of the code: a guard, a `shield` or a `within`, which an exit takes off, and a `with`,
+    // which it leaves.
+    Frame(Reg),
+    With(Reg),
+    // A literal's fields, which code at `floor` and past it builds: an exit takes the frame off and
+    // destroys, by `row`, those `n` it may have by then.
+    Literal { floor: Reg, row: Row<Destroy>, n: u32 },
+    // A guard's code, which nothing may leave, and a `par` branch's.
+    Guard,
+    Branch,
+}
+
+// What a `comptime` binder stands for: variant `variant` of `of`, a struct's only one 0, or a field
+// of it.
+pub struct Reflected: forget copy {
+    pub of: TyId,
+    pub variant: u32,
+    pub field: Option<u32>,
+}
+
+// A jump out of loop `.of`: to its end, or, `again`, to its next turn.
+pub struct Leave: forget copy {
+    pub of: u32,
+    pub at: Pc,
+    pub again: Bool,
+}
+
+// The proc being compiled.
+pub struct Here {
+    pub ops: Buf<Op>,
+    pub lines: Buf<u32>,
+    // Of each op, `Code::begun`.
+    begun: Buf<u32>,
+    // The names its registers have had, and which of them last still, the innermost last.
+    pub named: Buf<Named>,
+    lasting: Buf<usize>,
+    // The next register that is free, and how many there have been.
+    pub next: u32,
+    pub most: u32,
+    pub seen: Buf<Seen>,
+    pub around: Buf<Around>,
+    pub leaves: Buf<Leave>,
+    pub loops: u32,
+    // What the body's type parameters stand for.
+    pub inst: Inst,
+    pub ret: TyId,
+    // Whether the expression read next is what the code ends with.
+    pub tail: Bool,
+    // Where a clause that ends by driving a continuation keeps it, and its value after it, while
+    // its blocks end.
+    pub hand: Option<Reg>,
+    // The locals that live in storage, by their names: those borrowed or captured somewhere.
+    pub settled: HashSet<Name>,
+    // The regions its types name that nothing in it opens, and whether it keeps any type.
+    pub lost: HashSet<Name>,
+    pub types: Bool,
+    // Whether the code is a clause's, whose `self` is its handler's state.
+    pub handler: Option<HandlerAt>,
+    // The first register whose value the proc ends: what is before it is lent.
+    pub first: Reg,
+    pub marks: Buf<Mark>,
+    // Whether the places its tree numbers are the program's.
+    pub own: Bool,
+    pub line: u32,
+    // The expression begun last, until an op is told of it.
+    pub last: u32,
+}
+
+impl Here {
+    pub fn new(inst: Inst, ret: TyId) -> Here with Alloc {
+        Here {
+            ops: Buf::new(),
+            lines: Buf::new(),
+            begun: Buf::new(),
+            named: Buf::new(),
+            lasting: Buf::new(),
+            next: 1,
+            most: 1,
+            seen: Buf::new(),
+            around: Buf::new(),
+            leaves: Buf::new(),
+            loops: 0,
+            inst,
+            ret,
+            tail: false,
+            hand: None,
+            settled: HashSet::new(),
+            lost: HashSet::new(),
+            types: false,
+            handler: None,
+            first: Reg(1),
+            marks: Buf::new(),
+            own: true,
+            last: 0,
+            line: 0,
+        }
+    }
+}
+
+pub struct Cx {
+    pub decls: cx::Cx,
+    pub out: Code,
+    pub here: Here,
+    // Where each item is, by its name.
+    pub items: HashMap<Name, Site>,
+    // What reflection calls the variants of each enum, by its name.
+    pub variants: HashMap<Name, Buf<Called>>,
+    pub fns: HashMap<FnKey, ProcId>,
+    pub handlers: HashMap<HandlerKey, HandlerAt>,
+    // The type arguments of each handler of the code.
+    pub handler_args: Buf<List<TyId>>,
+    pub shapes: HashMap<ShapeKey, ShapeId>,
+    pub consts: HashMap<ConstId, Row<Constant>>,
+    pub todo: Buf<(ProcId, Job)>,
+    // The `comptime` binders in scope, the innermost last.
+    pub binders: Buf<(Name, Reflected)>,
+    // Whether each limit's edges hold A, and the limits of the ops' parameters, by the parameter's
+    // place in `Prog::params` (interp::compile::limit).
+    pub aborts: Buf<Bool>,
+    pub limited: HashMap<u32, Row<Limit>>,
+    // Whether each type met says where storage lies (interp::compile::identity).
+    pub naming: HashMap<TyId, Bool>,
+    // Whether what each type met reaches is written only through it (interp::compile::alias).
+    pub plain: IdMap<TyId, Bool>,
+    // Each type met without its regions.
+    bares: IdMap<TyId, TyId>,
+    // Whether a layout asked for came to a length that is not known (interp::compile::layout).
+    pub lacking: Bool,
+    texts: HashMap<Name, TextId>,
+}
+
+pub fn count(n: usize) -> u32 with Panic {
+    u32::try_from(n).expect("fewer than 2^32 of anything compiled")
+}
+
+impl Cx {
+    pub fn new(decls: cx::Cx) -> Cx with Alloc, Panic {
+        Cx {
+            decls,
+            out: Code::new(Names::new(), Types::new(), check::decl::Prog::new()),
+            here: Here::new(Inst::new(), ERROR),
+            items: HashMap::new(),
+            variants: HashMap::new(),
+            fns: HashMap::new(),
+            handlers: HashMap::new(),
+            handler_args: Buf::new(),
+            shapes: HashMap::new(),
+            consts: HashMap::new(),
+            todo: Buf::new(),
+            binders: Buf::new(),
+            aborts: Buf::new(),
+            limited: HashMap::new(),
+            naming: HashMap::new(),
+            plain: IdMap::new(),
+            bares: IdMap::new(),
+            lacking: false,
+            texts: HashMap::new(),
+        }
+    }
+
+    pub fn name(&mut self, s: &String) -> Name with Alloc, Panic {
+        self.decls.names.of(s.as_bytes())
+    }
+
+    pub fn label(&mut self, s: &Option<String>) -> Option<Name> with Alloc, Panic {
+        if let Some(s) = s { Some(self.name(s)) } else { None }
+    }
+
+    pub fn text(&self, n: Name) -> &[u8] with Panic {
+        self.decls.names.text(n)
+    }
+
+    pub fn ty(&self, t: TyId) -> Ty with Panic {
+        self.decls.types.get(t)
+    }
+
+    // The type `t` writes here, at the proc's type arguments, regions forgotten.
+    pub fn written(&mut self, t: &ast::Ty) -> TyId with Alloc, Panic {
+        let u = with Quiet { written(&mut self.decls, t) };
+        // A vector no register holds, or of an odd number of lanes, is one all the same here.
+        if let (true, ast::Ty::Simd(ast::Len::Lit(n), l)) = (u == ERROR, t) {
+            return self.decls.types.of(Ty::Simd(Len::Lit(*n), *l))
+        };
+        self.at(u)
+    }
+
+    // A declaration's type at the proc's type arguments, regions forgotten.
+    pub fn at(&mut self, t: TyId) -> TyId with Alloc, Panic {
+        let t = self.decls.types.at(t, &self.here.inst);
+        self.bare(t)
+    }
+
+    pub fn bare(&mut self, t: TyId) -> TyId with Alloc, Panic {
+        if let Some(&u) = self.bares.get(t) { return u };
+        let u = self.decls.types.bare(t);
+        self.bares.insert(t, u);
+        u
+    }
+
+    pub fn written_all(&mut self, ts: &Buf<ast::Ty>) -> List<TyId> with Alloc, Panic {
+        let out: Buf<TyId> = Buf::new();
+        for t in ts { out.push(self.written(t)) };
+        self.decls.types.list(&out)
+    }
+
+    // The type of what `t` is or leads to through every borrow and box.
+    pub fn led(&self, t: TyId) -> TyId with Panic {
+        let t = t;
+        while let Some(u) = self.decls.types.pointee(t) { t = u };
+        t
+    }
+
+    // The types that parameters `ps` have where type parameters `of` are `args`.
+    pub fn takes(&mut self, ps: Span<Param>, of: Span<TParam>, args: List<TyId>) -> Buf<TyId> with
+        Alloc,
+        Panic,
+    {
+        let inst = self.decls.prog.inst(&self.decls.types, of, args);
+        let out: Buf<TyId> = Buf::new();
+        for i in 0..ps.count() {
+            let u = self.decls.types.at(rows(&self.decls.prog.params, ps)[i].ty, &inst);
+            out.push(self.bare(u))
+        };
+        out
+    }
+
+    // The type of a borrow of a `t`.
+    pub fn lent(&mut self, m: Mutability, t: TyId) -> TyId with Alloc, Panic {
+        if t == ERROR { ERROR } else { self.decls.types.borrow(m, t) }
+    }
+
+    // How many type arguments `ps` take: a region is none.
+    pub fn type_params(&self, ps: Span<TParam>) -> usize with Panic {
+        let n: usize = 0;
+        for p in rows(&self.decls.prog.tparams, ps) { if p.is_type() { n += 1 } };
+        n
+    }
+
+    // What capability parameter `c` is one of, as it writes it.
+    pub fn effect(&mut self, c: &ast::CapParam) -> Option<EffectAt> with Alloc, Panic {
+        let n = self.decls.names.of(c.effect.as_bytes());
+        let effect = self.decls.prog.effect_named(n)?;
+        let args = self.written_all(&c.effect_args);
+        let args = self.decls.prog.filled(&mut self.decls.types, effect, args);
+        Some(EffectAt { effect, args: self.decls.types.bare_all(args) })
+    }
+
+    // Brings a declaration's type parameters into scope, for the types its code writes.
+    pub fn enter(&mut self, n: Name, ps: Span<TParam>) with Alloc, Panic {
+        self.decls.enter(n);
+        self.decls.tparams(ps)
+    }
+
+    // Registers.
+
+    pub fn temp(&mut self) -> Reg {
+        self.temps(1)
+    }
+
+    // `n` registers in a row; the first.
+    pub fn temps(&mut self, n: u32) -> Reg {
+        let r = self.here.next;
+        self.here.next +%= n;
+        self.here.most = self.here.most.max(self.here.next);
+        Reg(r)
+    }
+
+    // The first register that is free.
+    pub fn mark(&self) -> Reg {
+        Reg(self.here.next)
+    }
+
+    // The registers from `r` on are free again.
+    pub fn free(&mut self, r: Reg) with Panic {
+        let h = &mut self.here;
+        h.next = r.0;
+        let to = count(h.ops.len());
+        while let Some(&i) = h.lasting.last() {
+            if h.named[i].reg.0 < r.0 { break };
+            h.named[i].to = to;
+            h.lasting.pop();
+        }
+    }
+
+    // Ops.
+
+    pub fn emit(&mut self, o: Op) -> Pc with Alloc, Panic {
+        let at = Pc(count(self.here.ops.len()));
+        self.here.ops.push(o);
+        let h = &mut self.here;
+        h.lines.push(if h.own { h.line } else { 0 });
+        let last = replace(&mut h.last, 0);
+        h.begun.push(if h.own { last } else { 0 });
+        at
+    }
+
+    // Where the next op will be.
+    pub fn pc(&self) -> Pc with Panic {
+        Pc(count(self.here.ops.len()))
+    }
+
+    // The jump at `at` goes to the next op.
+    pub fn land(&mut self, at: Pc) with Panic {
+        let to = self.pc();
+        self.aim(at, to)
+    }
+
+    pub fn aim(&mut self, at: Pc, to: Pc) with Panic {
+        let i = usize::from(at.0);
+        self.here.ops[i] = match self.here.ops[i] {
+            Op::Jump(_) => Op::Jump(to),
+            Op::Unless(r, _) => Op::Unless(r, to),
+            Op::Next(r, x, _, counted) => Op::Next(r, x, to, counted),
+            Op::Empty(r, p, _, counted) => Op::Empty(r, p, to, counted),
+            Op::Guard(_, r) => Op::Guard(to, r),
+            o => o,
+        }
+    }
+
+    pub fn lit(&mut self, r: Reg, v: Value) with Alloc, Panic {
+        let k = self.out.lits.push(v);
+        self.emit(Op::Lit(r, k));
+    }
+
+    pub fn unit(&mut self, r: Reg) -> TyId with Alloc, Panic {
+        self.lit(r, Value::Unit);
+        UNIT
+    }
+
+    pub fn say(&mut self, b: &[u8]) -> TextId with Alloc, Panic {
+        let n = self.decls.names.of(b);
+        self.say_name(n)
+    }
+
+    pub fn say_name(&mut self, n: Name) -> TextId with Alloc, Panic {
+        if let Some(&t) = self.texts.get(&n) { return t };
+        let t = self.out.texts.push(self.decls.names.text(n));
+        self.texts.insert(n, t);
+        t
+    }
+
+    // The code here is no Core W: `what` is told if it is reached.
+    pub fn ill<T: Display>(&mut self, what: &T) -> TyId with Alloc, Panic {
+        let t = self.say(String::from_fmt(what).as_bytes());
+        self.emit(Op::Ill(t));
+        ERROR
+    }
+
+    // The form here is not compiled yet: `what` is refused if it is reached.
+    pub fn later(&mut self, what: Str) -> TyId with Alloc, Panic {
+        let t = self.say(what.as_bytes());
+        self.emit(Op::Later(t));
+        ERROR
+    }
+
+    pub fn place(&mut self, base: Reg, steps: &[Step]) -> PlaceId with Alloc, Panic {
+        let steps = put(&mut self.out.steps, steps);
+        self.out.places.push(interp::code::Place { base, steps })
+    }
+
+    // Scopes.
+
+    pub fn bind(&mut self, n: Name, is: Bind) with Alloc, Panic {
+        let h = &mut self.here;
+        h.seen.push(Seen { name: n, is });
+        if let Bind::Local(reg, _) = is {
+            h.lasting.push(h.named.len());
+            h.named.push(Named { reg, name: n, from: count(h.ops.len()), to: 4294967295 })
+        }
+    }
+
+    pub fn lookup(&self, n: Name) -> Option<Bind> {
+        for s in self.here.seen.iter().rev() {
+            if s.name == n && !(s.is is Bind::Active) { return Some(s.is) }
+        };
+        None
+    }
+
+    // Whether `with n { … }` is around the code.
+    pub fn is_active(&self, n: Name) -> Bool {
+        for s in self.here.seen.iter().rev() { if s.name == n { return s.is is Bind::Active } };
+        false
+    }
+
+    // The registers of every capability in scope, the innermost first.
+    pub fn caps_in(&mut self) -> Span<Reg> with Alloc, Panic {
+        let rs: Buf<Reg> = Buf::new();
+        for s in self.here.seen.iter().rev() { if let Bind::Cap(r, _) = s.is { rs.push(r) } };
+        put(&mut self.out.regs, &rs)
+    }
+
+    // Forgets the ops from `n` on.
+    pub fn cut(&mut self, n: usize) with Free {
+        self.here.ops.truncate(n);
+        self.here.lines.truncate(n);
+        self.here.begun.truncate(n)
+    }
+    // The code read so far is `p`'s, which takes `takes` registers, `args` of them arguments.
+    pub fn finish(&mut self, p: ProcId, takes: u32, args: u32) with Alloc, Panic {
+        let at = count(self.out.ops.len());
+        for o in &self.here.ops { self.out.ops.push(*o) };
+        for l in &self.here.lines { self.out.lines.push(*l) };
+        for l in &self.here.begun { self.out.begun.push(*l) };
+        let marks = put(&mut self.out.marks, &self.here.marks);
+        let named = put(&mut self.out.named, &self.here.named);
+        let row = self.out.procs.at_mut(p);
+        *row = Proc {
+            ops: Span { at, len: count(self.here.ops.len()) },
+            regs: self.here.most,
+            takes,
+            args,
+            first: self.here.first,
+            marks,
+            ret: self.here.ret,
+            named,
+            ..*row
+        }
+    }
+
+    // A proc whose code is still to be compiled.
+    pub fn proc(&mut self, name: Name, what: What) -> ProcId with Alloc, Panic {
+        self.out.procs.push(Proc {
+            name,
+            what,
+            ops: Span::none(),
+            regs: 1,
+            takes: 0,
+            args: 0,
+            first: RESULT,
+            marks: Span::none(),
+            ret: ERROR,
+            limit: None,
+            placed: false,
+            signed: None,
+            facts: Span::none(),
+            named: Span::none(),
+        })
+    }
+}

@@ -1,0 +1,684 @@
+// The state of a run, and the few moves its stacks have. Every part is a table of plain rows, so a
+// run is suspended, resumed and copied without a host stack, and nothing here decides what a program
+// means: the modules that do take the machine whole.
+//
+// A stack is a chain of frames, each naming the one below; capturing a continuation unlinks a stretch
+// of it, and resuming links it back. Code runs in an *activation*, a window of registers and the proc
+// it runs; several frames of a stack may belong to one, since a `with`, a guard and a `shield` are
+// frames of the code that wrote them, and a window lasts until no frame names it. Where a frame goes
+// on when what is above it gives a value is kept in the frame, so a body that was captured and the
+// code past its `with` each have a place of their own to go on at.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::id::{IdMap, Table};
+use std::iter::{Iterator};
+use check::decl::{EffectAt};
+use elab::name::{Name};
+use interp::code::{Code, Constant, HandlerAt, Lambda, Pc, ProcId, RESULT, Reg};
+use interp::code;
+use interp::memory::{Memory};
+use interp::spare::{Spare};
+use interp::state::destroy;
+use interp::state::device;
+use interp::state::pause;
+use interp::state::chunk;
+use interp::state::region;
+use interp::state::statics;
+use interp::state::sync;
+use interp::state::task;
+use interp::state::task::{Job, Load, Par};
+use interp::stop::{Limit, Stopped, ill};
+use interp::value::{ActId, AreaId, ClosureId, ContId, FrameId, InstId, ObjId, TextId, Value};
+use interp::way::{Ways};
+use table::{Row, Span, put, rows};
+
+pub struct Act: forget copy {
+    pub proc: ProcId,
+    // The first op of its proc.
+    pub ops: u32,
+    // Its window is `base..base + regs` of `Machine::regs`.
+    pub base: u32,
+    pub regs: u32,
+    // How many frames are its.
+    pub frames: u32,
+    // The closure it is a call of.
+    pub closure: Option<ClosureId> = None,
+    // Whether its task may pause where it returns (interp::pause).
+    pub pauses: Bool = false,
+}
+
+// What a frame is of its activation, and so what a value, an abort or an exit does there.
+pub enum On: forget copy {
+    // The bottom of a function's, a closure's or an extern's activation.
+    Call,
+    // Of a clause of `of`. `loaned`: it holds the instance's loan; `given`: its continuation.
+    Clause { of: InstId, loaned: Bool, given: Option<ContId> },
+    // A `with`: its body runs above, or, where `.1` says so, its end does.
+    With(InstId, Leaving),
+    // The body's delimiter, up to which its handler captures.
+    Body(InstId),
+    // A task's own (`task(f)`), row `.1` of the tasks.
+    Base(InstId, Row<Job>),
+    Finally(InstId),
+    // Below a continuation that `resume` or `cancel` runs.
+    Resumed(ContId),
+    // The code at `.0` runs where an abort passes.
+    Guard(Pc),
+    // The guard's code, over the abort that goes on when it ends.
+    Cleanup(Row<Unwind>),
+    // An abort that goes on once the code above ends.
+    Down(Row<Unwind>),
+    // Code that an op, or the end of a frame, needed first: its value is dropped, and what is below
+    // is done again.
+    Again,
+    Shield,
+    Within(Row<code::Limit>),
+    // A struct's glue: what is left of the object is ended after it.
+    Glue(ObjId),
+    // The rest of a built-in that code it asked for answers: row `.1` of its family's tables.
+    Rest(Family, u32),
+    // The bottom of a thread, and below the first branch of a `par`.
+    Branch(Row<Par>),
+    Join(Row<Par>),
+}
+
+// How a `with` is being left, once it is.
+pub enum Leaving: forget copy {
+    No,
+    With(Value),
+    // By an abort to further down.
+    Down(Row<Unwind>),
+    // By a `break` or a `return`, to where its frame goes on.
+    Out,
+}
+
+// Whose rows a `Rest` is of.
+pub enum Family: forget copy {
+    Storage,
+    Destroy,
+    Task,
+    Sync,
+    Device,
+}
+
+pub struct Frame: forget copy {
+    pub below: Option<FrameId>,
+    pub act: ActId,
+    pub on: On,
+    // Where the code goes on once what is above gives a value, and the register that takes it.
+    pub pc: u32,
+    pub to: Reg,
+    // The registers from here on are what its code, and that of the frames above, fills.
+    pub floor: Reg,
+}
+
+// What a capability is of.
+pub enum Of: forget copy {
+    // The root's, for an effect of the prelude.
+    Root,
+    Handler(HandlerAt),
+    // `r.alloc` or `r.free`.
+    Owner(AreaId),
+}
+
+pub struct Inst: forget copy {
+    pub of: Of,
+    pub effect: EffectAt,
+    pub active: Bool = true,
+    // An exclusive clause of it runs.
+    pub loan: Bool = false,
+    // The clock when a clause of it was last entered.
+    pub entered: u32 = 0,
+    // Its state, a slot each field.
+    pub state: Option<ObjId> = None,
+    // The capabilities it was given, in `Machine::held`.
+    pub caps: Span<Value>,
+    // The region it serves, and whether that ends with it.
+    pub area: Option<AreaId>,
+    pub owns_area: Bool = false,
+    pub canonical: Bool = false,
+    // Whether its `finally` ran, or there is none.
+    pub finalised: Bool = true,
+    // The line of its `with`.
+    pub line: u32 = 0,
+    // How many continuations up to its delimiter are still to be resumed.
+    pub waiting: u32 = 0,
+    // The worker its `with` is on.
+    pub worker: u32 = 0,
+}
+
+pub struct Closure: forget copy {
+    pub proc: ProcId,
+    // What it captured, in `Machine::held`.
+    pub env: Span<Value>,
+    pub caps: u32,
+    // The literal it is of.
+    pub lambda: Row<Lambda>,
+    // The closure that the literal gave, where this is one made of it as it was handed on.
+    pub of: Option<ClosureId> = None,
+    // The limit of the type it was handed at, and the closure it was before.
+    pub within: Option<(Row<code::Limit>, ClosureId)> = None,
+    // Who owns what it moved in, a row of the tasks' `loads`; `None`: it moved nothing in.
+    pub held: Option<Row<Load>> = None,
+}
+
+// Whether a continuation was driven, and how.
+pub enum Drive: forget copy {
+    Fresh,
+    Resumed,
+    Cancelled,
+}
+
+// A captured stretch of a stack, `top` down to `bottom`.
+pub struct Captured: forget copy {
+    pub is: Drive,
+    pub inst: InstId,
+    pub top: FrameId,
+    pub bottom: FrameId,
+    pub frames: u32,
+    // Whether a `once` clause has it, so that its table may give it up to a cancel.
+    pub once: Bool = false,
+    // Whether a `cancel` halts: a `shield` covers where it was captured.
+    pub shielded: Bool,
+    // Once it is driven, whether the code that drives it holds the loan of `inst`.
+    pub loan: Bool,
+    // The worker it was captured on, and, once it is driven, the one that drives it; and the worker
+    // its clause was entered on.
+    pub worker: u32,
+    pub home: u32,
+    // Whether its `resume` moves it to another worker (R-Migrate clause 3).
+    pub moves: Bool,
+    // Whether it waits, or waited, for the tasks of a group (R-Device clause 15).
+    pub joined: Bool,
+    // What the thread that put it in a table was working for (R-Device clause 14).
+    pub label: i64,
+}
+
+pub enum Why: forget copy {
+    // Op `.0` of a `raise` clause, with its arguments in `Machine::held`.
+    Raise(Name, Span<Value>),
+    // `abort(v)` of a `fallible` clause.
+    Abort(Value),
+    Cancel,
+    // A `break` or a `return` past a `with` whose body its handler resumed.
+    Exit,
+}
+
+impl Why {
+    // What the abort is called.
+    pub fn name(self, c: &Code) -> &[u8] with Panic {
+        match self {
+            Raise(op, _) => c.names.text(op),
+            Abort(_) => b"abort",
+            Cancel => b"cancel",
+            Exit => b"exit",
+        }
+    }
+}
+
+// A stack unwinding down to the delimiter of `to`.
+pub struct Unwind: forget copy {
+    pub to: InstId,
+    pub why: Why,
+}
+
+// What the machine does next.
+pub enum Mode: forget copy {
+    Run,
+    // The value of the frame that ended, for the top one.
+    Give(Value),
+    Down(Unwind),
+}
+
+// What an op did: its value, for the register it names, or it moved the stacks and the machine goes
+// on where they are now.
+pub enum Next: forget copy {
+    Value(Value),
+    Go,
+}
+
+pub struct Out {
+    pub trace: Buf<Buf<u8>>,
+    pub stdout: Buf<u8>,
+}
+
+// The frames a stack may hold.
+const DEEPEST: u32 = 32_000;
+
+// Windows of at most this many registers are used again.
+const SMALL: usize = 256;
+
+pub struct Machine {
+    // What it runs, which every copy of it shares.
+    pub code: &Code,
+    pub mem: Memory,
+    pub ways: Ways,
+    pub regs: Buf<Value>,
+    // Windows no activation has, by their length.
+    windows: Spare,
+    pub acts: Table<ActId, Act>,
+    acts_free: Buf<ActId>,
+    pub frames: Table<FrameId, Frame>,
+    frames_free: Buf<FrameId>,
+    pub insts: Table<InstId, Inst>,
+    pub conts: Table<ContId, Captured>,
+    pub closures: Table<ClosureId, Closure>,
+    // Lists that rows of the tables above hold.
+    pub held: Buf<Value>,
+    pub pending: Table<Row<Unwind>, Unwind>,
+    pub mode: Mode,
+    // The running stack; the first op of its code, the next one's place, and its window.
+    pub top: Option<FrameId>,
+    pub ops: u32,
+    pub pc: u32,
+    pub base: u32,
+    pub depth: u32,
+    pub fuel: u64,
+    // The run rests between two steps once it has less than this left, for a copy to be made of it.
+    pub rests: u64,
+    // The line of the op that runs.
+    pub line: u32,
+    // The expression begun last, 0 before the first.
+    pub begun: u32,
+    pub out: Out,
+    // Which of `Code::entries` it runs.
+    pub start: usize,
+    // The constant it finds the value of, and runs none of them.
+    pub constant: Option<Row<Constant>>,
+    // By constant, the storage that borrows of it share.
+    pub statics: IdMap<Row<Constant>, ObjId>,
+    // The storage of `static`s.
+    pub stores: statics::State,
+    // The destructions that wait for code.
+    pub ends: destroy::State,
+    pub regions: region::State,
+    pub chunks: chunk::State,
+    pub tasks: task::State,
+    pub sync: sync::State,
+    pub device: device::State,
+    pub pauses: pause::State,
+}
+
+impl Clone for Out = DeriveClone;
+
+impl Next {
+    pub fn to(self, m: &mut Machine, r: Reg) with Panic {
+        if let Next::Value(v) = self { m.set(r, v) }
+    }
+}
+
+// The frames of a stack, from one of them down.
+pub struct Below: forget {
+    of: &Table<FrameId, Frame>,
+    at: Option<FrameId>,
+    left: u32,
+}
+
+impl Iterator for Below {
+    type Item = (FrameId, Frame);
+
+    fn next(&mut self) -> Option<(FrameId, Frame)> {
+        if self.left == 0 { return None };
+        self.left -= 1;
+        let f = self.at?;
+        let row = *self.of.as_slice().get(f.index())?;
+        self.at = row.below;
+        Some((f, row))
+    }
+}
+
+impl Machine {
+    // Becomes a copy of `o`, a machine of the same code.
+    pub fn becomes(&mut self, o: &Machine) with Alloc, Panic {
+        // Each field is named, so that none is left out.
+        let Machine { code: _, mem, ways, regs, windows, acts, acts_free, frames, frames_free, insts, conts, closures, held, pending, mode, top, ops, pc, base, depth, fuel, rests, line, begun, out, start, constant, statics, stores, ends, regions, chunks, tasks, sync, device, pauses } = o;
+        self.mem.becomes(mem);
+        self.ways.becomes(ways);
+        self.regs.clear();
+        self.regs.extend_from_slice(&regs[..]);
+        self.windows = windows.clone();
+        self.acts = acts.clone();
+        self.acts_free = acts_free.clone();
+        self.frames = frames.clone();
+        self.frames_free = frames_free.clone();
+        self.insts = insts.clone();
+        self.conts = conts.clone();
+        self.closures = closures.clone();
+        self.held = held.clone();
+        self.pending = pending.clone();
+        self.mode = *mode;
+        self.top = *top;
+        self.ops = *ops;
+        self.pc = *pc;
+        self.base = *base;
+        self.depth = *depth;
+        self.fuel = *fuel;
+        self.rests = *rests;
+        self.line = *line;
+        self.begun = *begun;
+        self.out = out.clone();
+        self.start = *start;
+        self.constant = *constant;
+        self.statics = statics.clone();
+        self.stores = stores.clone();
+        self.ends = ends.clone();
+        self.regions = regions.clone();
+        self.chunks = chunks.clone();
+        self.tasks = tasks.clone();
+        self.sync = sync.clone();
+        self.device = device.clone();
+        self.pauses = pauses.clone()
+    }
+
+    pub fn new(c: &Code, fuel: u64) -> Machine with Alloc, Panic {
+        Machine {
+            code: c,
+            mem: Memory::new(&c.texts, &c.shown),
+            ways: Ways::new(),
+            regs: Buf::new(),
+            windows: Spare::new(),
+            acts: Table::new(),
+            acts_free: Buf::new(),
+            frames: Table::new(),
+            frames_free: Buf::new(),
+            insts: Table::new(),
+            conts: Table::new(),
+            closures: Table::new(),
+            held: Buf::new(),
+            pending: Table::new(),
+            mode: Mode::Run,
+            top: None,
+            ops: 0,
+            pc: 0,
+            base: 0,
+            depth: 0,
+            fuel,
+            rests: 0,
+            line: 0,
+            begun: 0,
+            out: Out { trace: Buf::new(), stdout: Buf::new() },
+            start: 0,
+            constant: None,
+            statics: IdMap::new(),
+            stores: statics::State::new(),
+            ends: destroy::State::new(),
+            regions: region::State::new(),
+            chunks: chunk::State::new(),
+            tasks: task::State::new(),
+            sync: sync::State::new(),
+            device: device::State::new(),
+            pauses: pause::State::new(),
+        }
+    }
+
+    // About how many values a copy of it moves.
+    pub fn size(&self) -> usize {
+        self.mem.size() +| self.regs.len() +| self.frames.len() *| 2 +| self.acts.len()
+    }
+
+    pub fn reg(&self, r: Reg) -> Value with Panic {
+        self.regs[usize::from(self.base + r.0)]
+    }
+
+    pub fn set(&mut self, r: Reg, v: Value) with Panic {
+        self.regs[usize::from(self.base + r.0)] = v
+    }
+
+    // What temporary `r` holds, which leaves it.
+    pub fn take(&mut self, r: Reg) -> Value with Panic {
+        let i = usize::from(self.base + r.0);
+        replace(&mut self.regs[i], Value::Void)
+    }
+
+    // The `n` registers from `r` on, which leave them.
+    pub fn take_all(&mut self, r: Reg, n: u32) -> Buf<Value> with Alloc, Panic {
+        let out: Buf<Value> = Buf::new();
+        for i in 0..n { out.push(self.take(r.after(i))) };
+        out
+    }
+
+    pub fn frame(&self) -> Frame with Alloc, Panic, Throw<Stopped> {
+        match self.top {
+            Some(f) => *self.frames.at(f),
+            None => ill("a stack ends too soon"),
+        }
+    }
+
+    // Pays `n` steps.
+    pub fn pay(&mut self, n: u64) with Throw<Stopped> {
+        if self.fuel < n { throw(Stopped::Limit(Limit::Fuel)) };
+        self.fuel -= n
+    }
+
+    // The value that comes back to the running code goes to `r`.
+    pub fn await_in(&mut self, r: Reg) with Panic {
+        if let Some(f) = self.top { self.frames.at_mut(f).to = r }
+    }
+
+    // A frame of the running activation, on top.
+    pub fn push(&mut self, on: On, floor: Reg) -> FrameId with Alloc, Panic, Throw<Stopped> {
+        let act = self.frame().act;
+        self.acts.at_mut(act).frames += 1;
+        self.push_of(act, on, floor)
+    }
+
+    fn push_of(&mut self, act: ActId, on: On, floor: Reg) -> FrameId with
+        Alloc,
+        Panic,
+        Throw<Stopped>,
+    {
+        if DEEPEST <= self.depth { throw(Stopped::Limit(Limit::Depth)) };
+        self.depth += 1;
+        self.hold();
+        let row = Frame { below: self.top, act, on, pc: self.pc, to: RESULT, floor };
+        let f = self.frame_of(row);
+        self.top = Some(f);
+        f
+    }
+
+    // Keeps where the top frame's code goes on, for `focus`.
+    fn hold(&mut self) with Panic {
+        if let Some(f) = self.top {
+            // Where a `with` goes on is past its body, wherever the code above it is.
+            let f = self.frames.at_mut(f);
+            if !(f.on is On::With(_, _)) { f.pc = self.pc }
+        }
+    }
+
+    // Takes the `n` frames down to `bottom` off the running stack, as they are.
+    pub fn unlink(&mut self, bottom: FrameId, n: u32) with Panic {
+        self.hold();
+        self.top = self.frames.at(bottom).below;
+        self.depth -= n;
+        self.focus()
+    }
+
+    // Puts the `n` frames from `top` down to `bottom` on the running stack: the machine is where
+    // they were taken off.
+    pub fn link(&mut self, top: FrameId, bottom: FrameId, n: u32) with Panic, Throw<Stopped> {
+        if DEEPEST - self.depth < n { throw(Stopped::Limit(Limit::Depth)) };
+        self.hold();
+        self.frames.at_mut(bottom).below = self.top;
+        self.top = Some(top);
+        self.depth += n;
+        self.focus()
+    }
+
+    // A stack of its own of two frames that run no code, `top` over `bottom`; those frames.
+    pub fn apart(&mut self, p: ProcId, bottom: On, top: On) -> (FrameId, FrameId) with
+        Alloc,
+        Panic,
+    {
+        let act = self.act(Act { proc: p, ops: 0, base: 0, regs: 0, frames: 2 });
+        let row = Frame { below: None, act, on: bottom, pc: 0, to: RESULT, floor: RESULT };
+        let b = self.frame_of(row);
+        (b, self.frame_of(Frame { below: Some(b), on: top, ..row }))
+    }
+
+    // A frame that runs no code over `below`, the top of a stack that does not run, and of its
+    // activation.
+    pub fn over(&mut self, below: FrameId, on: On) -> FrameId with Alloc, Panic {
+        let act = self.frames.at(below).act;
+        self.acts.at_mut(act).frames += 1;
+        let floor = Reg(self.acts.at(act).regs);
+        self.frame_of(Frame { below: Some(below), act, on, pc: 0, to: RESULT, floor })
+    }
+
+    fn frame_of(&mut self, row: Frame) -> FrameId with Alloc, Panic {
+        let Some(f) = self.frames_free.pop() else { return self.frames.push(row) };
+        *self.frames.at_mut(f) = row;
+        f
+    }
+
+    // Whether one clause of `i` at a time is entered, since they may write its state.
+    pub fn is_exclusive(&self, i: InstId) -> Bool with Panic {
+        if let Of::Handler(h) = self.inst(i).of { self.code.handler(h).exclusive } else { false }
+    }
+
+    // The running stack, from the top down.
+    pub fn stack(&self) -> Below {
+        self.down(self.top)
+    }
+
+    // The frames from `f` down to the bottom of its stack.
+    pub fn down(&self, f: Option<FrameId>) -> Below {
+        Below { of: &self.frames, at: f, left: u32::MAX }
+    }
+
+    // The frames that wait in `k`, from the top down; none once it was driven.
+    pub fn waiting(&self, k: ContId) -> Below with Panic {
+        let k = self.conts.at(k);
+        let left = if k.is is Drive::Fresh { k.frames } else { 0 };
+        Below { of: &self.frames, at: Some(k.top), left }
+    }
+
+    // A frame of the running activation, on top, which has no registers of its own to end.
+    pub fn push_bare(&mut self, on: On) -> FrameId with Alloc, Panic, Throw<Stopped> {
+        let floor = Reg(self.acts.at(self.frame().act).regs);
+        self.push(on, floor)
+    }
+
+    // Starts an activation of `p` on top, its registers holding nothing: the machine is at its first
+    // op once the caller filled the ones it takes.
+    pub fn enter(&mut self, p: ProcId, on: On) with Alloc, Panic, Throw<Stopped> {
+        let row = self.code.proc(p);
+        let base = self.window(row.regs);
+        let act = Act { proc: p, ops: row.ops.at, base, regs: row.regs, frames: 1, closure: None };
+        let a = self.act(act);
+        self.push_of(a, on, row.first);
+        self.ops = row.ops.at;
+        self.base = base;
+        self.pc = 0
+    }
+
+    // `n` registers in a row that hold nothing; the first.
+    fn window(&mut self, n: u32) -> u32 with Alloc, Panic {
+        let n = usize::from(n);
+        if n <= SMALL { if let Some(at) = self.windows.take(n) { return at } };
+        let at = u32::try_from(self.regs.len()).expect("fewer than 2^32 registers");
+        self.regs.resize(self.regs.len() + n, Value::Void);
+        at
+    }
+
+    fn act(&mut self, row: Act) -> ActId with Alloc, Panic {
+        let Some(a) = self.acts_free.pop() else { return self.acts.push(row) };
+        *self.acts.at_mut(a) = row;
+        a
+    }
+
+    // Another activation of the code of `a`, which goes on by itself: no frame is its yet, and it
+    // has what `a` holds from register `from` on, which leaves `a`.
+    pub fn split(&mut self, a: ActId, from: Reg) -> ActId with Alloc, Panic {
+        let act = *self.acts.at(a);
+        let base = self.window(act.regs);
+        for i in 0..act.regs {
+            let at = usize::from(act.base + i);
+            self.regs[usize::from(base + i)] = self.regs[at];
+            if from.0 <= i { self.regs[at] = Value::Void }
+        };
+        self.act(Act { base, frames: 0, ..act })
+    }
+
+    // Frame `f` is of activation `to` from now on.
+    pub fn hand(&mut self, f: FrameId, to: ActId) with Panic {
+        let was = replace(&mut self.frames.at_mut(f).act, to);
+        self.acts.at_mut(was).frames -= 1;
+        self.acts.at_mut(to).frames += 1
+    }
+
+    // Takes the top frame off; the machine is where the one below goes on.
+    pub fn pop(&mut self) -> Frame with Alloc, Panic, Throw<Stopped> {
+        let Some(f) = self.top else { ill("a stack ends too soon") };
+        let was = *self.frames.at(f);
+        self.top = was.below;
+        self.depth -= 1;
+        self.drop_frame(f);
+        self.focus();
+        was
+    }
+
+    // Frame `f`, off every stack, is no more, nor its activation if it was its last.
+    pub fn drop_frame(&mut self, f: FrameId) with Alloc, Panic {
+        let a = self.frames.at(f).act;
+        self.frames_free.push(f);
+        let act = self.acts.at_mut(a);
+        act.frames -= 1;
+        if act.frames != 0 { return };
+        let act = *act;
+        let n = usize::from(act.regs);
+        for i in 0..n { self.regs[usize::from(act.base) + i] = Value::Void };
+        if n <= SMALL { self.windows.give(n, act.base) };
+        self.acts_free.push(a)
+    }
+
+    // Goes on where the top frame's code does.
+    pub fn focus(&mut self) with Panic {
+        let Some(f) = self.top else { return };
+        let f = *self.frames.at(f);
+        let act = *self.acts.at(f.act);
+        self.ops = act.ops;
+        self.base = act.base;
+        self.pc = f.pc
+    }
+
+    // The `with` on top is being left, as `how` says.
+    pub fn leave(&mut self, how: Leaving) with Panic {
+        let Some(f) = self.top else { return };
+        let f = self.frames.at_mut(f);
+        if let On::With(i, _) = f.on { f.on = On::With(i, how) }
+    }
+
+    // Keeps `u`, which waits for code to run, and answers its row.
+    pub fn wait(&mut self, u: Unwind) -> Row<Unwind> with Alloc, Panic {
+        self.pending.push(u)
+    }
+
+    // Unwinds the running stack.
+    pub fn abort(&mut self, to: InstId, why: Why) -> Next {
+        self.mode = Mode::Down(Unwind { to, why });
+        Next::Go
+    }
+
+    // Keeps `vs` for a row of the machine's tables.
+    pub fn keep(&mut self, vs: &[Value]) -> Span<Value> with Alloc, Panic {
+        put(&mut self.held, vs)
+    }
+
+    pub fn kept(&self, s: Span<Value>) -> &[Value] with Panic {
+        rows(&self.held, s)
+    }
+
+    pub fn inst(&self, i: InstId) -> Inst with Panic {
+        *self.insts.at(i)
+    }
+
+    // Tells the run's trace.
+    pub fn tell(&mut self, t: &[u8]) with Alloc {
+        self.out.trace.push(t.to_buf())
+    }
+
+    // What the text of `t` is.
+    pub fn text(&self, t: TextId) -> &[u8] with Panic {
+        self.mem.text(t)
+    }
+}

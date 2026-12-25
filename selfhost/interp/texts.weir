@@ -1,0 +1,56 @@
+// Texts by number, one after another in a single run of bytes, so that a run that begins with those of
+// its code copies them at once.
+use std::buf::{Buf};
+use std::clone::{Clone};
+use interp::value::{TextId};
+
+pub struct Texts {
+    bytes: Buf<u8>,
+    // Where each ends.
+    ends: Buf<u32>,
+}
+
+impl Clone for Texts {
+    fn clone(&self) -> Texts with Alloc {
+        Texts { bytes: Buf::from_slice(&self.bytes), ends: Buf::from_slice(&self.ends) }
+    }
+}
+
+fn small(n: usize) -> u32 with Panic {
+    u32::try_from(n).expect("fewer than 2^32 bytes of text")
+}
+
+impl Texts {
+    pub fn new() -> Texts with Alloc {
+        Texts { bytes: Buf::new(), ends: Buf::new() }
+    }
+
+    pub fn get(&self, t: TextId) -> &[u8] with Panic {
+        let i = usize::from(t.0);
+        let from = if i == 0 { 0 } else { usize::from(self.ends[i - 1]) };
+        &self.bytes[from..usize::from(self.ends[i])]
+    }
+
+    pub fn push(&mut self, b: &[u8]) -> TextId with Alloc, Panic {
+        self.bytes.extend_from_slice(b);
+        self.end()
+    }
+
+    // The bytes put after the last text, which the next `end` makes one.
+    pub fn open(&mut self) -> &mut Buf<u8> {
+        &mut self.bytes
+    }
+
+    pub fn end(&mut self) -> TextId with Alloc, Panic {
+        self.ends.push(small(self.bytes.len()));
+        TextId(small(self.ends.len()) - 1)
+    }
+
+    // Puts the texts of `o` after these: the number its first one has now.
+    pub fn append(&mut self, o: &Texts) -> u32 with Alloc, Panic {
+        let (first, from) = (small(self.ends.len()), small(self.bytes.len()));
+        self.bytes.extend_from_slice(&o.bytes);
+        for &e in &o.ends { self.ends.push(from + e) };
+        first
+    }
+}

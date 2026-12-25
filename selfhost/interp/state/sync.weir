@@ -1,0 +1,268 @@
+// Atomic cells with their latest stores, mutexes, and what happens before what (docs/core.md §4
+// *Weak memory*).
+//
+// A cell keeps its stores in the order C++20 calls modification order. A strand knows a store once
+// its clock reaches a moment at which a strand that knew it did, so what a strand knows travels along
+// every edge of interp::state::strand, and a load may read any store from the latest one its strand
+// knows on.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::id::{IdMap, Table};
+use std::map::{HashMap};
+use interp::state::strand::{ClockId, EMPTY, Moment, Run, StrandId, Strands};
+use interp::state::task::{Crowd, Key, Par};
+use interp::value::{BoardId, CellId, ContId, MutexId, ObjId, Value};
+use table::{Row};
+
+// The stores a cell keeps where a load may read another one than the latest.
+pub const KEPT: usize = 4;
+
+pub struct Store {
+    pub val: Value,
+    // What a load that acquires it acquires.
+    pub carries: ClockId,
+    // Of each strand that made, read or learnt it by itself, when it first did.
+    seen: Buf<Moment>,
+    // Its number among the cell's stores as they were made.
+    made: u32,
+    // It goes right after the store it read: none goes between.
+    chained: Bool,
+}
+
+pub struct Cell {
+    // The oldest first, never none.
+    pub stores: Buf<Store>,
+    // The store no `SeqCst` load reads an older one than: the latest `SeqCst` one, or the latest a
+    // `SeqCst` fence's strand knew.
+    sc: Option<u32>,
+    made: u32,
+}
+
+impl Cell {
+    pub fn new(v: Value, now: Moment) -> Cell with Alloc {
+        let c = Cell { stores: Buf::new(), sc: None, made: 1 };
+        c.stores.push(Store {
+            val: v,
+            carries: EMPTY,
+            seen: Buf::from_slice(&[now]),
+            made: 0,
+            chained: false,
+        });
+        c
+    }
+
+    pub fn last(&self) -> usize with Panic {
+        self.stores.len() - 1
+    }
+
+    pub fn latest(&self) -> Value with Panic {
+        self.stores[self.last()].val
+    }
+
+    fn sc_at(&self) -> Option<usize> {
+        let n = self.sc?;
+        self.stores.iter().position(|x| x.made == n)
+    }
+
+    // The oldest store the running strand may still read; `sc`: with a `SeqCst` load.
+    pub fn floor(&self, s: &Strands, sc: Bool) -> usize with Panic {
+        let known: usize = 0;
+        for x in &self.stores, i in 0.. { for &t in &x.seen { if s.knows(t) { known = i } } };
+        if !sc { return known };
+        known.max(self.sc_at() ?? 0)
+    }
+
+    // The strand at `now` knows store `i` from then on.
+    pub fn see(&mut self, i: usize, now: Moment) with Alloc, Panic {
+        let seen = &mut self.stores[i].seen;
+        for t in &*seen { if t.strand == now.strand { return } };
+        seen.push(now)
+    }
+
+    // Whether the running strand cannot tell having read store `i` from having read `j`, once no
+    // choice after this one tells what it knows of the cell.
+    fn alike(&self, i: usize, j: usize, s: &Strands) -> Bool with Panic {
+        let (x, y) = (&self.stores[i], &self.stores[j]);
+        same(x.val, y.val) && s.alike(x.carries, y.carries)
+    }
+
+    // The stores before the latest that a load may read, from `floor` on, the latest first; `once`:
+    // of those that read alike the latest alone.
+    pub fn older(&self, floor: usize, s: &Strands, once: Bool) -> Buf<usize> with Alloc, Panic {
+        let out: Buf<usize> = Buf::new();
+        let last = self.last();
+        for i in (floor..last).iter().rev() {
+            if once {
+                let told = !self.alike(last, i, s);
+                for &j in &out { if self.alike(j, i, s) { told = false } };
+                if !told { continue }
+            };
+            out.push(i)
+        };
+        out
+    }
+
+    // The places before the end that a store may take, past `floor`, the latest first.
+    pub fn places(&self, floor: usize) -> Buf<usize> with Alloc, Panic {
+        let out: Buf<usize> = Buf::new();
+        for p in (floor + 1..self.stores.len()).iter().rev() {
+            if !self.stores[p].chained { out.push(p) }
+        };
+        out
+    }
+
+    // Those of `at` where a store that reads the one before it reads what none earlier in the list
+    // does.
+    pub fn apart(&self, at: &Buf<usize>, s: &Strands) -> Buf<usize> with Alloc, Panic {
+        let out: Buf<usize> = Buf::new();
+        for &p in at {
+            let told = true;
+            for &q in &out { if self.alike(q - 1, p - 1, s) { told = false } };
+            if told { out.push(p) }
+        };
+        out
+    }
+
+    // Puts a store of `v`, made at `now` and carrying `l`, before store `at`, and keeps the latest
+    // `kept`; the clocks of those that go are given back.
+    pub fn put(
+        &mut self,
+        at: usize,
+        v: Value,
+        l: ClockId,
+        now: Moment,
+        how: How,
+        kept: usize,
+        s: &mut Strands,
+    ) with Alloc, Panic {
+        let made = self.made;
+        self.made += 1;
+        if how.sc { self.sc = Some(made) };
+        let seen: Buf<Moment> = Buf::new();
+        // Of one store alone nothing asks who knows it.
+        if kept != 1 { seen.push(now) };
+        self.stores.insert(at, Store { val: v, carries: l, seen, made, chained: how.chained });
+        while kept < self.stores.len() {
+            let gone = self.stores.remove(0);
+            s.give_back(gone.carries)
+        }
+    }
+
+    // A `SeqCst` fence of the running strand: it learns the `SeqCst` store, and the latest store it
+    // knows is that from now on.
+    pub fn fenced(&mut self, s: &Strands) with Alloc, Panic {
+        if let Some(i) = self.sc_at() { self.see(i, s.now()) };
+        let i = self.floor(s, false);
+        self.sc = Some(self.stores[i].made)
+    }
+}
+
+// What a store is besides its value.
+pub struct How: forget copy {
+    pub sc: Bool,
+    pub chained: Bool,
+}
+
+// Whether two atomic values are one: numbers and `Bool`s by their bits, pointers by their address.
+pub fn same(a: Value, b: Value) -> Bool {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => x == y,
+        (Value::Num(_, x), Value::Num(_, y)) => x == y,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Ptr(x), Value::Ptr(y)) => x.obj == y.obj && x.slot == y.slot && x.mark == y.mark,
+        (Value::Addr(x, s), Value::Addr(y, t)) => x == y && s == t,
+        _ => false,
+    }
+}
+
+// A mutex.
+pub struct Guard {
+    // Storage of its own, one slot, for what it guards.
+    pub guards: ObjId,
+    // The simulated thread that holds it.
+    pub by: Option<u32>,
+    // What it guarded was taken with it.
+    pub gone: Bool,
+    pub clock: ClockId,
+}
+
+// A `with_lock` whose callback runs, or which waits to.
+pub struct Section: forget copy {
+    pub mutex: MutexId,
+    // The callback, until it runs.
+    pub waits: Option<Value>,
+}
+
+// What goes with a continuation from where it was captured, or made, to where it goes on.
+pub struct Hand: forget copy {
+    pub clock: ClockId,
+    // The task strand it was captured on.
+    pub on: Option<StrandId>,
+    // The table that handed it out as a task of its own.
+    pub task_of: Option<BoardId>,
+    // What made it ready released.
+    pub readied: ClockId,
+}
+
+// A `resume` that has not returned: where the code that resumes runs, and the table a task of which
+// ended in it.
+pub struct Drive: forget copy {
+    pub back: Run,
+    pub ended: Option<BoardId>,
+}
+
+// A `par` that runs: where its code goes on, and the strands of its branches.
+pub struct Fork {
+    pub back: Run,
+    pub strands: Buf<StrandId>,
+}
+
+pub struct State {
+    pub strands: Strands,
+    pub cells: Table<CellId, Cell>,
+    pub mutexes: Table<MutexId, Guard>,
+    pub sections: Table<u32, Section>,
+    pub hands: IdMap<ContId, Hand>,
+    // By the continuation it runs.
+    pub drives: IdMap<ContId, Drive>,
+    pub forks: IdMap<Row<Par>, Fork>,
+    // What was released into a waker's key, by table and key; into a table by the tasks of it that
+    // ended, by table and thread; into a group, by table and group; and by a `slot_cancel_all`.
+    pub keys: HashMap<(BoardId, Row<Key>), ClockId>,
+    pub ends: HashMap<(BoardId, u32), ClockId>,
+    pub groups: HashMap<(BoardId, Row<Crowd>), ClockId>,
+    pub stops: IdMap<BoardId, ClockId>,
+    // What the handles of an `Arc`'s cell that went released, by the cell.
+    pub cells_left: IdMap<ObjId, ClockId>,
+    // The strand of each device operation in flight, and, while one completes, where the code it
+    // interrupts runs.
+    pub flights: IdMap<u32, StrandId>,
+    pub landing: Option<Run>,
+}
+
+impl Clone for Store = DeriveClone;
+impl Clone for Cell = DeriveClone;
+impl Clone for Guard = DeriveClone;
+impl Clone for Fork = DeriveClone;
+impl Clone for State = DeriveClone;
+
+impl State {
+    pub fn new() -> State with Alloc, Panic {
+        State {
+            strands: Strands::new(),
+            cells: Table::new(),
+            mutexes: Table::new(),
+            sections: Table::new(),
+            hands: IdMap::new(),
+            drives: IdMap::new(),
+            forks: IdMap::new(),
+            keys: HashMap::new(),
+            ends: HashMap::new(),
+            groups: HashMap::new(),
+            stops: IdMap::new(),
+            cells_left: IdMap::new(),
+            flights: IdMap::new(),
+            landing: None,
+        }
+    }
+}

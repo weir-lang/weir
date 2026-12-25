@@ -1,0 +1,173 @@
+// What a piece of code names, read before it is compiled: which locals a closure captures, and which
+// ones something borrows, so that they live in storage and not in a register.
+//
+// Names, not binders: a local hidden by another of its name counts with it, which costs a slot and
+// changes nothing.
+use std::buf::{Buf};
+use std::set::{HashSet};
+use std::string::{String};
+use ast::{Block, CapArg, Expr, Guard, MatchMode};
+use builtin::{Generational, Op, Tasks};
+use check::parts::{Part, Visit, walk};
+use elab::name;
+use elab::name::{Name, Names};
+
+// `e` past the places written around it.
+pub fn bare(e: &Expr) -> &Expr {
+    match e {
+        Expr::At(_, x) => bare(x),
+        _ => e,
+    }
+}
+
+// What holds the place `e`, or the part of it that is one of a value held in place.
+fn base(e: &Expr) -> &Expr {
+    match e {
+        Expr::At(_, x) => base(x),
+        Expr::Field(x, _) | Expr::ReflectField(x, _) => base(x),
+        _ => e,
+    }
+}
+
+// Every value, capability and callee an expression names itself.
+handler Named(names: &mut Names, out: &mut HashSet<Name>) for Visit with Alloc, Panic {
+    fallible fn part(p, _line, _depth) {
+        let Part::Expr(e) = p else { return };
+        let one = |s: &String| {
+            let n = self.names.of(s.as_bytes());
+            self.out.insert(n);
+        };
+        let caps = |cs: &Buf<CapArg>| {
+            for c in cs {
+                match c {
+                    CapArg::Name(n, _) | CapArg::Region(n, _, _) => one(n),
+                }
+            }
+        };
+        match e {
+            Expr::Var(n) | Expr::Discard(n) | Expr::Forget(n) | Expr::Cancel(n) => one(n),
+            Expr::Resume(n, _) => one(n),
+            Expr::Deref(_, cs) => caps(cs),
+            Expr::Call(c) => {
+                one(&c.callee);
+                caps(&c.caps)
+            },
+            Expr::Perform(p) => one(&p.cap),
+            Expr::New(n) => match &n.cap {
+                CapArg::Name(x, _) | CapArg::Region(x, _, _) => one(x),
+            },
+            Expr::Dyn(d) => match &d.cap {
+                CapArg::Name(x, _) | CapArg::Region(x, _, _) => one(x),
+            },
+            Expr::With(w) => caps(&w.caps),
+            Expr::WithCanon(w) => caps(&w.caps),
+            Expr::Activate(a) => one(&a.region),
+            Expr::Destroy(d) => {
+                one(&d.var);
+                match &d.caps {
+                    Some(cs) => caps(cs),
+                    None => {
+                        self.out.insert(name::NONE);
+                    },
+                }
+            },
+            Expr::Par(p) => one(&p.cap),
+            Expr::OnAbort(o) => if let Guard::Canonical(n) = &o.guard { one(n) },
+            Expr::Closure(c) => {
+                for x in &c.moves {
+                    one(&x.name);
+                    if let Some(Guard::Canonical(n)) = &x.guard { one(n) }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+// The names `b` uses, its own binders' among them, and `name::NONE` where it destroys a value with
+// whatever capabilities are in scope.
+pub fn named(names: &mut Names, b: &Block) -> HashSet<Name> with Alloc, Panic {
+    let out: HashSet<Name> = HashSet::new();
+    with Named(names, &mut out) { walk(Part::Block(b), 0, 0) };
+    out
+}
+
+// Notes code that may end a value, by glue or a `free` that takes its capabilities from the scope.
+handler Ending(names: &mut Names, mut any: &mut Bool) for Visit with Alloc, Panic {
+    fallible fn part(p, _line, _depth) {
+        let Part::Expr(e) = p else { return };
+        let ends = match e {
+            Expr::Destroy(_) | Expr::New(_) | Expr::ReflectLit(_) => true,
+            Expr::OnAbort(o) => o.guard is Guard::Canonical(_),
+            Expr::Call(c) => {
+                let n = self.names.of(c.callee.as_bytes());
+                self.names.op(n) is Some(Op::Raw(_) | Op::Unbox | Op::Gen(_) | Op::Counted(_))
+            },
+            _ => false,
+        };
+        if ends { *self.any = true }
+    }
+}
+
+// Whether `b` may end a value, so that every capability around it counts as used by it (R-DropRow
+// clause 9).
+pub fn supplied(names: &mut Names, b: &Block) -> Bool with Alloc, Panic {
+    let any = false;
+    with Ending(names, &mut any) { walk(Part::Block(b), 0, 0) };
+    any
+}
+
+handler Borrowed(names: &mut Names, out: &mut HashSet<Name>) for Visit with Alloc, Panic {
+    fallible fn part(p, _line, _depth) {
+        let Part::Expr(e) = p else { return };
+        let whole = |x: &Expr| {
+            if let Expr::Var(n) = base(x) {
+                let n = self.names.of(n.as_bytes());
+                self.out.insert(n);
+            }
+        };
+        let all = |b: &Block| {
+            let used = named(self.names, b);
+            for n in &used {
+                self.out.insert(*n);
+            }
+        };
+        match e {
+            Expr::Borrow(_, x) | Expr::Match(MatchMode::Borrow(_), x, _) => whole(&**x),
+            Expr::VariantMatch(v) | Expr::ReflectMatch(v) => whole(&*v.scrutinee),
+            Expr::Closure(c) => {
+                all(&c.body);
+                for x in &c.moves {
+                    let n = self.names.of(x.name.as_bytes());
+                    self.out.insert(n);
+                    if let Some(Guard::Block(g)) = &x.guard { all(g) }
+                }
+            },
+            Expr::Par(p) => all(&p.body),
+            Expr::Call(c) => {
+                let n = self.names.of(c.callee.as_bytes());
+                if let Some(o) = self.names.op(n) {
+                    if by_place(o) { if let Some(x) = c.args.first() { whole(x) } }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+// Whether the first operand of `o` is a place it reads where it is: a queue, a table or an owner.
+pub fn by_place(o: Op) -> Bool {
+    match o {
+        Op::Tasks(t) => t is Tasks::Push | Tasks::Pop | Tasks::DropEmpty,
+        Op::Slot(_) | Op::Raw(AllocRef | LeakRef) => true,
+        Op::Gen(g) => g is Generational::New | Generational::Free | Generational::Live,
+        _ => false,
+    }
+}
+
+// The locals of `b` that live in storage.
+pub fn settled(names: &mut Names, b: &Block) -> HashSet<Name> with Alloc, Panic {
+    let out: HashSet<Name> = HashSet::new();
+    with Borrowed(names, &mut out) { walk(Part::Block(b), 0, 0) };
+    out
+}

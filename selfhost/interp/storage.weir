@@ -1,0 +1,519 @@
+// Asking for storage and giving it back. An allocator is the root, an owner or a handler of the
+// program's, and an owner has its chunks and nodes from another, so what was asked for may come after
+// code has run: what is to be done with it is a row (interp::state::region `Then`) that the block is
+// given to, at once or by the frame that waits for the code. docs/core.md R-Owner, §8.20.
+use ast::{Kind, RegionClass};
+use elab::name::{Name};
+use interp::block;
+use interp::chunk;
+use interp::code::{Allocator, Code, HandlerAt, Layout, Reg, aligned};
+use interp::destroy;
+use interp::handler;
+use interp::machine::{Family, Inst, Machine, Mode, Next, Of, On, Unwind, Why};
+use interp::memory::{End, Is};
+use interp::own;
+use interp::raw;
+use interp::region;
+use interp::state::region::{Ask, Holds, LeaseId, Over, Then};
+use interp::stop::{Monitor, Stopped, ill, later, violation};
+use interp::value::{AreaId, At, HEAP, InstId, ObjId, Value};
+use interp::watch::{Charge, Watch};
+use table::{Span};
+
+// A chunk's header, before its first allocation.
+const HEADER: u64 = 16;
+
+// The most an arena aligns its chunks to: what is aligned to more has a chunk of its own.
+const FARTHEST: u64 = 128;
+
+const LEAST_CHUNK: u64 = 1 << 12;
+const MOST_CHUNK: u64 = 1 << 20;
+
+// A slot of a pool's table, and how many the first table has.
+const NODE: u64 = 40;
+const NODES: u32 = 16;
+
+// What a tracked arena keeps for each value it destroys.
+const TRACK: Layout = Layout { size: 40, align: 8 };
+
+// What an arena takes for an allocation of `size`.
+fn bumped(size: u64) -> u64 {
+    aligned(size.max(8), 8)
+}
+
+fn padded(at: u64, align: u64) -> u64 {
+    at.checked_next_multiple_of(align.max(1)) ?? 0xffff_ffff_ffff_ffff
+}
+
+// The chunk an arena takes for `bytes` where its last had `last`: a class up from that, and what
+// holds the request.
+fn chunk_size(last: u64, bytes: u64) -> u64 {
+    let n = if last == 0 {
+        LEAST_CHUNK
+    } else {
+        MOST_CHUNK.min((last +| 1).checked_next_power_of_two() ?? MOST_CHUNK)
+    };
+    while n < MOST_CHUNK && n < bytes { n *%= 2 };
+    n.max(bytes)
+}
+
+// What an allocator is performed on by.
+pub fn allocator(c: &Code) -> Allocator with Alloc, Throw<Stopped> {
+    c.allocator ?? ill("the prelude declares no `Alloc`")
+}
+
+// Instance `i`, on which `op` is performed.
+fn installed(m: &mut Machine, i: InstId, op: Name) -> Inst with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let c = m.code;
+    let inst = m.inst(i);
+    if !inst.active {
+        let of = c.names.text(c.effect(inst.effect));
+        let what = f"`{c.names.text(op)}` performed on an inactive `{of}` handler";
+        violation(Monitor::Ambient, what)
+    };
+    if let Of::Owner(a) = inst.of { live(m, a, THROUGH) };
+    charged(m, Charge::Op(i, op));
+    inst
+}
+
+pub const THROUGH: Str = "an allocation through a released region";
+
+// Refuses `what` an allocation in `a` is where it was released.
+pub fn live(m: &Machine, a: AreaId, what: Str) with Alloc, Panic, Throw<Stopped> {
+    if m.regions.is_released(a) { violation(Monitor::RegionLiveness, what) }
+}
+
+// Asks `i` for storage as `l` says, for `then`.
+pub fn ask(m: &mut Machine, i: InstId, l: Layout, then: Then, scope: Span<Reg>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let op = allocator(m.code).alloc;
+    let inst = installed(m, i, op);
+    let area = inst.area ?? ill("an allocation through what serves no region");
+    let own = inst.of is Of::Owner(_);
+    let n = m.regions.asked(Ask { layout: l, then, area, own, scope });
+    match inst.of {
+        Of::Root => {
+            let v = block::root(m, area, l);
+            got(m, n, v)
+        },
+        Of::Owner(a) => bump(m, a, n),
+        Of::Handler(h) => {
+            let v = block::wanted(m, l);
+            performed(m, i, h, op, &[v], n)
+        },
+    }
+}
+
+// Asks owner `a` itself, whether it is active or not.
+pub fn ask_owner(m: &mut Machine, a: AreaId, l: Layout, then: Then, scope: Span<Reg>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    live(m, a, "allocation into a released region");
+    let n = m.regions.asked(Ask { layout: l, then, area: a, own: true, scope });
+    bump(m, a, n)
+}
+
+// A node of pool `a` for `v`.
+pub fn ask_node(m: &mut Machine, a: AreaId, v: Value, scope: Span<Reg>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let l = block::layout(m, v);
+    ask_owner(m, a, l, Then::Node(v), scope)
+}
+
+// Gives `mem` back through `i`; the value is then `after`.
+pub fn give(m: &mut Machine, i: InstId, mem: Value, after: Value) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    give_to(m, i, mem, Then::Kept(after))
+}
+
+fn give_to(m: &mut Machine, i: InstId, mem: Value, then: Then) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let layout = Layout { size: 0, align: 1 };
+    let ask = Ask { layout, then, area: HEAP, own: false, scope: Span::none() };
+    let n = m.regions.asked(ask);
+    let op = allocator(m.code).free;
+    let inst = installed(m, i, op);
+    if let Of::Handler(h) = inst.of { return performed(m, i, h, op, &[mem], n) };
+    if inst.of is Of::Root { block::freed(m, inst.area ?? HEAP, mem) };
+    got(m, n, Value::Unit)
+}
+
+// Gives `mem` back through `i`: whether no code runs for it. What does answers the frame on top.
+pub fn given_back(m: &mut Machine, i: InstId, mem: Value) -> Bool with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let op = allocator(m.code).free;
+    let inst = installed(m, i, op);
+    if let Of::Handler(h) = inst.of {
+        clause(m, i, h, op, &[mem]);
+        return false
+    };
+    if inst.of is Of::Root { block::freed(m, inst.area ?? HEAP, mem) };
+    true
+}
+
+// Has `i`, a handler of the program's or the root, resize the block lent in `args`, for `then`.
+pub fn resize(m: &mut Machine, i: InstId, op: Name, args: &[Value], then: Then) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let inst = installed(m, i, op);
+    let layout = Layout { size: 0, align: 1 };
+    let area = inst.area ?? ill("an allocation through what serves no region");
+    let n = m.regions.asked(Ask { layout, then, area, own: false, scope: Span::none() });
+    if let Of::Handler(h) = inst.of { return performed(m, i, h, op, args, n) };
+    for v in args {
+        own::dropped(m, *v);
+    };
+    got(m, n, Value::Unit)
+}
+
+// Has the clause of `i` for `op` run, and row `n` wait for what it answers.
+fn performed(
+    m: &mut Machine,
+    i: InstId,
+    h: HandlerAt,
+    op: Name,
+    args: &[Value],
+    n: u32,
+) -> Next with Alloc, Panic, Throw<Stopped>, Watch {
+    m.push_bare(On::Rest(Family::Storage, n));
+    clause(m, i, h, op, args);
+    Next::Go
+}
+
+fn clause(m: &mut Machine, i: InstId, h: HandlerAt, op: Name, args: &[Value]) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let c = m.code;
+    let Some(cl) = c.clause(h, op) else {
+        ill(f"handler `{c.names.text(c.handler(h).name)}` has no clause `{c.names.text(op)}`")
+    };
+    match cl.kind {
+        Kind::Tail | Kind::Fallible | Kind::Terminal => handler::enter(m, i, cl, args, None),
+        Kind::Raise => {
+            let args = m.keep(args);
+            m.abort(i, Why::Raise(op, args));
+        },
+        Kind::Linear | Kind::Once => later("an allocator whose clause suspends"),
+    }
+}
+
+// Tells of an access of what owner `a` keeps of its storage, which strands race on as they do on a
+// slot: at 0 where it allocates next, and past it the slots of a pool's table.
+pub fn told(m: &mut Machine, a: AreaId, slot: u32, write: Bool) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    if !m.sync.strands.many() { return };
+    let obj = m.regions.area(a).stands ?? {
+        let o = m.mem.blank(Is::Local(None), 1, 0);
+        begun(m, o);
+        m.regions.area_mut(a).stands = Some(o);
+        o
+    };
+    let a = obj.at(slot);
+    if write { Watch.write(m, a, 1, None) } else { Watch.read(m, a, 1, None) }
+}
+
+// Request `n` of owner `a`: a node of a pool, a bump of an arena, which takes a chunk where the one it
+// has is full.
+fn bump(m: &mut Machine, a: AreaId, n: u32) -> Next with Alloc, Panic, Throw<Stopped>, Watch {
+    told(m, a, 0, true);
+    let l = m.regions.ask(n).layout;
+    let backing = m.regions.area(a).backing ?? ill("a region owner without a backing allocator");
+    if m.regions.area(a).class is Some(RegionClass::Pool) {
+        return ask(m, backing, l, Then::Pooled { owner: a, after: n }, Span::none())
+    };
+    if l.size == 0 {
+        let v = block::root(m, a, l);
+        return got(m, n, v)
+    };
+    let need = bumped(l.size);
+    let align = l.align.max(1);
+    let last = open_chunk(m, a);
+    if let Some((o, aligned)) = last {
+        if align <= aligned {
+            let base = block::address(m, o.at(0));
+            let row = m.regions.area_mut(a);
+            let at = padded(base + row.cur, align) - base;
+            if at +| need <= row.end {
+                row.cur = at + need;
+                return got(m, n, mem(o, at, l.size))
+            }
+        }
+    };
+    let first = padded(HEADER, align);
+    let bytes = first +| need;
+    let alone = FARTHEST < align;
+    let wanted = if alone {
+        Layout { size: bytes, align }
+    } else {
+        let (size, aligned) = match last {
+            Some((o, aligned)) => (u64::from(m.mem.obj(o).len), aligned),
+            None => (0, HEADER),
+        };
+        Layout { size: chunk_size(size, bytes), align: align.max(aligned) }
+    };
+    ask(m, backing, wanted, Then::Chunk { owner: a, first, need, alone, after: n }, Span::none())
+}
+
+fn mem(o: ObjId, at: u64, size: u64) -> Value {
+    Value::Mem(o.at(at.wrap::<u32>()), size.wrap::<u32>())
+}
+
+// The chunk that `a` bumps in, and what it is aligned to.
+fn open_chunk(m: &Machine, a: AreaId) -> Option<(ObjId, u64)> with Alloc, Panic, Throw<Stopped> {
+    let &o = m.regions.area(a).chunks.last()?;
+    let align = u64::from(m.regions.lease(under(m, o)).align);
+    if align <= FARTHEST { Some((o, align)) } else { None }
+}
+
+// The lease that owner's block `o` is on.
+pub fn under(m: &Machine, o: ObjId) -> LeaseId with Alloc, Panic, Throw<Stopped> {
+    if let Is::Block(b) = m.mem.obj(o).is {
+        if let Over::Lease(l) = m.regions.blocks.at(b).over { return l }
+    };
+    ill("an owner's block is on no storage of its backing's")
+}
+
+// The block that owner `a` makes of the storage of `l`.
+fn made_over(m: &mut Machine, a: AreaId, l: LeaseId) -> ObjId with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let row = m.regions.lease(l);
+    let at = block::address(m, row.block.at(row.off));
+    block::block(m, a, row.size, Over::Lease(l), at.wrap::<u32>())
+}
+
+// `resize_raw` through owner `a` of the `old` bytes at `at` to `n`: whether they fit in place now.
+pub fn regrown(m: &mut Machine, a: AreaId, at: At, old: u64, n: u64) -> Bool with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+{
+    if m.regions.area(a).class is Some(RegionClass::Pool) { return n <= old };
+    let Some((o, _)) = open_chunk(m, a) else { return false };
+    let row = m.regions.area_mut(a);
+    let from = u64::from(at.slot);
+    if old == 0 || o != at.obj || from + bumped(old) != row.cur { return false };
+    if row.end < from +| bumped(n) { return false };
+    row.cur = from + bumped(n);
+    true
+}
+
+// The lease of the storage that `v` is for `a`.
+fn placed(m: &mut Machine, a: Ask, v: Value) -> LeaseId with Alloc, Panic, Throw<Stopped> {
+    live(m, a.area, "an allocation into a released region");
+    let at = match v {
+        Value::Mem(at, _) if a.own => at,
+        _ => block::fitted(m, v, a.layout),
+    };
+    block::place(m, at, a.layout, a.own)
+}
+
+// Row `n` is given `v`, a block or what giving one back answered.
+fn got(m: &mut Machine, n: u32, v: Value) -> Next with Alloc, Panic, Throw<Stopped>, Watch {
+    let a = m.regions.answered(n);
+    Next::Value(match a.then {
+        Then::Block => v,
+        Then::Fitted => {
+            if !a.own {
+                block::fitted(m, v, a.layout);
+            };
+            v
+        },
+        Then::Kept(x) => {
+            // A `free` clause answers `()`, or what it answers ends here.
+            own::dropped(m, v);
+            x
+        },
+        Then::Frame(n) => {
+            if !a.own {
+                block::fitted(m, v, a.layout);
+            };
+            chunk::begun(m, n, v);
+            return Next::Go
+        },
+        Then::Trapped(_) => ill("a `Panic` op returned"),
+        Then::Resized { o, len, lent } => {
+            own::dropped(m, v);
+            Value::Bool(raw::kept(m, o, len, lent))
+        },
+        Then::Grown { o, len, lent, by } => {
+            own::dropped(m, v);
+            if !raw::kept(m, o, len, lent) { return raw::moves(m, by, o, len) };
+            raw::carried(m, o, len, None)
+        },
+        Then::Moved { o, len, by } => {
+            let l = placed(m, a, v);
+            let was = m.mem.obj(o).placed ?? ill("a raw allocation on no storage");
+            let to = raw::carried(m, o, len, Some(l));
+            let mem = block::unplace(m, was);
+            return give(m, by, mem, to)
+        },
+        Then::Raw { of, len } => {
+            let l = placed(m, a, v);
+            raw::made(m, a.area, of, len, l)
+        },
+        Then::Boxed(is, x) => {
+            let l = placed(m, a, v);
+            region::boxed_in(m, a.area, is, x, l)
+        },
+        Then::Stored { v: x, leaked } => {
+            if !leaked && m.regions.area(a.area).class is Some(RegionClass::Tracked) {
+                return ask_owner(m, a.area, TRACK, Then::Listed(x), a.scope)
+            };
+            region::stored_in(m, a.area, x, leaked)
+        },
+        Then::Listed(x) => region::stored_in(m, a.area, x, false),
+        Then::Node(_) => ill("a pool's node is given no block"),
+        Then::Chunk { owner, first, need, alone, after } => {
+            let l = placed(m, a, v);
+            let o = made_over(m, owner, l);
+            let end = u64::from(m.mem.obj(o).len);
+            let bumps = open_chunk(m, owner).is_some();
+            let row = m.regions.area_mut(owner);
+            if alone && bumps {
+                // The one that is bumped in stays the last.
+                row.chunks.insert(row.chunks.len() - 1, o)
+            } else {
+                row.chunks.push(o);
+                if !alone {
+                    row.cur = first + need;
+                    row.end = end
+                }
+            };
+            let size = m.regions.ask(after).layout.size;
+            return got(m, after, mem(o, first, size))
+        },
+        Then::Pooled { owner, after } => {
+            let node = placed(m, a, v);
+            let row = m.regions.area(owner);
+            if !row.is_full() { return pooled(m, owner, node, after) };
+            let backing = row.backing ?? ill("a region owner without a backing allocator");
+            let room = if row.room == 0 { NODES } else { row.room * 2 };
+            let table = Layout { size: u64::from(room) * NODE, align: 8 };
+            return ask(m, backing, table, Then::Table { owner, room, node, after }, Span::none())
+        },
+        Then::Table { owner, room, node, after } => {
+            let l = placed(m, a, v);
+            let row = m.regions.area_mut(owner);
+            row.room = room;
+            let was = replace(&mut row.table, Some(l));
+            let (Some(was), Some(i)) = (was, row.backing) else {
+                return pooled(m, owner, node, after)
+            };
+            let mem = block::unplace(m, was);
+            return give_to(m, i, mem, Then::Placed { owner, node, after })
+        },
+        Then::Placed { owner, node, after } => {
+            own::dropped(m, v);
+            return pooled(m, owner, node, after)
+        },
+    })
+}
+
+// The node of pool `a` on lease `l`, for which its table has a slot, goes to row `n`.
+fn pooled(m: &mut Machine, a: AreaId, l: LeaseId, n: u32) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let ask = m.regions.ask(n);
+    if let Then::Node(v) = ask.then {
+        m.regions.answered(n);
+        let o = region::node_of(m, a, v, l);
+        let (i, made) = m.regions.area_mut(a).take(Holds::Value(o));
+        told(m, a, 0, true);
+        told(m, a, 1 + i, true);
+        return Next::Value(Value::Gen(a, i, made))
+    };
+    let o = made_over(m, a, l);
+    m.regions.area_mut(a).take(Holds::Block(o));
+    got(m, n, mem(o, 0, ask.layout.size))
+}
+
+// The code that row `n` waits for answered `v`.
+pub fn given(m: &mut Machine, n: u32, v: Value) with Alloc, Panic, Throw<Stopped>, Watch {
+    m.pop();
+    if let Next::Value(v) = got(m, n, v) { m.mode = Mode::Give(v) }
+}
+
+// Whether row `n` waits for storage of no value of the program's: an owner's, a table's, a frame's.
+pub fn is_own(m: &Machine, n: u32) -> Bool with Panic {
+    match m.regions.ask(n).then {
+        Then::Fitted | Then::Frame(_) | Then::Chunk { .. } => true,
+        Then::Pooled { .. } | Then::Table { .. } | Then::Placed { .. } => true,
+        _ => false,
+    }
+}
+
+// Abort `u` leaves row `n`: a value that was to be stored is destroyed (R-Edge clause 11).
+pub fn left(m: &mut Machine, n: u32, u: Unwind) with Alloc, Panic, Throw<Stopped>, Watch {
+    let a = m.regions.answered(n);
+    m.pop();
+    let v = match a.then {
+        Then::Boxed(Is::Dyn, f) => {
+            let held = region::with_boxes(m, f);
+            Value::Obj(m.mem.make(Is::Dyn, &held))
+        },
+        Then::Boxed(_, v) | Then::Stored { v, .. } | Then::Listed(v) => v,
+        Then::Node(v) | Then::Trapped(v) => v,
+        Then::Resized { lent, .. } | Then::Grown { lent, .. } => {
+            return own::finish(m, lent, End::Scope)
+        },
+        Then::Kept(Value::Unit) => return,
+        Then::Kept(_)
+        | Then::Fitted
+        | Then::Frame(_)
+        | Then::Chunk { .. }
+        | Then::Pooled { .. }
+        | Then::Table { .. }
+        | Then::Placed { .. } => ill("an abort out of an allocator's clause that an owner runs"),
+        Then::Block | Then::Raw { .. } | Then::Moved { .. } => return,
+    };
+    let supply = destroy::supply(m, &[], a.scope);
+    let row = m.wait(u);
+    m.push_bare(On::Down(row));
+    m.mode = Mode::Run;
+    destroy::begin(m, v, supply, Value::Unit)
+}

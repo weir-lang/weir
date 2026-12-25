@@ -1,0 +1,67 @@
+// Which parameters native code marks `noalias`: a borrow whose pointee no handle, lock or built-in
+// writes behind it (docs/core.md §1.3, §8.24).
+use std::buf::{Buf};
+use std::set::{HashSet};
+use ast;
+use ast::{Count, Mutability};
+use check::types::{Ty, TyId};
+use interp::code::{Mark, Reg};
+use interp::compile::cx::{Cx};
+
+// Marks those of the proc's parameters `ps`, which are in the registers from `from` on.
+pub fn mark(cc: &mut Cx, ps: &Buf<ast::Param>, from: Reg) with Alloc, Panic {
+    for p in ps, i in 0u32.. {
+        let ty = cc.written(&p.ty);
+        let Ty::Borrow(how, u) = cc.ty(ty) else { continue };
+        if !is_plain(cc, u) { continue };
+        let name = cc.name(&p.name);
+        cc.here.marks.push(Mark { reg: from.after(i), name, shared: how is Mutability::Shared })
+    }
+}
+
+// Whether what a `t` reaches is written only through it.
+fn is_plain(cc: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let met: HashSet<TyId> = HashSet::new();
+    let is = plain(cc, t, &mut met);
+    // One met on the way to a refusal may owe its answer to one it is inside of.
+    if is {
+        for &u in &met {
+            cc.plain.insert(u, true);
+        }
+    };
+    is
+}
+
+// As `is_plain`, `met` being the structs and enums on the way, which are taken to be.
+fn plain(cc: &mut Cx, t: TyId, met: &mut HashSet<TyId>) -> Bool with Alloc, Panic {
+    if let Some(&known) = cc.plain.get(t) { return known };
+    let all = reaches_plain(cc, t, met);
+    if !all {
+        cc.plain.insert(t, false);
+    };
+    all
+}
+
+fn reaches_plain(cc: &mut Cx, t: TyId, met: &mut HashSet<TyId>) -> Bool with Alloc, Panic {
+    match cc.ty(t) {
+        Ty::Unit | Ty::Int | Ty::Bool | Ty::Char | Ty::Str | Ty::Never | Ty::Fixed(_) => true,
+        Ty::Float(_) | Ty::Simd(_, _) | Ty::Mask(_, _) | Ty::Fd | Ty::Group => true,
+        Ty::Borrow(_, u) | Ty::Boxed(_, u) | Ty::Ptr(_, u) | Ty::Slice(u) | Ty::Array(_, u) => {
+            plain(cc, u, met)
+        },
+        Ty::Rc(Count::Atomic, _, u) => plain(cc, u, met),
+        Ty::Named(d, _, args) => {
+            if !met.insert(t) { return true };
+            let inst = cc.decls.prog.inst(&cc.decls.types, cc.decls.prog.data(d).tparams, args);
+            let held: Buf<TyId> = Buf::new();
+            cc.decls.prog.held(&cc.decls.types, d, &mut held);
+            for &u in &held {
+                let u = cc.decls.types.at(u, &inst);
+                let u = cc.bare(u);
+                if !plain(cc, u, met) { return false }
+            };
+            true
+        },
+        _ => false,
+    }
+}

@@ -1,0 +1,179 @@
+// An abort on its way down: what each frame it leaves ends, runs or refuses, until the delimiter it
+// is for. What was in flight is what the registers past the frame's floor still hold, so nothing
+// says beforehand what an abort at an op must end.
+use interp::call;
+use interp::chunk;
+use interp::code::{Reg, What};
+use interp::handler;
+use interp::machine::{Frame, Leaving, Machine, Mode, On, Unwind, Why};
+use interp::memory::{End};
+use interp::own;
+use interp::own::{As};
+use interp::rest;
+use interp::stop::{Monitor, Stopped, halt, ill, violation};
+use interp::suspend;
+use interp::task;
+use interp::value::{InstId, Value};
+use interp::watch::{Noted, Watch};
+use interp::world::{Choose, World};
+use table::{Row};
+
+// Leaves the top frame, or stops there.
+pub fn down(m: &mut Machine, u: Unwind) with Alloc, Panic, Throw<Stopped>, Watch, Choose, World {
+    let c = m.code;
+    let f = m.frame();
+    if !swept(m, f, u) { return };
+    match f.on {
+        On::Guard(at) => {
+            let row = m.wait(u);
+            m.pop();
+            m.push(On::Cleanup(row), f.floor);
+            Watch.noted(m, Noted::Guards(at));
+            m.pc = at.0;
+            m.mode = Mode::Run
+        },
+        On::Cleanup(n) | On::Down(n) => out_of_cleanup(m, u, n),
+        On::With(i, how) => leaves(m, i, how, u),
+        On::Body(i) => {
+            m.pop();
+            if i == u.to && !(u.why is Why::Exit) { handler::caught(m, i, u.why) }
+        },
+        On::Base(i, n) => task::ended(m, i, n, Mode::Down(u)),
+        On::Call | On::Clause { .. } if !chunk::unwound(m, u) => (),
+        On::Call => {
+            let of = c.proc(m.acts.at(f.act).proc);
+            call::left(m);
+            m.pop();
+            if of.what is What::Extern(_, false) {
+                violation(
+                    Monitor::ForeignUnwind,
+                    f"abort `{u.why.name(c)}` crossed the frame of extern \"C\" `{c.names.text(of.name)}`",
+                )
+            }
+        },
+        On::Clause { of: i, loaned: excl, .. } => {
+            let kind = call::clause_kind(m);
+            let op = c.proc(m.acts.at(f.act).proc).name;
+            call::left(m);
+            m.pop();
+            if excl { m.insts.at_mut(i).loan = false };
+            if kind is Some(Terminal) {
+                let what = f"terminal clause `{c.names.text(op)}` propagated abort `{u.why.name(c)}`";
+                violation(Monitor::TerminalReturn, what)
+            }
+        },
+        On::Finally(i) => {
+            m.pop();
+            m.insts.at_mut(i).finalised = true
+        },
+        On::Glue(o) => violation(
+            Monitor::CleanupEscape,
+            f"abort `{u.why.name(c)}` escaped the drop glue of `{m.mem.called(o)}`",
+        ),
+        On::Shield | On::Within(_) => {
+            m.pop();
+        },
+        On::Again => ill("an abort out of code an allocator runs for an owner"),
+        On::Rest(whose, n) => rest::left(m, whose, n, u),
+        On::Resumed(k) => suspend::left(m, k),
+        On::Branch(_) => halt(f"abort `{u.why.name(c)}` escaped a `par` branch"),
+        On::Join(_) => {
+            m.pop();
+        },
+    }
+}
+
+// Abort `u` leaves the `with` of `i`, on top, which `how` says was being left already.
+fn leaves(m: &mut Machine, i: InstId, how: Leaving, u: Unwind) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    match how {
+        Leaving::No => {
+            let how = if u.why is Why::Exit && u.to == i {
+                Leaving::Out
+            } else {
+                Watch.noted(m, Noted::Crosses(i));
+                Leaving::Down(m.wait(u))
+            };
+            m.leave(how)
+        },
+        // What its `finally` left by this abort was to give, or an abort it met.
+        Leaving::Down(n) => {
+            handler::given_up(m, i);
+            out_of_cleanup(m, u, n)
+        },
+        Leaving::With(v) => {
+            // Where code runs for it, the abort comes back here after.
+            let row = m.wait(u);
+            m.push_bare(On::Down(row));
+            if !own::dropped_as(m, v, As::What("with value")) { return };
+            m.pop();
+            m.leave(Leaving::Down(row))
+        },
+        Leaving::Out => {
+            let row = m.wait(u);
+            m.leave(Leaving::Down(row))
+        },
+    };
+    handler::leave(m, i)
+}
+
+// Abort `u` leaves the cleanup that ran for that of row `n` of `Machine::pending`.
+fn out_of_cleanup(m: &Machine, u: Unwind, n: Row<Unwind>) -> ! with Alloc, Panic, Throw<Stopped> {
+    let c = m.code;
+    let first = m.pending.at(n).why.name(c);
+    violation(
+        Monitor::CleanupEscape,
+        f"abort `{u.why.name(c)}` escaped an `on_abort` block while `{first}` was pending",
+    )
+}
+
+// Ends what the registers of `f` past its floor hold: whether nothing had to run for it. What had
+// goes on under `u`.
+fn swept(m: &mut Machine, f: Frame, u: Unwind) -> Bool with Alloc, Panic, Throw<Stopped>, Watch {
+    // What is past a `with` is its body's, which was captured if it is there still.
+    if f.on is On::With(_, _) | On::Resumed(_) { return true };
+    let act = *m.acts.at(f.act);
+    let i = act.regs;
+    // The value a `return` gives is below what the code's own frame ends, which is its lowest.
+    let own = f.on is On::Call | On::Clause { .. } | On::Finally(_) | On::Glue(_) | On::Branch(_);
+    let lowest = if own { 0 } else { f.floor.0 };
+    while lowest < i {
+        i -= 1;
+        // What is lent to the code is not its to end.
+        if i < f.floor.0 { i = 0 };
+        let at = usize::from(act.base + i);
+        let v = m.regs[at];
+        if v.is_scalar() || v is Value::Void { continue };
+        let by = if i == 0 { As::What("exit value") } else { As::Reg(Reg(i)) };
+        let row = m.wait(u);
+        m.push(On::Down(row), Reg(act.regs));
+        if !end_local(m, v, by) { return false };
+        m.pop();
+        m.regs[at] = Value::Void
+    };
+    true
+}
+
+// Ends a local or a temporary, whose value nothing took: whether nothing had to run first.
+pub fn end_local(m: &mut Machine, v: Value, by: As) -> Bool with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    match v {
+        Value::Local(o) => {
+            let a = o.at(0);
+            if !own::dropped_as(m, m.mem.get(a), As::Slot(a)) { return false };
+            // A value given up already ended with it; the local's slot is all that is left.
+            own::finish(m, o, End::Scope);
+            true
+        },
+        Value::Whole(_) | Value::Cap(_) => true,
+        _ => own::dropped_as(m, v, by),
+    }
+}

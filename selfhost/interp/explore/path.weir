@@ -1,0 +1,500 @@
+// One path through a run's choices: the answers it is given, then the ordinary one to every choice
+// past them, each kept so that an exploration can go another way there; and how often it may still go
+// a rarer way (docs/core.md §4 "choice points").
+//
+// The handler hears the run as well, where schedules are reduced: what a stretch of a thread touched
+// is what interp::explore::sleep judges by.
+use std::buf::{Buf};
+use std::bytes::{contains};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{Ordinal};
+use builtin::{Op};
+use builtin;
+use elab::name;
+use elab::name::{Name};
+use interp::code::{What};
+use interp::explore::calls;
+use interp::explore::coins::{Coin, Coins, Space, space};
+use interp::explore::explain::{Notes};
+use interp::explore::sleep::{Key, Sleep, Touch};
+use interp::explore::walk::{Walk};
+use interp::machine::{Machine, Mode, On};
+use interp::memory::{Is};
+use interp::monitor::{Seen};
+use interp::program::{Ran, run};
+use interp::value::{Access, At, HEAP, ObjId, Value};
+use interp::watch::{Blind, Noted, Watch};
+use interp::world::{Choice, Choose, World};
+
+// How often one path may go each rarer way that has a bound.
+pub struct Rarely: forget copy {
+    pub preemptions: u32 = 2,
+    // Completions out of the device's order.
+    pub reorders: u32 = 2,
+    pub faults: u32 = 0,
+    pub shorts: u32 = 1,
+    pub would_block: u32 = 1,
+    // Weak-memory deviations.
+    pub weak: u32 = 0,
+}
+
+impl Rarely {
+    fn left(&mut self, what: Choice) -> Option<&mut u32> {
+        match what {
+            Preempt => Some(&mut self.preemptions),
+            Device => Some(&mut self.reorders),
+            DeviceFault => Some(&mut self.faults),
+            Short => Some(&mut self.shorts),
+            WouldBlock => Some(&mut self.would_block),
+            StaleRead | StoreOrder => Some(&mut self.weak),
+            Coin | Arm | Further | Older | Pause => None,
+            ExecutorCancel | Schedule | DeviceOldest | DeviceCancel => None,
+        }
+    }
+}
+
+pub struct Answer: forget copy {
+    pub what: Choice,
+    pub yes: Bool,
+    // The kind of choice it is to `--sample`, where that asks (`Path::classed`).
+    pub class: u32,
+    // Whether the other way is the same history, so that no path goes there.
+    pub settled: Bool = false,
+}
+
+impl Answer {
+    // Whether it goes on with a choice the one before it made, which deviates once however far it
+    // goes.
+    pub fn continues(self) -> Bool {
+        self.what is Choice::Further | Choice::Older
+    }
+}
+
+// How far `made` is from the path nobody asks for.
+pub fn deviations(made: &[Answer]) -> usize {
+    made.iter().filter(|a| a.yes && !a.continues()).count()
+}
+
+// The answers of `made` that go the rarer way.
+pub fn coins(made: &[Answer]) -> Coins with Alloc, Panic {
+    let out = Coins { yes: Buf::new() };
+    let asked = Asked { coins: 0, pauses: 0, weak: 0 };
+    for &a in made {
+        let c = asked.next(space(a.what));
+        if a.yes { out.yes.push(c) }
+    };
+    out
+}
+
+// How many answers of each space there were.
+struct Asked: forget copy {
+    coins: u32,
+    pauses: u32,
+    weak: u32,
+}
+
+impl Asked {
+    fn next(&mut self, space: Space) -> Coin with Panic {
+        let n = match space {
+            Coins => &mut self.coins,
+            Pauses => &mut self.pauses,
+            Weak => &mut self.weak,
+        };
+        *n += 1;
+        Coin { space, at: *n - 1 }
+    }
+}
+
+// What a path is told: the answers that go the rarer way, or its first ones, in order.
+enum Given {
+    Coins(Coins),
+    First(Buf<Bool>),
+}
+
+pub struct Path {
+    given: Given,
+    // Every answer so far, in order, where an exploration reads them (`begin`).
+    pub made: Buf<Answer>,
+    asked: Asked,
+    rarely: Rarely,
+    sleep: Sleep,
+    // The draws met so far, each a class of answers past those of a choice's own kind: the op of
+    // `Draw`, and the program's function that performed it.
+    draws: Option<Buf<(Name, Name)>>,
+    // What the run says of its rarer ways, where somebody asks.
+    pub notes: Option<Notes>,
+    // The answers since they were last taken, where somebody tells them.
+    pub answers: Option<Buf<(Coin, Choice, Bool)>>,
+    // What its aborts run, where somebody holds the check to it.
+    pub walk: Option<Walk>,
+}
+
+impl Path {
+    pub fn new(given: Coins, rarely: Rarely) -> Path with Alloc {
+        Path {
+            given: Given::Coins(given),
+            made: Buf::new(),
+            asked: Asked { coins: 0, pauses: 0, weak: 0 },
+            rarely,
+            sleep: Sleep::new(),
+            draws: None,
+            notes: None,
+            answers: None,
+            walk: None,
+        }
+    }
+
+    // Answers are told by their class from here on.
+    pub fn classed(&mut self) with Alloc {
+        self.draws = Some(Buf::new())
+    }
+
+    pub fn mark(&self) -> Mark with Alloc {
+        Mark { made: self.made.clone(), asked: self.asked, rarely: self.rarely }
+    }
+
+    // The path, which has begun, is where it was at `to`.
+    pub fn back(&mut self, to: &Mark) with Alloc {
+        self.made = to.made.clone();
+        self.asked = to.asked;
+        self.rarely = to.rarely
+    }
+
+    // The next path of an exploration: one that begins with `given`.
+    pub fn begin(&mut self, given: &Buf<Bool>, rarely: Rarely) with Alloc {
+        self.given = Given::First(given.clone());
+        self.made.clear();
+        self.asked = Asked { coins: 0, pauses: 0, weak: 0 };
+        self.rarely = rarely;
+        self.sleep.begin(given.len())
+    }
+
+    fn choose(&mut self, m: &Machine, what: Choice) -> Bool with Alloc, Panic {
+        if self.spare(what) == 0 { return false };
+        let at = self.asked.next(space(what));
+        let yes = match &self.given {
+            Coins(yes) => yes.has(at),
+            First(made) => made.as_slice().get(self.made.len()).copied() ?? false,
+        };
+        if self.given is Given::First(_) {
+            let class = self.class_of(m, what);
+            self.made.push(Answer { what, yes, class })
+        };
+        if let Some(answers) = &mut self.answers { answers.push((at, what, yes)) };
+        if yes {
+            if let Some(notes) = &mut self.notes { notes.chose(m, what, at) };
+            if let Some(left) = self.rarely.left(what) {
+                *left -= 1;
+                if !(what is Choice::Preempt) { self.sleep.costly() }
+            }
+        };
+        yes
+    }
+
+    fn settled(&mut self) with Panic {
+        for i in (0..self.made.len()).iter().rev() {
+            if self.made[i].what is Choice::Pause {
+                self.made[i].settled = true;
+                return
+            }
+        }
+    }
+
+    fn spare(&mut self, what: Choice) -> u32 {
+        self.rarely.left(what).map(|n| *n) ?? u32::MAX
+    }
+
+    // As `Choose::thread`; `None` where threads sleep, `reduce`, and the one that goes on does, so that
+    // this path is another one's in another order.
+    fn thread(
+        &mut self,
+        m: &Machine,
+        running: Option<u32>,
+        others: &[u32],
+        reduce: Bool,
+    ) -> Option<u32> with Alloc, Panic {
+        if let Some(me) = running { if self.spare(Choice::Preempt) == 0 { return Some(me) } };
+        if reduce { self.sleep.end() };
+        let at = self.made.len();
+        let (what, last) = match running {
+            Some(_) => (Choice::Preempt, others.len()),
+            None => (Choice::Schedule, others.len() - 1),
+        };
+        let k: usize = 0;
+        while k < last && !self.choose(m, what) { k += 1 };
+        if k == others.len() {
+            if reduce { self.sleep.goes_on(at) };
+            return running
+        };
+        let to = others[k];
+        if !reduce { return Some(to) };
+        if self.sleep.is_asleep(to) { return None };
+        if let Some(me) = running { self.sleep.switched(at, me) };
+        Some(to)
+    }
+
+    // The class of an answer to `what`, so that a crash point, a failed send and an order of
+    // deliveries are each drawn as often however many there are of one.
+    fn class_of(&mut self, m: &Machine, what: Choice) -> u32 with Alloc, Panic {
+        let kind = u32::try_from(what.ordinal()) ?? 0;
+        let Some(draws) = &mut self.draws else { return kind };
+        let Some(d) = drawn(m) else { return kind };
+        let k = draws.iter().position(|x| *x == d) ?? {
+            draws.push(d);
+            draws.len() - 1
+        };
+        KINDS + (u32::try_from(k) ?? 0)
+    }
+
+    // The run is over: what its last stretch did is known.
+    pub fn end(&mut self) with Alloc, Panic {
+        self.sleep.end()
+    }
+
+    // The step `n` of an abort.
+    fn walks(&mut self, m: &Machine, n: Noted) with Alloc, Panic {
+        let Some(w) = &mut self.walk else { return };
+        match n {
+            Aborts(_) => w.begins(m),
+            Crosses(i) => w.exits(m, i, coins(&self.made)),
+            Guards(at) => w.guards(m, at, coins(&self.made)),
+            _ => (),
+        }
+    }
+    // `n` slots from `a` on are reached, or borrowed, through `by`. Whether a borrow is still good is
+    // told by what came after it, so making and using one is ordered with the writes of its slots and
+    // with the entries of the handlers whose state it is of.
+    fn slots(&mut self, m: &Machine, a: At, n: u32, by: Option<Access>, how: Touch) with
+        Alloc,
+        Panic,
+    {
+        self.sleep.slots(a, n, how);
+        let Some(by) = by else { return };
+        let Some(s) = m.ways.of(by).states else { return };
+        for &i in m.ways.states(s) { self.sleep.touch(Key::Entries(i), Touch::Read) }
+    }
+
+    fn ended(&mut self, m: &Machine, o: ObjId) with Alloc, Panic {
+        let row = m.mem.obj(o);
+        if let Is::State(i) = row.is { self.sleep.touch(Key::Inst(i), Touch::Write) };
+        if row.area != HEAP { self.sleep.touch(Key::Area(row.area), Touch::Write) };
+        self.sleep.ended(o)
+    }
+
+    // What built-in `b` does with what no slot of an object holds.
+    fn asked_of(&mut self, m: &Machine, b: Op, args: &[Value]) with Alloc, Panic {
+        let how = match b {
+            Op::Cell(builtin::Cell::Load) => Touch::Read,
+            Op::Clone(_) => Touch::Add,
+            Op::Cell(_) | Op::Slot(_) | Op::Tasks(_) | Op::Mutex => Touch::Write,
+            Op::Device(_) | Op::Sys(_) | Op::Disk(_) => {
+                return self.sleep.touch(Key::Device, Touch::Write)
+            },
+            // A `SeqCst` one orders every cell.
+            Op::Fence(false) => return self.sleep.unknown(),
+            _ => return,
+        };
+        for &v in args {
+            let v = match v {
+                Value::Ref(a, _) => m.mem.get(a),
+                _ => v,
+            };
+            match v {
+                Value::Atomic(n) => self.sleep.touch(Key::Atomic(n), how),
+                Value::Mutex(n) => self.sleep.touch(Key::Mutex(n), how),
+                Value::Queue(n) => self.sleep.touch(Key::Queue(n), how),
+                Value::Slots(n) | Value::Waker(n, _) | Value::Group(n, _) => {
+                    self.sleep.touch(Key::Table(n), how)
+                },
+                Value::Rc(o) => self.sleep.touch(Key::Obj(o), how),
+                _ => (),
+            }
+        }
+    }
+}
+
+// Where a path is between two steps of its run.
+pub struct Mark {
+    made: Buf<Answer>,
+    asked: Asked,
+    rarely: Rarely,
+}
+
+impl Clone for Mark = DeriveClone;
+
+impl Mark {
+    // Whether a path that begins with `given` comes to here.
+    pub fn leads_to(&self, given: &[Bool]) -> Bool {
+        for a in &self.made, i in 0.. { if given.get(i).copied() != Some(a.yes) { return false } };
+        true
+    }
+
+    // Whether `o`, further on the same path, has no more answers.
+    pub fn is_at(&self, o: &Mark) -> Bool {
+        self.made.len() == o.made.len()
+    }
+}
+
+// More than there are kinds of choice.
+const KINDS: u32 = 64;
+
+// The op of `Draw` whose clause the running code is in, and the innermost function of the program's
+// own that performed it.
+fn drawn(m: &Machine) -> Option<(Name, Name)> with Panic {
+    let c = m.code;
+    let op: Option<Name> = None;
+    for (_, f) in m.stack() {
+        let p = c.proc(m.acts.at(f.act).proc);
+        match (f.on, p.what) {
+            (On::Clause { of: i, .. }, What::Clause(_, o)) if op.is_none() => {
+                if calls::is_draw(m, i) { op = Some(o) }
+            },
+            (On::Call, _) => if let Some(op) = op {
+                if !contains(c.names.text(p.name), b"__std__") { return Some((op, p.name)) }
+            },
+            _ => (),
+        }
+    };
+    op.map(|op| (op, name::NONE))
+}
+
+// Runs `c` on the new machine `m` along `path`. `reduce`: schedules are left out, and a run that
+// only repeats another's is cut short, `None`.
+pub fn followed(path: &Mutex<Path>, m: &mut Machine, reduce: Bool) -> Option<Ran> with
+    Alloc,
+    Lock,
+    Panic quiet,
+    World,
+{
+    let seen = Seen::new();
+    match goes_on(path, m, &mut seen, reduce) {
+        Over(ran) => Some(ran),
+        Cut | Rests => None,
+    }
+}
+
+// How far a run went.
+pub enum Stage {
+    Over(Ran),
+    // It only repeats another's.
+    Cut,
+    // As far as `Machine::rests` said.
+    Rests,
+}
+
+// Runs `c` on `m`, which is new or rests, as `followed` does; `seen`: what its monitors know so far.
+pub fn goes_on(path: &Mutex<Path>, m: &mut Machine, seen: &mut Seen, reduce: Bool) -> Stage with
+    Alloc,
+    Lock,
+    Panic quiet,
+    World,
+{
+    with Blind;
+    with Follow(path, reduce);
+    match run(m, seen) {
+        Some(ran) => Stage::Over(ran),
+        None => Stage::Rests,
+    }
+}
+
+pub effect Followed : Choose + Watch {}
+
+pub handler Follow(path: &Mutex<Path>, reduce: Bool): shared for Followed -> Stage with
+    Alloc,
+    Lock,
+    Panic,
+    Watch,
+{
+    fallible fn choose(m, what) {
+        self.path.with_lock(|p| p.choose(m, what))
+    }
+    fallible fn settled() {
+        self.path.with_lock(|p| p.settled())
+    }
+    fallible fn spare(what) {
+        self.path.with_lock(|p| p.spare(what))
+    }
+    fallible fn thread(m, running, others) {
+        self.path.with_lock(|p| p.thread(m, running, others, self.reduce)) ?? abort(Stage::Cut)
+    }
+    fallible fn begun(m, o) {
+        if self.reduce {
+            let area = m.mem.obj(o).area;
+            self.path.with_lock(|p| {
+                if area != HEAP { p.sleep.touch(Key::Area(area), Touch::Write) };
+                p.sleep.begun(o)
+            })
+        }
+    }
+    fallible fn ended(m, o) {
+        if self.reduce { self.path.with_lock(|p| p.ended(m, o)) }
+    }
+    fallible fn read(m, a, n, by) {
+        if self.reduce { self.path.with_lock(|p| p.slots(m, a, n, by, Touch::Read)) }
+    }
+    fallible fn write(m, a, n, by) {
+        if self.reduce { self.path.with_lock(|p| p.slots(m, a, n, by, Touch::Write)) }
+    }
+    fallible fn passed(m, a, by) {
+        if self.reduce {
+            self.path.with_lock(|p| {
+                if let Is::State(i) = m.mem.obj(a.obj).is { p.sleep.goes_through(i) };
+                p.slots(m, a, 1, by, Touch::Read)
+            })
+        }
+    }
+    fallible fn lent(m, v, by) {
+        let (a, n) = match v {
+            Value::Ref(a, _) => (a, 1u32),
+            Value::View(a, n, _) => (a, n),
+            _ => return,
+        };
+        if self.reduce {
+            self.path.with_lock(|p| {
+                if let Is::State(i) = m.mem.obj(a.obj).is { p.sleep.goes_through(i) };
+                p.sleep.borrows();
+                p.slots(m, a, n, by, Touch::Read)
+            })
+        }
+    }
+    fallible fn left(m, a) {
+        if m.mode is Mode::Down(_) {
+            self.path.with_lock(|p| if let Some(w) = &mut p.walk { w.falls(m) })
+        };
+        Watch.left(m, a)
+    }
+    fallible fn clause(m, i) {
+        if self.reduce {
+            let how = if m.is_exclusive(i) { Touch::Write } else { Touch::Add };
+            self.path.with_lock(|p| {
+                p.sleep.touch(Key::Inst(i), Touch::Read);
+                p.sleep.touch(Key::Entries(i), how)
+            })
+        }
+    }
+    fallible fn locked(_m, x, _taken) {
+        if self.reduce { self.path.with_lock(|p| p.sleep.touch(Key::Mutex(x), Touch::Write)) }
+    }
+    fallible fn asked(m, b, args) {
+        if self.reduce { self.path.with_lock(|p| p.asked_of(m, b, args)) }
+    }
+    fallible fn reaches(_m, s) {
+        if self.reduce {
+            let k = match s {
+                Table(t) => Key::Table(t),
+                Device => Key::Device,
+            };
+            self.path.with_lock(|p| p.sleep.touch(k, Touch::Write))
+        }
+    }
+    fallible fn noted(m, n) {
+        match n {
+            Done(_, _, _) | Woke(_) | Waits(_, _) | Back(_) | Settles(_, _) | Loses(_, _) => {
+                self.path.with_lock(|p| if let Some(notes) = &mut p.notes { notes.hear(m, n) })
+            },
+            Aborts(_) | Crosses(_) | Guards(_) => self.path.with_lock(|p| p.walks(m, n)),
+            _ => (),
+        }
+    }
+    ..Watch
+}

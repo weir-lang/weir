@@ -1,0 +1,67 @@
+// Calls of built-ins, each to the module of its family.
+use std::buf::{Buf};
+use builtin::{Op};
+use interp::arith;
+use interp::array;
+use interp::bytes;
+use interp::code::{Builtin};
+use interp::device;
+use interp::lanes;
+use interp::machine::{Machine, Next};
+use interp::pause;
+use interp::plain;
+use interp::raw;
+use interp::region;
+use interp::stop::{Stopped, ill};
+use interp::sync;
+use interp::task;
+use interp::value::{Value};
+use interp::watch::{Watch};
+use interp::world::{Choice, Choose, World, far};
+
+// Runs `b`, its capabilities and operands in the registers it names. A family's function answers the
+// value, or pushes the code that it needs first and a frame of its own below it.
+pub fn call(m: &mut Machine, b: Builtin) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    let caps: Buf<Value> = Buf::new();
+    for i in 0..b.caps { caps.push(m.reg(b.from.after(i))) };
+    let args = m.take_all(b.from.after(b.caps), b.args);
+    Watch.asked(m, b.op, &args);
+    m.pauses.seen += 1;
+    match b.op {
+        Op::Arith(_) | Op::Bits(_) | Op::Convert(_) | Op::Float(_) => arith::call(
+            m,
+            b,
+            &args,
+            &caps,
+        ),
+        Op::View(_) | Op::Word(_) => bytes::call(m, b, &args, &caps),
+        Op::Array(_) => array::call(m, b, &args, &caps),
+        Op::Raw(_) => raw::call(m, b, &args, &caps),
+        Op::Lanes(_) | Op::Reduce(_) => lanes::call(m, b, &args, &caps),
+        Op::Device(_) | Op::Sys(_) | Op::Disk(_) => device::call(m, b, &args, &caps),
+        Op::Cell(_) | Op::Mutex | Op::Fence(_) => sync::call(m, b, &args),
+        Op::Slot(_) | Op::Tasks(_) => task::call(m, b, &args, &caps),
+        Op::Gen(_) | Op::Arena | Op::Tracked | Op::Pool => region::call(m, b, &args, &caps),
+        Op::Counted(_) | Op::Clone(_) | Op::Unbox => region::call(m, b, &args, &caps),
+        Op::Coin => Next::Value(Value::Bool(pause::draws(m) || choose(m, Choice::Coin))),
+        Op::Choice => {
+            let Some(Value::Int(n)) = args.first().copied() else { ill("`choice` takes an `Int`") };
+            // Of `n` answers the first is the ordinary one; with one or none there is no choice.
+            let more = usize::try_from(n -| 1) ?? 0;
+            let k = far(m, Choice::Arm, Choice::Further, more);
+            Next::Value(Value::Int(i64::try_from(k) ?? 0))
+        },
+        Op::SpinLoop | Op::Prefetch(_) => Next::Value(Value::Unit),
+        Op::Replace | Op::Swap | Op::Unwrap | Op::Expect => { plain::call(m, b, &args, &caps) },
+        Op::PanicBounds | Op::PanicDetail | Op::SelectUnpredictable => {
+            plain::call(m, b, &args, &caps)
+        },
+    }
+}

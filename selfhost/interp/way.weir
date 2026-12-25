@@ -1,0 +1,271 @@
+// How borrows are made: what a borrow may do, and what it was made through, which the borrow monitors
+// judge a use by (docs/core.md §8.9, §8.23, §8.24). A walk to a place carries a `Zone`, what the
+// references and handles it went through say of it, and a borrow made there takes the zone's `Way`.
+//
+// Two things put a place out of a shared borrow's reach: a handle on the way, since every copy of it
+// may write behind it, and the state of a handler, which its other clauses write. So a borrow keeps
+// where it lies, and of a state the instances whose clauses end what it freezes.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::id::{Interner, ListInterner};
+use interp::machine::{Machine, On};
+use interp::memory::{Is};
+use interp::value::{Access, InstId, ObjId, StatesId, Tag, WayId};
+
+// Whose storage a place is in, as far as borrows go.
+pub enum Lies: forget copy {
+    // No handle's: what a borrow freezes.
+    Open,
+    // A handler's state itself, its fields and what its boxes hold.
+    State,
+    // Past a handle: an `Rc`'s contents, a region's value, a pool's node.
+    Handle,
+}
+
+// A few facts that many borrows share, so a reference holds an id of them.
+pub struct Way: forget copy {
+    pub write: Bool,
+    pub lies: Lies,
+    // The handlers whose states it was made of or through.
+    pub states: Option<StatesId>,
+    // Whether a `finally` made it of or through the state of a `shared` handler, a clause of which
+    // may still be on its way.
+    pub late: Bool,
+    // Whether a raw pointer gave it: it leads to storage by address, and to no place.
+    pub pointed: Bool,
+}
+
+impl Eq for Lies = DeriveEq;
+impl Hash for Lies = DeriveHash;
+impl Eq for Way = DeriveEq;
+impl Hash for Way = DeriveHash;
+
+// What a walk went through so far.
+pub struct Zone: forget copy {
+    // What the references on the way come to, as one borrow: shared and as old as the one that
+    // freezes the place, if one does, and from where the last comes. `None` in what a name holds.
+    pub by: Option<Access>,
+    pub lies: Lies,
+    // The epoch of the shared borrow whose referent the walk is in, or left at a handle: an `&mut`
+    // the handle's storage holds leads back into it.
+    pub since: Option<u32>,
+    pub states: Option<StatesId>,
+}
+
+pub const OPEN: Zone = Zone { by: None, lies: Lies::Open, since: None, states: None };
+
+// What nothing marked is based on, and a pointer nothing vouches for.
+pub const ROOT: Tag = Tag(0);
+pub const LOOSE: Tag = Tag(4294967295);
+
+const SHARED: Way = Way {
+    write: false,
+    lies: Lies::Open,
+    states: None,
+    late: false,
+    pointed: false,
+};
+const MUT: Way = Way { write: true, ..SHARED };
+const POINTED: Way = Way { pointed: true, ..SHARED };
+
+// Their ids, the first of any table's.
+const BY_SHARED: WayId = WayId(0);
+const BY_MUT: WayId = WayId(1);
+const BY_POINTED: WayId = WayId(2);
+
+pub struct Ways {
+    rows: Interner<WayId, Way>,
+    states: ListInterner<StatesId, InstId>,
+    // The tag each marked parameter's argument had, by the parameter's own.
+    parents: Buf<Tag>,
+}
+
+impl Ways {
+    // Becomes a copy of `o`. Each has the number it has there, as they are met in the same order.
+    pub fn becomes(&mut self, o: &Ways) with Alloc, Panic {
+        self.rows = Interner::new();
+        for w in &o.rows {
+            self.rows.id(*w);
+        };
+        self.states = ListInterner::new();
+        for i in 1..o.states.len() {
+            if let Some(s) = StatesId::of(i) {
+                self.states.id(o.states.at(s));
+            }
+        };
+        self.parents = Buf::from_slice(&o.parents)
+    }
+    pub fn new() -> Ways with Alloc, Panic {
+        let w = Ways { rows: Interner::new(), states: ListInterner::new(), parents: Buf::new() };
+        w.rows.id(SHARED);
+        w.rows.id(MUT);
+        w.rows.id(POINTED);
+        w
+    }
+
+    pub fn of(&self, a: Access) -> Way with Panic {
+        *self.rows.at(a.way)
+    }
+
+    pub fn states(&self, s: StatesId) -> &[InstId] with Panic {
+        self.states.at(s)
+    }
+
+    // A borrow of what no walk reaches: static bytes, a value just made.
+    pub fn plain(&self, write: Bool) -> Access {
+        Access { epoch: 0, way: if write { BY_MUT } else { BY_SHARED }, tag: ROOT }
+    }
+
+    // The provenance of a pointer that no view gave.
+    pub fn raw(&self) -> Access {
+        Access { epoch: 0, way: BY_MUT, tag: LOOSE }
+    }
+
+    // That of a pointer that an atomic cell held: whoever has the cell may have put it there.
+    pub fn stored(&mut self) -> Access with Alloc, Panic {
+        Access { way: self.rows.id(Way { lies: Lies::Handle, ..MUT }), ..self.raw() }
+    }
+
+    // How an access straight through pointer `p` is told. A write through one that nothing vouches
+    // for is another route than any parameter's; a read counts for none.
+    pub fn straight(&self, p: Access, write: Bool) -> Option<Access> {
+        if write && p.tag == LOOSE { None } else { Some(Access { epoch: 0, way: BY_MUT, ..p }) }
+    }
+
+    // That of a view's own pointer, the view reached in `z`.
+    pub fn pointer(&mut self, z: Zone) -> Access with Alloc, Panic {
+        let lies = if z.is_past() { Lies::Handle } else { Lies::Open };
+        Access { epoch: 0, way: self.rows.id(Way { lies, ..MUT }), tag: z.tag() }
+    }
+
+    // That of pointer `p` once it is read in `z`.
+    pub fn read_in(&mut self, z: Zone, p: Access) -> Access with Alloc, Panic {
+        if z.is_past() { Access { way: self.pointer(z).way, ..p } } else { p }
+    }
+
+    // A borrow made from pointer `p` at `now`.
+    pub fn from_pointer(&mut self, p: Access, write: Bool, now: u32) -> Access with Alloc, Panic {
+        let way = Way { write, pointed: true, ..self.of(p) };
+        Access { epoch: now, way: self.rows.id(way), tag: p.tag }
+    }
+
+    // The tag of a marked parameter whose argument has tag `t`.
+    pub fn param(&mut self, t: Tag) -> Tag with Alloc, Panic {
+        self.parents.push(if t == LOOSE { ROOT } else { t });
+        Tag(u32::try_from(self.parents.len()).expect("fewer than 2^32 calls"))
+    }
+
+    // The youngest of `t` and what it is based on that is no younger than `on`: `on` itself where
+    // what has tag `t` is based on the parameter tagged `on`.
+    pub fn back(&self, t: Tag, on: Tag) -> Tag with Panic {
+        let t = t;
+        while on.0 < t.0 { t = self.parents[usize::from(t.0) - 1] };
+        t
+    }
+
+    fn join(&mut self, a: Option<StatesId>, b: &[InstId]) -> StatesId with Alloc, Panic {
+        let all: Buf<InstId> = Buf::new();
+        if let Some(a) = a { all.extend_from_slice(self.states.at(a)) };
+        for i in b { if !all.contains(i) { all.push(*i) } };
+        self.states.id(&all)
+    }
+}
+
+impl Zone {
+    fn of(lies: Lies, since: Option<u32>, states: Option<StatesId>, tag: Tag) -> Zone {
+        let by = match (lies, since) {
+            (Open, Some(epoch)) => Access { epoch, way: BY_SHARED, tag },
+            _ => Access { epoch: 0, way: BY_MUT, tag },
+        };
+        Zone { by: Some(by), lies, since, states }
+    }
+
+    pub fn tag(self) -> Tag {
+        self.by.map(|a| a.tag) ?? ROOT
+    }
+
+    // Past a handle: an `Rc`'s contents, a region's value, a pool's node.
+    pub fn past_handle(self) -> Zone {
+        Zone::of(Lies::Handle, self.since, self.states, self.tag())
+    }
+
+    // Whether what is there is some handle's or state's.
+    pub fn is_past(self) -> Bool {
+        !(self.lies is Lies::Open) || self.states.is_some()
+    }
+}
+
+// Inside the state of `i`, reached in `z`. What a borrow of the state froze stays so.
+pub fn in_state(m: &mut Machine, z: Zone, i: InstId) -> Zone with Alloc, Panic {
+    let states = m.ways.join(z.states, &[i]);
+    let lies = if z.lies is Lies::Open && z.since.is_some() { Lies::Open } else { Lies::State };
+    Zone::of(lies, z.since, Some(states), z.tag())
+}
+
+// Where what `a` reaches lies for who uses it now, and whether what froze it holds: once another
+// clause was entered of a handler whose state it was made of, nothing past it is frozen.
+fn lies(m: &Machine, a: Access) -> (Lies, Bool) with Panic {
+    let w = m.ways.of(a);
+    let Some(s) = w.states else { return (w.lies, true) };
+    let held = m.ways.states(s).iter().all(|i| m.inst(*i).entered <= a.epoch);
+    match w.lies {
+        Open => (Lies::Open, held),
+        State if held && !w.late => (Lies::Open, true),
+        _ => (Lies::Handle, held),
+    }
+}
+
+// When what `a` reaches was frozen, if it is a borrow that freezes it.
+pub fn frozen(m: &Machine, a: Access) -> Option<u32> with Panic {
+    if m.ways.of(a).write { return None };
+    if lies(m, a) is (Open, true) { Some(a.epoch) } else { None }
+}
+
+// The zone past a reference with access `a` to object `to`, met in `z`.
+pub fn past(m: &mut Machine, z: Zone, a: Access, to: ObjId) -> Zone with Alloc, Panic {
+    let w = m.ways.of(a);
+    let (lies, held) = lies(m, a);
+    let since = if !held { None } else if w.write { z.since } else { Some(a.epoch) };
+    let states = match w.states {
+        None => if w.write { z.states } else { None },
+        Some(s) => {
+            let of = Buf::from_slice(m.ways.states(s));
+            Some(m.ways.join(z.states, &of))
+        },
+    };
+    let z = Zone::of(lies, since, states, a.tag);
+    let z = match z.by {
+        Some(by) if w.pointed && by.way == BY_SHARED => {
+            Zone { by: Some(Access { way: BY_POINTED, ..by }), ..z }
+        },
+        _ => z,
+    };
+    match m.mem.obj(m.mem.root(to)).is {
+        Is::State(i) => in_state(m, z, i),
+        Is::Counted(_) | Is::Cell => z.past_handle(),
+        _ => z,
+    }
+}
+
+// A borrow, made now, of a place the walk reached in `z`. A shared one made inside what a shared
+// one froze reads through that one, so it is as old.
+pub fn borrow(m: &mut Machine, z: Zone, write: Bool) -> Access with Alloc, Panic {
+    let late = match z.states {
+        Some(s) => m.ways.states(s).iter().any(|i| !m.is_exclusive(*i)) && in_finally(m),
+        None => false,
+    };
+    let way = Way { write, lies: z.lies, states: z.states, late, pointed: false };
+    let way = m.ways.rows.id(way);
+    let epoch = match (z.lies, z.states, z.since) {
+        (Open, None, Some(t)) if !write => t,
+        _ => m.mem.clock,
+    };
+    Access { epoch, way, tag: z.tag() }
+}
+
+// Whether the running code is a `finally`'s, or what it called.
+fn in_finally(m: &Machine) -> Bool {
+    m.stack().find(|(_, f)| f.on is On::Finally(_) | On::Clause { .. }).is_some_and(
+        |(_, f)| f.on is On::Finally(_),
+    )
+}

@@ -1,0 +1,163 @@
+// What is made of its parts: struct, array and variant literals and `new`, and what ends the parts of one
+// that is left before it has them all.
+use std::buf::{Buf};
+use std::string::{String};
+use ast;
+use ast::{Expr, FieldInit, NewInit};
+use check::decl::{Item};
+use check::types::{ERROR, Ty, TyId};
+use elab::name::{Name};
+use interp::code::{Destroy, New, Op, Pc, Reg, ShapeId};
+use interp::compile::call;
+use interp::compile::cx::{Around, Cx, count};
+use interp::compile::expr::{expr, field_ty, fit, known, operands, parts};
+use interp::compile::identity;
+use interp::compile::layout::{layout};
+use interp::compile::operand::{is_free};
+use interp::compile::shape;
+use table::{Row, rows};
+
+// `T { f: e, … }`.
+pub fn literal(cc: &mut Cx, s: &ast::StructLitExpr, to: Reg) -> TyId with Alloc, Panic {
+    let n = cc.name(&s.name);
+    let Some(Item::Data(d)) = cc.decls.prog.item(n) else { return cc.ill(f"no struct `{s.name}`") };
+    let args = cc.written_all(&s.targs);
+    let ty = shape::named(cc, d, args);
+    let Some(of) = shape::shape(cc, ty, None) else { return cc.ill(f"no struct `{s.name}`") };
+    let from = placed(cc, ty, of, &s.fields);
+    cc.emit(Op::Make(to, of, from));
+    cc.free(from);
+    identity::made(cc, to, d, &s.targs, ty);
+    ty
+}
+
+// The fields `is` of a struct of shape `s`, in registers in a row: each where its declaration has it,
+// evaluated as they are written.
+fn placed(cc: &mut Cx, ty: TyId, s: ShapeId, is: &Buf<FieldInit>) -> Reg with Alloc, Panic {
+    let shape = *cc.out.shape(s);
+    let from = cc.temps(shape.arity);
+    let given: Buf<Name> = Buf::new();
+    for i in is {
+        let n = cc.name(&i.name);
+        let Some(k) = cc.out.field(&shape, n) else {
+            cc.ill(&String::from_fmt(f"`{cc.text(shape.name)}` has no field `{i.name}`"));
+            continue
+        };
+        let want = field_ty(cc, ty, n);
+        let got = expr(cc, &i.value, known(want), from.after(k));
+        fit(cc, from.after(k), want, got);
+        if given.contains(&n) {
+            cc.ill(f"field `{i.name}` is given twice");
+            return from
+        };
+        given.push(n)
+    };
+    for k in 0..shape.fields.count() {
+        let n = rows(&cc.out.field_names, shape.fields)[k];
+        if given.contains(&n) { continue };
+        let what = f"this `{cc.text(shape.name)}` literal does not give field `{cc.text(n)}`";
+        cc.ill(&String::from_fmt(what));
+        break
+    };
+    from
+}
+
+// `[a, b, …]`.
+pub fn array(cc: &mut Cx, es: &Buf<Expr>, want: Option<TyId>, to: Reg) -> TyId with Alloc, Panic {
+    let elem = match cc.decls.wanted(want) {
+        Ty::Array(_, u) => Some(u),
+        _ => None,
+    };
+    let from = cc.temps(count(es.len()));
+    let ty = elem ?? ERROR;
+    let free = false;
+    for x in es, i in 0u32.. {
+        let got = expr(cc, x, elem, from.after(i));
+        // A literal is what the others are.
+        if ty == ERROR || free && !is_free(x) {
+            ty = got;
+            free = elem.is_none() && is_free(x)
+        }
+    };
+    layout(cc, ty);
+    cc.emit(Op::Array(to, from, count(es.len()), ty));
+    cc.free(from);
+    let n = u64::from(count(es.len()));
+    cc.decls.types.of(Ty::Array(check::types::Len::Lit(n), ty))
+}
+
+pub fn allocated(cc: &mut Cx, n: &ast::NewExpr, to: Reg) -> TyId with Alloc, Panic {
+    let cap = cc.temp();
+    call::cap(cc, &n.cap, cap);
+    let name = cc.name(&n.name);
+    let args = cc.written_all(&n.targs);
+    let (from, shape, ty): (Reg, Option<ShapeId>, TyId) = match (&n.init, cc.decls.prog.item(
+        name,
+    )) {
+        (NewInit::Value(x), _) => {
+            let r = cc.temp();
+            let ty = expr(cc, x, None, r);
+            (r, None, ty)
+        },
+        (NewInit::Struct(is), Some(Item::Data(d))) => {
+            let ty = shape::named(cc, d, args);
+            let Some(s) = shape::shape(cc, ty, None) else { return ERROR };
+            (placed(cc, ty, s, is), Some(s), ty)
+        },
+        (NewInit::Variant(es), Some(Item::Variant(d, v))) => {
+            let ty = shape::named(cc, d, args);
+            let Some(s) = shape::shape(cc, ty, Some(v)) else { return ERROR };
+            let wants = parts(cc, ty, Some(v));
+            let from = match es {
+                Some(es) => operands(cc, es, &wants),
+                None => cc.mark(),
+            };
+            (from, Some(s), ty)
+        },
+        _ => return cc.ill(f"no struct or variant `{n.name}`"),
+    };
+    let scope = cc.caps_in();
+    let row = cc.out.news.push(New { cap, to, from, shape, ty, scope });
+    cc.emit(Op::New(row));
+    if let (Some(s), true) = (shape, !(n.init is NewInit::Value(_))) {
+        let data = cc.out.shape(s).data;
+        identity::made(cc, to, data, &n.targs, ty)
+    };
+    cc.free(cap);
+    if ty == ERROR { ERROR } else { cc.decls.types.of(Ty::Boxed(check::types::Region::Heap, ty)) }
+}
+
+// A literal whose fields end on a way out: where its guard is, its row in `Code::destroys`, and the
+// register its destruction answers in.
+pub struct Building: copy {
+    guard: Pc,
+    row: Row<Destroy>,
+    n: u32,
+    to: Reg,
+}
+
+// The code from here to `built` leaves the `n` fields of a literal, a `ty`, in the registers from
+// `from` on. Left before that, by an abort or an exit, it destroys those it has (W-FieldLoop clause
+// 5). `None` if a `ty` ends without code.
+pub fn building(cc: &mut Cx, ty: TyId, from: Reg, n: u32) -> Option<Building> with Alloc, Panic {
+    if !cc.decls.must_destroy(ty) { return None };
+    let to = cc.temp();
+    let caps = cc.caps_in();
+    let row = cc.out.destroys.push(Destroy { var: from, to, caps });
+    let floor = cc.mark();
+    let guard = cc.emit(Op::Guard(Pc(0), floor));
+    cc.here.around.push(Around::Literal { floor, row, n });
+    Some(Building { guard, row, n, to })
+}
+
+pub fn built(cc: &mut Cx, b: Option<Building>) with Alloc, Panic {
+    let Some(b) = b else { return };
+    cc.here.around.pop();
+    cc.emit(Op::Pop);
+    let over = cc.emit(Op::Jump(Pc(0)));
+    cc.land(b.guard);
+    cc.emit(Op::Unbuild(b.row, b.n));
+    cc.emit(Op::Guarded);
+    cc.land(over);
+    cc.free(b.to)
+}

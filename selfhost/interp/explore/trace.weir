@@ -1,0 +1,277 @@
+// `--trace-steps`: a line on the standard error for each thing the machine does, with where it was and
+// what encloses it. The numbers of instances (`h`), continuations (`k`), queues (`q`), regions (`r`)
+// and objects (`o`) are the machine's own, the same in every run of one path.
+use std::buf::{Buf};
+use std::string::{Display, String, append_fmt, eprintln};
+use ast::{RegionClass};
+use elab::name;
+use interp::code::{What};
+use interp::explore::calls::{clause, text};
+use interp::explore::path::{Follow, Followed, Path, Stage};
+use interp::machine::{Frame, Machine, Mode, Of, On};
+use interp::memory::{Is};
+use interp::monitor::{Seen};
+use interp::program::{Ran, run};
+use interp::value::{ActId, InstId, ObjId, Value};
+use interp::watch::{Blind, Charge, Noted, Watch};
+use interp::world::{Choose, World};
+use place::{Place, Places, Sources};
+use print_ty::{kind_name};
+
+// The lines stop moving right here, so that a runaway recursion stays legible.
+const RIGHT: usize = 32;
+
+// Where the steps go, and how many there were.
+struct Told {
+    path: &Mutex<Path>,
+    steps: Mutex<u64>,
+    places: &Places,
+    at: &Sources,
+    // Where a step is that comes before any expression.
+    first: Option<Place>,
+}
+
+// Runs the new machine `m` along `path`, each step told at the expression begun last, before any at
+// `first`; places are those of `at`.
+pub fn traced(
+    path: &Mutex<Path>,
+    m: &mut Machine,
+    places: &Places,
+    at: &Sources,
+    first: Option<Place>,
+) -> Ran with Alloc, Lock, Panic quiet, Stderr, World {
+    path.with_lock(|p| { p.answers = Some(Buf::new()) });
+    let told = Told { path, steps: mutex(0), places, at, first };
+    let seen = Seen::new();
+    let stage = with Blind {
+        with Follow(path, false);
+        with Traced(&told);
+        match run(m, &mut seen) {
+            Some(ran) => Stage::Over(ran),
+            None => Stage::Rests,
+        }
+    };
+    let Stage::Over(ran) = stage else { panic("a run that never rests is not cut short") };
+    if let Some(o) = ran.end.outcome() { step(&told, m, 0, f"outcome {o}") };
+    ran
+}
+
+handler Traced(to: &Told): shared for Followed -> Stage with
+    Alloc,
+    Lock,
+    Panic,
+    Stderr,
+    Choose,
+    Watch,
+{
+    fallible fn choose(m, what) {
+        let yes = Choose.choose(m, what);
+        answered(self.to, m);
+        yes
+    }
+    fallible fn settled() {
+        Choose.settled()
+    }
+    fallible fn spare(what) {
+        Choose.spare(what)
+    }
+    fallible fn thread(m, running, others) {
+        let to = Choose.thread(m, running, others);
+        answered(self.to, m);
+        to
+    }
+    fallible fn entered(m, a) {
+        if let Some(f) = frame(m, a) { step(self.to, m, 1, f"enter {f}") }
+    }
+    fallible fn left(m, a) {
+        let Some(f) = frame(m, a) else { return };
+        let how = if m.mode is Mode::Down(_) { "unwind-through" } else { "return" };
+        step(self.to, m, 1, f"{how} {f}")
+    }
+    fallible fn charged(m, x) {
+        let c = m.code;
+        let Charge::Op(i, op) = x else { return };
+        if op == name::NONE { return };
+        let what = f"perform {effect(m, i)}.{text(c, op)} -> {inst(m, i)}";
+        let kind = match m.inst(i).of {
+            Handler(h) => c.clause(h, op).map(|cl| kind_name(cl.kind)) ?? "tail",
+            Owner(_) => return step(self.to, m, 0, what),
+            Root => match c.names.text(op) {
+                b"throw" | b"exit" => "raise",
+                b"abort" | b"panic" | b"fatal" => "terminal",
+                _ => "tail",
+            },
+        };
+        step(self.to, m, 0, f"{what} [{kind}]")
+    }
+    fallible fn begun(m, o) {
+        if is_box(m, o) {
+            let r = m.mem.obj(o).area.index();
+            step(self.to, m, 0, f"alloc o{o.index()} {shown(m, o)} in r{r}")
+        }
+    }
+    fallible fn noted(m, n) {
+        let c = m.code;
+        let to = self.to;
+        match n {
+            Installs(i) => step(to, m, 0, f"install {inst(m, i)}: {effect(m, i)}"),
+            Uninstalls(i) => step(to, m, 0, f"uninstall {inst(m, i)}"),
+            Captures(k) => {
+                let row = m.conts.at(k);
+                let (h, n) = (row.inst.index(), row.frames);
+                step(to, m, 0, f"capture k{k.index()} up to h{h} ({n} frames)")
+            },
+            Drives(k) => {
+                let row = m.conts.at(k);
+                let how = if row.is is Cancelled { "cancel" } else { "resume" };
+                step(to, m, 0, f"{how} k{k.index()} (h{row.inst.index()})")
+            },
+            Aborts(u) => {
+                let why = String::from_utf8_lossy(u.why.name(c));
+                step(to, m, 0, f"abort `{why}` -> {inst(m, u.to)}")
+            },
+            Catches(u) => {
+                let why = String::from_utf8_lossy(u.why.name(c));
+                step(to, m, 0, f"caught `{why}` at {inst(m, u.to)}")
+            },
+            Guards(_) => step(to, m, 0, "on_abort guard"),
+            Guarded(u) => {
+                let why = String::from_utf8_lossy(u.why.name(c));
+                let h = u.to.index();
+                step(to, m, 0, f"cleanup done; abort `{why}` -> h{h} continues")
+            },
+            Pushes(q, v) => match v {
+                Cont(k) => step(to, m, 0, f"push q{q.index()} k{k.index()}"),
+                _ => step(to, m, 0, f"push q{q.index()} value"),
+            },
+            Pops(q, v) => match v {
+                Cont(k) => step(to, m, 0, f"pop q{q.index()} k{k.index()}"),
+                _ => step(to, m, 0, f"pop q{q.index()} value"),
+            },
+            Starts(i, n) => for _ in 0..n {
+                step(to, m, 0, f"perform Threads.start -> {inst(m, i)} [tail]")
+            },
+            Switches(j) => step(to, m, 0, f"thread t{m.tasks.now} -> t{j}"),
+            Says => if let Some(t) = m.out.trace.last() {
+                step(to, m, 0, f"event {String::from_utf8_lossy(t):?}")
+            },
+            Frees(o, is) => {
+                let what = String::from_utf8_lossy(m.mem.typed(is));
+                let r = m.mem.obj(o).area.index();
+                step(to, m, 0, f"free o{o.index()} {what} in r{r}")
+            },
+            Destroys(o) => step(to, m, 0, f"destroy o{o.index()} {shown(m, o)}"),
+            Leaks(o) => step(to, m, 0, f"leak o{o.index()} {shown(m, o)}"),
+            Opens(a) => {
+                let class = match m.regions.area(a).class {
+                    Some(Arena) => "Arena",
+                    Some(Tracked) => "Tracked",
+                    Some(Pool) => "Pool",
+                    None => "handler-owned",
+                };
+                step(to, m, 0, f"region r{a.index()} new {class}")
+            },
+            Releases(a) => step(to, m, 0, f"region r{a.index()} released"),
+            Unfreed(n) => step(to, m, 0, f"unfreed: {n} heap allocations"),
+            _ => (),
+        }
+    }
+    ..Watch
+}
+
+// Tells what the choices were that the path answered since.
+fn answered(to: &Told, m: &Machine) with Alloc, Lock, Panic, Stderr {
+    let all = to.path.with_lock(|p| p.answers.replace(Buf::new())) ?? return;
+    for &(at, what, yes) in &all { step(to, m, 0, f"choice #{at} {what.name()} = {yes}") }
+}
+
+// Tells of `what`, which `outward` of the frames on the stack do not enclose.
+fn step<T: Display>(to: &Told, m: &Machine, outward: usize, what: &T) with
+    Alloc,
+    Lock,
+    Panic,
+    Stderr,
+{
+    let n = to.steps.with_lock(|n| {
+        *n += 1;
+        *n
+    });
+    let depth = depth(m).saturating_sub(outward);
+    let place = match to.places.get(m.begun).or(to.first) {
+        Some(p) if p.file == 0 => String::from_fmt(f"{to.at.loc(p)}"),
+        Some(p) => String::from_fmt(f"{to.at.shown(p)}"),
+        None => String::from_str("std"),
+    };
+    let line: Buf<u8> = Buf::new();
+    append_fmt(&mut line, f"{n:>5} {place:<16} ");
+    line.resize(line.len() + 2 * depth.min(RIGHT), b' ');
+    append_fmt(&mut line, f"{what}");
+    if outward != 0 { append_fmt(&mut line, f" @{depth}") };
+    eprintln(f"{String::from_utf8_lossy(&line)}")
+}
+
+// How many calls, clauses, `finally`s and drop glues the running stack has.
+fn depth(m: &Machine) -> usize with Panic {
+    let n = 0;
+    for (_, f) in m.stack() {
+        match f.on {
+            Call => if !supplies(m, f) { n += 1 },
+            Clause { .. } | Finally(_) | Glue(_) => n += 1,
+            _ => (),
+        }
+    };
+    n
+}
+
+// Whether `f` is of what supplies `main`'s capabilities, which is under it and nobody's code.
+fn supplies(m: &Machine, f: Frame) -> Bool with Panic {
+    f.below.is_none() && m.code.proc(m.acts.at(f.act).proc).what is What::Closure
+}
+
+// What activation `a`, the one on top, is of; none where it is nobody's code.
+fn frame(m: &Machine, a: ActId) -> Option<String> with Alloc, Panic {
+    let c = m.code;
+    let f = m.frames.at(m.top?);
+    let p = c.proc(m.acts.at(a).proc);
+    Some(match (f.on, p.what) {
+        (On::Call, What::Closure) => {
+            if supplies(m, *f) { return None };
+            String::from_str("fn <closure>")
+        },
+        (On::Call, _) => String::from_fmt(f"fn {text(c, p.name)}"),
+        (On::Clause { of: i, .. }, What::Clause(h, op)) => {
+            let kind = c.clause(h, op).map(|cl| kind_name(cl.kind)) ?? "tail";
+            String::from_fmt(f"clause {clause(c, h, op)} h{i.index()} [{kind}]")
+        },
+        (On::Finally(i), What::Finally(h)) => {
+            String::from_fmt(f"finally {text(c, c.handler(h).name)} h{i.index()}")
+        },
+        (On::Glue(o), _) => String::from_fmt(f"drop {shown(m, o)} o{o.index()}"),
+        _ => return None,
+    })
+}
+
+fn effect(m: &Machine, i: InstId) -> String with Alloc, Panic {
+    let c = m.code;
+    text(c, c.effect(m.inst(i).effect))
+}
+
+// `h3 Exec`: an instance and its handler, or, of the root, its effect.
+fn inst(m: &Machine, i: InstId) -> String with Alloc, Panic {
+    let c = m.code;
+    let name = match m.inst(i).of {
+        Handler(h) => text(c, c.handler(h).name),
+        Owner(_) => String::from_str("<region>"),
+        _ => effect(m, i),
+    };
+    String::from_fmt(f"h{i.index()} {name}")
+}
+
+fn shown(m: &Machine, o: ObjId) -> String with Alloc, Panic {
+    String::from_utf8_lossy(m.mem.called(o))
+}
+
+// Whether `o` is storage that code asked an allocator for.
+fn is_box(m: &Machine, o: ObjId) -> Bool with Panic {
+    m.mem.obj(o).is is Is::Box | Is::Counted(_) | Is::Dyn | Is::Cell
+}

@@ -1,0 +1,520 @@
+// What a path's rarer answers did, in the program's terms (docs/systems.md §21.4): each that is not a
+// step further of the one before it, the draw that asked for it, and the operation it failed, cut
+// short, reordered or delayed, with the program's own calls it was in. `--stop-on-failure` prints it
+// of the path that failed, `--explain-path` of any.
+use std::buf::{Buf};
+use std::bytes::{starts_with, strip_prefix, strip_suffix};
+use std::clone::{Clone, DeriveClone};
+use std::string::{Display, Fmt, String, append_fmt};
+use builtin::{Op};
+use elab::name::{Name};
+use interp::code::{What};
+use interp::explore::calls;
+use interp::explore::calls::{Calls};
+use interp::explore::coins::{Coin};
+use interp::machine::{Machine, On};
+use interp::program::{End};
+use interp::stop::{Stopped};
+use interp::value::{ContId, FrameId};
+use interp::watch::{How, Noted};
+use interp::world::{Choice};
+use place::{Places, Sources};
+use rt::simfs::{Told};
+
+// A task that a world cancelled where it waited: in which operation, and in which function of std's.
+struct Waiting {
+    op: String,
+    within: Option<String>,
+    calls: Calls,
+}
+
+impl Clone for Waiting = DeriveClone;
+
+// A rarer answer.
+struct Chosen {
+    coin: Coin,
+    what: Choice,
+    // The op of `Draw` whose clause made the choice.
+    draw: Option<Str>,
+    // Whether a world drew, so that what came of it is the next completion or wake-up; else
+    // `calls` is where the program drew, through the functions `via` of std's, the innermost first,
+    // and, where that was a clause of std's, for its op `op`.
+    world: Bool,
+    via: Buf<String>,
+    op: Option<String>,
+    calls: Calls,
+    // How far from the latest store a weak-memory choice went, which is not how often it was asked
+    // where some stores are passed over.
+    back: usize,
+}
+
+// What a run says as it goes, in order.
+enum Note {
+    Chosen(Chosen),
+    Done(Op, How, Calls),
+    Woke(Calls),
+    // What a crash or a failed sync did to each change not yet durable.
+    Disk(Buf<Told>),
+    Waits(Waiting),
+}
+
+pub struct Notes {
+    rows: Buf<Note>,
+}
+
+// One rarer way: its answer, the kind of it, what it did and where, and what it did to the disk.
+struct Arm {
+    coin: Coin,
+    kind: Str,
+    did: String,
+    calls: Calls,
+    disk: Buf<String>,
+}
+
+pub struct Explained {
+    arms: Buf<Arm>,
+    // The tasks that waited, where the path ended in a world's deadlock.
+    waiting: Buf<Waiting>,
+}
+
+impl Notes {
+    pub fn new() -> Notes with Alloc {
+        Notes { rows: Buf::new() }
+    }
+
+    // The run answered `coin` to `what`, the rarer way.
+    pub fn chose(&mut self, m: &Machine, what: Choice, coin: Coin) with Alloc, Panic {
+        let n = Chosen {
+            coin,
+            what,
+            draw: None,
+            world: false,
+            via: Buf::new(),
+            op: None,
+            calls: Calls::none(),
+            back: 0,
+        };
+        if what is Choice::Pause {
+            n.op = Some(stopped_after(m));
+            n.calls = calls::running(m)
+        } else if let Some((draw, by)) = drawing(m) {
+            n.draw = match m.code.names.text(draw) {
+                b"fault" => Some("fault"),
+                b"delay" => Some("delay"),
+                b"pick" => Some("pick"),
+                b"part" => Some("part"),
+                b"pause" => Some("pause"),
+                _ => None,
+            };
+            let k = drawer(m, by, &mut n);
+            if n.world {
+                n.via = Buf::new()
+            } else {
+                n.calls = match k {
+                    Some(k) => calls::waiting(m, k),
+                    None => calls::under(m, by),
+                }
+            }
+        } else {
+            n.calls = calls::running(m)
+        };
+        self.rows.push(Note::Chosen(n))
+    }
+
+    pub fn hear(&mut self, m: &Machine, n: Noted) with Alloc, Panic {
+        let n = match n {
+            Done(op, how, k) => Note::Done(op, how, calls::waiting(m, k)),
+            Woke(k) => Note::Woke(calls::waiting(m, k)),
+            Waits(op, k) => Note::Waits(Waiting {
+                op: op.map(|op| called(op)) ?? String::from_str("park"),
+                within: within(m, k),
+                calls: calls::waiting(m, k),
+            }),
+            Back(n) => {
+                for i in (0..self.rows.len()).iter().rev() {
+                    if let Note::Chosen(x) = &mut self.rows[i] {
+                        if x.what is Choice::StaleRead | Choice::StoreOrder {
+                            x.back = n;
+                            return
+                        }
+                    }
+                };
+                return
+            },
+            Settles(who, how) => Note::Disk(m.device.sim.settling(who, how)),
+            Loses(fd, how) => Note::Disk(m.device.sim.losing(fd, how)),
+            _ => return,
+        };
+        self.rows.push(n)
+    }
+
+    // What the path did that ended in `end`.
+    pub fn explained(&self, end: &End) -> Explained with Alloc, Panic {
+        let arms: Buf<Arm> = Buf::new();
+        // Whether what is said of the disk is of the last rarer way.
+        let settles = false;
+        for (i, n) in self.rows.iter().enumerate() {
+            match n {
+                Chosen(n) => {
+                    if n.what is Choice::Further | Choice::Older { continue };
+                    settles = n.is_via("crash_point")
+                        || n.is_via("crashes")
+                        || n.is_via("lose_unsynced")
+                        || n.is_via("sync_fails");
+                    arms.push(arm(n, &self.rows[i + 1..]))
+                },
+                Done(_, _, _) | Woke(_) => settles = false,
+                Disk(lines) => if settles {
+                    if let Some(a) = arms.last_mut() { for l in lines { a.disk.push(settled(l)) } }
+                },
+                Waits(_) => (),
+            }
+        };
+        let waiting: Buf<Waiting> = Buf::new();
+        // A world that stops cancels the tasks that wait as well.
+        if is_deadlock(end) {
+            for n in &self.rows { if let Waits(w) = n { waiting.push(w.clone()) } }
+        };
+        Explained { arms, waiting }
+    }
+}
+
+// A world's deadlock is its panic with a message that starts so.
+fn is_deadlock(end: &End) -> Bool {
+    let said = match end {
+        Unwind(m) => m.as_bytes(),
+        Stopped(Stopped::Halt(m) | Stopped::Fatal(m, _)) => m.as_bytes(),
+        _ => return false,
+    };
+    starts_with(said, b"std::sim::world: deadlock:")
+        || starts_with(said, b"std::sim::net_world: deadlock:")
+}
+
+// What the running task did before it paused.
+fn stopped_after(m: &Machine) -> String with Alloc, Panic {
+    let c = m.code;
+    match c.ops[usize::from(m.ops + m.pc.max(1) - 1)] {
+        Builtin(b) => {
+            let n = c.builtins.at(b).op.name().as_bytes();
+            String::from_utf8_lossy(strip_prefix(n, b"atomic_") ?? n)
+        },
+        Perform(_) => String::from_str("critical section"),
+        _ => String::from_str("call"),
+    }
+}
+
+// Where the running code is in a clause of `Draw`, and no other's within: the clause's op, and the
+// frame under it.
+fn drawing(m: &Machine) -> Option<(Name, Option<FrameId>)> with Panic {
+    let c = m.code;
+    for (_, f) in m.stack() {
+        let On::Clause { of: i, .. } = f.on else { continue };
+        let What::Clause(_, op) = c.proc(m.acts.at(f.act).proc).what else { return None };
+        return if calls::is_draw(m, i) { Some((op, f.below)) } else { None }
+    };
+    None
+}
+
+// Who draws, by the frames from `at` down: std's functions are passed through (the program calls
+// `crash_point`), and the code of a handler of std's is a world's executor, unless it decides the op
+// it serves. Where that op's performer waits.
+fn drawer(m: &Machine, at: Option<FrameId>, n: &mut Chosen) -> Option<ContId> with Alloc, Panic {
+    let c = m.code;
+    for (_, f) in m.down(at) {
+        let p = c.proc(m.acts.at(f.act).proc);
+        match (f.on, p.what) {
+            (On::Call, _) => {
+                if !calls::is_std(c, p.name) { return None };
+                n.via.push(calls::text(c, p.name))
+            },
+            (On::Clause { given: k, .. }, What::Clause(h, op)) => {
+                let h = c.handler(h).name;
+                if decides(c.names.text(h), c.names.text(op)) {
+                    // The program calls the op by the function of std's of its name, `_errno` apart.
+                    let op = c.names.text(op);
+                    n.op = Some(String::from_utf8_lossy(strip_suffix(op, b"_errno") ?? op));
+                    return k
+                };
+                n.world = calls::is_std(c, h);
+                return None
+            },
+            (On::Finally(i), _) => {
+                n.world = calls::handler(m, i).is_some_and(|h| calls::is_std(c, h));
+                return None
+            },
+            _ => (),
+        }
+    };
+    None
+}
+
+// Whether a draw in clause `op` of the handler of std's decides that op and no later completion: of the
+// simulated disk's handlers and a node's crash every one does, of the worlds' whether a task is
+// preempted and whether a sync fails.
+fn decides(handler: &[u8], op: &[u8]) -> Bool {
+    match handler {
+        b"DiskWorld__std__sim" | b"DiskFaults__std__sim" | b"Reboot__std__sim" => true,
+        b"World__std__sim" => op == b"preempt",
+        b"NetWorld__std__sim" => op == b"preempt" || op == b"sync_errno",
+        _ => false,
+    }
+}
+
+// The innermost call that waits in `k`, where it is std's.
+fn within(m: &Machine, k: ContId) -> Option<String> with Alloc, Panic {
+    let c = m.code;
+    for (_, f) in m.waiting(k) {
+        let p = c.proc(m.acts.at(f.act).proc);
+        match (f.on, p.what) {
+            (On::Call, _) => {
+                return if calls::is_std(c, p.name) { Some(calls::text(c, p.name)) } else { None }
+            },
+            (On::Clause { .. }, What::Clause(h, op)) => {
+                let std = calls::is_std(c, c.handler(h).name);
+                return if std { Some(calls::clause(c, h, op)) } else { None }
+            },
+            _ => (),
+        }
+    };
+    None
+}
+
+impl Note {
+    // Whether an operation completes, or, where `woke`, a task wakes.
+    fn is_next(&self, woke: Bool) -> Bool {
+        match self {
+            Done(_, _, _) => true,
+            Woke(_) => woke,
+            _ => false,
+        }
+    }
+}
+
+impl Chosen {
+    // Whether it was drawn through `std::sim`'s function `name`.
+    fn is_via(&self, name: Str) -> Bool {
+        self.via.iter().any(|v| strip_suffix(v.as_bytes(), b"__std__sim") == Some(name.as_bytes()))
+    }
+
+    // Whether the innermost of std's functions it was drawn through is `name`.
+    fn is_first(&self, name: Str) -> Bool {
+        self.via.first().is_some_and(
+            |v| strip_suffix(v.as_bytes(), b"__std__sim") == Some(name.as_bytes()),
+        )
+    }
+}
+
+// What `n` did, `later` being what the run said after it.
+fn arm(n: &Chosen, later: &[Note]) -> Arm with Alloc, Panic {
+    // How far its steps went.
+    let answer: usize = 1;
+    for x in later {
+        match x {
+            Chosen(x) if x.what is Choice::Further | Choice::Older => answer += 1,
+            _ => break,
+        }
+    };
+    let kind = if n.is_via("crash_point") || n.is_first("crashes") {
+        "crash"
+    } else if n.is_first("preempts") || n.what is Choice::Pause {
+        "preempt"
+    } else {
+        n.draw ?? n.what.name()
+    };
+    let (did, calls) = came(n, later, answer);
+    Arm { coin: n.coin, kind, did, calls, disk: Buf::new() }
+}
+
+fn came(n: &Chosen, later: &[Note], answer: usize) -> (String, Calls) with Alloc {
+    if let Some(did) = to_disk(n, answer) { return (did, n.calls.clone()) };
+    let Some(draw) = n.draw else {
+        let did = match n.what {
+            Pause => match &n.op {
+                Some(op) => String::from_fmt(f"the other ready tasks ran after this {op}"),
+                None => String::new(),
+            },
+            Coin => String::from_str("coin() answered true"),
+            Arm => String::from_fmt(f"choice answered {answer}"),
+            StaleRead => String::from_fmt(f"the load read the store {n.back} before the latest"),
+            StoreOrder => String::from_fmt(
+                f"the store went before {n.back} later store(s) its thread did not know",
+            ),
+            w => String::from_fmt(f"{w.name()} answered true"),
+        };
+        return (did, n.calls.clone())
+    };
+    if !n.world {
+        let did = match draw {
+            "fault" => if n.is_via("crash_point") {
+                String::from_str("the node crashed and restarts")
+            } else {
+                String::from_str("the fault point fired")
+            },
+            "delay" => String::from_str("the full delay"),
+            _ => String::from_fmt(f"{draw} answered {answer}"),
+        };
+        return (did, n.calls.clone())
+    };
+    // A delay holds back the next completion, whichever task runs meanwhile.
+    let next = later.iter().find(|x| x.is_next(draw != "delay"));
+    match next {
+        Some(Done(op, how, calls)) => {
+            let op = called(*op);
+            let did = match (draw, *how) {
+                ("fault", Failed(e)) => String::from_fmt(f"{op} failed ({Errno(e)})"),
+                ("fault", Short { moved, full }) => {
+                    String::from_fmt(f"{op} short: {moved} of {full} bytes")
+                },
+                ("part", Short { moved, full }) => {
+                    String::from_fmt(f"the short {op} moves {moved} of {full} bytes, not 1")
+                },
+                ("fault", Whole) => return cut(),
+                ("pick", _) => String::from_fmt(f"{op} completed ahead of {answer} older op(s)"),
+                ("delay", _) => String::from_fmt(f"{op} completed only after the full latency"),
+                _ => String::from_fmt(f"{draw} answered {answer} before {op} completed"),
+            };
+            (did, calls.clone())
+        },
+        Some(Woke(calls)) if draw == "pick" => {
+            let did = String::from_fmt(f"ran ahead of {answer} task(s) due at the same time");
+            (did, calls.clone())
+        },
+        _ if draw == "fault" => cut(),
+        _ => (String::from_fmt(f"{draw} answered {answer}"), Calls::none()),
+    }
+}
+
+// A world's fault on an operation between two nodes fails it at once, or cuts the link: then the
+// operation stalls, and what completes next is another's.
+fn cut() -> (String, Calls) with Alloc {
+    let did = "the link was cut: the op stalls, its process cut off from the other nodes' until the cut heals";
+    (String::from_str(did), Calls::none())
+}
+
+// What a draw did to the op that it decides, by the innermost function of `std::sim`'s that says so.
+fn to_disk(n: &Chosen, answer: usize) -> Option<String> with Alloc {
+    let op = n.op.as_ref()?;
+    let draw = n.draw?;
+    for v in &n.via {
+        let Some(v) = strip_suffix(v.as_bytes(), b"__std__sim") else { continue };
+        let did = match (v, draw) {
+            (b"crashes", "fault") => String::from_fmt(f"the machine crashed before {op}"),
+            (b"lose_unsynced", "pick") => if answer == 1 {
+                String::from_str("the crash keeps the next unsynced item")
+            } else {
+                String::from_str("the crash tears the next unsynced item")
+            },
+            (b"sync_fails" | b"eio", "fault") => String::from_fmt(f"{op} failed (EIO)"),
+            (b"sync_fails", "pick") => {
+                String::from_fmt(f"the failed {op}'s writes are evicted from the cache")
+            },
+            (b"enospc", "fault") => String::from_fmt(f"{op} failed (ENOSPC)"),
+            (b"cut", "fault") => String::from_fmt(f"{op} cut short"),
+            (b"byte_fault", "part") => if answer == 1 {
+                String::from_fmt(f"the short {op} moves all but the last byte, not 1")
+            } else {
+                String::from_fmt(f"the short {op} moves half its bytes, not 1")
+            },
+            (b"preempts", "pause") => String::from_str("the other ready tasks ran first"),
+            _ => continue,
+        };
+        return Some(did)
+    };
+    None
+}
+
+// A line of the disk's: `torn: 9 bytes written at 0 to log: the first 4 on the disk`.
+fn settled(t: &Told) -> String with Alloc {
+    let out: Buf<u8> = Buf::new();
+    out.extend_from_slice(match t.fate {
+        Goes | Doomed => b"lost",
+        Stays => b"kept",
+        Tears(_) => b"torn",
+        Undurable => b"not durable",
+    });
+    let shown = |p: &Buf<u8>| String::from_utf8_lossy(p);
+    let len: usize = 0;
+    match &t.what {
+        Write { off, len: n, path } => {
+            len = *n;
+            let s = if len == 1 { "" } else { "s" };
+            append_fmt(&mut out, f": {len} byte{s} written at {*off} to ");
+            match path {
+                Some(p) => out.extend_from_slice(p),
+                None => out.extend_from_slice(b"a removed file"),
+            }
+        },
+        Rename(a, b) => append_fmt(&mut out, f": the rename of {shown(a)} to {shown(b)}"),
+        MakeDir(p) => append_fmt(&mut out, f": the creation of directory {shown(p)}"),
+        Make(p) => append_fmt(&mut out, f": the creation of {shown(p)}"),
+        Remove(p) => append_fmt(&mut out, f": the removal of {shown(p)}"),
+        Replace(p) => append_fmt(&mut out, f": the replacement of {shown(p)}"),
+    };
+    let (half, rest) = (len / 2, len - len / 2);
+    match t.fate {
+        Doomed => out.extend_from_slice(b" (its sync failed)"),
+        Tears(Prefix) => append_fmt(&mut out, f": the first {half} on the disk"),
+        Tears(NoHead) => {
+            append_fmt(&mut out, f": the last {rest} on the disk, the first {half} not")
+        },
+        Tears(NoTail) => append_fmt(
+            &mut out,
+            f": the first {half} on the disk, the last {rest} not, the file as long as if they were",
+        ),
+        _ => (),
+    };
+    String::from_utf8_lossy(&out)
+}
+
+// A device operation as the program calls it.
+fn called(op: Op) -> String with Alloc {
+    let n = op.name().as_bytes();
+    String::from_utf8_lossy(match strip_prefix(n, b"op_") ?? n {
+        b"openat" => b"open",
+        b"mkdirat" => b"mkdir",
+        b"removeat" => b"remove",
+        b"renameat" => b"rename",
+        b"statat" => b"stat",
+        b"readlinkat" => b"read_link",
+        b"symlinkat" => b"symlink",
+        n => n,
+    })
+}
+
+// An error of the simulated device.
+struct Errno(i64);
+
+impl Display for Errno {
+    fn fmt(&self) with Fmt {
+        match self.0 {
+            2 => "ENOENT".fmt(),
+            5 => "EIO".fmt(),
+            22 => "EINVAL".fmt(),
+            28 => "ENOSPC".fmt(),
+            32 => "EPIPE".fmt(),
+            104 => "ECONNRESET".fmt(),
+            111 => "ECONNREFUSED".fmt(),
+            125 => "ECANCELED".fmt(),
+            e => f"errno {e}".fmt(),
+        }
+    }
+}
+
+// Prints `x`, places those of `at`.
+pub fn tell(x: &Explained, places: &Places, at: &Sources, out: &mut Buf<u8>) with Alloc, Panic {
+    append_fmt(out, f"rare arms: {x.arms.len()}\n");
+    for a in &x.arms {
+        append_fmt(out, f"  #{a.coin} {a.kind}: {a.did}");
+        a.calls.tell(places, at, &mut *out);
+        out.push(b'\n');
+        for l in &a.disk { append_fmt(out, f"    {l}\n") }
+    };
+    if x.waiting.is_empty() { return };
+    append_fmt(out, f"waiting at the deadlock: {x.waiting.len()}\n");
+    for w in &x.waiting {
+        append_fmt(out, f"  {w.op}");
+        if let Some(f) = &w.within { append_fmt(out, f" in {f}") };
+        w.calls.tell(places, at, &mut *out);
+        out.push(b'\n')
+    }
+}

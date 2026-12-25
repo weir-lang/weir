@@ -1,0 +1,142 @@
+// `extern` functions: one with a simulated body runs it, one without is C, which nothing runs
+// (docs/core.md W-Extern); and `static`s (W-Static).
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{ExternDecl, Item, Store};
+use check::decl::{Shape};
+use check::types::{Len, Ty, TyId, U8};
+use elab::name::{Name};
+use interp::code::{Fixed, Op, ProcId, RESULT, Stored, Zeros};
+use interp::compile::call;
+use interp::compile::cx::{Cx, count};
+use interp::compile::expr::{parts};
+use interp::compile::layout::{layout};
+use interp::compile::shape::{shape};
+use interp::compile::uses::{settled};
+use interp::trees::{Trees};
+use interp::value::{Value};
+use table::{Row};
+
+// The code of `d`, which is `p`, its instance's types being the proc's.
+pub fn body(cc: &mut Cx, t: &Trees, p: ProcId, d: &ExternDecl) with Alloc, Panic {
+    cc.here.line = d.line;
+    if let Some((s, _)) = d.as_static() { return storage(cc, t, p, d, s) };
+    if let Some(b) = &d.body { cc.here.settled = settled(&mut cc.decls.names, b) };
+    cc.here.first = cc.mark();
+    call::params(cc, &d.params);
+    let takes = cc.here.next - 1;
+    match &d.body {
+        Some(b) => call::body(cc, b),
+        None => {
+            let what = f"`{d.name}` has no model: a linked extern with authority runs only natively, called by its effect's `link` handler, which only the root installs (W-Link, W-Root)";
+            cc.ill(what);
+        },
+    };
+    cc.finish(p, takes, count(d.params.len()))
+}
+
+// Whether the program has a `static` of its own that C knows by `symbol`.
+fn defines(t: &Trees, symbol: &[u8]) -> Bool {
+    let all = t.given.items.iter().chain(t.prog.items.iter());
+    all.any(
+        |i| match i {
+            Item::Extern(d) => match d.as_static() {
+                Some((s, _)) => {
+                    !s.external && s.sym.as_ref().is_some_and(|n| n.as_slice() == symbol)
+                },
+                _ => false,
+            },
+            _ => false,
+        },
+    )
+}
+
+// The code of `static` `d`, stored as `s`, which `p` answers the address of. Those of one symbol are
+// one storage (W-Link clause 3).
+fn storage(cc: &mut Cx, t: &Trees, p: ProcId, d: &ExternDecl, s: &Store) with Alloc, Panic {
+    let symbol = s.sym.as_ref().map(|n| cc.decls.names.of(n));
+    let known: Option<Row<Stored>> = None;
+    if symbol.is_some() {
+        for k in cc.out.stores.ids() { if cc.out.stores.at(k).symbol == symbol { known = Some(k) } }
+    };
+    let k = if let Some(k) = known { k } else { stored(cc, t, d, s, symbol) ?? return };
+    cc.emit(Op::Storage(RESULT, k));
+    cc.emit(Op::Return);
+    cc.finish(p, 0, 0)
+}
+
+// The new row of `static` `d`.
+fn stored(
+    cc: &mut Cx,
+    all: &Trees,
+    d: &ExternDecl,
+    s: &Store,
+    symbol: Option<Name>,
+) -> Option<Row<Stored>> with Alloc, Panic {
+    let Ty::Ptr(_, t) = cc.ty(cc.here.ret) else { return None };
+    let at = count(cc.out.fixed.len());
+    let theirs = s.external && !s.sym.as_ref().is_some_and(|n| defines(all, n));
+    let zeros = if theirs {
+        Theirs
+    } else if zeroed(cc, t, 0) {
+        Zeros::At(at)
+    } else {
+        let why = String::from_fmt(f"`static {d.name}` holds what zeros are no value of");
+        Zeros::Never(cc.say(why.as_bytes()))
+    };
+    Some(cc.out.stores.push(Stored { symbol, layout: layout(cc, t), zeros, thread: s.thread }))
+}
+
+// Deeper than a type of a program the checker takes, which holds itself nowhere by value.
+const DEEPEST: u32 = 64;
+
+// Adds the rows of the value that all-zero bytes are at type `t`, `deep` parts down; `false`: they
+// are none (W-Static clause 1).
+fn zeroed(cc: &mut Cx, t: TyId, deep: u32) -> Bool with Alloc, Panic {
+    if DEEPEST < deep { return false };
+    let v = match cc.ty(t) {
+        Ty::Unit => Value::Unit,
+        Ty::Int => Value::Int(0),
+        Ty::Bool => Value::Bool(false),
+        Ty::Char => Value::Char('\0'),
+        Ty::Fixed(i) => Value::Num(i, 0),
+        Ty::Float(f) => Value::Float(f, 0),
+        Ty::Ptr(_, _) => Value::Addr(0, 0),
+        Ty::Atomic(u) => {
+            cc.out.fixed.push(Fixed::Cell);
+            return zeroed(cc, u, deep + 1)
+        },
+        Ty::Array(n, u) => {
+            let n = match n {
+                Len::Lit(n) => Some(n),
+                Len::Const(c) => cc.decls.prog.constant(c).length,
+            };
+            let n = u32::try_from(n ?? return false) ?? return false;
+            if u == U8 {
+                let b: Buf<u8> = Buf::new();
+                b.resize(usize::from(n), 0);
+                let text = cc.out.texts.push(&b);
+                cc.out.fixed.push(Fixed::Bytes(text));
+                return true
+            };
+            cc.out.fixed.push(if n == 0 { Fixed::Array(u, 0) } else { Fixed::Same(u, n) });
+            return n == 0 || zeroed(cc, u, deep + 1)
+        },
+        Ty::Named(d, _, _) => {
+            let first = if cc.decls.prog.data(d).shape is Shape::Enum(_) {
+                Some(0u32)
+            } else {
+                None
+            };
+            let fields = parts(cc, t, first);
+            if first.is_some() && !fields.is_empty() { return false };
+            let Some(s) = shape(cc, t, first) else { return false };
+            cc.out.fixed.push(Fixed::Data(s));
+            for &u in &fields { if !zeroed(cc, u, deep + 1) { return false } };
+            return true
+        },
+        _ => return false,
+    };
+    cc.out.fixed.push(Fixed::Scalar(v));
+    true
+}

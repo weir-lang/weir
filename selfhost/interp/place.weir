@@ -1,0 +1,517 @@
+// Places: from the registers and steps an op names to the slot they reach, and the reads, stores and
+// borrows made there. Every access of storage a program makes by name or through a reference is one
+// of these, so the monitors are told of it here and nowhere else (interp::watch).
+use ast::{Mutability};
+use elab::name;
+use elab::name::{Name};
+use interp::called;
+use interp::code::{PlaceId, Reg, Step};
+use interp::machine::{Machine, Of};
+use interp::memory::{Is};
+use interp::own;
+use interp::region;
+use interp::stop::{Monitor, Stopped, ill, moved_out, violation};
+use interp::value::{Access, At, ObjId, Value};
+use interp::watch::{Watch};
+use interp::way;
+use interp::way::{OPEN, Zone};
+use table::{rows};
+
+// Where a place is.
+pub enum Spot: forget copy {
+    // A register, by its place among all: a local nothing borrows.
+    Reg(u32),
+    At(At),
+    // An object by its parts, as `self` is.
+    Inside(ObjId),
+    // A view's `len`: a number, and no storage.
+    Len(u32),
+    // `.1` elements from `.0` on: what a view is of.
+    Run(At, u32),
+}
+
+pub struct Found: forget copy {
+    pub spot: Spot,
+    pub zone: Zone,
+}
+
+// The register or the storage that local `r` is.
+pub fn local(m: &Machine, r: Reg) -> Spot with Panic {
+    match m.reg(r) {
+        Value::Local(o) => Spot::At(o.at(0)),
+        Value::Whole(o) => Spot::Inside(o),
+        _ => Spot::Reg(m.base + r.0),
+    }
+}
+
+// What `s` holds, its storage live.
+pub fn held(m: &Machine, s: Spot) -> Value with Alloc, Panic, Throw<Stopped> {
+    match s {
+        Reg(i) => m.regs[usize::from(i)],
+        At(a) => {
+            m.mem.alive(a.obj);
+            m.mem.get(a)
+        },
+        Inside(o) => Value::Whole(o),
+        Len(n) => Value::count(u64::from(n)),
+        Run(_, _) => ill("the elements of a view are used whole"),
+    }
+}
+
+// Walks place `p`. `lend`: a borrow of it is about to be made, so the objects on the way stay where
+// they are from now on.
+pub fn walk(m: &mut Machine, p: PlaceId, lend: Bool) -> Found with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let c = m.code;
+    let p = *c.places.at(p);
+    let f = Found { spot: local(m, p.base), zone: OPEN };
+    // A closure may outlive what it captured.
+    if let Spot::At(a) = f.spot { m.mem.alive(a.obj) };
+    for i in 0..p.steps.count() {
+        f = match rows(&c.steps, p.steps)[i] {
+            Step::Deref(_) => below(m, f) ?? {
+                ill(f"`*` does not apply to {called::value(m, held(m, f.spot))}")
+            },
+            Step::Field(n) => part(m, f, Named(n), lend),
+            Step::Nth(k) => part(m, f, Placed(k), lend),
+        }
+    };
+    f
+}
+
+// The `Panic` that guards a stale handle on the way to `p`, the first there is.
+pub fn stale(m: &mut Machine, p: PlaceId) -> Option<Reg> with Alloc, Panic, Throw<Stopped>, Watch {
+    let c = m.code;
+    let p = *c.places.at(p);
+    let f = Found { spot: local(m, p.base), zone: OPEN };
+    for i in 0..p.steps.count() {
+        f = match rows(&c.steps, p.steps)[i] {
+            Step::Deref(pa) => {
+                let v = held(m, f.spot);
+                if pa.is_some() && v is Value::Gen(_, _, _) && !region::fresh(m, v) {
+                    region::told(m, v, false);
+                    return pa
+                };
+                below(m, f)?
+            },
+            Step::Field(n) => part(m, f, Named(n), false),
+            Step::Nth(k) => part(m, f, Placed(k), false),
+        }
+    };
+    None
+}
+
+// Past the reference, box or handle that `f` holds; `None` where it holds none.
+pub fn below(m: &mut Machine, f: Found) -> Option<Found> with Alloc, Panic, Throw<Stopped>, Watch {
+    let v = held(m, f.spot);
+    match v {
+        Value::Ref(_, _) | Value::Box(_) | Value::Rc(_) | Value::Gen(_, _, _) => (),
+        Value::View(_, _, _) => (),
+        Value::Void => missing(m, f.spot),
+        _ => return None,
+    };
+    if let Spot::At(a) = f.spot { passed(m, a, f.zone.by) };
+    let into = |o: ObjId| Spot::At(o.at(0));
+    let next = match v {
+        Value::Ref(a, by) => {
+            let zone = through(m, f.zone, a, by);
+            Found { spot: Spot::At(met(m, a, by)), zone }
+        },
+        Value::View(a, n, by) => {
+            Found { spot: Spot::Run(a, n), zone: through(m, f.zone, a, by) }
+        },
+        Value::Box(o) => Found { spot: into(o), zone: f.zone },
+        Value::Rc(o) => Found { spot: into(o), zone: f.zone.past_handle() },
+        Value::Gen(_, _, _) => {
+            region::told(m, v, false);
+            let o = region::node(m, v);
+            Found { spot: into(o), zone: f.zone.past_handle() }
+        },
+        _ => return None,
+    };
+    match next.spot {
+        At(a) => m.mem.alive(a.obj),
+        // How many there are, a view of values says itself.
+        Run(a, _) => if m.mem.obj(a.obj).is is Is::Array(_)
+            && m.mem.obj(a.obj).store is Store::Bytes
+        {
+            m.mem.alive(a.obj)
+        },
+        _ => (),
+    };
+    Some(next)
+}
+
+const SLOT: Str = "a borrow of a raw slot";
+
+// Where borrow `by` of slot `a` leads, its storage live: one that a raw pointer gave is of storage and
+// no place, so that what it misses is `raw`'s to report.
+fn met(m: &Machine, a: At, by: Access) -> At with Alloc, Panic, Throw<Stopped> {
+    if m.ways.of(by).pointed {
+        if m.mem.obj(a.obj).ended.is_some() { m.mem.unreachable(SLOT, a.obj) };
+        return a
+    };
+    let a = m.mem.led(a, by.epoch);
+    m.mem.alive(a.obj);
+    a
+}
+
+// Refuses a view's elements, those of `o`, once their storage ended.
+pub fn standing(m: &Machine, o: ObjId) with Alloc, Panic, Throw<Stopped> {
+    let row = m.mem.obj(o);
+    if row.ended.is_none() { return };
+    if row.store is Store::Slots || row.is is Is::Raw(_) { m.mem.unreachable(SLOT, o) };
+    if row.ended is Some(Scope) { m.mem.dropped(o) };
+    m.mem.alive(o)
+}
+
+// `s`, whose value is asked for, has none.
+pub fn missing(m: &Machine, s: Spot) -> ! with Alloc, Panic, Throw<Stopped> {
+    if let Spot::At(a) = s { m.mem.empty(a) };
+    moved_out()
+}
+
+// The zone past the borrow `by` of `a`, met in `z`.
+fn through(m: &mut Machine, z: Zone, a: At, by: Access) -> Zone with Alloc, Panic, Watch {
+    followed(m, by);
+    way::past(m, z, by, a.obj)
+}
+
+// Where the borrow or the view `v`, an operand, leads: its slot or the first of its elements.
+pub fn follow(m: &mut Machine, v: Value) -> Found with Alloc, Panic, Throw<Stopped>, Watch {
+    match v {
+        Value::Ref(a, by) => {
+            let zone = through(m, OPEN, a, by);
+            Found { spot: Spot::At(met(m, a, by)), zone }
+        },
+        Value::View(a, _, by) => {
+            let zone = through(m, OPEN, a, by);
+            standing(m, a.obj);
+            Found { spot: Spot::At(a), zone }
+        },
+        _ => ill("a value that is no borrow is given for one"),
+    }
+}
+
+// The view that the operand `v` is, or leads to through borrows: its first slot, how many there are,
+// and the zone past it.
+pub fn viewed(m: &mut Machine, v: Value) -> (At, u32, Zone) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let (v, zone) = view(m, v, BYTES);
+    let Value::View(a, n, _) = v else { ill(BYTES) };
+    standing(m, a.obj);
+    (a, n, zone)
+}
+
+// What an operand that leads to no view is told by, of a byte built-in and of a slice's.
+pub const BYTES: Str = "a byte built-in takes a view of `u8`s";
+pub const SLICE: Str = "`slice_ptr` takes a borrow of a slice";
+
+// The view itself, its elements live or not, and the zone past it. `what` refuses what is none.
+pub fn view(m: &mut Machine, v: Value, what: Str) -> (Value, Zone) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let zone = OPEN;
+    let v = v;
+    loop {
+        match v {
+            Value::Ref(a, by) => {
+                zone = through(m, zone, a, by);
+                let a = met(m, a, by);
+                passed(m, a, zone.by);
+                v = m.mem.get(a)
+            },
+            Value::View(a, _, by) => {
+                zone = through(m, zone, a, by);
+                lent(m, v, zone.by);
+                return (v, zone)
+            },
+            _ => ill(what),
+        }
+    }
+}
+
+// Whether `v` is a view, or leads to one through borrows.
+pub fn leads_to_view(m: &Machine, v: Value) -> Bool with Alloc, Panic, Throw<Stopped> {
+    let v = v;
+    while let Value::Ref(a, _) = v {
+        m.mem.alive(a.obj);
+        v = m.mem.get(a)
+    };
+    v is Value::View(_, _, _)
+}
+
+// Which part of an object a step takes.
+enum Which: forget copy {
+    Named(Name),
+    Placed(u32),
+}
+
+// The part `w` of the struct, the variant or the state that `f` is or, through references, boxes and
+// handles, leads to.
+fn part(m: &mut Machine, f: Found, w: Which, lend: Bool) -> Found with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let f = f;
+    loop {
+        if let (Spot::Run(_, n), Named(k)) = (f.spot, w) {
+            if k == name::LEN { return Found { spot: Spot::Len(n), ..f } }
+        };
+        let v = held(m, f.spot);
+        match (v, w) {
+            (Value::Obj(o) | Value::Whole(o), _) => {
+                m.mem.alive(o);
+                if lend {
+                    m.mem.obj_mut(o).lent = true;
+                    if let Spot::At(a) = f.spot { m.mem.obj_mut(a.obj).lent = true }
+                };
+                let slot = slot_of(m, o, w);
+                // A field loop sets no part of what is not set (docs/core.md R-Init clause 3).
+                if w is Placed(_) && m.mem.get(o.at(slot)) is Value::Uninit(_) {
+                    ill("a reflected field of a value that is not set yet is used")
+                };
+                let zone = match m.mem.obj(o).is {
+                    Is::State(i) => way::in_state(m, f.zone, i),
+                    _ => f.zone,
+                };
+                return Found { spot: Spot::At(o.at(slot)), zone }
+            },
+            (Value::Uninit(_), _) => ill("a field of a value that is not set yet is used"),
+            _ => f = below(m, f) ?? {
+                let v = called::value(m, v);
+                match w {
+                    Named(n) => ill(f"`{m.code.names.text(n)}` does not apply to {v}"),
+                    Placed(_) => ill(f"`.[f]` does not apply to {v}"),
+                }
+            },
+        }
+    }
+}
+
+// Refuses part `w` of object `o`, which has none such.
+fn no_part(m: &Machine, o: ObjId, w: Which) -> ! with Alloc, Panic, Throw<Stopped> {
+    let of = if m.mem.obj(o).is is Is::State(_) { " handler state" } else { "" };
+    let ty = m.mem.called(o);
+    match w {
+        Named(n) => ill(f"`{ty}`{of} has no field `{m.code.names.text(n)}`"),
+        Placed(i) => ill(f"`{ty}` has no field {i}"),
+    }
+}
+
+// The slot of part `w` of object `o`.
+fn slot_of(m: &Machine, o: ObjId, w: Which) -> u32 with Alloc, Panic, Throw<Stopped> {
+    let c = m.code;
+    let row = m.mem.obj(o);
+    let found = match (w, row.is) {
+        (Placed(i), _) => if i < row.len { Some(i) } else { None },
+        (Named(n), Is::Data(s)) => c.field(c.shape(s), n),
+        (Named(n), Is::State(i)) => match m.inst(i).of {
+            Of::Handler(h) => c.state_field(h, n),
+            _ => None,
+        },
+        _ => None,
+    };
+    found ?? no_part(m, o, w)
+}
+
+// Reads what is at `p`: copies what is copied, moves anything else out of it.
+pub fn load(m: &mut Machine, p: PlaceId) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+    let f = walk(m, p, false);
+    take(m, f)
+}
+
+// Reads local `r`.
+pub fn read(m: &mut Machine, r: Reg) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+    let v = m.reg(r);
+    if v.is_scalar() || v is Value::Cap(_) { return v };
+    let spot = local(m, r);
+    take(m, Found { spot, zone: OPEN })
+}
+
+// Reads local `r` for a form that consumes it by its name.
+pub fn consumed(m: &mut Machine, r: Reg) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+    let v = match m.reg(r) {
+        Value::Local(o) if m.mem.obj(o).ended.is_none() => m.mem.get(o.at(0)),
+        v => v,
+    };
+    if v is Value::Void {
+        violation(Monitor::ObjectLiveness, f"`{called::local(m, r)}` used after it was moved")
+    };
+    read(m, r)
+}
+
+// Reads what `f` found.
+pub fn take(m: &mut Machine, f: Found) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+    let v = held(m, f.spot);
+    match v {
+        Value::Void => missing(m, f.spot),
+        Value::Whole(_) => ill("`self` is not a value in scope"),
+        _ => if own::unset(m, v) { ill("read of an uninitialised value") },
+    };
+    if v.is_scalar() {
+        if let Spot::At(a) = f.spot { Watch.read(m, a, 1, f.zone.by) };
+        return v
+    };
+    let copied = own::copyable(m, v);
+    if !copied && lent_inside(m, v) {
+        m.mem.tick();
+    };
+    match f.spot {
+        At(a) => own::accessed(m, a, !copied, f.zone.by),
+        _ => if lent_inside(m, v) { own::told(m, v, !copied, None) },
+    };
+    Watch.used(m, v);
+    if let Value::Ptr(p) = v { return Value::Ptr(p.based(m.ways.read_in(f.zone, p.by()))) };
+    if copied { return own::copy(m, v) };
+    match f.spot {
+        Reg(i) => m.regs[usize::from(i)] = Value::Void,
+        At(a) => {
+            m.mem.put(a, Value::Void);
+        },
+        _ => (),
+    };
+    if let Spot::At(a) = f.spot { own::out_of(m, a, v) } else { own::detached(m, v) }
+}
+
+// Whether a borrow reaches into `v`, a local that none does whole.
+fn lent_inside(m: &Machine, v: Value) -> Bool with Panic {
+    if let Value::Obj(o) = v { m.mem.obj(o).lent } else { false }
+}
+
+// Stores `v` at `p`, and answers what was there.
+pub fn store(m: &mut Machine, p: PlaceId, v: Value) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let f = walk(m, p, false);
+    put(m, f, v)
+}
+
+// Puts `v` where `f` found, and answers what was there.
+pub fn put(m: &mut Machine, f: Found, v: Value) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+    match f.spot {
+        Reg(i) => {
+            let old = m.regs[usize::from(i)];
+            let lent = lent_inside(m, old);
+            m.mem.tick();
+            if lent { own::told(m, old, true, None) };
+            let (now, was) = own::exchanged(m, old, v);
+            m.regs[usize::from(i)] = now;
+            if lent { own::told(m, now, true, None) };
+            was
+        },
+        At(a) => {
+            m.mem.alive(a.obj);
+            let old = m.mem.get(a);
+            m.mem.tick();
+            own::accessed(m, a, true, f.zone.by);
+            let (now, was) = own::exchanged(m, old, v);
+            m.mem.put(a, now);
+            own::written(m, a, f.zone.by);
+            was
+        },
+        Inside(_) => ill("`self` is assigned whole"),
+        Len(_) => ill("a view's `len` is assigned"),
+        Run(_, _) => ill("the elements of a view are assigned whole"),
+    }
+}
+
+// Borrows `p`.
+pub fn lend(m: &mut Machine, how: Mutability, p: PlaceId) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let f = walk(m, p, true);
+    borrowed(m, f, how)
+}
+
+// Borrows what `f` found.
+pub fn borrowed(m: &mut Machine, f: Found, how: Mutability) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let by = way::borrow(m, f.zone, how is Mut);
+    match f.spot {
+        At(a) => {
+            let v = Value::Ref(a, by);
+            lent(m, v, f.zone.by);
+            m.mem.obj_mut(a.obj).lent = true;
+            v
+        },
+        Run(a, n) => {
+            let v = Value::View(a, n, by);
+            lent(m, v, f.zone.by);
+            m.mem.obj_mut(a.obj).lent = true;
+            v
+        },
+        // The compiler settles every local that is borrowed whole.
+        Reg(_) => ill("a register is borrowed"),
+        Inside(_) => ill("`self` is borrowed whole"),
+        Len(_) => ill("a view's `len` is borrowed"),
+    }
+}
+
+// The variant, or the struct, that `v` is or borrows, and how it is reached.
+pub fn on(m: &mut Machine, v: Value) -> (ObjId, Option<Access>) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    match v {
+        Value::Obj(o) => {
+            m.mem.alive(o);
+            (o, None)
+        },
+        Value::Ref(a, by) => {
+            let f = follow(m, v);
+            let o = match m.mem.get(a) {
+                Value::Obj(o) | Value::Whole(o) => o,
+                Value::Void => missing(m, f.spot),
+                v => unmatched(m, v),
+            };
+            m.mem.alive(o);
+            Watch.read(m, a, 1, f.zone.by);
+            (o, Some(by))
+        },
+        _ => unmatched(m, v),
+    }
+}
+
+// Refuses a `match` on `v`.
+pub fn unmatched(m: &Machine, v: Value) -> ! with Alloc, Panic, Throw<Stopped> {
+    ill(f"`match` on {called::value(m, v)}, which is not an enum or a struct")
+}
+
+// A borrow of part `i` of what `v` borrows, as `v` does.
+pub fn part_of(m: &mut Machine, v: Value, i: u32) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let (o, Some(by)) = on(m, v) else { ill("a part of a value that is not borrowed") };
+    m.mem.obj_mut(o).lent = true;
+    if m.mem.obj(o).len <= i { ill("a pattern binds a payload the variant has not") };
+    Value::Ref(o.at(i), by)
+}

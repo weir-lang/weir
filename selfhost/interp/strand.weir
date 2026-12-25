@@ -1,0 +1,235 @@
+// What orders the strands of a run, told where it happens (docs/core.md §4 *Happens-before*): which
+// clock each hand-over keeps, who releases into it and who acquires it. The clocks themselves are
+// interp::state::strand's.
+use std::buf::{Buf};
+use std::cmp::{Eq};
+use std::map::{HashMap};
+use interp::machine::{Machine, On};
+use interp::slots::{crossed};
+use interp::state::strand::{ClockId, EMPTY, Run, StrandId, Strands, Taken};
+use interp::state::sync::{Drive, Fork, Hand};
+use interp::state::task::{Crowd, Key, Par};
+use interp::stop::{Stopped, ill};
+use interp::value::{BoardId, ContId, InstId, ObjId};
+use table::{Row};
+
+pub enum Sync: forget copy {
+    // The branches of a `par` are there, each on its thread, and none ran; and all of them ended.
+    Forked(Row<Par>),
+    Joined(Row<Par>),
+    // The running thread is another one.
+    Switched,
+    // The running code was captured; a `resume` or a `cancel` starts to run it; and that ends, by a
+    // value, a suspension or an abort.
+    Captured(ContId),
+    Driven(ContId),
+    Returned(ContId),
+    // `task(f)` made a continuation, of the table of a `cross` handler.
+    Spawned(ContId, Option<BoardId>),
+    // A release into key `.1` of table `.0`, for the continuation it lets run, where one is known.
+    Freed(BoardId, Row<Key>, Option<ContId>),
+    // A continuation goes on the ready queue of table `.1`, with what its key `.2` released, or,
+    // without one, what the running code did.
+    Readied(ContId, BoardId, Option<Row<Key>>),
+    // It leaves table `.1` for the running code, which acquires what readied it, or, of a parked
+    // one, what its key released.
+    Handed(ContId, BoardId, Option<Row<Key>>),
+    // The running code finds that no task of the table is left.
+    Idle(BoardId),
+    // `slot_cancel_all` of the table.
+    Stopping(BoardId),
+    // The strand of device op `.0` forks from the running code. What its completion does runs on that
+    // strand between the two that follow; its end lets the continuation run, with what the wake that
+    // completed a timed park, under key `.1` of table `.0`, released.
+    Launched(u32),
+    Lands(u32),
+    Landed(u32, ContId, Option<(BoardId, Row<Key>)>),
+    // A handle of an `Arc`'s cell goes; `true`: the last.
+    LetGo(ObjId, Bool),
+    // A blocking call ends by the `slot_cancel_all` of the table, whose request it acquires.
+    Refused(BoardId),
+    // A task of the instance ended, which the end of the `resume` that ran it tells its table.
+    TaskEnded(InstId),
+    // A task of group `.1` of table `.0` ended; the group's join is ready; the group is closed.
+    GroupLeft(BoardId, Row<Crowd>),
+    GroupReady(BoardId, Row<Crowd>, ContId),
+    GroupClosed(BoardId, Row<Crowd>),
+}
+
+const NOTHING: Hand = Hand { clock: EMPTY, on: None, task_of: None, readied: EMPTY };
+
+pub fn synced(m: &mut Machine, e: Sync) with Alloc, Panic, Throw<Stopped> {
+    match e {
+        Forked(n) => forked(m, n),
+        Joined(n) => {
+            let f = m.sync.forks.remove(n) ?? ill("a `par` ends that did not start");
+            let s = &mut m.sync.strands;
+            s.here = f.back;
+            for &b in &f.strands { s.join(b) }
+        },
+        Switched => m.sync.strands.turns(m.tasks.now),
+        Captured(k) => {
+            let (clock, on) = m.sync.strands.captured();
+            m.sync.hands.insert(k, Hand { clock, on, ..NOTHING });
+        },
+        Driven(k) => driven(m, k),
+        Returned(k) => {
+            let Some(d) = m.sync.drives.remove(k) else { return };
+            if let Some(t) = d.ended {
+                let at = (t, m.tasks.now);
+                let l = released(m.sync.ends.get(&at).copied(), &mut m.sync.strands);
+                m.sync.ends.insert(at, l);
+            };
+            m.sync.strands.back(d.back)
+        },
+        Spawned(k, None) => {
+            let clock = m.sync.strands.released();
+            m.sync.hands.insert(k, Hand { clock, ..NOTHING });
+        },
+        // Its first run takes its strand up.
+        Spawned(k, Some(t)) => {
+            let s = m.sync.strands.spawn(t);
+            started(m, s);
+            let clock = m.sync.strands.clock_of(s);
+            m.sync.hands.insert(k, Hand { clock, on: Some(s), ..NOTHING });
+        },
+        Freed(t, key, k) => {
+            let on = if let Some(k) = k { hand(m, k).on } else { None };
+            let l = m.sync.keys.get(&(t, key)).copied() ?? EMPTY;
+            m.sync.strands.release_to(&mut l, t, on);
+            m.sync.keys.insert((t, key), l);
+        },
+        Readied(k, t, key) => {
+            let h = hand(m, k);
+            let l = if let Some(key) = key {
+                m.sync.strands.copied(m.sync.keys.get(&(t, key)).copied() ?? EMPTY)
+            } else if h.readied != EMPTY {
+                // A device operation or a group let it run, and said so.
+                h.readied
+            } else {
+                let l = EMPTY;
+                m.sync.strands.release_to(&mut l, t, h.on);
+                l
+            };
+            m.sync.hands.insert(k, Hand { readied: l, ..h });
+        },
+        Handed(k, t, key) => {
+            let h = hand(m, k);
+            let l = if let Some(key) = key {
+                m.sync.keys.get(&(t, key)).copied() ?? EMPTY
+            } else {
+                h.readied
+            };
+            m.sync.strands.acquire(l);
+            // A task of the table's own handler runs on a strand of its own, for whoever took it.
+            if crossed(m, m.conts.at(k).inst) == Some(t) {
+                m.sync.strands.joined(&mut h.clock, l);
+                h.task_of = Some(t);
+                m.sync.strands.works_for(t)
+            };
+            if key.is_none() { m.sync.strands.give_back(l) };
+            m.sync.hands.insert(k, Hand { readied: EMPTY, ..h });
+        },
+        Idle(t) => for n in m.tasks.threads.ids() {
+            m.sync.strands.acquire(m.sync.ends.get(&(t, n)).copied() ?? EMPTY)
+        },
+        Stopping(t) => {
+            let l = released(m.sync.stops.get(t).copied(), &mut m.sync.strands);
+            m.sync.stops.insert(t, l);
+        },
+        TaskEnded(i) => if let Some(t) = crossed(m, i) {
+            if let On::Resumed(n) = m.frame().on {
+                if let Some(d) = m.sync.drives.get_mut(n) { d.ended = Some(t) }
+            }
+        },
+        GroupLeft(t, g) => {
+            let l = released(m.sync.groups.get(&(t, g)).copied(), &mut m.sync.strands);
+            m.sync.groups.insert((t, g), l);
+        },
+        GroupReady(t, g, k) => {
+            let h = hand(m, k);
+            let l = m.sync.strands.copied(m.sync.groups.get(&(t, g)).copied() ?? EMPTY);
+            m.sync.hands.insert(k, Hand { readied: l, ..h });
+        },
+        GroupClosed(t, g) => m.sync.strands.acquire(m.sync.groups.get(&(t, g)).copied() ?? EMPTY),
+        Launched(n) => {
+            let s = m.sync.strands.fork();
+            started(m, s);
+            m.sync.flights.insert(n, s);
+        },
+        Lands(n) => {
+            let s = m.sync.flights.remove(n) ?? ill("a device operation completes twice");
+            m.sync.landing = Some(replace(&mut m.sync.strands.here, Run::own(s)))
+        },
+        Landed(_, k, woken) => {
+            let l = m.sync.strands.released();
+            if let Some(back) = m.sync.landing.take() { m.sync.strands.here = back };
+            if let Some(at) = woken {
+                m.sync.strands.joined(&mut l, m.sync.keys.get(&at).copied() ?? EMPTY)
+            };
+            let h = hand(m, k);
+            m.sync.hands.insert(k, Hand { readied: l, ..h });
+        },
+        // The last comes after what was done through every other, so that the glue does.
+        LetGo(o, last) => {
+            let l = released(m.sync.cells_left.get(o).copied(), &mut m.sync.strands);
+            if last { m.sync.strands.acquire(l) };
+            m.sync.cells_left.insert(o, l);
+        },
+        Refused(t) => m.sync.strands.acquire(m.sync.stops.get(t).copied() ?? EMPTY),
+    }
+}
+
+fn hand(m: &Machine, k: ContId) -> Hand {
+    m.sync.hands.get(k).copied() ?? NOTHING
+}
+
+// `was`, the clock of what the running strand releases into, once it did.
+fn released(was: Option<ClockId>, s: &mut Strands) -> ClockId with Alloc, Panic {
+    let l = was ?? EMPTY;
+    s.release(&mut l);
+    l
+}
+
+// A strand starts with a clock that counts every one so far, and pays for it, so that what a loop
+// that forks keeps is bounded by its fuel.
+fn started(m: &mut Machine, s: StrandId) with Throw<Stopped> {
+    m.pay(u64::from(s.0))
+}
+
+// Each branch of `par` `n` is a strand beside its code's.
+fn forked(m: &mut Machine, n: Row<Par>) with Alloc, Panic, Throw<Stopped> {
+    let p = *m.tasks.pars.at(n);
+    let back = m.sync.strands.here;
+    let all: Buf<StrandId> = Buf::new();
+    for i in 0..p.width {
+        let s = m.sync.strands.fork();
+        started(m, s);
+        if 0 < i { m.sync.strands.starts(p.first + (i - 1), Run::own(s)) };
+        all.push(s)
+    };
+    if let Some(&s) = all.first() { m.sync.strands.here = Run::own(s) };
+    m.sync.forks.insert(n, Fork { back, strands: all });
+}
+
+// Continuation `k` goes on where its clock says, driven by the running code.
+fn driven(m: &mut Machine, k: ContId) with Alloc, Panic, Throw<Stopped> {
+    let h = m.sync.hands.remove(k) ?? NOTHING;
+    m.sync.drives.insert(k, Drive { back: m.sync.strands.here, ended: None });
+    let Taken::Anew(s, from) = m.sync.strands.resume(h.task_of, h.on, h.clock) else { return };
+    started(m, s);
+    let Some(was) = from else { return };
+    // The frames it carries go along: a `resume` made on the strand it left returns to the new one.
+    let row = *m.conts.at(k);
+    let f = row.top;
+    loop {
+        let at = *m.frames.at(f);
+        if let On::Resumed(d) = at.on {
+            if let Some(d) = m.sync.drives.get_mut(d) {
+                if d.back.strand == was { d.back = Run { strand: s, ..d.back } }
+            }
+        };
+        if f == row.bottom { break };
+        f = at.below ?? break
+    }
+}

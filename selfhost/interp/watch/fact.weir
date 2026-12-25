@@ -1,0 +1,146 @@
+// The `fact` monitor (docs/core.md §8.19): a function is entered with a fact it declares of
+// its arguments false, which its body is judged by. A proved built-in judges its own operands where
+// it runs.
+use std::buf::{Buf};
+use std::string::{String, joined};
+use ast::{FactOp};
+use check::decl::{Fact, FactTerm};
+use elab::name;
+use elab::name::{Name};
+use elab::wide::{Wide, ZERO};
+use interp::code::{Fixed, Known, What};
+use interp::machine::{Machine};
+use interp::memory::{Is};
+use interp::number::{width};
+use interp::stop::{Monitor, Stopped, ill, later, violation};
+use interp::value::{ActId, Value};
+use interp::watch::{Watch};
+use table::{rows};
+
+pub handler Facts for Watch with Watch, Alloc, Panic, Throw<Stopped> {
+    fallible fn entered(m, a) {
+        let c = m.code;
+        if let What::Fn(f) = c.proc(m.acts.at(a).proc).what {
+            for &r in rows(&c.prog.facts, c.prog.fun(f).requires), i in 0.. {
+                if holds(m, a, r) { continue };
+                let name = c.names.text(c.prog.fun(f).name);
+                let t = rows(&c.facts, c.proc(m.acts.at(a).proc).facts)[i];
+                let fact = c.text(t);
+                let given = given(m, a, r);
+                violation(Monitor::Fact, f"`{name}` entered with `{fact}` false{given}")
+            }
+        };
+        entered(m, a)
+    }
+    ..Watch
+}
+
+fn holds(m: &Machine, a: ActId, r: Fact) -> Bool with Alloc, Panic, Throw<Stopped> {
+    let (x, y) = (number(m, a, r.lhs), number(m, a, r.rhs));
+    match r.op {
+        FactOp::Lt => x < y,
+        FactOp::Le => x <= y,
+        FactOp::Gt => x > y,
+        FactOp::Ge => x >= y,
+        FactOp::Eq => x == y,
+        FactOp::Ne => x != y,
+    }
+}
+
+// The arguments that `r` names, each once, as they are.
+fn given(m: &Machine, a: ActId, r: Fact) -> String with Alloc, Panic, Throw<Stopped> {
+    let c = m.code;
+    let told: Buf<String> = Buf::new();
+    for t in [r.lhs, r.rhs] {
+        let path = rows(&c.prog.names, t.path);
+        if path.is_empty() { continue };
+        let at: Buf<String> = Buf::new();
+        for &n in path { at.push(String::from_utf8_lossy(c.names.text(n))) };
+        let (negative, n) = argument(m, a, path).parts();
+        let sign = if negative { "-" } else { "" };
+        let one = String::from_fmt(f"{joined(&at, ".")} = {sign}{n}");
+        if !told.contains(&one) { told.push(one) }
+    };
+    if told.is_empty() { String::new() } else { String::from_fmt(f" ({joined(&told, ", ")})") }
+}
+
+// What `t` is of the arguments activation `a` is entered with.
+fn number(m: &Machine, a: ActId, t: FactTerm) -> Wide with Alloc, Panic, Throw<Stopped> {
+    let c = m.code;
+    let n = if t.path.len == 0 { ZERO } else { argument(m, a, rows(&c.prog.names, t.path)) };
+    n = n.plus(t.c);
+    for &k in rows(&c.prog.fact_consts, t.consts) {
+        let v = constant(m, k.name);
+        n = n.plus(if k.negative { v.neg() } else { v })
+    };
+    n
+}
+
+// The value of `const` `n`. A constant's own evaluation waits for it.
+fn constant(m: &Machine, n: Name) -> Wide with Alloc, Panic, Throw<Stopped> {
+    let c = m.code;
+    let Some(Const(i)) = c.prog.item(n) else { ill("an entry fact names what is no `const`") };
+    let k = *c.const_rows.get(&i).expect("the row of a `const` that a fact names");
+    match c.consts.at(k).is {
+        Known::At(at) => if let Fixed::Scalar(v) = c.fixed[usize::from(at)] {
+            if let Some(n) = integer(v) { return n }
+        },
+        Known::Later(t) => later(f"{c.text(t)}"),
+        Known::Not => throw(Stopped::Needs(k)),
+        Known::Never(_) => if m.constant.is_some() { throw(Stopped::Needs(k)) },
+    };
+    ill(f"`{c.names.text(n)}` has no value")
+}
+
+fn integer(v: Value) -> Option<Wide> {
+    match v {
+        Value::Int(n) => Some(Wide::of(n < 0, n.unsigned_abs())),
+        Value::Num(t, n) => Some(
+            if width(t).1 {
+                let n = n.wrap::<Int>();
+                Wide::of(n < 0, n.unsigned_abs())
+            } else {
+                Wide::of(false, n)
+            },
+        ),
+        _ => None,
+    }
+}
+
+// The number at `path`, a parameter and fields of it.
+fn argument(m: &Machine, a: ActId, path: &[Name]) -> Wide with Alloc, Panic, Throw<Stopped> {
+    let c = m.code;
+    let act = *m.acts.at(a);
+    let proc = c.proc(act.proc);
+    let What::Fn(f) = proc.what else { ill("an entry fact of no function") };
+    let params = rows(&c.prog.params, c.prog.fun(f).params);
+    let i = params.iter().position(|p| p.name == path[0]) ?? ill(
+        "an entry fact names what is no parameter",
+    );
+    let v = m.regs[usize::from(act.base + proc.first.0) + i];
+    for &n in &path[1..] { v = field(m, v, n) };
+    integer(v) ?? ill("an entry fact over no integer")
+}
+
+// Field `n` of what `v` is or leads to, a length by `len`.
+fn field(m: &Machine, v: Value, n: Name) -> Value with Alloc, Panic, Throw<Stopped> {
+    let c = m.code;
+    let v = v;
+    loop {
+        v = match v {
+            Value::Ref(at, _) => m.mem.get(at),
+            Value::Box(o) | Value::Rc(o) => m.mem.get(o.at(0)),
+            Value::View(_, k, _) if n == name::LEN => return Value::count(u64::from(k)),
+            Value::Str(t) if n == name::LEN => return Value::count(u64::from(m.text(t).len())),
+            Value::Obj(o) => match m.mem.obj(o).is {
+                Is::Data(s) => {
+                    let slot = c.field(c.shape(s), n) ?? ill("an entry fact names no field");
+                    return m.mem.get(o.at(slot))
+                },
+                Is::Array(_) if n == name::LEN => return Value::count(u64::from(m.mem.obj(o).len)),
+                _ => ill("an entry fact names no field"),
+            },
+            _ => ill("an entry fact names no field"),
+        }
+    }
+}

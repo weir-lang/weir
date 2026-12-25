@@ -1,0 +1,90 @@
+// Which calls nest frames without bound across a suspension (docs/core.md R-FrameAlloc clause 5): a
+// call given a capability that may suspend, whose callee may run the code that calls it. Its frame is
+// the allocator's that it is given, so it becomes an `Op::Framed`.
+use std::buf::{Buf};
+use std::id::{BitSet};
+use ast::{Kind};
+use check::decl::{FnId, Held};
+use check::types::{EffectId};
+use elab::name::{Name};
+use interp::code::{Code, Op, Perform, ProcId, Reg, What};
+use table::{rows};
+
+pub fn mark(c: &mut Code) with Alloc, Panic {
+    for p in c.procs.ids() {
+        let ops = c.proc(p).ops;
+        for i in ops.at..ops.at + ops.len {
+            let i = usize::from(i);
+            let Op::Call(q, to, from) = c.ops[i] else { continue };
+            let What::Fn(f) = c.proc(q).what else { continue };
+            if is_framed(c, f) && runs(c, q, p) { c.ops[i] = Op::Framed(q, to, from) }
+        }
+    }
+}
+
+// Whether `f` takes an allocator and a capability that may suspend.
+fn is_framed(c: &Code, f: FnId) -> Bool with Panic {
+    let Some(a) = c.allocator else { return false };
+    let (allocates, waits) = (false, false);
+    for p in rows(&c.prog.caps, c.prog.fun(f).caps) {
+        let Some(ty) = p.ty else { continue };
+        allocates |= c.prog.includes(ty.effect, a.alloc_effect.effect);
+        waits |= suspends(c, ty.effect)
+    };
+    allocates && waits
+}
+
+fn suspends(c: &Code, e: EffectId) -> Bool with Panic {
+    for &x in rows(&c.prog.effect_ids, c.prog.effect(e).includes) {
+        for o in rows(&c.prog.ops, c.prog.effect(x).ops) {
+            if o.kind is Kind::Once | Kind::Linear { return true }
+        }
+    };
+    false
+}
+
+// Whether `p` may run in what a call of `q` runs: through the calls, the handlers and the closures it
+// writes, but for a closure that becomes a task, which has a frame of its own.
+fn runs(c: &Code, q: ProcId, p: ProcId) -> Bool with Alloc, Panic {
+    let seen: BitSet<ProcId> = BitSet::new();
+    let todo: Buf<ProcId> = Buf::new();
+    let meet = |x: ProcId| if seen.insert(x) { todo.push(x) };
+    meet(q);
+    while let Some(x) = todo.pop() {
+        if x == p { return true };
+        let ops = rows(&c.ops, c.proc(x).ops);
+        for o in ops, i in 0.. {
+            match *o {
+                Op::Call(y, _, _) | Op::Framed(y, _, _) => meet(y),
+                Op::Lambda(r, l) => if !is_task(c, &ops[i..], r) { meet(c.lambdas.at(l).proc) },
+                Op::With(w) => {
+                    let h = c.handler(c.withs.at(w).handler);
+                    for cl in rows(&c.clauses, h.clauses) { meet(cl.proc) };
+                    if let Some(y) = h.finally { meet(y) }
+                },
+                _ => (),
+            }
+        }
+    };
+    false
+}
+
+// Whether the closure that the first of `ops` puts in `r` is an operand an op declares `held`.
+fn is_task(c: &Code, ops: &[Op], r: Reg) -> Bool with Panic {
+    for o in ops {
+        let Op::Perform(i) = *o else { continue };
+        let p: Perform = *c.performs.at(i);
+        if p.from.0 <= r.0 < p.from.0 + p.args { return is_held(c, p.op, r.0 - p.from.0) }
+    };
+    false
+}
+
+fn is_held(c: &Code, op: Name, nth: u32) -> Bool with Panic {
+    for o in &c.prog.ops {
+        if o.name != op { continue };
+        if let Some(q) = rows(&c.prog.params, o.params).get(usize::from(nth)) {
+            if !(q.held is Held::No) { return true }
+        }
+    };
+    false
+}

@@ -1,0 +1,452 @@
+// Atomic cells with their stores, mutexes and fences. docs/core.md §4 *Weak memory*,
+// R-AtomicOrd, R-LockEnvelope.
+use std::buf::{Buf};
+use builtin::{Cell, Op};
+use check::types::{Ty};
+use elab::name;
+use elab::name::{Name};
+use interp::arith::{fitted};
+use interp::call;
+use interp::code::{Builtin};
+use interp::machine::{Family, Machine, Mode, Next, On};
+use interp::memory::{End, Is};
+use interp::number::{wrapped};
+use interp::pause;
+use interp::place;
+use interp::place::{Spot};
+use interp::plain::{made};
+use interp::state::strand::{ClockId, EMPTY};
+use interp::state::sync;
+use interp::state::sync::{Guard, How, KEPT, Section};
+use interp::state::task::{Wait};
+use interp::stop::{Stopped, ill};
+use interp::thread;
+use interp::value::{CellId, MutexId, Value};
+use interp::watch::{Noted, Watch};
+use interp::world::{Choice, Choose, World, far};
+use token::{IntTy};
+
+// A new cell that holds `v`.
+pub fn new_cell(m: &mut Machine, v: Value) -> Value with Alloc, Panic {
+    let now = m.sync.strands.now();
+    Value::Atomic(m.sync.cells.push(sync::Cell::new(v, now)))
+}
+
+// The built-ins of `builtin::Cell`, `mutex` and the fences.
+pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    reserve World,
+{
+    if 1 < b.types.len { ill(f"`{b.op.name()}` takes one type argument") };
+    let v = match b.op {
+        Op::Cell(New) => {
+            let v = of_type(m, b, args[0]);
+            if !(v is Value::Int(_) | Value::Num(_, _) | Value::Bool(_)) && !is_pointer(v) {
+                ill("an `Atomic` holds a number, a `Bool` or a pointer")
+            };
+            new_cell(m, v)
+        },
+        // Whoever owns the cell knows its every store.
+        Op::Cell(IntoInner) => {
+            let Value::Atomic(a) = args[0] else { ill("`atomic_into_inner` takes an `Atomic`") };
+            let v = m.sync.cells.at(a).latest();
+            loaded(m, v)
+        },
+        Op::Cell(k) => return cell(m, b, k, args),
+        Op::Mutex => {
+            let v = of_type(m, b, args[0]);
+            let guards = m.mem.make(Is::Local(None), &[v]);
+            m.mem.obj_mut(guards).lent = true;
+            begun(m, guards);
+            let row = Guard { guards, by: None, gone: false, clock: EMPTY };
+            Value::Mutex(m.sync.mutexes.push(row))
+        },
+        Op::Fence(compiler) => {
+            let o = ordering(m, args[0]);
+            if o is Relaxed { ill("a fence does not admit ordering `Relaxed`") };
+            if !compiler { fence(m, o) };
+            Value::Unit
+        },
+        _ => ill(f"`{b.op.name()}` is no atomic built-in"),
+    };
+    Next::Value(v)
+}
+
+// `v`, which a new cell or mutex holds, at its written type.
+fn of_type(m: &Machine, b: Builtin, v: Value) -> Value with Panic {
+    let c = m.code;
+    match c.types.get(b.ret) {
+        Ty::Atomic(t) | Ty::Mutex(t) => fitted(c, v, t),
+        _ => v,
+    }
+}
+
+// An operation on the cell that the first operand borrows.
+fn cell(m: &mut Machine, b: Builtin, k: Cell, args: &Buf<Value>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+{
+    let o = ordering(m, args[if k is Load { 1 } else if exchanges(k) { 3 } else { 2 }]);
+    let admitted = match k {
+        Load => !(o is Release | AcqRel),
+        Store => !(o is Acquire | AcqRel),
+        _ => true,
+    };
+    if !admitted { ill(f"`{b.op.name()}` does not admit its ordering") };
+    let Value::Atomic(a) = reached(m, args[0]) else { ill("a borrow is of no `Atomic`") };
+    let v = match k {
+        Load => load(m, a, o),
+        Store => {
+            let v = as_held(m, a, args[1]);
+            store(m, a, v, o);
+            Value::Unit
+        },
+        CompareExchange | CompareExchangeWeak => {
+            let fails = ordering(m, args[4]);
+            if !fails_under(fails, o) { ill(f"`{b.op.name()}` does not admit its orderings") };
+            let (old, next) = (as_held(m, a, args[1]), as_held(m, a, args[2]));
+            // One that succeeds may go after an older store of `old`; a failed one reads the latest.
+            // The weak one never fails where the other would not.
+            let at = goes_after(m, a, o, Some(old));
+            let was = m.sync.cells.at(a).stores[at.read].val;
+            let done = sync::same(was, old);
+            meets(m, a, at.read, if done { o } else { fails });
+            if done {
+                chain(m, a, at, next, o)
+            } else {
+                let now = m.sync.strands.now();
+                m.sync.cells.at_mut(a).see(at.read, now)
+            };
+            let was = loaded(m, was);
+            made(m, b.makes, if done { name::OK } else { name::ERR }, &[was])
+        },
+        _ => {
+            let at = goes_after(m, a, o, None);
+            let was = m.sync.cells.at(a).stores[at.read].val;
+            let next = changed(k, was, as_held(m, a, args[1]));
+            meets(m, a, at.read, o);
+            chain(m, a, at, next, o);
+            loaded(m, was)
+        },
+    };
+    pause::after(m, v)
+}
+
+fn exchanges(k: Cell) -> Bool {
+    k is CompareExchange | CompareExchangeWeak
+}
+
+// Whether a failed exchange may have ordering `fails` where a successful one has `o`: no stronger.
+fn fails_under(fails: Ordering, o: Ordering) -> Bool {
+    match fails {
+        Relaxed => true,
+        Release | AcqRel => false,
+        Acquire => !(o is Relaxed | Release),
+        SeqCst => o is SeqCst,
+    }
+}
+
+// The orderings, as the prelude declares them.
+const ORDERINGS: [Ordering; 5] = [Relaxed, Acquire, Release, AcqRel, SeqCst];
+
+fn ordering(m: &Machine, v: Value) -> Ordering with Alloc, Panic, Throw<Stopped> {
+    let Value::Obj(o) = v else { ill("an atomic ordering is no `Ordering`") };
+    let Is::Data(s) = m.mem.obj(o).is else { ill("an atomic ordering is no `Ordering`") };
+    let s = m.code.shape(s);
+    if s.name != name::ORDERING { ill("an atomic ordering is no `Ordering`") };
+    ORDERINGS.get(usize::from(s.variant ?? 5)).copied() ?? ill("an unknown `Ordering`")
+}
+
+// What `v` borrows, past every reference on the way.
+fn reached(m: &mut Machine, v: Value) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+    let v = v;
+    while v is Value::Ref(_, _) {
+        // A reference may be on a way that leads back to it.
+        m.pay(1);
+        let f = place::follow(m, v);
+        if let Spot::At(a) = f.spot {
+            passed(m, a, f.zone.by);
+            v = m.mem.get(a)
+        }
+    };
+    v
+}
+
+// `v` as cell `a` holds its values: an unsuffixed number is of the cell's type.
+fn as_held(m: &Machine, a: CellId, v: Value) -> Value with Alloc, Panic, Throw<Stopped> {
+    match (m.sync.cells.at(a).latest(), v) {
+        (Value::Num(t, _), Value::Int(n)) => Value::Num(t, wrapped(t, n.wrap::<u64>())),
+        (Value::Num(t, _), Value::Num(u, _)) if t == u => v,
+        (Value::Int(_), Value::Int(_)) => v,
+        (Value::Bool(_), Value::Bool(_)) => v,
+        (was, _) if is_pointer(was) && is_pointer(v) => v,
+        _ => ill("an operand is not of its `Atomic`'s type"),
+    }
+}
+
+fn is_pointer(v: Value) -> Bool {
+    v is Value::Ptr(_) | Value::Addr(_, _)
+}
+
+// `v` as it leaves a cell. Every holder of the cell may have stored it, so a pointer is based on no
+// borrow the running code has.
+fn loaded(m: &mut Machine, v: Value) -> Value with Alloc, Panic {
+    if let Value::Ptr(p) = v { Value::Ptr(p.based(m.ways.stored())) } else { v }
+}
+
+fn changed(k: Cell, was: Value, v: Value) -> Value with Alloc, Throw<Stopped> {
+    match (was, v) {
+        _ if k is Swap => v,
+        (Value::Int(x), Value::Int(y)) => {
+            Value::Int(worked(k, x.wrap::<u64>(), y.wrap::<u64>(), x < y).wrap::<i64>())
+        },
+        (Value::Num(t, x), Value::Num(_, y)) => {
+            let less = match t {
+                I8 | I16 | I32 | I64 | Isize => x.wrap::<Int>() < y.wrap::<Int>(),
+                _ => x < y,
+            };
+            Value::Num(t, wrapped(t, worked(k, x, y, less)))
+        },
+        (Value::Bool(x), Value::Bool(y)) if k is And | Or | Xor => {
+            Value::Bool(worked(k, bit(x), bit(y), false) != 0)
+        },
+        _ => ill("a `fetch` built-in takes an `Atomic` integer"),
+    }
+}
+
+fn bit(b: Bool) -> u64 {
+    if b { 1 } else { 0 }
+}
+
+// `less`: whether `x` is below `y` at their type.
+fn worked(k: Cell, x: u64, y: u64, less: Bool) -> u64 {
+    match k {
+        Add => x +% y,
+        Sub => x -% y,
+        And => x & y,
+        Or => x | y,
+        Xor => x ^ y,
+        Max => if less { y } else { x },
+        Min => if less { x } else { y },
+        _ => y,
+    }
+}
+
+// How many stores a cell keeps from now on: one, while no load may read another than the latest.
+fn kept(m: &Machine) -> usize with Choose {
+    if m.sync.strands.many() && spare(Choice::StaleRead) != 0 { KEPT } else { 1 }
+}
+
+// Reads a store of cell `a`: the latest, unless the run takes an older one that the running strand
+// does not know to be overwritten.
+fn load(m: &mut Machine, a: CellId, o: Ordering) -> Value with Alloc, Panic, Watch, Choose {
+    let left = spare(Choice::StaleRead);
+    let i = m.sync.cells.at(a).last();
+    if left != 0 {
+        let s = &m.sync.strands;
+        let cell = m.sync.cells.at(a);
+        // Once nothing is left to choose, only what the read answers and orders tells it apart.
+        let older = cell.older(cell.floor(s, o is SeqCst), s, left == 1);
+        let k = far(m, Choice::StaleRead, Choice::Older, older.len());
+        if k != 0 {
+            i = older[k - 1];
+            Watch.noted(m, Noted::Back(m.sync.cells.at(a).last() - i))
+        };
+        let now = m.sync.strands.now();
+        m.sync.cells.at_mut(a).see(i, now)
+    };
+    meets(m, a, i, o);
+    let v = m.sync.cells.at(a).stores[i].val;
+    loaded(m, v)
+}
+
+// An atomic read under `o` met store `i` of cell `a`.
+fn meets(m: &mut Machine, a: CellId, i: usize, o: Ordering) with Alloc, Panic {
+    let l = m.sync.cells.at(a).stores[i].carries;
+    m.sync.strands.met(o, l)
+}
+
+// Stores `v` in cell `a`: last, unless the run puts it before stores that the running strand does
+// not know of. A `SeqCst` store is the last of its cell and of the `SeqCst` order.
+fn store(m: &mut Machine, a: CellId, v: Value, o: Ordering) with Alloc, Panic, Watch, Choose {
+    let kept = kept(m);
+    let left = if kept == 1 || o is SeqCst { 0 } else { spare(Choice::StoreOrder) };
+    let now = m.sync.strands.now();
+    let places: Buf<usize> = if left == 0 {
+        Buf::new()
+    } else {
+        let cell = m.sync.cells.at(a);
+        cell.places(cell.floor(&m.sync.strands, false))
+    };
+    let l = EMPTY;
+    m.sync.strands.carried(o, &mut l);
+    if left == 1 {
+        // Each place leaves the latest store the latest, which this one may be like.
+        let cell = m.sync.cells.at(a);
+        let last = &cell.stores[cell.last()];
+        let like = sync::same(last.val, v) && m.sync.strands.same(last.carries, l);
+        places.truncate(if like { 0 } else { 1 })
+    };
+    let k = far(m, Choice::StoreOrder, Choice::Older, places.len());
+    let last = m.sync.cells.at(a).stores.len();
+    let at = if k == 0 { last } else { places[k - 1] };
+    if k != 0 { Watch.noted(m, Noted::Back(last - at)) };
+    let how = How { sc: o is SeqCst, chained: false };
+    m.sync.cells.at_mut(a).put(at, v, l, now, how, kept, &mut m.sync.strands)
+}
+
+// The store a read that writes reads, and how many its cell keeps after.
+struct After: forget copy {
+    read: usize,
+    kept: usize,
+}
+
+// Where a read that writes goes: after the latest store of cell `a`, unless the run puts it right
+// after an older one, of `old` where that is asked, and so before stores that the running strand
+// does not know of.
+fn goes_after(m: &mut Machine, a: CellId, o: Ordering, old: Option<Value>) -> After with
+    Alloc,
+    Panic,
+    Watch,
+    Choose,
+{
+    let kept = kept(m);
+    let cell = m.sync.cells.at(a);
+    let last = After { read: cell.last(), kept };
+    let left = if kept == 1 || o is SeqCst { 0 } else { spare(Choice::StoreOrder) };
+    if left == 0 { return last };
+    let s = &m.sync.strands;
+    let places = cell.places(cell.floor(s, false));
+    if let Some(v) = old { places.retain(|p| sync::same(cell.stores[*p - 1].val, v)) };
+    if left == 1 { places = cell.apart(&places, s) };
+    let k = far(m, Choice::StoreOrder, Choice::Older, places.len());
+    if k == 0 { return last };
+    Watch.noted(m, Noted::Back(m.sync.cells.at(a).stores.len() - places[k - 1]));
+    After { read: places[k - 1] - 1, kept }
+}
+
+// Stores `v` right after the store that was read, whose clock it carries on.
+fn chain(m: &mut Machine, a: CellId, at: After, v: Value, o: Ordering) with Alloc, Panic {
+    let now = m.sync.strands.now();
+    let l: ClockId = m.sync.strands.copied(m.sync.cells.at(a).stores[at.read].carries);
+    m.sync.strands.carried(o, &mut l);
+    let how = How { sc: o is SeqCst, chained: true };
+    m.sync.cells.at_mut(a).put(at.read + 1, v, l, now, how, at.kept, &mut m.sync.strands)
+}
+
+// `fence(o)`. A `SeqCst` one has a place in the `SeqCst` order besides, between what it acquires and
+// what it releases.
+fn fence(m: &mut Machine, o: Ordering) with Alloc, Panic, Choose {
+    if !(o is SeqCst) || spare(Choice::StaleRead) == 0 { return m.sync.strands.fence(o) };
+    m.sync.strands.fence(Acquire);
+    for a in m.sync.cells.ids() { m.sync.cells.at_mut(a).fenced(&m.sync.strands) };
+    m.sync.strands.fence(Release)
+}
+
+// An op of the root's `Lock`.
+pub fn lock(m: &mut Machine, op: Name, args: &[Value]) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    reserve World,
+{
+    let c = m.code;
+    if c.names.text(op) != b"with_lock" { ill(f"`Lock` has no op `{c.names.text(op)}`") };
+    let [x, f] = args else { ill("`with_lock` takes a mutex and a callback") };
+    let Value::Mutex(x) = reached(m, *x) else { ill("a borrow is of no `Mutex`") };
+    if m.sync.mutexes.at(x).gone { ill("a mutex is locked that is no more") };
+    let n = m.sync.sections.push(Section { mutex: x, waits: Some(*f) });
+    m.push_bare(On::Rest(Family::Sync, n));
+    enters(m, n);
+    Next::Go
+}
+
+// The section of row `n`, whose frame is on top, takes its mutex and runs its callback, or waits
+// for the mutex.
+fn enters(m: &mut Machine, n: u32) with Alloc, Panic, Throw<Stopped>, Watch, Choose {
+    let Section { mutex: x, waits } = *m.sync.sections.at(n);
+    let Some(f) = waits else { ill("a critical section is entered twice") };
+    if !free(m, x) {
+        m.mode = Mode::Give(Value::Unit);
+        return thread::block(m, Wait::Lock(x))
+    };
+    m.sync.sections.at_mut(n).waits = None;
+    m.sync.mutexes.at_mut(x).by = Some(m.tasks.now);
+    let row = m.sync.mutexes.at(x);
+    let (l, guards) = (row.clock, row.guards);
+    m.sync.strands.acquire(l);
+    locked(m, x, true);
+    let by = m.ways.plain(true);
+    call::apply(m, f, &[Value::Ref(guards.at(0), by)]);
+    thread::point(m)
+}
+
+// Whether no thread holds mutex `x`.
+pub fn free(m: &Machine, x: MutexId) -> Bool with Panic {
+    m.sync.mutexes.at(x).by.is_none()
+}
+
+fn unlock(m: &mut Machine, n: u32) with Alloc, Panic, Watch {
+    let x = m.sync.sections.at(n).mutex;
+    locked(m, x, false);
+    let row = m.sync.mutexes.at_mut(x);
+    row.by = None;
+    m.sync.strands.release(&mut row.clock)
+}
+
+// The thread that waited for a mutex has it, or a critical section ends with `v`.
+pub fn given(m: &mut Machine, n: u32, v: Value) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    reserve World,
+{
+    if m.sync.sections.at(n).waits.is_some() { return enters(m, n) };
+    unlock(m, n);
+    m.pop();
+    m.mode = Mode::Give(v);
+    pause::point(m, v);
+    thread::point(m)
+}
+
+// An abort leaves a critical section, whose mutex is given up on the way (R-LockEnvelope).
+pub fn left(m: &mut Machine, n: u32) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    reserve Choose,
+    reserve World,
+{
+    if m.sync.sections.at(n).waits.is_none() { unlock(m, n) };
+    m.pop();
+}
+
+// Mutex `x` is destroyed and gives what it guarded; `None` if it was already.
+pub fn emptied(m: &mut Machine, x: MutexId) -> Option<Value> with Alloc, Panic {
+    let row = m.sync.mutexes.at_mut(x);
+    if row.gone { return None };
+    row.gone = true;
+    let guards = row.guards;
+    let v = m.mem.put(guards.at(0), Value::Void);
+    m.mem.end(guards, End::Scope);
+    Some(v)
+}
+
+// What mutex `x` guards; `None` once it was destroyed.
+pub fn guarded(m: &Machine, x: MutexId) -> Option<Value> with Panic {
+    let row = m.sync.mutexes.at(x);
+    if row.gone { return None };
+    Some(m.mem.get(row.guards.at(0)))
+}

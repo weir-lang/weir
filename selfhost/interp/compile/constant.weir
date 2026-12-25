@@ -1,0 +1,150 @@
+// Constants: a `const`'s value, evaluated once, and a borrow of one or of a literal, which is
+// static storage (docs/core.md R-Comptime, W-Const).
+use std::buf::{Buf};
+use ast::{Expr, Item, Mutability};
+use check::decl;
+use check::decl::{EffectAt};
+use check::types::{ConstId, ERROR, Inst, TyId, UNIT};
+use elab::name;
+use elab::name::{Name};
+use interp::code::{Constant, Known, Op, ProcId, RESULT, Reg, Step, What};
+use interp::compile::call::{body};
+use interp::compile::cx::{Bind, Cx, Here, Job};
+use interp::compile::expr::{expr, field_ty, fit};
+use interp::compile::uses::{bare, settled};
+use interp::trees::{Site, Trees};
+use table::{List, Row, Span};
+
+// The `const` that `n` names.
+fn named(cc: &Cx, n: Name) -> Option<ConstId> {
+    if let Some(decl::Item::Const(k)) = cc.decls.prog.item(n) { Some(k) } else { None }
+}
+
+// The row of `const` `k`, written at `at`, whose code is still to be compiled where this asks for it
+// first.
+pub fn row(cc: &mut Cx, k: ConstId, at: Site) -> Row<Constant> with Alloc, Panic {
+    if let Some(&i) = cc.consts.get(&k) { return i };
+    let p = cc.proc(cc.decls.prog.constant(k).name, What::Const);
+    let i = added(cc, p);
+    cc.consts.insert(k, i);
+    cc.todo.push((p, Job::Const(k, at)));
+    i
+}
+
+// Has the value of `const` `n` found, which a fact names.
+pub fn counted(cc: &mut Cx, n: Name) with Alloc, Panic {
+    if let Some(k) = named(cc, n) {
+        used(cc, k);
+    }
+}
+
+// As `row`, of one that the code names.
+fn used(cc: &mut Cx, k: ConstId) -> Option<Row<Constant>> with Alloc, Panic {
+    let at = cc.items.get(&cc.decls.prog.constant(k).name).copied()?;
+    Some(row(cc, k, at))
+}
+
+fn added(cc: &mut Cx, proc: ProcId) -> Row<Constant> with Alloc, Panic {
+    cc.out.consts.push(Constant { proc, is: Known::Not })
+}
+
+// The value of `const` `n`; `None` where `n` names none.
+pub fn constant(cc: &mut Cx, n: Name, to: Reg) -> Option<TyId> with Alloc, Panic {
+    let k = named(cc, n)?;
+    let i = used(cc, k)?;
+    cc.emit(Op::Const(to, i));
+    Some(cc.at(cc.decls.prog.constant(k).ty))
+}
+
+// The code of `const` `k`: its initialiser, which names the compile-time root's capabilities by
+// their effects.
+pub fn initialiser(cc: &mut Cx, t: &Trees, p: ProcId, k: ConstId, at: Site) with Alloc, Panic {
+    let row = cc.decls.prog.constant(k);
+    let Item::Const(d) = t.item(at) else { return };
+    cc.enter(row.name, Span::none());
+    cc.here = Here::new(Inst::new(), UNIT);
+    cc.here.ret = cc.at(row.ty);
+    cc.here.own = at.tree is Own;
+    cc.here.settled = settled(&mut cc.decls.names, &d.body);
+    cc.here.line = d.line;
+    if cc.out.comptime.is_empty() {
+        for n in [name::ALLOC, name::FREE, name::PANIC] {
+            if let Some(effect) = cc.decls.prog.effect_named(n) {
+                cc.out.comptime.push(EffectAt { effect, args: List(0) })
+            }
+        }
+    };
+    for i in 0..cc.out.comptime.len() {
+        let e = cc.out.comptime[i];
+        let r = cc.temp();
+        cc.bind(cc.decls.prog.effect(e.effect).name, Bind::Cap(r, Some(e)))
+    };
+    let takes = cc.here.next - 1;
+    cc.here.first = cc.mark();
+    body(cc, &d.body);
+    cc.finish(p, takes, 0)
+}
+
+// `&x` where `x` is written as no place: a literal, a `const` or a field of one, a variant. `want`:
+// the type wanted of `x`.
+pub fn borrowed(cc: &mut Cx, m: Mutability, x: &Expr, want: Option<TyId>, to: Reg) -> TyId with
+    Alloc,
+    Panic,
+{
+    let fields: Buf<Name> = Buf::new();
+    let of = bare(x);
+    while let Expr::Field(y, f) = of {
+        fields.push(cc.name(f));
+        of = bare(y)
+    };
+    let known: Option<(Row<Constant>, TyId)> = match of {
+        Expr::Const(n) | Expr::Var(n) => {
+            let n = cc.name(n);
+            match named(cc, n) {
+                Some(k) => {
+                    let ty = cc.at(cc.decls.prog.constant(k).ty);
+                    used(cc, k).map(|i| (i, ty))
+                },
+                None => None,
+            }
+        },
+        _ => None,
+    };
+    let (k, ty) = known ?? {
+        fields.clear();
+        written(cc, x, want)
+    };
+    if fields.is_empty() {
+        cc.emit(Op::Static(to, k, m));
+    } else {
+        let r = cc.temp();
+        cc.emit(Op::Static(r, k, m));
+        let steps: Buf<Step> = Buf::new();
+        steps.push(Step::Deref(None));
+        for f in fields.iter().rev() {
+            steps.push(Step::Field(*f));
+            ty = field_ty(cc, ty, *f)
+        };
+        let p = cc.place(r, &steps);
+        cc.emit(Op::Lend(to, m, p));
+        cc.free(r)
+    };
+    cc.lent(m, ty)
+}
+
+// The constant that `x` writes: its row, and its type. Its code is its own, at the type arguments of
+// the code around.
+fn written(cc: &mut Cx, x: &Expr, want: Option<TyId>) -> (Row<Constant>, TyId) with Alloc, Panic {
+    let p = cc.proc(name::NONE, What::Const);
+    let inst = replace(&mut cc.here.inst, Inst::new());
+    let around = replace(&mut cc.here, Here::new(inst, ERROR));
+    cc.here.own = around.own;
+    cc.here.line = around.line;
+    let ty = expr(cc, x, want, RESULT);
+    if let Some(u) = want { fit(cc, RESULT, u, ty) };
+    cc.emit(Op::Return);
+    cc.finish(p, 0, 0);
+    around.inst = replace(&mut cc.here.inst, Inst::new());
+    cc.here = around;
+    (added(cc, p), ty)
+}

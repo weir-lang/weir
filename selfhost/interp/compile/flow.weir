@@ -1,0 +1,446 @@
+// Blocks, loops and handlers, and what leaves them: an exit ends what the registers hold down to where
+// it goes, a stretch for each frame that it takes off.
+use std::buf::{Buf};
+use std::string::{String};
+use ast;
+use ast::{Block, Expr, Guard, Stmt};
+use check::decl::{Item};
+use check::types::{ERROR, INT, NEVER, Ty, TyId, UNIT};
+use elab::name::{Name};
+use interp::code::{Driver, Op, Pc, RESULT, Reg};
+use interp::code::{Waste, With};
+use interp::compile::call;
+use interp::compile::cx::{Around, Bind, Cx, Leave, count};
+use interp::compile::expr::{consumed, ended, expr, fit, known, operand, operands, parts};
+use interp::compile::identity;
+use interp::compile::limit;
+use interp::compile::shape;
+use interp::compile::uses::{bare};
+use interp::value::{Value};
+use table::{List};
+
+pub fn block(cc: &mut Cx, b: &Block, want: Option<TyId>, to: Reg) -> TyId with Alloc, Panic {
+    let tail = replace(&mut cc.here.tail, false);
+    let base = cc.mark();
+    let scope = cc.here.seen.len();
+    let regions = cc.decls.open();
+    let never = false;
+    for s in &b.stmts {
+        match s {
+            Stmt::Let(l) => {
+                let r = cc.temp();
+                let was = cc.here.line;
+                if l.line != 0 { cc.here.line = l.line };
+                let written = if let Some(ty) = &l.ty { cc.written(&**ty) } else { ERROR };
+                let ty = if bare(&l.init) is Expr::Uninit {
+                    cc.out.unset = true;
+                    unset(cc, written, r, 0);
+                    written
+                } else {
+                    let got = expr(cc, &l.init, known(written), r);
+                    never |= got == NEVER;
+                    fit(cc, r, written, got);
+                    if let Some(ty) = &l.ty {
+                        limit::handed(cc, r, ty);
+                        identity::typed(cc, r, &l.name, ty, written)
+                    };
+                    if written == ERROR { got } else { written }
+                };
+                cc.here.line = was;
+                let n = cc.name(&l.name);
+                local(cc, n, r, ty)
+            },
+            Stmt::Expr(e) => {
+                let r = cc.temp();
+                never |= expr(cc, e, None, r) == NEVER;
+                cc.emit(Op::Drop(r, Waste::Statement));
+                cc.free(r)
+            },
+        }
+    };
+    let ty = match &b.tail {
+        Some(e) => {
+            cc.here.tail = tail;
+            expr(cc, e, want, to)
+        },
+        None => {
+            cc.lit(to, Value::Unit);
+            UNIT
+        },
+    };
+    let was = cc.here.line;
+    if b.end != 0 { cc.here.line = b.end };
+    ends(cc, base);
+    cc.here.line = was;
+    cc.free(base);
+    cc.here.seen.truncate(scope);
+    cc.decls.close(regions);
+    if never { NEVER } else { ty }
+}
+
+// Runs `b` for what it does alone.
+pub fn wasted(cc: &mut Cx, b: &Block, why: Waste) with Alloc, Panic {
+    let r = cc.temp();
+    block(cc, b, Some(UNIT), r);
+    cc.emit(Op::Drop(r, why));
+    cc.free(r)
+}
+
+// Structs in one another past here hold themselves, which only an unchecked program writes.
+const DEEPEST: u32 = 32;
+
+// Storage for a `t` in `to`, a struct's in its parts already, so that each is set by itself (R-Init).
+fn unset(cc: &mut Cx, t: TyId, to: Reg, depth: u32) with Alloc, Panic {
+    let whole = parts(cc, t, None);
+    if let (Some(s), false) = (shape::shape(cc, t, None), whole.is_empty() || depth == DEEPEST) {
+        let from = cc.temps(count(whole.len()));
+        for &u in &whole, i in 0u32.. { unset(cc, u, from.after(i), depth + 1) };
+        cc.emit(Op::Make(to, s, from));
+        cc.free(from)
+    } else {
+        cc.lit(to, Value::Uninit(t))
+    }
+}
+
+// Names the value of `r` as local `n`.
+pub fn local(cc: &mut Cx, n: Name, r: Reg, ty: TyId) with Alloc, Panic {
+    if cc.here.settled.contains(&n) {
+        let t = cc.say_name(n);
+        cc.emit(Op::Settle(r, t));
+    };
+    identity::hides(cc, n, ty);
+    cc.bind(n, Bind::Local(r, ty))
+}
+
+// Ends the registers from `base` on.
+pub fn ends(cc: &mut Cx, base: Reg) with Alloc, Panic {
+    let n = cc.here.next - base.0;
+    if n != 0 {
+        cc.emit(Op::End(base, n));
+    }
+}
+
+// `loop`: what a `break` gives it is its value, of a type nothing here says.
+pub fn forever(cc: &mut Cx, l: &ast::LoopExpr, to: Reg) -> TyId with Alloc, Panic {
+    let label = cc.label(&l.label);
+    let id = begin_loop(cc, label, to);
+    let start = cc.pc();
+    wasted(cc, &l.body, Waste::LoopBody);
+    cc.emit(Op::Jump(start));
+    end_loop(cc, id, start);
+    ERROR
+}
+
+// Begins a loop whose value goes to `to`; its number.
+pub fn begin_loop(cc: &mut Cx, label: Option<Name>, to: Reg) -> u32 with Alloc, Panic {
+    let id = cc.here.loops;
+    cc.here.loops += 1;
+    let base = cc.mark();
+    cc.here.around.push(Around::Loop { label, to, base, id });
+    id
+}
+
+// The loop `id` ends at the next op, and goes on at `again`.
+pub fn end_loop(cc: &mut Cx, id: u32, again: Pc) with Alloc, Panic {
+    cc.here.around.pop();
+    let end = cc.pc();
+    for i in 0..cc.here.leaves.len() {
+        let l = cc.here.leaves[i];
+        if l.of == id { cc.aim(l.at, if l.again { again } else { end }) }
+    };
+    cc.here.leaves.retain(|l| l.of != id)
+}
+
+pub fn counted(cc: &mut Cx, l: &ast::ForExpr, to: Reg) -> TyId with Alloc, Panic {
+    let state = cc.temps(2);
+    let s = expr(cc, &*l.lo, None, state);
+    let u = expr(cc, &*l.hi, if s == INT { None } else { known(s) }, state.after(1));
+    let ty = if s == INT { u } else { s };
+    cc.emit(Op::Count(state));
+    let label = cc.label(&l.label);
+    cc.lit(to, Value::Unit);
+    // A `Buf` of bytes is dropped in one step, whatever its length.
+    let emptied = if let Some(p) = emptied(l) {
+        let r = cc.temp();
+        expr(cc, p, None, r);
+        let at = cc.emit(Op::Empty(state, r, Pc(0), l.inclusive));
+        cc.free(r);
+        Some(at)
+    } else {
+        None
+    };
+    let id = begin_loop(cc, label, to);
+    let x = cc.temp();
+    let again = cc.emit(Op::Next(state, x, Pc(0), l.inclusive));
+    let scope = cc.here.seen.len();
+    let n = cc.name(&l.var);
+    local(cc, n, x, ty);
+    wasted(cc, &l.body, Waste::LoopBody);
+    ends(cc, x);
+    cc.emit(Op::Jump(again));
+    cc.here.seen.truncate(scope);
+    cc.free(x);
+    cc.land(again);
+    end_loop(cc, id, again);
+    if let Some(at) = emptied { cc.land(at) };
+    cc.free(state);
+    UNIT
+}
+
+// `p`, a name or a field of one, where all that `l` does is `destroy_raw(ptr_offset(p, x))`, `x` its
+// number.
+fn emptied(l: &ast::ForExpr) -> Option<&{l} Expr> {
+    if !l.body.stmts.is_empty() { return None };
+    let Expr::Call(d) = bare(l.body.tail.as_ref()?) else { return None };
+    if !d.callee.eq_str("destroy_raw") { return None };
+    let Expr::Call(o) = bare(d.args.first()?) else { return None };
+    if !o.callee.eq_str("ptr_offset") || o.args.len() != 2 { return None };
+    let Expr::Var(x) = bare(o.args.last()?) else { return None };
+    if *x != l.var { return None };
+    let p = bare(o.args.first()?);
+    let plain = match p {
+        Expr::Var(_) => true,
+        Expr::Field(b, _) => bare(b) is Expr::Var(_),
+        _ => false,
+    };
+    if plain { Some(p) } else { None }
+}
+
+// The code leaves what is around it down to loop `until`, or down to register `first` of the whole
+// proc: ends what the registers hold, a stretch for each frame it takes off.
+fn exits(cc: &mut Cx, until: Option<u32>, first: Reg) with Alloc, Panic {
+    let top = cc.here.next;
+    let stretch = |cc: &mut Cx, from: Reg, top: u32| {
+        if from.0 < top {
+            cc.emit(Op::End(from, top - from.0));
+        }
+    };
+    let i = cc.here.around.len();
+    while 0 < i {
+        i -= 1;
+        match cc.here.around[i] {
+            Around::Loop { base, id, .. } => if Some(id) == until {
+                stretch(cc, base, top);
+                return
+            },
+            Around::Frame(floor) => {
+                stretch(cc, floor, top);
+                cc.emit(Op::Pop);
+                top = floor.0
+            },
+            Around::With(floor) => {
+                stretch(cc, floor, top);
+                cc.emit(Op::Quit);
+                top = floor.0
+            },
+            Around::Literal { floor, row, n } => {
+                stretch(cc, floor, top);
+                cc.emit(Op::Pop);
+                cc.emit(Op::Unbuild(row, n));
+                top = floor.0
+            },
+            Around::Guard => {
+                cc.emit(Op::Escape);
+                return
+            },
+            Around::Branch => {
+                cc.ill("a `return` out of a `par` branch");
+                return
+            },
+        }
+    };
+    stretch(cc, first, top)
+}
+
+// `break` and `continue`.
+pub fn leaves(cc: &mut Cx, l: &Option<String>, x: &Option<Box<Expr>>, again: Bool) -> TyId with
+    Alloc,
+    Panic,
+{
+    let label = cc.label(l);
+    let found: Option<(Reg, u32)> = None;
+    for a in &cc.here.around {
+        if let Around::Loop { label: own, to, id, .. } = *a {
+            if label.is_none() || own == label { found = Some((to, id)) }
+        }
+    };
+    let Some((to, id)) = found else {
+        return cc.ill("a `break` or `continue` outside any enclosing target")
+    };
+    if !again {
+        match x {
+            Some(x) => {
+                expr(cc, x, None, to);
+            },
+            None => cc.lit(to, Value::Unit),
+        }
+    };
+    exits(cc, Some(id), RESULT);
+    let at = cc.emit(Op::Jump(Pc(0)));
+    cc.here.leaves.push(Leave { of: id, at, again });
+    NEVER
+}
+
+// `return x`.
+pub fn returned(cc: &mut Cx, x: &Option<Box<Expr>>) -> TyId with Alloc, Panic {
+    let ret = cc.here.ret;
+    match x {
+        Some(x) => {
+            cc.here.tail = cc.here.hand.is_some();
+            let got = expr(cc, x, Some(ret), RESULT);
+            fit(cc, RESULT, ret, got)
+        },
+        None => cc.lit(RESULT, Value::Unit),
+    };
+    exits(cc, None, cc.here.first);
+    cc.emit(Op::Return);
+    NEVER
+}
+
+// `b` inside the frame the op before pushed.
+pub fn framed(cc: &mut Cx, b: &Block, floor: Reg, want: Option<TyId>, to: Reg) -> TyId with
+    Alloc,
+    Panic,
+{
+    cc.here.around.push(Around::Frame(floor));
+    let ty = block(cc, b, want, to);
+    cc.here.around.pop();
+    cc.emit(Op::Pop);
+    ty
+}
+
+pub fn installed(cc: &mut Cx, w: &ast::WithExpr, want: Option<TyId>, to: Reg) -> TyId with
+    Alloc,
+    Panic,
+{
+    let n = cc.name(&w.handler);
+    let Some(Item::Handler(h)) = cc.decls.prog.item(n) else {
+        return cc.ill(f"no handler `{w.handler}`")
+    };
+    let decl = cc.decls.prog.handler(h);
+    if decl.caps.count() != w.caps.len() || decl.fields.count() != w.args.len() {
+        return cc.ill(f"`{w.handler}` is given other operands than it takes")
+    };
+    let args = cc.written_all(&w.targs);
+    let at = shape::handler(cc, h, args);
+    if decl.serves.is_some() && cc.out.handler(at).serves.is_none() {
+        let what = f"the region of `{w.handler}` is no capability's of its own";
+        return cc.ill(what)
+    };
+    let cap = cc.temp();
+    let from = call::caps(cc, &w.caps);
+    let wants = cc.takes(decl.fields, decl.tparams, args);
+    operands(cc, &w.args, &wants);
+    identity::given(cc, &w.targs, args);
+    let row = cc.out.withs.push(With {
+        handler: at,
+        cap,
+        from,
+        to,
+        after: Pc(0),
+        canonical: false,
+    });
+    cc.emit(Op::With(row));
+    cc.free(from);
+    let scope = cc.here.seen.len();
+    let name = cc.name(&w.cap);
+    let effect = cc.out.handler(at).effect;
+    cc.bind(name, Bind::Cap(cap, Some(effect)));
+    cc.here.around.push(Around::With(from));
+    let r = cc.temp();
+    let ty = block(cc, &w.body, want, r);
+    cc.emit(Op::Yield(r));
+    cc.here.around.pop();
+    cc.here.seen.truncate(scope);
+    cc.free(cap);
+    cc.out.withs.at_mut(row).after = cc.pc();
+    ty
+}
+
+// `with r { … }`.
+pub fn activated(cc: &mut Cx, a: &ast::ActivateExpr, want: Option<TyId>, to: Reg) -> TyId with
+    Alloc,
+    Panic,
+{
+    let n = cc.name(&a.region);
+    let Some(Bind::Local(r, _)) = cc.lookup(n) else {
+        return cc.ill(f"`{a.region}` is not a region owner in scope")
+    };
+    // The owner is met here, whatever the block takes from it.
+    cc.emit(Op::Activate(r));
+    cc.bind(n, Bind::Active);
+    let ty = block(cc, &a.body, want, to);
+    cc.here.seen.pop();
+    ty
+}
+
+// `o.body on_abort …`: the guard's code is where an abort of the body goes on.
+pub fn guarded(cc: &mut Cx, o: &ast::OnAbortExpr, want: Option<TyId>, to: Reg) -> TyId with
+    Alloc,
+    Panic,
+{
+    let floor = cc.mark();
+    let guard = cc.emit(Op::Guard(Pc(0), floor));
+    cc.here.around.push(Around::Frame(floor));
+    let ty = expr(cc, &o.body, want, to);
+    cc.here.around.pop();
+    cc.emit(Op::Pop);
+    let over = cc.emit(Op::Jump(Pc(0)));
+    cc.land(guard);
+    match &o.guard {
+        Guard::Block(b) => {
+            cc.here.around.push(Around::Guard);
+            wasted(cc, b, Waste::Cleanup);
+            cc.here.around.pop();
+        },
+        Guard::Canonical(n) => {
+            let r = cc.temp();
+            let row = ended(cc, n, &None, r);
+            cc.emit(Op::Consume(row));
+            cc.free(r)
+        },
+    };
+    cc.emit(Op::Guarded);
+    cc.land(over);
+    ty
+}
+
+// `resume k(x)`.
+pub fn resumed(cc: &mut Cx, tail: Bool, k: &String, x: &Expr, to: Reg) -> TyId with Alloc, Panic {
+    let (r, n) = consumed(cc, k);
+    let want = match cc.lookup(n) {
+        Some(Bind::Local(_, t)) => if let Ty::Cont(u, _) = cc.ty(t) { u } else { ERROR },
+        _ => ERROR,
+    };
+    let v = cc.temp();
+    operand(cc, x, want, v);
+    let ty = driven(cc, tail, r, Some(v), to);
+    cc.free(v);
+    ty
+}
+
+// `resume` of the continuation in `k` with what `x` holds, or `cancel` without. One that the clause
+// ends with runs once the clause's blocks have ended, its parameters alone still there.
+pub fn driven(cc: &mut Cx, tail: Bool, k: Reg, x: Option<Reg>, to: Reg) -> TyId with Alloc, Panic {
+    let Some(hand) = (if tail { cc.here.hand } else { None }) else {
+        let by = if cc.here.hand.is_some() { Driver::Within } else { Driver::Finally };
+        cc.emit(match x {
+            Some(x) => Op::Resume(k, x, to, by),
+            None => Op::Cancel(k, to, by),
+        });
+        return if x.is_some() { ERROR } else { UNIT }
+    };
+    cc.emit(Op::Driven(hand, k));
+    if let Some(x) = x {
+        cc.emit(Op::Move(hand.after(1), x));
+    };
+    exits(cc, None, hand.after(2));
+    cc.emit(match x {
+        Some(_) => Op::Resume(hand, hand.after(1), RESULT, Driver::Last),
+        None => Op::Cancel(hand, RESULT, Driver::Last),
+    });
+    let first = cc.here.first;
+    cc.emit(Op::End(first, hand.0 - first.0));
+    cc.emit(Op::Return);
+    NEVER
+}

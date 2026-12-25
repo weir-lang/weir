@@ -1,0 +1,291 @@
+// Which schedules an exploration need not run: those that only reorder stretches of threads that
+// have nothing to do with each other (docs/core.md §4 "Sleep sets", after Godefroid 1996).
+//
+// A stretch is one thread's run from one scheduling point to the next, and what it touched says which
+// others it commutes with. Where the running thread could have gone on and another one went on
+// instead, it sleeps: until a stretch touches what its own next one does, to go on with it is to run
+// the path again that let it go on. Only going on sleeps. A switch costs one of the path's
+// preemptions, so the path that switched there may be the only one the bound allows.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::test::{assert};
+use interp::value::{AreaId, At, BoardId, CellId, InstId, MutexId, ObjId, QueueId};
+
+// What two threads may both reach.
+pub enum Key: forget copy {
+    Slot(At),
+    // The storage of an object: its slots reach it, its end changes it.
+    Obj(ObjId),
+    // Whether an instance is there to perform on, and the entries of its clauses.
+    Inst(InstId),
+    Entries(InstId),
+    // What a region's allocator knows.
+    Area(AreaId),
+    Atomic(CellId),
+    Mutex(MutexId),
+    Queue(QueueId),
+    Table(BoardId),
+    Device,
+}
+
+impl Eq for Key = DeriveEq;
+impl Hash for Key = DeriveHash;
+
+// Two that only add commute: neither sees what the other added.
+pub enum Touch: forget copy {
+    Read,
+    Add,
+    Write,
+}
+
+impl Eq for Touch = DeriveEq;
+
+// What a stretch did.
+struct Stretch {
+    keys: HashMap<Key, Touch>,
+    // It did what no key names, so it commutes with nothing.
+    unknown: Bool,
+    // It spent some of what a path may do rarely, which makes the order of the two count.
+    costly: Bool,
+}
+
+impl Stretch {
+    fn new() -> Stretch with Alloc {
+        Stretch { keys: HashMap::new(), unknown: false, costly: false }
+    }
+
+    // Two different touches of one key are a write.
+    fn touch(&mut self, k: Key, how: Touch) with Alloc {
+        let was = self.keys.get_or_insert(k, how);
+        if *was != how { *was = Touch::Write }
+    }
+
+    fn join(&mut self, o: &Stretch) with Alloc {
+        for (&k, &how) in &o.keys { self.touch(k, how) };
+        self.unknown |= o.unknown;
+        self.costly |= o.costly
+    }
+
+    fn clear(&mut self) with Free {
+        self.keys.clear();
+        self.unknown = false;
+        self.costly = false
+    }
+
+    // Whether the order of the two may count.
+    fn meets(&self, o: &Stretch) -> Bool {
+        if self.unknown || o.unknown { return true };
+        let (few, many) = if self.keys.len() <= o.keys.len() { (self, o) } else { (o, self) };
+        for (k, &a) in &few.keys {
+            if let Some(&b) = many.keys.get(k) { if a != b || a is Touch::Write { return true } }
+        }
+        false
+    }
+}
+
+// The stretch the running thread went on with at the point where the path had made `at` answers.
+struct Onward {
+    at: usize,
+    did: Stretch,
+}
+
+pub struct Sleep {
+    // The points of the path that went on, in order. A point reached by the same answers goes on
+    // the same way, so these outlive the run.
+    onward: Buf<Onward>,
+    // The point whose stretch is running.
+    going: Option<usize>,
+    // Threads that sleep, each with the row of the stretch it would go on with.
+    asleep: Buf<(u32, usize)>,
+    now: Stretch,
+    // Storage the running stretch made, which nothing else can reach before it ends.
+    own: HashSet<ObjId>,
+    // The handlers whose state it went through, which a borrow it makes may be of.
+    through: HashSet<InstId>,
+}
+
+// Slots touched together past this many count as their object.
+const WIDE: u32 = 64;
+
+impl Sleep {
+    pub fn new() -> Sleep with Alloc {
+        Sleep {
+            onward: Buf::new(),
+            going: None,
+            asleep: Buf::new(),
+            now: Stretch::new(),
+            own: HashSet::new(),
+            through: HashSet::new(),
+        }
+    }
+
+    // A path begins whose first `given` answers are another's but for the last.
+    pub fn begin(&mut self, given: usize) with Free {
+        // A point after the changed answer is another point now.
+        self.onward.retain(|p| p.at < given);
+        self.going = None;
+        self.asleep.clear();
+        self.fresh()
+    }
+
+    fn fresh(&mut self) with Free {
+        self.now.clear();
+        self.own.clear();
+        self.through.clear()
+    }
+
+    // Whether anything reads what the running stretch touches.
+    fn listens(&self) -> Bool {
+        self.going.is_some() || !self.asleep.is_empty()
+    }
+
+    pub fn touch(&mut self, k: Key, how: Touch) with Alloc {
+        if self.listens() { self.now.touch(k, how) }
+    }
+
+    pub fn slots(&mut self, a: At, n: u32, how: Touch) with Alloc, Panic {
+        if !self.listens() || self.own.contains(&a.obj) { return };
+        if WIDE < n { return self.now.touch(Key::Obj(a.obj), Touch::Write) };
+        self.now.touch(Key::Obj(a.obj), Touch::Read);
+        for i in 0..n { self.now.touch(Key::Slot(At { slot: a.slot + i, ..a }), how) }
+    }
+
+    pub fn begun(&mut self, o: ObjId) with Alloc {
+        if self.listens() {
+            self.own.insert(o);
+        }
+    }
+
+    pub fn ended(&mut self, o: ObjId) with Alloc {
+        if self.listens() && !self.own.contains(&o) { self.now.touch(Key::Obj(o), Touch::Write) }
+    }
+
+    pub fn goes_through(&mut self, i: InstId) with Alloc {
+        if self.listens() {
+            self.through.insert(i);
+        }
+    }
+
+    // It makes a borrow, which an entry of a clause of the state it is of may end.
+    pub fn borrows(&mut self) with Alloc {
+        for &i in &self.through { self.now.touch(Key::Entries(i), Touch::Read) }
+    }
+
+    pub fn unknown(&mut self) {
+        self.now.unknown = true
+    }
+
+    pub fn costly(&mut self) {
+        self.now.costly = true
+    }
+
+    // The running stretch ends: who sleeps and it had to do with wakes.
+    pub fn end(&mut self) with Alloc, Panic {
+        let kept: usize = 0;
+        for i in 0..self.asleep.len() {
+            let s = self.asleep[i];
+            if self.now.costly || self.onward[s.1].did.meets(&self.now) { continue };
+            self.asleep[kept] = s;
+            kept += 1
+        };
+        self.asleep.truncate(kept);
+        if let Some(p) = self.going.take() { self.onward[p].did.join(&self.now) };
+        self.fresh()
+    }
+
+    pub fn is_asleep(&self, thread: u32) -> Bool {
+        self.asleep.iter().any(|(t, _)| *t == thread)
+    }
+
+    // At the point after `at` answers the running thread goes on.
+    pub fn goes_on(&mut self, at: usize) with Alloc, Panic {
+        self.going = Some(match self.row(at) {
+            Some(p) => p,
+            None => {
+                self.onward.push(Onward { at, did: Stretch::new() });
+                self.onward.len() - 1
+            },
+        })
+    }
+
+    // At the point after `at` answers another goes on in place of `thread`, which sleeps. Where no
+    // path saw it go on, or going on is costly, it does not.
+    pub fn switched(&mut self, at: usize, thread: u32) with Alloc, Panic {
+        if let Some(p) = self.row(at) {
+            if !self.onward[p].did.costly { self.asleep.push((thread, p)) }
+        }
+    }
+
+    fn row(&self, at: usize) -> Option<usize> {
+        self.onward.binary_search_by_key(&at, |p| p.at).ok()
+    }
+}
+
+const X: Key = Key::Atomic(CellId(0));
+const Y: Key = Key::Atomic(CellId(1));
+
+// Thread 0 went on at a point and touched `x` so; at the same point of the next path thread 1 goes on
+// in its place and touches `y` so. Whether thread 0 still sleeps at the point after.
+fn sleeps(x: (Key, Touch), y: (Key, Touch)) -> Bool with Alloc, Panic {
+    let s = Sleep::new();
+    s.end();
+    s.goes_on(0);
+    s.touch(x.0, x.1);
+    s.end();
+    s.begin(1);
+    s.end();
+    s.switched(0, 0);
+    s.touch(y.0, y.1);
+    s.end();
+    s.is_asleep(0)
+}
+
+#[test]
+fn a_thread_sleeps_until_what_it_would_touch_is_touched() with Alloc, Panic {
+    assert(sleeps((X, Touch::Write), (Y, Touch::Write)), "two cells");
+    assert(sleeps((X, Touch::Read), (X, Touch::Read)), "two reads");
+    assert(sleeps((X, Touch::Add), (X, Touch::Add)), "two additions");
+    assert(!sleeps((X, Touch::Write), (X, Touch::Read)), "a write and a read");
+    assert(!sleeps((X, Touch::Add), (X, Touch::Read)), "an addition and a read");
+    assert(!sleeps((X, Touch::Write), (X, Touch::Write)), "two writes")
+}
+
+#[test]
+fn a_rare_choice_or_an_unnamed_touch_wakes_everyone() with Alloc, Panic {
+    let s = Sleep::new();
+    s.goes_on(0);
+    s.touch(X, Touch::Write);
+    s.end();
+    s.begin(1);
+    s.switched(0, 0);
+    s.costly();
+    s.end();
+    assert(!s.is_asleep(0), "the order of what is bounded counts");
+    s.begin(1);
+    s.switched(0, 0);
+    s.unknown();
+    s.end();
+    assert(!s.is_asleep(0), "it may have touched anything")
+}
+
+#[test]
+fn what_a_stretch_makes_and_wide_storage() with Alloc, Panic {
+    let s = Sleep::new();
+    let (mine, big) = (ObjId(3), ObjId(4));
+    s.goes_on(0);
+    s.begun(mine);
+    s.slots(mine.at(0), 1, Touch::Write);
+    s.slots(big.at(5), 1, Touch::Read);
+    s.end();
+    s.begin(1);
+    s.switched(0, 0);
+    s.slots(mine.at(0), 1, Touch::Write);
+    s.slots(big.at(6), 1, Touch::Write);
+    s.end();
+    assert(s.is_asleep(0), "storage of its own, and another slot");
+    s.slots(big.at(0), WIDE + 1, Touch::Read);
+    s.end();
+    assert(!s.is_asleep(0), "many slots at once are the whole object")
+}

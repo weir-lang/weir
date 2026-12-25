@@ -1,0 +1,412 @@
+// Expressions: each leaves its value in the register it is given and answers its type, as far as the
+// code says it: `ERROR` where it does not, which every type is.
+use std::buf::{Buf};
+use std::bytes::{parse_f32, parse_f64};
+use std::string::{String};
+use ast;
+use ast::{CapArg, Expr};
+use check::decl::{Item};
+use check::types::{BOOL, BYTES, CHAR, ERROR, F32, INT, NEVER, STR, Ty, TyId, UNIT};
+use check::types::{USIZE};
+use elab::name;
+use elab::name::{Name};
+use interp::code::{Destroy, Op, Pc, RESULT, Reg};
+use interp::compile::arms;
+use interp::compile::call;
+use interp::compile::canon;
+use interp::compile::closure;
+use interp::compile::constant;
+use interp::compile::cx::{Bind, Cx, count};
+use interp::compile::flow::{block};
+use interp::compile::flow;
+use interp::compile::limit;
+use interp::compile::made;
+use interp::compile::operand::{is_free};
+use interp::compile::place::{is_place};
+use interp::compile::place;
+use interp::compile::reflect;
+use interp::compile::shape;
+use interp::compile::uses::{bare};
+use interp::number::{wrapped};
+use interp::value::{Value};
+use table::{List, Row, put, rows};
+use token::{FloatTy, IntTy};
+
+pub fn expr(cc: &mut Cx, e: &Expr, want: Option<TyId>, to: Reg) -> TyId with Alloc, Panic {
+    let tail = replace(&mut cc.here.tail, false);
+    match e {
+        Expr::At(at, x) => {
+            let was = replace(&mut cc.here.line, *at);
+            cc.here.last = *at;
+            cc.here.tail = tail;
+            let ty = expr(cc, x, want, to);
+            cc.here.line = was;
+            ty
+        },
+        Expr::Unit => cc.unit(to),
+        Expr::Int(n) => int(cc, n.wrap::<u64>(), None, want, to),
+        Expr::IntLit(n, suffix) => int(cc, *n, *suffix, want, to),
+        Expr::FloatLit(digits, suffix) => float(cc, digits, *suffix, want, to),
+        Expr::Bool(b) => {
+            cc.lit(to, Value::Bool(*b));
+            BOOL
+        },
+        Expr::Char(x) => {
+            cc.lit(to, Value::Char(*x));
+            CHAR
+        },
+        Expr::Str(s) => {
+            let s = cc.say(s);
+            cc.lit(to, Value::Str(s));
+            STR
+        },
+        Expr::ByteStr(s) => {
+            let s = cc.say(s);
+            cc.emit(Op::Bytes(to, s));
+            BYTES
+        },
+        Expr::Var(n) => {
+            let n = cc.name(n);
+            variable(cc, n, to)
+        },
+        Expr::StructLit(s) => made::literal(cc, s, to),
+        Expr::New(n) => made::allocated(cc, n, to),
+        Expr::ArrayLit(es) => made::array(cc, es, want, to),
+        Expr::Field(x, f) if !is_place(cc, x) => {
+            let f = cc.name(f);
+            let r = cc.temp();
+            let of = expr(cc, x, None, r);
+            cc.emit(Op::Project(to, r, f));
+            cc.free(r);
+            field_ty(cc, of, f)
+        },
+        Expr::Field(_, _) | Expr::Deref(_, _) | Expr::ReflectField(_, _) => place::load(cc, e, to),
+        Expr::Borrow(m, x) => {
+            if !is_place(cc, x) {
+                let of = if let Some(w) = want { cc.decls.types.pointee(w) } else { None };
+                return constant::borrowed(cc, *m, x, of, to)
+            };
+            let ty = place::lend(cc, *m, x, to);
+            cc.lent(*m, ty)
+        },
+        Expr::Assign(p, x) => place::assigned(cc, p, x, to),
+        Expr::Call(c) => call::call(cc, c, want, to),
+        Expr::Perform(p) => call::perform(cc, p, to),
+        Expr::If(i) => {
+            let c = condition(cc, &i.cond);
+            let other = cc.emit(Op::Unless(c, Pc(0)));
+            cc.here.tail = tail;
+            let a = block(cc, &i.then, want, to);
+            let over = cc.emit(Op::Jump(Pc(0)));
+            cc.land(other);
+            cc.here.tail = tail;
+            let b = block(cc, &i.otherwise, want.or(known(a)), to);
+            cc.land(over);
+            joined(a, b)
+        },
+        Expr::Binary(op, a, b) => binary(cc, *op, a, b, want, to),
+        Expr::Block(b) | Expr::Unsafe(b) => {
+            cc.here.tail = tail;
+            block(cc, b, want, to)
+        },
+        Expr::Match(mode, x, arms) => {
+            cc.here.tail = tail;
+            arms::matched(cc, *mode, x, arms, want, to)
+        },
+        Expr::Loop(l) => flow::forever(cc, l, to),
+        Expr::For(l) => flow::counted(cc, l, to),
+        Expr::Return(x) => flow::returned(cc, x),
+        Expr::Break(l, x) => flow::leaves(cc, l, x, false),
+        Expr::Continue(l) => flow::leaves(cc, l, &None, true),
+        Expr::Event(x) => {
+            let r = cc.temp();
+            expr(cc, x, Some(STR), r);
+            cc.emit(Op::Event(r));
+            cc.free(r);
+            cc.unit(to)
+        },
+        Expr::With(w) => flow::installed(cc, w, want, to),
+        Expr::Activate(a) => flow::activated(cc, a, want, to),
+        Expr::Shield(b) => {
+            let floor = cc.mark();
+            cc.emit(Op::Shield(floor));
+            cc.here.tail = tail;
+            flow::framed(cc, b, floor, want, to)
+        },
+        Expr::Within(w) => {
+            let floor = cc.mark();
+            let l = limit::row(cc, &w.bound);
+            cc.emit(Op::Within(l, floor));
+            cc.here.tail = tail;
+            flow::framed(cc, &w.body, floor, want, to)
+        },
+        Expr::OnAbort(o) => flow::guarded(cc, o, want, to),
+        Expr::Discard(n) => {
+            let (r, x) = consumed(cc, n);
+            cc.emit(Op::Discard(r, x));
+            cc.unit(to)
+        },
+        Expr::Forget(n) => {
+            let of = cc.name(n);
+            // A capability is no value: its name goes, its handler stays to the end of its `with`.
+            if !(cc.lookup(of) is Some(Bind::Cap(_, _))) {
+                let (r, x) = consumed(cc, n);
+                cc.emit(Op::Forget(r, x));
+            };
+            cc.unit(to)
+        },
+        Expr::Destroy(d) => {
+            let row = ended(cc, &d.var, &d.caps, to);
+            cc.emit(Op::Destroy(row));
+            UNIT
+        },
+        Expr::Abort(x) => {
+            let r = cc.temp();
+            expr(cc, x, None, r);
+            cc.emit(Op::Abort(r));
+            cc.free(r);
+            NEVER
+        },
+        Expr::Resume(k, x) => flow::resumed(cc, tail, k, x, to),
+        Expr::Cancel(k) => {
+            let (k, _) = consumed(cc, k);
+            flow::driven(cc, tail, k, None, to)
+        },
+        Expr::Closure(c) => closure::literal(cc, c, to),
+        Expr::Dyn(d) => closure::dynamic(cc, d, to),
+        Expr::Par(p) => closure::par(cc, p, to),
+        Expr::WithCanon(w) => canon::with_canon(cc, w, want, to),
+        Expr::Const(n) => {
+            let of = cc.name(n);
+            constant::constant(cc, of, to) ?? cc.ill(f"no `const` `{n}`")
+        },
+        Expr::FieldLoop(l) => reflect::field_loop(cc, l, to),
+        Expr::Reflect(q) => reflect::query(cc, q, to),
+        Expr::VariantMatch(x) | Expr::ReflectMatch(x) => reflect::matched(cc, x, want, to),
+        Expr::ReflectLit(l) => reflect::literal(cc, l, to),
+        Expr::VariantLit(v) => reflect::fieldless(cc, v, to),
+        Expr::Hole(n, _) => cc.ill(f"reached the hole `?{n}`"),
+        Expr::Uninit => cc.ill("`uninit` is only the initialiser of a `let`"),
+    }
+}
+
+fn int(cc: &mut Cx, n: u64, suffix: Option<IntTy>, want: Option<TyId>, to: Reg) -> TyId with
+    Alloc,
+    Panic,
+{
+    let of = match (suffix, cc.decls.wanted(want)) {
+        (Some(w), _) | (None, Ty::Fixed(w)) => Some(w),
+        _ => None,
+    };
+    match of {
+        Some(w) => {
+            cc.lit(to, Value::Num(w, wrapped(w, n)));
+            cc.decls.types.of(Ty::Fixed(w))
+        },
+        None => {
+            cc.lit(to, Value::Int(n.wrap::<i64>()));
+            INT
+        },
+    }
+}
+
+fn float(
+    cc: &mut Cx,
+    digits: &[u8],
+    suffix: Option<FloatTy>,
+    want: Option<TyId>,
+    to: Reg,
+) -> TyId with Alloc, Panic {
+    let of = suffix ?? if want == Some(F32) { FloatTy::F32 } else { FloatTy::F64 };
+    let (bits, is_finite) = match of {
+        FloatTy::F32 => {
+            let x: f32 = parse_f32(digits).ok() ?? 0.0;
+            (u64::from(x.to_bits()), x.is_finite())
+        },
+        FloatTy::F64 => {
+            let x: f64 = parse_f64(digits).ok() ?? 0.0;
+            (x.to_bits(), x.is_finite())
+        },
+    };
+    if !is_finite {
+        let digits = String::from_utf8_lossy(digits);
+        return cc.ill(f"float literal `{digits}` rounds to infinity in `{of.name()}`")
+    };
+    cc.lit(to, Value::Float(of, bits));
+    cc.decls.types.of(Ty::Float(of))
+}
+
+fn variable(cc: &mut Cx, n: Name, to: Reg) -> TyId with Alloc, Panic {
+    match cc.lookup(n) {
+        Some(Bind::Local(r, ty)) => {
+            cc.emit(Op::Read(to, r));
+            return ty
+        },
+        // A capability hides a variant of its name, and is no value.
+        Some(_) => (),
+        None => {
+            if let Some(Item::Variant(d, v)) = cc.decls.prog.item(n) {
+                let ty = shape::named(cc, d, List(0));
+                if let Some(s) = shape::shape(cc, ty, Some(v)) {
+                    cc.emit(Op::Make(to, s, to));
+                    return ty
+                }
+            };
+            if let Some(ty) = constant::constant(cc, n, to) { return ty }
+        },
+    };
+    let what = String::from_fmt(f"`{cc.text(n)}` is not a value in scope");
+    cc.ill(&what)
+}
+
+// `t`, where it says something.
+pub fn known(t: TyId) -> Option<TyId> {
+    if t == ERROR || t == NEVER { None } else { Some(t) }
+}
+
+// The type of two ways to one place.
+pub fn joined(a: TyId, b: TyId) -> TyId {
+    if a == NEVER || a == ERROR { b } else { a }
+}
+
+// The number in `r`, whose type is `got`, is to be a `want`.
+pub fn fit(cc: &mut Cx, r: Reg, want: TyId, got: TyId) with Alloc, Panic {
+    if want != got && cc.ty(want) is Ty::Fixed(_) | Ty::Int && got != NEVER {
+        cc.emit(Op::Fit(r, want));
+    }
+}
+
+// The operands `es` of variant or call, each wanted at its type of `wants`, in registers in a row.
+pub fn operands(cc: &mut Cx, es: &Buf<Expr>, wants: &Buf<TyId>) -> Reg with Alloc, Panic {
+    let from = cc.temps(count(es.len()));
+    for e in es, i in 0u32.. {
+        let want = wants.as_slice().get(usize::from(i)).copied() ?? ERROR;
+        operand(cc, e, want, from.after(i))
+    };
+    from
+}
+
+// The operand `e`, wanted as a `want`, in `r`.
+pub fn operand(cc: &mut Cx, e: &Expr, want: TyId, r: Reg) with Alloc, Panic {
+    let got = expr(cc, e, known(want), r);
+    fit(cc, r, want, got)
+}
+
+// The types of the parts of `ty`, a struct or variant `v` of an enum.
+pub fn parts(cc: &mut Cx, ty: TyId, v: Option<u32>) -> Buf<TyId> with Alloc, Panic {
+    let out: Buf<TyId> = Buf::new();
+    let Ty::Named(d, _, args) = cc.ty(ty) else { return out };
+    let inst = cc.decls.prog.inst(&cc.decls.types, cc.decls.prog.data(d).tparams, args);
+    let held: Buf<TyId> = Buf::new();
+    match v {
+        None => for f in cc.decls.prog.fields(d) { held.push(f.ty) },
+        Some(v) => held.extend_from_slice(cc.decls.types.tys(cc.decls.prog.variant(d, v).fields)),
+    };
+    for h in &held {
+        let u = cc.decls.types.at(*h, &inst);
+        out.push(cc.bare(u))
+    };
+    out
+}
+
+// The type of field `f` of what a `t` is or leads to.
+pub fn field_ty(cc: &mut Cx, t: TyId, f: Name) -> TyId with Alloc, Panic {
+    let t = cc.led(t);
+    match cc.ty(t) {
+        Ty::Named(d, _, _) => {
+            let k: Option<usize> = None;
+            for p in cc.decls.prog.fields(d), i in 0.. { if p.name == f { k = Some(i) } };
+            let k = k ?? return ERROR;
+            parts(cc, t, None)[k]
+        },
+        Ty::Slice(_) if f == name::LEN => USIZE,
+        _ => ERROR,
+    }
+}
+
+// The register a local is read from in place: one of numbers that nothing borrows.
+fn direct(cc: &mut Cx, e: &Expr) -> Option<(Reg, TyId)> with Alloc, Panic {
+    let Expr::Var(n) = bare(e) else { return None };
+    let n = cc.name(n);
+    if cc.here.settled.contains(&n) { return None };
+    let Some(Bind::Local(r, ty)) = cc.lookup(n) else { return None };
+    if !(cc.ty(ty) is Ty::Int | Ty::Fixed(_) | Ty::Bool | Ty::Char | Ty::Float(_)) { return None };
+    if let Expr::At(at, _) = e { cc.here.last = *at };
+    Some((r, ty))
+}
+
+fn is_leaf(e: &Expr) -> Bool {
+    bare(e) is Expr::Int(_) | Expr::IntLit(_, _) | Expr::Bool(_) | Expr::Char(_) | Expr::Var(_)
+}
+
+fn condition(cc: &mut Cx, e: &Expr) -> Reg with Alloc, Panic {
+    if let Some((r, _)) = direct(cc, e) { return r };
+    let r = cc.temp();
+    expr(cc, e, Some(BOOL), r);
+    // The branches use it again.
+    cc.free(r);
+    r
+}
+
+fn binary(cc: &mut Cx, op: ast::BinOp, a: &Expr, b: &Expr, want: Option<TyId>, to: Reg) -> TyId with
+    Alloc,
+    Panic,
+{
+    let mark = cc.mark();
+    let compares = op is Lt | Gt | Le | Ge | Eq;
+    let want = if compares { None } else { want };
+    // A literal is what the other operand is.
+    if is_free(a) && !is_free(b) {
+        let (x, y) = (cc.temp(), cc.temp());
+        let u = expr(cc, b, want, y);
+        expr(cc, a, known(u).or(want), x);
+        cc.emit(Op::Binary(op, to, x, y));
+        cc.free(mark);
+        return if compares { BOOL } else { u }
+    };
+    // Read where it is only where the other operand cannot write it.
+    let left = if is_leaf(b) { direct(cc, a) } else { None };
+    let (x, s) = left ?? {
+        let r = cc.temp();
+        (r, expr(cc, a, want, r))
+    };
+    let (y, u) = direct(cc, b) ?? {
+        let r = cc.temp();
+        (r, expr(cc, b, known(s).or(want), r))
+    };
+    cc.emit(Op::Binary(op, to, x, y));
+    cc.free(mark);
+    if compares { BOOL } else if s == INT { u } else { s }
+}
+
+// Local `n`, which a form consumes by name.
+pub fn consumed(cc: &mut Cx, n: &String) -> (Reg, Name) with Alloc, Panic {
+    let n = cc.name(n);
+    if let Some(Bind::Local(r, _)) = cc.lookup(n) { return (r, n) };
+    let what = String::from_fmt(f"`{cc.text(n)}` is not a value in scope");
+    cc.ill(&what);
+    (RESULT, n)
+}
+
+// The row of a destruction of local `n` with the capabilities `caps`, then all in scope, which answers
+// in `to`.
+pub fn ended(cc: &mut Cx, n: &String, caps: &Option<Buf<CapArg>>, to: Reg) -> Row<Destroy> with
+    Alloc,
+    Panic,
+{
+    let (var, _) = consumed(cc, n);
+    let rs: Buf<Reg> = Buf::new();
+    if let Some(cs) = caps {
+        for c in cs {
+            let r = cc.temp();
+            call::cap(cc, c, r);
+            rs.push(r)
+        }
+    };
+    let named = count(rs.len());
+    let all = cc.caps_in();
+    for i in 0..all.count() { rs.push(rows(&cc.out.regs, all)[i]) };
+    let caps = put(&mut cc.out.regs, &rs);
+    for _ in 0..named { cc.here.next -= 1 };
+    cc.out.destroys.push(Destroy { var, to, caps })
+}

@@ -1,0 +1,36 @@
+// The `receiver-loan` monitor (docs/core.md §8.9): a borrow made of a handler's state, or through it,
+// is used after another clause of the handler was entered, which held the state too. Under a
+// `shared` receiver only a borrow that writes is one too many. That two clauses hold the loan at
+// once is seen where the second is entered (interp::handler).
+use ast::{Recv};
+use interp::code::{Code};
+use interp::machine::{Machine, Of};
+use interp::stop::{Monitor, Stopped, violation};
+use interp::value::{Access};
+use interp::watch::{Watch};
+
+pub handler Loan for Watch with Watch, Alloc, Panic, Throw<Stopped> {
+    fallible fn followed(m, by) {
+        judge(m, by);
+        Watch.followed(m, by)
+    }
+    ..Watch
+}
+
+fn judge(m: &Machine, by: Access) with Alloc, Panic, Throw<Stopped> {
+    let c = m.code;
+    let w = m.ways.of(by);
+    let s = w.states ?? return;
+    for &i in m.ways.states(s) {
+        let inst = m.inst(i);
+        let Of::Handler(h) = inst.of else { continue };
+        let h = c.handler(h);
+        if by.epoch < inst.entered && (w.write || h.recv is Recv::Excl) {
+            let name = c.names.text(h.name);
+            violation(
+                Monitor::ReceiverLoan,
+                f"a borrow of `{name}` state is used after another of its clauses was entered",
+            )
+        }
+    }
+}

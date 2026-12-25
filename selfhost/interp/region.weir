@@ -1,0 +1,767 @@
+// Regions and what lives in them: owners, boxes, counted cells, region values, the nodes of pools and
+// their handles, the root's allocator, and what a release or a run's end must find destroyed.
+// docs/core.md §3.5, R-RegionRef, R-GenCheck, §8.1, §8.4.
+use std::buf::{Buf};
+use std::id::{BitSet};
+use ast::{Count, RegionCap, RegionClass};
+use builtin;
+use builtin::{Generational};
+use check::decl::{EffectAt};
+use elab::name;
+use elab::name::{Name};
+use interp::block;
+use interp::called;
+use interp::code::{Builtin, Fresh, Lambda, Layout, New, Reg, aligned};
+use interp::destroy;
+use interp::handler;
+use interp::machine::{Closure, Family, Inst, Machine, Next, Of, On};
+use interp::memory::{End, Is, Store};
+use interp::own;
+use interp::place;
+use interp::place::{Found, Spot};
+use interp::state::region::{Ask, Holds, LeaseId, Life, Then};
+use interp::stop::{Monitor, Stopped, ill, moved_out, violation};
+use interp::storage;
+use interp::strand::{Sync, synced};
+use interp::sync;
+use interp::value::{AreaId, HEAP, InstId, ObjId, Value};
+use interp::watch::{Noted, Watch};
+use interp::way::{OPEN};
+use interp::world::{Choose, World};
+use table::{Row, Span, rows};
+
+// The slot of a counted cell that has the number of its handles.
+const HANDLES: u32 = 1;
+
+// Owners.
+
+// The owner that `v` is or, through borrows, reaches.
+pub fn owner(m: &Machine, v: Value) -> AreaId with Alloc, Panic, Throw<Stopped> {
+    owner_in(m, v) ?? ill("an owner operand holds no region owner")
+}
+
+// The owner that the local in `r` is, or borrows: it is named, by `with r` or `r.alloc`.
+pub fn named_owner(m: &Machine, r: Reg) -> AreaId with Alloc, Panic, Throw<Stopped> {
+    owner_in(m, m.reg(r)) ?? ill(f"`{called::local(m, r)}` is not a region owner")
+}
+
+fn owner_in(m: &Machine, v: Value) -> Option<AreaId> with Alloc, Panic, Throw<Stopped> {
+    let v = v;
+    loop {
+        let at = match v {
+            Value::Owner(a) => return Some(a),
+            Value::Ref(at, _) => at,
+            Value::Local(o) => o.at(0),
+            Value::Void => moved_out(),
+            _ => return None,
+        };
+        m.mem.alive(at.obj);
+        v = m.mem.get(at)
+    }
+}
+
+// The capability `r.alloc` or `r.free` of the owner that the local in `r` is or borrows; one not
+// `active` stands where no `with r` encloses it.
+pub fn cap(m: &mut Machine, r: Reg, which: RegionCap, active: Bool) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+{
+    let a = named_owner(m, r);
+    let k = match (which, active) {
+        (Alloc, true) => 0,
+        (Alloc, false) => 1,
+        (Free, _) => 2,
+    };
+    if let Some(i) = m.regions.area(a).caps.0[k] { return Value::Cap(i) };
+    let words = storage::allocator(m.code);
+    let i = m.insts.push(Inst {
+        of: Of::Owner(a),
+        effect: if which is Alloc { words.alloc_effect } else { words.free_effect },
+        active: active || which is Free,
+        loan: false,
+        state: None,
+        caps: Span::none(),
+        area: Some(a),
+        owns_area: false,
+        canonical: false,
+        finalised: true,
+        line: m.line,
+    });
+    m.regions.area_mut(a).caps.0[k] = Some(i);
+    Value::Cap(i)
+}
+
+// The instance that the one capability of built-in `b` is, which backs what it makes.
+pub fn backing(m: &Machine, b: Builtin, caps: &Buf<Value>) -> InstId with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+{
+    if caps.len() != 1 { ill(f"`{b.op.name()}` takes 1 backing capability, given {caps.len()}") };
+    let Value::Cap(i) = caps[0] else { ill("a built-in is backed by no capability") };
+    let inst = m.inst(i);
+    if m.code.effect(inst.effect) != name::ALLOC {
+        ill(f"`{b.op.name()}` takes an `Alloc` capability")
+    };
+    if !inst.active {
+        let what = f"`{b.op.name()}` backed by an inactive `Alloc` handler";
+        violation(Monitor::Ambient, what)
+    };
+    if let Of::Owner(a) = inst.of {
+        if m.regions.is_released(a) {
+            violation(Monitor::RegionLiveness, f"`{b.op.name()}` backed by a released region")
+        }
+    };
+    i
+}
+
+// Boxes and cells.
+
+// `new[c] …`: the value of its shape or its one operand in a box of its own.
+pub fn new(m: &mut Machine, n: New) -> Next with Alloc, Panic, Throw<Stopped>, Watch {
+    let Value::Cap(i) = m.reg(n.cap) else { ill("`new` is given no `Alloc` capability") };
+    let v = match n.shape {
+        Some(s) => {
+            let vals = m.take_all(n.from, m.code.shape(s).arity);
+            Value::Obj(own::stored(m, Is::Data(s), &vals))
+        },
+        None => m.take(n.from),
+    };
+    let l = block::layout(m, v);
+    storage::ask(m, i, l, Then::Boxed(Is::Box, v), n.scope)
+}
+
+// `v` in the box or cell that `is` says, whose storage is `l`.
+pub fn boxed_in(m: &mut Machine, a: AreaId, is: Is, v: Value, l: LeaseId) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let o = match is {
+        Is::Counted(_) => m.mem.make(is, &[v, Value::count(1)]),
+        Is::Dyn => {
+            let held = with_boxes(m, v);
+            m.mem.make(is, &held)
+        },
+        _ => m.mem.make(is, &[v]),
+    };
+    m.mem.obj_mut(o).placed = Some(l);
+    block::put_in(m, a, o);
+    begun(m, o);
+    if !(is is Is::Counted(_)) { return Value::Box(o) };
+    if m.regions.area(a).class is Some(RegionClass::Tracked) { m.regions.area_mut(a).owe(o) };
+    Value::Rc(o)
+}
+
+// `dyn[c] e`: closure literal `l`, boxed with what it captures.
+pub fn boxed(m: &mut Machine, l: Row<Lambda>, cap: Value) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let c = m.code;
+    let Value::Cap(i) = cap else { ill("`dyn` is given no `Alloc` capability") };
+    let row = *c.lambdas.at(l);
+    let env: Buf<Value> = Buf::new();
+    // The literal's number, then what it captures one after another.
+    let (size, align) = (8u64, 8u64);
+    for &r in rows(&c.regs, row.captures) {
+        let v = m.reg(r);
+        let Value::Local(o) = v else {
+            env.push(v);
+            continue
+        };
+        // One that is not set stays so inside.
+        let v = match m.mem.get(o.at(0)) {
+            Value::Void => Value::Void,
+            Value::Uninit(t) => Value::Uninit(t),
+            _ => place::read(m, r),
+        };
+        let l = block::layout(m, v);
+        size = aligned(size, l.align) +| l.size;
+        align = align.max(l.align);
+        let is = m.mem.obj(o).is;
+        env.push(Value::Local(own::stored(m, is, &[v])))
+    };
+    let env = m.keep(&env);
+    let f = m.closures.push(Closure { proc: row.proc, env, caps: row.caps, lambda: l });
+    enclosed(m, f);
+    let l = Layout { size: aligned(size, align), align };
+    storage::ask(m, i, l, Then::Boxed(Is::Dyn, Value::Fun(f)), row.scope)
+}
+
+// What a boxed closure owns: `f`, then the boxed closures it captured.
+pub fn with_boxes(m: &Machine, f: Value) -> Buf<Value> with Alloc, Panic {
+    let out = Buf::from_slice(&[f]);
+    let Value::Fun(id) = f else { return out };
+    for &v in m.kept(m.closures.at(id).env) {
+        let Value::Local(o) = v else { continue };
+        let v = m.mem.get(o.at(0));
+        if let Value::Box(b) = v { if m.mem.obj(b).is is Is::Dyn { out.push(v) } }
+    };
+    out
+}
+
+// `alloc_ref(r, v)`; `leaked`: `leak_ref`, whose value the release leaves as it is.
+pub fn stores(m: &mut Machine, b: Builtin, args: &Buf<Value>, leaked: Bool) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let a = owner(m, args[0]);
+    let l = block::layout(m, args[1]);
+    storage::ask_owner(m, a, l, Then::Stored { v: args[1], leaked }, b.scope)
+}
+
+// The region value of `a` that holds `v`, borrowed.
+pub fn stored_in(m: &mut Machine, a: AreaId, v: Value, leaked: Bool) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let o = cell(m, a, v);
+    if leaked {
+        m.mem.obj_mut(o).leaked = true;
+        destroy::leak(m, v, None)
+    } else if m.regions.area(a).class is Some(RegionClass::Tracked) {
+        m.regions.area_mut(a).owe(o)
+    };
+    let by = m.ways.plain(true);
+    m.mem.obj_mut(o).lent = true;
+    Value::Ref(o.at(0), by)
+}
+
+fn cell(m: &mut Machine, a: AreaId, v: Value) -> ObjId with Alloc, Panic, Throw<Stopped>, Watch {
+    let o = m.mem.make(Is::Cell, &[v]);
+    block::put_in(m, a, o);
+    begun(m, o);
+    o
+}
+
+// The node of pool `a` for `v` on storage `l`.
+pub fn node_of(m: &mut Machine, a: AreaId, v: Value, l: LeaseId) -> ObjId with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let o = cell(m, a, v);
+    m.mem.obj_mut(o).placed = Some(l);
+    o
+}
+
+// Handles.
+
+// The node that handle `g` names, its pool there; `None` once it is freed.
+fn named(m: &Machine, g: Value, what: Str) -> Option<ObjId> with Alloc, Panic, Throw<Stopped> {
+    let Value::Gen(a, i, made) = g else { ill("a pool's node is named by a `Gen` handle") };
+    if m.regions.is_released(a) {
+        violation(Monitor::RegionLiveness, f"handle {what} after its pool was released")
+    };
+    m.regions.area(a).node(i, made)
+}
+
+// Whether the node that `g` names is there.
+pub fn fresh(m: &Machine, g: Value) -> Bool with Alloc, Panic, Throw<Stopped> {
+    named(m, g, "used").is_some()
+}
+
+// Tells of an access of the slot of its pool's table that handle `g` names.
+pub fn told(m: &mut Machine, g: Value, write: Bool) with Alloc, Panic, Throw<Stopped>, Watch {
+    if let Value::Gen(a, i, _) = g { storage::told(m, a, 1 + i, write) }
+}
+
+// The storage of the node that handle `g` names, which must be fresh.
+pub fn node(m: &Machine, g: Value) -> ObjId with Alloc, Panic, Throw<Stopped> {
+    named(m, g, "used") ?? violation(
+        Monitor::Generation,
+        "stale `Gen` handle dereferenced with no `Panic` capability",
+    )
+}
+
+// Panics where a handle on the way to a place is stale; what was to be stored there is destroyed if
+// the panic aborts.
+pub fn guarded(m: &mut Machine, f: Fresh) with Alloc, Panic, Throw<Stopped>, Watch, Choose, World {
+    let Some(pa) = place::stale(m, f.place) else { return };
+    let v = f.val.map(|r| m.take(r));
+    stale(m, m.reg(pa), "stale", v, f.scope);
+}
+
+// Panics through `pa` for a `kind` handle, `v` the operand that was to be stored.
+fn stale(m: &mut Machine, pa: Value, kind: Str, v: Option<Value>, scope: Span<Reg>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    if let Some(v) = v {
+        let layout = Layout { size: 0, align: 1 };
+        let ask = Ask { layout, then: Then::Trapped(v), area: HEAP, own: false, scope };
+        let n = m.regions.asked(ask);
+        m.push_bare(On::Rest(Family::Storage, n));
+        ()
+    };
+    let t: Buf<u8> = Buf::from_slice(kind.as_bytes());
+    t.extend_from_str(" pool handle");
+    let t = m.mem.say(&t);
+    handler::perform(m, pa, name::PANIC_OP, &[Value::Str(t)])
+}
+
+// The built-ins of handles, their capability among `caps`.
+fn handles(
+    m: &mut Machine,
+    g: Generational,
+    b: Builtin,
+    args: &Buf<Value>,
+    caps: &Buf<Value>,
+) -> Next with Alloc, Panic, Throw<Stopped>, Watch, Choose, World {
+    let pa = caps.first().copied();
+    let missed = |m: &mut Machine, kind: Str, v: Option<Value>| -> Next {
+        let Some(pa) = pa else {
+            let done = if g is Free { "freed" } else { "dereferenced" };
+            let what = f"{kind} `Gen` handle {done} with no `Panic` capability";
+            violation(Monitor::Generation, what)
+        };
+        stale(m, pa, kind, v, b.scope)
+    };
+    let slot = |o: ObjId| Found { spot: Spot::At(o.at(0)), zone: OPEN.past_handle() };
+    match g {
+        New => {
+            let a = pool(m, args[0]);
+            storage::ask_node(m, a, args[1], b.scope)
+        },
+        Get => {
+            told(m, args[0], false);
+            let Some(o) = named(m, args[0], "read") else { return missed(m, "stale", None) };
+            if !own::copyable(m, m.mem.get(o.at(0))) {
+                violation(Monitor::ObjectLiveness, "non-copy value read through `gen_get`")
+            };
+            Next::Value(place::take(m, slot(o)))
+        },
+        Set => {
+            told(m, args[0], true);
+            let Some(o) = named(m, args[0], "written") else {
+                return missed(m, "stale", Some(args[1]))
+            };
+            let was = place::put(m, slot(o), args[1]);
+            if was is Value::Void { moved_out() };
+            Watch.used(m, was);
+            Next::Value(was)
+        },
+        Live => {
+            let a = pool(m, args[0]);
+            let Value::Gen(p, i, made) = args[1] else { ill("`gen_live` takes a `Gen` handle") };
+            if p == a { told(m, args[1], false) };
+            Next::Value(Value::Bool(p == a && m.regions.area(a).node(i, made).is_some()))
+        },
+        Free => {
+            let a = pool(m, args[0]);
+            let Value::Gen(p, i, made) = args[1] else { ill("`gen_free` takes a `Gen` handle") };
+            if p != a { return missed(m, "foreign", None) };
+            storage::told(m, a, 0, true);
+            told(m, args[1], true);
+            let Some(o) = m.regions.area_mut(a).untake(i, made) else {
+                return missed(m, "stale", None)
+            };
+            let at = o.at(0);
+            own::accessed(m, at, true, None);
+            let v = m.mem.put(at, Value::Void);
+            Watch.used(m, v);
+            let v = own::detached(m, v);
+            let l = m.mem.obj(o).placed ?? ill("a pool's node on no storage");
+            own::finish(m, o, End::Destroyed);
+            let mem = block::unplace(m, l);
+            let i = m.regions.area(a).backing ?? ill("a region owner without a backing allocator");
+            storage::give(m, i, mem, v)
+        },
+    }
+}
+
+// The pool that operand `v` is or borrows.
+fn pool(m: &Machine, v: Value) -> AreaId with Alloc, Panic, Throw<Stopped> {
+    let a = owner(m, v);
+    if m.regions.is_released(a) {
+        violation(Monitor::RegionLiveness, "pool accessed after it was released")
+    };
+    if !(m.regions.area(a).class is Some(RegionClass::Pool)) {
+        ill("a handle's built-in takes a pool region owner")
+    };
+    a
+}
+
+// An allocator's ops.
+
+// An op of `Alloc` or `Free` on the owner of `a`, which frees nothing one by one and resizes nothing
+// for a clause that asks it to.
+pub fn perform(m: &mut Machine, a: AreaId, op: Name, args: &[Value]) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    storage::live(m, a, storage::THROUGH);
+    let l = asked_with(m, args);
+    if op != storage::allocator(m.code).alloc { return Next::Value(Value::Unit) };
+    let l = l ?? ill("`alloc` takes a `Layout`");
+    storage::ask_owner(m, a, l, Then::Block, Span::none())
+}
+
+// An op of the root's `Alloc` or `Free`, which serves `area`.
+pub fn root(m: &mut Machine, area: AreaId, op: Name, args: &[Value]) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let l = asked_with(m, args);
+    let words = storage::allocator(m.code);
+    Next::Value(
+        if op == words.alloc {
+            block::root(m, area, l ?? ill("`alloc` takes a `Layout`"))
+        } else {
+            // A `resize` leaves the block as it is.
+            if op == words.free { block::freed(m, area, args[0]) };
+            Value::Unit
+        },
+    )
+}
+
+// The `Layout` among `args`, which ends with the op.
+fn asked_with(m: &mut Machine, args: &[Value]) -> Option<Layout> with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let &v = args.iter().find(|v| *v is Value::Obj(_))?;
+    let l = block::asked(m, v);
+    own::dropped(m, v);
+    Some(l)
+}
+
+// The built-ins that make owners, counted cells, region values and nodes, and `unbox`.
+pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    match b.op {
+        builtin::Op::Arena => opened(m, RegionClass::Arena, b, caps),
+        builtin::Op::Tracked => opened(m, RegionClass::Tracked, b, caps),
+        builtin::Op::Pool => opened(m, RegionClass::Pool, b, caps),
+        builtin::Op::Gen(g) => handles(m, g, b, args, caps),
+        builtin::Op::Counted(k) => {
+            let i = backing(m, b, caps);
+            let l = block::layout(m, args[0]);
+            // Its count comes first, as far before the value as that is aligned.
+            let l = Layout { size: l.align.max(16) +| l.size, align: l.align.max(8) };
+            storage::ask(m, i, l, Then::Boxed(Is::Counted(k), args[0]), b.scope)
+        },
+        builtin::Op::Clone(k) => cloned(m, k, args[0]),
+        builtin::Op::Unbox => {
+            let Value::Box(o) = args[0] else { ill("`unbox` takes a box") };
+            m.mem.alive(o);
+            if !(m.mem.obj(o).is is Is::Box) { ill("`unbox` of a box of a closure") };
+            let v = m.mem.put(o.at(0), Value::Void);
+            if v is Value::Void { ill("`unbox` of an empty box") };
+            let v = own::detached(m, v);
+            let supply = destroy::supply(m, &caps[..], b.scope);
+            destroy::unboxed(m, o, supply, v);
+            Next::Go
+        },
+        _ => ill("a built-in of no region"),
+    }
+}
+
+// A new owner of `class`, backed by the one capability of `caps`.
+fn opened(m: &mut Machine, class: RegionClass, b: Builtin, caps: &Buf<Value>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let i = backing(m, b, caps);
+    let a = m.regions.open(Some(class), Some(i));
+    Watch.noted(m, Noted::Opens(a));
+    Next::Value(Value::Owner(a))
+}
+
+fn cloned(m: &mut Machine, k: Count, v: Value) -> Next with Alloc, Panic, Throw<Stopped>, Watch {
+    let v = v;
+    while let Value::Ref(at, by) = v {
+        m.mem.alive(at.obj);
+        Watch.read(m, at, 1, Some(by));
+        v = m.mem.get(at)
+    };
+    let Value::Rc(o) = v else {
+        ill(f"`{builtin::Op::Clone(k).name()}` takes a borrow of a handle")
+    };
+    m.mem.alive(o);
+    Watch.passed(m, o.at(0), None);
+    let n = count(m, o);
+    m.mem.put(o.at(HANDLES), Value::count(n + 1));
+    Next::Value(v)
+}
+
+// The number of handles of cell `o`.
+fn count(m: &Machine, o: ObjId) -> u64 with Alloc, Panic, Throw<Stopped> {
+    let Value::Num(_, n) = m.mem.get(o.at(HANDLES)) else {
+        ill("a counted cell without its count")
+    };
+    n
+}
+
+// Destruction and release.
+
+// A handle of cell `o` is destroyed: whether it was the last, whose contents go with it. One whose
+// contents its region's release destroyed already has none.
+pub fn let_go(m: &mut Machine, o: ObjId) -> Bool with Alloc, Panic, Throw<Stopped>, Watch {
+    let row = *m.mem.obj(o);
+    if row.ended is Some(Destroyed) && m.regions.area(row.area).life is Life::Releasing {
+        return false
+    };
+    m.mem.alive(o);
+    let n = count(m, o) - 1;
+    m.mem.put(o.at(HANDLES), Value::count(n));
+    Watch.passed(m, o.at(0), None);
+    if row.is is Is::Counted(Count::Atomic) { synced(m, Sync::LetGo(o, n == 0)) };
+    n == 0
+}
+
+// The storage of box or cell `o`, whose contents are gone, ends and goes back through the first of
+// `supply` that frees its region: whether no code runs for it, `None` where nothing frees it. What
+// runs answers the frame on top.
+pub fn reclaim(m: &mut Machine, o: ObjId, supply: &[Value]) -> Option<Bool> with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let row = *m.mem.obj(o);
+    own::finish(m, o, End::Destroyed);
+    // An owner's storage goes back whole.
+    if m.regions.is_owner(row.area) { return Some(true) };
+    let i = freeing(m, supply, row.area)?;
+    let l = row.placed ?? ill("a box on no storage");
+    let mem = block::unplace(m, l);
+    Some(storage::given_back(m, i, mem))
+}
+
+// The first of `supply` that frees storage of `a`.
+pub fn freeing(m: &Machine, supply: &[Value], a: AreaId) -> Option<InstId> with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+{
+    let want: EffectAt = storage::allocator(m.code).free_effect;
+    destroy::found(m, supply, want, Some(a))
+}
+
+// What the release of owner `a`, which begins, destroys: its values and cells, the last stored
+// first.
+pub fn stored(m: &mut Machine, a: AreaId) -> Buf<ObjId> with Alloc, Panic {
+    let row = m.regions.area_mut(a);
+    if row.life is Life::Live { row.life = Life::Releasing };
+    let all = row.to_destroy();
+    all.retain(|o| m.mem.obj(*o).ended.is_none());
+    all
+}
+
+// Whether the owner of `a` holds values its release must destroy, so that it may not be dropped.
+pub fn unreleased(m: &Machine, a: AreaId) -> Bool with Panic {
+    let row = m.regions.area(a);
+    !(row.life is Life::Released) && row.class is Some(Tracked | Pool)
+}
+
+// Releases `a`, whose owner or allocator ends: whether it is done. It is not while code of its
+// backing runs, which it pushed over a frame `On::Again`: called again, it goes on.
+pub fn release(m: &mut Machine, a: AreaId) -> Bool with Alloc, Panic, Throw<Stopped>, Watch {
+    if !m.regions.is_released(a) {
+        m.regions.area_mut(a).life = Life::Released;
+        spent(m, a);
+        Watch.noted(m, Noted::Releases(a));
+        let held = replace(&mut m.regions.area_mut(a).holds, Buf::new());
+        for &o in &held { gone(m, o) }
+    };
+    let Some(i) = m.regions.area(a).backing else { return true };
+    while let Some(l) = next_back(m, a) {
+        let mem = block::unplace(m, l);
+        m.push_bare(On::Again);
+        if !storage::given_back(m, i, mem) { return false };
+        m.pop();
+    };
+    true
+}
+
+// The next storage that `a` gives back: a pool's nodes in the order of its table, and the table; an
+// arena's chunks, the last taken first.
+fn next_back(m: &mut Machine, a: AreaId) -> Option<LeaseId> with Alloc, Panic, Throw<Stopped> {
+    let o = match m.regions.area_mut(a).next_node() {
+        Some(Value(o)) => return m.mem.obj(o).placed,
+        Some(Block(o)) => Some(o),
+        None => {
+            let row = m.regions.area_mut(a);
+            let table = row.table.take();
+            if table.is_some() { return table };
+            row.chunks.pop()
+        },
+    };
+    Some(storage::under(m, o?))
+}
+
+// The storage of `o` is gone with its region, and what it still holds.
+fn gone(m: &mut Machine, o: ObjId) with Alloc, Panic, Throw<Stopped>, Watch {
+    if !(m.mem.obj(o).is is Is::Raw(_) | Is::Block(_)) { return own::finish(m, o, End::Released) };
+    // A raw pointer into it breaks what `unsafe` code promised, whoever freed it.
+    if m.mem.obj(o).store is Store::Slots {
+        for i in 0..m.mem.used(o) {
+            let a = o.at(i);
+            if let Value::Obj(x) = m.mem.get(a) {
+                own::finish(m, x, End::Released);
+                m.mem.put(a, Value::Void);
+            }
+        }
+    };
+    own::finish(m, o, End::Freed)
+}
+
+// Whether `o` is an allocation that something must still give back.
+fn is_owed(m: &Machine, o: ObjId) -> Bool with Panic {
+    let row = m.mem.obj(o);
+    row.is is Is::Box | Is::Counted(_) | Is::Dyn && row.ended.is_none() && !row.leaked
+}
+
+// Refuses the release of `a` while something in it is owned or had to be destroyed.
+fn spent(m: &Machine, a: AreaId) with Alloc, Panic, Throw<Stopped> {
+    let held = &m.regions.area(a).holds;
+    let cycles = in_cycles(m, held);
+    for &o in held {
+        if cycles.contains(o) { continue };
+        let row = m.mem.obj(o);
+        // A box is its own allocation, wherever the pointer to it is.
+        let inner = match m.mem.get(o.at(0)) {
+            Value::Box(b) if row.is is Is::Cell && !row.leaked => is_owed(m, b)
+                && !cycles.contains(b),
+            _ => false,
+        };
+        if is_owed(m, o) || inner {
+            violation(
+                Monitor::RegionLiveness,
+                "a region is released while an owned allocation in it is live",
+            )
+        }
+    };
+    for &o in held {
+        let row = m.mem.obj(o);
+        if !(row.is is Is::Cell) || row.ended.is_some() || row.leaked || cycles.contains(o) {
+            continue
+        };
+        match own::owes(m, m.mem.get(o.at(0))) {
+            Some(Linear | Resume) => violation(
+                Monitor::Linear,
+                f"linear `{m.mem.called(o)}` is unconsumed when its region is released",
+            ),
+            Some(x) => {
+                let what = f"`{m.mem.called(o)}` is released with its region without being destroyed";
+                violation(x, what)
+            },
+            None => (),
+        }
+    };
+    for &o in held {
+        if cycles.contains(o) || !holds_owed(m, o) { continue };
+        violation(
+            Monitor::Raw,
+            "a region is released with an unfreed raw allocation holding a value that must be destroyed",
+        )
+    }
+}
+
+// Whether `o` is a raw allocation, not freed, with a value that must be destroyed.
+pub fn holds_owed(m: &Machine, o: ObjId) -> Bool with Panic {
+    let row = m.mem.obj(o);
+    if !(row.is is Is::Raw(_)) || !(row.store is Store::Slots) { return false };
+    for i in 0..m.mem.used(o) { if own::owes(m, m.mem.get(o.at(i))).is_some() { return true } };
+    false
+}
+
+// What the counted cells among `held` that are still live own, themselves too: no handle outside
+// reaches them, so they are in cycles, which leak (R-RegionRef clause 10). And what the `static`s
+// hold, which nothing destroys (W-Static clause 2).
+fn in_cycles(m: &Machine, held: &Buf<ObjId>) -> BitSet<ObjId> with Alloc, Panic {
+    let from: Buf<Value> = Buf::new();
+    for &o in held {
+        if m.mem.obj(o).is is Is::Counted(_) && is_owed(m, o) { from.push(Value::Rc(o)) }
+    };
+    for s in &m.stores.made { from.push(m.mem.get(s.obj.at(0))) };
+    owned(m, from, true)
+}
+
+// The objects that the values of `work` own, and, `raw`, the raw allocations they reach.
+fn owned(m: &Machine, work: Buf<Value>, raw: Bool) -> BitSet<ObjId> with Alloc, Panic {
+    let met: BitSet<ObjId> = BitSet::new();
+    while let Some(v) = work.pop() {
+        let o = match v {
+            Value::Obj(o) | Value::Box(o) | Value::Rc(o) => o,
+            Value::Ptr(p) if raw => p.obj,
+            Value::Mem(a, _) if raw => a.obj,
+            Value::Mutex(x) => {
+                if let Some(v) = sync::guarded(m, x) { work.push(v) };
+                continue
+            },
+            _ => continue,
+        };
+        let row = m.mem.obj(o);
+        if row.ended.is_some() || !met.insert(o) || !(row.store is Store::Slots) { continue };
+        for i in 0..m.mem.used(o) {
+            let v = m.mem.get(o.at(i));
+            if !v.is_scalar() { work.push(v) }
+        }
+    };
+    met
+}
+
+// The run is over with `v`, which the root takes: what is still in the heap, which is never
+// released, and owes its end fires `explicit-drop` or `raw`.
+pub fn swept(m: &Machine, v: Value) with Alloc, Panic, Throw<Stopped>, Watch {
+    let left: Buf<ObjId> = Buf::new();
+    for o in m.mem.ids() {
+        let row = m.mem.obj(o);
+        if row.area == HEAP
+            && row.ended.is_none()
+            && row.is is Is::Box | Is::Counted(_) | Is::Dyn | Is::Raw(_)
+        {
+            left.push(o)
+        }
+    };
+    if left.is_empty() { return };
+    let cycles = in_cycles(m, &left);
+    let handed = owned(m, Buf::from_slice(&[v]), false);
+    for &o in &left {
+        if is_owed(m, o) && !handed.contains(o) && !cycles.contains(o) {
+            violation(
+                Monitor::ExplicitDrop,
+                f"a `Box {m.mem.called(o)}` in the heap is neither destroyed nor leaked when the run ends",
+            )
+        }
+    };
+    for &o in &left {
+        if !cycles.contains(o) && holds_owed(m, o) {
+            violation(
+                Monitor::Raw,
+                "a raw allocation in the heap is never freed while it holds a value that must be destroyed",
+            )
+        }
+    };
+    Watch.noted(m, Noted::Unfreed(left.len()))
+}

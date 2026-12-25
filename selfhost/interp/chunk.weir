@@ -1,0 +1,173 @@
+// Frames out of an allocator of the program's (docs/core.md R-FrameAlloc): a call that may suspend on a
+// cycle of calls, a clause that runs above another one's `resume`, and a call through a `dyn` box take
+// a block where they start and give it back where they end. The root's are left out, since no program
+// can tell them.
+use std::buf::{Buf};
+use ast::{Kind};
+use interp::call;
+use interp::code::{ClauseAt, Driver, Layout, Op, ProcId, Reg};
+use interp::handler;
+use interp::machine::{Machine, Mode, Of, On, Unwind};
+use interp::state::chunk::{Chunk, Start};
+use interp::state::region::{Then};
+use interp::stop::{Stopped};
+use interp::storage;
+use interp::value::{ContId, FrameId, InstId, Value};
+use interp::watch::{Watch};
+use table::{Span, rows};
+
+const FRAME: Layout = Layout { size: 2048, align: 16 };
+
+// Calls `p` with what the running code has from `from` on: a call on a cycle of calls (clause 5).
+pub fn enter(m: &mut Machine, p: ProcId, from: Reg) with Alloc, Panic, Throw<Stopped>, Watch {
+    let row = m.code.proc(p);
+    let caps: Buf<Value> = Buf::new();
+    for i in 0..row.takes - row.args { caps.push(m.reg(from.after(i))) };
+    let Some(i) = asked_of(m, &caps) else { return call::enter(m, p, from) };
+    let vals = m.take_all(from, row.takes);
+    let vals = m.keep(&vals);
+    ask(m, i, Start::Call(p, vals))
+}
+
+// Calls the boxed closure `f`, the first `caps` of `vals` its capabilities (clause 12).
+pub fn apply(m: &mut Machine, f: Value, caps: u32, vals: &[Value]) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let i = if usize::from(caps) <= vals.len() {
+        asked_of(m, &vals[..usize::from(caps)])
+    } else {
+        None
+    };
+    let Some(i) = i else { return call::apply(m, f, vals) };
+    let vals = m.keep(vals);
+    ask(m, i, Start::Apply(f, vals))
+}
+
+// Runs clause `cl` of `i`, given `k`: it takes a frame above a `resume` that another clause of `i`
+// goes on after (clauses 6 and 8).
+pub fn clause(m: &mut Machine, i: InstId, cl: ClauseAt, args: &[Value], k: ContId) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let from = if nests(m, i) { allocator(m, m.kept(m.inst(i).caps)) } else { None };
+    let Some(from) = from else { return handler::enter(m, i, cl, args, Some(Value::Cont(k))) };
+    let args = m.keep(args);
+    ask(m, from, Start::Clause(i, cl, args, k))
+}
+
+fn ask(m: &mut Machine, i: InstId, s: Start) with Alloc, Panic, Throw<Stopped>, Watch {
+    let n = m.chunks.waiting.push((s, i));
+    storage::ask(m, i, FRAME, Then::Frame(n), Span::none());
+}
+
+// The frame that row `n` waits for is `mem`.
+pub fn begun(m: &mut Machine, n: u32, mem: Value) with Alloc, Panic, Throw<Stopped>, Watch {
+    let (s, from) = *m.chunks.waiting.at(n);
+    let given = |m: &Machine, vs: Span<Value>| Buf::from_slice(m.kept(vs));
+    match s {
+        Start::Call(p, vals) => {
+            let vals = given(m, vals);
+            call::start(m, p, On::Call, &vals)
+        },
+        Start::Apply(f, vals) => {
+            let vals = given(m, vals);
+            call::apply(m, f, &vals)
+        },
+        Start::Clause(i, cl, args, k) => {
+            let args = given(m, args);
+            handler::enter(m, i, cl, &args, Some(Value::Cont(k)))
+        },
+    };
+    let act = m.frame().act;
+    m.chunks.held.insert(act, Chunk { from, mem });
+}
+
+// Gives back the frame of the activation on top, if it has one: whether no code runs for it. What
+// does runs over a frame `then`.
+pub fn is_back(m: &mut Machine, then: On) -> Bool with Alloc, Panic, Throw<Stopped>, Watch {
+    let act = m.frame().act;
+    let Some(h) = m.chunks.held.remove(act) else { return true };
+    m.push_bare(then);
+    if !storage::given_back(m, h.from, h.mem) { return false };
+    m.pop();
+    true
+}
+
+// The same where abort `u` leaves the activation.
+pub fn unwound(m: &mut Machine, u: Unwind) -> Bool with Alloc, Panic, Throw<Stopped>, Watch {
+    if !m.chunks.held.contains_key(m.frame().act) { return true };
+    let row = m.wait(u);
+    if is_back(m, On::Down(row)) { return true };
+    m.mode = Mode::Run;
+    false
+}
+
+// The allocator that a call given `caps` takes its frame from: the first of them, where another may
+// suspend.
+fn asked_of(m: &Machine, caps: &[Value]) -> Option<InstId> with Panic {
+    let i = allocator(m, caps)?;
+    for v in caps { if let Value::Cap(j) = *v { if suspends(m, j) { return Some(i) } } };
+    None
+}
+
+// The first allocator among `caps`, unless it is the root's.
+fn allocator(m: &Machine, caps: &[Value]) -> Option<InstId> with Panic {
+    let c = m.code;
+    let want = c.allocator?.alloc_effect;
+    for v in caps {
+        let Value::Cap(i) = *v else { continue };
+        let inst = m.inst(i);
+        if c.serves(inst.effect, want) { return if inst.of is Of::Root { None } else { Some(i) } }
+    };
+    None
+}
+
+// Whether a clause of `i`, or of what it is given, is one that suspends.
+fn suspends(m: &Machine, i: InstId) -> Bool with Panic {
+    let c = m.code;
+    let inst = m.inst(i);
+    let Of::Handler(h) = inst.of else { return false };
+    for cl in rows(&c.clauses, c.handler(h).clauses) {
+        if cl.kind is Kind::Once | Kind::Linear { return true }
+    };
+    for v in m.kept(inst.caps) { if let Value::Cap(j) = *v { if suspends(m, j) { return true } } };
+    false
+}
+
+// Whether the running stack, from which code up to the delimiter of `i` was just taken, is in a
+// `resume` or a `cancel` that a clause of `i` goes on after. One a clause ends with is as if the
+// clause were over.
+fn nests(m: &Machine, i: InstId) -> Bool with Panic {
+    let f = m.top;
+    while let Some(at) = f {
+        let On::Resumed(k) = m.frames.at(at).on else { return false };
+        if m.conts.at(k).inst != i { return false };
+        f = m.frames.at(at).below;
+        match driver(m, f) {
+            Some(Driver::Within) => return true,
+            Some(Driver::Last) => (),
+            _ => return false,
+        };
+        while let Some(at) = f {
+            let row = *m.frames.at(at);
+            f = row.below;
+            if let On::Clause { of: j, .. } = row.on { if i == j { break } }
+        }
+    };
+    false
+}
+
+// How the code of frame `f` drives the continuation above it: the op it is past says so.
+fn driver(m: &Machine, f: Option<FrameId>) -> Option<Driver> with Panic {
+    let f = *m.frames.at(f?);
+    if f.pc == 0 { return None };
+    match m.code.ops[usize::from(m.acts.at(f.act).ops + f.pc - 1)] {
+        Op::Resume(_, _, _, d) | Op::Cancel(_, _, d) => Some(d),
+        _ => None,
+    }
+}

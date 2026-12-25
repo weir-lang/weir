@@ -1,0 +1,406 @@
+// What a value owns, and what copying, moving, storing and dropping it does to the storage it holds in
+// place. `dropped` is where the exit monitors judge: a value is given up there without a destructor,
+// so it must be one that needs none (docs/core.md §8.3–§8.5).
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{Destr};
+use elab::name::{Name};
+use interp::called;
+use interp::code::{Reg};
+use interp::machine::{Drive, Machine};
+use interp::memory::{End, Is, Store};
+use interp::region;
+use interp::stop::{Monitor, Stopped, violation};
+use interp::sync;
+use interp::task;
+use interp::value::{Access, At, ObjId, Value};
+use interp::watch::{Watch};
+
+// Whether reading `v` copies it.
+pub fn copyable(m: &Machine, v: Value) -> Bool with Panic {
+    match v {
+        Value::Obj(o) => {
+            let row = m.mem.obj(o);
+            match row.is {
+                Is::Data(s) => {
+                    let s = m.code.shape(s);
+                    s.copy && (!s.generic && s.variant.is_none() || parts_copy(m, o))
+                },
+                Is::Array(_) | Is::Vector(_) => row.store is Store::Bytes || parts_copy(m, o),
+                _ => false,
+            }
+        },
+        Value::Box(_) | Value::Rc(_) | Value::Cont(_) | Value::Queue(_) | Value::Slots(_) => false,
+        Value::Group(_, _) | Value::Fd(_) | Value::Atomic(_) | Value::Mutex(_) => false,
+        Value::Owner(_) | Value::Uninit(_) | Value::Void => false,
+        _ => true,
+    }
+}
+
+fn parts_copy(m: &Machine, o: ObjId) -> Bool with Panic {
+    for i in 0..m.mem.obj(o).len {
+        let v = m.mem.get(o.at(i));
+        if !v.is_scalar() && !(v is Value::Void) && !copyable(m, v) { return false }
+    };
+    true
+}
+
+// A copy of `v`, with storage of its own for what `v` holds in place.
+pub fn copy(m: &mut Machine, v: Value) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+    let Value::Obj(o) = v else { return v };
+    let row = *m.mem.obj(o);
+    m.pay(u64::from(row.len) / 512);
+    let to = match row.store {
+        Bytes => m.mem.bytes_room(row.is, usize::from(row.len)),
+        Slots => m.mem.room(row.is, usize::from(row.len)),
+    };
+    for i in 0..row.len {
+        let x = m.mem.get(o.at(i));
+        let x = if x is Value::Obj(_) { copy(m, x) } else { x };
+        m.mem.put(to.at(i), x);
+    };
+    begun(m, to);
+    Value::Obj(to)
+}
+
+// `v`, which left the place it was in: what is borrowed inside it stays there, ended, and its
+// contents go along in storage of their own.
+pub fn detached(m: &mut Machine, v: Value) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+    parted(m, v, End::Moved)
+}
+
+// As `detached`: what is borrowed inside ends for reason `why`.
+pub fn parted(m: &mut Machine, v: Value, why: End) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let Value::Obj(o) = v else { return v };
+    Value::Obj(moved(m, o, why))
+}
+
+// As `detached`, of what slot `a` held.
+pub fn out_of(m: &mut Machine, a: At, v: Value) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+    let to = detached(m, v);
+    if let (Value::Obj(was), Value::Obj(now)) = (v, to) {
+        if was != now { m.mem.left(was, a.obj) }
+    };
+    to
+}
+
+fn moved(m: &mut Machine, o: ObjId, why: End) -> ObjId with Alloc, Panic, Throw<Stopped>, Watch {
+    let row = m.mem.obj(o);
+    if !row.lent { return o };
+    if row.is is Is::Array(_) {
+        m.mem.tick();
+        m.mem.go(o, None, why);
+        return o
+    };
+    let to = m.mem.room(row.is, 0);
+    m.mem.trade(o, to);
+    for i in 0..m.mem.obj(to).len {
+        let a = to.at(i);
+        if let Value::Obj(x) = m.mem.get(a) {
+            let y = moved(m, x, why);
+            if y != x {
+                m.mem.left(x, o);
+                m.mem.put(a, Value::Obj(y));
+            }
+        }
+    };
+    ended(m, o);
+    m.mem.end(o, why);
+    begun(m, to);
+    to
+}
+
+// Storage of its own for `vals`.
+pub fn stored(m: &mut Machine, is: Is, vals: &[Value]) -> ObjId with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let o = m.mem.make(is, vals);
+    begun(m, o);
+    o
+}
+
+// What a place that held `old` holds once `v` is stored there, and what it held: a struct that is
+// borrowed inside stays the place it is and takes the contents of `v`.
+pub fn exchanged(m: &mut Machine, old: Value, v: Value) -> (Value, Value) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let (Value::Obj(o) | Value::Whole(o), Value::Obj(n)) = (old, v) else {
+        return (v, detached(m, old))
+    };
+    // What glue ends stays the struct it was entered with.
+    if old is Value::Obj(_) && !m.mem.obj(o).lent { return (v, old) };
+    let reshaped = match (m.mem.obj(o).is, m.mem.obj(n).is) {
+        (Is::Data(s), Is::Data(t)) => s != t,
+        (Is::Array(_), _) => {
+            m.mem.go(o, Some(n), End::Reshaped);
+            return (v, old)
+        },
+        _ => false,
+    };
+    if reshaped { return (v, Value::Obj(moved(m, o, End::Reshaped))) };
+    m.mem.trade(o, n);
+    for i in 0..m.mem.obj(o).len.min(m.mem.obj(n).len) {
+        let (a, b) = (o.at(i), n.at(i));
+        let (x, y) = (m.mem.get(b), m.mem.get(a));
+        let (now, was) = exchanged(m, x, y);
+        m.mem.put(a, now);
+        m.mem.put(b, was);
+        if let Value::Obj(p) = x { if m.mem.obj(p).ended.is_some() { m.mem.was_in(p, a) } };
+    };
+    (old, v)
+}
+
+// Tells of an access of slot `a` and, a slot at a time, of what its value holds in place.
+pub fn accessed(m: &mut Machine, a: At, write: Bool, by: Option<Access>) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    if write { Watch.write(m, a, 1, by) } else { Watch.read(m, a, 1, by) };
+    told(m, m.mem.get(a), write, by)
+}
+
+// Tells of the value just stored in slot `a`, which its parts are read by from now on.
+pub fn written(m: &mut Machine, a: At, by: Option<Access>) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    told(m, m.mem.get(a), true, by)
+}
+
+// Tells of an access of what `v`, in a register or a slot, holds in place.
+pub fn told(m: &mut Machine, v: Value, write: Bool, by: Option<Access>) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    if let Value::Obj(o) = v { all(m, o, write, by) }
+}
+
+fn all(m: &mut Machine, o: ObjId, write: Bool, by: Option<Access>) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let n = m.mem.obj(o).len;
+    if n == 0 { return };
+    let a = o.at(0);
+    if write { Watch.write(m, a, n, by) } else { Watch.read(m, a, n, by) };
+    if m.mem.obj(o).store is Store::Bytes { return };
+    for i in 0..n { if let Value::Obj(x) = m.mem.get(o.at(i)) { all(m, x, write, by) } }
+}
+
+// Whether `v`, or a part of it, is not set yet (R-Init).
+pub fn unset(m: &Machine, v: Value) -> Bool with Panic {
+    if !m.code.unset { return false };
+    match v {
+        Value::Uninit(_) => true,
+        Value::Obj(o) => {
+            let row = m.mem.obj(o);
+            if row.store is Store::Bytes { return false };
+            for i in 0..row.len { if unset(m, m.mem.get(o.at(i))) { return true } };
+            false
+        },
+        _ => false,
+    }
+}
+
+// What a holder of `v` owes for it: `None` for a value that may be dropped.
+pub fn owes(m: &Machine, v: Value) -> Option<Monitor> with Panic {
+    match v {
+        Value::Obj(o) => {
+            let row = m.mem.obj(o);
+            if row.leaked || row.ended.is_some() { return None };
+            match row.is {
+                Is::Data(s) => {
+                    let s = m.code.shape(s);
+                    if s.destr is Destr::Linear { return Some(Monitor::Linear) };
+                    if s.glue.is_some() { return Some(Monitor::ExplicitDrop) };
+                    if s.owes { return Some(Monitor::ExplicitDrop) };
+                    // A box in one that is not generic stays where it is, for its region to find.
+                    if s.generic { parts_owe(m, o) } else { None }
+                },
+                Is::Array(_) => if row.store is Store::Bytes { None } else { parts_owe(m, o) },
+                _ => None,
+            }
+        },
+        Value::Box(o) => {
+            let row = m.mem.obj(o);
+            if row.leaked || row.ended.is_some() { return None };
+            // A box of a linear value is linear.
+            if row.is is Is::Box && parts_owe(m, o) is Some(Linear) {
+                return Some(Monitor::Linear)
+            };
+            Some(Monitor::ExplicitDrop)
+        },
+        Value::Rc(o) => {
+            let row = m.mem.obj(o);
+            if row.leaked || row.ended.is_some() { None } else { Some(Monitor::ExplicitDrop) }
+        },
+        Value::Cont(k) => if m.conts.at(k).is is Drive::Fresh {
+            Some(Monitor::Resume)
+        } else {
+            None
+        },
+        Value::Queue(_) | Value::Slots(_) => Some(task::owed(m, v)),
+        Value::Fd(_) | Value::Group(_, _) => Some(Monitor::Linear),
+        Value::Owner(a) => if region::unreleased(m, a) {
+            Some(Monitor::ExplicitDrop)
+        } else {
+            None
+        },
+        Value::Mutex(x) => {
+            let inner = sync::guarded(m, x)?;
+            owes(m, inner)
+        },
+        _ => None,
+    }
+}
+
+fn parts_owe(m: &Machine, o: ObjId) -> Option<Monitor> with Panic {
+    let owed: Option<Monitor> = None;
+    for i in 0..m.mem.obj(o).len {
+        match owes(m, m.mem.get(o.at(i))) {
+            // What holds a continuation is linear (R-Linear clause 6).
+            Some(Linear | Resume) => return Some(Monitor::Linear),
+            Some(x) => owed = Some(x),
+            None => (),
+        }
+    };
+    owed
+}
+
+// What a report calls a value that is given up.
+pub enum As: forget copy {
+    What(Str),
+    // A register of the running code.
+    Reg(Reg),
+    Slot(At),
+    Field(Name),
+}
+
+fn said(m: &Machine, by: As) -> String with Alloc, Panic {
+    match by {
+        What(s) => String::from_str(s),
+        Reg(r) => called::local(m, r),
+        Slot(a) => called::slot(m, a),
+        Field(n) => String::from_utf8_lossy(m.code.names.text(n)),
+    }
+}
+
+// Giving up `v`, called `by` if anything, `how` it was, breaks `x`.
+pub fn owed(m: &Machine, v: Value, x: Monitor, by: &String, how: Str) -> String with Alloc, Panic {
+    let noun = match v {
+        Value::Obj(o) | Value::Box(o) | Value::Rc(o) => {
+            let what = String::from_fmt(f"`{by}: {m.mem.called(o)}`");
+            return if x is Linear {
+                String::from_fmt(f"linear {what} is unconsumed at scope exit")
+            } else {
+                String::from_fmt(f"{what} is still owned at scope exit")
+            }
+        },
+        Value::Mutex(k) => return match sync::guarded(m, k) {
+            Some(inner) => owed(m, inner, x, by, how),
+            None => String::new(),
+        },
+        Value::Cont(_) => "continuation",
+        Value::Queue(_) => "queue",
+        Value::Slots(_) => "continuation table",
+        Value::Fd(_) => "descriptor",
+        Value::Group(_, _) => "group",
+        _ => "region",
+    };
+    let who = if by.is_empty() {
+        String::from_fmt(f"a {noun}")
+    } else {
+        String::from_fmt(f"{noun} `{by}`")
+    };
+    match (x, v) {
+        (Resume, Value::Cont(_)) => String::from_fmt(f"{who} is {how} unconsumed"),
+        (Resume, _) => String::from_fmt(f"{who} is {how} holding continuations"),
+        (Linear, _) => String::from_fmt(f"linear {who} is unconsumed at scope exit"),
+        _ => String::from_fmt(f"{who} is not released"),
+    }
+}
+
+// `dropped`, of an operand.
+pub fn dropped(m: &mut Machine, v: Value) -> Bool with Alloc, Panic, Throw<Stopped>, Watch {
+    dropped_as(m, v, As::What("evaluated operand"))
+}
+
+// `v` is given up without a destructor, so it must not need one: whether its storage is ended. It
+// is not where a region it owns runs code of its allocator's first; what ran is done, and the op
+// drops `v` again after.
+pub fn dropped_as(m: &mut Machine, v: Value, by: As) -> Bool with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    if v.is_scalar() { return true };
+    match v {
+        Value::Void | Value::Uninit(_) => return true,
+        Value::Owner(a) if !region::unreleased(m, a) => return region::release(m, a),
+        _ => (),
+    };
+    // What was never set in full has nothing to destroy.
+    if let Some(x) = (if unset(m, v) { None } else { owes(m, v) }) {
+        violation(x, &owed(m, v, x, &said(m, by), "dropped"))
+    };
+    match v {
+        Value::Obj(o) => {
+            let owners: Buf<Value> = Buf::new();
+            owned_by(m, o, &mut owners);
+            for x in &owners { if !dropped_as(m, *x, by) { return false } };
+            finish(m, o, End::Scope);
+            true
+        },
+        Value::Mutex(x) => match sync::guarded(m, x) {
+            Some(inner) => dropped_as(m, inner, by),
+            None => true,
+        },
+        Value::Fun(_) => task::literal_dropped(m, v),
+        _ => true,
+    }
+}
+
+// The region owners and mutexes that `o` holds in place.
+fn owned_by(m: &Machine, o: ObjId, out: &mut Buf<Value>) with Alloc, Panic {
+    if m.mem.obj(o).store is Store::Bytes { return };
+    for i in 0..m.mem.obj(o).len {
+        let v = m.mem.get(o.at(i));
+        match v {
+            Value::Obj(x) => owned_by(m, x, out),
+            Value::Owner(_) | Value::Mutex(_) => out.push(v),
+            _ => (),
+        }
+    }
+}
+
+// The storage of `o` ends, and that of what it holds in place.
+pub fn finish(m: &mut Machine, o: ObjId, why: End) with Alloc, Panic, Throw<Stopped>, Watch {
+    if m.mem.obj(o).ended.is_some() { return };
+    if m.mem.obj(o).store is Store::Slots {
+        for i in 0..m.mem.used(o) {
+            if let Value::Obj(x) = m.mem.get(o.at(i)) { finish(m, x, why) }
+        }
+    };
+    ended(m, o);
+    m.mem.end(o, why)
+}

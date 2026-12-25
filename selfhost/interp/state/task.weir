@@ -1,0 +1,236 @@
+// Queues of continuations, tables of them with their groups, tasks, and the threads of a `par`.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{DeriveEq, Eq};
+use std::deque::{Deque};
+use std::id::{Table};
+use interp::machine::{Mode, Unwind};
+use interp::value::{BoardId, ContId, FrameId, InstId, MutexId, ObjId, QueueId, Value};
+use table::{Row};
+
+// A queue.
+pub struct Fifo {
+    pub held: Deque<Value>,
+    // What an access of it is told of: storage of one slot that stays empty.
+    pub at: ObjId,
+}
+
+// What a waker's slot is to; a key parks once.
+pub enum Key: forget copy {
+    Empty,
+    // Woken before anything parked: the next park is ready at once.
+    Notified,
+    Parked(ContId),
+    // A timed park in flight, which the device answers `false` unless a wake comes first; one whose
+    // cancel was asked for; and one a wake reached, which answers `true` (R-Device clause 6).
+    Timed(ContId),
+    Stopping(ContId),
+    Woken,
+    // Parked and since made ready or taken: it wakes nothing.
+    Used,
+}
+
+// A group of tasks (R-Device clause 15).
+pub struct Crowd: forget copy {
+    // Its tasks that have not ended.
+    pub live: u32,
+    pub cancelled: Bool,
+    pub closed: Bool,
+    // What its join parked until they end.
+    pub joiner: Option<ContId>,
+}
+
+// A table of continuations.
+pub struct Board {
+    pub keys: Table<Row<Key>, Key>,
+    // The ones that may run, the oldest first.
+    pub ready: Deque<ContId>,
+    // Those the device readied, whose slot is in use until `slot_take`.
+    pub completed: Buf<ContId>,
+    // By thread: what `slot_next` gave it and `slot_take` has not taken yet, and the label of what it
+    // puts in (`slot_label`).
+    pub hands: Buf<Option<ContId>>,
+    pub labels: Buf<i64>,
+    // Taken by `slot_next` and not `slot_done`.
+    pub running: u32,
+    // The labels `slot_kill` ended.
+    pub killed: Buf<i64>,
+    pub groups: Table<Row<Crowd>, Crowd>,
+    // `slot_cancel_all` was asked, which lasts.
+    pub stopping: Bool,
+    pub dropped: Bool,
+    // The `Alloc` its storage and its tasks' frames come from (R-FrameAlloc clause 1): its slot
+    // array's chunks and then its state, which go back in this order. `made` slots are in them,
+    // `used` of those in use.
+    pub backing: InstId,
+    pub chunks: Buf<Value>,
+    pub state: Value,
+    pub made: u32,
+    pub used: u32,
+}
+
+impl Board {
+    // What thread `j` holds in its hand.
+    pub fn hand(&mut self, j: u32) -> &mut Option<ContId> with Alloc, Panic {
+        let j = usize::from(j);
+        if self.hands.len() <= j { self.hands.resize(j + 1, None) };
+        &mut self.hands[j]
+    }
+
+    // The label of what thread `j` puts in.
+    pub fn label(&self, j: u32) -> i64 {
+        self.labels.as_slice().get(usize::from(j)).copied() ?? 0
+    }
+
+    pub fn set_label(&mut self, j: u32, l: i64) with Alloc, Panic {
+        let j = usize::from(j);
+        if self.labels.len() <= j { self.labels.resize(j + 1, 0) };
+        self.labels[j] = l
+    }
+
+    // The first key under which something is parked, and what.
+    pub fn first_parked(&self) -> Option<(Row<Key>, ContId)> with Panic {
+        for k in self.keys.iter(), i in 0u32.. {
+            if let Key::Parked(c) = *k { return Some((Row(i), c)) }
+        };
+        None
+    }
+}
+
+// Where what a handler's literal moves in is owned (R-Held clause 4).
+pub enum Load: forget copy {
+    // By the handles of the literal, the last of which ends it.
+    Literal,
+    Task,
+    // A call took it, or it ended.
+    Spent,
+}
+
+impl Eq for Load = DeriveEq;
+
+// A task `task(f)` made: its group in its table, and its frame's block.
+pub struct Job: forget copy {
+    pub group: Option<Row<Crowd>>,
+    pub frame: Option<Value>,
+}
+
+// What goes on when a frame `On::Rest(Family::Task, _)` is given a value.
+pub enum Rest: forget copy {
+    // A task that has not started: its closure, and how many of its guards ran.
+    Start(Value, u32),
+    // One of those guards ran, and the abort that made it goes on.
+    Guard(Unwind),
+    // The block of a table's state came, of the backing named.
+    Table(InstId),
+    // Chunk `k` came, for the next slot of table `of`, or group; and there is room for it now.
+    Chunk { of: BoardId, k: u32, for_group: Bool },
+    Room { of: BoardId, for_group: Bool },
+    // The frame of a task of `.0` that runs `.1`, in its group.
+    Frame(InstId, Value, Option<Row<Crowd>>),
+    // A `slot_next` of the table can answer.
+    Next(BoardId),
+    // The blocks of table `.0`, which is dropped, before `.1` went back.
+    Release(BoardId, u32),
+    // The frame of a task of `.0` went back: its end goes on.
+    Ended(InstId, Mode),
+    // The task a prelude's executor cancelled is unwound.
+    Halt,
+    // A task paused where an operation answered this (interp::pause).
+    Paused(Value),
+}
+
+// What a thread waits for.
+pub enum Wait: forget copy {
+    Running,
+    Ready,
+    // A continuation is ready in the table, or none of its runs.
+    Next(BoardId),
+    // The other branches of the `par`.
+    Join(Row<Par>),
+    // The mutex is free (interp::sync).
+    Lock(MutexId),
+    // Row `.0` of the device's waits (interp::device).
+    Device(u32),
+    Done,
+}
+
+// A thread, with where it goes on once another ran.
+pub struct Thread: forget copy {
+    pub wait: Wait,
+    pub worker: u32,
+    pub top: Option<FrameId>,
+    pub mode: Mode,
+    pub ops: u32,
+    pub pc: u32,
+    pub base: u32,
+    pub depth: u32,
+    pub line: u32,
+}
+
+// A `par`: its branch 0 runs on thread `parent`, the others on the `width - 1` threads from `first`.
+pub struct Par: forget copy {
+    pub parent: u32,
+    pub first: u32,
+    pub width: u32,
+    // How many have not ended.
+    pub left: u32,
+    // The frame below branch 0, in the code that wrote it.
+    pub join: FrameId,
+}
+
+pub struct State {
+    pub queues: Table<QueueId, Fifo>,
+    pub boards: Table<BoardId, Board>,
+    pub jobs: Table<Row<Job>, Job>,
+    pub rests: Table<u32, Rest>,
+    pub loads: Table<Row<Load>, Load>,
+    // Every thread there was; the row of the running one is stale.
+    pub threads: Table<u32, Thread>,
+    pub now: u32,
+    // Whether the running one went on because its sleep was over.
+    pub slept: Bool,
+    pub pars: Table<Row<Par>, Par>,
+    // The worker the running code is on, which a migration changes, and how many there were.
+    pub worker: u32,
+    workers: u32,
+}
+
+impl Clone for Fifo = DeriveClone;
+impl Clone for Board = DeriveClone;
+impl Clone for State = DeriveClone;
+
+impl State {
+    pub fn new() -> State with Alloc, Panic {
+        let s = State {
+            queues: Table::new(),
+            boards: Table::new(),
+            jobs: Table::new(),
+            rests: Table::new(),
+            loads: Table::new(),
+            threads: Table::new(),
+            now: 0,
+            slept: false,
+            pars: Table::new(),
+            worker: 0,
+            workers: 0,
+        };
+        s.threads.push(Thread {
+            wait: Wait::Running,
+            worker: 0,
+            top: None,
+            mode: Mode::Run,
+            ops: 0,
+            pc: 0,
+            base: 0,
+            depth: 0,
+            line: 0,
+        });
+        s
+    }
+
+    // The number of a worker nothing ran on yet.
+    pub fn fresh_worker(&mut self) -> u32 with Panic {
+        self.workers += 1;
+        self.workers
+    }
+}

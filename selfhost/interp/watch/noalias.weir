@@ -1,0 +1,269 @@
+// The `noalias` monitor (docs/core.md §8.24): while a call runs, what one of its marked parameters
+// borrows is reached both through it and by another route, one of them a write. That is what native
+// code is told cannot be.
+//
+// A parameter's borrow has a tag of its own (`Ways::param`), which every borrow made through it
+// inherits, so an access says by its tag which route it takes. The parameters watched are kept by
+// the object each borrows into: an access asks those of its own object, then of the one that holds
+// it in place, and so on out.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::id::{IdMap};
+use std::map::{HashMap};
+use std::string::{String};
+use elab::name::{Name};
+use interp::called;
+use interp::code::{Code, Mark};
+use interp::machine::{Machine};
+use interp::value::{Access, ActId, At, ObjId, Tag, Value};
+use interp::watch::{Watch};
+use interp::watch::late::{Hit};
+use interp::way::{LOOSE, ROOT};
+use table::{rows};
+
+// What was done to 64 slots by one route, a bit each.
+struct Used: forget copy {
+    read: u64 = 0,
+    written: u64 = 0,
+}
+
+// How 64 slots were reached: through the parameter or another way.
+struct Routes: forget copy {
+    own: Used = Used {},
+    other: Used = Used {},
+}
+
+impl Used {
+    // What was done to slot `i` of them.
+    fn told(self, i: u32) -> Str with Panic {
+        match (self.read >> i & 1 == 1, self.written >> i & 1 == 1) {
+            (true, true) => "read and written",
+            (_, true) => "written",
+            _ => "read",
+        }
+    }
+}
+
+impl Routes {
+    // The slots reached both ways, one of them a write.
+    fn conflict(self) -> u64 {
+        let (p, o) = (self.own, self.other);
+        p.written & (o.read | o.written) | p.read & o.written
+    }
+}
+
+// A marked parameter of a call that runs: slots `lo..hi` of an object, and how each slot in them
+// or in what they hold in place was reached: a row of `.rows` for each 64, `.last` the one asked
+// last; past `FEW`, `.seen` says where each is.
+struct Param {
+    act: ActId,
+    who: Name,
+    mark: Mark,
+    tag: Tag,
+    lo: u32,
+    hi: u32,
+    rows: Buf<Row>,
+    last: usize,
+    seen: HashMap<Group, usize>,
+}
+
+// 64 slots of an object: its number, and theirs over 64.
+struct Group: forget copy {
+    born: u32,
+    at: u32,
+}
+
+impl Eq for Group = DeriveEq;
+impl Hash for Group = DeriveHash;
+
+struct Row: forget copy {
+    of: Group,
+    by: Routes,
+}
+
+// As many rows are looked through sooner than one is hashed.
+const FEW: usize = 8;
+
+pub struct State {
+    on: IdMap<ObjId, Buf<Param>>,
+    // The objects of each call's, and how many calls have one.
+    of: IdMap<ActId, Buf<ObjId>>,
+    live: usize,
+    pub late: Option<Hit>,
+}
+
+impl Clone for Param = DeriveClone;
+impl Clone for State = DeriveClone;
+
+impl State {
+    pub fn new() -> State with Alloc {
+        State { on: IdMap::new(), of: IdMap::new(), live: 0, late: None }
+    }
+
+    fn entered(&mut self, m: &Machine, act: ActId) with Alloc, Panic {
+        let c = m.code;
+        let row = *m.acts.at(act);
+        let marks = c.proc(row.proc).marks;
+        if marks.len == 0 { return };
+        let of: Buf<ObjId> = Buf::new();
+        for &k in rows(&c.marks, marks) {
+            let (a, n, by) = match m.regs[usize::from(row.base + k.reg.0)] {
+                Value::Ref(a, by) => (a, 1, by),
+                Value::View(a, n, by) => (a, n, by),
+                _ => continue,
+            };
+            if !self.on.contains_key(a.obj) {
+                self.on.insert(a.obj, Buf::new());
+            };
+            let p = Param {
+                act,
+                who: c.proc(row.proc).name,
+                mark: k,
+                tag: by.tag,
+                lo: a.slot,
+                hi: a.slot + n,
+                rows: Buf::new(),
+                last: 0,
+                seen: HashMap::new(),
+            };
+            self.on.get_mut(a.obj).expect("just put in").push(p);
+            of.push(a.obj)
+        };
+        if of.is_empty() { return };
+        self.of.insert(act, of);
+        self.live += 1
+    }
+
+    fn left(&mut self, act: ActId) with Alloc, Panic {
+        let of = self.of.remove(act) ?? return;
+        for &o in &of { if let Some(ps) = self.on.get_mut(o) { ps.retain(|p| p.act != act) } };
+        self.live -= 1
+    }
+
+    fn reached(&mut self, m: &Machine, a: At, n: u32, write: Bool, by: Option<Access>) with
+        Alloc,
+        Panic,
+    {
+        if self.live == 0 || self.late.is_some() { return };
+        let tag = by.map(|b| b.tag) ?? ROOT;
+        if tag == LOOSE { return };
+        let born = m.mem.obj(a.obj).born;
+        // The slots of `o` that hold what is reached.
+        let (o, lo, hi) = (a.obj, a.slot, a.slot + n);
+        loop {
+            if let Some(ps) = self.on.get_mut(o) {
+                // The call that began last is the first that is wronged. Older calls have older
+                // tags, so one walk over what the access is based on serves them all.
+                let from_tag = tag;
+                let k = ps.len();
+                while 0 < k {
+                    k -= 1;
+                    let p = &mut ps[k];
+                    from_tag = m.ways.back(from_tag, p.tag);
+                    let (from, to) = if o == a.obj {
+                        (lo.max(p.lo), hi.min(p.hi))
+                    } else if p.lo <= lo < p.hi {
+                        (a.slot, a.slot + n)
+                    } else {
+                        continue
+                    };
+                    let own = from_tag == p.tag;
+                    let known = own && to == from + n;
+                    while from < to {
+                        let end = to.min((from | 63) + 1);
+                        let slots = ((!0u64) >> (64 - (end - from))) << (from & 63);
+                        if let Some(now) = p.reached(
+                            Group { born, at: from >> 6 },
+                            slots,
+                            own,
+                            write,
+                        ) {
+                            known = false;
+                            if now.conflict() != 0 {
+                                let i = now.conflict().trailing_zeros().wrap::<u32>();
+                                let slot = called::place(m, At { slot: (from & !63) + i, ..a });
+                                self.late = Some(Hit::now(m, p.told(m.code, &slot, now, i)));
+                                return
+                            }
+                        };
+                        from = end
+                    };
+                    // What was done through `p` once was told then to the older ones too, which
+                    // it was done through or past just as now.
+                    if known { break }
+                }
+            };
+            let up = m.mem.home(o) ?? return;
+            o = up.obj;
+            lo = up.slot;
+            hi = up.slot + 1
+        }
+    }
+}
+
+impl Param {
+    // Slots `slots` of the 64 of `g` are reached; how they were by now, `None` where each was so
+    // before.
+    fn reached(&mut self, g: Group, slots: u64, own: Bool, write: Bool) -> Option<Routes> with
+        Alloc,
+        Panic,
+    {
+        let k = self.row(g);
+        self.last = k;
+        let by = &mut self.rows[k].by;
+        let used = if own { &mut by.own } else { &mut by.other };
+        let bits = if write { &mut used.written } else { &mut used.read };
+        if *bits & slots == slots { return None };
+        *bits |= slots;
+        Some(self.rows[k].by)
+    }
+
+    // The row of `g`, a new one where it has none.
+    fn row(&mut self, g: Group) -> usize with Alloc, Panic {
+        let n = self.rows.len();
+        if self.last < n && self.rows[self.last].of == g { return self.last };
+        if n <= FEW {
+            if let Some(k) = self.rows.position(|r| r.of == g) { return k }
+        } else if let Some(&k) = self.seen.get(&g) {
+            return k
+        };
+        self.rows.push(Row { of: g, by: Routes {} });
+        if n == FEW {
+            for r in &self.rows, k in 0.. {
+                self.seen.insert(r.of, k);
+            }
+        } else if FEW < n {
+            self.seen.insert(g, n);
+        };
+        n
+    }
+
+    // What is said of slot `i` of those that `r` is of, which is called `slot`.
+    fn told(&self, c: &Code, slot: &String, r: Routes, i: u32) -> String with Alloc, Panic {
+        let (who, name) = (c.names.text(self.who), c.names.text(self.mark.name));
+        let kind = if self.mark.shared { "noalias readonly" } else { "noalias" };
+        let ways = f"{r.own.told(i)} through it and {r.other.told(i)} through another route";
+        String::from_fmt(f"`{who}`'s {kind} parameter `{name}`: {slot} was {ways} during the call")
+    }
+}
+
+pub handler Noalias(state: &mut State) for Watch with Watch, Alloc, Panic {
+    fallible fn entered(m, a) {
+        self.state.entered(m, a);
+        Watch.entered(m, a)
+    }
+    fallible fn left(m, a) {
+        self.state.left(a);
+        Watch.left(m, a)
+    }
+    fallible fn read(m, a, n, by) {
+        self.state.reached(m, a, n, false, by);
+        Watch.read(m, a, n, by)
+    }
+    fallible fn write(m, a, n, by) {
+        self.state.reached(m, a, n, true, by);
+        Watch.write(m, a, n, by)
+    }
+    ..Watch
+}

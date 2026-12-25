@@ -1,0 +1,416 @@
+// Vectors and masks: a lane a slot of an object, and every operation its scalar's a lane at a time.
+// docs/core.md R-Simd, docs/systems.md §18.2.
+use std::buf::{Buf};
+use ast::{BinOp};
+use builtin;
+use builtin::{Convert, Fold, Lanes};
+use check::types::{ERROR, Len, Ty, TyId};
+use elab::name;
+use interp::arith;
+use interp::arith::{Scalar};
+use interp::array;
+use interp::bytes;
+use interp::code::{Builtin, Code};
+use interp::machine::{Machine, Next};
+use interp::memory::{End, Is};
+use interp::number::{Sort, applied, below, converted, order, wrapped};
+use interp::own;
+use interp::place;
+use interp::plain;
+use interp::stop::{Monitor, Stopped, ill, violation};
+use interp::value::{Value};
+use interp::watch::{Watch};
+use interp::world::{Choose, World};
+use table::{rows};
+use token::{IntTy};
+
+// Whether `v` is a vector.
+pub fn is_vector(m: &Machine, v: Value) -> Bool with Panic {
+    if let Value::Obj(o) = v { m.mem.obj(o).is is Is::Vector(_) } else { false }
+}
+
+// The type of the vector `v`.
+fn ty_of(m: &Machine, v: Value) -> TyId with Panic {
+    let Value::Obj(o) = v else { return ERROR };
+    if let Is::Vector(t) = m.mem.obj(o).is { t } else { ERROR }
+}
+
+// How many lanes a `t` has; `None` for a type that is no vector's.
+pub fn count(c: &Code, t: TyId) -> Option<u32> with Panic {
+    let (Ty::Simd(n, _) | Ty::Mask(n, _)) = c.types.get(t) else { return None };
+    let n = match n {
+        Len::Lit(n) => n,
+        Len::Const(k) => c.prog.constant(k).length ?? 0,
+    };
+    Some(u32::try_from(n) ?? 0)
+}
+
+// The lanes of `v`, or the one number it is.
+pub fn of(m: &Machine, v: Value) -> Buf<Scalar> with Alloc, Panic, Throw<Stopped> {
+    let out: Buf<Scalar> = Buf::new();
+    let Value::Obj(o) = v else {
+        out.push(Scalar::of(v) ?? ill("a lane is no number"));
+        return out
+    };
+    m.mem.alive(o);
+    for i in 0..m.mem.obj(o).len {
+        out.push(Scalar::of(m.mem.get(o.at(i))) ?? ill("a lane is no number"))
+    };
+    out
+}
+
+// The lanes of `v`, a vector or a mask.
+fn all(m: &Machine, v: Value) -> Buf<Scalar> with Alloc, Panic, Throw<Stopped> {
+    if !is_vector(m, v) { ill("a vector operand is no `Simd` or `Mask`") };
+    of(m, v)
+}
+
+// Those of two operands of one type.
+fn both(m: &Machine, a: Value, b: Value) -> (Buf<Scalar>, Buf<Scalar>) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+{
+    let (x, y) = (all(m, a), all(m, b));
+    if x.len() != y.len() || x[0].sort != y[0].sort { ill("vector operands of different types") };
+    (x, y)
+}
+
+// The vector or mask of lanes `xs`.
+pub fn made(m: &mut Machine, t: TyId, xs: &Buf<Scalar>) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let vals: Buf<Value> = Buf::new();
+    for x in xs { vals.push(x.value()) };
+    Value::Obj(own::stored(m, Is::Vector(t), &vals))
+}
+
+// `a op b`, a lane at a time.
+pub fn binary(m: &mut Machine, op: BinOp, a: Value, b: Value) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let (xs, ys) = both(m, a, b);
+    let out: Buf<Scalar> = Buf::new();
+    for &x in &xs, &y in &ys {
+        let Sort::Int(t) = x.sort else { ill("a wrapping operator on lanes that are no integers") };
+        let bits = match op {
+            WrapAdd => x.bits +% y.bits,
+            WrapSub => x.bits -% y.bits,
+            WrapMul => x.bits *% y.bits,
+            _ => ill("vectors compare by `simd_eq` and its kin"),
+        };
+        out.push(Scalar { bits: wrapped(t, bits), ..x })
+    };
+    made(m, ty_of(m, a), &out)
+}
+
+// `b`, a scalar's built-in, on vectors: the first lane whose result does not fit says so. An operand
+// that is a number, a shift's one amount, is every lane's.
+pub fn each(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    let c = m.code;
+    let amounts = b.op is builtin::Op::Arith(Shl | Shr | ShlProved | ShrProved);
+    let ops: Buf<Buf<Scalar>> = Buf::new();
+    for v in args, i in 0.. {
+        if i != 1 && !is_vector(m, *v) || !amounts && !is_vector(m, *v) {
+            ill("a vector operand is not a `Simd`")
+        };
+        ops.push(of(m, *v))
+    };
+    let out: Buf<Scalar> = Buf::new();
+    if let builtin::Op::Convert(k) = b.op {
+        let Some((to, _)) = arith::asked(c, b, 1) else {
+            ill(f"`{b.op.name()}` makes no such vector")
+        };
+        for x in &ops[0] {
+            match converted(k, x.sort, x.bits, to) {
+                Some(bits) => out.push(Scalar { sort: to, bits }),
+                None => return Next::Value(plain::made(m, b.makes, name::NONE_VARIANT, &[])),
+            }
+        };
+        let ts = rows(&c.tys, b.types);
+        let v = made(m, ts[1], &out);
+        return Next::Value(
+            if k is Convert::TryFrom { plain::made(m, b.makes, name::SOME, &[v]) } else { v },
+        )
+    };
+    let truth = b.op is builtin::Op::Float(IsNan);
+    for i in 0..ops[0].len() {
+        let xs: [u64; 3] = [0, 0, 0];
+        let first = ops[0][i];
+        for o in &ops, k in 0.. {
+            if o.len() != 1 && o.len() != ops[0].len() {
+                ill("vector operands of different types")
+            };
+            let x = if o.len() == 1 { o[0] } else { o[i] };
+            if x.sort != first.sort && !amounts { ill("vector operands of different types") };
+            xs[k] = x.bits
+        };
+        let bits = match applied(b.op, first.sort, xs) {
+            Ok(n) => n,
+            Err(why) => return arith::unfit(m, b, caps, why),
+        };
+        out.push(Scalar { sort: if truth { Sort::Bool } else { first.sort }, bits })
+    };
+    Next::Value(made(m, if truth { b.ret } else { ty_of(m, args[0]) }, &out))
+}
+
+// Whether comparison `o` of a lane holds.
+fn holds(o: Lanes, x: Scalar, y: Scalar) -> Bool {
+    let (less, same, more) = order(x.sort, x.bits, y.bits);
+    match o {
+        Lanes::Eq => same,
+        Lanes::Lt => less,
+        Lanes::Le => less || same,
+        Lanes::Gt => more,
+        _ => more || same,
+    }
+}
+
+// The products of each pair of lanes added, wrapped to 32 bits or saturated to 16.
+fn paired(o: Lanes, xs: &Buf<Scalar>, ys: &Buf<Scalar>, out: &mut Buf<Scalar>) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+{
+    for i in 0..xs.len() / 2 {
+        let sum: u64 = 0;
+        for k in 2 * i..2 * i + 2 { sum = sum +% xs[k].bits *% ys[k].bits };
+        out.push(
+            if o is Lanes::Madd {
+                Scalar { sort: Sort::Int(IntTy::I32), bits: wrapped(IntTy::I32, sum) }
+            } else {
+                let to = Sort::Int(IntTy::I16);
+                let bits = converted(Convert::Sat, Sort::Int(IntTy::I64), sum, to) ?? 0;
+                Scalar { sort: to, bits }
+            },
+        )
+    }
+}
+
+// The built-ins of `builtin::Lanes` and the folds.
+pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    let c = m.code;
+    let o = match b.op {
+        builtin::Op::Lanes(o) => o,
+        builtin::Op::Reduce(f) => return Next::Value(fold(f, all(m, args[0])).value()),
+        _ => ill(f"`{b.op.name()}` is no built-in of vectors"),
+    };
+    if o is Lanes::Load | Lanes::Store { return moved(m, b, o, args, caps) };
+    let out: Buf<Scalar> = Buf::new();
+    let of_first = if args.is_empty() { ERROR } else { ty_of(m, args[0]) };
+    let (n, sort) = match arith::asked(c, b, 0) {
+        Some((s, _)) => (count(c, rows(&c.tys, b.types)[0]) ?? 1, s),
+        None => (0, Sort::Bool),
+    };
+    let ty = match o {
+        Lanes::Splat => {
+            let x = lane(sort, args[0]);
+            out.resize(usize::from(n), x);
+            b.ret
+        },
+        Lanes::Eq | Lanes::Lt | Lanes::Le | Lanes::Gt | Lanes::Ge => {
+            let (xs, ys) = both(m, args[0], args[1]);
+            for x in &xs, y in &ys {
+                out.push(Scalar { sort: Sort::Bool, bits: if holds(o, *x, *y) { 1 } else { 0 } })
+            };
+            b.ret
+        },
+        Lanes::Select => {
+            let which = all(m, args[0]);
+            let (xs, ys) = both(m, args[1], args[2]);
+            if which.len() != xs.len() {
+                ill("`simd_select`'s mask and vectors have different lane counts")
+            };
+            for i in 0..xs.len() { out.push(if which[i].bits != 0 { xs[i] } else { ys[i] }) };
+            ty_of(m, args[1])
+        },
+        Lanes::Any | Lanes::All | Lanes::Bits | Lanes::Count | Lanes::First => {
+            return masked(m, b, o, all(m, args[0]))
+        },
+        Lanes::Lane | Lanes::WithLane => {
+            let xs = all(m, args[0]);
+            let i = usize::from(bytes::place(args[1]) ?? u32::MAX);
+            if xs.len() <= i {
+                let what = f"`{b.op.name()}`: lane {i} of {xs.len()}, which its entry facts ruled out";
+                violation(Monitor::Fact, what)
+            };
+            if o is Lanes::Lane { return Next::Value(xs[i].value()) };
+            xs[i] = lane(xs[i].sort, args[2]);
+            return Next::Value(made(m, of_first, &xs))
+        },
+        // A table of 16 lanes serves every 16; one of as many as the indices, each its own 16.
+        Lanes::Lookup16 => {
+            let (xs, table) = (all(m, args[0]), all(m, args[1]));
+            if table.len() != 16 && table.len() != xs.len() {
+                ill("a table has neither 16 lanes nor as many as its indices")
+            };
+            for x in &xs, k in 0.. {
+                let from = if table.len() == xs.len() { k - k % 16 } else { 0 };
+                out.push(table[from + (x.bits & 15).wrap::<usize>()])
+            };
+            of_first
+        },
+        Lanes::FromArray => {
+            let Value::Obj(a) = args[0] else { ill("`simd_from_array` takes an array") };
+            let xs = of(m, args[0]);
+            for x in &xs { out.push(Scalar { plain: false, ..*x }) };
+            own::finish(m, a, End::Scope);
+            b.ret
+        },
+        Lanes::ToArray => {
+            let vals: Buf<Value> = Buf::new();
+            for x in &all(m, args[0]) { vals.push(x.value()) };
+            let elem = if let Ty::Array(_, t) = c.types.get(b.ret) { t } else { ERROR };
+            return Next::Value(array::made(m, &vals, elem))
+        },
+        Lanes::Bitcast => {
+            let held: Buf<u8> = Buf::new();
+            for x in &all(m, args[0]) { bytes::image(*x, false, &mut held) };
+            bytes::images(&held, sort, false, &mut out);
+            if out.len() != usize::from(n) { ill("`simd_bitcast` changes its operand's size") };
+            b.ret
+        },
+        Lanes::Reverse => {
+            for x in all(m, args[0]).iter().rev() { out.push(*x) };
+            of_first
+        },
+        // Each pair of lanes' products added, which an `i64` holds.
+        Lanes::Madd | Lanes::SaturatingMadd => {
+            let (xs, ys) = (all(m, args[0]), all(m, args[1]));
+            if xs.len() != ys.len() { ill("vector operands of different types") };
+            paired(o, &xs, &ys, &mut out);
+            b.ret
+        },
+        Lanes::Load | Lanes::Store => ERROR,
+    };
+    Next::Value(made(m, ty, &out))
+}
+
+// `v` as a lane of sort `s`.
+fn lane(s: Sort, v: Value) -> Scalar with Alloc, Throw<Stopped> {
+    let x = Scalar::of(v) ?? ill("a lane is no number");
+    match (s, x.sort) {
+        (Sort::Int(t), Sort::Int(_)) => Scalar { sort: s, bits: wrapped(t, x.bits) },
+        _ => if s == x.sort { x } else { ill("a lane is not of the vector's lane type") },
+    }
+}
+
+// What `o` says of the mask of lanes `xs`.
+fn masked(m: &mut Machine, b: Builtin, o: Lanes, xs: Buf<Scalar>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let bits: u64 = 0;
+    for x in &xs, k in 0u64.. { if x.bits != 0 { bits |= 1 << (k & 63) } };
+    let set = bits.count_ones();
+    Next::Value(match o {
+        Lanes::Any => Value::Bool(set != 0),
+        Lanes::All => Value::Bool(xs.iter().all(|x| x.bits != 0)),
+        Lanes::Bits => Value::Num(IntTy::U64, bits),
+        Lanes::Count => Value::count(set),
+        _ => if set == 0 {
+            plain::made(m, b.makes, name::NONE_VARIANT, &[])
+        } else {
+            let first = Value::count(bits.trailing_zeros());
+            plain::made(m, b.makes, name::SOME, &[first])
+        },
+    })
+}
+
+// `xs` as one: lane `k` with lane `k + n / 2`, and again, as a vector unit adds.
+fn fold(f: Fold, xs: Buf<Scalar>) -> Scalar with Alloc, Panic, Throw<Stopped> {
+    while 1 < xs.len() {
+        let half = xs.len() / 2;
+        for k in 0..half {
+            let (x, y) = (xs[k], xs[k + half]);
+            xs[k] = Scalar { bits: folded(f, x.sort, x.bits, y.bits), ..x }
+        };
+        xs.truncate(half)
+    };
+    xs[0]
+}
+
+fn folded(f: Fold, s: Sort, x: u64, y: u64) -> u64 with Alloc, Throw<Stopped> {
+    match s {
+        Sort::Int(t) => match f {
+            Fold::Add => wrapped(t, x +% y),
+            Fold::And => x & y,
+            Fold::Or => x | y,
+            Fold::Xor => x ^ y,
+            Fold::Min => if below(t, y, x) { y } else { x },
+            Fold::Max => if below(t, x, y) { y } else { x },
+        },
+        _ => {
+            let o = match f {
+                Fold::Add => builtin::Float::Add,
+                Fold::Min => builtin::Float::Min,
+                Fold::Max => builtin::Float::Max,
+                _ => ill("a fold of bits over float lanes"),
+            };
+            applied(builtin::Op::Float(o), s, [x, y, 0]).ok() ?? 0
+        },
+    }
+}
+
+// `simd_load` and `simd_store`: lanes at an index of a view.
+fn moved(m: &mut Machine, b: Builtin, o: Lanes, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    let c = m.code;
+    let store = o is Lanes::Store;
+    if !(args[0] is Value::View(_, _, _)) && !place::leads_to_view(m, args[0]) {
+        ill(place::SLICE)
+    };
+    let xs = if store { all(m, args[2]) } else { Buf::new() };
+    let s = if store { bytes::span_mut(m, args[0]) } else { bytes::span(m, args[0]) };
+    let t = rows(&c.tys, b.types).first().copied() ?? ERROR;
+    let n = if store {
+        u32::try_from(xs.len()) ?? u32::MAX
+    } else {
+        count(c, t) ?? ill("`simd_load` takes a `Simd` type")
+    };
+    let at = bytes::place(args[1]) ?? u32::MAX;
+    if s.len < at || s.len - at < n { return bytes::misused(m, b, caps, "vector out of bounds") };
+    let s = s.part(at, n);
+    if store {
+        m.mem.tick();
+        Watch.write(m, s.at, n, s.zone.by);
+        for x in &xs, i in 0u32.. {
+            m.mem.put(s.part(i, 1).at, x.value());
+        };
+        return Next::Value(Value::Unit)
+    };
+    Watch.read(m, s.at, n, s.zone.by);
+    for i in 0..n {
+        let a = s.part(i, 1).at;
+        xs.push(Scalar::of(m.mem.get(a)) ?? bytes::unset(m, a))
+    };
+    Next::Value(made(m, t, &xs))
+}

@@ -1,0 +1,200 @@
+// Pauses of a searched world's task (docs/systems.md §21.17): after an atomic operation, after a
+// critical section that leaves it holding no lock, and after a call of std's that did either, a task of
+// `std::sim`'s worlds may stop while the others ready at its time run, as an operating system takes a
+// thread off its core. No handler of the task's sees it: the world runs its own `preempt` clause on
+// what the task was doing, as if it were performed there, and the pause answers the clause's draw.
+use std::buf::{Buf};
+use interp::chunk;
+use interp::code::{ClauseAt, Code, HandlerAt, What};
+use interp::machine::{Drive, Family, Frame, Machine, Mode, Next, Of, On};
+use interp::slots;
+use interp::state::task::{Rest};
+use interp::stop::{Stopped, ill};
+use interp::suspend;
+use interp::task;
+use interp::thread;
+use interp::value::{ActId, ContId, InstId, Value};
+use interp::watch::{Watch};
+use interp::world::{Choice, Choose};
+use table::{rows};
+
+// What a kind of rare arm is in `Searched.kinds`: `std::sim::PAUSE`.
+const PAUSE: i64 = 16;
+
+// Where the running task may pause: here, or where a call of std's returns.
+enum Point: forget copy {
+    Here,
+    Return(ActId),
+}
+
+// The step of a built-in that answers `v` is done: a task may pause, and another thread go on.
+pub fn after(m: &mut Machine, v: Value) -> Next with Alloc, Panic, Throw<Stopped>, Watch, Choose {
+    if !m.pauses.on { return thread::after(m, v) };
+    m.mode = Mode::Give(v);
+    point(m, v);
+    thread::point(m);
+    Next::Go
+}
+
+// An operation that others may see answered `v`, which the running code is given next. Std's
+// synchronisation is linearizable, so that a pause inside a call of it is one before or after: the
+// task pauses where the call returns.
+pub fn point(m: &mut Machine, v: Value) with Alloc, Panic, Throw<Stopped>, Watch, Choose {
+    if !m.pauses.on { return };
+    let Some((w, at)) = pausable(m) else { return };
+    if let Point::Return(a) = at {
+        m.acts.at_mut(a).pauses = true;
+        return
+    };
+    m.pauses.seen += 1;
+    if !choose(m, Choice::Pause) {
+        m.pauses.untaken = Some(m.pauses.seen);
+        return
+    };
+    let Some(cl) = preempt(m, w) else { ill("a world has no `preempt` clause") };
+    task::rests(m, Rest::Paused(v));
+    let k = suspend::paused(m, w);
+    m.pauses.pausing = Some(k);
+    chunk::clause(m, w, cl, &[], k)
+}
+
+// Whether this `coin()` is the draw of the `preempt` clause that a pause runs, which the pause was.
+pub fn draws(m: &mut Machine) -> Bool {
+    let Some(k) = m.pauses.pausing else { return false };
+    for (_, f) in m.stack() {
+        if let On::Clause { given: Some(j), .. } = f.on {
+            if j == k {
+                m.pauses.pausing = None;
+                return true
+            }
+        }
+    };
+    false
+}
+
+// A task of `i` returned. If it did nothing after its last pause that was not taken, to pause there is
+// to run the others first and then nothing they could see: the same history for one rare arm more.
+pub fn ended(m: &mut Machine, i: InstId) with Panic, Choose {
+    if !m.pauses.on || !is_world(m, i) { return };
+    if let Some(n) = m.pauses.untaken.take() { if n == m.pauses.seen { settled() } }
+}
+
+// Whether `k` is what a pause stopped: a `cancel` of it goes on instead, to the task's next suspension.
+pub fn is_paused(m: &Machine, k: ContId) -> Bool with Panic {
+    let On::Rest(Family::Task, n) = m.frames.at(m.conts.at(k).top).on else { return false };
+    *m.tasks.rests.at(n) is Rest::Paused(_)
+}
+
+fn is_world(m: &Machine, i: InstId) -> Bool with Panic {
+    let Of::Handler(h) = m.inst(i).of else { return false };
+    names_world(m.code, h)
+}
+
+fn names_world(c: &Code, h: HandlerAt) -> Bool with Panic {
+    c.names.text(c.handler(h).name) is b"World__std__sim" | b"NetWorld__std__sim"
+}
+
+// Whether a handler of `c` is a world.
+pub fn has_world(c: &Code) -> Bool with Panic {
+    c.handlers.ids().any(|h| names_world(c, h))
+}
+
+fn preempt(m: &Machine, w: InstId) -> Option<ClauseAt> with Panic {
+    let c = m.code;
+    let Of::Handler(h) = m.inst(w).of else { return None };
+    rows(&c.clauses, c.handler(h).clauses).iter().find(
+        |cl| c.names.text(cl.op) == b"preempt",
+    ).copied()
+}
+
+// Whether the code of `f` is std's or the prelude's, where it is that of a call or a clause.
+fn is_library(m: &Machine, f: Frame) -> Bool with Panic {
+    let c = m.code;
+    c.lines[usize::from(c.proc(m.acts.at(f.act).proc).ops.at)] == 0
+}
+
+// The world whose task runs, and where it may pause after an operation: between the task's base and
+// the top is only the task's own code, holding no lock, in no cleanup and no clause of a handler from
+// outside it; the task is not being cancelled; and the world would let it.
+fn pausable(m: &Machine) -> Option<(InstId, Point)> with Alloc, Panic, Throw<Stopped> {
+    let inside: Buf<InstId> = Buf::new();
+    let entered: Buf<InstId> = Buf::new();
+    // Down from the top, the outermost call of std's so far, and whether the program's own code
+    // was met.
+    let call: Option<Option<ActId>> = None;
+    let own = false;
+    for (_, f) in m.stack() {
+        if !own && (f.on is On::Call | On::Clause { .. }) {
+            if is_library(m, f) {
+                call = Some(if f.on is On::Call { Some(f.act) } else { None })
+            } else {
+                own = true
+            }
+        };
+        match f.on {
+            On::Body(i) | On::Base(i, _) if is_world(m, i) => {
+                if entered.iter().any(|e| !inside.contains(e)) { return None };
+                if let Some(b) = f.below {
+                    if let On::Resumed(k) = m.frames.at(b).on {
+                        if m.conts.at(k).is is Drive::Cancelled { return None }
+                    }
+                };
+                if !lets(m, i) { return None };
+                return match call {
+                    None => Some((i, Point::Here)),
+                    Some(a) => a.map(|a| (i, Point::Return(a))),
+                }
+            },
+            On::Body(i) | On::Base(i, _) | On::With(i, _) => inside.push(i),
+            On::Clause { of: i, .. } => entered.push(i),
+            On::Call => {
+                if m.code.proc(m.acts.at(f.act).proc).what is What::Extern(_, _) { return None }
+            },
+            On::Shield
+            | On::Within(_)
+            | On::Guard(_)
+            | On::Resumed(_)
+            | On::Rest(Family::Storage, _) => (),
+            On::Finally(_)
+            | On::Cleanup(_)
+            | On::Down(_)
+            | On::Again
+            | On::Glue(_)
+            | On::Branch(_)
+            | On::Join(_)
+            | On::Rest(_, _) => return None,
+        }
+    };
+    None
+}
+
+// Whether world `w` would preempt its running task for the rare arm of a draw: something else could run
+// at its time, its draws are searched with an arm left of a kind that a pause may be, and the task's
+// process has not ended.
+fn lets(m: &Machine, w: InstId) -> Bool with Alloc, Panic, Throw<Stopped> {
+    let c = m.code;
+    let searched = false;
+    for &v in m.kept(m.inst(w).caps) {
+        let Value::Cap(d) = v else { continue };
+        let Of::Handler(h) = m.inst(d).of else { continue };
+        if c.names.text(c.handler(h).name) != b"Searched__std__sim" { continue };
+        searched = 0 < field(m, d, b"faults") && field(m, d, b"kinds") & PAUSE != 0
+    };
+    let ended = slots::table_of(m, w).is_some_and(|t| slots::killed(m, t));
+    searched && !ended && 0 < field(m, w, b"others")
+}
+
+// The integer that field `name` of instance `i` holds, or its atomic cell does.
+fn field(m: &Machine, i: InstId, name: &[u8]) -> i64 with Alloc, Panic, Throw<Stopped> {
+    let c = m.code;
+    let Of::Handler(h) = m.inst(i).of else { return 0 };
+    let Some(obj) = m.inst(i).state else { return 0 };
+    let names = rows(&c.field_names, c.handler(h).fields);
+    let k = names.iter().position(|n| c.names.text(*n) == name) ?? return 0;
+    let slot = u32::try_from(k) ?? return 0;
+    match task::followed(m, m.mem.get(obj.at(slot))).0 {
+        Value::Int(n) => n,
+        Value::Atomic(a) => if let Value::Int(n) = m.sync.cells.at(a).latest() { n } else { 0 },
+        _ => 0,
+    }
+}

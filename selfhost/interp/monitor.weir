@@ -1,0 +1,85 @@
+// The monitors, each installed around the run over the ones before it. One that sees an access the
+// checker refuses but that the run goes on after notes it, and it is what the run comes to if no
+// other violation is: `frozen-referent`'s, then `noalias`'s.
+use std::clone::{Clone, DeriveClone};
+use interp::machine::{Machine};
+use interp::program::{End, Stops, path};
+use interp::stop::{Monitor, Stopped};
+use interp::watch::{Watch};
+use interp::watch::fact::{Facts};
+use interp::watch::frozen;
+use interp::watch::frozen::{Frozen};
+use interp::watch::identity;
+use interp::watch::identity::{Identity};
+use interp::watch::loan::{Loan};
+use interp::watch::migrate;
+use interp::watch::migrate::{Migrate};
+use interp::watch::noalias;
+use interp::watch::noalias::{Noalias};
+use interp::watch::race;
+use interp::watch::race::{Race};
+use interp::watch::row;
+use interp::watch::row::{Row};
+use interp::world::{Choose, World};
+
+// What the monitors know of a run so far.
+pub struct Seen {
+    frozen: frozen::State,
+    noalias: noalias::State,
+    race: race::State,
+    migrate: migrate::State,
+    row: row::State,
+    identity: identity::State,
+}
+
+impl Clone for Seen = DeriveClone;
+
+impl Seen {
+    pub fn new() -> Seen with Alloc {
+        Seen {
+            frozen: frozen::State::new(),
+            noalias: noalias::State::new(),
+            race: race::State::new(),
+            migrate: migrate::State::new(),
+            row: row::State::new(),
+            identity: identity::State::new(),
+        }
+    }
+
+    // About how many values a copy of it moves.
+    pub fn size(&self) -> usize {
+        self.frozen.size() +| self.race.size()
+    }
+}
+
+// Runs `c` with every monitor on, to its end or to where `m` rests, which is `None`.
+pub fn watched(m: &mut Machine, seen: &mut Seen) -> Option<End> with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    // Each by itself for the run: what one monitor writes is none of another's.
+    let Seen { frozen, noalias, race, migrate, row, identity } = replace(&mut *seen, Seen::new());
+    let end = with Stops {
+        with Facts;
+        with Identity(&mut identity);
+        with Row(&mut row);
+        with Migrate(&mut migrate);
+        with Race(&mut race);
+        with Loan;
+        with Noalias(&mut noalias);
+        with Frozen(&mut frozen);
+        path(m)
+    };
+    let Some(end) = end else {
+        *seen = Seen { frozen, noalias, race, migrate, row, identity };
+        return None
+    };
+    if end is End::Stopped(Violation(_, _) | Later(_) | Needs(_)) { return Some(end) };
+    if let Some(h) = frozen.late.take() { h.told(m, Monitor::FrozenReferent) };
+    if let Some(h) = noalias.late.take() { h.told(m, Monitor::Noalias) };
+    Some(end)
+}

@@ -1,0 +1,490 @@
+// Calls, performs and built-ins: the operands in registers in a row, capabilities first.
+use std::buf::{Buf};
+use std::string::{String};
+use ast;
+use ast::{CapArg, Expr};
+use builtin;
+use check::builtin::{term};
+use check::expr::{bare};
+use check::decl::{EffectAt, FnId, Held, Item};
+use check::known::{reserved};
+use check::sig::{Sig, Targs, sig};
+use check::sig;
+use check::types::{ERROR, Region, Ty, TyId, U8};
+use elab::name;
+use elab::name::{Name};
+use interp::code::{Builtin, Invoke, Op, Perform, ProcId, RESULT, Reg, What};
+use interp::compile::cx::{Bind, Cx, FnKey, Job, count};
+use interp::compile::device;
+use interp::compile::expr::{expr, fit, known, operand, operands, parts};
+use interp::compile::flow::{block, local};
+use interp::compile::identity;
+use interp::compile::layout::{layout};
+use interp::compile::limit;
+use interp::compile::operand;
+use interp::compile::place::{place};
+use interp::compile::shape;
+use interp::compile::uses::{by_place};
+use table::{List, put, rows};
+use token::{IntTy};
+
+pub fn call(cc: &mut Cx, c: &ast::Call, want: Option<TyId>, to: Reg) -> TyId with Alloc, Panic {
+    let n = cc.name(&c.callee);
+    // A built-in's name is the built-in's whatever is in scope.
+    if let Some(o) = cc.decls.names.op(n) { return built_in(cc, c, o, want, to) };
+    if let Some(Bind::Local(r, ty)) = cc.lookup(n) { return invoked(cc, c, r, ty, to) };
+    match cc.decls.prog.item(n) {
+        Some(Item::Fn(f)) => {
+            let decl = cc.decls.prog.fun(f);
+            if decl.caps.count() != c.caps.len()
+                || decl.params.count() != c.args.len()
+                || cc.type_params(decl.tparams) != c.targs.len()
+            {
+                let what = f"`{c.callee}` is given other operands than it takes";
+                return cc.ill(what)
+            };
+            let args = cc.written_all(&c.targs);
+            let p = instance(cc, f, args);
+            let from = caps(cc, &c.caps);
+            let (wants, ret) = signature(cc, f, args);
+            operands(cc, &c.args, &wants);
+            identity::given(cc, &c.targs, args);
+            cc.emit(Op::Call(p, to, from));
+            cc.free(from);
+            ret
+        },
+        Some(Item::Variant(d, v)) => {
+            let args = cc.written_all(&c.targs);
+            let ty = shape::named(cc, d, args);
+            let Some(s) = shape::shape(cc, ty, Some(v)) else { return ERROR };
+            if cc.out.shape(s).arity != count(c.args.len()) {
+                let what = f"`{c.callee}` is given another number of parts than it has";
+                return cc.ill(what)
+            };
+            let wants = parts(cc, ty, Some(v));
+            let from = operands(cc, &c.args, &wants);
+            cc.emit(Op::Make(to, s, from));
+            cc.free(from);
+            identity::made(cc, to, d, &c.targs, ty);
+            ty
+        },
+        _ => cc.ill(f"no function `{c.callee}`"),
+    }
+}
+
+// The proc of `f` at `args`.
+pub fn instance(cc: &mut Cx, f: FnId, args: List<TyId>) -> ProcId with Alloc, Panic {
+    let key = FnKey { f, args };
+    if let Some(&p) = cc.fns.get(&key) { return p };
+    let decl = cc.decls.prog.fun(f);
+    let what = match decl.foreign {
+        Some(x) => What::Extern(f, x.unwinds),
+        None => What::Fn(f),
+    };
+    let p = cc.proc(decl.name, what);
+    cc.fns.insert(key, p);
+    cc.todo.push((p, Job::Fn(f, args)));
+    p
+}
+
+// What `f` takes at `args`, and what it answers.
+fn signature(cc: &mut Cx, f: FnId, args: List<TyId>) -> (Buf<TyId>, TyId) with Alloc, Panic {
+    let decl = cc.decls.prog.fun(f);
+    let inst = cc.decls.prog.inst(&cc.decls.types, decl.tparams, args);
+    let ret = cc.decls.types.at(decl.ret, &inst);
+    (cc.takes(decl.params, decl.tparams, args), cc.bare(ret))
+}
+
+// A call of the closure or the `fn` in `r`.
+fn invoked(cc: &mut Cx, c: &ast::Call, r: Reg, ty: TyId, to: Reg) -> TyId with Alloc, Panic {
+    let mark = cc.mark();
+    // Called where it is, as it was before its arguments ran: a `dyn` box is moved by no call.
+    let callee = if cc.here.settled.is_empty() {
+        r
+    } else {
+        let x = cc.temp();
+        cc.emit(Op::Callee(x, r));
+        x
+    };
+    let (wants, ret): (Buf<TyId>, TyId) = match cc.ty(cc.led(ty)) {
+        Ty::Fn(f) | Ty::Dyn(_, _, _, f) => {
+            let row = cc.decls.types.fn_of(f);
+            (Buf::from_slice(cc.decls.types.tys(row.params)), row.ret)
+        },
+        _ => (Buf::new(), ERROR),
+    };
+    let from = caps(cc, &c.caps);
+    operands(cc, &c.args, &wants);
+    let (caps, args) = (count(c.caps.len()), count(c.args.len()));
+    let row = cc.out.invokes.push(Invoke { callee, to, from, caps, args });
+    cc.emit(Op::Invoke(row));
+    cc.free(mark);
+    ret
+}
+
+pub fn perform(cc: &mut Cx, p: &ast::PerformExpr, to: Reg) -> TyId with Alloc, Panic {
+    let n = cc.name(&p.cap);
+    let Some(Bind::Cap(cap, effect)) = cc.lookup(n) else {
+        return cc.ill(f"`{p.cap}` is not a capability in scope")
+    };
+    let op = cc.name(&p.op);
+    let decl = if let Some(e) = effect { cc.decls.prog.op(e.effect, op) } else { None };
+    let (wants, ret) = match (effect, decl) {
+        (Some(e), Some(o)) => {
+            let of = cc.decls.prog.effect(e.effect).tparams;
+            (cc.takes(o.params, of, e.args), op_answers(cc, e, op))
+        },
+        _ => (Buf::new(), ERROR),
+    };
+    let from = cc.temps(count(p.args.len()));
+    for a in &p.args, i in 0u32.. {
+        let want = wants.as_slice().get(usize::from(i)).copied() ?? ERROR;
+        operand(cc, a, want, from.after(i));
+        // What the op's clause keeps past the perform takes its copies along, before what is
+        // evaluated after it.
+        if let Some(o) = decl {
+            let ps = rows(&cc.decls.prog.params, o.params);
+            if ps.get(usize::from(i)).is_some_and(|p| !(p.held is Held::No)) {
+                cc.emit(Op::Hold(from.after(i)));
+            }
+        }
+    };
+    // What only the root answers holds no closure to a limit.
+    let answered = effect.is_some_and(|e| reserved(&cc.decls, e.effect).is_none());
+    if let (true, Some(o)) = (answered, decl) {
+        for i in 0..o.params.len.min(count(p.args.len())) {
+            if let Some(&l) = cc.limited.get(&(o.params.at + i)) {
+                cc.emit(Op::Hand(from.after(i), l));
+            }
+        }
+    };
+    let row = cc.out.performs.push(Perform { cap, op, to, from, args: count(p.args.len()) });
+    cc.emit(Op::Perform(row));
+    cc.free(from);
+    ret
+}
+
+// What op `op` of `e` answers.
+pub fn op_answers(cc: &mut Cx, e: EffectAt, op: Name) -> TyId with Alloc, Panic {
+    let Some(o) = cc.decls.prog.op(e.effect, op) else { return ERROR };
+    let ps = cc.decls.prog.effect(e.effect).tparams;
+    let inst = cc.decls.prog.inst(&cc.decls.types, ps, e.args);
+    let u = cc.decls.types.at(o.ret, &inst);
+    cc.bare(u)
+}
+
+// The register capability `c` is in, if it names one in scope.
+pub fn cap_reg(cc: &mut Cx, c: &CapArg) -> Option<Reg> with Alloc, Panic {
+    let CapArg::Name(n, _) = c else { return None };
+    let n = cc.name(n);
+    let Some(Bind::Cap(r, _)) = cc.lookup(n) else { return None };
+    Some(r)
+}
+
+// Capability `c` in `to`.
+pub fn cap(cc: &mut Cx, c: &CapArg, to: Reg) with Alloc, Panic {
+    match c {
+        CapArg::Name(s, _) => match cap_reg(cc, c) {
+            Some(r) => {
+                cc.emit(Op::Read(to, r));
+            },
+            None => {
+                cc.ill(f"`{s}` is not a capability in scope");
+            },
+        },
+        CapArg::Region(s, which, _) => {
+            let n = cc.name(s);
+            let Some(Bind::Local(r, _)) = cc.lookup(n) else {
+                cc.ill(f"no owner `{s}` in scope");
+                return
+            };
+            let active = cc.is_active(n);
+            cc.emit(Op::OwnerCap(to, r, *which, active));
+        },
+    }
+}
+
+// What capability `c` is one of, where the code says.
+pub fn cap_effect(cc: &mut Cx, c: &CapArg) -> Option<EffectAt> with Alloc, Panic {
+    let n = match c {
+        CapArg::Name(n, _) => {
+            let n = cc.name(n);
+            let Some(Bind::Cap(_, e)) = cc.lookup(n) else { return None };
+            return e
+        },
+        CapArg::Region(_, Alloc, _) => name::ALLOC,
+        CapArg::Region(_, Free, _) => name::FREE,
+    };
+    Some(EffectAt { effect: cc.decls.prog.effect_named(n)?, args: List(0) })
+}
+
+// The capabilities `cs` in registers in a row, the first of them.
+pub fn caps(cc: &mut Cx, cs: &Buf<CapArg>) -> Reg with Alloc, Panic {
+    let from = cc.temps(count(cs.len()));
+    for c in cs, i in 0u32.. { cap(cc, c, from.after(i)) };
+    from
+}
+
+fn built_in(cc: &mut Cx, c: &ast::Call, o: builtin::Op, want: Option<TyId>, to: Reg) -> TyId with
+    Alloc,
+    Panic,
+{
+    // One that a device operation is an operand of takes that call apart.
+    if device::asks(o) { return device::call(cc, c, o, to) };
+    let s: Sig = sig(o);
+    let (least, most) = (s.params.len(), s.params.len() + s.optional);
+    let fits = match s.targs {
+        Targs::Exactly(n) => c.targs.len() == n,
+        Targs::AtMostOne => c.targs.len() <= 1,
+    };
+    if c.args.len() < least || most < c.args.len() || !fits {
+        return cc.ill(f"`{o.name()}` is given other operands than it takes")
+    };
+    let targs = cc.written_all(&c.targs);
+    let given = Buf::from_slice(cc.decls.types.tys(targs));
+    let from = caps(cc, &c.caps);
+    let args = cc.temps(count(c.args.len()));
+    let (of, last) = typed(cc, c, o, s, &given, want, args);
+    let own = operand::answer(cc, o, &c.args, &given, of ?? ERROR, last);
+    let ret = own ?? answered(cc, o, s, &given, of, last, want);
+    if cc.ty(ret) is Ty::Simd(_, _) | Ty::Mask(_, _) {
+        layout(cc, ret);
+    };
+    let makes = shape::variants(cc, ret);
+    // What a raw built-in counts its slots in.
+    for u in &given {
+        layout(cc, *u);
+    };
+    // `ptr_cast`'s signature is over what it casts to.
+    let on = if o is builtin::Op::Raw(PtrCast) { last } else { of ?? ERROR };
+    if let Ty::Ptr(_, u) = cc.ty(on) {
+        layout(cc, u);
+    };
+    let symbol = if o is builtin::Op::Raw(FnAddr) { symbol(cc, &c.args[0]) } else { None };
+    let scope = cc.caps_in();
+    let types = put(&mut cc.out.tys, &given);
+    let (caps, n) = (count(c.caps.len()), count(c.args.len()));
+    let row = cc.out.builtins.push(Builtin {
+        op: o,
+        to,
+        from,
+        caps,
+        args: n,
+        types,
+        on,
+        ret,
+        makes,
+        asks: None,
+        symbol,
+        scope,
+    });
+    cc.emit(Op::Builtin(row));
+    cc.free(from);
+    ret
+}
+
+// The row of the symbol that `e` writes, where a C function of the program has it.
+fn symbol(cc: &mut Cx, e: &Expr) -> Option<u32> with Alloc, Panic {
+    let Expr::Str(s) = bare(e) else { return None };
+    let n = cc.decls.names.of(s);
+    if !cc.decls.prog.symbols.contains(&n) { return None };
+    if let Some(i) = cc.out.symbols.position(|t| t == s) { return Some(count(i)) };
+    cc.out.symbols.push(s.clone());
+    Some(count(cc.out.symbols.len()) - 1)
+}
+
+// The operands of `c`, a call of `o`, in the registers from `args` on: the type that `o` is over, where one
+// of them or a type argument says it, and that of the last.
+fn typed(
+    cc: &mut Cx,
+    c: &ast::Call,
+    o: builtin::Op,
+    s: Sig,
+    given: &Buf<TyId>,
+    want: Option<TyId>,
+    args: Reg,
+) -> (Option<TyId>, TyId) with Alloc, Panic {
+    let of: Option<TyId> = match s.targs {
+        Targs::Exactly(1) | Targs::AtMostOne => given.first().copied(),
+        _ => None,
+    };
+    let last = ERROR;
+    // A literal before the first operand that says what `T` is, which does nothing sooner or later.
+    let late: Option<u32> = None;
+    for e in &c.args, i in 0u32.. {
+        let r = args.after(i);
+        let more = usize::from(i) + 1 < c.args.len();
+        let i = usize::from(i);
+        if i == 0 && by_place(o) {
+            let (p, ty) = place(cc, e);
+            cc.emit(Op::Lend(r, ast::Mutability::Mut, p));
+            of = of.or(known(ty));
+            continue
+        };
+        let p = if i < s.params.len() {
+            s.params[i]
+        } else {
+            sig::Term::Is(Ty::Fixed(IntTy::Usize))
+        };
+        if of.is_none() && p is sig::Term::T && more && operand::waits(e) {
+            late = late.or(Some(count(i)));
+            continue
+        };
+        let hint = match (p, of) {
+            (sig::Term::Own, _) => operand::wanted(cc, o, i, given, of, want),
+            (sig::Term::T, None) => if s.ret is sig::Term::T { want } else { None },
+            (sig::Term::Is(_) | sig::Term::Prelude(_), None) => term(&mut cc.decls, p, ERROR),
+            (_, None) => None,
+            (_, Some(u)) => term(&mut cc.decls, p, u),
+        };
+        let hint = known(hint ?? ERROR);
+        let got = expr(cc, e, hint, r);
+        last = got;
+        if of.is_none() && p is sig::Term::T { of = known(got) };
+        if of.is_none() && p is sig::Term::Own && i == 0 { of = hint.or(known(got)) }
+    };
+    for i in late ?? count(c.args.len())..count(c.args.len()) {
+        let e = &c.args[usize::from(i)];
+        if s.params[usize::from(i)] is sig::Term::T && operand::waits(e) {
+            let hint = of.or(if s.ret is sig::Term::T { want } else { None });
+            let got = expr(cc, e, hint, args.after(i));
+            of = of.or(known(got))
+        }
+    };
+    (of, last)
+}
+
+// What `o` answers, where its signature or its operands say, the last of type `last`.
+fn answered(
+    cc: &mut Cx,
+    o: builtin::Op,
+    s: Sig,
+    given: &Buf<TyId>,
+    of: Option<TyId>,
+    last: TyId,
+    want: Option<TyId>,
+) -> TyId with Alloc, Panic {
+    let known = of ?? ERROR;
+    if let Some(t) = stored(cc, o, given, known, last) { return t };
+    match o {
+        builtin::Op::Convert(builtin::Convert::TryFrom) if given.len() == 2 => {
+            shape::prelude(cc, name::OPTION, &[given[1]])
+        },
+        builtin::Op::Convert(_) => given.last().copied() ?? want ?? ERROR,
+        builtin::Op::Replace | builtin::Op::Unbox => cc.decls.types.pointee(known) ?? ERROR,
+        builtin::Op::Unwrap | builtin::Op::Expect => match cc.ty(known) {
+            Ty::Named(_, _, args) => cc.decls.types.tys(args).first().copied() ?? ERROR,
+            _ => ERROR,
+        },
+        builtin::Op::Cell(k) => held_in(cc, k, given, known, want),
+        builtin::Op::Mutex => match want.map(|t| cc.ty(t)) {
+            Some(Ty::Mutex(_)) => want ?? ERROR,
+            _ => cc.decls.types.of(Ty::Mutex(known)),
+        },
+        builtin::Op::Clone(_) => match cc.decls.types.pointee(known) {
+            Some(u) => cc.at(u),
+            None => ERROR,
+        },
+        _ => match s.ret {
+            sig::Term::Own => ERROR,
+            Is(_) | Lent(_) | Bytes(_) | Prelude(_) | OptionOf(_) | ResultOf(_) => {
+                term(&mut cc.decls, s.ret, known) ?? ERROR
+            },
+            CodeAddress => term(&mut cc.decls, s.ret, known) ?? ERROR,
+            _ if known == ERROR => ERROR,
+            _ => term(&mut cc.decls, s.ret, known) ?? ERROR,
+        },
+    }
+}
+
+// What atomic built-in `k` answers, `of` the type of its first operand.
+fn held_in(
+    cc: &mut Cx,
+    k: builtin::Cell,
+    given: &Buf<TyId>,
+    of: TyId,
+    want: Option<TyId>,
+) -> TyId with Alloc, Panic {
+    if k is builtin::Cell::New {
+        return match want.map(|t| cc.ty(t)) {
+            Some(Ty::Atomic(_)) => want ?? ERROR,
+            _ => cc.decls.types.of(Ty::Atomic(of)),
+        }
+    };
+    let t = given.first().copied() ?? if let Ty::Atomic(u) = cc.ty(cc.led(of)) { u } else { ERROR };
+    match k {
+        builtin::Cell::Store => cc.decls.types.of(Ty::Unit),
+        builtin::Cell::CompareExchange | builtin::Cell::CompareExchangeWeak => {
+            shape::prelude(cc, name::RESULT, &[t, t])
+        },
+        _ => t,
+    }
+}
+
+// What a built-in that allocates, or one of pointers whose signature does not say, answers: `of` the
+// type of its first operand and `last` that of its last.
+fn stored(cc: &mut Cx, o: builtin::Op, given: &Buf<TyId>, of: TyId, last: TyId) -> Option<TyId> with
+    Alloc,
+    Panic,
+{
+    let heap = Region::Heap;
+    let first = given.first().copied() ?? ERROR;
+    let t = match o {
+        builtin::Op::Counted(k) => Ty::Rc(k, heap, of),
+        builtin::Op::Gen(New) => Ty::Gen(heap, last),
+        builtin::Op::Gen(Free) => return cc.decls.types.pointee(last),
+        builtin::Op::Gen(Live) => Ty::Bool,
+        builtin::Op::Raw(r) => match r {
+            AllocRaw | PtrNull => Ty::Ptr(heap, first),
+            BytesStorage | MemPtr | MemIntoPtr => Ty::Ptr(heap, U8),
+            MemFromPtr => Ty::Mem(heap),
+            SlicePtr => {
+                let (_, elem) = cc.decls.types.viewed(of)?;
+                Ty::Ptr(heap, elem)
+            },
+            AllocRef | LeakRef => Ty::Ref(heap, last),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(cc.decls.types.of(t))
+}
+
+// The capabilities of a declaration's or a closure's `[…]`, each in the next register.
+pub fn bind_caps(cc: &mut Cx, cs: &Buf<ast::CapParam>) with Alloc, Panic {
+    for c in cs {
+        let r = cc.temp();
+        let effect = cc.effect(c);
+        let n = cc.name(&c.name);
+        cc.bind(n, Bind::Cap(r, effect))
+    }
+}
+
+// The parameters `ps`, each in the next register.
+pub fn params(cc: &mut Cx, ps: &Buf<ast::Param>) with Alloc, Panic {
+    let from = cc.temps(count(ps.len()));
+    for p in ps, i in 0u32.. {
+        let ty = cc.written(&p.ty);
+        let n = cc.name(&p.name);
+        let r = from.after(i);
+        if cc.ty(ty) is Ty::Fixed(_) {
+            cc.emit(Op::Fit(r, ty));
+        };
+        limit::handed(cc, r, &p.ty);
+        local(cc, n, r, ty)
+    }
+}
+
+// The code of a whole proc: `b`, then what its parameters still hold ends.
+pub fn body(cc: &mut Cx, b: &ast::Block) with Alloc, Panic {
+    let ret = cc.here.ret;
+    cc.here.tail = cc.here.hand.is_some();
+    let got = block(cc, b, Some(ret), RESULT);
+    fit(cc, RESULT, ret, got);
+    let first = cc.here.first;
+    let n = cc.here.next - first.0;
+    if n != 0 {
+        cc.emit(Op::End(first, n));
+    };
+    cc.emit(Op::Return);
+}

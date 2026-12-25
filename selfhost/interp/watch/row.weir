@@ -1,0 +1,465 @@
+// The `effect-row` monitor (docs/core.md §8.22): code does what a limit around it excludes.
+//
+// What runs within a limit is an *extent*, a frame of the running stack: a call of a function
+// declared `within`, a `within` block, a call of a closure handed at a limited type or of a `dyn`
+// box, a clause of a canonical capability and a `terminal` clause. So nothing is kept of them: a
+// charge walks the stack from the top and is held to each extent it meets, up to the `with` that
+// handles it, whose handler is the business of what encloses it alone.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::id::{BitSet};
+use std::string::{Display, String};
+use ast::{GroundAtom, GroundSpec, Kind};
+use check::decl::{Admits, EffectAt, FnId};
+use check::limits::{bit};
+use check::types::{EffectId};
+use elab::name::{Name};
+use interp::code::{Code, Limit, Op, What};
+use interp::machine::{Act, Machine, Of, On};
+use interp::memory::{Is};
+use interp::stop::{Monitor, Stopped, violation};
+use interp::value::{ClosureId, InstId, Value};
+use interp::watch::{Charge, Watch};
+use table;
+use table::{Span, rows};
+
+// What it learnt in the run so far.
+pub struct State {
+    // The closures that foreign code made, whose calls are its own.
+    foreign: BitSet<ClosureId>,
+}
+
+impl Clone for State = DeriveClone;
+
+impl State {
+    pub fn new() -> State with Alloc {
+        State { foreign: BitSet::new() }
+    }
+}
+
+// What does what an extent is held to, for a report.
+enum By: forget copy {
+    // An op on an instance, or a built-in that uses it.
+    Op(InstId, Name),
+    Asks(Str),
+    Extern(FnId),
+    // A `raise` op's abort to an instance, and an `abort`'s.
+    Raise(InstId, Name),
+    Abort(InstId),
+    Suspends,
+}
+
+// What code is charged with at once.
+struct Does: forget copy {
+    by: By,
+    // The instance it is done on, which `None` says there is none of.
+    to: Option<InstId>,
+    // The ops of an effect: the one named, or, without a name, all that a capability of it has.
+    effect: Option<(EffectId, Option<Name>)>,
+    ground: u8,
+    aborts: Bool,
+    suspends: Bool,
+}
+
+const NOTHING: Does = Does {
+    by: By::Suspends,
+    to: None,
+    effect: None,
+    ground: 0,
+    aborts: false,
+    suspends: false,
+};
+
+pub handler Row(mut state: &mut State) for Watch with Watch, Alloc, Panic, Throw<Stopped> {
+    fallible fn enclosed(m, f) {
+        if is_foreign(m, &self.state.foreign) {
+            self.state.foreign.insert(f);
+        };
+        enclosed(m, f)
+    }
+    // A handler that proves a feature asks the root's `Cpu` for it, and halts without.
+    fallible fn begun(m, o) {
+        let c = m.code;
+        if let Is::State(i) = m.mem.obj(o).is {
+            if !c.limits.is_empty() {
+                if let (Some(f), Some(&Value::Cap(cpu))) = (feature(c, m.inst(i).effect), m.kept(
+                    m.inst(i).caps,
+                ).first()) {
+                    let by = By::Asks(f);
+                    let effect = Some((m.inst(cpu).effect.effect, None));
+                    held(m, Does { by, to: Some(cpu), effect, ..NOTHING });
+                    held(m, Does { by, ground: bit(GroundAtom::Halt), ..NOTHING })
+                }
+            }
+        };
+        begun(m, o)
+    }
+    fallible fn charged(m, x) {
+        match x {
+            Charge::Op(i, op) => performed(m, i, op),
+            Charge::Ground(g, what) => {
+                held(m, Does { by: By::Asks(what), ground: atoms(g), ..NOTHING })
+            },
+            Charge::Extern(f) => if !is_foreign(m, &self.state.foreign) {
+                called(m, f, Does { by: By::Extern(f), ..NOTHING })
+            },
+            Charge::Aborts(i) => {
+                held(m, Does { by: By::Abort(i), to: Some(i), aborts: true, ..NOTHING })
+            },
+            Charge::Suspends(i) => { held(m, Does { to: Some(i), suspends: true, ..NOTHING }) },
+        };
+        charged(m, x)
+    }
+    ..Watch
+}
+
+// Op `op` is performed on `i`, or a built-in uses it: the op, what the root does for it, and the edge
+// of a clause that does not come back.
+fn performed(m: &Machine, i: InstId, op: Name) with Alloc, Panic, Throw<Stopped> {
+    let c = m.code;
+    if c.limits.is_empty() { return };
+    let inst = m.inst(i);
+    let kind = match inst.of {
+        Of::Handler(h) => c.clause(h, op).map(|cl| cl.kind),
+        _ => c.prog.op(inst.effect.effect, op).map(|o| o.kind),
+    };
+    let ground = if inst.of is Of::Root { root_does(c, inst.effect) } else { 0 };
+    let effect = match declaring(c, inst.effect.effect, op) {
+        Some(e) => (e, Some(op)),
+        None => (inst.effect.effect, None),
+    };
+    let d = Does { by: By::Op(i, op), to: Some(i), ..NOTHING };
+    held(m, Does { effect: Some(effect), ground, ..d });
+    if let Of::Handler(h) = inst.of {
+        // A model is held to what the C library's handler does (docs/core.md W-Root clause 8).
+        for l in &c.linked { if l.model == h && l.op == op { called(m, l.calls, d) } }
+    };
+    // Where the root ends the run it leaves no extent.
+    if kind is Some(Raise) && ground & bit(GroundAtom::Halt) == 0 {
+        held(m, Does { by: By::Raise(i, op), aborts: true, ..d })
+    }
+}
+
+// Holds extern `f` to the row it declares, or, undeclared, to `foreign`, as `d` does it.
+fn called(m: &Machine, f: FnId, d: Does) with Alloc, Panic, Throw<Stopped> {
+    let c = m.code;
+    let Some(row) = c.prog.fun(f).foreign.and_then(|x| x.row) else {
+        held(m, Does { ground: bit(GroundAtom::Foreign), ..d });
+        return
+    };
+    for &n in rows(&c.prog.names, row) {
+        let (effect, ground) = atom(c, n);
+        held(m, Does { effect, ground, ..d })
+    }
+}
+
+// The one among the effects `e` includes that declares `op`.
+fn declaring(c: &Code, e: EffectId, op: Name) -> Option<EffectId> with Panic {
+    for &i in rows(&c.prog.effect_ids, c.prog.effect(e).includes) {
+        for o in rows(&c.prog.ops, c.prog.effect(i).ops) { if o.name == op { return Some(i) } }
+    };
+    None
+}
+
+const GROUND: [Str; 7] = ["heap", "block", "io", "halt", "thread", "diverge", "foreign"];
+
+// Atom `n` of a written row.
+fn atom(c: &Code, n: Name) -> (Option<(EffectId, Option<Name>)>, u8) with Panic {
+    let text = c.names.text(n);
+    let g: u8 = 1;
+    for a in &GROUND {
+        if a.as_bytes() == text { return (None, g) };
+        g = g *% 2
+    };
+    (c.prog.effect_named(n).map(|e| (e, None)), 0)
+}
+
+// Every ground atom.
+const ALL: u8 = 127;
+
+fn atoms(g: GroundSpec) -> u8 {
+    if g.except { ALL ^ g.atoms } else { g.atoms }
+}
+
+const HEAP: u8 = 1 | 2 | 8;
+const IO: u8 = 2 | 4;
+
+// The ground atoms of the root's clauses, and of what they run (docs/core.md R-BoundSupply).
+fn root_does(c: &Code, e: EffectAt) -> u8 with Panic {
+    match c.names.text(c.effect(e)) {
+        b"Panic" | b"Fatal" => HEAP | IO,
+        b"Process" => bit(GroundAtom::Halt),
+        b"Stderr" | b"Stdout" | b"Stdin" | b"Reactor" | b"Sys" | b"Loopback" => IO,
+        b"Alloc" | b"Free" => HEAP,
+        b"Threads" => 1 | 2 | 16,
+        b"Lock" => bit(GroundAtom::Block),
+        _ => 0,
+    }
+}
+
+// The op that asks the root's `Cpu` for the feature `e` stands for.
+fn feature(c: &Code, e: EffectAt) -> Option<Str> with Panic {
+    match c.names.text(c.effect(e)) {
+        b"Sse42" => Some("sse42"),
+        b"Avx2" => Some("avx2"),
+        b"Bmi2" => Some("bmi2"),
+        b"Avx512" => Some("avx512"),
+        _ => None,
+    }
+}
+
+// Whether the running code is an extern's own, which its declared row vouches for (R-NoAmbient
+// clause 1): its body, what that calls, and the closures these make.
+fn is_foreign(m: &Machine, made: &BitSet<ClosureId>) -> Bool with Panic {
+    for (_, row) in m.stack() {
+        if !(row.on is On::Call) { continue };
+        let act = m.acts.at(row.act);
+        match m.code.proc(act.proc).what {
+            What::Extern(_, _) => return true,
+            What::Closure => {
+                let f = act.closure ?? return false;
+                return made.contains(m.closures.at(f).of ?? f)
+            },
+            _ => (),
+        }
+    };
+    false
+}
+
+// An extent that a charge breaks: what it is, the limit as the program has it, and what it excludes.
+struct Broken {
+    who: String,
+    within: String,
+    does: String,
+}
+
+// Holds `d` to the extents around the running code.
+fn held(m: &Machine, d: Does) with Alloc, Panic, Throw<Stopped> {
+    let c = m.code;
+    // The handlers whose continuations run above, and those whose clauses do, until their own
+    // `with`: what runs above one is charged where it is written, not to an extent in between.
+    let resumed: Buf<InstId> = Buf::new();
+    let clauses: Buf<InstId> = Buf::new();
+    for (_, row) in m.stack() {
+        let own = d.to.is_none() && clauses.is_empty();
+        let broken: Option<Broken> = match row.on {
+            On::With(i, _) => {
+                if d.to == Some(i) { return };
+                resumed.retain(|x| *x != i);
+                clauses.retain(|x| *x != i);
+                None
+            },
+            On::Resumed(k) => {
+                resumed.push(m.conts.at(k).inst);
+                None
+            },
+            On::Clause { of: i, .. } => {
+                clauses.push(i);
+                if resumed.is_empty() { by_clause(m, d, i, m.acts.at(row.act), own) } else { None }
+            },
+            On::Within(l) if resumed.is_empty() => {
+                breaks(c, &[*c.limits.at(l)], d, "a `within` block")
+            },
+            On::Call if resumed.is_empty() => by_call(m, d, m.acts.at(row.act), own),
+            _ => None,
+        };
+        let Broken { who, within, does } = broken ?? continue;
+        // `r.alloc` is made where it is written: inside, unless the extent was given it.
+        if let Some(i) = d.to {
+            if m.inst(i).of is Of::Owner(_) && !is_given(m, m.acts.at(row.act), i) { continue }
+        };
+        let what = f"{who} runs within `{within}`, but {told(m, d)} inside it {does}";
+        violation(Monitor::EffectRow, what)
+    }
+}
+
+// Whether activation `a` was entered with `i`.
+fn is_given(m: &Machine, a: &Act, i: InstId) -> Bool with Panic {
+    for k in 0..m.code.proc(a.proc).takes {
+        if let Value::Cap(j) = m.regs[usize::from(a.base + 1 + k)] { if j == i { return true } }
+    };
+    false
+}
+
+// What `d` breaks of an extent held to every one of `ls`, which is `who`.
+fn breaks<T: Display>(c: &Code, ls: &[Limit], d: Does, who: &T) -> Option<Broken> with
+    Alloc,
+    Panic,
+{
+    let does = excluded(c, ls, d)?;
+    let within = String::new();
+    for l in ls, i in 0.. {
+        if i != 0 { within.push_str(" + ") };
+        within.push_string(&String::from_utf8_lossy(c.text(l.text)))
+    };
+    Some(Broken { who: String::from_fmt(who), within, does })
+}
+
+// Whose call activation `a` is, where that is an extent `d` breaks. The body of a `dyn` box answers
+// for what is its `own` alone: what it is supplied runs for the caller (R-Dyn clause 8).
+fn by_call(m: &Machine, d: Does, a: &Act, own: Bool) -> Option<Broken> with Alloc, Panic {
+    let c = m.code;
+    let proc = c.proc(a.proc);
+    if let Some(l) = proc.limit {
+        return breaks(c, &[*c.limits.at(l)], d, f"`{c.names.text(proc.name)}`")
+    };
+    let f = *m.closures.at(a.closure?);
+    if let (true, Some(l)) = (own, c.lambdas.at(f.lambda).boxed) {
+        if let Some(b) = breaks(c, &[l], d, "a `dyn` box's body") { return Some(b) }
+    };
+    if f.within.is_none() { return None };
+    // An edge to what the call supplies is the caller's (R-Call clause 3).
+    if let (true, Some(i)) = (d.aborts || d.suspends, d.to) {
+        for k in 0..f.caps {
+            let r = usize::from(a.base + 1 + f.env.len + k);
+            if let Value::Cap(j) = m.regs[r] { if j == i { return None } }
+        }
+    };
+    breaks(c, &envelopes(m, f.within), d, "a callback")
+}
+
+// The limits a closure was handed at, the first handed first, but for those that say no more than
+// the ones before.
+fn envelopes(m: &Machine, last: Option<(table::Row<Limit>, ClosureId)>) -> Buf<Limit> with
+    Alloc,
+    Panic,
+{
+    let c = m.code;
+    let all: Buf<Limit> = Buf::new();
+    let next = last;
+    while let Some((l, was)) = next {
+        all.push(*c.limits.at(l));
+        next = m.closures.at(was).within
+    };
+    let out: Buf<Limit> = Buf::new();
+    for &l in all.iter().rev() {
+        let said = false;
+        for k in &out { said |= is_within(c, *k, l) };
+        if !said { out.push(l) }
+    };
+    out
+}
+
+// Whether `b` admits all that `a` does.
+fn is_within(c: &Code, a: Limit, b: Limit) -> Bool with Panic {
+    if a.aborts && !b.aborts || a.admits.suspends && !b.admits.suspends { return false };
+    if a.admits.ground & b.admits.ground != a.admits.ground { return false };
+    let listed = |l: Admits| rows(&c.prog.effect_ids, l.listed);
+    let (x, y) = (listed(a.admits), listed(b.admits));
+    match (a.admits.only, b.admits.only) {
+        (true, true) => x.iter().all(|e| y.contains(e)),
+        (true, false) => !x.iter().any(|e| y.contains(e)),
+        (false, true) => false,
+        (false, false) => y.iter().all(|e| x.contains(e)),
+    }
+}
+
+// A clause of `i`, where that is an extent `d` breaks: a `terminal` one lets nothing suspend
+// (R-Conform clause 6), and a canonical one's `own` code does what its row says (R-Canon clause 7).
+fn by_clause(m: &Machine, d: Does, i: InstId, a: &Act, own: Bool) -> Option<Broken> with
+    Alloc,
+    Panic,
+{
+    let c = m.code;
+    let inst = m.inst(i);
+    let (What::Clause(h, op), Of::Handler(_)) = (c.proc(a.proc).what, inst.of) else { return None };
+    let op_ = c.names.text(op);
+    if inst.canonical {
+        if !own { return None };
+        let l = c.handler(h).canonical?;
+        let of = c.names.text(c.handler(h).name);
+        return breaks(c, &[l], d, f"clause `{op_}` of canonical handler `{of}`")
+    };
+    if !d.suspends || !c.clause(h, op).is_some_and(|cl| cl.kind is Kind::Terminal) { return None };
+    let who = String::from_fmt(f"`terminal` clause `{op_}`");
+    Some(Broken {
+        who,
+        within: String::from_str("edges {A}"),
+        does: String::from_str("takes edge `S`"),
+    })
+}
+
+// The first thing of `d` that one of `ls` does not admit (docs/core.md R-Residual).
+fn excluded(c: &Code, ls: &[Limit], d: Does) -> Option<String> with Alloc, Panic {
+    let ground = ALL;
+    for l in ls {
+        if d.aborts && !l.aborts { return Some(String::from_str("takes edge `A`")) };
+        if d.suspends && !l.admits.suspends { return Some(String::from_str("takes edge `S`")) };
+        if let Some((e, op)) = d.effect {
+            if !names(c, l.admits.listed, l.admits.only, e, op.is_none()) {
+                let e = c.names.text(c.prog.effect(e).name);
+                return Some(match op {
+                    Some(op) => String::from_fmt(f"does `{e}.{c.names.text(op)}`"),
+                    None => String::from_fmt(f"does `{e}`"),
+                })
+            }
+        };
+        ground &= l.admits.ground
+    };
+    let g: u8 = 1;
+    for a in &GROUND {
+        if d.ground & g & (ALL ^ ground) != 0 { return Some(String::from_fmt(f"does `{*a}`")) };
+        g = g *% 2
+    };
+    None
+}
+
+// Whether a limit that lists `listed`, `only` those or all but those, holds the ops `e` declares,
+// or, `whole`, every op that a capability of it has.
+fn names(c: &Code, listed: Span<EffectId>, only: Bool, e: EffectId, whole: Bool) -> Bool with
+    Panic,
+{
+    let listed = rows(&c.prog.effect_ids, listed);
+    if !whole { return listed.contains(&e) == only };
+    for x in rows(&c.prog.effect_ids, c.prog.effect(e).includes) {
+        let row = c.prog.effect(*x);
+        // One with no op and no parent is an op of its own.
+        if row.ops.len == 0 && row.parents.len != 0 { continue };
+        if listed.contains(x) != only { return false }
+    };
+    true
+}
+
+// Who does `d`.
+fn told(m: &Machine, d: Does) -> String with Alloc, Panic {
+    let c = m.code;
+    let now = c.ops[usize::from(m.ops + m.pc) - 1];
+    match d.by {
+        By::Op(i, op) => {
+            let text = match now {
+                Op::Builtin(b) if c.names.text(op).is_empty() => {
+                    c.builtins.at(b).op.name().as_bytes()
+                },
+                Op::Par(_) => b"par",
+                _ => c.names.text(op),
+            };
+            if m.inst(i).of is Of::Root {
+                String::from_fmt(f"`{text}` on the root `{called_by(m, i)}`")
+            } else {
+                String::from_fmt(f"`{text}` on `{called_by(m, i)}`")
+            }
+        },
+        By::Asks(what) => match d.to {
+            Some(i) => String::from_fmt(f"`{what}` on the root `{called_by(m, i)}`"),
+            None => String::from_fmt(f"`{what}`"),
+        },
+        By::Extern(f) => String::from_fmt(f"a call of extern `{c.names.text(c.prog.fun(f).name)}`"),
+        By::Raise(i, op) => { String::from_fmt(f"`{c.names.text(op)}` to `{called_by(m, i)}`") },
+        By::Abort(i) => String::from_fmt(f"`abort` to `{called_by(m, i)}`"),
+        By::Suspends => match now {
+            Op::Perform(p) => { String::from_fmt(f"`{c.names.text(c.performs.at(p).op)}`") },
+            _ => String::from_str("a suspension"),
+        },
+    }
+}
+
+// The handler of `i`, by its name, or the root's by its effect's.
+fn called_by(m: &Machine, i: InstId) -> String with Alloc, Panic {
+    let c = m.code;
+    let inst = m.inst(i);
+    match inst.of {
+        Of::Root => String::from_utf8_lossy(c.names.text(c.effect(inst.effect))),
+        Of::Handler(h) => String::from_utf8_lossy(c.names.text(c.handler(h).name)),
+        Of::Owner(_) => String::from_str("<region>"),
+    }
+}

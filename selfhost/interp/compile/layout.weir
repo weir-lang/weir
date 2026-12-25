@@ -1,0 +1,202 @@
+// What a value of a type takes of storage, as native code lays it out: a struct's fields as C has
+// them, an enum's variants past its tag (docs/core.md §1.3, W-Align).
+use std::buf::{Buf};
+use std::id::{IdMap};
+use ast::{Expr, Item, Lane, Program, RegionClass};
+use builtin::{Op};
+use check::decl;
+use check::decl::{Shape};
+use check::types::{Len, Ty, TyId};
+use interp::code::{Layout, WORD, aligned};
+use interp::compile::cx::{Cx};
+use interp::compile::expr::{parts};
+use interp::compile::uses::{bare};
+use interp::number::{width};
+use token::{FloatTy};
+
+// The layout of `t`, which the code keeps from then on.
+pub fn layout(cc: &mut Cx, t: TyId) -> Layout with Alloc, Panic {
+    if let Some(&l) = cc.out.layouts.get(t) { return l };
+    // Inside itself a type is a word, which only a program the checker refuses asks.
+    cc.out.layouts.insert(t, WORD);
+    let l = match cc.ty(t) {
+        Ty::Unit | Ty::Never | Ty::Bool => Layout::square(1),
+        Ty::Char => Layout::square(4),
+        Ty::Fixed(i) => Layout::square(u64::from(width(i).0 / 8)),
+        Ty::Float(f) => Layout::square(if f is FloatTy::F32 { 4 } else { 8 }),
+        Ty::Simd(n, l) | Ty::Mask(n, l) => match length(cc, n) {
+            Some(n) => Layout::square(n *| lane(l)),
+            None => WORD,
+        },
+        Ty::Array(n, u) => {
+            let e = layout(cc, u);
+            match length(cc, n) {
+                Some(n) => Layout { size: e.size *| n, ..e },
+                None => WORD,
+            }
+        },
+        Ty::Borrow(_, u) if cc.ty(u) is Ty::Slice(_) => Layout::words(2),
+        Ty::Mem(_) | Ty::Fn(_) | Ty::Waker | Ty::Queue(_, _) | Ty::NewQueue => Layout::words(2),
+        Ty::Slots(_, _) | Ty::NewSlots => Layout::words(3),
+        Ty::Owner(RegionClass::Pool, _, _) => Layout::words(5),
+        Ty::Owner(_, _, _) => Layout::words(6),
+        Ty::Atomic(u) => layout(cc, u),
+        Ty::Mutex(u) => {
+            let e = layout(cc, u);
+            let (size, align) = structure(&[WORD, e]);
+            Layout { size: aligned(size, align), align }
+        },
+        Ty::Named(d, _, _) => match cc.decls.prog.data(d).shape {
+            Shape::Struct(_) => {
+                let fields = laid(cc, t, None);
+                let (size, align) = structure(&fields);
+                raised(cc, t, size, align)
+            },
+            Shape::Enum(vs) => choice(cc, t, vs.len),
+        },
+        _ => WORD,
+    };
+    cc.out.layouts.insert(t, l);
+    l
+}
+
+fn length(cc: &mut Cx, n: Len) -> Option<u64> with Panic {
+    let n = match n {
+        Lit(n) => Some(n),
+        Const(c) => cc.decls.prog.constant(c).length,
+    };
+    if n.is_none() { cc.lacking = true };
+    n
+}
+
+// Finds the lengths that `p`'s `const`s compute, those of a type's size among them, before any code
+// asks for a layout: each from those it names, in any order.
+pub fn measure(cc: &mut Cx, p: &Program) with Alloc, Panic {
+    let more = true;
+    while more {
+        more = false;
+        for i in &p.items {
+            let Item::Const(d) = i else { continue };
+            let n = cc.name(&d.name);
+            let Some(decl::Item::Const(c)) = cc.decls.prog.item(n) else { continue };
+            if !d.body.stmts.is_empty() || cc.decls.prog.constant(c).length.is_some() { continue };
+            let Some(e) = &d.body.tail else { continue };
+            if let Some(v) = value(cc, e) {
+                cc.decls.prog.consts[usize::from(c.0)].length = Some(v);
+                more = true
+            }
+        }
+    };
+    cc.out.layouts = IdMap::new()
+}
+
+// The number `e` is, where it is one of literals, `const`s and the sizes of types.
+fn value(cc: &mut Cx, e: &Expr) -> Option<u64> with Alloc, Panic {
+    match bare(e) {
+        Expr::Int(n) => u64::try_from(*n),
+        Expr::IntLit(n, _) => Some(*n),
+        Expr::Var(n) | Expr::Const(n) => {
+            let n = cc.name(n);
+            let Some(decl::Item::Const(c)) = cc.decls.prog.item(n) else { return None };
+            cc.decls.prog.constant(c).length
+        },
+        Expr::Call(c) => {
+            let n = cc.name(&c.callee);
+            match cc.decls.names.op(n)? {
+                Op::Raw(o @ (SizeOf | AlignOf)) => {
+                    let ty = cc.written(c.targs.first()?);
+                    cc.out.layouts = IdMap::new();
+                    cc.lacking = false;
+                    let l = layout(cc, ty);
+                    if cc.lacking { None } else { Some(if o is SizeOf { l.size } else { l.align }) }
+                },
+                Op::Arith(o) => {
+                    if c.args.len() != 2 { return None };
+                    let (a, b) = (value(cc, &c.args[0])?, value(cc, &c.args[1])?);
+                    match o {
+                        Add => a.checked_add(b),
+                        Sub => a.checked_sub(b),
+                        Mul => a.checked_mul(b),
+                        Div => a.checked_div(b),
+                        Rem => a.checked_rem(b),
+                        _ => None,
+                    }
+                },
+                _ => None,
+            }
+        },
+        _ => None,
+    }
+}
+
+fn lane(l: Lane) -> u64 {
+    match l {
+        Int(i) => u64::from(width(i).0 / 8),
+        Float(f) => if f is FloatTy::F32 { 4 } else { 8 },
+    }
+}
+
+// The layouts of what `t`, or its variant `v`, holds.
+fn laid(cc: &mut Cx, t: TyId, v: Option<u32>) -> Buf<Layout> with Alloc, Panic {
+    let out: Buf<Layout> = Buf::new();
+    for u in &parts(cc, t, v) { out.push(layout(cc, *u)) };
+    out
+}
+
+// The end of `fields` one after another, and their alignment.
+fn structure(fields: &[Layout]) -> (u64, u64) {
+    let (at, align) = (0u64, 1u64);
+    for f in fields {
+        at = aligned(at, f.align) +| f.size;
+        align = align.max(f.align)
+    };
+    (at, align)
+}
+
+// A `t` of `size` bytes: at least one, whole in its alignment, and both as far up as its declaration
+// asks.
+fn raised(cc: &Cx, t: TyId, size: u64, align: u64) -> Layout with Panic {
+    let least = match cc.ty(t) {
+        Ty::Named(d, _, _) => cc.decls.prog.data(d).align ?? 1,
+        _ => 1,
+    };
+    let size = size.max(1);
+    let size = aligned(size, align);
+    let align = align.max(least);
+    Layout { size: aligned(size, align), align }
+}
+
+// The layout of enum `t` of `n` variants. Two of which one holds a pointer that is never null, and the
+// other nothing, are that pointer; else a tag is before what the variants hold.
+fn choice(cc: &mut Cx, t: TyId, n: u32) -> Layout with Alloc, Panic {
+    let (most, align) = (0u64, 1u64);
+    let (empty, pointer) = (false, false);
+    for v in 0..n {
+        let held = parts(cc, t, Some(v));
+        if held.is_empty() { empty = true };
+        if let [one] = &held[..] { pointer |= never_null(cc, *one) };
+        let fields = laid(cc, t, Some(v));
+        let (size, a) = structure(&fields);
+        most = most.max(size);
+        align = align.max(a)
+    };
+    let tag: u64 = if n < 2 || n == 2 && empty && pointer {
+        0
+    } else if n <= 0x100 {
+        1
+    } else if n <= 0x10000 {
+        2
+    } else {
+        4
+    };
+    let start = aligned(tag, align);
+    raised(cc, t, start +| most, align.max(tag))
+}
+
+fn never_null(cc: &Cx, t: TyId) -> Bool with Panic {
+    match cc.ty(t) {
+        Ty::Boxed(_, _) => true,
+        Ty::Borrow(_, u) => !(cc.ty(u) is Ty::Slice(_)),
+        _ => false,
+    }
+}

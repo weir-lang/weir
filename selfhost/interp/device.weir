@@ -1,0 +1,731 @@
+// When the device's operations complete: blocking calls, what is in flight under a table of
+// continuations, the clock that moves as timers fall due, and the choices the device has. What one
+// operation does is interp::request's. docs/core.md §4 *Device clock*; R-Device, R-Sys.
+use std::buf::{Buf};
+use builtin;
+use builtin::{Disk, Slot, Sys};
+use elab::name;
+use interp::code::{Builtin, Code};
+use interp::machine::{Family, Machine, Mode, Next, On, Why};
+use interp::own;
+use interp::plain::{made};
+use interp::request;
+use interp::request::{For, Moves};
+use interp::slots;
+use interp::state::device::{Blocking, Flight, Rest};
+use interp::state::task::{Key, Wait};
+use interp::stop::{Stopped, halt, ill, later};
+use interp::strand::{Sync, synced};
+use interp::task;
+use interp::thread::{after, block, can_run, point};
+use interp::value::{BoardId, ContId, Value};
+use interp::watch::{Charge, How, Noted, Shared, Watch};
+use interp::world::{Choice, Choose, World, pick};
+use table::{Row};
+
+const ECONNRESET: i64 = 104;
+const EIO: i64 = 5;
+
+// The built-ins of `builtin::Sys` and `builtin::Disk`.
+pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    let c = m.code;
+    charge(m, caps);
+    match b.op {
+        builtin::Op::Disk(d) => {
+            if !on_loopback(m, caps) { ill(f"`{b.op.name()}` takes the root's `Loopback`") };
+            Next::Value(
+                Value::Int(match d {
+                    Disk::Unsynced => m.device.sim.unsynced(int(b, args[0])),
+                    Disk::Settle => {
+                        let (who, how) = (int(b, args[0]), int(b, args[1]));
+                        Watch.noted(m, Noted::Settles(who, how));
+                        m.device.sim.settle(who, how)
+                    },
+                    Disk::Lose => {
+                        let (fd, how) = (request::handle(m, args[0]), int(b, args[1]));
+                        Watch.noted(m, Noted::Loses(fd, how));
+                        if m.device.sim.lose(fd, how) { 1 } else { 0 }
+                    },
+                }),
+            )
+        },
+        builtin::Op::Sys(MapBytes) => Next::Value(request::mapped(m, args[0])),
+        builtin::Op::Sys(Try) => {
+            let op = asked(c, b);
+            // A full buffer of the kernel's refuses one that could go on.
+            if !request::enabled(m, op.op, &args[..]) || choose(m, Choice::WouldBlock) {
+                return Next::Value(made(m, b.makes, name::NONE_VARIANT, &[]))
+            };
+            let v = now(m, op, &args[..]);
+            Next::Value(made(m, b.makes, name::SOME, &[v]))
+        },
+        builtin::Op::Sys(Run | RunIn) => {
+            let table: Option<BoardId> = None;
+            let given = &args[..];
+            if b.op is builtin::Op::Sys(RunIn) {
+                let Value::Slots(t) = task::followed(m, args[0]).0 else {
+                    ill("a value is not a continuation table")
+                };
+                table = Some(t);
+                given = &args[1..]
+            };
+            let x = Blocking {
+                call: b,
+                op: asked(c, b),
+                args: m.keep(given),
+                table,
+                until: None,
+                thread: m.tasks.now,
+            };
+            runs(m, x, false)
+        },
+        _ => ill(f"`{b.op.name()}` is written as an operand of what runs it"),
+    }
+}
+
+// The operation that the last operands of `b` are of.
+fn asked(c: &Code, b: Builtin) -> Builtin with Alloc, Panic, Throw<Stopped> {
+    *c.builtins.at(b.asks ?? ill(f"`{b.op.name()}` takes a device operation"))
+}
+
+fn int(b: Builtin, v: Value) -> i64 with Alloc, Throw<Stopped> {
+    if let Value::Int(n) = v { n } else { ill(f"`{b.op.name()}` takes an `Int`") }
+}
+
+// A device built-in uses the capability it names.
+fn charge(m: &Machine, caps: &Buf<Value>) with Watch {
+    for v in caps { if let Value::Cap(i) = *v { charged(m, Charge::Op(i, name::NONE)) } }
+}
+
+// Whether the capability named is the root's `Loopback`: the simulated network, whose order is the
+// program's (R-Device clause 11).
+fn on_loopback(m: &Machine, caps: &Buf<Value>) -> Bool with Panic {
+    let Some(&Value::Cap(i)) = caps.first() else { return false };
+    m.code.effect(m.inst(i).effect) == name::LOOPBACK
+}
+
+// Completes `op` on the calling strand, a fault of the device's aside.
+fn now(m: &mut Machine, op: Builtin, args: &[Value]) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    if let Some(e) = fault(m, op) { return request::fails(m, op, e) };
+    request::run(m, op, args, For { moves: Moves::Any, label: 0, loopback: false })
+}
+
+// The error the run chooses to fail `op` with (R-Device clause 9).
+fn fault(m: &Machine, op: Builtin) -> Option<i64> with Choose {
+    let e = fails_with(op)?;
+    if choose(m, Choice::DeviceFault) { Some(e) } else { None }
+}
+
+fn fails_with(op: Builtin) -> Option<i64> {
+    match op.op {
+        builtin::Op::Device(Recv | Send | Accept | Connect | Poll) => Some(ECONNRESET),
+        builtin::Op::Device(ReadAt | WriteAt) => Some(EIO),
+        _ => None,
+    }
+}
+
+// Blocking calls.
+
+fn rests(m: &mut Machine, r: Rest) -> u32 with Alloc, Panic, Throw<Stopped> {
+    let n = m.device.rests.push(r);
+    m.push_bare(On::Rest(Family::Device, n));
+    n
+}
+
+// The running thread waits, and does `r` then.
+fn waits(m: &mut Machine, r: Rest) -> Next with Alloc, Panic, Throw<Stopped>, Watch, Choose {
+    let n = rests(m, r);
+    m.mode = Mode::Give(Value::Unit);
+    block(m, Wait::Device(n));
+    Next::Go
+}
+
+fn delay(op: Builtin, args: &[Value]) -> Option<i64> {
+    match (op.op, args.first()) {
+        (builtin::Op::Device(Timeout), Some(&Value::Int(d))) if 0 < d => Some(d),
+        _ => None,
+    }
+}
+
+// Runs the call `x`, once nothing keeps it waiting. `again`: it waited until now.
+fn runs(m: &mut Machine, x: Blocking, again: Bool) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    let args = Buf::from_slice(m.kept(x.args));
+    let stopped = is_stopped(m, x.table);
+    // A cancel asked for before the call answers at once.
+    let ready = request::enabled(m, x.op.op, &args) && (again || !stopped);
+    // A sleep's end, and whether it is there: time passes only where nothing else can happen.
+    let slept = again && m.tasks.slept;
+    let until = if !ready {
+        None
+    } else if slept {
+        x.until
+    } else {
+        delay(x.op, &args).map(|d| m.device.sim.deadline(d))
+    };
+    let early = until.is_some_and(|u| !slept && !is_due(m, x.thread, u));
+    if stopped && (!ready || early || choose(m, Choice::DeviceCancel)) {
+        if let Some(t) = x.table { synced(m, Sync::Refused(t)) };
+        return Next::Value(made(m, x.call.makes, name::NONE_VARIANT, &[]))
+    };
+    // A sleep may end before what else could happen first does.
+    if !ready || early && !choose(m, Choice::Device) {
+        return waits(m, Rest::Call(Blocking { until, ..x }))
+    };
+    if let Some(u) = until { m.device.sim.clock_to(u) };
+    let v = now(m, x.op, &args);
+    if x.table.is_some() { v = made(m, x.call.makes, name::SOME, &[v]) };
+    // A thread that slept may go on after what its siblings did since it was due.
+    if slept { after(m, v) } else { Next::Value(v) }
+}
+
+fn is_stopped(m: &Machine, table: Option<BoardId>) -> Bool with Panic {
+    table.is_some_and(|t| m.tasks.boards.at(t).stopping)
+}
+
+// Whether a blocking call in table `t` waits (R-Sys clause 7).
+pub fn blocked(m: &Machine, t: BoardId) -> Bool {
+    m.device.rests.iter().any(
+        |r| match *r {
+            Rest::Call(x) => x.table == Some(t),
+            _ => false,
+        },
+    )
+}
+
+// The clock.
+
+// Whether thread `j`, which is about to go on, does since its sleep is over, a cancel aside. It
+// counts as running from then on, which makes what waits for time to pass wait on.
+pub fn slept(m: &Machine, j: u32) -> Bool with Alloc, Panic, Throw<Stopped> {
+    let Wait::Device(n) = m.tasks.threads.at(j).wait else { return false };
+    let Call(Blocking { until: Some(u), .. }) = *m.device.rests.at(n) else { return false };
+    is_due(m, j, u)
+}
+
+// Whether the sleep of thread `j` until `until` is over: none but sleepers can run, and no other's
+// end, nor a timer's in flight, comes first.
+fn is_due(m: &Machine, j: u32, until: i64) -> Bool with Alloc, Panic, Throw<Stopped> {
+    for i in m.tasks.threads.ids() { if i != j && is_awake(m, i) { return false } };
+    (next_wake(m) ?? until) >= until && (first_timer(m).map(|(d, _)| d) ?? until) >= until
+}
+
+// Whether thread `i` can run without sleeping on.
+fn is_awake(m: &Machine, i: u32) -> Bool with Alloc, Panic, Throw<Stopped> {
+    match m.tasks.threads.at(i).wait {
+        Running => true,
+        Device(n) => match *m.device.rests.at(n) {
+            Call(Blocking { until: Some(_), table, .. }) => is_stopped(m, table),
+            _ => can_run(m, i),
+        },
+        _ => can_run(m, i),
+    }
+}
+
+// When the first of the sleepers that no cancel wakes is due.
+fn next_wake(m: &Machine) -> Option<i64> with Panic {
+    let first: Option<i64> = None;
+    for t in &m.tasks.threads {
+        let Wait::Device(n) = t.wait else { continue };
+        let Call(Blocking { until: Some(u), table, .. }) = *m.device.rests.at(n) else { continue };
+        if !is_stopped(m, table) { first = Some((first ?? u).min(u)) }
+    };
+    first
+}
+
+// The timer in flight that is due first, by its place; none of the simulated network's, which
+// completes only when the program says.
+fn first_timer(m: &Machine) -> Option<(i64, usize)> with Panic {
+    let first: Option<(i64, usize)> = None;
+    for f in &m.device.flights, i in 0.. {
+        if f.loopback { continue };
+        if let Some(d) = due(m, *f) { if first.is_none_or(|(e, _)| d < e) { first = Some((d, i)) } }
+    };
+    first
+}
+
+// Whether the waiting thread of row `n` can go on.
+pub fn ready(m: &Machine, n: u32) -> Bool with Alloc, Panic, Throw<Stopped> {
+    match *m.device.rests.at(n) {
+        Call(x) => {
+            if is_stopped(m, x.table) { return true };
+            match x.until {
+                Some(u) => is_due(m, x.thread, u),
+                None => request::enabled(m, x.op.op, m.kept(x.args)),
+            }
+        },
+        // Another thread may have completed the last one.
+        Reap { of: t, .. } => {
+            let mine = m.device.flights.iter().filter(|f| f.table == t);
+            let (some, any) = (false, false);
+            let wake = next_wake(m);
+            for f in mine {
+                some = true;
+                any |= completes(m, *f, wake)
+            };
+            any || !some
+        },
+        Done { .. } | Over => true,
+    }
+}
+
+// No thread can run: the device completes the timer due first, if there is one, and the clock moves
+// there. Whether it did.
+pub fn idle(m: &mut Machine) -> Bool with Alloc, Panic, Throw<Stopped>, Watch, Choose {
+    let Some((_, i)) = first_timer(m) else { return false };
+    let (f, _, w) = takes(m, i, End::Device);
+    synced(m, Sync::Lands(f.id));
+    let v = match w {
+        Way::Cancelled => None,
+        Way::Woken(b) => Some(Value::Bool(b)),
+        _ => Some(Value::Unit),
+    };
+    lands(m, f, w, v);
+    true
+}
+
+// What is in flight.
+
+// When `f` is due; `None`: now, as a timed park that a wake reached is.
+fn due(m: &Machine, f: Flight) -> Option<i64> with Panic {
+    if f.op.op is builtin::Op::Sys(ParkTimeout) && key(m, f) is Key::Woken { None } else { f.due }
+}
+
+fn key(m: &Machine, f: Flight) -> Key with Panic {
+    *m.tasks.boards.at(f.table).keys.at(f.key)
+}
+
+// Whether the device can complete `f` now: it is enabled and no sleeper is due before it, or a
+// cancel was asked for.
+fn completes(m: &Machine, f: Flight, wake: Option<i64>) -> Bool with Alloc, Panic, Throw<Stopped> {
+    if f.once && f.cancel { return true };
+    let first = match (due(m, f), wake) {
+        (Some(d), Some(w)) => d <= w,
+        _ => true,
+    };
+    first && request::enabled(m, f.op.op, m.kept(f.args))
+}
+
+// The places of those of table `t` that can complete now, the oldest first; of the simulated network
+// alone where `loopback`.
+fn completing(m: &Machine, t: BoardId, loopback: Bool) -> Buf<usize> with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+{
+    let wake = next_wake(m);
+    let out: Buf<usize> = Buf::new();
+    for f in &m.device.flights, i in 0.. {
+        if f.table == t && (f.loopback || !loopback) && completes(m, *f, wake) { out.push(i) }
+    };
+    out
+}
+
+// Whether anything is in flight under table `t`.
+pub fn flies(m: &Machine, t: BoardId) -> Bool {
+    m.device.flights.iter().any(|f| f.table == t)
+}
+
+// What is in flight under table `t`: its keys and continuations.
+pub fn flying(m: &Machine, t: BoardId) -> Buf<(Row<Key>, ContId)> with Alloc {
+    let out: Buf<(Row<Key>, ContId)> = Buf::new();
+    for f in &m.device.flights { if f.table == t { out.push((f.key, f.k)) } };
+    out
+}
+
+// Tells of the tasks that a cancel of all of table `t` finds in an operation.
+pub fn waited(m: &Machine, t: BoardId) with Watch {
+    for f in &m.device.flights {
+        if f.table == t && f.once && !f.cancel { Watch.noted(m, Noted::Waits(Some(f.op.op), f.k)) }
+    }
+}
+
+// Asks for the cancel of what is in flight under key `i` of table `t`, where one may take it.
+pub fn withdraw(m: &mut Machine, t: BoardId, i: Row<Key>) with Panic {
+    for f in &mut m.device.flights {
+        if f.table != t || f.key != i || !f.once { continue };
+        if f.op.op is builtin::Op::Sys(ParkTimeout) {
+            let at = m.tasks.boards.at_mut(t).keys.at_mut(i);
+            if let Key::Timed(k) = *at { *at = Key::Stopping(k) }
+        } else {
+            f.cancel = true
+        }
+    }
+}
+
+// `slot_take` hands out `k`, which the device made ready: a sleep whose task was asked to cancel
+// since is cancelled (R-Device clause 7).
+pub fn taken(m: &mut Machine, t: BoardId, k: ContId) with Panic {
+    let On::Rest(Device, n) = m.frames.at(m.conts.at(k).top).on else { return };
+    let r = *m.device.rests.at(n);
+    if !(r is Rest::Done { slept: true, .. }) { return };
+    if is_stopped(m, Some(t)) || slots::killed(m, t) || slots::cancelled_task(m, t, k) {
+        *m.device.rests.at_mut(n) = Rest::Done { k, v: None, slept: true }
+    }
+}
+
+// How an operation in flight ends: as the device completes it, or, on the simulated network, with
+// the program's error or fewer bytes.
+enum End: forget copy {
+    Device,
+    Fail(i64),
+    Short(i64),
+}
+
+// What becomes of an operation that ends.
+enum Way: forget copy {
+    Cancelled,
+    // A timed park: whether a wake came first.
+    Woken(Bool),
+    Fails(i64),
+    Runs,
+}
+
+// Takes the operation at place `i` off those in flight, to end as `how` says: on whose behalf, and
+// what becomes of it.
+fn takes(m: &mut Machine, i: usize, how: End) -> (Flight, For, Way) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+{
+    let f = m.device.flights.remove(i);
+    Watch.reaches(m, Shared::Device);
+    Watch.reaches(m, Shared::Table(f.table));
+    let args = Buf::from_slice(m.kept(f.args));
+    let parks = f.op.op is builtin::Op::Sys(ParkTimeout);
+    let sleeps = f.op.op is builtin::Op::Device(Timeout);
+    let was = key(m, f);
+    // However a timed park ends, its key is used up; a wake that came first took its cancel away.
+    if parks { *m.tasks.boards.at_mut(f.table).keys.at_mut(f.key) = Key::Used };
+    let woken = parks && was is Key::Woken;
+    let asked = if parks { was is Key::Stopping(_) } else { f.once && f.cancel };
+    // A sleep's end carries nothing that a cancel would lose, so the request wins; on the simulated
+    // network the completion does.
+    let cancelled = asked
+        && (sleeps
+            || !request::enabled(m, f.op.op, &args)
+            || !f.loopback && choose(m, Choice::DeviceCancel));
+    let by = For {
+        moves: match how {
+            Short(r) => Moves::Fewer(r),
+            _ if f.loopback => Moves::All,
+            _ => Moves::Any,
+        },
+        label: m.conts.at(f.k).label,
+        loopback: f.loopback,
+    };
+    if cancelled { return (f, by, Way::Cancelled) };
+    let error = match how {
+        Fail(e) => if fails_with(f.op).is_some() { Some(e) } else { None },
+        Short(_) => None,
+        Device => fault(m, f.op),
+    };
+    let w = if parks {
+        Way::Woken(woken)
+    } else if let Some(e) = error {
+        Way::Fails(e)
+    } else {
+        Way::Runs
+    };
+    (f, by, w)
+}
+
+// Completes the operation at place `i` of those in flight.
+fn complete(m: &mut Machine, i: usize, how: End) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    let (f, by, w) = takes(m, i, how);
+    let args = Buf::from_slice(m.kept(f.args));
+    if f.loopback && !(w is Way::Cancelled) {
+        let how = match (w, by.moves) {
+            (Fails(e), _) => How::Failed(e),
+            (_, Fewer(r)) => {
+                let full = usize::try_from(whole(m, f)) ?? 0;
+                if full < 2 {
+                    How::Whole
+                } else {
+                    How::Short { moved: request::part(full, r), full }
+                }
+            },
+            _ => How::Whole,
+        };
+        Watch.noted(m, Noted::Done(f.op.op, how, f.k))
+    };
+    synced(m, Sync::Lands(f.id));
+    let v: Option<Value> = match w {
+        Cancelled => {
+            // The descriptor it was given is closed all the same.
+            if f.op.op is builtin::Op::Device(Close) {
+                let v = request::run(m, f.op, &args, by);
+                if !own::dropped(m, v) { later("the answer of a cancelled close") }
+            };
+            None
+        },
+        Woken(b) => Some(Value::Bool(b)),
+        Fails(e) => Some(request::fails(m, f.op, e)),
+        Runs => Some(request::run(m, f.op, &args, by)),
+    };
+    lands(m, f, w, v)
+}
+
+// `f` ended with `v`, on its strand: its continuation is ready, and is given that once it goes on.
+fn lands(m: &mut Machine, f: Flight, w: Way, v: Option<Value>) with Alloc, Panic, Throw<Stopped> {
+    let woken = w is Way::Woken(true);
+    if let (Some(d), false) = (f.due, w is Way::Cancelled || woken) { m.device.sim.clock_to(d) };
+    let sleeps = f.op.op is builtin::Op::Device(Timeout);
+    let n = m.device.rests.push(Rest::Done { k: f.k, v, slept: f.once && sleeps });
+    let row = *m.conts.at(f.k);
+    let top = m.over(row.top, On::Rest(Family::Device, n));
+    let to = m.conts.at_mut(f.k);
+    to.top = top;
+    to.frames += 1;
+    let by_wake = if woken { Some((f.table, f.key)) } else { None };
+    synced(m, Sync::Landed(f.id, f.k, by_wake));
+    slots::completed(m, f.table, f.k)
+}
+
+// The built-ins of table `t` that the device answers.
+pub fn slot(
+    m: &mut Machine,
+    op: Slot,
+    t: BoardId,
+    b: Builtin,
+    args: &Buf<Value>,
+    caps: &Buf<Value>,
+) -> Next with Alloc, Panic, Throw<Stopped>, Watch, Choose, World {
+    charge(m, caps);
+    let loopback = on_loopback(m, caps);
+    // The place in flight of the one that the program numbers among those that can complete.
+    let nth = |m: &Machine| {
+        let of = completing(m, t, true);
+        of.as_slice().get(usize::try_from(int(b, args[1])) ?? of.len()).copied()
+    };
+    let n = match op {
+        Submit => {
+            submits(m, t, b, args, loopback);
+            return after(m, Value::Unit)
+        },
+        Reap => return reaps(m, t, b, loopback),
+        Inflight => count(flying(m, t).len()),
+        Enabled => count(completing(m, t, true).len()),
+        BytesAt => match nth(m) {
+            Some(i) => whole(m, m.device.flights[i]),
+            None => -1,
+        },
+        LabelAt => {
+            let Value::Bool(peer) = args[2] else { ill("`slot_label_at` takes a `Bool`") };
+            match nth(m) {
+                Some(i) => label(m, m.device.flights[i], peer),
+                None => -1,
+            }
+        },
+        ReapAt | FailAt | ShortAt => {
+            let how = match op {
+                FailAt => End::Fail(int(b, args[2])),
+                ShortAt => End::Short(int(b, args[2])),
+                _ => End::Device,
+            };
+            match nth(m) {
+                Some(i) => {
+                    complete(m, i, how);
+                    1
+                },
+                None => 0,
+            }
+        },
+        _ => ill(f"`{b.op.name()}` is none of the device's"),
+    };
+    after(m, Value::Int(n))
+}
+
+fn count(n: usize) -> i64 {
+    i64::try_from(n) ?? i64::MAX
+}
+
+// `slot_submit`: `args` are the table, the key, the continuation and then the operation's operands.
+fn submits(m: &mut Machine, t: BoardId, b: Builtin, args: &Buf<Value>, loopback: Bool) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+{
+    let op = asked(m.code, b);
+    let Value::Cont(k) = args[2] else { ill("`slot_submit` takes a continuation") };
+    let Value::Waker(u, i) = args[1] else { ill("`slot_submit` takes a `Waker`") };
+    if u != t { halt("submit with a stale waker") };
+    let parks = op.op is builtin::Op::Sys(ParkTimeout);
+    // A wake that came first completes a timed park; any other operation completes by itself.
+    let was = *m.tasks.boards.at(t).keys.at(i);
+    // No request reaches a wait that a `shield` covers; the cancel of its group asked already.
+    let row = *m.conts.at(k);
+    let once = row.once && !row.shielded;
+    let stopped = once && slots::cancelled_task(m, t, k);
+    let now = match was {
+        Empty if parks && stopped => Key::Stopping(k),
+        Empty if parks => Key::Timed(k),
+        Notified if parks => Key::Woken,
+        Empty | Notified => Key::Used,
+        _ => halt("submit with a stale waker"),
+    };
+    synced(m, Sync::Freed(t, i, Some(k)));
+    *m.tasks.boards.at_mut(t).keys.at_mut(i) = now;
+    let me = m.tasks.now;
+    m.conts.at_mut(k).label = m.tasks.boards.at(t).label(me);
+    let of = &args[3..];
+    let after = match of.first() {
+        Some(&Value::Int(d)) if parks || op.op is builtin::Op::Device(Timeout) => {
+            Some(m.device.sim.deadline(d))
+        },
+        _ => None,
+    };
+    let id = m.device.launched;
+    m.device.launched += 1;
+    synced(m, Sync::Launched(id));
+    m.device.flights.push(Flight {
+        id,
+        table: t,
+        key: i,
+        k,
+        op,
+        args: m.keep(of),
+        once,
+        cancel: stopped,
+        loopback,
+        due: after,
+    })
+}
+
+// `slot_reap`: waits where nothing in flight can complete.
+fn reaps(m: &mut Machine, t: BoardId, b: Builtin, loopback: Bool) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    if flying(m, t).is_empty() { return after(m, Value::Int(0)) };
+    let of = completing(m, t, false);
+    if of.is_empty() { return waits(m, Rest::Reap { call: b, of: t, loopback }) };
+    // In the device's order: what is due now, then the timers by when they are, the oldest first
+    // among equals.
+    let oldest = of[0];
+    let timed: Buf<(i64, usize)> = Buf::new();
+    for &i in &of { timed.push((due(m, m.device.flights[i]) ?? i64::MIN, i)) };
+    timed.sort_by(|x, y| x.0 < y.0 || x.0 == y.0 && x.1 < y.1);
+    for x in &timed, i in 0.. { of[i] = x.1 };
+    if !loopback {
+        // A device whose clock is too coarse to tell completes the oldest first.
+        if of[0] != oldest {
+            let by_age = m.device.by_age ?? choose(m, Choice::DeviceOldest);
+            m.device.by_age = Some(by_age);
+            if by_age {
+                of.retain(|i| *i != oldest);
+                of.insert(0, oldest)
+            }
+        };
+        if let Some(i) = pick(m, Choice::Device, of.len() - 1) { of[0] = of[i + 1] }
+    };
+    complete(m, of[0], End::Device);
+    after(m, Value::Int(1))
+}
+
+// The bytes that `f` would move whole now, 0 where it would fail or moves none, and -1 for one that
+// neither a socket nor a wait answers (R-Device clause 12).
+fn whole(m: &Machine, f: Flight) -> i64 with Alloc, Panic, Throw<Stopped> {
+    let args = m.kept(f.args);
+    let n = match f.op.op {
+        builtin::Op::Device(Recv) => {
+            m.device.sim.recv_room(request::handle(m, args[0]), request::room(args[1]))
+        },
+        builtin::Op::Device(Send) => {
+            m.device.sim.send_room(request::handle(m, args[0]), request::room(args[1]))
+        },
+        builtin::Op::Device(Accept | Connect | Poll) => None,
+        _ => return -1,
+    };
+    count(n ?? 0)
+}
+
+// The label of `f`, or of the socket that it reaches, -1 where it reaches none (R-Device clause 14).
+fn label(m: &Machine, f: Flight, peer: Bool) -> i64 with Alloc, Panic, Throw<Stopped> {
+    if !peer { return m.conts.at(f.k).label };
+    let args = m.kept(f.args);
+    match f.op.op {
+        builtin::Op::Device(Recv | Send | Poll) => {
+            m.device.sim.peer_label(request::handle(m, args[0]))
+        },
+        builtin::Op::Device(Connect) => {
+            m.device.sim.serving_label(request::address(args[0], args[1]))
+        },
+        _ => -1,
+    }
+}
+
+// The rest of a built-in.
+
+// Row `n`, whose frame is on top, goes on: a thread that waited can, or a completed operation's
+// continuation is resumed.
+pub fn given(m: &mut Machine, n: u32) with Alloc, Panic, Throw<Stopped>, Watch, Choose, World {
+    let r = replace(&mut *m.device.rests.at_mut(n), Rest::Over);
+    m.pop();
+    let next = match r {
+        Call(x) => {
+            Watch.reaches(m, Shared::Device);
+            if let Some(t) = x.table { Watch.reaches(m, Shared::Table(t)) };
+            runs(m, x, true)
+        },
+        Reap { call: b, of: t, loopback } => {
+            Watch.reaches(m, Shared::Device);
+            Watch.reaches(m, Shared::Table(t));
+            reaps(m, t, b, loopback)
+        },
+        // What it resumes is the program's own continuation, as a `resume` does.
+        Done { k, v, .. } => {
+            if let Some(v) = v {
+                m.mode = Mode::Give(v)
+            } else {
+                let i = m.conts.at(k).inst;
+                m.abort(i, Why::Cancel);
+            };
+            return point(m)
+        },
+        Over => ill("a device call goes on twice"),
+    };
+    if let Next::Value(v) = next { m.mode = Mode::Give(v) }
+}
+
+// An abort leaves row `n`.
+pub fn left(m: &mut Machine, n: u32) with Alloc, Panic, Throw<Stopped> {
+    if (*m.device.rests.at(n) is Rest::Done { .. }) {
+        halt("cancel of a completed op's continuation")
+    };
+    *m.device.rests.at_mut(n) = Rest::Over;
+    m.pop();
+}

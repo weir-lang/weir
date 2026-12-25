@@ -1,0 +1,225 @@
+// The types a program writes, their regions kept, where the run's code names them so that what is
+// bound, handed or made there is held to them (interp::watch::identity, docs/core.md §8.25). Code is
+// compiled with regions forgotten, so this is all that is left of them, and only of the types that
+// name one.
+use std::buf::{Buf};
+use std::set::{HashSet};
+use std::string::{String};
+use ast;
+use check::cx::{Bound};
+use check::decl::{CapParam, Param, TParam};
+use check::report::{Quiet};
+use check::types::{DataId, ERROR, Inst, Region, Ty, TyId};
+use check::written;
+use check::written::{written};
+use elab::name;
+use elab::name::{Name};
+use interp::code::{Op, Reg, Signed, Written};
+use interp::compile::cx::{Bind, Cx};
+use table::{List, Row, Span, put, rows};
+
+// Whether `t`, a type with its regions forgotten, says where storage that a value of it holds lies:
+// in itself, or in a field that a declaration types.
+pub fn names(cc: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    if let Some(&b) = cc.naming.get(&t) { return b };
+    // Until it is known otherwise, of a type that holds itself.
+    cc.naming.insert(t, false);
+    let b = match cc.ty(t) {
+        Ty::Boxed(_, _) | Ty::Dyn(_, _, _, _) | Ty::Rc(_, _, _) | Ty::Gen(_, _) => true,
+        Ty::Ref(_, _) | Ty::Ptr(_, _) => true,
+        Ty::Owner(_, r, _) => r.is_some(),
+        Ty::Array(_, u) => names(cc, u),
+        Ty::Named(d, home, args) => home.is_some() || any(cc, args) || declared(cc, d),
+        _ => false,
+    };
+    cc.naming.insert(t, b);
+    b
+}
+
+pub fn any(cc: &mut Cx, ts: List<TyId>) -> Bool with Alloc, Panic {
+    for i in 0..cc.decls.types.tys(ts).len() {
+        let t = cc.decls.types.tys(ts)[i];
+        if names(cc, t) { return true }
+    };
+    false
+}
+
+fn declared(cc: &mut Cx, d: DataId) -> Bool with Alloc, Panic {
+    let held: Buf<TyId> = Buf::new();
+    cc.decls.prog.held(&cc.decls.types, d, &mut held);
+    for &t in &held { if names(cc, t) { return true } };
+    false
+}
+
+// Local `n` of type `t`, which may be an owner, names the region it opens from here to the end of its
+// block, whatever parameter of the unit has the name.
+pub fn hides(cc: &mut Cx, n: Name, t: TyId) with Alloc, Panic {
+    if cc.decls.region_named(n).is_none() { return };
+    if t == ERROR || cc.ty(cc.decls.types.stripped(t)) is Ty::Owner(_, _, _) {
+        cc.decls.bind(n, Bound::Region(Region::Lost(n)))
+    }
+}
+
+// Whether a signature of these, at `inst`, says where anything lies: `ts` its types besides those of
+// its parameters.
+pub fn placed(
+    cc: &mut Cx,
+    inst: &Inst,
+    tparams: Span<TParam>,
+    caps: Span<CapParam>,
+    params: Span<Param>,
+    ts: &[TyId],
+) -> Bool with Alloc, Panic {
+    if rows(&cc.decls.prog.tparams, tparams).iter().any(|p| !p.is_type()) { return true };
+    if rows(&cc.decls.prog.caps, caps).iter().any(|c| c.ty.and_then(|t| t.region).is_some()) {
+        return true
+    };
+    let all: Buf<TyId> = Buf::from_slice(ts);
+    for p in rows(&cc.decls.prog.params, params) { all.push(p.ty) };
+    for &(_, t) in &inst.types { all.push(t) };
+    for &t in &all {
+        let t = cc.decls.types.at(t, inst);
+        let t = cc.bare(t);
+        if names(cc, t) { return true }
+    };
+    false
+}
+
+// The type `t` writes, a region that only the run knows by its name.
+fn kept(cc: &mut Cx, t: &ast::Ty) -> TyId with Alloc, Panic {
+    let was = replace(&mut cc.decls.pending, Some(Buf::new()));
+    let t = with Quiet { written(&mut cc.decls, t) };
+    cc.decls.pending = was;
+    t
+}
+
+// Row `ty` of the types written, with the locals and capabilities that open the regions it names. A
+// name that is none of the code's is one of the code around the closure it is in.
+fn row(cc: &mut Cx, ty: TyId) -> Written with Alloc, Panic {
+    cc.here.types = true;
+    let rs: Buf<Region> = Buf::new();
+    cc.decls.types.regions(ty, &mut rs);
+    let ns: HashSet<Name> = HashSet::new();
+    for &r in &rs {
+        if let Region::Lost(n) = r {
+            ns.insert(n);
+        }
+    };
+    Written { ty, local: None, opens: opened(cc, &ns) }
+}
+
+fn opened(cc: &mut Cx, ns: &HashSet<Name>) -> Span<(Name, Reg)> with Alloc, Panic {
+    let out: Buf<(Name, Reg)> = Buf::new();
+    for &n in ns {
+        if n == name::NONE { continue };
+        match cc.lookup(n) {
+            Some(Bind::Local(r, _) | Bind::Cap(r, _)) => out.push((n, r)),
+            _ => {
+                cc.here.lost.insert(n);
+            },
+        }
+    };
+    put(&mut cc.out.opens, &out)
+}
+
+// The value in `r` is bound to `n` at `t`, which is `bare` here.
+pub fn typed(cc: &mut Cx, r: Reg, n: &String, t: &ast::Ty, bare: TyId) with Alloc, Panic {
+    if !names(cc, bare) { return };
+    let t = kept(cc, t);
+    let w = row(cc, t);
+    let local = Some(cc.name(n));
+    held(cc, r, Written { local, ..w })
+}
+
+// The struct, the variant or the box of one in `r`, a literal of `d` with the type arguments
+// `targs`, whose type is `bare` here.
+pub fn made(cc: &mut Cx, r: Reg, d: DataId, targs: &Buf<ast::Ty>, bare: TyId) with Alloc, Panic {
+    if !names(cc, bare) { return };
+    let args: Buf<TyId> = Buf::new();
+    for t in targs { args.push(kept(cc, t)) };
+    let args = cc.decls.types.list(&args);
+    // Its home is its place's, which it does not say.
+    let t = cc.decls.types.of(Ty::Named(d, Some(Region::Lost(name::NONE)), args));
+    let w = row(cc, t);
+    held(cc, r, w)
+}
+
+fn held(cc: &mut Cx, r: Reg, w: Written) with Alloc, Panic {
+    let ws = put(&mut cc.out.written, &[w]);
+    cc.emit(Op::Typed(r, ws));
+}
+
+// The op that comes next is given the type arguments `targs`, which are `bare` here.
+pub fn given(cc: &mut Cx, targs: &Buf<ast::Ty>, bare: List<TyId>) with Alloc, Panic {
+    if !any(cc, bare) { return };
+    let ws: Buf<Written> = Buf::new();
+    for t in targs {
+        let t = kept(cc, t);
+        ws.push(row(cc, t))
+    };
+    let ws = put(&mut cc.out.written, &ws);
+    cc.emit(Op::Given(ws));
+}
+
+// What closure literal `c` says of itself, its body being compiled: in the code of the closure.
+pub struct Said {
+    // The regions it binds, each one of the program's own.
+    binders: Buf<Region>,
+    caps: List<check::types::CapTy>,
+    params: List<TyId>,
+    names: Buf<Name>,
+    ret: TyId,
+    placed: Bool,
+}
+
+// Binds the regions of `c` for the types of its body too, until the scope around is closed.
+pub fn said(cc: &mut Cx, c: &ast::Closure) -> Said with Alloc, Panic {
+    let binders: Buf<Region> = Buf::new();
+    for r in &c.rparams {
+        let n = cc.name(r);
+        let r = cc.decls.prog.region(n);
+        cc.decls.bind(n, Bound::Region(r));
+        binders.push(r)
+    };
+    let ts: Buf<TyId> = Buf::new();
+    let bare = cc.written(&c.ret);
+    let placed = !binders.is_empty() || names(cc, bare);
+    for p in &c.params {
+        let bare = cc.written(&p.ty);
+        placed = placed || names(cc, bare)
+    };
+    let was = replace(&mut cc.decls.pending, Some(Buf::new()));
+    let caps = with Quiet { written::caps(&mut cc.decls, &c.caps) };
+    cc.decls.pending = was;
+    placed = placed || cc.decls.types.caps.at(caps).iter().any(|c| c.region.is_some());
+    let names: Buf<Name> = Buf::new();
+    if !placed { return Said { binders, caps, params: List(0), names, ret: ERROR, placed } };
+    for k in &c.caps { names.push(cc.name(&k.name)) };
+    for p in &c.params {
+        names.push(cc.name(&p.name));
+        ts.push(kept(cc, &p.ty))
+    };
+    let params = cc.decls.types.list(&ts);
+    let ret = kept(cc, &c.ret);
+    // What they name is the writer's to open.
+    ts.push(ret);
+    for t in &ts {
+        row(cc, *t);
+    };
+    Said { binders, caps, params, names, ret, placed }
+}
+
+// The row of `s`, in the code that writes the closure, whose own code named `lost` and may bind at
+// a type: `None` where nothing needs one.
+pub fn signed(cc: &mut Cx, s: Said, lost: HashSet<Name>, types: Bool) -> Option<Row<Signed>> with
+    Alloc,
+    Panic,
+{
+    if !s.placed && !types { return None };
+    cc.here.types = true;
+    let opens = opened(cc, &lost);
+    let binders = put(&mut cc.out.regions, &s.binders);
+    let names = put(&mut cc.out.field_names, &s.names);
+    let Said { caps, params, ret, placed, .. } = s;
+    Some(cc.out.signed.push(Signed { binders, caps, params, names, ret, placed, opens }))
+}

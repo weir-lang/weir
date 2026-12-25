@@ -1,0 +1,122 @@
+// What ends a run before its value, thrown from wherever it is met: a monitor that fires, a program
+// that is no Core W, a halt, a limit, and a form this interpreter does not have yet, by its name.
+//
+// The checker's promise is that an accepted program meets only a halt or a limit.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{DeriveEq, Eq};
+use std::string::{Display, String};
+use interp::code::{Constant};
+use table::{Row};
+
+// The monitors of docs/core.md §4, by the property each watches.
+pub enum Monitor: forget copy {
+    RegionLiveness,
+    ObjectLiveness,
+    Linear,
+    ExplicitDrop,
+    Resume,
+    CleanupEscape,
+    TerminalReturn,
+    ForeignUnwind,
+    ReceiverLoan,
+    BorrowLiveness,
+    FrozenReferent,
+    ContCapture,
+    Migration,
+    Ambient,
+    EffectRow,
+    DataRace,
+    LockThread,
+    Shape,
+    Generation,
+    Fact,
+    Raw,
+    Noalias,
+    RegionIdentity,
+}
+
+impl Eq for Monitor = DeriveEq;
+
+impl Monitor {
+    pub fn name(self) -> Str {
+        match self {
+            RegionLiveness => "region-liveness",
+            ObjectLiveness => "object-liveness",
+            Linear => "linear",
+            ExplicitDrop => "explicit-drop",
+            Resume => "resume",
+            CleanupEscape => "cleanup-escape",
+            TerminalReturn => "terminal-return",
+            ForeignUnwind => "foreign-unwind",
+            ReceiverLoan => "receiver-loan",
+            BorrowLiveness => "borrow-liveness",
+            FrozenReferent => "frozen-referent",
+            ContCapture => "cont-capture",
+            Migration => "migration",
+            Ambient => "ambient",
+            EffectRow => "effect-row",
+            DataRace => "data-race",
+            LockThread => "lock-thread",
+            Shape => "shape",
+            Generation => "generation",
+            Fact => "fact",
+            Raw => "raw",
+            Noalias => "noalias",
+            RegionIdentity => "region-identity",
+        }
+    }
+}
+
+// What a run may run out of; none is evidence against the program.
+pub enum Limit: forget copy {
+    Fuel,
+    Depth,
+    // Every thread is blocked.
+    Deadlock,
+    Memory,
+    // A `par` wider than the machine's threads.
+    Threads,
+    // `main` takes a foreign effect that nothing models.
+    Model,
+}
+
+pub enum Stopped {
+    Violation(Monitor, String),
+    IllFormed(String),
+    Halt(String),
+    // A root `Panic`'s or `Fatal`'s, and the places it may be told at, the innermost first
+    // (interp::root::sites).
+    Fatal(String, Buf<u32>),
+    Limit(Limit),
+    // A form of Core W this interpreter does not run yet.
+    Later(String),
+    // A constant's evaluation comes to constant `.0`, whose own is not done (interp::comptime).
+    Needs(Row<Constant>),
+}
+
+impl Clone for Stopped = DeriveClone;
+
+// Monitor `m` fires.
+pub fn violation<T: Display>(m: Monitor, what: &T) -> ! with Alloc, Throw<Stopped> {
+    throw(Stopped::Violation(m, String::from_fmt(what)))
+}
+
+// What is read is a place whose value left.
+pub fn moved_out() -> ! with Alloc, Throw<Stopped> {
+    violation(Monitor::ObjectLiveness, "a moved-out place is read")
+}
+
+// The run met a construct that is no well-formed Core W, which only an unchecked one can.
+pub fn ill<T: Display>(what: &T) -> ! with Alloc, Throw<Stopped> {
+    throw(Stopped::IllFormed(String::from_fmt(what)))
+}
+
+pub fn halt<T: Display>(why: &T) -> ! with Alloc, Throw<Stopped> {
+    throw(Stopped::Halt(String::from_fmt(why)))
+}
+
+// Refuses a form that is not written yet, by its name.
+pub fn later<T: Display>(what: &T) -> ! with Alloc, Throw<Stopped> {
+    throw(Stopped::Later(String::from_fmt(what)))
+}

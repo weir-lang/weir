@@ -1,0 +1,740 @@
+// Raw storage: allocations of slots, pointers, what is borrowed through them, storage blocks and
+// layouts. What `unsafe` code promises of each is checked here. docs/core.md §8.20, R-Provenance,
+// W-Align.
+use std::buf::{Buf};
+use builtin;
+use builtin::{Raw};
+use check::types::{ERROR, TyId};
+use elab::name;
+use interp::block;
+use interp::code::{Builtin, Code, Layout};
+use interp::destroy;
+use interp::machine::{Machine, Next, Of, On};
+use interp::memory::{End, Is, MOST, Store};
+use interp::own;
+use interp::place;
+use interp::region;
+use interp::state::region as rows_;
+use interp::state::region::{LeaseId, Over, Range, Then};
+use interp::statics;
+use interp::stop::{Limit, Monitor, Stopped, halt, ill, moved_out, violation};
+use interp::storage;
+use interp::value::{Access, AreaId, At, InstId, ObjId, Pointer, Value};
+use interp::watch::{Watch};
+use table::{Span, rows};
+use token::{IntTy};
+
+const REPLACED: Str = "an allocator's `resize` replaced the block it was lent";
+
+// The most slots one allocation may have, whatever their size.
+const MOST_SLOTS: u64 = 1 << 24;
+
+// What native code aligns a local's bytes to, and a handler's field's.
+const BYTES_ALIGN: u64 = 16;
+
+// A count, an offset or a length.
+fn index(v: Value) -> u64 with Alloc, Throw<Stopped> {
+    match v {
+        Value::Num(_, n) => n,
+        Value::Int(n) => n.wrap::<u64>(),
+        _ => ill("a raw built-in takes a `usize`"),
+    }
+}
+
+// The alignment that operand `i` asks for, 1 where there is none.
+fn aligned(args: &Buf<Value>, i: usize) -> u64 with Alloc, Panic, Throw<Stopped> {
+    if args.len() <= i { return 1 };
+    let n = index(args[i]);
+    if !n.is_power_of_two() { ill(f"an alignment of {n} is no power of two") };
+    n
+}
+
+// Pointers.
+
+// Pointer `v`, for `op`, which goes where it is: it has provenance and no mark (R-Provenance clauses
+// 2 and 3).
+fn reach(v: Value, op: Str) -> Pointer with Alloc, Throw<Stopped> {
+    match v {
+        Value::Ptr(p) if p.mark == 0 => p,
+        Value::Ptr(p) => violation(
+            Monitor::Raw,
+            f"`{op}` of a pointer with mark bits {p.mark} set: untag it with `ptr_tag(p, 0)`",
+        ),
+        Value::Addr(0, _) => {
+            violation(Monitor::Raw, f"`{op}` of a pointer with no provenance (`ptr_null`)")
+        },
+        Value::Addr(_, _) => violation(
+            Monitor::Raw,
+            f"`{op}` of a foreign pointer: the interpreter holds no memory C owns, so a model hands such a pointer out and takes it back but never reaches through it",
+        ),
+        _ => ill("a raw built-in takes a raw pointer"),
+    }
+}
+
+fn alive(m: &Machine, o: ObjId, op: Str) with Alloc, Panic, Throw<Stopped> {
+    if m.mem.obj(o).ended.is_some() { m.mem.unreachable(f"`{op}`", o) }
+}
+
+// The slot that `p` is at, for `op`, which a live allocation has.
+fn within(m: &Machine, p: Pointer, op: Str) -> At with Alloc, Panic, Throw<Stopped> {
+    alive(m, p.obj, op);
+    let len = m.mem.obj(p.obj).len;
+    if u64::from(len) <= p.slot {
+        let what = f"`{op}` at slot {p.slot} of a raw allocation of {len} slots";
+        violation(Monitor::Raw, what)
+    };
+    p.at()
+}
+
+fn writable(m: &Machine, o: ObjId, op: Str) with Alloc, Panic, Throw<Stopped> {
+    if m.mem.obj(o).is is Is::Static {
+        let what = f"`{op}` requires writable storage, not a static byte string or `const`";
+        violation(Monitor::Raw, what)
+    }
+}
+
+// The value of slot `a`, for `op`: a copy, or what leaves it.
+fn taken(m: &mut Machine, a: At, by: Access, op: Str) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let v = m.mem.get(a);
+    if v is Value::Void {
+        // Another strand that took the value is told first.
+        Watch.read(m, a, 1, m.ways.straight(by, false));
+        violation(Monitor::Raw, f"`{op}` of an uninitialised slot")
+    };
+    let copied = own::copyable(m, v);
+    if !copied {
+        m.mem.tick();
+    };
+    own::accessed(m, a, !copied, m.ways.straight(by, !copied));
+    if copied { return own::copy(m, v) };
+    m.mem.put(a, Value::Void);
+    own::parted(m, v, End::Freed)
+}
+
+// Sets slot `a` to `v`, for `op`; what it held must be no value that had to be destroyed.
+fn set(m: &mut Machine, a: At, by: Access, v: Value, op: Str) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    if block::is_lent(m, a) {
+        violation(Monitor::Raw, f"`{op}` over storage lent to a live allocation")
+    };
+    let old = m.mem.get(a);
+    if own::owes(m, old).is_some() {
+        let what = f"`{op}` over an initialised slot holding a value that must be destroyed";
+        violation(Monitor::Raw, what)
+    };
+    m.mem.tick();
+    let by = m.ways.straight(by, true);
+    own::accessed(m, a, true, by);
+    let (now, was) = own::exchanged(m, old, v);
+    m.mem.put(a, now);
+    own::written(m, a, by);
+    if let Value::Obj(o) = was { own::finish(m, o, End::Scope) }
+}
+
+// `ptr_copy` and `ptr_move`, whose ranges may overlap: `n` slots from `s` on go to those from `d` on.
+fn moved(m: &mut Machine, op: builtin::Raw, s: Value, d: Value, n: u64) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let overlap = op is PtrMove;
+    let op = builtin::Op::Raw(op).name();
+    let (q, p) = (reach(d, op), reach(s, op));
+    if n == 0 { return };
+    writable(m, q.obj, op);
+    let (s, d) = (within(m, p, op), within(m, q, op));
+    let (from, to) = (p.by(), q.by());
+    // The first slot past the end of either, the source's before the other's.
+    let left = |a: At| u64::from(m.mem.obj(a.obj).len - a.slot);
+    let k = left(s).min(left(d));
+    if k < n {
+        within(m, Pointer { slot: p.slot + k, ..p }, op);
+        within(m, Pointer { slot: q.slot + k, ..q }, op);
+    };
+    m.pay(n);
+    let n = n.wrap::<u32>();
+    if !overlap && s.obj == d.obj && s.slot < d.slot + n && d.slot < s.slot + n {
+        violation(Monitor::Raw, "`ptr_copy` between overlapping slot ranges")
+    };
+    // Away from the overlap, so that each slot is read before it is written.
+    let down = s.slot < d.slot;
+    for i in 0..n {
+        let k = if down { n - 1 - i } else { i };
+        let v = taken(m, At { slot: s.slot + k, ..s }, from, op);
+        set(m, At { slot: d.slot + k, ..d }, to, v, op)
+    }
+}
+
+// The address of the first byte of `o`, bytes no allocator placed: in a local or a handler's field
+// native code aligns them, and in a struct or behind a handle they are as aligned as a byte.
+fn bytes_at(m: &Machine, o: ObjId) -> u64 with Panic {
+    let Some(a) = m.mem.home(o) else { return 1 };
+    if m.mem.obj(a.obj).is is Is::Local(_) | Is::State(_) { BYTES_ALIGN } else { 1 }
+}
+
+// The address of slot `slot` of `o`, as far as native code promises one, or where one past its slots
+// would be.
+pub fn address(m: &Machine, o: ObjId, slot: u64) -> u64 with Alloc, Panic, Throw<Stopped> {
+    let row = m.mem.obj(o);
+    match row.is {
+        Is::Block(_) => block::address(m, o.at(0)) +% slot,
+        Is::Raw(r) => {
+            let r = *m.regions.raws.at(r);
+            let base = match row.placed {
+                Some(l) => {
+                    let l = m.regions.lease(l);
+                    block::address(m, l.block.at(l.off))
+                },
+                None => u64::from(r.align),
+            };
+            base +% slot *% u64::from(r.elem)
+        },
+        Is::Array(t) if !(row.store is Store::Bytes) => {
+            let l = m.code.layout(t);
+            l.align +% slot *% l.size
+        },
+        _ => bytes_at(m, o) +% slot,
+    }
+}
+
+// What the low bits of a pointer into `o` leave free for marks.
+fn unmarked(m: &Machine, o: ObjId) -> u64 with Panic {
+    match m.mem.obj(o).is {
+        Is::Raw(r) => u64::from(m.regions.raws.at(r).align),
+        Is::Array(t) if !(m.mem.obj(o).store is Store::Bytes) => m.code.layout(t).align,
+        _ => 1,
+    }
+}
+
+// What the pointer type `t` points to.
+fn pointee(c: &Code, t: TyId) -> Option<Layout> with Panic {
+    match c.types.get(t) {
+        check::types::Ty::Ptr(_, u) => Some(c.layout(u)),
+        _ => None,
+    }
+}
+
+// Allocations.
+
+// `len` slots as `r` says on storage `l` of `a`.
+pub fn made(m: &mut Machine, a: AreaId, r: rows_::Raw, len: u64, l: LeaseId) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    m.pay(len / 512);
+    let id = m.regions.raws.push(r);
+    let n = usize::try_from(len) ?? MOST;
+    let o = m.mem.blank(Is::Raw(id), n, n *| usize::from(r.elem));
+    m.mem.obj_mut(o).placed = Some(l);
+    block::put_in(m, a, o);
+    begun(m, o);
+    start(m, o)
+}
+
+fn start(m: &Machine, o: ObjId) -> Value {
+    Value::Ptr(Pointer::new(o.at(0), m.ways.raw()))
+}
+
+// Whether each slot from `p + lo` up to `p + hi`, `counted` that one too, held a scalar and is
+// destroyed: a loop of `destroy_raw`s over them. Any other loop runs, and says what it finds.
+pub fn is_emptied(m: &mut Machine, p: Value, lo: Value, hi: Value, counted: Bool) -> Bool with
+    Panic,
+    Watch,
+{
+    let (Value::Ptr(p), Value::Num(IntTy::Usize, lo), Value::Num(IntTy::Usize, hi)) = (p, lo, hi) else {
+        return false
+    };
+    let n = if counted { hi +| 1 } else { hi } -| lo;
+    let row = m.mem.obj(p.obj);
+    if p.mark != 0 || n == 0 || row.ended.is_some() { return false };
+    if u64::from(m.mem.used(p.obj)) < p.slot +| hi { return false };
+    let (at, n) = (Pointer { slot: p.slot + lo, ..p }.at(), n.wrap::<u32>());
+    if row.is is Is::Static || !m.mem.are_scalars(at, n) { return false };
+    m.mem.tick();
+    Watch.write(m, at, n, m.ways.straight(p.by(), true));
+    m.mem.wipe(at, n);
+    true
+}
+
+// The allocation of `n` slots that `p` is the start of, for `op`, how its elements are and its
+// storage.
+fn whole(m: &Machine, p: Value, n: u64, op: builtin::Raw) -> (ObjId, rows_::Raw, LeaseId) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+{
+    let name = builtin::Op::Raw(op).name();
+    let a = reach(p, name);
+    let row = m.mem.obj(a.obj);
+    let Is::Raw(r) = row.is else {
+        if !(row.is is Is::Block(_)) {
+            let what = f"`{name}` of an array's elements, which `alloc_raw` did not allocate";
+            violation(Monitor::Raw, what)
+        };
+        ill(f"`{name}` of an allocation on no storage")
+    };
+    if op is FreeRaw {
+        if row.ended.is_some() {
+            violation(Monitor::Raw, "`free_raw` of an allocation already freed")
+        };
+        if a.slot != 0 {
+            let what = f"`free_raw` of slot {a.slot}, not the base of its allocation";
+            violation(Monitor::Raw, what)
+        };
+        if u64::from(row.len) != n {
+            let what = f"`free_raw` of {n} slots, but its allocation has {row.len}";
+            violation(Monitor::Raw, what)
+        }
+    } else if row.ended.is_some() || a.slot != 0 || u64::from(row.len) != n {
+        let what = f"`{name}` of {n} slots at slot {a.slot} of a live allocation of {row.len}";
+        violation(Monitor::Raw, what)
+    };
+    (a.obj, *m.regions.raws.at(r), row.placed ?? ill("a raw allocation on no storage"))
+}
+
+fn free(m: &mut Machine, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let (o, _, l) = whole(m, args[0], index(args[1]), FreeRaw);
+    if region::holds_owed(m, o) {
+        violation(
+            Monitor::Raw,
+            "`free_raw` while a slot holds an initialised value that must be destroyed",
+        )
+    };
+    let i = region::freeing(m, &caps[..], m.mem.obj(o).area) ?? violation(
+        Monitor::Ambient,
+        "`free_raw` needs a `Free` for its region, and none is supplied",
+    );
+    if m.mem.obj(o).store is Store::Slots { Watch.write(m, o.at(0), m.mem.obj(o).len, None) };
+    own::finish(m, o, End::Freed);
+    let mem = block::unplace(m, l);
+    storage::give(m, i, mem, Value::Unit)
+}
+
+// `resize_raw` and, `moves`, `realloc_raw`: the allocation of `n` slots at `p` has `to` of them.
+fn resize(m: &mut Machine, i: InstId, args: &Buf<Value>, may_move: Bool) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let (n, to) = (index(args[1]), index(args[2]));
+    let op = if may_move { builtin::Raw::ReallocRaw } else { builtin::Raw::ResizeRaw };
+    let (o, r, l) = whole(m, args[0], n, op);
+    if may_move && MOST_SLOTS < to { throw(Stopped::Limit(Limit::Memory)) };
+    let l = m.regions.lease(l);
+    let stated = u64::from(r.align).max(aligned(args, 3));
+    if stated != u64::from(l.align) {
+        let op = builtin::Op::Raw(op).name();
+        let what = f"`{op}` at alignment {stated} of a raw allocation aligned to {l.align}";
+        violation(Monitor::Raw, what)
+    };
+    let elem = u64::from(r.elem);
+    let size = to *| elem;
+    let at = l.block.at(l.off);
+    let inst = m.inst(i);
+    if let Of::Owner(a) = inst.of {
+        storage::live(m, a, storage::THROUGH);
+        storage::told(m, a, 0, true);
+        if storage::regrown(m, a, at, n *| elem, size) {
+            sized(m, o, to);
+            return Next::Value(if may_move { carried(m, o, to, None) } else { Value::Bool(true) })
+        };
+        if !may_move { return Next::Value(Value::Bool(false)) };
+        let l = Layout { size, align: stated };
+        return storage::ask_owner(m, a, l, Then::Moved { o, len: to, by: i }, Span::none())
+    };
+    if may_move && inst.of is Of::Root { return moves(m, i, o, to) };
+    let lent = m.mem.make(Is::Local(None), &[Value::Mem(at, l.size)]);
+    m.mem.obj_mut(lent).lent = true;
+    begun(m, lent);
+    let by = m.ways.plain(true);
+    let wanted = block::wanted(m, Layout { size, align: stated });
+    let then = if may_move {
+        Then::Grown { o, len: to, lent, by: i }
+    } else {
+        Then::Resized { o, len: to, lent }
+    };
+    let args = [Value::Ref(lent.at(0), by), wanted];
+    storage::resize(m, i, name::RESIZE, &args, then)
+}
+
+// Whether allocation `o` fits `len` slots in the block `lent` to a `resize`, which is then its own
+// again.
+pub fn kept(m: &mut Machine, o: ObjId, len: u64, lent: ObjId) -> Bool with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let v = m.mem.get(lent.at(0));
+    own::finish(m, lent, End::Scope);
+    let Value::Mem(at, size) = v else { ill("a `resize` left no block") };
+    let l = m.regions.lease(m.mem.obj(o).placed ?? ill("a raw allocation on no storage"));
+    if at.obj != l.block || at.slot != l.off { halt(REPLACED) };
+    let Is::Raw(r) = m.mem.obj(o).is else { ill("a raw allocation is none") };
+    if u64::from(size) < len *| u64::from(m.regions.raws.at(r).elem) { return false };
+    sized(m, o, len);
+    true
+}
+
+// `o` has `len` slots on its storage, which is lent to it as far as they go.
+fn sized(m: &mut Machine, o: ObjId, len: u64) with Alloc, Panic, Throw<Stopped> {
+    let row = m.mem.obj(o);
+    let (Is::Raw(r), Some(l)) = (row.is, row.placed) else { ill("a raw allocation on no storage") };
+    let size = len *| u64::from(m.regions.raws.at(r).elem);
+    let was = m.regions.lease(l);
+    block::unplace(m, l);
+    let at = was.block.at(was.off);
+    let l = block::place(m, at, Layout { size, align: u64::from(was.align) }, !was.noted);
+    m.mem.obj_mut(o).placed = Some(l);
+    slots(m, o, len, size)
+}
+
+fn slots(m: &mut Machine, o: ObjId, len: u64, size: u64) with Alloc, Panic, Throw<Stopped> {
+    m.mem.resize(o, usize::try_from(len) ?? MOST, usize::try_from(size) ?? MOST + 1)
+}
+
+// Allocation `o` moves to storage of `len` slots that `i` is asked for.
+pub fn moves(m: &mut Machine, i: InstId, o: ObjId, len: u64) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let row = m.mem.obj(o);
+    let (Is::Raw(r), Some(l)) = (row.is, row.placed) else { ill("a raw allocation on no storage") };
+    let size = len *| u64::from(m.regions.raws.at(r).elem);
+    let align = u64::from(m.regions.lease(l).align);
+    storage::ask(m, i, Layout { size, align }, Then::Moved { o, len, by: i }, Span::none())
+}
+
+// The first `len` slots of `o` are a new allocation's, on storage `to`, or on its own: a pointer to
+// the old one is dead.
+pub fn carried(m: &mut Machine, o: ObjId, len: u64, to: Option<LeaseId>) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let row = *m.mem.obj(o);
+    let Is::Raw(r) = row.is else { ill("a raw allocation is none") };
+    let elem = u64::from(m.regions.raws.at(r).elem);
+    slots(m, o, len, len *| elem);
+    let from = o.at(0);
+    let n = m.mem.used(o);
+    let held = m.mem.obj(o).store;
+    if n != 0 {
+        if m.sync.strands.many() { m.pay(u64::from(n)) };
+        Watch.write(m, from, n, None)
+    };
+    if held is Store::Slots {
+        for i in 0..n {
+            let a = At { slot: i, ..from };
+            let v = m.mem.get(a);
+            if v is Value::Obj(_) {
+                let v = own::parted(m, v, End::Freed);
+                m.mem.put(a, v);
+            }
+        }
+    };
+    let there = m.mem.blank(row.is, 0, 0);
+    m.mem.trade(o, there);
+    m.mem.obj_mut(there).placed = to.or(row.placed);
+    block::put_in(m, row.area, there);
+    ended(m, o);
+    m.mem.end(o, End::Carried);
+    begun(m, there);
+    if n != 0 { Watch.write(m, there.at(0), n, None) };
+    start(m, there)
+}
+
+// Blocks.
+
+// The block that `v` is or borrows.
+fn mem(m: &Machine, v: Value) -> (At, u32) with Alloc, Panic, Throw<Stopped> {
+    let v = v;
+    while let Value::Ref(a, _) = v {
+        m.mem.alive(a.obj);
+        v = m.mem.get(a)
+    };
+    match v {
+        Value::Mem(a, n) => (a, n),
+        Value::Void => moved_out(),
+        _ => ill("a raw built-in takes a storage block"),
+    }
+}
+
+// The bytes that `v` borrows, as a block of the allocator whose clause runs: the same block for the
+// same bytes while they are where they were.
+fn storage_of(m: &mut Machine, v: Value) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+    let held = v;
+    let (o, off, n) = loop {
+        match held {
+            Value::Ref(a, _) => {
+                m.mem.alive(a.obj);
+                held = m.mem.get(a)
+            },
+            Value::View(a, n, _) => break (a.obj, a.slot, n),
+            Value::Obj(o) if m.mem.obj(o).is is Is::Array(_) => break (o, 0u32, m.mem.obj(o).len),
+            _ => ill("`bytes_storage` takes a borrow of bytes"),
+        }
+    };
+    m.mem.alive(o);
+    m.mem.obj_mut(o).lent = true;
+    let area = serving(m) ?? ill("`bytes_storage` outside an allocator's clause");
+    let at = (bytes_at(m, o) + u64::from(off)).wrap::<u32>();
+    let key = Range(o, off, n);
+    let known = m.regions.ranges.get(&key).copied();
+    let b = known.filter(|b| is_block(m, *b, area, at)) ?? {
+        let b = block::block(m, area, n, Over::Bytes(o, off), at);
+        m.regions.ranges.insert(key, b);
+        b
+    };
+    start(m, b)
+}
+
+fn is_block(m: &Machine, o: ObjId, area: AreaId, at: u32) -> Bool with Panic {
+    let row = m.mem.obj(o);
+    let Is::Block(b) = row.is else { return false };
+    row.ended.is_none() && row.area == area && m.regions.blocks.at(b).at == at
+}
+
+// The region that the allocator serves whose clause runs.
+fn serving(m: &Machine) -> Option<AreaId> with Panic {
+    for (_, f) in m.stack() { if let On::Clause { of: i, .. } = f.on { return m.inst(i).area } };
+    None
+}
+
+// `destroy_raw` of the value at `at`.
+fn destroyed(m: &mut Machine, b: Builtin, at: Value, caps: &Buf<Value>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let name = "destroy_raw";
+    let p = reach(at, name);
+    let (a, by) = (within(m, p, name), p.by());
+    writable(m, a.obj, name);
+    let v = m.mem.get(a);
+    if v is Value::Void { violation(Monitor::Raw, "`destroy_raw` of an uninitialised slot") };
+    m.mem.tick();
+    own::accessed(m, a, true, m.ways.straight(by, true));
+    m.mem.put(a, Value::Void);
+    if v.is_scalar() { return Next::Value(Value::Unit) };
+    let v = own::parted(m, v, End::Freed);
+    let supply = destroy::supply(m, &caps[..], b.scope);
+    destroy::begin(m, v, supply, Value::Unit);
+    Next::Go
+}
+
+// The `n` slots from `at` on as a view, which `name` lends.
+fn viewed(m: &mut Machine, at: Value, n: u64, write: Bool, name: Str) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+{
+    let p = reach(at, name);
+    alive(m, p.obj, name);
+    let (len, end) = (m.mem.obj(p.obj).len, p.slot +| n);
+    if u64::from(len) < end {
+        let at = f"slots {p.slot}..{end} of a raw allocation of {len} slots";
+        violation(Monitor::Raw, f"`{name}` of {at}")
+    };
+    if write && n != 0 { writable(m, p.obj, name) };
+    m.mem.obj_mut(p.obj).lent = true;
+    let by = m.ways.from_pointer(p.by(), write, m.mem.clock);
+    Value::View(p.at(), n.wrap::<u32>(), by)
+}
+
+// `ptr_tag` of `at`, whose pointee is aligned to `of` where its type says.
+fn tagged(m: &Machine, at: Value, mark: u64, of: Option<u64>) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+{
+    let free = match at {
+        Value::Ptr(p) => unmarked(m, p.obj),
+        Value::Addr(0, _) => of ?? 1,
+        Value::Addr(n, _) => (of ?? 1).min(1u64 << (n.trailing_zeros() & 63).wrap::<u32>()),
+        _ => ill("`ptr_tag` takes a raw pointer"),
+    };
+    if free <= mark {
+        violation(
+            Monitor::Raw,
+            f"`ptr_tag` of mark bits {mark} on a pointer whose pointee is {free}-aligned: only bits below {free} are free",
+        )
+    };
+    let mark = mark.wrap::<u32>();
+    match at {
+        Value::Ptr(p) => Value::Ptr(Pointer { mark, ..p }),
+        Value::Addr(n, _) => Value::Addr(n, mark),
+        v => v,
+    }
+}
+
+// `mem_from_ptr`: `size` bytes of a block, from `p` on.
+fn carved(m: &Machine, p: Pointer, size: u64) -> Value with Alloc, Panic, Throw<Stopped> {
+    block::alive(m, p.obj, "`mem_from_ptr` of");
+    let len = m.mem.obj(p.obj).len;
+    if u64::from(len) < p.slot +| size {
+        let what = f"`mem_from_ptr` of {size} bytes at byte {p.slot} of a {len}-byte block";
+        violation(Monitor::Raw, what)
+    };
+    Value::Mem(p.at(), size.wrap::<u32>())
+}
+
+// `layout_new`.
+fn asked(size: u64, align: u64) -> Layout with Alloc, Throw<Stopped> {
+    let whole = size.checked_next_multiple_of(align.max(1)) ?? 0xffff_ffff_ffff_ffff;
+    if !align.is_power_of_two() || 0x7fff_ffff_ffff_ffff < whole {
+        violation(
+            Monitor::Raw,
+            f"`layout_new({size}, {align})`: an alignment that is no power of two, or a size past `isize::MAX`",
+        )
+    };
+    Layout { size, align }
+}
+
+// The built-ins of `builtin::Raw`.
+pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let c = m.code;
+    let builtin::Op::Raw(op) = b.op else { ill("a built-in that is not raw") };
+    let of = c.layout(rows(&c.tys, b.types).first().copied() ?? ERROR);
+    let name = b.op.name();
+    let through_cap = || match caps.first().copied() {
+        Some(Value::Cap(i)) => i,
+        _ => ill("a raw allocation is given no `Alloc` capability"),
+    };
+    Next::Value(match op {
+        AllocRaw => {
+            let len = index(args[0]);
+            let least = aligned(args, 1);
+            if MOST_SLOTS < len { throw(Stopped::Limit(Limit::Memory)) };
+            let l = Layout { size: of.size *| len, align: of.align.max(least) };
+            let r = rows_::Raw { elem: of.size.wrap::<u32>(), align: of.align.wrap::<u32>() };
+            return storage::ask(m, through_cap(), l, Then::Raw { of: r, len }, b.scope)
+        },
+        ReallocRaw => return resize(m, through_cap(), args, true),
+        ResizeRaw => return resize(m, through_cap(), args, false),
+        FreeRaw => return free(m, args, caps),
+        DestroyRaw => return destroyed(m, b, args[0], caps),
+        PtrOffset => {
+            // It wraps, and accesses nothing: a step outside is met by the access that uses it.
+            let n = index(args[1]);
+            match args[0] {
+                Value::Ptr(p) => Value::Ptr(Pointer { slot: p.slot +% n, ..p }),
+                Value::Addr(at, mark) => match pointee(c, b.on) {
+                    Some(l) => Value::Addr(at +% n *% l.size, mark),
+                    None => Value::Addr(if at == 0 { 0 } else { at +% n }, mark),
+                },
+                _ => ill("`ptr_offset` takes a raw pointer"),
+            }
+        },
+        PtrRead => {
+            let p = reach(args[0], name);
+            let a = within(m, p, name);
+            taken(m, a, p.by(), name)
+        },
+        PtrWrite => {
+            let p = reach(args[0], name);
+            let a = within(m, p, name);
+            writable(m, a.obj, name);
+            set(m, a, p.by(), args[1], name);
+            Value::Unit
+        },
+        PtrRef | PtrMut => {
+            let p = reach(args[0], name);
+            let a = within(m, p, name);
+            let write = op is PtrMut;
+            if write { writable(m, a.obj, name) };
+            m.mem.obj_mut(a.obj).lent = true;
+            Value::Ref(a, m.ways.from_pointer(p.by(), write, m.mem.clock))
+        },
+        PtrSlice | PtrSliceMut => viewed(m, args[0], index(args[1]), op is PtrSliceMut, name),
+        SlicePtr => {
+            let (v, zone) = place::view(m, args[0], place::SLICE);
+            let Value::View(a, _, _) = v else { ill(place::SLICE) };
+            Value::Ptr(Pointer::new(a, m.ways.pointer(zone)))
+        },
+        PtrCopy | PtrMove => {
+            moved(m, op, args[0], args[1], index(args[2]));
+            Value::Unit
+        },
+        PtrNull => Value::Addr(0, 0),
+        // Address 0 is the null pointer, as C's is.
+        PtrFromAddr => Value::Addr(index(args[0]), 0),
+        PtrAddr => Value::count(statics::number(m, args[0])),
+        PtrCast => {
+            let check::types::Ty::Ptr(_, from) = c.types.get(b.on) else {
+                ill("`ptr_cast` takes a raw pointer")
+            };
+            let to = rows(&c.tys, b.types)[0];
+            statics::cast(m, args[0], from, to)
+        },
+        FnAddr => statics::function(b.symbol ?? ill("`fn_addr` of a symbol no extern links")),
+        PtrIsNull => Value::Bool(args[0] is Value::Addr(0, _)),
+        PtrTag => tagged(m, args[0], index(args[1]), pointee(c, b.on).map(|l| l.align)),
+        PtrTagOf => match args[0] {
+            Value::Ptr(p) => Value::count(u64::from(p.mark)),
+            Value::Addr(_, mark) => Value::count(u64::from(mark)),
+            _ => ill("`ptr_tag_of` takes a raw pointer"),
+        },
+        PtrAlignOffset => {
+            let align = index(args[1]).max(1);
+            let at = match args[0] {
+                Value::Ptr(p) => address(m, p.obj, p.slot) +% u64::from(p.mark),
+                Value::Addr(at, mark) => at +% u64::from(mark),
+                _ => ill("`ptr_align_offset` takes a raw pointer"),
+            };
+            Value::count((align - at % align) % align)
+        },
+        BytesStorage => storage_of(m, args[0]),
+        MemPtr | MemIntoPtr => {
+            let (a, _) = mem(m, args[0]);
+            Value::Ptr(Pointer::new(a, m.ways.raw()))
+        },
+        MemFromPtr => carved(m, reach(args[0], name), index(args[1])),
+        LayoutOf => block::wanted(m, of),
+        LayoutArray => { block::wanted(m, Layout { size: of.size *| index(args[0]), ..of }) },
+        LayoutNew => {
+            let l = asked(index(args[0]), index(args[1]));
+            block::wanted(m, l)
+        },
+        SizeOf => Value::count(of.size),
+        AlignOf => Value::count(of.align),
+        CharFromU32 => {
+            let n = index(args[0]).wrap::<u32>();
+            Value::Char(
+                char::from_u32(n) ?? violation(
+                    Monitor::Raw,
+                    f"`char_from_u32_unchecked({n})`: {n:#x} is no Unicode scalar value",
+                ),
+            )
+        },
+        AllocRef => return region::stores(m, b, args, false),
+        LeakRef => return region::stores(m, b, args, true),
+    })
+}

@@ -1,0 +1,395 @@
+// Numbers by their 64 bits: what the arithmetic, bit, float and conversion built-ins compute, of a
+// scalar and of a vector's lane alike (docs/core.md R-Int, R-PanicSite, R-Convert; docs/systems.md
+// §1.7). An integer of fewer bits is kept sign- or zero-extended, an `f32` in the low 32.
+use ast::{Lane};
+use builtin::{Arith, Bits, Convert, Float, Op};
+use interp::stop::{Stopped, ill};
+use std::cmp::{DeriveEq, Eq};
+use token::{FloatTy, IntTy};
+
+// What a number, or a lane of a vector or a mask, is.
+pub enum Sort: forget copy {
+    Int(IntTy),
+    Float(FloatTy),
+    Char,
+    Bool,
+}
+
+impl Eq for Sort = DeriveEq;
+
+impl Sort {
+    pub fn of(l: Lane) -> Sort {
+        match l {
+            Int(t) => Sort::Int(t),
+            Float(t) => Sort::Float(t),
+        }
+    }
+
+    // How many bytes memory holds one in.
+    pub fn bytes(self) -> u32 {
+        match self {
+            Int(t) => width(t).0 / 8,
+            Float(F32) | Char => 4,
+            Float(F64) => 8,
+            Bool => 1,
+        }
+    }
+}
+
+// The bits of `t`, and whether it is signed.
+pub fn width(t: IntTy) -> (u32, Bool) {
+    match t {
+        I8 => (8, true),
+        I16 => (16, true),
+        I32 => (32, true),
+        I64 | Isize => (64, true),
+        U8 => (8, false),
+        U16 => (16, false),
+        U32 => (32, false),
+        U64 | Usize => (64, false),
+    }
+}
+
+// The low bits of `n` as a `t`, extended to 64.
+pub fn wrapped(t: IntTy, n: u64) -> u64 {
+    match t {
+        I8 => n.wrap::<i8>().wrap::<u64>(),
+        I16 => n.wrap::<i16>().wrap::<u64>(),
+        I32 => n.wrap::<i32>().wrap::<u64>(),
+        U8 => u64::from(n.wrap::<u8>()),
+        U16 => u64::from(n.wrap::<u16>()),
+        U32 => u64::from(n.wrap::<u32>()),
+        I64 | Isize | U64 | Usize => n,
+    }
+}
+
+// The bits a `t` has, all set.
+fn mask(t: IntTy) -> u64 {
+    match t {
+        I8 | U8 => 0xff,
+        I16 | U16 => 0xffff,
+        I32 | U32 => 0xffff_ffff,
+        I64 | Isize | U64 | Usize => 0xffff_ffff_ffff_ffff,
+    }
+}
+
+fn greatest(t: IntTy) -> u64 {
+    if width(t).1 { mask(t) >> 1 } else { mask(t) }
+}
+
+fn least(t: IntTy) -> u64 {
+    if width(t).1 { !greatest(t) } else { 0 }
+}
+
+fn is_negative(t: IntTy, x: u64) -> Bool {
+    width(t).1 && x.wrap::<i64>() < 0
+}
+
+// Whether `x < y`.
+pub fn below(t: IntTy, x: u64, y: u64) -> Bool {
+    if width(t).1 { x.wrap::<i64>() < y.wrap::<i64>() } else { x < y }
+}
+
+pub fn single(x: u64) -> f32 {
+    f32::from_bits(x.wrap::<u32>())
+}
+
+// A float's value; one of an `f32` is an `f64` too.
+fn real(t: FloatTy, x: u64) -> f64 {
+    match t {
+        F32 => f64::from(single(x)),
+        F64 => f64::from_bits(x),
+    }
+}
+
+fn bits_of(x: f32) -> u64 {
+    u64::from(x.to_bits())
+}
+
+// Whether `x` is less than `y`, equal to it and more than it: none of the three of a NaN.
+pub fn order(s: Sort, x: u64, y: u64) -> (Bool, Bool, Bool) {
+    match s {
+        Int(t) => (below(t, x, y), x == y, below(t, y, x)),
+        Float(t) => {
+            let (x, y) = (real(t, x), real(t, y));
+            (x < y, x == y, x > y)
+        },
+        Char | Bool => (x < y, x == y, x > y),
+    }
+}
+
+// Arithmetic.
+
+// What an arithmetic built-in computes, whatever it does where that does not fit.
+enum Calc: forget copy {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Shl,
+    Shr,
+}
+
+// What one does where its result does not fit.
+pub enum Misfit: forget copy {
+    Panics,
+    // The checker proved that it fits.
+    Proved,
+    Answers,
+    Clamps,
+}
+
+fn calc(a: Arith) -> Calc {
+    match a {
+        Arith::Add | Arith::AddProved | Arith::CheckedAdd | Arith::SaturatingAdd => Calc::Add,
+        Arith::Sub | Arith::SubProved | Arith::CheckedSub | Arith::SaturatingSub => Calc::Sub,
+        Arith::Mul | Arith::CheckedMul | Arith::SaturatingMul => Calc::Mul,
+        Arith::Div | Arith::DivProved | Arith::CheckedDiv => Calc::Div,
+        Arith::Rem | Arith::RemProved | Arith::CheckedRem => Calc::Rem,
+        Arith::Shl | Arith::ShlProved => Calc::Shl,
+        Arith::Shr | Arith::ShrProved => Calc::Shr,
+    }
+}
+
+pub fn misfit(a: Arith) -> Misfit {
+    match a {
+        Arith::Add | Arith::Sub | Arith::Mul | Arith::Div | Arith::Rem => Misfit::Panics,
+        Arith::Shl | Arith::Shr => Misfit::Panics,
+        Arith::AddProved | Arith::SubProved | Arith::DivProved | Arith::RemProved => Misfit::Proved,
+        Arith::ShlProved | Arith::ShrProved => Misfit::Proved,
+        Arith::CheckedAdd | Arith::CheckedSub | Arith::CheckedMul => Misfit::Answers,
+        Arith::CheckedDiv | Arith::CheckedRem => Misfit::Answers,
+        Arith::SaturatingAdd | Arith::SaturatingSub | Arith::SaturatingMul => Misfit::Clamps,
+    }
+}
+
+const OVERFLOW: Str = "integer overflow";
+
+// `a` of `x` and `y`, or why there is no such `t`, as a panic says it.
+fn computed(a: Arith, t: IntTy, x: u64, y: u64) -> Result<u64, Str> {
+    let of = calc(a);
+    let (bits, signed) = width(t);
+    if of is Shl | Shr {
+        if u64::from(bits) <= y || 64 <= y { return Err("shift amount out of range") };
+        return Ok(
+            if of is Shl {
+                wrapped(t, x << y)
+            } else if signed {
+                (x.wrap::<i64>() >> y).wrap::<u64>()
+            } else {
+                x >> y
+            },
+        )
+    };
+    if of is Div | Rem {
+        if y == 0 { return Err("division by zero") };
+        // Its remainder is a `t`, and still no machine's.
+        if signed && x == least(t) && y == !0 { return Err(OVERFLOW) }
+    };
+    let r = if signed {
+        let (x, y) = (x.wrap::<i64>(), y.wrap::<i64>());
+        let r = match of {
+            Add => x.checked_add(y),
+            Sub => x.checked_sub(y),
+            Mul => x.checked_mul(y),
+            Div => x.checked_div(y),
+            _ => x.checked_rem(y),
+        };
+        r.map(|r| r.wrap::<u64>())
+    } else {
+        match of {
+            Add => x.checked_add(y),
+            Sub => x.checked_sub(y),
+            Mul => x.checked_mul(y),
+            Div => x.checked_div(y),
+            _ => x.checked_rem(y),
+        }
+    };
+    let r = r ?? return Err(OVERFLOW);
+    if wrapped(t, r) == r { Ok(r) } else { Err(OVERFLOW) }
+}
+
+// The end of `t`'s range that `a` of `x` and `y` is past.
+fn past(a: Arith, t: IntTy, x: u64, y: u64) -> u64 {
+    let down = match calc(a) {
+        Sub => !width(t).1 || is_negative(t, x),
+        Mul => is_negative(t, x) != is_negative(t, y),
+        _ => is_negative(t, x),
+    };
+    if down { least(t) } else { greatest(t) }
+}
+
+fn bits(b: Bits, t: IntTy, x: u64, y: u64) -> u64 {
+    let (n, signed) = width(t);
+    let n = u64::from(n);
+    // What 64 bits have more than `t`.
+    let spare = (64 -% n) & 63;
+    let u = x & mask(t);
+    let k = y & (n -% 1) & 63;
+    let rest = (n -% k) & (n -% 1) & 63;
+    wrapped(t, match b {
+        And => x & y,
+        Or => x | y,
+        Xor => x ^ y,
+        Not => !x,
+        CountOnes => u.count_ones(),
+        LeadingZeros => u.leading_zeros() -% spare,
+        TrailingZeros => u.trailing_zeros().min(n),
+        SwapBytes => u.swap_bytes() >> spare,
+        RotateLeft => u << k | u >> rest,
+        RotateRight => u >> k | u << rest,
+        MulHigh => if n == 64 {
+            if signed {
+                x.wrap::<i64>().mul_high(y.wrap::<i64>()).wrap::<u64>()
+            } else {
+                x.mul_high(y)
+            }
+        } else if signed {
+            (x.wrap::<i64>() *% y.wrap::<i64>() >> (n & 63)).wrap::<u64>()
+        } else {
+            x *% y >> (n & 63)
+        },
+        CarrylessMul => u.carryless_mul(y & mask(t)),
+    })
+}
+
+fn doubled(f: Float, a: f64, b: f64, c: f64) -> f64 {
+    match f {
+        Add => a + b,
+        Sub => a - b,
+        Mul => a * b,
+        Div => a / b,
+        Rem => a % b,
+        Neg => -a,
+        Abs => a.abs(),
+        Sqrt => a.sqrt(),
+        Floor => a.floor(),
+        Ceil => a.ceil(),
+        Trunc => a.trunc(),
+        Round => a.round(),
+        MulAdd => a.mul_add(b, c),
+        Min => a.min(b),
+        Max => a.max(b),
+        IsNan | ToBits | FromBits => a,
+    }
+}
+
+// As `doubled`: an `f32` is no `f64` rounded, where `MulAdd` rounds once.
+fn singled(f: Float, a: f32, b: f32, c: f32) -> f32 {
+    match f {
+        Add => a + b,
+        Sub => a - b,
+        Mul => a * b,
+        Div => a / b,
+        Rem => a % b,
+        Neg => -a,
+        Abs => a.abs(),
+        Sqrt => a.sqrt(),
+        Floor => a.floor(),
+        Ceil => a.ceil(),
+        Trunc => a.trunc(),
+        Round => a.round(),
+        MulAdd => a.mul_add(b, c),
+        Min => a.min(b),
+        Max => a.max(b),
+        IsNan | ToBits | FromBits => a,
+    }
+}
+
+// `o`, a built-in of arithmetic, bits or floats, on operands of sort `s`: its bits (`fis_nan`'s 0 or
+// 1), or why it does not fit, as a panic says it.
+pub fn applied(o: Op, s: Sort, xs: [u64; 3]) -> Result<u64, Str> with Alloc, Throw<Stopped> {
+    let [x, y, z] = xs;
+    match (o, s) {
+        (Op::Arith(a), Int(t)) => match computed(a, t, x, y) {
+            Err(_) if misfit(a) is Clamps => Ok(past(a, t, x, y)),
+            r => r,
+        },
+        (Op::Bits(b), Int(t)) => Ok(bits(b, t, x, y)),
+        (Op::Float(IsNan), Float(t)) => Ok(if real(t, x).is_nan() { 1 } else { 0 }),
+        (Op::Float(ToBits | FromBits), Float(_)) => Ok(x),
+        (Op::Float(f), Float(F32)) => Ok(bits_of(singled(f, single(x), single(y), single(z)))),
+        (Op::Float(f), Float(F64)) => {
+            let (x, y, z) = (f64::from_bits(x), f64::from_bits(y), f64::from_bits(z));
+            Ok(doubled(f, x, y, z).to_bits())
+        },
+        _ => ill(f"`{o.name()}` does not take these operands"),
+    }
+}
+
+// Conversions.
+
+// Whether `x`, an `s`, is a `t` too.
+fn fits(s: IntTy, x: u64, t: IntTy) -> Bool {
+    if is_negative(s, x) { width(t).1 && wrapped(t, x) == x } else { x <= greatest(t) }
+}
+
+fn clamped(s: IntTy, x: u64, t: IntTy) -> u64 {
+    if fits(s, x, t) { x } else if is_negative(s, x) { least(t) } else { greatest(t) }
+}
+
+fn nearest(s: IntTy, x: u64, t: FloatTy) -> u64 {
+    match t {
+        F32 => bits_of(
+            if width(s).1 { x.wrap::<i64>().nearest::<f32>() } else { x.nearest::<f32>() },
+        ),
+        F64 => {
+            let r: f64 = if width(s).1 { x.wrap::<i64>().nearest() } else { x.nearest() };
+            r.to_bits()
+        },
+    }
+}
+
+fn exactly(s: IntTy, x: u64, t: FloatTy) -> Option<u64> {
+    let r = nearest(s, x, t);
+    if exact(t, r, if width(s).1 { I64 } else { U64 }) == Some(x) { Some(r) } else { None }
+}
+
+// The `t` that float `x` is, where it is one.
+fn exact(s: FloatTy, x: u64, t: IntTy) -> Option<u64> {
+    let x = real(s, x);
+    if width(t).1 {
+        let n = i64::try_from(x)?.wrap::<u64>();
+        if fits(I64, n, t) { Some(n) } else { None }
+    } else {
+        let n = u64::try_from(x)?;
+        if fits(U64, n, t) { Some(n) } else { None }
+    }
+}
+
+// `x`, an `s`, as `c` makes a `t` of it; `None` where `try_from` does not.
+pub fn converted(c: Convert, s: Sort, x: u64, t: Sort) -> Option<u64> with Alloc, Throw<Stopped> {
+    match (c, s, t) {
+        (Wrap, Int(_), Int(t)) => Some(wrapped(t, x)),
+        (Sat, Int(s), Int(t)) => Some(clamped(s, x, t)),
+        (From, Int(_), Int(t)) => Some(wrapped(t, x)),
+        (TryFrom, Int(s), Int(t)) => if fits(s, x, t) { Some(x) } else { None },
+        (From | Nearest, Int(s), Float(t)) => Some(nearest(s, x, t)),
+        (TryFrom, Int(s), Float(t)) => exactly(s, x, t),
+        (From | Nearest, Float(s), Float(t)) => Some(match (s, t) {
+            (F32, F64) => real(s, x).to_bits(),
+            (F64, F32) => bits_of(real(s, x).nearest::<f32>()),
+            _ => x,
+        }),
+        (Sat, Float(s), Int(t)) => {
+            let x = real(s, x);
+            Some(
+                if width(t).1 {
+                    clamped(I64, x.sat::<i64>().wrap::<u64>(), t)
+                } else {
+                    clamped(U64, x.sat::<u64>(), t)
+                },
+            )
+        },
+        (TryFrom, Float(s), Int(t)) => exact(s, x, t),
+        (From | TryFrom, Char, Int(t)) => if fits(U32, x, t) { Some(x) } else { None },
+        (From | TryFrom, Int(_), Char) => {
+            if let Some(n) = u32::try_from(x) { if char::try_from(n).is_some() { return Some(x) } };
+            if c is From { ill("`from` of a number that is no `char`") };
+            None
+        },
+        (From | TryFrom, Char, Char) => Some(x),
+        _ => ill(f"`{Op::Convert(c).name()}` does not convert between these types"),
+    }
+}

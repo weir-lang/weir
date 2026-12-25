@@ -1,0 +1,509 @@
+// Destruction: glue, the fields after it, the storage of a box, and what gives a value up without
+// it. docs/core.md §3.4, §8.3, §8.4.
+//
+// A destruction is a row of what is left to end (interp::state::destroy) under a frame of its own:
+// each piece of code it needs, a struct's glue or an allocator's `free`, runs above the frame and the
+// row goes on when it ends.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{Destr};
+use check::decl::{EffectAt};
+use elab::name;
+use elab::name::{Name};
+use interp::call;
+use interp::code::{Glue, Need, Reg, Serves};
+use interp::home::{home_of};
+use interp::machine::{Family, Inst, Machine, Mode, Of, On, Unwind};
+use interp::memory::{End, Is, Store};
+use interp::own;
+use interp::own::{As};
+use interp::region;
+use interp::state::destroy::{Left};
+use interp::stop::{Monitor, Stopped, ill, moved_out, violation};
+use interp::sync;
+use interp::value::{AreaId, HEAP, InstId, ObjId, Value};
+use interp::watch::{Noted, Watch};
+use table::{Span, rows};
+
+// The capabilities a destruction may take, in the order it looks: those it `named`, then those of
+// `scope`.
+pub fn supply(m: &Machine, named: &[Value], scope: Span<Reg>) -> Buf<Value> with Alloc, Panic {
+    let out = Buf::from_slice(named);
+    for &r in rows(&m.code.regs, scope) { out.push(m.reg(r)) };
+    out
+}
+
+// The first capability of `supply` for `want` that serves `area`, if it is said which.
+pub fn found(
+    m: &Machine,
+    supply: &[Value],
+    want: EffectAt,
+    area: Option<AreaId>,
+) -> Option<InstId> with Panic {
+    for v in supply {
+        let Value::Cap(i) = *v else { continue };
+        let inst = m.inst(i);
+        if m.code.serves(inst.effect, want) && (area.is_none() || inst.area == area) {
+            return Some(i)
+        }
+    };
+    None
+}
+
+// Destroys `v`, then answers `then` where the running op awaits it.
+pub fn begin(m: &mut Machine, v: Value, supply: Buf<Value>, then: Value) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    start(m, Left::Value(v), supply, then)
+}
+
+// Destroys the fields `vals` of a literal that is left before it has all, the last first. A linear
+// one is not destroyed but dropped (W-FieldLoop clause 5).
+pub fn unbuild(m: &mut Machine, vals: &[Value], supply: Buf<Value>) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    for &v in vals {
+        if own::owes(m, v) is Some(Linear | Resume) {
+            own::dropped_as(m, v, As::What("evaluated field"));
+        }
+    };
+    let n = m.ends.open(supply, Value::Unit);
+    for &v in vals { if !(v is Value::Void) { m.ends.push(n, Left::Value(v)) } };
+    over(m, n)
+}
+
+// Gives back the storage of box `o`, whose contents were moved out, then answers `then`.
+pub fn unboxed(m: &mut Machine, o: ObjId, supply: Buf<Value>, then: Value) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    start(m, Left::Storage(o, held_is(m, o, then)), supply, then)
+}
+
+fn start(m: &mut Machine, x: Left, supply: Buf<Value>, then: Value) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let n = m.ends.open(supply, then);
+    m.ends.push(n, x);
+    over(m, n)
+}
+
+// Starts row `n` over the running code.
+fn over(m: &mut Machine, n: u32) with Alloc, Panic, Throw<Stopped>, Watch {
+    m.push_bare(On::Rest(Family::Destroy, n));
+    turn(m, n)
+}
+
+// Goes on with row `n`, whose frame is on top, until code runs above it or nothing is left.
+fn turn(m: &mut Machine, n: u32) with Alloc, Panic, Throw<Stopped>, Watch {
+    while let Some(x) = m.ends.next(n) {
+        let done = match x {
+            Left::Value(v) => ended(m, n, v),
+            Left::Stored(o) => {
+                if m.mem.obj(o).ended.is_none() { empty(m, n, o) };
+                true
+            },
+            Left::Storage(o, is) => {
+                if !m.regions.is_owner(m.mem.obj(o).area) { Watch.noted(m, Noted::Frees(o, is)) };
+                let supply = replace(&mut m.ends.rows.at_mut(n).supply, Buf::new());
+                let done = region::reclaim(m, o, &supply) ?? {
+                    let what = f"reclaiming a `Box {m.mem.typed(is)}` needs a `Free` for its region, and none is supplied";
+                    violation(Monitor::Ambient, what)
+                };
+                m.ends.rows.at_mut(n).supply = supply;
+                done
+            },
+            Left::Region(a) => {
+                let done = region::release(m, a);
+                // What ran for it gave back one part of its storage.
+                if !done { m.ends.push(n, x) };
+                done
+            },
+        };
+        if !done { return }
+    };
+    let then = m.ends.close(n);
+    m.pop();
+    m.mode = Mode::Give(then)
+}
+
+// Ends `v`: whether no code had to run first.
+fn ended(m: &mut Machine, n: u32, v: Value) -> Bool with Alloc, Panic, Throw<Stopped>, Watch {
+    let c = m.code;
+    match v {
+        Value::Obj(o) => {
+            Watch.noted(m, Noted::Destroys(o));
+            m.mem.alive(o);
+            let row = m.mem.obj(o);
+            let glue: Option<Glue> = match row.is {
+                Is::Data(s) => {
+                    let s = c.shape(s);
+                    if c.prog.data(s.data).destr is Destr::Linear { misused(m, o) };
+                    s.glue
+                },
+                Is::Array(_) => {
+                    if own::owes(m, v) is Some(Linear) { misused(m, o) };
+                    None
+                },
+                _ => None,
+            };
+            match glue {
+                Some(g) => {
+                    let vals = given_to(m, n, o, g);
+                    call::start(m, g.proc, On::Glue(o), &vals);
+                    return false
+                },
+                None => empty(m, n, o),
+            }
+        },
+        Value::Box(o) => {
+            m.mem.alive(o);
+            let v = m.mem.get(o.at(0));
+            // What it holds in place is one with it.
+            if !(v is Value::Obj(_)) { Watch.noted(m, Noted::Destroys(o)) };
+            // A struct or an enum is one with its box, and what took it out of there consumed both.
+            if v is Value::Void {
+                if let Some(x) = m.mem.taken_from(o) {
+                    violation(
+                        Monitor::ObjectLiveness,
+                        f"`{m.mem.called(x)}` accessed after its destructor ran",
+                    )
+                }
+            };
+            let is = held_is(m, o, v);
+            m.ends.push(n, Left::Storage(o, is));
+            contents(m, n, o)
+        },
+        Value::Rc(o) => if region::let_go(m, o) {
+            Watch.noted(m, Noted::Destroys(o));
+            m.ends.push(n, Left::Storage(o, m.mem.obj(o).is));
+            contents(m, n, o)
+        },
+        Value::Owner(a) => {
+            m.ends.push(n, Left::Region(a));
+            if region::unreleased(m, a) {
+                let held = region::stored(m, a);
+                while let Some(o) = held.pop() { m.ends.push(n, Left::Stored(o)) }
+            }
+        },
+        Value::Mutex(x) => if let Some(inner) = sync::emptied(m, x) {
+            // What the cell held is no longer lent by a lock, as at the end of a scope.
+            let inner = own::parted(m, inner, End::Scope);
+            m.ends.push(n, Left::Value(inner))
+        },
+        Value::Cont(_) | Value::Queue(_) | Value::Slots(_) => {
+            if own::owes(m, v) is Some(Resume) {
+                violation(
+                    Monitor::Resume,
+                    &own::owed(m, v, Monitor::Resume, &String::new(), "destroyed"),
+                )
+            }
+        },
+        _ => (),
+    };
+    true
+}
+
+// What box `o` boxes, whose contents are or were `v`.
+fn held_is(m: &Machine, o: ObjId, v: Value) -> Is with Panic {
+    if let Value::Obj(x) = v { m.mem.obj(x).is } else { m.mem.obj(o).is }
+}
+
+fn misused(m: &Machine, o: ObjId) -> ! with Alloc, Panic, Throw<Stopped> {
+    violation(Monitor::Linear, f"linear `{m.mem.called(o)}` is destroyed instead of consumed")
+}
+
+// The storage of `o` ends, and what it held is left for row `n` to end, the first part first.
+fn empty(m: &mut Machine, n: u32, o: ObjId) with Alloc, Panic, Watch {
+    // A region's cell of a struct is called what the struct is, once that is gone too. It ends as a
+    // cell: its region lists it until the release, so nothing else may take its row.
+    let called = if m.mem.obj(o).is is Is::Cell {
+        held_is(m, o, m.mem.get(o.at(0)))
+    } else {
+        m.mem.obj(o).is
+    };
+    contents(m, n, o);
+    Watch.ended(m, o);
+    m.mem.end(o, End::Destroyed);
+    m.mem.obj_mut(o).is = called
+}
+
+fn contents(m: &mut Machine, n: u32, o: ObjId) with Alloc, Panic {
+    let row = *m.mem.obj(o);
+    if row.store is Store::Bytes { return };
+    m.mem.emptied(o);
+    let i = row.len;
+    while 0 < i {
+        i -= 1;
+        let v = m.mem.put(o.at(i), Value::Void);
+        if !v.is_scalar() && !(v is Value::Void) { m.ends.push(n, Left::Value(v)) }
+    }
+}
+
+// What the glue `g` of `o` is entered with: the struct, then its capabilities from the supply of row
+// `n`.
+fn given_to(m: &mut Machine, n: u32, o: ObjId, g: Glue) -> Buf<Value> with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+{
+    let supply = replace(&mut m.ends.rows.at_mut(n).supply, Buf::new());
+    let vals: Buf<Value> = Buf::new();
+    vals.push(Value::Whole(o));
+    needed(m, &supply, g, Some(o), &mut vals);
+    m.ends.rows.at_mut(n).supply = supply;
+    vals
+}
+
+// The capabilities `g` needs to end `o`, onto `out`. Where nothing supplied frees storage in an
+// owner's region, the owner does (R-DropRow clause 15).
+fn needed(m: &mut Machine, supply: &[Value], g: Glue, o: Option<ObjId>, out: &mut Buf<Value>) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+{
+    let c = m.code;
+    for need in rows(&c.needs, g.caps) {
+        let area = match need.serves {
+            Serves::Any => None,
+            Serves::Heap => Some(HEAP),
+            Serves::Home => if let Some(o) = o { home_of(m, o) } else { None },
+        };
+        let what = c.effect(need.effect);
+        // Only an allocator is known by the region it serves.
+        let supply: &[Value] = if area.is_none() || what == name::FREE || what == name::ALLOC {
+            supply
+        } else {
+            &[]
+        };
+        let i = found(m, supply, need.effect, area) ?? owners(m, *need, what, area) ?? {
+            let of = c.names.text(c.proc(g.proc).name);
+            violation(
+                Monitor::Ambient,
+                f"the drop glue of `{of}` uses `{c.names.text(what)}`, and none is supplied",
+            )
+        };
+        out.push(Value::Cap(i))
+    }
+}
+
+// The `free` of the owner whose region `area` is.
+fn owners(m: &mut Machine, need: Need, what: Name, area: Option<AreaId>) -> Option<InstId> with
+    Alloc,
+    Panic,
+{
+    let a = area?;
+    if what != name::FREE || !m.regions.is_owner(a) { return None };
+    Some(
+        m.insts.push(Inst {
+            of: Of::Owner(a),
+            effect: need.effect,
+            caps: Span::none(),
+            area,
+            line: m.line,
+        }),
+    )
+}
+
+// The glue of `o` ran: its fields are destroyed, then its storage given back.
+pub fn parts(m: &mut Machine, o: ObjId) with Alloc, Panic, Throw<Stopped>, Watch {
+    let On::Rest(Destroy, n) = m.frame().on else { ill("glue ends that no destruction ran") };
+    empty(m, n, o);
+    turn(m, n)
+}
+
+// What code a destruction asked for answered.
+pub fn given(m: &mut Machine, n: u32, v: Value) with Alloc, Panic, Throw<Stopped>, Watch {
+    if !own::dropped(m, v) { ill("a `free` answers an owner") };
+    turn(m, n)
+}
+
+// An abort leaves a row.
+pub fn left(m: &Machine, u: Unwind) with Alloc, Panic, Throw<Stopped> {
+    violation(Monitor::CleanupEscape, f"abort `{u.why.name(m.code)}` escaped drop glue")
+}
+
+// `discard`: consumes the linear value `v`, the local `n`. It runs nothing, so what a value owns that
+// has code or storage of its own to end it would never be (R-Linear clause 5).
+pub fn discard(m: &mut Machine, v: Value, n: Name) with Alloc, Panic, Throw<Stopped>, Watch {
+    let text = m.code.names.text(n);
+    if let Value::Obj(o) | Value::Box(o) = v {
+        // A box is what it holds, as far as a report and what it abandons go.
+        let whole = match (v, m.mem.get(o.at(0))) {
+            (Value::Box(_), Value::Obj(x)) => x,
+            _ => o,
+        };
+        match own::owes(m, v) {
+            Some(Linear) => if let Some(what) = part_abandons(m, whole) {
+                violation(
+                    Monitor::ExplicitDrop,
+                    f"`{text}: {m.mem.called(o)}` is discarded owning {what}, which is never destroyed",
+                )
+            },
+            Some(x) => violation(
+                x,
+                f"`{text}: {m.mem.called(o)}` is discarded without being destroyed",
+            ),
+            None => (),
+        }
+    };
+    leak(m, v, Some(n));
+    if let Value::Box(o) = v {
+        violation(
+            Monitor::ExplicitDrop,
+            f"`{text}: {m.mem.called(o)}` is discarded in its box, whose block is never freed",
+        )
+    };
+    if let Value::Obj(o) = v { own::finish(m, o, End::Scope) }
+}
+
+// What giving `v` up without running anything abandons: a box, glue or a region.
+fn abandons(m: &Machine, v: Value) -> Option<String> with Alloc, Panic {
+    match v {
+        Value::Obj(o) => {
+            let row = m.mem.obj(o);
+            if row.leaked || row.ended.is_some() { return None };
+            if let Is::Data(s) = row.is {
+                if m.code.shape(s).glue.is_some() {
+                    return Some(String::from_fmt(f"a `{m.mem.called(o)}` with drop glue"))
+                }
+            };
+            part_abandons(m, o)
+        },
+        Value::Box(o) if m.mem.obj(o).ended.is_none() => {
+            Some(String::from_fmt(f"a `Box {m.mem.called(o)}`"))
+        },
+        Value::Rc(o) if m.mem.obj(o).ended.is_none() => {
+            let arc = m.mem.obj(o).is is Is::Counted(Atomic);
+            Some(String::from_str(if arc { "an `Arc` handle" } else { "an `Rc` handle" }))
+        },
+        Value::Owner(a) if region::unreleased(m, a) => {
+            Some(String::from_str("an unreleased tracked or pool owner"))
+        },
+        Value::Mutex(x) => abandons(m, sync::guarded(m, x)?),
+        _ => None,
+    }
+}
+
+fn part_abandons(m: &Machine, o: ObjId) -> Option<String> with Alloc, Panic {
+    if m.mem.obj(o).store is Store::Bytes { return None };
+    for i in 0..m.mem.obj(o).len {
+        if let Some(what) = abandons(m, m.mem.get(o.at(i))) { return Some(what) }
+    };
+    None
+}
+
+// `forget`: gives `v`, the local `n`, up.
+pub fn forget(m: &mut Machine, v: Value, n: Name) with Alloc, Panic, Throw<Stopped>, Watch {
+    leak(m, v, Some(n));
+    if let Value::Obj(o) = v { own::finish(m, o, End::Scope) }
+}
+
+// Nothing owes the end of `v`, which local `by` had if one did, any more, nor of what it owns, which
+// stays where it is.
+pub fn leak(m: &mut Machine, v: Value, by: Option<Name>) with Alloc, Panic, Throw<Stopped>, Watch {
+    match v {
+        Value::Obj(o) | Value::Box(o) => {
+            if by.is_some() { Watch.noted(m, Noted::Leaks(o)) };
+            m.mem.obj_mut(o).leaked = true;
+            if m.mem.obj(o).store is Store::Bytes { return };
+            for i in 0..m.mem.obj(o).len {
+                let x = m.mem.get(o.at(i));
+                if !x.is_scalar() { leak(m, x, by) }
+            }
+        },
+        Value::Mutex(x) => if let Some(inner) = sync::guarded(m, x) { leak(m, inner, by) },
+        _ => if own::owes(m, v) is Some(Resume) {
+            let by = match by {
+                Some(n) => String::from_utf8_lossy(m.code.names.text(n)),
+                None => String::new(),
+            };
+            violation(Monitor::Resume, &own::owed(m, v, Monitor::Resume, &by, "abandoned"))
+        },
+    }
+}
+
+// Runs the canonical abort consumer of `v` on it.
+pub fn consume(m: &mut Machine, v: Value, scope: Span<Reg>) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let g = designated(m, v) ?? ill("a guard names a value whose type has no abort consumer");
+    let supply = supply(m, &[], scope);
+    let vals: Buf<Value> = Buf::new();
+    needed(m, &supply, g, None, &mut vals);
+    vals.push(v);
+    call::start(m, g.proc, On::Call, &vals)
+}
+
+fn designated(m: &Machine, v: Value) -> Option<Glue> with Panic {
+    match v {
+        Value::Obj(o) => {
+            let Is::Data(s) = m.mem.obj(o).is else { return None };
+            m.code.shape(s).consumer
+        },
+        // It takes the value and leaves the box, which its `discard` refuses (R-Canonical clause 6).
+        Value::Box(o) => designated(m, m.mem.get(o.at(0))),
+        _ => None,
+    }
+}
+
+// Field `n` of the temporary in `x`, whose others are dropped; `None` where code runs for one of them
+// first, after which it is asked again.
+pub fn project(m: &mut Machine, x: Reg, n: Name) -> Option<Value> with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let c = m.code;
+    let v = m.reg(x);
+    let boxed = false;
+    while let Value::Box(o) = v {
+        m.mem.alive(o);
+        v = m.mem.get(o.at(0));
+        boxed = true
+    };
+    let Value::Obj(o) = v else { ill("a field of a value that is no struct") };
+    m.mem.alive(o);
+    let Is::Data(s) = m.mem.obj(o).is else { ill("a field of a value that is no struct") };
+    let s = c.shape(s);
+    let k = c.field(s, n) ?? { ill(f"`{c.names.text(s.name)}` has no field `{c.names.text(n)}`") };
+    let at = o.at(k);
+    if m.mem.get(at) is Value::Void { moved_out() };
+    for i in 0..m.mem.obj(o).len {
+        if i == k { continue };
+        let a = o.at(i);
+        let by = As::Field(rows(&c.field_names, s.fields)[usize::from(i)]);
+        if !own::dropped_as(m, m.mem.get(a), by) { return None };
+        m.mem.put(a, Value::Void);
+    };
+    if s.destr is Destr::Linear {
+        violation(
+            Monitor::Linear,
+            f"linear temporary `{c.names.text(s.name)}` is consumed only in part",
+        )
+    };
+    if boxed || s.glue.is_some() {
+        violation(Monitor::ExplicitDrop, f"temporary `{c.names.text(s.name)}` is not destroyed")
+    };
+    let v = m.mem.put(at, Value::Void);
+    Watch.used(m, v);
+    let v = own::detached(m, v);
+    own::finish(m, o, End::Scope);
+    m.set(x, Value::Void);
+    Some(v)
+}

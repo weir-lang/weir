@@ -1,0 +1,272 @@
+// Numbers as values: the operators, a counted loop's numbers, and the built-ins of arithmetic, bits,
+// floats and conversion, which interp::number computes (docs/core.md R-Int, R-OverflowFact,
+// R-PanicSite, R-Convert).
+use std::buf::{Buf};
+use ast::{BinOp};
+use builtin;
+use builtin::{Arith, Bits, Float};
+use check::types::{Ty, TyId};
+use elab::name;
+use interp::code::{Builtin, Code};
+use interp::lanes;
+use interp::machine::{Machine, Next};
+use interp::number::{Misfit, Sort, applied, below, converted, misfit, order, wrapped};
+use interp::plain;
+use interp::stop::{Monitor, Stopped, ill, violation};
+use interp::value::{Value};
+use interp::watch::{Watch};
+use interp::world::{Choose, World};
+use table::{rows};
+use token::{IntTy};
+
+// A number by its bits.
+pub struct Scalar: forget copy {
+    pub sort: Sort,
+    pub bits: u64,
+    // Whether it is an `Int`, which is an `i64` in all but name.
+    pub plain: Bool = false,
+}
+
+impl Scalar {
+    pub fn of(v: Value) -> Option<Scalar> {
+        Some(match v {
+            Value::Int(n) => {
+                Scalar { sort: Sort::Int(IntTy::I64), bits: n.wrap::<u64>(), plain: true }
+            },
+            Value::Num(t, n) => Scalar { sort: Sort::Int(t), bits: n },
+            Value::Float(t, n) => Scalar { sort: Sort::Float(t), bits: n },
+            Value::Char(x) => Scalar { sort: Sort::Char, bits: u64::from(u32::from(x)) },
+            Value::Bool(x) => Scalar { sort: Sort::Bool, bits: if x { 1 } else { 0 } },
+            _ => return None,
+        })
+    }
+
+    pub fn value(self) -> Value {
+        match self.sort {
+            Sort::Int(_) if self.plain => Value::Int(self.bits.wrap::<i64>()),
+            Sort::Int(t) => Value::Num(t, self.bits),
+            Sort::Float(t) => Value::Float(t, self.bits),
+            Sort::Char => Value::Char(char::try_from(self.bits) ?? '\u{FFFD}'),
+            Sort::Bool => Value::Bool(self.bits != 0),
+        }
+    }
+}
+
+// `v` as a value of the written type `t`: a number at its width, anything else as it is.
+pub fn fitted(c: &Code, v: Value, t: TyId) -> Value with Panic {
+    match (v, c.types.get(t)) {
+        (Value::Int(n), Ty::Fixed(w)) => Value::Num(w, wrapped(w, n.wrap::<u64>())),
+        (Value::Num(_, n), Ty::Fixed(u)) => Value::Num(u, wrapped(u, n)),
+        (Value::Num(_, n), Ty::Int) => Value::Int(n.wrap::<i64>()),
+        _ => v,
+    }
+}
+
+// Two operands at one type: an unsuffixed literal's is the other's.
+pub fn agreed(a: Value, b: Value) -> (Value, Value) {
+    match (a, b) {
+        (Value::Int(x), Value::Num(w, _)) => (Value::Num(w, wrapped(w, x.wrap::<u64>())), b),
+        (Value::Num(w, _), Value::Int(y)) => (a, Value::Num(w, wrapped(w, y.wrap::<u64>()))),
+        _ => (a, b),
+    }
+}
+
+// `a op b`.
+pub fn binary(m: &mut Machine, op: BinOp, a: Value, b: Value) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => return Value::Int(match op {
+            WrapAdd => x +% y,
+            WrapSub => x -% y,
+            WrapMul => x *% y,
+            Lt => return Value::Bool(x < y),
+            Gt => return Value::Bool(x > y),
+            Le => return Value::Bool(x <= y),
+            Ge => return Value::Bool(x >= y),
+            Eq => return Value::Bool(x == y),
+        }),
+        (Value::Obj(_), _) if lanes::is_vector(m, a) => return lanes::binary(m, op, a, b),
+        _ => (),
+    };
+    let (a, b) = agreed(a, b);
+    let (Some(x), Some(y)) = (Scalar::of(a), Scalar::of(b)) else {
+        ill("arithmetic or comparison operands do not match")
+    };
+    if x.sort != y.sort {
+        if (x.sort, y.sort) is (Sort::Float(_), Sort::Float(_)) {
+            ill("comparison operands do not match")
+        };
+        ill("arithmetic or comparison operands do not match")
+    };
+    let (less, same, more) = order(x.sort, x.bits, y.bits);
+    let bits = match op {
+        Lt | Gt | Le | Ge if x.sort is Bool => ill("`Bool`s have no order"),
+        Lt => return Value::Bool(less),
+        Gt => return Value::Bool(more),
+        Le => return Value::Bool(less || same),
+        Ge => return Value::Bool(more || same),
+        Eq => return Value::Bool(same),
+        WrapAdd => x.bits +% y.bits,
+        WrapSub => x.bits -% y.bits,
+        WrapMul => x.bits *% y.bits,
+    };
+    let t = match x.sort {
+        Sort::Int(t) => t,
+        Sort::Float(_) => ill("wrapping arithmetic on floats"),
+        Sort::Char => ill("wrapping arithmetic on `char`"),
+        Sort::Bool => ill("arithmetic or comparison operands do not match"),
+    };
+    Value::Num(t, wrapped(t, bits))
+}
+
+// The next number a counted loop runs at, given the one it runs at next and its bound, and the one
+// after; `None` at its end. `counted`: the bound is a number of the loop too.
+pub fn turn(next: Value, bound: Value, counted: Bool) -> Option<Option<Value>> with
+    Alloc,
+    Throw<Stopped>,
+{
+    let (runs, last, after) = match agreed(next, bound) {
+        (Value::Int(x), Value::Int(y)) => (x < y || counted && x == y, x == y, Value::Int(x +% 1)),
+        (Value::Num(w, x), Value::Num(_, y)) => {
+            (below(w, x, y) || counted && x == y, x == y, Value::Num(w, x +% 1))
+        },
+        _ => ill("a `for` bound is not an integer"),
+    };
+    if !runs { return None };
+    // One past the bound may be no number of the type.
+    Some(if last { None } else { Some(after) })
+}
+
+// A call of an arithmetic, bit, float or conversion built-in; one on vectors is done a lane at a
+// time.
+pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    let c = m.code;
+    if args.iter().any(|v| lanes::is_vector(m, *v)) {
+        if !by_lane(b.op) { ill(NO_PAIR) };
+        return lanes::each(m, b, args, caps)
+    };
+    if let builtin::Op::Convert(k) = b.op {
+        let (Some((from, _)), Some((to, plain))) = (asked(c, b, 0), asked(c, b, 1)) else {
+            ill(f"`{b.op.name()}` takes integer, float and `char` types")
+        };
+        let x = Scalar::of(args[0]) ?? ill(f"`{b.op.name()}` takes a number");
+        return Next::Value(match converted(k, from, x.bits, to) {
+            None => plain::made(m, b.makes, name::NONE_VARIANT, &[]),
+            Some(bits) => {
+                let v = Scalar { sort: to, bits, plain }.value();
+                if k is TryFrom { plain::made(m, b.makes, name::SOME, &[v]) } else { v }
+            },
+        })
+    };
+    let shifts = b.op is builtin::Op::Arith(Arith::Shl | Shr | ShlProved | ShrProved);
+    let first = args[0];
+    let second = args.as_slice().get(1).copied() ?? first;
+    // An amount keeps its own width.
+    let (first, second) = if shifts { (first, second) } else { agreed(first, second) };
+    let third = args.as_slice().get(2).copied() ?? first;
+    let (Some(x), Some(y), Some(z)) = (Scalar::of(first), Scalar::of(second), Scalar::of(
+        third,
+    )) else { unpaired(b.op, args.len()) };
+    match b.op {
+        builtin::Op::Arith(_) | builtin::Op::Bits(_) => {
+            if !(x.sort is Sort::Int(_) && y.sort is Sort::Int(_)) || !shifts && x.sort != y.sort {
+                unpaired(b.op, args.len())
+            };
+            // One of no width of its own has no bits to count.
+            if x.plain && args.len() == 1 && !(b.op is builtin::Op::Bits(Bits::Not)) {
+                unpaired(b.op, 1)
+            }
+        },
+        _ => if x.sort != y.sort || x.sort != z.sort { unpaired(b.op, args.len()) },
+    };
+    let sort = match b.op {
+        builtin::Op::Float(Float::FromBits) => {
+            let Some((s, _)) = asked(c, b, 0) else { ill("`ffrom_bits` takes a float type") };
+            if !(x.sort is Sort::Int(_)) || x.sort.bytes() != s.bytes() {
+                ill("`ffrom_bits` takes the bits of its type")
+            };
+            s
+        },
+        _ => x.sort,
+    };
+    let told = applied(b.op, sort, [x.bits, y.bits, z.bits]);
+    let bits = match told {
+        Ok(n) => n,
+        Err(why) => return unfit(m, b, caps, why),
+    };
+    let sort = match (b.op, sort) {
+        (builtin::Op::Float(Float::IsNan), _) => Sort::Bool,
+        (builtin::Op::Float(Float::ToBits), Sort::Float(F32)) => Sort::Int(IntTy::U32),
+        (builtin::Op::Float(Float::ToBits), _) => Sort::Int(IntTy::U64),
+        _ => sort,
+    };
+    let v = Scalar { bits, sort, plain: x.plain }.value();
+    Next::Value(if answers(b.op) { plain::made(m, b.makes, name::SOME, &[v]) } else { v })
+}
+
+const NO_PAIR: Str = "fixed-width arithmetic operands do not match";
+
+// Refuses the `n` operands of `o`, which are not numbers it takes, or not of one type.
+fn unpaired(o: builtin::Op, n: usize) -> ! with Alloc, Throw<Stopped> {
+    match o {
+        builtin::Op::Arith(Shl | Shr | ShlProved | ShrProved) => ill("shift operands do not match"),
+        builtin::Op::Bits(_) if n == 1 => ill(f"`{o.name()}` takes a fixed-width integer"),
+        builtin::Op::Float(_) => ill(f"`{o.name()}` operands are not floats of one type"),
+        _ => ill(NO_PAIR),
+    }
+}
+
+// Whether `o`, a built-in of numbers, does vectors a lane at a time. What needs a fact of every lane
+// or a zero divisor's panic does not.
+fn by_lane(o: builtin::Op) -> Bool {
+    !(o is builtin::Op::Arith(Div | Rem | AddProved | SubProved | DivProved | RemProved | CheckedAdd | CheckedSub | CheckedMul | CheckedDiv | CheckedRem,))
+}
+
+// Whether `o` answers `None` where its result does not fit.
+fn answers(o: builtin::Op) -> Bool {
+    if let builtin::Op::Arith(a) = o { misfit(a) is Answers } else { false }
+}
+
+// The result of `b` does not fit, as `why` says.
+pub fn unfit(m: &mut Machine, b: Builtin, caps: &Buf<Value>, why: Str) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    let builtin::Op::Arith(a) = b.op else { ill(why) };
+    match misfit(a) {
+        Misfit::Answers => Next::Value(plain::made(m, b.makes, name::NONE_VARIANT, &[])),
+        Misfit::Proved => {
+            violation(Monitor::Fact, f"`{b.op.name()}`: {why} the facts ruled out")
+        },
+        _ => plain::panics(m, caps, why),
+    }
+}
+
+// The sort of number that type argument `i` of `b`, or its lanes, are, and whether it is `Int`.
+pub fn asked(c: &Code, b: Builtin, i: usize) -> Option<(Sort, Bool)> with Panic {
+    let ts = rows(&c.tys, b.types);
+    if ts.len() <= i { return None };
+    Some(match c.types.get(ts[i]) {
+        Ty::Int => (Sort::Int(IntTy::I64), true),
+        Ty::Fixed(t) => (Sort::Int(t), false),
+        Ty::Float(t) => (Sort::Float(t), false),
+        Ty::Char => (Sort::Char, false),
+        Ty::Simd(_, l) => (Sort::of(l), false),
+        _ => return None,
+    })
+}

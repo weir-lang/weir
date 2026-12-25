@@ -1,0 +1,80 @@
+// Copies of a run, each made between two of its steps, from which the paths that begin as it did go
+// on: what an exploration's paths share is run once, not from the start for each.
+use std::buf::{Buf};
+use std::clone::{Clone};
+use interp::explore::path::{Mark};
+use interp::machine::{Machine};
+use interp::monitor::{Seen};
+
+// `m` rests once it went as many steps from here as take a few times as long as a copy of its run.
+pub fn rests_soon(m: &mut Machine, seen: &Seen) {
+    let every = (u64::try_from((m.size() +| seen.size()) / STEP) ?? u64::MAX).max(FEWEST);
+    m.rests = m.fuel -| every
+}
+
+// How many values are copied in a quarter of a step's time, and the fewest steps between two copies.
+const STEP: usize = 8;
+
+const FEWEST: u64 = 2_000;
+
+struct Copy {
+    m: Machine,
+    // What its monitors know of the run.
+    seen: Seen,
+    at: Mark,
+    size: usize,
+}
+
+pub struct Copies {
+    // Of the path that ran last, in order.
+    held: Buf<Copy>,
+}
+
+// The values that the copies held together are, at most: a gigabyte or so.
+const ROOM: usize = 1 << 26;
+
+impl Copies {
+    pub fn new() -> Copies with Alloc {
+        Copies { held: Buf::new() }
+    }
+
+    // Takes the run of `m`, which is new, to the last copy on the way of a path that begins with
+    // `given`, and answers where that is; `None` where there is none. The copies past it lead to no
+    // path that is still to run.
+    pub fn toward(&mut self, m: &mut Machine, seen: &mut Seen, given: &[Bool]) -> Option<Mark> with
+        Alloc,
+        Panic,
+    {
+        while !self.held.is_empty() {
+            let x = &self.held[self.held.len() - 1];
+            if x.at.leads_to(given) {
+                m.becomes(&x.m);
+                *seen = x.seen.clone();
+                return Some(x.at.clone())
+            };
+            self.held.pop();
+        };
+        None
+    }
+
+    // Keeps a copy of the run of `m`, which rests at `at`, in place of the one before if no answer came
+    // since.
+    pub fn keep(&mut self, m: &Machine, seen: &Seen, at: Mark) with Alloc, Panic {
+        if self.held.last().is_some_and(|x| x.at.is_at(&at)) {
+            self.held.pop();
+        };
+        let own = Machine::new(m.code, 0);
+        own.becomes(m);
+        self.held.push(Copy { m: own, seen: seen.clone(), at, size: m.size() +| seen.size() });
+        let all: usize = 0;
+        for x in &self.held { all +|= x.size };
+        if ROOM < all {
+            // Every other one goes: a path then runs up to twice as far again.
+            let odd = false;
+            self.held.retain(|_| {
+                odd = !odd;
+                odd
+            })
+        }
+    }
+}

@@ -1,0 +1,88 @@
+// The region a struct's `home` is (R-Home), read off what one of its fields typed in `home` holds: a run
+// keeps no regions of types, and the checker has every such field agree.
+use std::buf::{Buf};
+use check::decl::{Data};
+use check::types::{DataId, ParamId, Region, Ty, TyId};
+use interp::code::{Code};
+use interp::machine::{Machine};
+use interp::memory::{Is, Store};
+use interp::value::{AreaId, ObjId, Value};
+use table::{rows};
+
+// The region the `home` of struct `o` is; `None` where no field holds a value that shows it.
+pub fn home_of(m: &Machine, o: ObjId) -> Option<AreaId> with Alloc, Panic {
+    let c = m.code;
+    let Is::Data(s) = m.mem.obj(o).is else { return None };
+    for p in c.prog.fields(c.shape(s).data), slot in 0u32.. {
+        if let Some(a) = shown(m, p.ty, m.mem.get(o.at(slot))) { return Some(a) }
+    };
+    None
+}
+
+// The region `home` is, as `v` of type `t`, written in `home`'s struct, shows it.
+fn shown(m: &Machine, t: TyId, v: Value) -> Option<AreaId> with Alloc, Panic {
+    let c = m.code;
+    match (c.types.get(t), v) {
+        (Ty::Ptr(Home, _), Value::Ptr(p)) => Some(m.mem.obj(p.obj).area),
+        (Ty::Boxed(Home, _), Value::Box(o)) => Some(m.mem.obj(o).area),
+        (Ty::Rc(_, Home, _), Value::Rc(o)) => Some(m.mem.obj(o).area),
+        (Ty::Gen(Home, _), Value::Gen(a, _, _)) => Some(a),
+        (Ty::Boxed(_, u), Value::Box(o)) => shown(m, u, m.mem.get(o.at(0))),
+        (Ty::Named(_, Some(Home), _), Value::Obj(o)) => home_of(m, o),
+        (Ty::Named(_, _, args), Value::Obj(o)) => {
+            let given: Buf<Option<TyId>> = Buf::new();
+            for &u in c.types.tys(args) { given.push(Some(u)) };
+            through(m, o, &given)
+        },
+        _ => None,
+    }
+}
+
+// As `shown`, of what `o` holds at its type parameters, each `given` where it is a type `home`'s
+// struct wrote: a `home` its own fields write is another.
+fn through(m: &Machine, o: ObjId, given: &Buf<Option<TyId>>) -> Option<AreaId> with Alloc, Panic {
+    let c = m.code;
+    let row = m.mem.obj(o);
+    let Is::Data(s) = row.is else { return None };
+    if row.store is Store::Bytes { return None };
+    let s = c.shape(s);
+    for slot in 0..row.len {
+        let i = usize::from(slot);
+        let t = match s.variant {
+            None => c.prog.fields(s.data)[i].ty,
+            Some(k) => c.types.tys(c.prog.variant(s.data, k).fields)[i],
+        };
+        let v = m.mem.get(o.at(slot));
+        let found = match (c.types.get(t), v) {
+            (Ty::Param(p), _) => match argument(c, s.data, p, given) {
+                Some(u) => shown(m, u, v),
+                None => None,
+            },
+            (Ty::Named(_, _, args), Value::Obj(x)) => {
+                let below: Buf<Option<TyId>> = Buf::new();
+                for &u in c.types.tys(args) {
+                    below.push(match c.types.get(u) {
+                        Ty::Param(p) => argument(c, s.data, p, given),
+                        _ => None,
+                    })
+                };
+                through(m, x, &below)
+            },
+            _ => None,
+        };
+        if found.is_some() { return found }
+    };
+    None
+}
+
+// What type parameter `p` of `d` is given.
+fn argument(c: &Code, d: DataId, p: ParamId, given: &Buf<Option<TyId>>) -> Option<TyId> with Panic {
+    let row: Data = c.prog.data(d);
+    let k: usize = 0;
+    for q in rows(&c.prog.tparams, row.tparams), i in row.tparams.at.. {
+        if !q.is_type() { continue };
+        if i == p.0 { return if k < given.len() { given[k] } else { None } };
+        k += 1
+    };
+    None
+}

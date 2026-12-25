@@ -1,0 +1,299 @@
+// The interpreter's arithmetic against `native::model`'s, which the compiled program's is held to:
+// what a number comes to is one thing, whoever computes it.
+use std::rand::{Random, Xoshiro, XoshiroRandom, below, next_u64};
+use std::result::{catch};
+use std::test::{assert, assert_eq};
+use builtin::{Arith, Bits, Convert, Float, Op};
+use interp::number::{Sort, applied, below as less, converted, order, width, wrapped};
+use interp::stop::{Stopped};
+use native::mir::{Bin, Cast, Rep, Test, Trap, Un};
+use native::model;
+use native::model::{ones};
+use token::{FloatTy, IntTy};
+
+const INTS: [IntTy; 10] = [
+    IntTy::I8,
+    IntTy::I16,
+    IntTy::I32,
+    IntTy::I64,
+    Isize,
+    U8,
+    U16,
+    U32,
+    U64,
+    Usize,
+];
+
+handler Halts for Throw<Stopped> with Free, Panic {
+    fn throw(_e) {
+        Panic.panic("the operands are of its sort")
+    }
+}
+
+fn rep(t: IntTy) -> Rep {
+    match width(t).0 {
+        8 => Rep::I8,
+        16 => Rep::I16,
+        32 => Rep::I32,
+        _ => Rep::I64,
+    }
+}
+
+fn real(t: FloatTy) -> Rep {
+    if t is FloatTy::F32 { Rep::F32 } else { Rep::F64 }
+}
+
+// A number at an end of a width more often than not.
+fn number(t: IntTy) -> u64 with Random, Panic {
+    let n = match below(6) {
+        0 => below(4),
+        1 => 0 -% below(4),
+        2 => (1 << below(64)) -% below(2),
+        3 => 0 -% (1 << below(64)) +% below(2),
+        _ => next_u64() >> below(64),
+    };
+    wrapped(t, n)
+}
+
+fn value(o: Op, s: Sort, xs: [u64; 3]) -> Result<u64, Str> with Alloc, Panic {
+    with Halts;
+    applied(o, s, xs)
+}
+
+fn made(c: Convert, s: Sort, x: u64, t: Sort) -> Option<u64> with Alloc, Panic {
+    with Halts;
+    converted(c, s, x, t)
+}
+
+fn by_model(o: Bin, r: Rep, a: u64, b: u64) -> Option<u64> with Panic {
+    let v: Result<u64, Str> = catch(|| model::binary(o, r, a, b));
+    v.ok()
+}
+
+#[test]
+fn a_sum_and_its_like_are_the_models() with Alloc, Panic {
+    with XoshiroRandom(Xoshiro::seed(1));
+    for _ in 0..200 {
+        for t in INTS {
+            let (_, signed) = width(t);
+            let (r, s) = (rep(t), Sort::Int(t));
+            let (a, b) = (number(t), number(t));
+            for (o, up, down) in [
+                (Arith::Add, Trap::AddS, Trap::AddU),
+                (Arith::Sub, Trap::SubS, Trap::SubU),
+                (Arith::Mul, Trap::MulS, Trap::MulU),
+            ] {
+                let (v, past) = model::trapped(if signed { up } else { down }, r, a, b);
+                let want = if past { Err("integer overflow") } else { Ok(wrapped(t, v)) };
+                assert_eq(value(Op::Arith(o), s, [a, b, 0]), want)
+            };
+            for (o, up, down) in [
+                (Arith::SaturatingAdd, Bin::SatAddS, Bin::SatAddU),
+                (Arith::SaturatingSub, Bin::SatSubS, Bin::SatSubU),
+            ] {
+                let v = by_model(if signed { up } else { down }, r, a, b).expect("a sum");
+                assert_eq(value(Op::Arith(o), s, [a, b, 0]), Ok(wrapped(t, v)))
+            };
+            for (o, up, down) in [
+                (Arith::Div, Bin::DivS, Bin::DivU),
+                (Arith::Rem, Bin::RemS, Bin::RemU),
+            ] {
+                let want = match by_model(if signed { up } else { down }, r, a, b) {
+                    Some(v) => Ok(wrapped(t, v)),
+                    None if b == 0 => Err("division by zero"),
+                    None => Err("integer overflow"),
+                };
+                assert_eq(value(Op::Arith(o), s, [a, b, 0]), want)
+            };
+            // An amount below 0 is past every width.
+            let k = if below(2) == 0 { below(70) } else { b };
+            for (o, by) in [
+                (Arith::Shl, Bin::Shl),
+                (Arith::Shr, if signed { Bin::ShrS } else { Bin::ShrU }),
+            ] {
+                let want = if k < u64::from(width(t).0) {
+                    Ok(wrapped(t, by_model(by, r, a, k).expect("a shift")))
+                } else {
+                    Err("shift amount out of range")
+                };
+                assert_eq(value(Op::Arith(o), s, [a, k, 0]), want)
+            }
+        }
+    }
+}
+
+#[test]
+fn a_product_that_sticks_is_at_the_end_it_is_past() with Alloc, Panic {
+    with XoshiroRandom(Xoshiro::seed(2));
+    for _ in 0..500 {
+        // Of those whose product 8 bytes hold.
+        for t in [IntTy::I8, IntTy::I16, IntTy::I32, U8, U16] {
+            let (a, b) = (number(t), number(t));
+            let (n, signed) = width(t);
+            let v = a.wrap::<i64>() * b.wrap::<i64>();
+            let (least, most) = if signed {
+                (-1 - ones(n - 1).wrap::<i64>(), ones(n - 1).wrap::<i64>())
+            } else {
+                (0, ones(n).wrap::<i64>())
+            };
+            let want = if v < least { least } else if most < v { most } else { v };
+            let got = value(Op::Arith(Arith::SaturatingMul), Sort::Int(t), [a, b, 0]);
+            assert_eq(got, Ok(want.wrap::<u64>()))
+        }
+    }
+}
+
+#[test]
+fn bits_are_the_models() with Alloc, Panic {
+    with XoshiroRandom(Xoshiro::seed(3));
+    for _ in 0..200 {
+        for t in INTS {
+            let (r, s) = (rep(t), Sort::Int(t));
+            let (a, b) = (number(t), number(t));
+            let high = if width(t).1 { Bin::MulHighS } else { Bin::MulHighU };
+            for (o, by) in [
+                (Bits::And, Bin::And),
+                (Bits::Or, Bin::Or),
+                (Bits::Xor, Bin::Xor),
+                (Bits::RotateLeft, Bin::RotateLeft),
+                (Bits::RotateRight, Bin::RotateRight),
+                (Bits::MulHigh, high),
+                (Bits::CarrylessMul, Bin::CarrylessMul),
+            ] {
+                let v = by_model(by, r, a, b).expect("bits");
+                assert_eq(value(Op::Bits(o), s, [a, b, 0]), Ok(wrapped(t, v)))
+            };
+            for (o, by) in [
+                (Bits::Not, Un::Not),
+                (Bits::CountOnes, Un::CountOnes),
+                (Bits::LeadingZeros, Un::LeadingZeros),
+                (Bits::TrailingZeros, Un::TrailingZeros),
+                (Bits::SwapBytes, Un::SwapBytes),
+            ] {
+                let v: Result<u64, Str> = catch(|| model::unary(by, r, a));
+                assert_eq(value(Op::Bits(o), s, [a, 0, 0]), Ok(wrapped(t, v.expect("bits"))))
+            };
+            let (x, y, z) = order(s, a, b);
+            assert_eq((x, y, z), (less(t, a, b), a == b, less(t, b, a)));
+            let lt = if width(t).1 { Test::LtS } else { Test::LtU };
+            assert_eq(x, model::test(lt, r, a, b))
+        }
+    }
+}
+
+const REALS: [f64; 16] = [
+    0.0,
+    -0.0,
+    1.0,
+    -1.0,
+    0.5,
+    1.5,
+    2.5,
+    -2.5,
+    127.9,
+    128.0,
+    -128.5,
+    255.5,
+    4294967296.0,
+    1e19,
+    -1e19,
+    1e300,
+];
+
+fn float(t: FloatTy) -> u64 with Random, Panic {
+    let x = match below(4) {
+        0 => f64::NAN,
+        1 => f64::INFINITY * REALS[2 + (below(2)).wrap::<usize>()],
+        2 => next_u64().nearest::<f64>() / 65536.0,
+        _ => REALS[below(16).wrap::<usize>()],
+    };
+    if t is FloatTy::F32 { u64::from(x.nearest::<f32>().to_bits()) } else { x.to_bits() }
+}
+
+#[test]
+fn a_conversion_is_the_models() with Alloc, Panic {
+    with XoshiroRandom(Xoshiro::seed(4));
+    for _ in 0..200 {
+        for t in INTS {
+            let (_, signed) = width(t);
+            for u in INTS {
+                let x = number(t);
+                // The low bits, whatever was above them.
+                let o = if signed { Cast::ExtS } else { Cast::ExtU };
+                let v = model::cast(o, rep(t), rep(u), x);
+                assert_eq(made(Convert::Wrap, Sort::Int(t), x, Sort::Int(u)), Some(wrapped(u, v)));
+                // It fits where nothing is lost, its sign neither.
+                let back = wrapped(u, x);
+                let same = back == x && (signed && x >> 63 == 1) == (width(u).1 && back >> 63 == 1);
+                let want = if same { Some(back) } else { None };
+                assert_eq(made(Convert::TryFrom, Sort::Int(t), x, Sort::Int(u)), want);
+                if same { assert_eq(made(Convert::Sat, Sort::Int(t), x, Sort::Int(u)), want) }
+            };
+            for f in [FloatTy::F32, FloatTy::F64] {
+                let x = number(t);
+                let v = model::cast(
+                    if signed { Cast::SToF } else { Cast::UToF },
+                    rep(t),
+                    real(f),
+                    x,
+                );
+                assert_eq(made(Convert::Nearest, Sort::Int(t), x, Sort::Float(f)), Some(v));
+                let x = float(f);
+                let v = model::cast(
+                    if signed { Cast::FToS } else { Cast::FToU },
+                    real(f),
+                    rep(t),
+                    x,
+                );
+                assert_eq(made(Convert::Sat, Sort::Float(f), x, Sort::Int(t)), Some(wrapped(t, v)));
+                // An integer is one that comes back.
+                if let Some(n) = made(Convert::TryFrom, Sort::Float(f), x, Sort::Int(t)) {
+                    let back = made(Convert::Nearest, Sort::Int(t), n, Sort::Float(f)).expect(
+                        "a float",
+                    );
+                    let (_, same, _) = order(Sort::Float(f), back, x);
+                    assert(same, "the integer a float is")
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_float_is_the_models() with Alloc, Panic {
+    with XoshiroRandom(Xoshiro::seed(5));
+    for _ in 0..1000 {
+        for t in [FloatTy::F32, FloatTy::F64] {
+            let (r, s) = (real(t), Sort::Float(t));
+            let (a, b, c) = (float(t), float(t), float(t));
+            // Which NaN one is, no program is told.
+            let same = |got: Result<u64, Str>, want: u64| {
+                let got = got.expect("a float");
+                let nan = |x: u64| model::real(x, r).is_nan();
+                assert(got == want || nan(got) && nan(want), "one float")
+            };
+            for (o, by) in [
+                (Float::Add, Bin::FAdd),
+                (Float::Sub, Bin::FSub),
+                (Float::Mul, Bin::FMul),
+                (Float::Div, Bin::FDiv),
+                (Float::Rem, Bin::FRem),
+                (Float::Min, Bin::FMin),
+                (Float::Max, Bin::FMax),
+            ] { same(value(Op::Float(o), s, [a, b, 0]), by_model(by, r, a, b).expect("a float")) };
+            for (o, by) in [
+                (Float::Neg, Un::FNeg),
+                (Float::Abs, Un::FAbs),
+                (Float::Sqrt, Un::FSqrt),
+                (Float::Floor, Un::FFloor),
+                (Float::Ceil, Un::FCeil),
+                (Float::Trunc, Un::FTrunc),
+                (Float::Round, Un::FRound),
+            ] {
+                let v: Result<u64, Str> = catch(|| model::unary(by, r, a));
+                same(value(Op::Float(o), s, [a, 0, 0]), v.expect("a float"))
+            };
+            same(value(Op::Float(Float::MulAdd), s, [a, b, c]), model::fused(r, a, b, c))
+        }
+    }
+}

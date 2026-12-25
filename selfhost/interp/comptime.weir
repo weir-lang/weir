@@ -1,0 +1,454 @@
+// Constants: each is run once, before the program, under the compile-time root (docs/core.md
+// R-Comptime), and its value kept as rows of the code. A use of one is a copy of its own; every borrow
+// of one is of the same storage, which nothing ends (W-Const clause 7).
+use std::buf::{Buf};
+use std::string::{String, append_fmt};
+use elab::lose::{Lose};
+use elab::name;
+use interp::compile::{constants};
+use lex::{encode_bytes, encode_char, encode_str};
+use ast::{Mutability};
+use check::frozen::{float};
+use check::types::{U8};
+use interp::array;
+use interp::bytes;
+use interp::call;
+use interp::code::{Code, Constant, Fixed, Known};
+use interp::explore::coins::{Coins};
+use interp::explore::path::{Path, Rarely, Stage, goes_on};
+use interp::machine::{Machine, On};
+use interp::monitor::{Seen};
+use interp::memory::{Is, Store};
+use interp::own;
+use interp::program::{End, Ran, rooted};
+use interp::step;
+use interp::step::{Ended};
+use interp::stop::{Stopped, ill, later};
+use interp::sync;
+use interp::texts::{Texts};
+use interp::trees::{Trees};
+use interp::value::{ObjId, TextId, Value};
+use interp::watch::{Watch};
+use interp::world::{Choose, Nowhere, World};
+use table::{Row, rows};
+use token::{F32, F64, I8, I16, I32, I64, Isize};
+
+// The steps of one constant's evaluation (R-Comptime clause 5).
+const FUEL: u64 = 10_000_000;
+
+// A constant's value out of the run that made it: its rows, whose texts are those of `.texts`.
+pub struct Frozen {
+    rows: Buf<Fixed>,
+    texts: Texts,
+}
+
+// Finds the value of every constant of `c`.
+pub fn settle(c: &mut Code) with Alloc, Lock, Panic quiet {
+    let lost: Buf<Lost> = Buf::new();
+    with Wanted;
+    for k in c.consts.ids() { evaluate(c, k, &mut lost) }
+}
+
+// What a `const` comes to.
+pub enum Outcome {
+    // A value: its number, where it is a whole one no less than 0, its length, where it is text or a
+    // view of bytes, and its text, as `written` has it.
+    Value(Option<u64>, Option<u64>, Option<Buf<u8>>),
+    // None, its evaluation having stopped so (R-Comptime clause 5), at this line.
+    Stopped(Stopped, u32),
+    // None a 32-bit target could hold: a part of it, of this type, is this number (clause 4).
+    Wide(Str, String),
+    // None, for want of another's or of its own.
+    Without,
+}
+
+// What the `const`s come to that the program of `t` writes at the lines `wanted`, in the order they
+// are written.
+// The caller's handler of `Lose` hears between two stretches of a long run whether it is wanted
+// still.
+pub fn outcomes(t: &mut Trees, wanted: &[u32]) -> Buf<(u32, Outcome)> with
+    Alloc {alloc: tail},
+    Lock,
+    Lose,
+    Panic quiet,
+{
+    let (c, at) = constants(t, wanted);
+    let lost: Buf<Lost> = Buf::new();
+    let out: Buf<(u32, Outcome)> = Buf::new();
+    for &(_, k) in &at { evaluate(&mut c, k, &mut lost) };
+    for &(line, k) in &at {
+        let is = if let Known::At(row) = c.consts.at(k).is {
+            let number = match c.fixed[usize::from(row)] {
+                Fixed::Scalar(Value::Num(_, n)) => Some(n),
+                Fixed::Scalar(Value::Int(n)) => u64::try_from(n),
+                _ => None,
+            };
+            let length = match c.fixed[usize::from(row)] {
+                Fixed::Scalar(Value::Str(t)) | Fixed::View(t) => Some(u64::from(c.text(t).len())),
+                _ => None,
+            };
+            let text: Buf<u8> = Buf::new();
+            let at = usize::from(row);
+            let text = if written(&c, &mut at, &mut text) { Some(text) } else { None };
+            Outcome::Value(number, length, text)
+        } else if let Some(i) = lost.position(|l| l.of == k) {
+            let Lost { why, line, wide, .. } = lost.swap_remove(i);
+            match wide {
+                Some((of, n)) => Outcome::Wide(of, n),
+                None => Outcome::Stopped(why, line),
+            }
+        } else {
+            Outcome::Without
+        };
+        out.push((line, is))
+    };
+    out
+}
+
+// Appends the value whose rows start at `at`, which goes past them, as an interface states it: a struct
+// with its fields' names, a variant with its payload. Whether it is frozen whole.
+fn written(c: &Code, at: &mut usize, out: &mut Buf<u8>) -> Bool with Alloc, Panic {
+    let row = c.fixed[*at];
+    *at += 1;
+    match row {
+        Fixed::Scalar(v) => match v {
+            Value::Unit => out.extend_from_str("()"),
+            Value::Int(n) => append_fmt(out, &n),
+            Value::Num(I8 | I16 | I32 | I64 | Isize, n) => append_fmt(out, &n.wrap::<i64>()),
+            Value::Num(_, n) => append_fmt(out, &n),
+            Value::Bool(b) => out.extend_from_str(if b { "true" } else { "false" }),
+            Value::Float(F32, n) => return float(&f32::from_bits(n.wrap::<u32>()), out),
+            Value::Float(F64, n) => return float(&f64::from_bits(n), out),
+            Value::Char(x) => {
+                out.push(b'\'');
+                encode_char(out, x);
+                out.push(b'\'')
+            },
+            Value::Str(t) => {
+                out.push(b'"');
+                encode_str(out, c.text(t));
+                out.push(b'"')
+            },
+            _ => return false,
+        },
+        Fixed::View(t) => {
+            out.extend_from_str("b\"");
+            encode_bytes(out, c.text(t));
+            out.push(b'"')
+        },
+        Fixed::Bytes(t) => {
+            out.push(b'[');
+            for b in c.text(t), i in 0.. {
+                append_fmt(out, f"{if i == 0 { "" } else { ", " }}{*b}")
+            };
+            out.push(b']')
+        },
+        Fixed::Data(s) => {
+            let s = c.shape(s);
+            let (open, close) = if s.variant.is_none() { (" { ", " }") } else { ("(", ")") };
+            out.extend_from_slice(
+                c.names.text(if s.variant.is_none() { s.name } else { s.variant_name }),
+            );
+            if s.arity == 0 && s.variant.is_some() { return true };
+            out.extend_from_str(open);
+            for i in 0..usize::from(s.arity) {
+                if i != 0 { out.extend_from_str(", ") };
+                if let Some(f) = rows(&c.field_names, s.fields).get(i) {
+                    append_fmt(out, f"{c.names.text(*f)}: ")
+                };
+                if !written(c, at, out) { return false }
+            };
+            out.extend_from_str(close)
+        },
+        Fixed::Array(_, n) => {
+            out.push(b'[');
+            for i in 0..n {
+                if i != 0 { out.extend_from_str(", ") };
+                if !written(c, at, out) { return false }
+            };
+            out.push(b']')
+        },
+        Fixed::Same(_, n) => {
+            let from = *at;
+            out.push(b'[');
+            for i in 0..n {
+                if i != 0 { out.extend_from_str(", ") };
+                *at = from;
+                if !written(c, at, out) { return false }
+            };
+            out.push(b']')
+        },
+        Fixed::Cell => return false,
+    };
+    true
+}
+
+// Constant `.of`, whose evaluation `.why` stopped at `.line`.
+struct Lost {
+    of: Row<Constant>,
+    why: Stopped,
+    line: u32,
+    // It has a value, which holds this number of this type.
+    wide: Option<(Str, String)>,
+}
+
+// Finds the value of constant `k`, and first of those it comes to: a run that meets one not found
+// yet stops there and is done again after. What stops one is added to `lost`.
+fn evaluate(c: &mut Code, k: Row<Constant>, lost: &mut Buf<Lost>) with
+    Alloc,
+    Lock,
+    Lose,
+    Panic quiet,
+{
+    if !(c.consts.at(k).is is Known::Not) { return };
+    // What a constant that comes back to itself finds.
+    let t = say(c, Buf::from_slice(b"a `const` is defined through itself"));
+    c.consts.at_mut(k).is = Known::Never(t);
+    let written = c.proc(c.consts.at(k).proc).name != name::NONE;
+    c.consts.at_mut(k).is = loop {
+        let Ran { end, line, .. } = once(c, k);
+        match end {
+            End::Fixed(Frozen { rows, texts }) => {
+                let wide = if written { widest(&rows) } else { None };
+                if wide.is_some() {
+                    let why = String::from_str("a part of its value fits no 32-bit target");
+                    lost.push(Lost { of: k, why: Stopped::Halt(why), line, wide });
+                    break valueless(c, k)
+                };
+                let first = c.fixed.len();
+                let base = c.texts.append(&texts);
+                for r in &rows {
+                    c.fixed.push(match *r {
+                        Fixed::Scalar(Value::Str(t)) => Fixed::Scalar(
+                            Value::Str(TextId(t.0 + base)),
+                        ),
+                        Fixed::Bytes(t) => Fixed::Bytes(TextId(t.0 + base)),
+                        Fixed::View(t) => Fixed::View(TextId(t.0 + base)),
+                        r => r,
+                    })
+                };
+                break Known::At(u32::try_from(first).expect("fewer than 2^32 rows of constants"))
+            },
+            End::Stopped(Stopped::Needs(j)) => {
+                if !(c.consts.at(j).is is Known::Not) { break valueless(c, k) };
+                evaluate(c, j, lost)
+            },
+            End::Stopped(Stopped::Later(why)) => {
+                let t = say(c, Buf::from_slice(why.as_bytes()));
+                lost.push(Lost { of: k, why: Stopped::Later(why), line, wide: None });
+                break Known::Later(t)
+            },
+            End::Stopped(why) => {
+                lost.push(Lost { of: k, why, line, wide: None });
+                break valueless(c, k)
+            },
+            _ => break valueless(c, k),
+        }
+    }
+}
+
+fn valueless(c: &mut Code, k: Row<Constant>) -> Known with Alloc, Panic {
+    let n = c.proc(c.consts.at(k).proc).name;
+    let why = if n == name::NONE {
+        String::from_str("a constant without a value")
+    } else {
+        String::from_fmt(f"`{c.names.text(n)}` has no value")
+    };
+    Known::Never(say(c, Buf::from_slice(why.as_bytes())))
+}
+
+// The first of `rows` that is a number of the machine's word which a word of 32 bits does not hold
+// (R-Comptime clause 4), and its type.
+fn widest(rows: &[Fixed]) -> Option<(Str, String)> with Alloc {
+    for &r in rows {
+        match r {
+            Fixed::Scalar(Value::Num(Usize, n)) if u32::try_from(n).is_none() => {
+                return Some(("usize", String::from_fmt(&n)))
+            },
+            Fixed::Scalar(Value::Num(Isize, n)) if i32::try_from(n.wrap::<i64>()).is_none() => {
+                return Some(("isize", String::from_fmt(&n.wrap::<i64>())))
+            },
+            _ => (),
+        }
+    };
+    None
+}
+
+fn say(c: &mut Code, t: Buf<u8>) -> TextId with Alloc, Panic {
+    c.texts.push(&t)
+}
+
+// Of a run that is wanted whole.
+handler Wanted for Lose {
+    fallible fn lose(_unit) {}
+    fallible fn poll() {}
+}
+
+// The steps between two polls, a few milliseconds of them.
+const STRETCH: u64 = 20_000;
+
+// A run of constant `k`, which makes no choice and has no host.
+fn once(c: &Code, k: Row<Constant>) -> Ran with Alloc, Lock, Lose, Panic quiet {
+    let path = mutex(Path::new(Coins { yes: Buf::new() }, Rarely {}));
+    let m = Machine::new(c, FUEL);
+    m.constant = Some(k);
+    with Nowhere;
+    let seen = Seen::new();
+    loop {
+        poll();
+        m.rests = m.fuel -| STRETCH;
+        // Nothing cuts short a run that leaves no schedule out.
+        if let Stage::Over(ran) = goes_on(&path, &mut m, &mut seen, false) { return ran }
+    }
+}
+
+// Runs constant `k`, from its start or from where it rests, and freezes its value; `None` where it
+// rests again.
+pub fn evaluated(m: &mut Machine, k: Row<Constant>) -> Option<Frozen> with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    if m.acts.is_empty() {
+        let c = m.code;
+        let p = c.consts.at(k).proc;
+        let given: Buf<Value> = Buf::new();
+        if c.proc(p).takes != 0 { for e in &c.comptime { given.push(rooted(m, *e)) } };
+        call::start(m, p, On::Call, &given)
+    };
+    let Ended::Value(v) = step::run(m)? else { ill("an abort leaves a constant") };
+    let out = Frozen { rows: Buf::new(), texts: Texts::new() };
+    freeze(m, v, &mut out);
+    Some(out)
+}
+
+fn freeze(m: &mut Machine, v: Value, out: &mut Frozen) with Alloc, Panic, Throw<Stopped>, Watch {
+    let v = match v {
+        Value::Str(_) | Value::View(_, _, _) => {
+            bytes::taken(m, v, out.texts.open());
+            let t = out.texts.end();
+            out.rows.push(
+                if v is Value::Str(_) { Fixed::Scalar(Value::Str(t)) } else { Fixed::View(t) },
+            );
+            return
+        },
+        Value::Obj(o) => o,
+        _ => {
+            if !v.is_scalar() { ill("a constant's value is not frozen") };
+            out.rows.push(Fixed::Scalar(v));
+            return
+        },
+    };
+    let row = m.mem.obj(v);
+    out.rows.push(match row.is {
+        Is::Data(s) => {
+            let shape = m.code.shape(s);
+            // A variant that holds nothing owns nothing, whatever its type is.
+            if row.len != 0 && (!(shape.destr is Forget) || shape.glue.is_some()) {
+                ill("a constant's value is not frozen")
+            };
+            Fixed::Data(s)
+        },
+        Is::Array(_) if row.store is Store::Bytes => {
+            if !m.mem.view(v, 0, row.len, out.texts.open()) {
+                ill("a constant's value is not whole")
+            };
+            let t = out.texts.end();
+            out.rows.push(Fixed::Bytes(t));
+            return
+        },
+        Is::Array(t) => Fixed::Array(t, row.len),
+        _ => ill("a constant's value is not frozen"),
+    });
+    for i in 0..row.len {
+        let part = m.mem.get(v.at(i));
+        freeze(m, part, out)
+    }
+}
+
+// A copy of constant `k`.
+pub fn value(m: &mut Machine, k: Row<Constant>) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+    let c = m.code;
+    let at = match c.consts.at(k).is {
+        Known::At(i) => usize::from(i),
+        Known::Not => throw(Stopped::Needs(k)),
+        // That one is told of, and not this.
+        Known::Never(_) if m.constant.is_some() => throw(Stopped::Needs(k)),
+        Known::Never(t) => ill(f"{c.text(t)}"),
+        Known::Later(t) => later(f"{c.text(t)}"),
+    };
+    thaw(m, &mut at)
+}
+
+// The value whose rows of `Code::fixed` start at `at`.
+pub fn fixed(m: &mut Machine, at: u32) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+    let at = usize::from(at);
+    thaw(m, &mut at)
+}
+
+// The value whose rows start at `at`, which goes past them.
+fn thaw(m: &mut Machine, at: &mut usize) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+    let c = m.code;
+    let row = c.fixed[*at];
+    *at += 1;
+    let parts = |m: &mut Machine, n: u32| {
+        let out: Buf<Value> = Buf::new();
+        for _ in 0..n { out.push(thaw(m, at)) };
+        out
+    };
+    match row {
+        Fixed::Scalar(v) => v,
+        Fixed::View(t) => bytes::written(m, t),
+        Fixed::Bytes(t) => {
+            m.pay(u64::try_from(c.text(t).len() / 512) ?? 0);
+            let o = m.mem.bytes_text(Is::Array(U8), t);
+            begun(m, o);
+            Value::Obj(o)
+        },
+        Fixed::Data(s) => {
+            let vals = parts(m, c.shape(s).arity);
+            Value::Obj(own::stored(m, Is::Data(s), &vals))
+        },
+        Fixed::Array(t, n) => {
+            let vals = parts(m, n);
+            array::made(m, &vals, t)
+        },
+        Fixed::Same(t, n) => {
+            let vals: Buf<Value> = Buf::new();
+            let from = *at;
+            for _ in 0..n {
+                *at = from;
+                vals.push(thaw(m, at))
+            };
+            array::made(m, &vals, t)
+        },
+        Fixed::Cell => {
+            let v = thaw(m, at);
+            sync::new_cell(m, v)
+        },
+    }
+}
+
+// A borrow of the storage of constant `k`, which its first borrow makes.
+pub fn lent(m: &mut Machine, k: Row<Constant>, how: Mutability) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let known: Option<ObjId> = m.statics.get(k).copied();
+    let o = known ?? {
+        let v = value(m, k);
+        let o = m.mem.make(Is::Static, &[v]);
+        let row = m.mem.obj_mut(o);
+        row.lent = true;
+        row.leaked = true;
+        begun(m, o);
+        m.statics.insert(k, o);
+        o
+    };
+    Value::Ref(o.at(0), m.ways.plain(how is Mut))
+}

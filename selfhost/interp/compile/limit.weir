@@ -1,0 +1,166 @@
+// The limits a program writes, a row of the code each: of a function, of a `within` block and of the
+// type a closure is handed at (docs/core.md R-Residual, R-Envelope). What one admits is
+// check::limits's to find, but for its A edges, which the checker judges elsewhere.
+use std::buf::{Buf};
+use std::string::{Display, Fmt, String, joined};
+use ast;
+use ast::{BoundExpr, BoundNames, BoundTerm, GroundAtom, GroundSpec, Item, Program};
+use check::decl::{HandlerId, Item as Declared};
+use check::limits::{admits_of, bit, limits};
+use elab::name::{Name};
+use interp::code::{Limit, Op, Reg};
+use interp::compile::constant::{counted};
+use interp::compile::cx::{Cx};
+use interp::value::{TextId};
+use print_ty::{bound_expr};
+use table::{Row, Span, put, rows};
+
+// Reads the limits that `ps` declare, and those that their ops' parameters write.
+pub fn read(cc: &mut Cx, ps: &[&Program]) with Alloc, Panic {
+    limits(&mut cc.decls, ps);
+    cc.aborts.resize(cc.decls.prog.limits.len(), true);
+    // A limit may name one declared after it.
+    let more = true;
+    while more {
+        more = false;
+        for p in ps {
+            for i in &p.items {
+                let Item::Limit(d) = i else { continue };
+                let Some(l) = named(cc, &d.name) else { continue };
+                if cc.aborts[l] && !aborts(cc, &d.expr) {
+                    cc.aborts[l] = false;
+                    more = true
+                }
+            }
+        }
+    };
+    for p in ps { for i in &p.items { if let Item::Effect(d) = i { ops(cc, d) } } }
+}
+
+fn named(cc: &mut Cx, n: &String) -> Option<usize> with Alloc, Panic {
+    let n = cc.name(n);
+    let Some(Declared::Limit(l)) = cc.decls.prog.item(n) else { return None };
+    Some(usize::from(l.0))
+}
+
+// Whether an abort may leave what `b` limits.
+fn aborts(cc: &mut Cx, b: &BoundExpr) -> Bool with Alloc, Panic {
+    for t in &b.terms {
+        match t {
+            BoundTerm::Named(n) => if let Some(l) = named(cc, n) {
+                if !cc.aborts[l] { return false }
+            },
+            BoundTerm::Parts(_, _, Some(e)) => if !e.a { return false },
+            BoundTerm::Parts(_, _, None) => (),
+        }
+    };
+    true
+}
+
+// Notes which parameters of the ops of `d` limit the closure they are given.
+fn ops(cc: &mut Cx, d: &ast::EffectDecl) with Alloc, Panic {
+    let n = cc.name(&d.name);
+    let Some(Declared::Effect(e)) = cc.decls.prog.item(n) else { return };
+    let to = cc.decls.prog.effect(e).ops;
+    if to.count() != d.ops.len() { return };
+    for o in &d.ops, i in 0.. {
+        let params = rows(&cc.decls.prog.ops, to)[i].params;
+        for p in &o.params, k in params.at.. {
+            if let ast::Ty::Fn(f) = &p.ty {
+                if let Some(b) = &f.limit {
+                    let l = row(cc, b);
+                    cc.limited.insert(k, l);
+                }
+            }
+        }
+    }
+}
+
+struct Shown(&BoundExpr);
+
+impl Display for Shown {
+    fn fmt(&self) with Fmt {
+        bound_expr(self.0)
+    }
+}
+
+struct Fact(&ast::Require);
+
+impl Display for Fact {
+    fn fmt(&self) with Fmt {
+        self.0.write()
+    }
+}
+
+// The texts of the facts `rs`, for a report; the `const`s they name are to be evaluated.
+pub fn required(cc: &mut Cx, rs: &Buf<ast::Require>) -> Span<TextId> with Alloc, Panic {
+    let ts: Buf<TextId> = Buf::new();
+    for r in rs {
+        ts.push(cc.say(String::from_fmt(&Fact(r)).as_bytes()));
+        for t in [&r.lhs, &r.rhs] {
+            for k in &t.consts {
+                let n = cc.name(&k.name);
+                counted(cc, n)
+            }
+        }
+    };
+    put(&mut cc.out.facts, &ts)
+}
+
+// The row of limit `b`.
+pub fn row(cc: &mut Cx, b: &BoundExpr) -> Row<Limit> with Alloc, Panic {
+    let admits = admits_of(&mut cc.decls, b);
+    let aborts = aborts(cc, b);
+    let text = cc.say(String::from_fmt(&Shown(b)).as_bytes());
+    cc.out.limits.push(Limit { admits, aborts, text })
+}
+
+// What the body of a `dyn` literal that takes `cs` may do by itself: what their effects do, and
+// `diverge`.
+pub fn boxed(cc: &mut Cx, cs: &Buf<ast::CapParam>) -> Limit with Alloc, Panic {
+    let names: Buf<String> = Buf::new();
+    for c in cs { names.push(c.effect.clone()) };
+    only(cc, names)
+}
+
+// What the code of the clauses of canonical handler `h` may do by itself: what the effects of its
+// capabilities and of its trait's rows do, and `diverge`.
+pub fn canonical(cc: &mut Cx, h: HandlerId) -> Limit with Alloc, Panic {
+    let h = cc.decls.prog.handler(h);
+    let met: Buf<Name> = Buf::new();
+    for p in rows(&cc.decls.prog.caps, h.caps) {
+        if let Some(t) = p.ty { met.push(cc.decls.prog.effect(t.effect).name) }
+    };
+    if let Some(e) = h.effect {
+        for o in rows(&cc.decls.prog.ops, cc.decls.prog.effect(e.effect).ops) {
+            met.extend_from_slice(rows(&cc.decls.prog.names, o.row ?? continue))
+        }
+    };
+    let names: Buf<String> = Buf::new();
+    for n in &met { names.push(String::from_utf8_lossy(cc.decls.names.text(*n))) };
+    only(cc, names)
+}
+
+// The limit to the effects `ns` and `diverge`, told by the effects that declare its ops.
+fn only(cc: &mut Cx, ns: Buf<String>) -> Limit with Alloc, Panic {
+    let ground = GroundSpec { except: false, atoms: bit(GroundAtom::Diverge) };
+    let terms: Buf<BoundTerm> = Buf::new();
+    terms.push(BoundTerm::Parts(Some(BoundNames::Only(ns)), Some(ground), None));
+    let admits = admits_of(&mut cc.decls, &BoundExpr { terms });
+    let told: Buf<String> = Buf::new();
+    for &e in rows(&cc.decls.prog.effect_ids, admits.listed) {
+        let n = String::from_utf8_lossy(cc.decls.names.text(cc.decls.prog.effect(e).name));
+        if !told.contains(&n) { told.push(n) }
+    };
+    told.sort_by(|a, b| a < b);
+    let text = String::from_fmt(f"names only {{{joined(&told, ", ")}}} ground {{diverge}}");
+    Limit { admits, aborts: true, text: cc.say(text.as_bytes()) }
+}
+
+// The value in `r` is handed at the written type `t`.
+pub fn handed(cc: &mut Cx, r: Reg, t: &ast::Ty) with Alloc, Panic {
+    let ast::Ty::Fn(f) = t else { return };
+    let Some(b) = &f.limit else { return };
+    let l = row(cc, b);
+    cc.emit(Op::Hand(r, l));
+}

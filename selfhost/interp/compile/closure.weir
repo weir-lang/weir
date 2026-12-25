@@ -1,0 +1,266 @@
+// Closure literals: a proc for each, what it captures, and `dyn` and `par`, which take one (docs/core.md
+// R-Closure, R-Dyn, R-Par).
+use std::buf::{Buf};
+use std::set::{HashSet};
+use std::string::{String};
+use ast;
+use ast::{Block, Expr, Guard};
+use check::types::{ERROR, FnTy, FnTyId, Inst, Region, Ty, TyId, UNIT};
+use elab::name;
+use elab::name::{Name};
+use interp::code::{Lambda, Moved, Op, ParAt, ProcId, RESULT, Reg, What};
+use interp::compile::call;
+use interp::compile::call::{bind_caps, body, params};
+use interp::compile::cx::{Around, Bind, Cx, Here, Seen, count};
+use interp::compile::expr::{ended, expr};
+use interp::compile::flow::{local};
+use interp::compile::identity;
+use interp::compile::limit;
+use interp::compile::uses::{bare, named, settled, supplied};
+use interp::value::{Value};
+use place::{NOWHERE};
+use table::{List, Row, Span, put};
+
+pub fn literal(cc: &mut Cx, c: &ast::Closure, to: Reg) -> TyId with Alloc, Panic {
+    let row = lambda(cc, c);
+    cc.emit(Op::Lambda(to, row));
+    let f = signature(cc, c);
+    cc.decls.types.of(Ty::Fn(f))
+}
+
+// The type of literal `c`, as far as a call of it needs it: what it takes and answers.
+fn signature(cc: &mut Cx, c: &ast::Closure) -> FnTyId with Alloc, Panic {
+    let params: Buf<TyId> = Buf::new();
+    for p in &c.params { params.push(cc.written(&p.ty)) };
+    let params = cc.decls.types.list(&params);
+    let ret = cc.written(&c.ret);
+    let called = List(0);
+    cc.decls.types.fn_id(FnTy { called, regions: 0, caps: List(0), params, ret, portable: false })
+}
+
+// The literal `c`: a proc of its own, which takes the locals and capabilities around it that it
+// names, then its own capabilities and its arguments. What it moves in is its own, so it comes last of
+// what it captures, for the proc to end it as it does its arguments.
+pub fn lambda(cc: &mut Cx, c: &ast::Closure) -> Row<Lambda> with Alloc, Panic {
+    let used = named(&mut cc.decls.names, &c.body);
+    // A name of the literal's own hides the one around it.
+    for p in &c.params {
+        let n = cc.name(&p.name);
+        used.remove(&n);
+    };
+    for p in &c.caps {
+        let n = cc.name(&p.name);
+        used.remove(&n);
+    };
+    let moved: Buf<Name> = Buf::new();
+    for x in &c.moves {
+        moved.push(cc.name(&x.name));
+        if let Some(Guard::Block(g)) = &x.guard {
+            for n in &named(&mut cc.decls.names, g) {
+                used.insert(*n);
+            }
+        }
+    };
+    let supply = supplied(&mut cc.decls.names, &c.body);
+    let captures = captured(cc, &used, &moved, supply);
+    let own = count(captures.len() - moved.len());
+    let around = enter(cc, &captures, &c.body);
+    let scope = cc.decls.open();
+    let said = identity::said(cc, c);
+    cc.here.ret = cc.written(&c.ret);
+    cc.here.first = Reg(own + 1);
+    bind_caps(cc, &c.caps);
+    if moved.is_empty() { cc.here.first = cc.mark() };
+    params(cc, &c.params);
+    let p = coded(cc, &c.body, What::Closure, count(c.params.len()));
+    let lost = replace(&mut cc.here.lost, HashSet::new());
+    let types = cc.here.types;
+    leave(cc, around);
+    cc.decls.close(scope);
+    cc.out.procs.at_mut(p).signed = identity::signed(cc, said, lost, types);
+    let moves: Buf<Moved> = Buf::new();
+    for x in &c.moves, i in 0u32.. {
+        let guard = if let Some(g) = &x.guard { Some(guarded(cc, &captures, g)) } else { None };
+        moves.push(Moved { nth: own + i, guard })
+    };
+    row(cc, p, &captures, &moves, count(c.caps.len()))
+}
+
+// The names around the code that `used` names, each as it is bound there, and for `supply` every
+// capability, the outermost first: in the order of their text; then those of `moved`, in their own.
+fn captured(cc: &mut Cx, used: &HashSet<Name>, moved: &Buf<Name>, supply: Bool) -> Buf<Seen> with
+    Alloc,
+    Panic,
+{
+    let out: Buf<Seen> = Buf::new();
+    let met: HashSet<Name> = HashSet::new();
+    for s in cc.here.seen.iter().rev() {
+        if s.is is Bind::Active || moved.contains(&s.name) { continue };
+        let wanted = used.contains(&s.name)
+            || match s.is {
+                Bind::Cap(_, Some(e)) => {
+                    used.contains(&name::NONE) && cc.decls.prog.effect(e.effect).regional
+                },
+                _ => false,
+            };
+        let first = met.insert(s.name);
+        // One that another hides may still end a value.
+        if first && wanted || supply && s.is is Bind::Cap(_, _) { out.push(*s) }
+    };
+    out.reverse();
+    out.sort_by(|a, b| cc.text(a.name) < cc.text(b.name));
+    for &n in moved {
+        // A name of no local is met where the literal is evaluated.
+        let is = cc.lookup(n) ?? Bind::Local(RESULT, ERROR);
+        out.push(Seen { name: n, is })
+    };
+    out
+}
+
+// Starts a proc inside the code around, which it answers: it takes `captures` first, and `b` is what
+// it runs.
+fn enter(cc: &mut Cx, captures: &Buf<Seen>, b: &Block) -> Here with Alloc, Panic {
+    let inner = Here::new(replace(&mut cc.here.inst, Inst::new()), ERROR);
+    inner.handler = cc.here.handler;
+    inner.own = cc.here.own;
+    inner.line = cc.here.line;
+    inner.settled = settled(&mut cc.decls.names, b);
+    // Taken in the order of `captures`, in scope as they are around: what ends a value takes the
+    // innermost capability first.
+    let nested: Buf<(usize, usize)> = Buf::new();
+    for s in captures, i in 0.. {
+        let at = cc.here.seen.position(|x| x.name == s.name && is_same(x.is, s.is));
+        nested.push((at ?? cc.here.seen.len(), i))
+    };
+    nested.sort_by(|a, b| a.0 < b.0 || a.0 == b.0 && a.1 < b.1);
+    let first = inner.next;
+    inner.next += count(captures.len());
+    inner.most = inner.next;
+    for &(_, i) in &nested {
+        let s = captures[i];
+        let at = Reg(first + count(i));
+        let is = match s.is {
+            Bind::Local(_, ty) => {
+                inner.settled.insert(s.name);
+                Bind::Local(at, ty)
+            },
+            Bind::Cap(_, e) => Bind::Cap(at, e),
+            Bind::Active => Bind::Active,
+        };
+        inner.seen.push(Seen { name: s.name, is });
+        // An owner active where the literal is written is so wherever it is called.
+        if cc.is_active(s.name) { inner.seen.push(Seen { name: s.name, is: Bind::Active }) }
+    };
+    inner.first = Reg(inner.next);
+    replace(&mut cc.here, inner)
+}
+
+// Whether two names in scope of one proc are bound to one register.
+fn is_same(a: Bind, b: Bind) -> Bool {
+    match (a, b) {
+        (Bind::Local(x, _), Bind::Local(y, _)) => x == y,
+        (Bind::Cap(x, _), Bind::Cap(y, _)) => x == y,
+        _ => false,
+    }
+}
+
+// Goes on with the code `around` the proc just compiled.
+fn leave(cc: &mut Cx, around: Here) with Alloc {
+    let around = around;
+    around.inst = replace(&mut cc.here.inst, Inst::new());
+    cc.here = around
+}
+
+// The proc of the code entered, which takes what is bound so far and runs `b`.
+fn coded(cc: &mut Cx, b: &Block, what: What, args: u32) -> ProcId with Alloc, Panic {
+    let takes = cc.here.next - 1;
+    body(cc, b);
+    let p = cc.proc(name::NONE, what);
+    cc.finish(p, takes, args);
+    p
+}
+
+// The proc of `g`, which consumes one of `captures` in a task that never starts.
+fn guarded(cc: &mut Cx, captures: &Buf<Seen>, g: &Guard) -> ProcId with Alloc, Panic {
+    match g {
+        Guard::Block(b) => {
+            let around = enter(cc, captures, b);
+            cc.here.ret = UNIT;
+            cc.here.around.push(Around::Guard);
+            let p = coded(cc, b, What::Closure, 0);
+            leave(cc, around);
+            p
+        },
+        Guard::Canonical(n) => {
+            let none = Block { stmts: Buf::new(), tail: None, end: 0 };
+            let around = enter(cc, captures, &none);
+            cc.here.ret = UNIT;
+            let takes = cc.here.next - 1;
+            let row = ended(cc, n, &None, RESULT);
+            cc.emit(Op::Consume(row));
+            cc.lit(RESULT, Value::Unit);
+            cc.emit(Op::Return);
+            let p = cc.proc(name::NONE, What::Closure);
+            cc.finish(p, takes, 0);
+            leave(cc, around);
+            p
+        },
+    }
+}
+
+// The row of a literal whose code is `p`.
+fn row(
+    cc: &mut Cx,
+    p: ProcId,
+    captures: &Buf<Seen>,
+    moves: &Buf<Moved>,
+    caps: u32,
+) -> Row<Lambda> with Alloc, Panic {
+    let from: Buf<Reg> = Buf::new();
+    for s in captures { if let Bind::Local(r, _) | Bind::Cap(r, _) = s.is { from.push(r) } };
+    let captures = put(&mut cc.out.regs, &from);
+    let moves = put(&mut cc.out.moved, moves);
+    cc.out.lambdas.push(Lambda { proc: p, captures, moves, caps, scope: Span::none() })
+}
+
+// `dyn[c] fn …`: the literal boxed by `c`.
+pub fn dynamic(cc: &mut Cx, d: &ast::DynExpr, to: Reg) -> TyId with Alloc, Panic {
+    let Expr::Closure(c) = bare(&d.closure) else { return cc.ill("`dyn` boxes a closure literal") };
+    let cap = cc.temp();
+    call::cap(cc, &d.cap, cap);
+    let l = lambda(cc, c);
+    let scope = cc.caps_in();
+    let boxed = Some(limit::boxed(cc, &c.caps));
+    let row = cc.out.lambdas.at_mut(l);
+    row.scope = scope;
+    row.boxed = boxed;
+    cc.emit(Op::Dyn(to, l, cap));
+    cc.free(cap);
+    let f = signature(cc, c);
+    cc.decls.types.of(Ty::Dyn(Region::Heap, d.mutability, d.holds, f))
+}
+
+// `par[c] i in 0..n { … }`: its body is a proc that takes `i`, and shares what it names of the code
+// around with the other branches.
+pub fn par(cc: &mut Cx, p: &ast::ParExpr, to: Reg) -> TyId with Alloc, Panic {
+    let from = cc.temps(2);
+    let ty = expr(cc, &p.n, None, from.after(1));
+    call::cap(cc, &ast::CapArg::Name(p.cap.clone(), NOWHERE), from);
+    let used = named(&mut cc.decls.names, &p.body);
+    let supply = supplied(&mut cc.decls.names, &p.body);
+    let captures = captured(cc, &used, &Buf::new(), supply);
+    let around = enter(cc, &captures, &p.body);
+    cc.here.ret = UNIT;
+    cc.here.around.push(Around::Branch);
+    let i = cc.temp();
+    let n = cc.name(&p.var);
+    local(cc, n, i, ty);
+    let proc = coded(cc, &p.body, What::Branch, 1);
+    leave(cc, around);
+    let lambda = row(cc, proc, &captures, &Buf::new(), 0);
+    let op = cc.decls.names.of(b"start");
+    let row = cc.out.pars.push(ParAt { from, to, lambda, op });
+    cc.emit(Op::Par(row));
+    cc.free(from);
+    UNIT
+}

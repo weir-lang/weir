@@ -1,0 +1,116 @@
+// Bytes, each set or not: the storage of the byte arrays and raw bytes of a run, read and written a run
+// at a time. One never set, or whose value left, is told from every value by a bit beside it.
+use std::buf::{Buf};
+use std::clone::{Clone};
+use std::slice::{copy_within};
+
+// What new cells are copied from, a page at a time.
+const ZEROS: [u8; 4096] = [0; 4096];
+
+pub struct Cells {
+    bytes: Buf<u8>,
+    // Whether each is set, 64 to a word.
+    known: Buf<u64>,
+}
+
+impl Clone for Cells {
+    fn clone(&self) -> Cells with Alloc {
+        Cells { bytes: Buf::from_slice(&self.bytes), known: Buf::from_slice(&self.known) }
+    }
+}
+
+impl Cells {
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+// The bits of a word that cell `lo` is in, for the cells from it up to `end`, and how many those are.
+fn part(lo: usize, end: usize) -> (u64, usize) {
+    let from = lo % 64;
+    let n = (64 - from).min(end -| lo);
+    let bits = if n == 64 { u64::MAX } else { (1u64 << (n.wrap::<u32>() & 63)) -% 1 };
+    (bits << (from.wrap::<u32>() & 63), n)
+}
+
+impl Cells {
+    pub fn new() -> Cells with Alloc {
+        Cells { bytes: Buf::new(), known: Buf::new() }
+    }
+
+    // `n` more, none set: the place of the first.
+    pub fn more(&mut self, n: usize) -> usize with Alloc, Panic {
+        let at = self.bytes.len();
+        let left = n;
+        while 0 < left {
+            let k = left.min(ZEROS.len());
+            self.bytes.extend_from_slice(&ZEROS[..k]);
+            left -= k
+        };
+        self.known.resize((at + n).div_ceil(64), 0);
+        at
+    }
+
+    pub fn get(&self, i: usize) -> Option<u8> with Panic {
+        if self.known[i / 64] & part(i, i + 1).0 == 0 { None } else { Some(self.bytes[i]) }
+    }
+
+    pub fn set(&mut self, i: usize, b: u8) with Panic {
+        self.bytes[i] = b;
+        self.known[i / 64] |= part(i, i + 1).0
+    }
+
+    // The `n` from `lo` on are each `b`.
+    pub fn fill(&mut self, lo: usize, n: usize, b: u8) with Panic {
+        let (i, end) = (lo, lo + n);
+        while b == 0 && i < end {
+            let k = (end - i).min(ZEROS.len());
+            self.bytes[i..i + k].copy_from_slice(&ZEROS[..k]);
+            i += k
+        };
+        self.bytes[i..end].fill(b);
+        self.mark(lo, n, true)
+    }
+
+    pub fn write(&mut self, lo: usize, b: &[u8]) with Panic {
+        self.bytes[lo..lo + b.len()].copy_from_slice(b);
+        self.mark(lo, b.len(), true)
+    }
+
+    // The `n` from `lo` on are not set.
+    pub fn wipe(&mut self, lo: usize, n: usize) with Panic {
+        self.mark(lo, n, false)
+    }
+
+    // The `n` from `lo` on, if each is set.
+    pub fn read(&self, lo: usize, n: usize) -> Option<&[u8]> with Panic {
+        let (i, end) = (lo, lo + n);
+        while i < end {
+            let (bits, k) = part(i, end);
+            if self.known[i / 64] & bits != bits { return None };
+            i += k
+        };
+        Some(&self.bytes[lo..end])
+    }
+
+    // The `n` from `lo` on, set or not, are at `to` too.
+    pub fn copy(&mut self, lo: usize, n: usize, to: usize) with Panic {
+        copy_within(&mut self.bytes[..], lo, lo + n, to);
+        for i in 0..n {
+            let (from, bit) = (lo + i, part(to + i, to + i + 1).0);
+            let set = self.known[from / 64] & part(from, from + 1).0 != 0;
+            let w = &mut self.known[(to + i) / 64];
+            *w = if set { *w | bit } else { *w & !bit }
+        }
+    }
+
+    fn mark(&mut self, lo: usize, n: usize, set: Bool) with Panic {
+        let (i, end) = (lo, lo + n);
+        while i < end {
+            let (bits, k) = part(i, end);
+            let w = &mut self.known[i / 64];
+            *w = if set { *w | bits } else { *w & !bits };
+            i += k
+        }
+    }
+}

@@ -1,0 +1,221 @@
+// What a run computes with: a value is 32 bytes of plain numbers, copied freely, and what it stands
+// for is a row of a table named by its id. Moving, ending and destroying one is what code does with
+// the row, never what copying the 32 bytes does.
+//
+// Every place of a run but a register is a slot of an object: a borrow, a raw pointer, a view and a
+// box all name one the same way, `At`, so there is one kind of address and one way to reach it.
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::id::{DeriveId, Id};
+use std::test::{assert};
+use check::types::{TyId};
+use interp::code::{Reg};
+use interp::machine::{Machine};
+use interp::state::task::{Crowd, Key};
+use table::{Row};
+use token::{FloatTy, IntTy};
+
+// A run of storage: a struct, an array, what a box or a region holds, a handler's state, a local
+// that is borrowed.
+pub struct ObjId(pub u32): forget copy;
+
+// A handler's instance: what a capability is.
+pub struct InstId(pub u32): forget copy;
+
+// A region: the heap, an owner's or an allocator's.
+pub struct AreaId(pub u32): forget copy;
+
+// A frame of a stack, and the code activation it belongs to.
+pub struct FrameId(pub u32): forget copy;
+
+pub struct ActId(pub u32): forget copy;
+
+pub struct ContId(pub u32): forget copy;
+
+pub struct ClosureId(pub u32): forget copy;
+
+// A queue, a table of continuations, an atomic and a mutex.
+pub struct QueueId(pub u32): forget copy;
+
+pub struct BoardId(pub u32): forget copy;
+
+pub struct CellId(pub u32): forget copy;
+
+pub struct MutexId(pub u32): forget copy;
+
+// Text a program made or wrote, by its number (interp::memory).
+pub struct TextId(pub u32): forget copy;
+
+// How a borrow was made, the handlers whose states it was made through, and which marked parameter
+// it comes from (interp::way).
+pub struct WayId(pub u32): forget copy;
+
+pub struct StatesId(pub u32): forget copy;
+
+pub struct Tag(pub u32): forget copy;
+
+impl Id for ObjId = DeriveId;
+impl Eq for ObjId = DeriveEq;
+impl Hash for ObjId = DeriveHash;
+impl Id for InstId = DeriveId;
+impl Eq for InstId = DeriveEq;
+impl Hash for InstId = DeriveHash;
+impl Id for AreaId = DeriveId;
+impl Eq for AreaId = DeriveEq;
+impl Hash for AreaId = DeriveHash;
+impl Id for FrameId = DeriveId;
+impl Eq for FrameId = DeriveEq;
+impl Id for ActId = DeriveId;
+impl Eq for ActId = DeriveEq;
+impl Id for ContId = DeriveId;
+impl Eq for ContId = DeriveEq;
+impl Id for ClosureId = DeriveId;
+impl Id for TextId = DeriveId;
+impl Eq for TextId = DeriveEq;
+impl Id for WayId = DeriveId;
+impl Eq for WayId = DeriveEq;
+impl Hash for WayId = DeriveHash;
+impl Id for StatesId = DeriveId;
+impl Eq for StatesId = DeriveEq;
+impl Hash for StatesId = DeriveHash;
+impl Eq for Tag = DeriveEq;
+impl Id for QueueId = DeriveId;
+impl Eq for QueueId = DeriveEq;
+impl Hash for QueueId = DeriveHash;
+impl Id for BoardId = DeriveId;
+impl Eq for BoardId = DeriveEq;
+impl Hash for BoardId = DeriveHash;
+impl Id for CellId = DeriveId;
+impl Eq for CellId = DeriveEq;
+impl Hash for CellId = DeriveHash;
+impl Id for MutexId = DeriveId;
+impl Eq for MutexId = DeriveEq;
+impl Hash for MutexId = DeriveHash;
+
+pub const HEAP: AreaId = AreaId(0);
+
+// Slot `slot` of object `obj`.
+pub struct At: forget copy {
+    pub obj: ObjId,
+    pub slot: u32,
+}
+
+impl Eq for At = DeriveEq;
+impl Hash for At = DeriveHash;
+
+impl ObjId {
+    pub fn at(self, slot: u32) -> At {
+        At { obj: self, slot }
+    }
+}
+
+// What a reference may do and when it was made: `epoch` is the run's count of writes then. Only
+// interp::way makes one.
+pub struct Access: forget copy {
+    pub epoch: u32,
+    pub way: WayId,
+    pub tag: Tag,
+}
+
+// A raw pointer to storage of the run's: its slot, which a step may take past the storage and back,
+// the mark in its low address bits, and what it was taken from.
+pub struct Pointer: forget copy {
+    pub obj: ObjId,
+    pub mark: u32,
+    pub slot: u64,
+    pub way: WayId,
+    pub tag: Tag,
+}
+
+impl Pointer {
+    pub fn new(a: At, by: Access) -> Pointer {
+        Pointer { obj: a.obj, mark: 0, slot: u64::from(a.slot), way: by.way, tag: by.tag }
+    }
+
+    // What it was taken from. A pointer has no epoch: no write ends it.
+    pub fn by(self) -> Access {
+        Access { epoch: 0, way: self.way, tag: self.tag }
+    }
+
+    pub fn based(self, by: Access) -> Pointer {
+        Pointer { way: by.way, tag: by.tag, ..self }
+    }
+
+    // The slot it is at, which its storage is known to have.
+    pub fn at(self) -> At {
+        self.obj.at(self.slot.wrap::<u32>())
+    }
+}
+
+pub enum Value: forget copy {
+    // What a register or a slot holds that holds nothing: never set, moved out of, or ended.
+    Void,
+    Unit,
+    Int(i64),
+    // A fixed-width integer, sign- or zero-extended to 64 bits.
+    Num(IntTy, u64),
+    // An `f32` or `f64` by its bits, an `f32`'s the low 32.
+    Float(FloatTy, u64),
+    Bool(Bool),
+    Char(char),
+    Str(TextId),
+    // A struct, a variant, an array or a vector, held in place: the holder's slot is this value,
+    // and its parts are the object's.
+    Obj(ObjId),
+    // An owned box, of which the object's one slot is the contents; a `dyn` box's is its closure.
+    Box(ObjId),
+    // A handle of a counted cell.
+    Rc(ObjId),
+    Ref(At, Access),
+    // `.1` elements of an array, a raw allocation or static bytes, from `.0` on.
+    View(At, u32, Access),
+    Ptr(Pointer),
+    // One to no storage of the run's, at address `.0`: null at 0, else what C handed out.
+    Addr(u64, u32),
+    // A storage block: `.1` bytes from `.0` on.
+    Mem(At, u32),
+    // Node `.1` of a pool, made the `.2`th time.
+    Gen(AreaId, u32, u32),
+    Fun(ClosureId),
+    Cap(InstId),
+    Cont(ContId),
+    Queue(QueueId),
+    Slots(BoardId),
+    // Slot, or group, `.1` of table `.0`.
+    Waker(BoardId, Row<Key>),
+    Group(BoardId, Row<Crowd>),
+    Fd(u32),
+    Atomic(CellId),
+    Mutex(MutexId),
+    Owner(AreaId),
+    // `let x: T = uninit;`.
+    Uninit(TyId),
+    // Of a register alone: a local that is borrowed or captured lives in an object's one slot.
+    Local(ObjId),
+    // Of a register alone: `self`, a handler's state or the struct whose glue runs, reached by its
+    // fields.
+    Whole(ObjId),
+}
+
+const _: Unit = assert(size_of::<Value>() == 32, "a value is not 32 bytes");
+
+impl Value {
+    // Goes to register `r` of the running code.
+    pub fn to(self, m: &mut Machine, r: Reg) with Panic {
+        m.set(r, self)
+    }
+
+    // The `usize` `n`.
+    pub fn count(n: u64) -> Value {
+        Value::Num(IntTy::Usize, n)
+    }
+
+    // Whether it is its bits alone: it owns nothing, names nothing and ends without a word.
+    pub fn is_scalar(self) -> Bool {
+        self is Unit | Int(_) | Num(_, _) | Float(_, _) | Bool(_) | Char(_) | Str(_)
+    }
+
+    // The object whose storage is this value's own, which ends with it.
+    pub fn held(self) -> Option<ObjId> {
+        if let Obj(o) = self { Some(o) } else { None }
+    }
+}

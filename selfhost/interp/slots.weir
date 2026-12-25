@@ -1,0 +1,633 @@
+// Tables of continuations: wakers' keys, the ready ones, labels and groups (docs/core.md R-Device,
+// R-FrameAlloc). What the device has in flight under a table's keys is interp::device's.
+use std::buf::{Buf};
+use std::deque::{Deque};
+use std::id::{Table};
+use ast::{Dispatch};
+use builtin::{Slot};
+use interp::code::{Builtin, Layout};
+use interp::device;
+use interp::machine::{Captured, Machine, Mode, Next, Of, On};
+use interp::place;
+use interp::place::{Found, Spot};
+use interp::state::task::{Board, Crowd, Job, Key, Rest, Wait};
+use interp::stop::{Stopped, halt, ill};
+use interp::strand::{Sync, synced};
+use interp::task;
+use interp::task::{asks, gives_back, rests};
+use interp::thread::{after, block};
+use interp::value::{BoardId, ContId, InstId, Value};
+use interp::watch::{Noted, Shared, Watch};
+use interp::way::{OPEN};
+use interp::world::{Choose, World};
+use table::{Row};
+
+// The bytes of a table's state, and of a slot of its array (rt.c `WeirSlotsRt`, `WeirSlot`).
+const STATE: u64 = 9016;
+const SLOT: u64 = 160;
+
+// The chunk of a slot array that holds slot `i`: 8 slots, then as many again each time.
+fn chunk_of(i: u32) -> u32 with Panic {
+    if i < 8 { 0 } else { 32 - (i >> 3).leading_zeros() }
+}
+
+fn chunk_bytes(c: u32) -> u64 with Panic {
+    (if c == 0 { 8 } else { 8 << (c - 1) }) * SLOT
+}
+
+// `slots[c]()`, whose storage comes through `i`.
+pub fn new(m: &mut Machine, i: InstId) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    asks(m, i, Layout { size: STATE, align: 8 }, Rest::Table(i))
+}
+
+// The table whose state block is `state`.
+pub fn made(m: &mut Machine, backing: InstId, state: Value) -> Value with Alloc, Panic {
+    let t = m.tasks.boards.push(Board {
+        keys: Table::new(),
+        ready: Deque::new(),
+        completed: Buf::new(),
+        hands: Buf::new(),
+        labels: Buf::new(),
+        running: 0,
+        killed: Buf::new(),
+        groups: Table::new(),
+        stopping: false,
+        dropped: false,
+        backing,
+        chunks: Buf::new(),
+        state,
+        made: 0,
+        used: 0,
+    });
+    Value::Slots(t)
+}
+
+fn board(m: &mut Machine, t: BoardId) -> &mut Board with Panic {
+    m.tasks.boards.at_mut(t)
+}
+
+// The one table in the state of `i`, which its tasks are of.
+pub fn table_of(m: &Machine, i: InstId) -> Option<BoardId> with Panic {
+    let o = m.inst(i).state?;
+    let found: Option<BoardId> = None;
+    for slot in 0..m.mem.obj(o).len {
+        if let Value::Slots(t) = m.mem.get(o.at(slot)) {
+            if found.is_some() { return None };
+            found = Some(t)
+        }
+    };
+    found
+}
+
+// The table of `i` whose tasks may run on several threads: a `cross` handler's.
+pub fn crossed(m: &Machine, i: InstId) -> Option<BoardId> with Panic {
+    let c = m.code;
+    let Of::Handler(h) = m.inst(i).of else { return None };
+    if !(c.prog.handler(c.handler(h).decl).dispatch is Dispatch::Cross) { return None };
+    table_of(m, i)
+}
+
+// Whether table `t` holds a continuation, so that giving it up gives one up.
+pub fn holds(m: &Machine, t: BoardId) -> Bool with Panic {
+    let b = m.tasks.boards.at(t);
+    !b.ready.is_empty()
+        || b.hands.iter().any(|h| h.is_some())
+        || b.first_parked().is_some()
+        || b.groups.iter().any(|g| g.joiner.is_some())
+        || device::flies(m, t)
+}
+
+// The table that `v` is or borrows.
+pub fn table(m: &Machine, v: Value) -> BoardId with Alloc, Panic, Throw<Stopped> {
+    let Value::Slots(t) = task::followed(m, v).0 else {
+        ill("a value is not a continuation table")
+    };
+    t
+}
+
+// The built-in `op` of a table, on `args`.
+pub fn call(
+    m: &mut Machine,
+    op: Slot,
+    b: Builtin,
+    args: &Buf<Value>,
+    caps: &Buf<Value>,
+) -> Next with Alloc, Panic, Throw<Stopped>, Watch, Choose, World {
+    let (v, at) = task::followed(m, args[0]);
+    let Value::Slots(t) = v else { ill("a value is not a continuation table") };
+    if board(m, t).dropped { ill("a value is not a continuation table") };
+    let me = m.tasks.now;
+    let v = match op {
+        New => return room(m, t, false),
+        Group => return room(m, t, true),
+        Park => {
+            let k = cont(args[2]);
+            parks(m, t, args[1], k);
+            Value::Unit
+        },
+        Wake => Value::Bool(match key(t, args[1]) {
+            Some(i) => woken(m, t, i),
+            None => false,
+        }),
+        PushReady => {
+            let k = cont(args[1]);
+            m.conts.at_mut(k).label = board(m, t).label(me);
+            readied(m, t, k, None);
+            Value::Unit
+        },
+        Next => return next(m, t),
+        Take => {
+            let k = board(m, t).hand(me).take() ?? halt("`slot_take` with nothing taken");
+            let l = m.conts.at(k).label;
+            board(m, t).set_label(me, l);
+            let done = &mut board(m, t).completed;
+            if let Some(j) = done.iter().position(|w| *w == k) {
+                done.swap_remove(j);
+                unused(m, t);
+                device::taken(m, t, k)
+            };
+            return Next::Value(Value::Cont(k))
+        },
+        Done => {
+            let b = board(m, t);
+            if b.running == 0 { halt("`slot_done` with nothing running") };
+            b.running -= 1;
+            Value::Unit
+        },
+        Parked => return Next::Value(Value::Bool(board(m, t).first_parked().is_some())),
+        TakeParked => {
+            let found = board(m, t).first_parked();
+            let (i, k) = found ?? halt("`slot_take_parked` with nothing parked");
+            Watch.noted(m, Noted::Waits(None, k));
+            Value::Cont(taken(m, t, i, k))
+        },
+        JoinedParked => return Next::Value(Value::Bool(joined_parked(m, t).is_some())),
+        TakeJoinedParked => {
+            let (i, k) = joined_parked(m, t) ?? halt(
+                "`slot_take_joined_parked` with no task of a joined group parked",
+            );
+            Value::Cont(taken(m, t, i, k))
+        },
+        Label => {
+            let was = board(m, t).label(me);
+            let l = int(args[1]);
+            board(m, t).set_label(me, l);
+            Value::Int(was)
+        },
+        Killed => Value::Bool(killed(m, t)),
+        Kill => {
+            let l = int(args[1]);
+            ready_all(m, t, |m, k| m.conts.at(k).label == l);
+            cancel_all(m, t, |m, k| m.conts.at(k).label == l);
+            board(m, t).killed.push(l);
+            Value::Unit
+        },
+        Cancel => {
+            if let Some(i) = key(t, args[1]) { device::withdraw(m, t, i) };
+            Value::Unit
+        },
+        CancelAll => {
+            device::waited(m, t);
+            cancel_all(m, t, |_, _| true);
+            board(m, t).stopping = true;
+            synced(m, Sync::Stopping(t));
+            Value::Unit
+        },
+        GroupJoin => {
+            let g = group(m, t, args[1]);
+            joins(m, t, g, cont(args[2]));
+            Value::Unit
+        },
+        GroupClose => {
+            let g = group(m, t, args[1]);
+            let row = board(m, t).groups.at_mut(g);
+            if row.closed || 0 < row.live || row.joiner.is_some() {
+                halt("`slot_group_close` of a group with a task not ended")
+            };
+            row.closed = true;
+            synced(m, Sync::GroupClosed(t, g));
+            unused(m, t);
+            Value::Unit
+        },
+        GroupCancel => {
+            let g = group(m, t, args[1]);
+            group_cancel(m, t, g);
+            Value::Unit
+        },
+        GroupCancelled => Value::Bool(running_cancelled(m, t)),
+        Drop => {
+            let Some(at) = at else { ill("`slot_drop` takes a continuation table") };
+            place::take(m, Found { spot: Spot::At(at), zone: OPEN });
+            synced(m, Sync::Idle(t));
+            if holds(m, t) { halt("`slot_drop` of a table holding continuations") };
+            if device::blocked(m, t) { halt("`slot_drop` of a table with a blocking call") };
+            let b = board(m, t);
+            if b.groups.iter().any(|g| !g.closed) {
+                halt("`slot_drop` of a table with a group not closed")
+            };
+            b.dropped = true;
+            return release(m, t, 0)
+        },
+        Submit
+        | Reap
+        | ReapAt
+        | FailAt
+        | ShortAt
+        | BytesAt
+        | LabelAt
+        | Enabled
+        | Inflight => return device::slot(m, op, t, b, args, caps),
+    };
+    after(m, v)
+}
+
+fn cont(v: Value) -> ContId with Alloc, Throw<Stopped> {
+    if let Value::Cont(k) = v { k } else { ill("a value is not a continuation") }
+}
+
+fn int(v: Value) -> i64 with Alloc, Throw<Stopped> {
+    if let Value::Int(n) = v { n } else { ill("a label is not an integer") }
+}
+
+// The key of table `t` that `w` names; `None` for another table's.
+fn key(t: BoardId, w: Value) -> Option<Row<Key>> with Alloc, Throw<Stopped> {
+    let Value::Waker(u, i) = w else { ill("a value is not a `Waker`") };
+    if u == t { Some(i) } else { None }
+}
+
+// The group of table `t` that `v` is or borrows.
+pub fn group(m: &Machine, t: BoardId, v: Value) -> Row<Crowd> with Alloc, Panic, Throw<Stopped> {
+    let Value::Group(u, g) = task::followed(m, v).0 else { ill("a value is not a `Group`") };
+    if u != t { halt("a group of another table") };
+    g
+}
+
+// A slot of table `t` for a waker or a group: one freed, else one more, whose chunk is taken first
+// where it has none.
+pub fn room(m: &mut Machine, t: BoardId, for_group: Bool) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    let b = board(m, t);
+    if b.made <= b.used {
+        let k = chunk_of(b.made);
+        if b.chunks.len() <= usize::from(k) {
+            let from = b.backing;
+            let l = Layout { size: chunk_bytes(k), align: 8 };
+            return asks(m, from, l, Rest::Chunk { of: t, k, for_group })
+        };
+        b.made += 1
+    };
+    b.used += 1;
+    let v = if for_group {
+        let g = Crowd { live: 0, cancelled: false, closed: false, joiner: None };
+        Value::Group(t, b.groups.push(g))
+    } else {
+        let i = b.keys.push(Key::Empty);
+        synced(m, Sync::Freed(t, i, None));
+        Value::Waker(t, i)
+    };
+    after(m, v)
+}
+
+// Chunk `k` of table `t` came as `mem`; it goes back where another thread's came first.
+pub fn grown(m: &mut Machine, t: BoardId, k: u32, for_group: Bool, mem: Value) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    Watch.reaches(m, Shared::Table(t));
+    let b = board(m, t);
+    if b.chunks.len() == usize::from(k) {
+        b.chunks.push(mem);
+        return room(m, t, for_group)
+    };
+    let to = b.backing;
+    gives_back(m, to, mem, Rest::Room { of: t, for_group })
+}
+
+// Block `j` of the storage of table `t`, which is dropped, goes back, and then those after it: the
+// chunks and the state.
+pub fn release(m: &mut Machine, t: BoardId, j: u32) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    Watch.reaches(m, Shared::Table(t));
+    let b = board(m, t);
+    let at = usize::from(j);
+    if b.chunks.len() < at { return Next::Value(Value::Unit) };
+    let mem = b.chunks.as_slice().get(at).copied() ?? b.state;
+    let to = b.backing;
+    gives_back(m, to, mem, Rest::Release(t, j + 1))
+}
+
+fn unused(m: &mut Machine, t: BoardId) with Panic {
+    let b = board(m, t);
+    b.used = b.used.saturating_sub(1)
+}
+
+// `slot_next`: waits where none is ready and one runs, which may make another ready.
+pub fn next(m: &mut Machine, t: BoardId) -> Next with Alloc, Panic, Throw<Stopped>, Watch, Choose {
+    Watch.reaches(m, Shared::Table(t));
+    let me = m.tasks.now;
+    if board(m, t).hand(me).is_some() { halt("`slot_next` with a continuation in hand") };
+    let Some(k) = board(m, t).ready.pop_front() else {
+        if 0 < board(m, t).running {
+            rests(m, Rest::Next(t));
+            m.mode = Mode::Give(Value::Unit);
+            block(m, Wait::Next(t));
+            return Next::Go
+        };
+        synced(m, Sync::Idle(t));
+        return after(m, Value::Bool(false))
+    };
+    *board(m, t).hand(me) = Some(k);
+    board(m, t).running += 1;
+    synced(m, Sync::Handed(k, t, None));
+    after(m, Value::Bool(true))
+}
+
+// Continuation `k` may run: it goes on the ready queue of `t`, by a release into its key `i` where it
+// was parked under one.
+pub fn readied(m: &mut Machine, t: BoardId, k: ContId, i: Option<Row<Key>>) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+{
+    synced(m, Sync::Readied(k, t, i));
+    board(m, t).ready.push_back(k)
+}
+
+// The device made `k` ready, whose slot is in use until `slot_take`.
+pub fn completed(m: &mut Machine, t: BoardId, k: ContId) with Alloc, Panic, Throw<Stopped> {
+    readied(m, t, k, None);
+    board(m, t).completed.push(k)
+}
+
+// What is parked under key `i` is ready, and the key used up.
+fn ready_parked(m: &mut Machine, t: BoardId, i: Row<Key>, k: ContId) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+{
+    synced(m, Sync::Freed(t, i, Some(k)));
+    *board(m, t).keys.at_mut(i) = Key::Used;
+    readied(m, t, k, Some(i));
+    unused(m, t)
+}
+
+// The parked `k` of key `i` leaves the table for the code that asked.
+fn taken(m: &mut Machine, t: BoardId, i: Row<Key>, k: ContId) -> ContId with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+{
+    *board(m, t).keys.at_mut(i) = Key::Used;
+    unused(m, t);
+    synced(m, Sync::Handed(k, t, Some(i)));
+    let l = m.conts.at(k).label;
+    let me = m.tasks.now;
+    board(m, t).set_label(me, l);
+    k
+}
+
+fn parks(m: &mut Machine, t: BoardId, w: Value, k: ContId) with Alloc, Panic, Throw<Stopped> {
+    let Some(i) = key(t, w) else { halt("park with a stale waker") };
+    let me = m.tasks.now;
+    m.conts.at_mut(k).label = board(m, t).label(me);
+    synced(m, Sync::Freed(t, i, Some(k)));
+    match *board(m, t).keys.at(i) {
+        Empty => {
+            *board(m, t).keys.at_mut(i) = Key::Parked(k);
+            // A task of a cancelled group that parks in a clause is ready at once, as the cancel
+            // makes one that parked before it; a `finally` parks what it took from the table.
+            if in_clause(m, t) && cancelled_task(m, t, k) && !m.conts.at(k).shielded {
+                ready_parked(m, t, i, k)
+            }
+        },
+        Notified => {
+            *board(m, t).keys.at_mut(i) = Key::Used;
+            readied(m, t, k, Some(i));
+            unused(m, t)
+        },
+        _ => halt("park with a stale waker"),
+    }
+}
+
+// `slot_wake` of key `i`: whether something waited under it.
+fn woken(m: &mut Machine, t: BoardId, i: Row<Key>) -> Bool with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    match *board(m, t).keys.at(i) {
+        Parked(k) => {
+            Watch.noted(m, Noted::Woke(k));
+            ready_parked(m, t, i, k);
+            true
+        },
+        Empty => {
+            synced(m, Sync::Freed(t, i, None));
+            *board(m, t).keys.at_mut(i) = Key::Notified;
+            false
+        },
+        Timed(k) | Stopping(k) => {
+            synced(m, Sync::Freed(t, i, Some(k)));
+            *board(m, t).keys.at_mut(i) = Key::Woken;
+            true
+        },
+        Notified | Woken | Used => false,
+    }
+}
+
+// Whether `slot_kill` ended the label of what the running thread puts in.
+pub fn killed(m: &Machine, t: BoardId) -> Bool with Panic {
+    let b = m.tasks.boards.at(t);
+    b.killed.contains(&b.label(m.tasks.now))
+}
+
+// Makes every parked continuation `which` picks ready.
+fn ready_all(m: &mut Machine, t: BoardId, which: fn(&Machine, ContId) -> Bool) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+{
+    for i in board(m, t).keys.ids() {
+        if let Key::Parked(k) = *board(m, t).keys.at(i) {
+            if which(m, k) { ready_parked(m, t, i, k) }
+        }
+    }
+}
+
+// Asks for the cancel of every device op whose continuation `which` picks.
+fn cancel_all(m: &mut Machine, t: BoardId, which: fn(&Machine, ContId) -> Bool) with Alloc, Panic {
+    for (i, k) in &device::flying(m, t) { if which(m, *k) { device::withdraw(m, t, *i) } }
+}
+
+// Groups.
+
+// The join of group `g` parks `k` until the group's tasks ended.
+fn joins(m: &mut Machine, t: BoardId, g: Row<Crowd>, k: ContId) with Alloc, Panic, Throw<Stopped> {
+    let me = m.tasks.now;
+    let label = board(m, t).label(me);
+    *m.conts.at_mut(k) = Captured { label, joined: true, ..*m.conts.at(k) };
+    let row = board(m, t).groups.at_mut(g);
+    if row.closed || row.joiner.is_some() { halt("a join of a group closed or joined") };
+    if row.live == 0 {
+        synced(m, Sync::GroupReady(t, g, k));
+        board(m, t).ready.push_back(k);
+        return
+    };
+    row.joiner = Some(k);
+    let cancelled = row.cancelled;
+    // It is cancelled with the group of the task that joins it, as by a cancel that came after.
+    if !cancelled && cancelled_task(m, t, k) { group_cancel(m, t, g) }
+}
+
+// Group `g` of table `t` counts one more task.
+pub fn group_enters(m: &mut Machine, t: BoardId, g: Row<Crowd>) with Alloc, Panic, Throw<Stopped> {
+    let row = board(m, t).groups.at_mut(g);
+    if row.closed { halt("`task_in` of a closed group") };
+    row.live += 1
+}
+
+// A task of group `g` ended.
+pub fn group_leaves(m: &mut Machine, t: BoardId, g: Row<Crowd>) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    Watch.reaches(m, Shared::Table(t));
+    synced(m, Sync::GroupLeft(t, g));
+    let row = board(m, t).groups.at_mut(g);
+    row.live -= 1;
+    if row.live != 0 { return };
+    if let Some(k) = row.joiner.take() {
+        synced(m, Sync::GroupReady(t, g, k));
+        board(m, t).ready.push_back(k)
+    }
+}
+
+// The group of the task of table `t` that `k` goes on with: its base is the lowest of its frames
+// that is one of `t`'s.
+pub fn group_of(m: &Machine, t: BoardId, k: ContId) -> Option<Row<Crowd>> with Panic {
+    let group: Option<Row<Crowd>> = None;
+    for (_, f) in m.waiting(k) {
+        if let On::Base(i, n) = f.on {
+            if table_of(m, i) == Some(t) { group = m.tasks.jobs.at(n).group }
+        }
+    };
+    group
+}
+
+// Whether `k` goes on with a task of a cancelled group.
+pub fn cancelled_task(m: &Machine, t: BoardId, k: ContId) -> Bool with Panic {
+    let Some(g) = group_of(m, t, k) else { return false };
+    m.tasks.boards.at(t).groups.at(g).cancelled
+}
+
+// Cancels `g` and, one through another, each group whose join a task of a cancelled one parked.
+fn group_cancel(m: &mut Machine, t: BoardId, g: Row<Crowd>) with Alloc, Panic, Throw<Stopped> {
+    let all: Buf<Row<Crowd>> = Buf::new();
+    all.push(g);
+    let i: usize = 0;
+    while i < all.len() {
+        let from = all[i];
+        i += 1;
+        for h in board(m, t).groups.ids() {
+            let row = *board(m, t).groups.at(h);
+            let Some(k) = row.joiner else { continue };
+            if !row.cancelled && !all.contains(&h) && group_of(m, t, k) == Some(from) {
+                all.push(h)
+            }
+        }
+    };
+    let theirs = |m: &Machine, k: ContId| {
+        let of = group_of(m, t, k);
+        all.iter().any(|h| of == Some(*h))
+    };
+    ready_all(m, t, |m, k| !m.conts.at(k).shielded && theirs(m, k));
+    cancel_all(m, t, theirs);
+    for h in &all { board(m, t).groups.at_mut(*h).cancelled = true }
+}
+
+// The first parked task of a group whose join is parked too, with its key.
+fn joined_parked(m: &Machine, t: BoardId) -> Option<(Row<Key>, ContId)> with Panic {
+    let b = m.tasks.boards.at(t);
+    for key in b.keys.iter(), i in 0u32.. {
+        let Key::Parked(k) = *key else { continue };
+        let Some(g) = group_of(m, t, k) else { continue };
+        if b.groups.at(g).joiner.is_some() { return Some((Row(i), k)) }
+    };
+    None
+}
+
+// The innermost frame of the running stack that is of table `t` and that `pick` knows.
+fn innermost<T: copy + forget>(
+    m: &Machine,
+    t: BoardId,
+    pick: fn(On) -> Option<(InstId, T)>,
+) -> Option<T> with Panic {
+    for (_, f) in m.stack() {
+        if let Some((i, x)) = pick(f.on) { if table_of(m, i) == Some(t) { return Some(x) } }
+    };
+    None
+}
+
+// Whether the running code is a clause of the handler of `t`, and not its `finally`.
+fn in_clause(m: &Machine, t: BoardId) -> Bool with Panic {
+    innermost(
+        m,
+        t,
+        |on| match on {
+            On::Clause { of: i, .. } => Some((i, true)),
+            On::Finally(i) => Some((i, false)),
+            _ => None,
+        },
+    ) ?? false
+}
+
+// Whether the task the running code is of, or serves in a clause, is of a cancelled group and no
+// `shield` covers it (R-Device clause 16).
+fn running_cancelled(m: &Machine, t: BoardId) -> Bool with Panic {
+    // The continuation a clause was given, or the task that runs.
+    let of: Option<Result<ContId, Row<Job>>> = innermost(
+        m,
+        t,
+        |on| match on {
+            On::Base(i, n) => Some((i, Err(n))),
+            On::Clause { of: i, given: Some(k), .. } => Some((i, Ok(k))),
+            _ => None,
+        },
+    );
+    let g = match of {
+        Some(Ok(k)) => {
+            if m.conts.at(k).shielded { return false };
+            group_of(m, t, k)
+        },
+        Some(Err(n)) => m.tasks.jobs.at(n).group,
+        None => None,
+    };
+    let Some(g) = g else { return false };
+    m.tasks.boards.at(t).groups.at(g).cancelled
+}

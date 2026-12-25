@@ -1,0 +1,473 @@
+// Code that is written over the parts of a type, compiled once for each of them: `comptime for`,
+// `x.[f]`, a `match` on `[v]` and the literals and names of reflection (docs/core.md R-Reflect,
+// W-FieldLoop).
+//
+// A binder stands for one variant or field while a copy of its code is compiled (`Cx::binders`). A
+// field's binder is a type too: a parameter of its own, which the copy has at the field's type.
+use std::buf::{Buf};
+use std::string::{String, append_fmt};
+use ast;
+use ast::{Count, Expr, LoopDomain, Mutability, ReflectQuery};
+use check::decl::{Shape, Sort, TParam};
+use check::types::{ERROR, Len, NEVER, ParamId, STR, Ty, TyId, UNIT, USIZE};
+use elab::name::{Name};
+use interp::code::{Op, Pc, Reg, ShapeId, Step, Waste};
+use interp::compile::cx::{Cx, Reflected, count};
+use interp::compile::expr::{expr, fit, joined, known, parts};
+use interp::compile::flow::{begin_loop, block, end_loop, ends, local, wasted};
+use interp::compile::made::{building, built};
+use interp::compile::place::{place};
+use interp::compile::shape;
+use interp::value::{Value};
+use table::{Span, put};
+use token::{IntTy};
+
+// What `d` ranges over: a type or variant, whose parts a binder stands for in turn.
+struct Range: forget copy {
+    whole: Reflected,
+    len: u32,
+    // Whether its parts are variants, not fields.
+    variants: Bool,
+}
+
+// `None` where nothing may range over `d`, which is told where the code is reached.
+fn range(cc: &mut Cx, d: &LoopDomain) -> Option<Range> with Alloc, Panic {
+    match d {
+        LoopDomain::Variants(t) => {
+            let of = cc.written(t);
+            let len = variants(cc, of)?;
+            Some(Range { whole: Reflected { of, variant: 0, field: None }, len, variants: true })
+        },
+        LoopDomain::Fields(t) => {
+            let of = cc.written(t);
+            variants(cc, of)?;
+            if !is_struct(cc, of) {
+                cc.ill("`fields<…>()` of a type that is not a struct");
+                return None
+            };
+            let len = count(parts(cc, of, None).len());
+            Some(Range { whole: Reflected { of, variant: 0, field: None }, len, variants: false })
+        },
+        LoopDomain::VariantFields(v) => {
+            let whole = variant(cc, v)?;
+            let nth = nth(cc, whole);
+            let len = count(parts(cc, whole.of, nth).len());
+            Some(Range { whole, len, variants: false })
+        },
+    }
+}
+
+fn is_struct(cc: &Cx, t: TyId) -> Bool with Panic {
+    let Ty::Named(d, _, _) = cc.ty(t) else { return false };
+    cc.decls.prog.data(d).shape is Shape::Struct(_)
+}
+
+// How many variants `t` has, a struct one; `None` where it is neither, which is told.
+fn variants(cc: &mut Cx, t: TyId) -> Option<u32> with Alloc, Panic {
+    if let Ty::Named(d, _, _) = cc.ty(t) {
+        return Some(match cc.decls.prog.data(d).shape {
+            Shape::Struct(_) => 1,
+            Shape::Enum(vs) => vs.len,
+        })
+    };
+    if t == ERROR {
+        cc.later("reflection on a type the code does not say")
+    } else {
+        cc.ill("reflection on a type that is not a struct or enum")
+    };
+    None
+}
+
+// The variant of its enum that `r` is of; `None`: a struct.
+fn nth(cc: &Cx, r: Reflected) -> Option<u32> with Panic {
+    if is_struct(cc, r.of) { None } else { Some(r.variant) }
+}
+
+// What binder `b` stands for; told where it is none in scope.
+fn binder(cc: &mut Cx, b: &String) -> Option<Reflected> with Alloc, Panic {
+    let n = cc.name(b);
+    // A value of the name hides it.
+    if cc.lookup(n).is_none() {
+        for &(m, r) in cc.binders.iter().rev() { if m == n { return Some(r) } }
+    };
+    cc.ill(f"`{b}` is not a `comptime for` binder in scope");
+    None
+}
+
+fn variant(cc: &mut Cx, b: &String) -> Option<Reflected> with Alloc, Panic {
+    let r = binder(cc, b)?;
+    if r.field.is_none() { return Some(r) };
+    cc.ill(f"`{b}` is a field, not a variant");
+    None
+}
+
+// The field that `b` stands for: its place, and its type.
+fn field(cc: &mut Cx, b: &String) -> Option<(u32, TyId)> with Alloc, Panic {
+    let r = binder(cc, b)?;
+    let Some(i) = r.field else {
+        cc.ill(f"`{b}` is a variant, not a field");
+        return None
+    };
+    let v = nth(cc, r);
+    Some((i, parts(cc, r.of, v)[usize::from(i)]))
+}
+
+// The parts of a range, whose code is compiled once for each, between `at` and `past`, in a scope of
+// its own.
+struct Each {
+    b: Name,
+    whole: Reflected,
+    // Of the fields: their types, and the type that the binder names.
+    fields: Option<(Buf<TyId>, ParamId)>,
+    typed: usize,
+}
+
+fn each(cc: &mut Cx, b: &String, r: Range) -> Each with Alloc, Panic {
+    let b = cc.name(b);
+    let typed = cc.here.inst.types.len();
+    let fields = if r.variants {
+        None
+    } else {
+        let v = nth(cc, r.whole);
+        let tys = parts(cc, r.whole.of, v);
+        Some((tys, parameter(cc, b)))
+    };
+    Each { b, whole: r.whole, fields, typed }
+}
+
+impl Each {
+    // The binder stands for part `i`, which is a field of the type this answers.
+    fn at(&self, cc: &mut Cx, i: u32) -> TyId with Alloc, Panic {
+        let Some((tys, p)) = &self.fields else {
+            cc.binders.push((self.b, Reflected { variant: i, ..self.whole }));
+            return ERROR
+        };
+        let ty = tys[usize::from(i)];
+        cc.here.inst.types.push((*p, ty));
+        cc.binders.push((self.b, Reflected { field: Some(i), ..self.whole }));
+        ty
+    }
+
+    fn past(&self, cc: &mut Cx) with Alloc {
+        cc.binders.pop();
+        cc.here.inst.types.truncate(self.typed)
+    }
+}
+
+// The type that field binder `b` names, in scope: of the kinds nothing here reads.
+fn parameter(cc: &mut Cx, b: Name) -> ParamId with Alloc, Panic {
+    let row = TParam {
+        name: b,
+        sort: Sort::Type,
+        destr: None,
+        copy: false,
+        portable: false,
+        fix: false,
+        owned: false,
+        drops: None,
+        reflect: None,
+        canon: Span::none(),
+        default: None,
+        line: cc.here.line,
+        drops_line: 0,
+    };
+    let at = put(&mut cc.decls.prog.tparams, &[row]);
+    cc.decls.tparams(at);
+    ParamId(at.at)
+}
+
+pub fn field_loop(cc: &mut Cx, l: &ast::FieldLoopExpr, to: Reg) -> TyId with Alloc, Panic {
+    let Some(r) = range(cc, &l.domain) else { return ERROR };
+    cc.lit(to, Value::Unit);
+    let id = begin_loop(cc, None, to);
+    let around = cc.decls.open();
+    let e = each(cc, &l.var, r);
+    for i in 0..r.len {
+        e.at(cc, i);
+        wasted(cc, &l.body, Waste::LoopBody);
+        again(cc, id);
+        e.past(cc)
+    };
+    cc.decls.close(around);
+    let end = cc.pc();
+    end_loop(cc, id, end);
+    UNIT
+}
+
+// What a copy of the body of loop `id` leaves by `continue` goes on at the next op.
+fn again(cc: &mut Cx, id: u32) with Alloc, Panic {
+    let next = cc.pc();
+    for i in 0..cc.here.leaves.len() {
+        let l = cc.here.leaves[i];
+        if l.of == id && l.again { cc.aim(l.at, next) }
+    };
+    cc.here.leaves.retain(|l| l.of != id || !l.again)
+}
+
+// The step to the field binder `f` stands for, and its type.
+pub fn step(cc: &mut Cx, f: &String, out: &mut Buf<Step>) -> TyId with Alloc, Panic {
+    let Some((i, ty)) = field(cc, f) else { return ERROR };
+    out.push(Step::Nth(i));
+    ty
+}
+
+// The type of the field binder `f` stands for, before the place it is of is walked.
+pub fn field_ty(cc: &mut Cx, f: &String) -> Option<TyId> with Alloc, Panic {
+    let n = cc.name(f);
+    let p = cc.decls.tparam(n)?;
+    for &(q, t) in &cc.here.inst.types { if q == p { return Some(t) } };
+    None
+}
+
+// `b.name`, `b.index`, `type_name<T>()`.
+pub fn query(cc: &mut Cx, q: &ReflectQuery, to: Reg) -> TyId with Alloc, Panic {
+    let text: Buf<u8> = Buf::new();
+    match q {
+        ReflectQuery::Name(b) => {
+            let Some(r) = binder(cc, b) else { return ERROR };
+            part_name(cc, r, &mut text)
+        },
+        ReflectQuery::Index(b) => {
+            let Some(r) = binder(cc, b) else { return ERROR };
+            let i = r.field ?? r.variant;
+            cc.lit(to, Value::count(u64::from(i)));
+            return USIZE
+        },
+        ReflectQuery::TypeName(of) => {
+            let of = cc.written(of);
+            let whole = match cc.ty(of) {
+                Ty::Named(d, _, _) => {
+                    text.extend_from_slice(cc.text(cc.decls.prog.data(d).shown));
+                    true
+                },
+                _ => type_name(cc, of, &mut text),
+            };
+            if !whole { return cc.later("the name of a type of a function or an owner") }
+        },
+    };
+    let s = cc.say(&text);
+    cc.lit(to, Value::Str(s));
+    STR
+}
+
+// The name the program wrote of the variant or field `r`, onto `out`: a payload field with none has
+// its place.
+fn part_name(cc: &Cx, r: Reflected, out: &mut Buf<u8>) with Alloc, Panic {
+    let Ty::Named(d, _, _) = cc.ty(r.of) else { return };
+    let row = cc.decls.prog.data(d);
+    if row.shape is Shape::Struct(_) {
+        let n = match r.field {
+            Some(i) => cc.decls.prog.fields(d)[usize::from(i)].name,
+            None => row.shown,
+        };
+        return out.extend_from_slice(cc.text(n))
+    };
+    let Some(vs) = cc.variants.get(&row.name) else { return };
+    let v = &vs[usize::from(r.variant)];
+    match r.field {
+        Some(i) => match v.fields.as_slice().get(usize::from(i)) {
+            Some(&n) => out.extend_from_slice(cc.text(n)),
+            None => append_fmt(out, &i),
+        },
+        None => out.extend_from_slice(cc.text(v.own)),
+    }
+}
+
+// `t` as Core W writes it, its regions `_`, onto `out`; whether it has such a name here.
+fn type_name(cc: &Cx, t: TyId, out: &mut Buf<u8>) -> Bool with Alloc, Panic {
+    let (head, u): (Str, TyId) = match cc.ty(t) {
+        Ty::Unit => ("Unit", ERROR),
+        Ty::Int => ("Int", ERROR),
+        Ty::Bool => ("Bool", ERROR),
+        Ty::Char => ("char", ERROR),
+        Ty::Str => ("Str", ERROR),
+        Ty::Never => ("!", ERROR),
+        Ty::Fixed(w) => (w.name(), ERROR),
+        Ty::Float(w) => (w.name(), ERROR),
+        Ty::Waker => ("Waker", ERROR),
+        Ty::Fd => ("Fd", ERROR),
+        Ty::Group => ("Group", ERROR),
+        Ty::Mem(_) => ("Mem[_]", ERROR),
+        Ty::Boxed(_, u) => ("Box[_] ", u),
+        Ty::Borrow(Mutability::Shared, u) => ("&", u),
+        Ty::Borrow(Mutability::Mut, u) => ("&mut ", u),
+        Ty::Ref(_, u) => ("Ref[_] ", u),
+        Ty::Ptr(_, u) => ("Ptr[_] ", u),
+        Ty::Slice(u) => ("Slice ", u),
+        Ty::Gen(_, u) => ("Gen[_] ", u),
+        Ty::Rc(Count::Plain, _, u) => ("Rc[_] ", u),
+        Ty::Rc(Count::Atomic, _, u) => ("Arc[_] ", u),
+        Ty::Atomic(u) => return enclosed(cc, "Atomic[", u, "]", out),
+        Ty::Mutex(u) => return enclosed(cc, "Mutex[", u, "]", out),
+        Ty::Array(n, u) => {
+            sized(cc, "Array", n, out);
+            ("", u)
+        },
+        Ty::Simd(n, l) => {
+            sized(cc, "Simd", n, out);
+            (lane(l), ERROR)
+        },
+        Ty::Mask(n, l) => {
+            sized(cc, "Mask", n, out);
+            (lane(l), ERROR)
+        },
+        Ty::Named(d, home, args) => {
+            out.extend_from_slice(cc.text(cc.decls.prog.data(d).shown));
+            let args = cc.decls.types.tys(args);
+            for &a in args, i in 0.. {
+                out.extend_from_str(if i == 0 { "<" } else { ", " });
+                if !type_name(cc, a, out) { return false }
+            };
+            if !args.is_empty() { out.push(b'>') };
+            (if home.is_some() { "[_]" } else { "" }, ERROR)
+        },
+        _ => return false,
+    };
+    out.extend_from_str(head);
+    u == ERROR || type_name(cc, u, out)
+}
+
+fn enclosed(cc: &Cx, open: Str, t: TyId, close: Str, out: &mut Buf<u8>) -> Bool with Alloc, Panic {
+    out.extend_from_str(open);
+    let whole = type_name(cc, t, out);
+    out.extend_from_str(close);
+    whole
+}
+
+fn sized(cc: &Cx, head: Str, n: Len, out: &mut Buf<u8>) with Alloc, Panic {
+    match n {
+        Len::Lit(n) => append_fmt(out, f"{head}[{n}] "),
+        Len::Const(c) => {
+            let n = String::from_utf8_lossy(cc.text(cc.decls.prog.constant(c).name));
+            append_fmt(out, f"{head}[{n}] ")
+        },
+    }
+}
+
+fn lane(l: ast::Lane) -> Str {
+    match l {
+        Int(w) => w.name(),
+        Float(w) => w.name(),
+    }
+}
+
+// A `match` being compiled on the borrow in `on` of an `of`, and what its arms so far came to.
+struct Arms {
+    on: Reg,
+    of: TyId,
+    want: Option<TyId>,
+    to: Reg,
+    ty: TyId,
+    overs: Buf<Pc>,
+}
+
+// The arm `e` of `a`, `view` the name it has for the borrow.
+fn arm(cc: &mut Cx, a: &mut Arms, m: Mutability, view: &Option<String>, e: &Expr) with
+    Alloc,
+    Panic,
+{
+    let scope = cc.here.seen.len();
+    let base = cc.mark();
+    if let Some(b) = view {
+        let r = cc.temp();
+        cc.emit(Op::Move(r, a.on));
+        let n = cc.name(b);
+        let lent = cc.decls.types.borrow(m, a.of);
+        local(cc, n, r, lent)
+    };
+    let got = expr(cc, e, a.want.or(known(a.ty)), a.to);
+    ends(cc, base);
+    cc.free(base);
+    cc.here.seen.truncate(scope);
+    a.ty = joined(a.ty, got);
+    a.overs.push(cc.emit(Op::Jump(Pc(0))))
+}
+
+// `match &x { [v](p) => …, _ => … }`, and `comptime match &x { [v](p) => … }`, which has no other
+// arm: `v` stands for each variant in turn.
+pub fn matched(cc: &mut Cx, x: &ast::VariantMatch, want: Option<TyId>, to: Reg) -> TyId with
+    Alloc,
+    Panic,
+{
+    let one: Option<Reflected> = None;
+    if x.otherwise.is_some() {
+        let Some(v) = variant(cc, &x.variant) else { return ERROR };
+        one = Some(v)
+    };
+    let on = cc.temp();
+    let mark = cc.mark();
+    let (p, held) = place(cc, &x.scrutinee);
+    // What the arm is compiled for says what a value of no known type is.
+    let of = if let Some(v) = one { v.of } else { held };
+    let n = variants(cc, of) ?? {
+        cc.free(on);
+        return ERROR
+    };
+    cc.emit(Op::Lend(on, x.mutability, p));
+    cc.free(mark);
+    let at = count(cc.out.arms.len());
+    let a = Arms { on, of, want, to, ty: NEVER, overs: Buf::new() };
+    // A struct is its one variant, and its first arm is taken.
+    if let (false, Ty::Named(d, _, _)) = (is_struct(cc, of), cc.ty(of)) {
+        cc.emit(Op::Switch(on, at, d));
+    };
+    let entry = usize::from(at);
+    if let (Some(v), Some(other)) = (one, &x.otherwise) {
+        let here = cc.pc();
+        for _ in 0..n { cc.out.arms.push(here) };
+        arm(cc, &mut a, x.mutability, &x.binder, &x.then);
+        let there = cc.pc();
+        for i in 0..n { if i != v.variant { cc.out.arms[entry + usize::from(i)] = there } };
+        arm(cc, &mut a, x.mutability, &None, other)
+    } else {
+        for _ in 0..n { cc.out.arms.push(Pc(0)) };
+        let v = cc.name(&x.variant);
+        for variant in 0..n {
+            cc.out.arms[entry + usize::from(variant)] = cc.pc();
+            cc.binders.push((v, Reflected { of, variant, field: None }));
+            arm(cc, &mut a, x.mutability, &x.binder, &x.then);
+            cc.binders.pop();
+        }
+    };
+    for &o in &a.overs { cc.land(o) };
+    cc.free(on);
+    a.ty
+}
+
+// `T { [f]: e }`, `[v] { [f]: e }`: its fields as `placed` ones are, so an abort out of `e` ends
+// those before it, the last first.
+pub fn literal(cc: &mut Cx, l: &ast::ReflectLitExpr, to: Reg) -> TyId with Alloc, Panic {
+    let Some(r) = range(cc, &l.domain) else { return ERROR };
+    if r.variants { return cc.ill("a literal of every variant of a type") };
+    let Some(s) = shape_of(cc, r.whole) else { return ERROR };
+    let from = cc.temps(r.len);
+    let whole = building(cc, r.whole.of, from, r.len);
+    let around = cc.decls.open();
+    let e = each(cc, &l.field, r);
+    for i in 0..r.len {
+        let ty = e.at(cc, i);
+        let at = from.after(i);
+        let got = block(cc, &l.value, known(ty), at);
+        fit(cc, at, ty, got);
+        e.past(cc)
+    };
+    cc.decls.close(around);
+    built(cc, whole);
+    cc.emit(Op::Make(to, s, from));
+    cc.free(from);
+    r.whole.of
+}
+
+// `[v] {}`.
+pub fn fieldless(cc: &mut Cx, v: &String, to: Reg) -> TyId with Alloc, Panic {
+    let Some(r) = variant(cc, v) else { return ERROR };
+    let Some(s) = shape_of(cc, r) else { return ERROR };
+    if cc.out.shape(s).arity != 0 { return cc.ill("`[v] {}` of a variant with a payload field") };
+    cc.emit(Op::Make(to, s, to));
+    r.of
+}
+
+fn shape_of(cc: &mut Cx, r: Reflected) -> Option<ShapeId> with Alloc, Panic {
+    let v = nth(cc, r);
+    shape::shape(cc, r.of, v)
+}

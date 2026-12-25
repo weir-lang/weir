@@ -1,0 +1,142 @@
+// What a run asks of whoever runs it: which way a choice goes, which an exploration answers path by
+// path (interp::explore), and what the host has, which a test makes up.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveOrdinal, Eq, Ordinal};
+use builtin::{Device};
+use interp::machine::{Machine};
+
+// The points where a run may go more than one way (docs/core.md §4).
+pub enum Choice: forget copy {
+    Coin,
+    // A `choice(n)` goes past its first answer, and one answer further.
+    Arm,
+    Further,
+    ExecutorCancel,
+    Preempt,
+    Schedule,
+    Device,
+    DeviceOldest,
+    DeviceCancel,
+    DeviceFault,
+    Short,
+    WouldBlock,
+    Pause,
+    StaleRead,
+    StoreOrder,
+    // A weak-memory choice goes one store further back.
+    Older,
+}
+
+impl Eq for Choice = DeriveEq;
+impl Ordinal for Choice = DeriveOrdinal;
+
+impl Choice {
+    pub fn name(self) -> Str {
+        match self {
+            Coin => "coin",
+            Arm | Further => "choice",
+            ExecutorCancel => "executor-cancel",
+            Preempt => "preempt",
+            Schedule => "schedule",
+            Device => "device",
+            DeviceOldest => "device-oldest",
+            DeviceCancel => "device-cancel",
+            DeviceFault => "device-fault",
+            Short => "short-count",
+            WouldBlock => "would-block",
+            Pause => "atomic-preempt",
+            StaleRead => "stale-read",
+            StoreOrder => "store-order",
+            Older => "older",
+        }
+    }
+}
+
+pub effect Choose {
+    // Whether the run takes the rarer way here; `false` is what a run does unasked.
+    fallible fn choose(m: &Machine, what: Choice) -> Bool;
+    // The last `Pause` that was not taken is one like the other: both ways are the same history.
+    fallible fn settled();
+    // How many more times this run may go the rarer way of `what`: at 0 it need not be asked.
+    fallible fn spare(what: Choice) -> u32;
+    // The thread that goes on where the running one's stretch ends: one of `others`, those that can,
+    // in order and never none, or `running` itself where it can too.
+    fallible fn thread(m: &Machine, running: Option<u32>, others: &[u32]) -> u32;
+}
+
+// The first of `n` ways out of the ordinary that a run takes, each asked in turn.
+pub fn pick(m: &Machine, what: Choice, n: usize) -> Option<usize> with Choose {
+    for i in 0..n { if choose(m, what) { return Some(i) } };
+    None
+}
+
+// How many of `n` steps out of the ordinary a run goes: the first is a `what`, each after it a `then`.
+pub fn far(m: &Machine, what: Choice, then: Choice, n: usize) -> usize with Choose {
+    let k: usize = 0;
+    while k < n && choose(m, if k == 0 { what } else { then }) { k += 1 }
+    k
+}
+
+// The host's side of the root: the program's arguments and environment, its standard input and, where
+// the run is given them, the host's files. The clock and the network are the device's
+// (interp::device).
+pub effect World {
+    // Argument `i` onto `out`; whether there is one.
+    fallible fn arg(i: usize, out: &mut Buf<u8>) -> Bool;
+    fallible fn var(name: &[u8], out: &mut Buf<u8>) -> Bool;
+    // The `i`th variable as `name=value`.
+    fallible fn var_at(i: usize, out: &mut Buf<u8>) -> Bool;
+    fallible fn program(out: &mut Buf<u8>);
+    // At most `most` bytes of the standard input onto `out`, up to a line's end where `line`; none
+    // at its end.
+    fallible fn input(most: usize, line: Bool, out: &mut Buf<u8>);
+    fallible fn cpu(feature: &[u8]) -> Bool;
+    // Device operation `op` on the host's files, its clock or its entropy: on descriptor `fd` of the
+    // host's, with the paths or bytes `a` and `b` and the number `n`, what it answers with bytes in
+    // `to`. A count, a descriptor or 0, or the errno; `None`: the simulated device's to do.
+    fallible fn device(
+        op: Device,
+        fd: u32,
+        a: &[u8],
+        b: &[u8],
+        n: i64,
+        to: &mut [u8],
+    ) -> Option<Result<i64, i64>>;
+    // The directory a run works in, or the one it was handed as `name`, where what the run writes is
+    // kept from the host: its number, and its record onto `out`. `None`: the run has none of the
+    // host's files, or has them themselves.
+    fallible fn overlaid(name: Option<&[u8]>, out: &mut Buf<u8>) -> Option<Result<u32, i64>>;
+    // What the host first had at `path` beneath directory `root` of those, onto `out`: a file's bytes,
+    // or a directory's entries as `rt::simfs::Tree::fill` takes them.
+    fallible fn held(root: u32, path: &[u8], dir: Bool, out: &mut Buf<u8>) -> Result<Unit, i64>;
+    // The bytes that descriptor `fd` of the host's mapped as it was opened, onto `out`.
+    fallible fn mapped(fd: u32, out: &mut Buf<u8>);
+}
+
+// A program with no arguments, no environment and no input, on a CPU that has everything.
+pub handler Nowhere for World {
+    fallible fn arg(_i, _out) {
+        false
+    }
+    fallible fn var(_name, _out) {
+        false
+    }
+    fallible fn var_at(_i, _out) {
+        false
+    }
+    fallible fn program(_out) {}
+    fallible fn input(_most, _line, _out) {}
+    fallible fn cpu(_feature) {
+        true
+    }
+    fallible fn device(_op, _fd, _a, _b, _n, _to) {
+        None
+    }
+    fallible fn overlaid(_name, _out) {
+        None
+    }
+    fallible fn held(_root, _path, _dir, _out) {
+        Err(2)
+    }
+    fallible fn mapped(_fd, _out) {}
+}

@@ -1,0 +1,115 @@
+// `static` storage (docs/core.md W-Static), each a raw allocation of one slot, zeros at first, which
+// nothing frees or destroys, so the monitors watch every access of it; and pointers as C has them, by
+// address alone (R-Provenance clause 5). An `extern static` is C's memory, and a C function code of
+// C's: each is an opaque address.
+use check::types::{TyId};
+use interp::block;
+use interp::code::{Stored, Zeros};
+use interp::comptime;
+use interp::machine::{Machine};
+use interp::memory::{Is};
+use interp::raw;
+use interp::state::region as rows_;
+use interp::state::statics::{Cast, Made};
+use interp::stop::{Stopped, ill};
+use interp::value::{AreaId, ObjId, Pointer, Value};
+use interp::watch::{Watch};
+use table::{Row};
+
+// The first address of C's storage, and of its functions, each apart from the next.
+const STORAGE: u64 = 1 << 62;
+const CODE: u64 = 1 << 61;
+
+// Makes the process's own before the run starts, so that their zeros happen before every thread; a
+// thread's are made at its first use.
+pub fn begins(m: &mut Machine) with Alloc, Panic, Throw<Stopped>, Watch {
+    for k in m.code.stores.ids() {
+        let s = *m.code.stores.at(k);
+        if !s.thread && !(s.zeros is Theirs) {
+            made(m, k, None);
+        }
+    }
+}
+
+// The address of `static` `k`.
+pub fn address(m: &mut Machine, k: Row<Stored>) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+    let s = *m.code.stores.at(k);
+    if s.zeros is Theirs { return Value::Addr(STORAGE | u64::from(k.0) << 32, 0) };
+    let thread = if s.thread { Some(m.tasks.worker) } else { None };
+    let known = m.stores.made.iter().find(|x| x.of == k && x.thread == thread).map(|x| x.obj);
+    let o = known ?? made(m, k, thread);
+    Value::Ptr(Pointer::new(o.at(0), m.ways.raw()))
+}
+
+fn made(m: &mut Machine, k: Row<Stored>, thread: Option<u32>) -> ObjId with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let s = *m.code.stores.at(k);
+    let zeros = match s.zeros {
+        Zeros::At(at) => at,
+        Zeros::Never(why) => ill(f"{m.code.text(why)}"),
+        Theirs => ill("C's storage is C's to make"),
+    };
+    let a: AreaId = m.stores.area ?? {
+        let a = m.regions.open(None, None);
+        m.stores.area = Some(a);
+        a
+    };
+    let Value::Mem(at, _) = block::root(m, a, s.layout) else { ill("a block is one") };
+    let l = block::place(m, at, s.layout, false);
+    let r = rows_::Raw { elem: s.layout.size.wrap::<u32>(), align: s.layout.align.wrap::<u32>() };
+    let Value::Ptr(p) = raw::made(m, a, r, 1, l) else { ill("an allocation is one") };
+    let v = comptime::fixed(m, zeros);
+    m.mem.put(p.at(), v);
+    m.stores.made.push(Made { of: k, thread, obj: p.obj });
+    p.obj
+}
+
+// The address of the `k`th C function that the program names.
+pub fn function(k: u32) -> Value {
+    Value::Addr(CODE | u64::from(k) << 4, 0)
+}
+
+// The number that `ptr_addr` answers for `v`: `ptr_align_offset`'s, which says what alignment does,
+// past a part of the address space that each allocation has to itself.
+pub fn number(m: &Machine, v: Value) -> u64 with Alloc, Panic, Throw<Stopped> {
+    match v {
+        Value::Addr(at, mark) => at +% u64::from(mark),
+        Value::Ptr(p) => {
+            let row = m.mem.obj(p.obj);
+            let of = match (row.is, row.placed) {
+                (Is::Raw(_), Some(l)) => m.regions.lease(l).block,
+                _ => p.obj,
+            };
+            let base = (u64::from(of.0) +% 1) << 32;
+            base +% raw::address(m, p.obj, p.slot) +% u64::from(p.mark)
+        },
+        _ => ill("`ptr_addr` takes a raw pointer"),
+    }
+}
+
+// `v`, a pointer to a `from`, as one to a `to`. A slot holds a value of one type, so one to another
+// is an address alone; cast back to the slot's own type it is the pointer it was.
+pub fn cast(m: &mut Machine, v: Value, from: TyId, to: TyId) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+{
+    if from == to { return v };
+    match v {
+        Value::Addr(at, mark) => match m.stores.casts.get(&at).copied() {
+            Some(k) if k.ty == to => Value::Ptr(Pointer { mark, ..k.was }),
+            _ => v,
+        },
+        Value::Ptr(p) => {
+            let was = Pointer { mark: 0, ..p };
+            let n = number(m, Value::Ptr(was));
+            m.stores.casts.insert(n, Cast { was, ty: from });
+            Value::Addr(n, p.mark)
+        },
+        _ => ill("`ptr_cast` takes a raw pointer"),
+    }
+}

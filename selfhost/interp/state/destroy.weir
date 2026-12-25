@@ -1,0 +1,66 @@
+// The destructions of a run that wait for code, each a frame `On::Rest(Destroy, n)`: a list of what is
+// left to end, so that no destruction holds the host's stack however deep the value is.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::id::{Table};
+use interp::memory::{Is};
+use interp::value::{AreaId, ObjId, Value};
+
+// A step of a destruction.
+pub enum Left: forget copy {
+    Value(Value),
+    // An object whose region destroys it, unless its own glue ran by now.
+    Stored(ObjId),
+    // The storage of a box or a counted cell whose contents, which were `.1`, are gone.
+    Storage(ObjId, Is),
+    // The region whose stored values are destroyed.
+    Region(AreaId),
+}
+
+pub struct Row {
+    // The next one last.
+    pub left: Buf<Left>,
+    // The capabilities that glue and reclaimed storage take, the first that fits (R-DropRow
+    // clause 9).
+    pub supply: Buf<Value>,
+    // What the destruction answers.
+    pub then: Value,
+}
+
+pub struct State {
+    pub rows: Table<u32, Row>,
+    free: Buf<u32>,
+}
+
+impl Clone for Row = DeriveClone;
+impl Clone for State = DeriveClone;
+
+impl State {
+    pub fn new() -> State with Alloc {
+        State { rows: Table::new(), free: Buf::new() }
+    }
+
+    // A row for a destruction that has nothing left yet.
+    pub fn open(&mut self, supply: Buf<Value>, then: Value) -> u32 with Alloc, Panic {
+        let row = Row { left: Buf::new(), supply, then };
+        if let Some(n) = self.free.pop() {
+            *self.rows.at_mut(n) = row;
+            return n
+        };
+        self.rows.push(row)
+    }
+
+    // Row `n` is done: what it answers.
+    pub fn close(&mut self, n: u32) -> Value with Alloc, Panic {
+        self.free.push(n);
+        self.rows.at(n).then
+    }
+
+    pub fn push(&mut self, n: u32, x: Left) with Alloc, Panic {
+        self.rows.at_mut(n).left.push(x)
+    }
+
+    pub fn next(&mut self, n: u32) -> Option<Left> with Panic {
+        self.rows.at_mut(n).left.pop()
+    }
+}

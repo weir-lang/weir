@@ -1,0 +1,397 @@
+// Text and byte views: what `event` and the root's streams are given, static bytes, and the byte
+// and word built-ins. docs/core.md R-Bytes.
+use std::buf::{Buf};
+use std::string::{Display};
+use std::utf8::{valid_up_to};
+use builtin;
+use builtin::{View, Word};
+use check::types::{Ty};
+use elab::name;
+use interp::arith;
+use interp::arith::{Scalar};
+use interp::code::{Builtin};
+use interp::lanes;
+use interp::machine::{Machine, Next};
+use interp::memory::{Is};
+use interp::number::{Sort, wrapped};
+use interp::place;
+use interp::place::{viewed};
+use interp::plain;
+use interp::raw;
+use interp::stop::{Monitor, Stopped, ill, violation};
+use interp::value::{At, TextId, Value};
+use interp::watch::{Watch};
+use interp::way::{Zone, borrow};
+use interp::world::{Choose, World};
+use table::{rows};
+use token::{IntTy};
+
+// The slots a view names: `len` of them from `at` on, reached as `zone` says.
+pub struct Span: forget copy {
+    pub at: At,
+    pub len: u32,
+    pub zone: Zone,
+}
+
+// What the view `v` names, its storage live.
+pub fn span(m: &mut Machine, v: Value) -> Span with Alloc, Panic, Throw<Stopped>, Watch {
+    let (at, len, zone) = viewed(m, v);
+    Span { at, len, zone }
+}
+
+// As `span`, of a view to write through.
+pub fn span_mut(m: &mut Machine, v: Value) -> Span with Alloc, Panic, Throw<Stopped>, Watch {
+    if let Value::View(_, _, by) = v {
+        if !m.ways.of(by).write { ill("a write through a shared view") }
+    };
+    span(m, v)
+}
+
+// How many elements the view `v` is of.
+pub fn size(v: Value) -> u32 {
+    if let Value::View(_, n, _) = v { n } else { 0 }
+}
+
+impl Span {
+    // The `n` slots from slot `lo` of it on.
+    pub fn part(self, lo: u32, n: u32) -> Span {
+        Span { at: At { slot: self.at.slot +% lo, ..self.at }, len: n, ..self }
+    }
+
+    // A view of it, borrowed now.
+    pub fn lend(self, m: &mut Machine, write: Bool) -> Value with Alloc, Panic, Watch {
+        let v = Value::View(self.at, self.len, borrow(m, self.zone, write));
+        lent(m, v, self.zone.by);
+        m.mem.obj_mut(self.at.obj).lent = true;
+        v
+    }
+}
+
+// The bytes `s` names, onto `out`.
+pub fn read(m: &mut Machine, s: Span, out: &mut Buf<u8>) with Alloc, Panic, Throw<Stopped>, Watch {
+    if s.len == 0 { return };
+    m.pay(u64::from(s.len) / 512);
+    Watch.read(m, s.at, s.len, s.zone.by);
+    if !m.mem.view(s.at.obj, s.at.slot, s.len, out) { unset(m, s.at) }
+}
+
+// A slot from `a` on holds nothing, or no byte.
+pub fn unset(m: &Machine, a: At) -> ! with Alloc, Panic, Throw<Stopped> {
+    if m.mem.obj(a.obj).is is Is::Raw(_) | Is::Block(_) { m.mem.empty(a) };
+    ill("a view of what is not bytes is read as bytes")
+}
+
+// Writes `b` over the first of what `s` names.
+pub fn write(m: &mut Machine, s: Span, b: &[u8]) with Alloc, Panic, Throw<Stopped>, Watch {
+    if b.is_empty() { return };
+    m.pay(u64::try_from(b.len() / 512) ?? 0);
+    m.mem.tick();
+    Watch.write(m, s.at, u32::try_from(b.len()) ?? s.len, s.zone.by);
+    m.mem.fill(s.at, b)
+}
+
+// A view of the static bytes `t`.
+pub fn written(m: &mut Machine, t: TextId) -> Value with Alloc, Panic {
+    let o = m.mem.fixed_bytes(t);
+    let n = m.mem.obj(o).len;
+    Value::View(o.at(0), n, m.ways.plain(false))
+}
+
+// The number that `v`, an integer, is; `None` for any other value and one that 64 signed bits do
+// not hold.
+pub fn number(v: Value) -> Option<i64> {
+    match v {
+        Value::Int(n) => Some(n),
+        Value::Num(U64 | Usize, n) => i64::try_from(n),
+        Value::Num(_, n) => Some(n.wrap::<i64>()),
+        _ => None,
+    }
+}
+
+// `v`, an integer operand, where it is a place in, or a length of, what 32 bits count.
+pub fn place(v: Value) -> Option<u32> with Alloc, Throw<Stopped> {
+    match v {
+        Value::Int(n) => u32::try_from(n),
+        Value::Num(_, n) => u32::try_from(n),
+        _ => ill("an index or a length is not an integer"),
+    }
+}
+
+// Index `i` is past the end `len` of what `b` reads: a panic, or, where the facts were to rule it
+// out, a hit of the `fact` monitor (R-EntryFact).
+pub fn trap(m: &mut Machine, b: Builtin, caps: &Buf<Value>, i: Value, len: u32) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    if caps.is_empty() { return misused(m, b, caps, "index out of bounds") };
+    plain::out_of_bounds(m, caps, f"{number(i) ?? i64::MAX}", len)
+}
+
+// As `trap`, for a misuse that `why` says whole.
+pub fn misused(m: &mut Machine, b: Builtin, caps: &Buf<Value>, why: Str) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    if caps.is_empty() && !(b.op is builtin::Op::View(View::PutStr | View::PutBytes)) {
+        let what = f"`{b.op.name()}`: {why}, which its entry facts ruled out";
+        violation(Monitor::Fact, what)
+    };
+    plain::panics(m, caps, why)
+}
+
+fn str(v: Value) -> TextId with Alloc, Throw<Stopped> {
+    if let Value::Str(t) = v { t } else { ill("a byte built-in takes a `Str`") }
+}
+
+fn byte(v: Value) -> u8 with Alloc, Throw<Stopped> {
+    match v {
+        Value::Int(n) => n.wrap::<u8>(),
+        Value::Num(U8, n) => n.wrap::<u8>(),
+        _ => ill("a byte built-in takes a `u8`"),
+    }
+}
+
+fn u8_of(b: u8) -> Value {
+    Value::Num(IntTy::U8, u64::from(b))
+}
+
+// The built-ins of `builtin::View` and `builtin::Word`.
+pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    match b.op {
+        builtin::Op::View(o) => view(m, b, o, args, caps),
+        builtin::Op::Word(o) => word(m, b, o, args, caps),
+        _ => ill(f"`{b.op.name()}` is no byte built-in"),
+    }
+}
+
+fn view(m: &mut Machine, b: Builtin, o: View, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    Next::Value(match o {
+        // A view of raw storage knows its length whatever became of that.
+        View::Len => {
+            let (v, _) = place::view(m, args[0], place::BYTES);
+            let Value::View(at, n, _) = v else { ill(place::BYTES) };
+            if !(m.mem.obj(at.obj).is is Is::Raw(_)) { place::standing(m, at.obj) };
+            Value::count(u64::from(n))
+        },
+        View::At | View::Get => {
+            let s = span(m, args[0]);
+            let i = place(args[1]);
+            match i {
+                Some(i) if i < s.len => {
+                    let got: Buf<u8> = Buf::new();
+                    read(m, s.part(i, 1), &mut got);
+                    let v = u8_of(got[0]);
+                    if o is View::Get { plain::made(m, b.makes, name::SOME, &[v]) } else { v }
+                },
+                _ if o is View::Get => plain::made(m, b.makes, name::NONE_VARIANT, &[]),
+                _ => return trap(m, b, caps, args[1], s.len),
+            }
+        },
+        View::Set | View::Put => {
+            let s = span_mut(m, args[0]);
+            let x = byte(args[2]);
+            match place(args[1]) {
+                Some(i) if i < s.len => {
+                    write(m, s.part(i, 1), &[x]);
+                    if o is View::Put { Value::Bool(true) } else { Value::Unit }
+                },
+                _ if o is View::Put => Value::Bool(false),
+                _ => return trap(m, b, caps, args[1], s.len),
+            }
+        },
+        View::Slice | View::SliceMut => {
+            let s = if o is View::SliceMut { span_mut(m, args[0]) } else { span(m, args[0]) };
+            match (place(args[1]), place(args[2])) {
+                (Some(lo), Some(hi)) if lo <= hi && hi <= s.len => {
+                    s.part(lo, hi - lo).lend(m, o is View::SliceMut)
+                },
+                _ => return misused(m, b, caps, "slice out of bounds"),
+            }
+        },
+        View::StrLen => Value::count(u64::from(m.text(str(args[0])).len())),
+        View::StrByte => {
+            let t = str(args[0]);
+            let i = place(args[1]);
+            let n = m.text(t).len();
+            match i {
+                Some(i) if usize::from(i) < n => u8_of(m.text(t)[usize::from(i)]),
+                _ => return trap(m, b, caps, args[1], u32::try_from(n) ?? u32::MAX),
+            }
+        },
+        View::StrBytes => written(m, str(args[0])),
+        View::PutStr | View::PutBytes => {
+            let s = span_mut(m, args[0]);
+            let from: Buf<u8> = Buf::new();
+            let view = if o is View::PutBytes { Some(span(m, args[2])) } else { None };
+            let n = match view {
+                Some(v) => v.len,
+                None => {
+                    from.extend_from_slice(m.text(str(args[2])));
+                    u32::try_from(from.len()) ?? u32::MAX
+                },
+            };
+            let at = place(args[1]) ?? u32::MAX;
+            if s.len < at || s.len - at < n { return misused(m, b, caps, "put does not fit") };
+            if let Some(v) = view { read(m, v, &mut from) };
+            write(m, s.part(at, n), &from);
+            Value::count(u64::from(at + n))
+        },
+        View::Copy => {
+            let (to, from) = (span_mut(m, args[0]), span(m, args[1]));
+            if to.len != from.len {
+                return misused(m, b, caps, "copy between views of different lengths")
+            };
+            let got: Buf<u8> = Buf::new();
+            read(m, from, &mut got);
+            write(m, to, &got);
+            Value::Unit
+        },
+        View::AlignOffset => {
+            let s = span(m, args[0]);
+            let n = u64::try_from(number(args[1]) ?? 1).filter(|n| *n != 0) ?? 1;
+            // Native code aligns the bytes of a local, and of a handler's field, and no others.
+            let held = match m.mem.home(s.at.obj) {
+                Some(a) => m.mem.obj(a.obj).is is Is::Local(_) | Is::State(_),
+                None => m.mem.obj(s.at.obj).is is Is::Raw(_) | Is::Block(_),
+            };
+            let slot = u64::from(s.at.slot);
+            let at = if held { raw::address(m, s.at.obj, slot) } else { 1 + slot };
+            Value::count((n - at % n) % n)
+        },
+    })
+}
+
+// The loads and stores of a number, or of a vector's lanes in a row, as bytes.
+fn word(m: &mut Machine, b: Builtin, o: Word, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    let c = m.code;
+    let big = o is Word::LoadBe | Word::StoreBe | Word::StrLoadBe;
+    let why = "window out of bounds";
+    let at = place(args[1]) ?? u32::MAX;
+    if o is Word::StoreLe | Word::StoreBe {
+        let s = span_mut(m, args[0]);
+        let v = if let (Value::Int(n), Some((Sort::Int(t), _))) = (args[2], arith::asked(c, b, 0)) {
+            Value::Num(t, wrapped(t, n.wrap::<u64>()))
+        } else {
+            args[2]
+        };
+        let xs = lanes::of(m, v);
+        let out: Buf<u8> = Buf::new();
+        for x in &xs { image(*x, big, &mut out) };
+        let n = u32::try_from(out.len()) ?? u32::MAX;
+        if s.len < at || s.len - at < n { return misused(m, b, caps, why) };
+        write(m, s.part(at, n), &out);
+        return Next::Value(Value::Unit)
+    };
+    let t = rows(&c.tys, b.types).first().copied() ?? ill(f"`{b.op.name()}` takes a type");
+    let Some((sort, _)) = arith::asked(c, b, 0) else {
+        ill(f"`{b.op.name()}` takes a fixed-width integer or `Simd` type")
+    };
+    let count = lanes::count(c, t);
+    let n = sort.bytes() * (count ?? 1);
+    let got: Buf<u8> = Buf::new();
+    if o is Word::StrLoadLe | Word::StrLoadBe {
+        let t = str(args[0]);
+        let len = u32::try_from(m.text(t).len()) ?? u32::MAX;
+        if len < at || len - at < n { return misused(m, b, caps, why) };
+        got.extend_from_slice(&m.text(t)[usize::from(at)..usize::from(at + n)])
+    } else {
+        let s = span(m, args[0]);
+        if s.len < at || s.len - at < n { return misused(m, b, caps, why) };
+        read(m, s.part(at, n), &mut got)
+    };
+    let xs: Buf<Scalar> = Buf::new();
+    images(&got, sort, big, &mut xs);
+    Next::Value(if count.is_none() { xs[0].value() } else { lanes::made(m, t, &xs) })
+}
+
+// The bytes of `x` in memory, its last first where `big`.
+pub fn image(x: Scalar, big: Bool, out: &mut Buf<u8>) with Alloc {
+    let n = u64::from(x.sort.bytes());
+    for i in 0..n {
+        let k = if big { n -% 1 -% i } else { i };
+        out.push((x.bits >> (k *% 8 & 63)).wrap::<u8>())
+    }
+}
+
+// The numbers of sort `sort` that `b` holds, as `image` writes them.
+pub fn images(b: &[u8], sort: Sort, big: Bool, out: &mut Buf<Scalar>) with Alloc, Panic {
+    let w = usize::from(sort.bytes());
+    for i in 0..b.len() / w {
+        let bits: u64 = 0;
+        for k in 0..w {
+            let k = if big { k } else { w - 1 - k };
+            bits = bits << 8 | u64::from(b[i * w + k])
+        };
+        if let Sort::Int(t) = sort { bits = wrapped(t, bits) };
+        out.push(Scalar { sort, bits })
+    }
+}
+
+// The bytes of `v`, a `Str` or a byte view, onto `out`.
+pub fn taken(m: &mut Machine, v: Value, out: &mut Buf<u8>) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    match v {
+        Value::Str(t) => out.extend_from_slice(m.text(t)),
+        _ => {
+            let s = span(m, v);
+            read(m, s, out)
+        },
+    }
+}
+
+// As `taken`, bytes as a trace shows them.
+pub fn text(m: &mut Machine, v: Value, out: &mut Buf<u8>) with Alloc, Panic, Throw<Stopped>, Watch {
+    if v is Value::Str(_) { return taken(m, v, out) };
+    let b: Buf<u8> = Buf::new();
+    taken(m, v, &mut b);
+    shown(&b, out)
+}
+
+// `b` onto `out`, each byte of it that no UTF-8 holds, and each NUL, as U+FFFD.
+pub fn shown(b: &[u8], out: &mut Buf<u8>) with Alloc, Panic {
+    let odd = "\u{FFFD}";
+    let i: usize = 0;
+    while i < b.len() {
+        let good = valid_up_to(&b[i..]);
+        for x in &b[i..i + good] { if *x == 0 { out.extend_from_str(odd) } else { out.push(*x) } };
+        i += good;
+        if b.len() <= i { return };
+        for _ in 0..std::utf8::subpart_at(b, i) {
+            out.extend_from_str(odd);
+            i += 1
+        }
+    }
+}

@@ -1,0 +1,73 @@
+// How a run's result prints (docs/commands.md "weir run").
+use std::buf::{Buf};
+use std::id::{Id};
+use std::string::{append_fmt};
+use interp::number::{width};
+use interp::code::{Code};
+use interp::machine::{Machine};
+use interp::memory::{Is};
+use interp::value::{Value};
+use token::{FloatTy};
+
+// `v` as an outcome shows it, onto `out`.
+pub fn value(m: &Machine, v: Value, out: &mut Buf<u8>) with Alloc, Panic {
+    let c = m.code;
+    match v {
+        Value::Unit => out.extend_from_str("()"),
+        Value::Int(n) => append_fmt(out, f"{n}"),
+        Value::Num(t, n) => if width(t).1 {
+            append_fmt(out, f"{n.wrap::<i64>()}")
+        } else {
+            append_fmt(out, f"{n}")
+        },
+        Value::Float(FloatTy::F32, b) => append_fmt(out, f"{f32::from_bits(b.wrap::<u32>()):?}"),
+        Value::Float(FloatTy::F64, b) => append_fmt(out, f"{f64::from_bits(b):?}"),
+        Value::Bool(b) => append_fmt(out, f"{b}"),
+        Value::Char(x) => append_fmt(out, f"{x:?}"),
+        Value::Str(t) => {
+            let s = std::string::String::from_utf8_lossy(m.text(t));
+            append_fmt(out, f"{s:?}")
+        },
+        Value::Obj(o) => match m.mem.obj(o).is {
+            Is::Data(s) => {
+                let s = c.shape(s);
+                if s.variant.is_none() {
+                    append_fmt(out, f"{c.names.text(s.name)} {{ .. }}")
+                } else if m.mem.obj(o).len == 0 {
+                    append_fmt(out, f"{c.names.text(s.variant_name)}")
+                } else {
+                    append_fmt(out, f"{c.names.text(s.variant_name)}(..)")
+                }
+            },
+            Is::Array(_) | Is::Vector(_) => {
+                out.push(b'[');
+                for i in 0..m.mem.obj(o).len {
+                    if 0 < i { out.extend_from_str(", ") };
+                    value(m, m.mem.get(o.at(i)), out)
+                };
+                out.push(b']')
+            },
+            _ => out.extend_from_str("<cell>"),
+        },
+        Value::Box(o) => value(m, m.mem.get(o.at(0)), out),
+        Value::Rc(_) => out.extend_from_str("<rc>"),
+        Value::Ref(_, _) | Value::View(_, _, _) => out.extend_from_str("<ref>"),
+        Value::Ptr(_) | Value::Addr(_, _) => out.extend_from_str("<ptr>"),
+        Value::Mem(_, _) => out.extend_from_str("<mem>"),
+        Value::Gen(_, _, _) => out.extend_from_str("<gen>"),
+        Value::Fun(_) => out.extend_from_str("<closure>"),
+        Value::Cont(_) => out.extend_from_str("<cont>"),
+        Value::Queue(_) => out.extend_from_str("<queue>"),
+        Value::Slots(_) => out.extend_from_str("<slots>"),
+        Value::Waker(_, _) => out.extend_from_str("<waker>"),
+        Value::Group(_, g) => append_fmt(out, f"group {g.index()}"),
+        Value::Fd(f) => append_fmt(out, f"fd {f + 3}"),
+        Value::Atomic(_) => out.extend_from_str("<atomic>"),
+        Value::Mutex(_) => out.extend_from_str("<mutex>"),
+        Value::Owner(_) => out.extend_from_str("<region>"),
+        Value::Void => out.extend_from_str("<moved>"),
+        Value::Cap(_) | Value::Uninit(_) | Value::Local(_) | Value::Whole(_) => {
+            out.extend_from_str("<none>")
+        },
+    }
+}

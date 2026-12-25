@@ -1,0 +1,119 @@
+// `match`: on a value, which its arm takes apart, or on a borrow of one, of whose parts it borrows.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{Expr, MatchArm, MatchMode, Mutability, VariantPat};
+use check::decl::{Item};
+use check::types::{DataId, ERROR, NEVER, TyId};
+use elab::name;
+use interp::code::{NO_ARM, Op, Pc, Reg};
+use interp::code::{Waste};
+use interp::compile::cx::{Cx, count};
+use interp::compile::expr::{expr, joined, known, parts};
+use interp::compile::flow::{ends, local};
+use interp::compile::place;
+
+// What a `match` is on, in `.reg`: a `.of`, or a borrow of one.
+struct On: forget copy {
+    reg: Reg,
+    of: TyId,
+    borrow: Option<Mutability>,
+    data: DataId,
+}
+
+pub fn matched(
+    cc: &mut Cx,
+    mode: MatchMode,
+    x: &Expr,
+    arms: &Buf<MatchArm>,
+    want: Option<TyId>,
+    to: Reg,
+) -> TyId with Alloc, Panic {
+    let tail = replace(&mut cc.here.tail, false);
+    let reg = cc.temp();
+    let (of, borrow) = match mode {
+        MatchMode::Value => (expr(cc, x, None, reg), None),
+        MatchMode::Borrow(m) => (place::lend(cc, m, x, reg), Some(m)),
+    };
+    let Some(data) = first(cc, arms) else { return cc.ill("a `match` names no variant") };
+    let variants = cc.decls.prog.variants_of(data).len();
+    if variants == 0 && (arms.len() != 1 || arms[0].pats.len() != 1) {
+        return cc.ill("a struct is taken apart by one arm with one pattern")
+    };
+    let at = count(cc.out.arms.len());
+    for _ in 0..variants.max(1) { cc.out.arms.push(NO_ARM) };
+    cc.emit(Op::Switch(reg, at, data));
+    let on = On { reg, of, borrow, data };
+    let overs: Buf<Pc> = Buf::new();
+    let ty = NEVER;
+    for a in arms {
+        let scope = cc.here.seen.len();
+        let base = cc.mark();
+        let bodies: Buf<Pc> = Buf::new();
+        for p in &a.pats {
+            cc.free(base);
+            cc.here.seen.truncate(scope);
+            opened(cc, on, at, p);
+            if a.pats.len() != 1 { bodies.push(cc.emit(Op::Jump(Pc(0)))) }
+        };
+        for b in &bodies { cc.land(*b) };
+        cc.here.tail = tail;
+        let got = expr(cc, &a.body, want.or(known(ty)), to);
+        ends(cc, base);
+        cc.free(base);
+        cc.here.seen.truncate(scope);
+        ty = joined(ty, got);
+        overs.push(cc.emit(Op::Jump(Pc(0))))
+    };
+    for o in &overs { cc.land(*o) };
+    cc.free(reg);
+    ty
+}
+
+// The enum or the struct that the first of the patterns to name one is of.
+fn first(cc: &mut Cx, arms: &Buf<MatchArm>) -> Option<DataId> with Alloc, Panic {
+    for a in arms {
+        for p in &a.pats {
+            let n = cc.name(&p.variant);
+            if let Some(Item::Variant(d, _) | Item::Data(d)) = cc.decls.prog.item(n) {
+                return Some(d)
+            }
+        }
+    };
+    None
+}
+
+// The code of pattern `p` starts here, where the arms from `at` on have none for its variant yet: its
+// binders are bound.
+fn opened(cc: &mut Cx, on: On, at: u32, p: &VariantPat) with Alloc, Panic {
+    let n = cc.name(&p.variant);
+    // A variant of another enum takes nothing the `match` is of.
+    let (v, ours) = match cc.decls.prog.item(n) {
+        Some(Item::Variant(d, v)) => (Some(v), d == on.data),
+        _ => (None, true),
+    };
+    let slot = usize::from(at + (v ?? 0));
+    if ours && cc.out.arms[slot] == NO_ARM { cc.out.arms[slot] = cc.pc() };
+    let n = count(p.binders.len());
+    let from = cc.temps(n);
+    if on.borrow.is_none() {
+        cc.emit(Op::Open(from, on.reg, n));
+    };
+    let tys = if on.of == ERROR { Buf::new() } else { parts(cc, on.of, v) };
+    for b in &p.binders, i in 0u32.. {
+        let b = cc.name(b);
+        let r = from.after(i);
+        let ty = tys.as_slice().get(usize::from(i)).copied() ?? ERROR;
+        match on.borrow {
+            None if b == name::WILD => {
+                cc.emit(Op::Drop(r, Waste::Statement));
+            },
+            None => local(cc, b, r, ty),
+            Some(_) if b == name::WILD => (),
+            Some(m) => {
+                cc.emit(Op::Part(r, on.reg, i));
+                let ty = cc.lent(m, ty);
+                local(cc, b, r, ty)
+            },
+        }
+    }
+}

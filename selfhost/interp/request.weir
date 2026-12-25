@@ -1,0 +1,562 @@
+// What one device operation does: its operands to the simulated device (rt::simdev) and what that
+// answers to the program. When it completes, and whether a cancel or a fault takes it first, is
+// interp::device's. docs/core.md R-Device, R-Path.
+use std::buf::{Buf};
+use std::id::{Id};
+use std::result::{catch};
+use builtin;
+use builtin::{Device};
+use elab::name;
+use interp::bytes::{Span, read, size, span, span_mut};
+use interp::code::{Builtin};
+use interp::machine::{Machine};
+use interp::memory::{End, Is};
+use interp::plain::{made};
+use interp::stop::{Limit, Stopped, ill};
+use interp::task;
+use interp::value::{ObjId, Value};
+use interp::watch::{Watch};
+use interp::world::{Choice, Choose, World};
+use rt::simdev::{Addr, Handle};
+use rt::simfs::{ENOENT, Refused};
+use token::{IntTy};
+
+// How many of the bytes it could move an operation moves.
+pub enum Moves: forget copy {
+    // All, or, where the run chooses so, one.
+    Any,
+    All,
+    // Strictly fewer, as the number says.
+    Fewer(i64),
+}
+
+// On whose behalf an operation completes.
+pub struct For: forget copy {
+    pub moves: Moves,
+    // The label of the process it is of, and whether what it makes carries it, on the simulated
+    // network (R-Device clause 14).
+    pub label: i64,
+    pub loopback: Bool,
+}
+
+// The program's number of the host's descriptor 0: those below are the simulated device's.
+const HOSTED: u32 = 1 << 31;
+
+// What an operation came to.
+enum Got: forget copy {
+    Nothing,
+    Count(usize),
+    Opened(Handle),
+    // By the host.
+    Hosted(u32),
+    Number(i64),
+}
+
+// Completes operation `x` on `args`: its answer.
+pub fn run(m: &mut Machine, x: Builtin, args: &[Value], by: For) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    let builtin::Op::Device(d) = x.op else { ill(f"`{x.op.name()}` is no operation to run") };
+    let r = hosted(m, d, args, by) ?? {
+        m.device.sim.run_as(by.label);
+        let r = simulated(m, d, args, by);
+        m.device.sim.run_as(0);
+        r
+    };
+    match r {
+        Ok(g) => {
+            if let (Got::Opened(fd), true) = (g, by.loopback) {
+                if d is Listen | Connect | Accept { m.device.sim.label(fd, by.label) }
+            };
+            let v = shown(g);
+            if x.makes.len == 0 { v } else { made(m, x.makes, name::OK, &[v]) }
+        },
+        Err(Errno(e)) => fails(m, x, e),
+        Err(Ill(why)) => ill(why),
+        Err(Memory) => throw(Stopped::Limit(Limit::Memory)),
+        // `simulated` brought it.
+        Err(Away(_)) => ill("a file of the host's is not here"),
+    }
+}
+
+// The answer of an operation that failed with `errno`.
+pub fn fails(m: &mut Machine, x: Builtin, errno: i64) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    made(m, x.makes, name::ERR, &[Value::Int(errno)])
+}
+
+fn shown(g: Got) -> Value with Panic {
+    match g {
+        Nothing => Value::Unit,
+        Count(n) => Value::count(u64::from(n)),
+        Hosted(fd) => Value::Fd(HOSTED +% fd),
+        Opened(fd) => Value::Fd(u32::try_from(fd.index()).expect("a descriptor of 32 bits")),
+        Number(n) => Value::Int(n),
+    }
+}
+
+// The descriptor that `v` is or borrows.
+pub fn handle(m: &Machine, v: Value) -> Handle with Alloc, Panic, Throw<Stopped> {
+    let Value::Fd(n) = task::followed(m, v).0 else { ill("a device operand is not a descriptor") };
+    Handle::of(usize::from(n)) ?? ill("a device operand is not a descriptor")
+}
+
+fn int(v: Value) -> i64 with Alloc, Throw<Stopped> {
+    if let Value::Int(n) = v { n } else { ill("a device operand is not an `Int`") }
+}
+
+fn offset(v: Value) -> usize with Alloc, Throw<Stopped> {
+    match v {
+        Value::Num(Usize, n) => n.wrap::<usize>(),
+        Value::Int(n) => usize::try_from(n) ?? ill("a device offset is negative"),
+        _ => ill("a device offset is not a `usize`"),
+    }
+}
+
+// The IPv4 address that a `u32` and a `u16` name.
+pub fn address(ip: Value, port: Value) -> Addr with Alloc, Throw<Stopped> {
+    let (Value::Num(U32, ip), Value::Num(U16, port)) = (ip, port) else {
+        ill("an address is a `u32` and a `u16`")
+    };
+    Addr { ip: ip.wrap::<u32>(), port: port.wrap::<u16>() }
+}
+
+// The bytes that view `v` names.
+fn view(m: &mut Machine, v: Value) -> Buf<u8> with Alloc, Panic, Throw<Stopped>, Watch {
+    let out: Buf<u8> = Buf::new();
+    let s = span(m, v);
+    read(m, s, &mut out);
+    out
+}
+
+// How many bytes the view `v` names.
+pub fn room(v: Value) -> usize {
+    usize::from(size(v))
+}
+
+fn zeros(n: usize) -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::new();
+    b.resize(n, 0);
+    b
+}
+
+// How many of `full` bytes are moved.
+fn moved(m: &Machine, full: usize, by: Moves) -> usize with Choose, Panic {
+    if full < 2 { return full };
+    match by {
+        All => full,
+        Any => if choose(m, Choice::Short) { 1 } else { full },
+        Fewer(r) => part(full, r),
+    }
+}
+
+// The part of `full` bytes, some and not all, that `r` stands for.
+pub fn part(full: usize, r: i64) -> usize with Panic {
+    let most = i64::try_from(full - 1) ?? i64::MAX;
+    1 + (usize::try_from(r.rem_euclid(most)) ?? 0)
+}
+
+// Writes the first of `b` to the view `v`, as many as the device put there.
+fn into(m: &mut Machine, v: Value, b: &[u8], r: Result<usize, Refused>) -> Result<Got, Refused> with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let to = span_mut(m, v);
+    let n = r?;
+    fills(m, to, &b[..n]);
+    Ok(Got::Count(n))
+}
+
+// Puts `b` in the first of `to`. The device may write all of it, whatever it does write.
+fn fills(m: &mut Machine, to: Span, b: &[u8]) with Alloc, Panic, Watch {
+    if to.len == 0 { return };
+    m.mem.tick();
+    Watch.write(m, to.at, to.len, to.zone.by);
+    m.mem.fill(to.at, b)
+}
+
+// The `n` entries at the start of `b`: each ends in the one NUL it holds.
+fn listed(b: &[u8], n: usize) -> &[u8] with Panic {
+    let (end, left) = (0, n);
+    for &x in b {
+        if left == 0 { break };
+        end += 1;
+        if x == 0 { left -= 1 }
+    };
+    &b[..end]
+}
+
+const EINVAL: i64 = 22;
+const ENOTSOCK: i64 = 88;
+
+// Asks the host for `d`, as `asked` does the device; `None` where it is not the host's: it names no
+// descriptor of the host's, or the run has none of the host's files.
+fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<Got, Refused>> with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    let fd: u32 = 0;
+    if d is Cwd | Preopen | Realtime | Getrandom {
+        if by.loopback { return None }
+    } else {
+        let Value::Fd(n) = task::followed(m, args.first().copied()?).0 else { return None };
+        if n < HOSTED { return None };
+        fd = n - HOSTED
+    };
+    let (a, b): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
+    let n: i64 = 0;
+    // The view its answer goes to.
+    let to: Option<Value> = None;
+    match d {
+        Preopen => a = view(m, args[0]),
+        Openat => {
+            a = view(m, args[1]);
+            n = int(args[2])
+        },
+        Mkdirat | Removeat => a = view(m, args[1]),
+        Renameat | Symlinkat => {
+            a = view(m, args[1]);
+            b = view(m, args[2])
+        },
+        Statat => {
+            a = view(m, args[1]);
+            n = int(args[2]);
+            to = Some(args[3])
+        },
+        Readlinkat => {
+            a = view(m, args[1]);
+            to = Some(args[2])
+        },
+        ReadAt | List => {
+            n = offset(args[2]).wrap::<i64>();
+            to = Some(args[1])
+        },
+        WriteAt => {
+            a = view(m, args[1]);
+            let most = moved(m, a.len(), by.moves);
+            a.truncate(most);
+            n = offset(args[2]).wrap::<i64>()
+        },
+        Fstat => to = Some(args[1]),
+        Getrandom => to = Some(args[0]),
+        Close => unmapped(m, handle(m, args[0])),
+        Cwd | Size | Sync | Realtime => (),
+        // No descriptor of the host's is a socket.
+        Recv | Send | Accept => return Some(Err(Refused::Errno(EINVAL))),
+        Shutdown | Sockname => return Some(Err(Refused::Errno(ENOTSOCK))),
+        Poll => {
+            let mask = int(args[1]);
+            let known = mask != 0 && mask & !5 == 0;
+            return Some(if known { Ok(Got::Number(mask)) } else { Err(Refused::Errno(EINVAL)) })
+        },
+        Listen | Connect | Timeout | Now => return None,
+    };
+    let room = zeros(if let Some(v) = to { room(v) } else { 0 });
+    let r = match device(d, fd, &a, &b, n, &mut room)? {
+        Ok(n) => n,
+        Err(e) => return Some(Err(Refused::Errno(e))),
+    };
+    let count = usize::try_from(r) ?? 0;
+    if d is ReadAt { count = moved(m, count, by.moves) };
+    if let Some(v) = to {
+        let to = span_mut(m, v);
+        let put = match d {
+            List => listed(&room, count),
+            Getrandom => &room[..],
+            _ => &room[..count],
+        };
+        fills(m, to, put)
+    };
+    Some(
+        Ok(match d {
+            Cwd | Preopen | Openat => Got::Hosted(u32::try_from(r) ?? 0),
+            Close | Mkdirat | Removeat | Renameat | Symlinkat | Sync | Getrandom => Got::Nothing,
+            Realtime => Got::Number(r),
+            _ => Got::Count(count),
+        }),
+    )
+}
+
+// Asks the device for `d`, which has the host's files in its tree where the run overlays them: what a
+// node holds is brought there as the first operation needs it.
+fn simulated(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Refused> with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    if d is Cwd | Preopen && !by.loopback { if let Some(r) = mounted(m, d, args) { return r } };
+    loop {
+        let r = asked(m, d, args, by);
+        let Err(Away(n)) = r else { return r };
+        let from = m.device.sim.tree.source(n) ?? return r;
+        let held: Buf<u8> = Buf::new();
+        let dir = m.device.sim.tree.is_dir(n);
+        // One the host does not let be read answers that each time.
+        if let Err(e) = World.held(from.root, &from.path, dir, &mut held) { return Err(Errno(e)) };
+        m.device.sim.tree.fill(n, &held)
+    }
+}
+
+// Opens the directory of the host's that `d` names, `None` where the run overlays none.
+fn mounted(m: &mut Machine, d: Device, args: &[Value]) -> Option<Result<Got, Refused>> with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    World,
+{
+    let name = if d is Preopen { view(m, args[0]) } else { Buf::new() };
+    let record: Buf<u8> = Buf::new();
+    let root = match overlaid(if d is Preopen { Some(&name[..]) } else { None }, &mut record)? {
+        Ok(root) => root,
+        Err(e) => return Some(Err(Refused::Errno(e))),
+    };
+    let known = m.device.mounts.iter().find(|x| x.0 == root).map(|x| x.1);
+    let n = known ?? {
+        let n = m.device.sim.tree.mount(root, &record);
+        m.device.mounts.push((root, n));
+        n
+    };
+    Some(Ok(Got::Opened(m.device.sim.open_dir(n))))
+}
+
+// Asks the device for `d`. Its answer into a view of the program's is written there only once it is
+// known, as far as it reaches.
+fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Refused> with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+{
+    match d {
+        Recv => {
+            let fd = handle(m, args[0]);
+            let n = m.device.sim.recv_room(fd, room(args[1])) ?? 0;
+            let n = moved(m, n, by.moves);
+            let b = zeros(n);
+            let r = catch(|| m.device.sim.recv(fd, &mut b));
+            into(m, args[1], &b, r)
+        },
+        Send => {
+            let fd = handle(m, args[0]);
+            let from = span(m, args[1]);
+            let n = m.device.sim.send_room(fd, usize::from(from.len)) ?? 0;
+            let n = moved(m, n, by.moves);
+            let b: Buf<u8> = Buf::new();
+            read(m, from.part(0, u32::try_from(n) ?? 0), &mut b);
+            catch(|| Got::Count(m.device.sim.send(fd, &b)))
+        },
+        ReadAt => {
+            let fd = handle(m, args[0]);
+            let (len, off) = (room(args[1]), offset(args[2]));
+            // One it would refuse is asked for whole, whose end may be why.
+            let n = match m.device.sim.read_room(fd, off, len) {
+                Some(n) => moved(m, n, by.moves),
+                None => len,
+            };
+            let b = zeros(n);
+            let r = catch(|| m.device.sim.read_at(fd, off, &mut b));
+            into(m, args[1], &b, r)
+        },
+        WriteAt => {
+            let fd = handle(m, args[0]);
+            let (len, off) = (room(args[1]), offset(args[2]));
+            // The device reads none of one it would refuse.
+            let b = if let Some(n) = m.device.sim.write_room(fd, off, len) {
+                let b = view(m, args[1]);
+                b.truncate(moved(m, n, by.moves));
+                b
+            } else {
+                zeros(len)
+            };
+            catch(|| Got::Count(m.device.sim.write_at(fd, off, &b)))
+        },
+        List => {
+            let fd = handle(m, args[0]);
+            let to = span_mut(m, args[1]);
+            let from = offset(args[2]);
+            let b = zeros(usize::from(to.len));
+            let r = catch(|| m.device.sim.list(fd, from, &mut b));
+            if let Ok(n) = r { fills(m, to, listed(&b, n)) };
+            r.map(|n| Got::Count(n))
+        },
+        Openat => {
+            let fd = handle(m, args[0]);
+            let path = view(m, args[1]);
+            let flags = int(args[2]);
+            catch(|| Got::Opened(m.device.sim.open(fd, &path, flags)))
+        },
+        Close => {
+            let fd = handle(m, args[0]);
+            unmapped(m, fd);
+            catch(|| {
+                m.device.sim.close(fd);
+                Got::Nothing
+            })
+        },
+        Cwd => Ok(Got::Opened(m.device.sim.cwd())),
+        Mkdirat | Removeat => {
+            let fd = handle(m, args[0]);
+            let path = view(m, args[1]);
+            catch(|| {
+                if d is Mkdirat {
+                    m.device.sim.mkdir(fd, &path)
+                } else {
+                    m.device.sim.remove(fd, &path)
+                };
+                Got::Nothing
+            })
+        },
+        Renameat | Symlinkat => {
+            let fd = handle(m, args[0]);
+            let from = view(m, args[1]);
+            let to = view(m, args[2]);
+            catch(|| {
+                if d is Renameat {
+                    m.device.sim.rename(fd, &from, &to)
+                } else {
+                    m.device.sim.symlink(fd, &from, &to)
+                };
+                Got::Nothing
+            })
+        },
+        Size => {
+            let fd = handle(m, args[0]);
+            catch(|| Got::Count(m.device.sim.size(fd)))
+        },
+        Sync => {
+            let fd = handle(m, args[0]);
+            catch(|| {
+                m.device.sim.sync(fd);
+                Got::Nothing
+            })
+        },
+        Statat => {
+            let fd = handle(m, args[0]);
+            let path = view(m, args[1]);
+            let follow = int(args[2]);
+            let b = zeros(room(args[3]));
+            let r = catch(|| m.device.sim.statat(fd, &path, follow, &mut b));
+            into(m, args[3], &b, r)
+        },
+        Fstat => {
+            let fd = handle(m, args[0]);
+            let b = zeros(room(args[1]));
+            let r = catch(|| m.device.sim.fstat(fd, &mut b));
+            into(m, args[1], &b, r)
+        },
+        Readlinkat => {
+            let fd = handle(m, args[0]);
+            let path = view(m, args[1]);
+            let b = zeros(room(args[2]));
+            let r = catch(|| m.device.sim.readlink(fd, &path, &mut b));
+            into(m, args[2], &b, r)
+        },
+        Accept => {
+            let fd = handle(m, args[0]);
+            catch(|| Got::Opened(m.device.sim.accept(fd)))
+        },
+        Listen => {
+            let at = address(args[0], args[1]);
+            let backlog = int(args[2]);
+            catch(|| Got::Opened(m.device.sim.listen(at, backlog)))
+        },
+        Connect => {
+            let to = address(args[0], args[1]);
+            catch(|| Got::Opened(m.device.sim.connect(to)))
+        },
+        Poll => {
+            let fd = handle(m, args[0]);
+            let mask = int(args[1]);
+            catch(|| Got::Number(m.device.sim.poll(fd, mask)))
+        },
+        Shutdown => {
+            let fd = handle(m, args[0]);
+            let how = int(args[1]);
+            catch(|| {
+                m.device.sim.shutdown(fd, how);
+                Got::Nothing
+            })
+        },
+        Sockname => {
+            let fd = handle(m, args[0]);
+            let peer = int(args[1]);
+            let b = zeros(room(args[2]));
+            let r = catch(|| m.device.sim.sockname(fd, peer, &mut b));
+            into(m, args[2], &b, r)
+        },
+        // A run is handed no directory but the tree's root.
+        Preopen => Err(ENOENT),
+        // Who completes it moves the clock.
+        Timeout => Ok(Got::Nothing),
+        Now => Ok(Got::Number(m.device.sim.now())),
+        Realtime => Ok(Got::Number(m.device.sim.wall())),
+        Getrandom => {
+            let to = span_mut(m, args[0]);
+            let b = zeros(usize::from(to.len));
+            m.device.sim.entropy(&mut b);
+            fills(m, to, &b);
+            Ok(Got::Nothing)
+        },
+    }
+}
+
+// Whether the device can complete `d` on `args` now: an accept and a receive may have to wait.
+pub fn enabled(m: &Machine, d: builtin::Op, args: &[Value]) -> Bool with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+{
+    match d {
+        builtin::Op::Device(Accept) => m.device.sim.accepts(handle(m, args[0])),
+        builtin::Op::Device(Recv) => m.device.sim.receives(handle(m, args[0])),
+        _ => true,
+    }
+}
+
+// Snapshots (R-Path clause 6).
+
+// `map_bytes(&f)`: a view of the bytes `f` was opened with, in storage that ends with `f`.
+pub fn mapped(m: &mut Machine, f: Value) -> Value with Alloc, Panic, Throw<Stopped>, World {
+    let fd = handle(m, f);
+    let found = m.device.maps.iter().find(|x| x.0 == fd).map(|x| x.1);
+    let o: ObjId = found ?? {
+        let of: Buf<u8> = Buf::new();
+        match task::followed(m, f).0 {
+            Value::Fd(n) if HOSTED <= n => World.mapped(n - HOSTED, &mut of),
+            _ => of.extend_from_slice(m.device.sim.mapped(fd)),
+        };
+        let o = m.mem.bytes_of(Is::Static, &of);
+        m.mem.obj_mut(o).lent = true;
+        m.device.maps.push((fd, o));
+        o
+    };
+    let n = m.mem.obj(o).len;
+    Value::View(o.at(0), n, m.ways.plain(false))
+}
+
+fn unmapped(m: &mut Machine, fd: Handle) with Alloc, Panic {
+    if let Some(i) = m.device.maps.iter().position(|x| x.0 == fd) {
+        let (_, o) = m.device.maps.swap_remove(i);
+        m.mem.end(o, End::Scope)
+    }
+}

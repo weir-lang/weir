@@ -1,0 +1,84 @@
+// What an abort runs on its way, by the expression it leaves through: the guards of the `on_abort`s and
+// the exits of the `with`s that it crosses, as a run of the program meets them. The check follows the
+// same steps over its text (`Report::visits`); one that it never followed is code it never judged there
+// (`weir explore --conform`).
+use std::buf::{Buf};
+use interp::code::{Pc};
+use interp::explore::coins::{Coins};
+use interp::machine::{Machine};
+use interp::value::{ActId, InstId};
+use place::{NOWHERE};
+
+// An abort at place `by` ran the guard, or with `exits` the exit of the `with`, at place `of`; first on
+// the path that `coins` begins.
+pub struct Step {
+    pub by: u32,
+    pub of: u32,
+    pub exits: Bool,
+    pub coins: Coins,
+}
+
+pub struct Walk {
+    // Where the last abort left each activation.
+    sites: Buf<(ActId, u32)>,
+    pub steps: Buf<Step>,
+}
+
+impl Walk {
+    pub fn new() -> Walk with Alloc {
+        Walk { sites: Buf::new(), steps: Buf::new() }
+    }
+
+    // An abort begins at the expression that runs.
+    pub fn begins(&mut self, m: &Machine) with Alloc, Panic {
+        let act = running(m) ?? return;
+        self.sites.clear();
+        self.sites.push((act, line(m, act, m.pc)))
+    }
+
+    // It leaves the activation that runs, for the one below.
+    pub fn falls(&mut self, m: &Machine) with Alloc, Panic {
+        let from = running(m) ?? return;
+        for (_, f) in m.stack() {
+            if f.act != from {
+                // One whose body a clause resumed was left there first.
+                if !self.sites.iter().any(|s| s.0 == f.act) {
+                    self.sites.push((f.act, line(m, f.act, f.pc)))
+                };
+                return
+            }
+        }
+    }
+
+    // It runs the guard whose code is at `at`, past the jump over it, which is the `on_abort`'s.
+    pub fn guards(&mut self, m: &Machine, at: Pc, coins: Coins) with Alloc, Panic {
+        self.steps(m, line(m, running(m) ?? return, at.0), false, coins)
+    }
+
+    // It crosses the `with` of `i`.
+    pub fn exits(&mut self, m: &Machine, i: InstId, coins: Coins) with Alloc, Panic {
+        self.steps(m, m.inst(i).line, true, coins)
+    }
+
+    fn steps(&mut self, m: &Machine, of: u32, exits: Bool, coins: Coins) with Alloc {
+        let act = running(m) ?? return;
+        let by = self.sites.iter().find(|s| s.0 == act).map(|s| s.1) ?? return;
+        // What the root installs is no code of the program's.
+        if of != NOWHERE { add(&mut self.steps, Step { by, of, exits, coins }) }
+    }
+}
+
+// Adds `s` unless `to` has the step.
+pub fn add(to: &mut Buf<Step>, s: Step) with Alloc {
+    if !to.iter().any(|x| x.by == s.by && x.of == s.of && x.exits == s.exits) { to.push(s) }
+}
+
+fn running(m: &Machine) -> Option<ActId> {
+    for (_, f) in m.stack() { return Some(f.act) };
+    None
+}
+
+// The place of the op of activation `act` before the one at `pc`.
+fn line(m: &Machine, act: ActId, pc: u32) -> u32 with Panic {
+    m.code.lines[usize::from(m.acts.at(act).ops + pc.max(1) - 1)]
+}

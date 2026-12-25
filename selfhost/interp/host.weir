@@ -1,0 +1,378 @@
+// The process this interpreter runs in as a program's world: the arguments after the program's own
+// name, the environment, the standard input and, where the run is given them, the host's files, which
+// its operations reach as native code's do.
+use std::buf::{Buf};
+use std::env;
+use std::map::{HashMap};
+use std::string::{String};
+use std::device::{map_bytes, op_close, op_cwd, op_fstat, op_getrandom, op_list, op_mkdirat, op_openat, op_read_at, op_readlinkat, op_realtime, op_removeat, op_renameat, op_size, op_statat, op_symlinkat, op_sync, op_write_at, sys_run};
+use builtin::{Device};
+use interp::world::{World};
+
+// The features the root's `Cpu` answers that there are.
+pub struct Features: copy {
+    pub sse42: Bool = true,
+    pub avx2: Bool = true,
+    pub bmi2: Bool = true,
+    pub avx512: Bool = true,
+}
+
+// A descriptor of the host's, closed with this.
+struct Held {
+    fd: Fd,
+} drop with Sys {
+    let _ = sys_run(op_close(self.fd));
+}
+
+// Descriptors by name and by place. A `Buf` holds nothing whose end performs `Sys`, and a program has
+// few open at a time.
+struct Row {
+    name: Buf<u8>,
+    // `None` once closed; the next descriptor opened takes the place.
+    held: Option<Held>,
+    next: Option<Box<Row>>,
+}
+
+// The host's directories that a run is handed: where it runs, and each other by its name.
+pub struct Handed {
+    cwd: Held,
+    named: Option<Box<Row>>,
+    // Whether what the run writes is kept from the host. Every path then starts from the files as the
+    // first that asked for each found them.
+    overlay: Bool,
+}
+
+// What the runs of one process reached of the host.
+pub struct Reached {
+    // The descriptors the program has open, by the number it has of each.
+    open: Option<Box<Row>>,
+    // Under an overlay, what `World.overlaid` and `World.held` answered, by the directory's number, `/`
+    // and the path; a record's by the number alone.
+    read: HashMap<Buf<u8>, Result<Buf<u8>, Int>>,
+}
+
+impl Reached {
+    pub fn nothing() -> Reached with Sys, Alloc {
+        Reached { open: None, read: HashMap::new() }
+    }
+}
+
+impl Handed {
+    // The directory the process works in, alone; `None` where `$WEIR_DEVICE` asks for the simulated
+    // device.
+    pub fn here(overlay: Bool) -> Option<Handed> with Sys, Env, Alloc {
+        if env::var(b"WEIR_DEVICE").is_some_and(|d| d.as_bytes() == b"sim") { return None };
+        Some(Handed { cwd: working()?, named: None, overlay })
+    }
+
+    // Hands on too the directory the process works in by now, as `name`.
+    pub fn hand(&mut self, name: Buf<u8>) with Sys, Alloc {
+        let held = working();
+        self.named = Some(new Row { name, held, next: self.named.take() })
+    }
+}
+
+fn working() -> Option<Held> with Sys {
+    match sys_run(op_cwd()) {
+        Ok(fd) => Some(Held { fd }),
+        Err(_) => None,
+    }
+}
+
+impl Row {
+    fn fd(&self) -> Option<&Fd> {
+        match &self.held {
+            Some(h) => Some(&h.fd),
+            None => None,
+        }
+    }
+}
+
+fn nth(rows: &Option<Box<Row>>, n: u32) -> Option<&Fd> {
+    let at = rows;
+    let left = n;
+    while let Some(r) = at {
+        if left == 0 { return r.fd() };
+        left -= 1;
+        at = &r.next
+    };
+    None
+}
+
+// The place of the one called `name`.
+fn named(rows: &Option<Box<Row>>, name: &[u8]) -> Option<u32> {
+    let at = rows;
+    let n: u32 = 0;
+    while let Some(r) = at {
+        if r.name.as_bytes() == name { return Some(n) };
+        n +%= 1;
+        at = &r.next
+    };
+    None
+}
+
+impl Handed {
+    // Directory `n`: the one the run works in, or the named one before that.
+    fn root(&self, n: u32) -> Option<&Fd> {
+        if n == 0 { Some(&self.cwd.fd) } else { nth(&self.named, n -% 1) }
+    }
+
+    // The directory called `name`, or the one the run works in.
+    fn find(&self, name: Option<&[u8]>) -> Option<u32> {
+        match name {
+            None => Some(0),
+            Some(n) => named(&self.named, n).map(|i| i +% 1),
+        }
+    }
+}
+
+const RECORD: usize = 128;
+
+// The record of `d` itself.
+fn record(d: &Fd) -> Result<Buf<u8>, Int> with Sys, Alloc {
+    let b = [0u8; RECORD];
+    sys_run(op_fstat(d, &mut b))?;
+    Ok(Buf::from_slice(&b))
+}
+
+// What is at `path` beneath `d`, as `World.held` answers it.
+fn read(d: &Fd, path: &[u8], dir: Bool) -> Result<Buf<u8>, Int> with Sys, Alloc, Panic {
+    let how = if dir { TO_LIST } else { TO_READ };
+    match sys_run(op_openat(d, if path.is_empty() { b"." } else { path }, how)) {
+        Ok(fd) => {
+            let f = Held { fd };
+            if dir { entries(&f.fd) } else { bytes(&f.fd) }
+        },
+        Err(e) => Err(e),
+    }
+}
+
+fn entries(d: &Fd) -> Result<Buf<u8>, Int> with Sys, Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    let names: Buf<u8> = Buf::new();
+    names.resize(1 << 16, 0);
+    let link = [0u8; 4097];
+    let from = 0usize;
+    loop {
+        let n = sys_run(op_list(d, &mut names, from))?;
+        if n == 0 { return Ok(out) };
+        from += n;
+        let rest = names.as_bytes();
+        for _ in 0..n {
+            let (entry, more) = rest.split_once(0) ?? break;
+            rest = more;
+            let (&kind, name) = entry.split_first() ?? break;
+            let b = [0u8; RECORD];
+            // One that went since is no entry.
+            if sys_run(op_statat(d, name, 0, &mut b)).is_err() { continue };
+            out.extend_from_slice(&b);
+            out.extend_from_slice(name);
+            out.push(0);
+            if kind == 10 {
+                let k = sys_run(op_readlinkat(d, name, &mut link))?;
+                out.extend_from_slice(&link[..k])
+            };
+            out.push(0)
+        }
+    }
+}
+
+fn bytes(f: &Fd) -> Result<Buf<u8>, Int> with Sys, Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    loop {
+        let at = out.len();
+        out.resize(at + (1 << 16), 0);
+        let n = sys_run(op_read_at(f, &mut out[at..], at))?;
+        out.truncate(at + n);
+        if n == 0 { return Ok(out) }
+    }
+}
+
+// Keeps `fd` at the first free place, and answers which.
+fn keep(rows: &mut Option<Box<Row>>, fd: Fd) -> u32 with Sys, Alloc {
+    let at = rows;
+    let n: u32 = 0;
+    while let Some(r) = at {
+        if r.held.is_none() {
+            r.held = Some(Held { fd });
+            return n
+        };
+        n +%= 1;
+        at = &mut r.next
+    };
+    *at = Some(new Row { name: Buf::new(), held: Some(Held { fd }), next: None });
+    n
+}
+
+fn give_up(rows: &mut Option<Box<Row>>, n: u32) -> Option<Held> {
+    let at = rows;
+    let left = n;
+    while let Some(r) = at {
+        if left == 0 { return r.held.take() };
+        left -= 1;
+        at = &mut r.next
+    };
+    None
+}
+
+const ENOENT: Int = 2;
+// The flags of `op_openat` that open a directory, to read.
+const TO_LIST: Int = 33;
+const TO_READ: Int = 1;
+
+// `args` are the program's, and `name` is its path as the command line wrote it. Without `files` it runs
+// in the simulated world, which has nothing of the host's.
+pub handler Process(
+    args: &[Buf<u8>],
+    name: &[u8],
+    cpu: Features,
+    files: Option<Handed>,
+    mut reached: Reached,
+) for World with Env, Stdin, Sys, Alloc, Panic {
+    fallible fn arg(i, out) {
+        let Some(a) = self.args.get(i).filter(|_a| self.files.is_some()) else { return false };
+        out.extend_from_slice(a);
+        true
+    }
+    fallible fn var(name, out) {
+        if self.files.is_none() { return false };
+        let Some(v) = env::var(name) else { return false };
+        out.extend_from_slice(&v);
+        true
+    }
+    fallible fn var_at(i, out) {
+        if self.files.is_none() { return false };
+        // The first call asks how long it is.
+        let Ok(n) = Env.var_at(i, &mut []) else { return false };
+        let at = out.len();
+        out.resize(at + n, 0);
+        Env.var_at(i, &mut out[at..]).is_ok()
+    }
+    fallible fn program(out) {
+        if self.files.is_some() { out.extend_from_slice(self.name) }
+    }
+    fallible fn input(most, line, out) {
+        // Paths cannot share what is read once: under an overlay the input is at its end.
+        if !self.files.as_ref().is_some_and(|f| !f.overlay) { return };
+        let at = out.len();
+        out.resize(at + most, 0);
+        let b = &mut out[at..];
+        let r = if line { Stdin.read_line(b) } else { Stdin.read(b) };
+        // A read that fails is the end of the input.
+        out.truncate(at + (r.ok() ?? 0))
+    }
+    fallible fn cpu(feature) {
+        match feature {
+            b"sse42" => self.cpu.sse42,
+            b"avx2" => self.cpu.avx2,
+            b"bmi2" => self.cpu.bmi2,
+            b"avx512" => self.cpu.avx512,
+            _ => false,
+        }
+    }
+    fallible fn device(op, fd, a, b, n, to) {
+        let files = match &self.files {
+            Some(f) if !f.overlay => f,
+            _ => return None,
+        };
+        // A new descriptor each time, as the program closes each.
+        let opened = match op {
+            Cwd | Preopen => {
+                let n = files.find(if op is Preopen { Some(a) } else { None });
+                match files.root(n ?? return Some(Err(ENOENT.wrap::<i64>()))) {
+                    Some(d) => sys_run(op_openat(d, b".", TO_LIST)),
+                    None => Err(ENOENT),
+                }
+            },
+            Openat => sys_run(op_openat(nth(&self.reached.open, fd)?, a, n.wrap::<Int>())),
+            Realtime => return Some(Ok(sys_run(op_realtime()).wrap::<i64>())),
+            Getrandom => {
+                sys_run(op_getrandom(to));
+                return Some(Ok(0))
+            },
+            Close => {
+                let Held { fd } = give_up(&mut self.reached.open, fd)?;
+                return Some(told(sys_run(op_close(fd)).map(|_u| 0)))
+            },
+            _ => {
+                let d = nth(&self.reached.open, fd)?;
+                let at = n.wrap::<usize>();
+                let count = |n: usize| n.wrap::<i64>();
+                let done = |_u: Unit| 0i64;
+                return Some(
+                    told(match op {
+                        ReadAt => sys_run(op_read_at(d, to, at)).map(count),
+                        WriteAt => sys_run(op_write_at(d, a, at)).map(count),
+                        Size => sys_run(op_size(d)).map(count),
+                        List => sys_run(op_list(d, to, at)).map(count),
+                        Fstat => sys_run(op_fstat(d, to)).map(count),
+                        Statat => sys_run(op_statat(d, a, n.wrap::<Int>(), to)).map(count),
+                        Readlinkat => sys_run(op_readlinkat(d, a, to)).map(count),
+                        Sync => sys_run(op_sync(d)).map(done),
+                        Mkdirat => sys_run(op_mkdirat(d, a)).map(done),
+                        Removeat => sys_run(op_removeat(d, a)).map(done),
+                        Renameat => sys_run(op_renameat(d, a, b)).map(done),
+                        Symlinkat => sys_run(op_symlinkat(d, a, b)).map(done),
+                        _ => return None,
+                    }),
+                )
+            },
+        };
+        Some(match opened {
+            Ok(fd) => Ok(i64::from(keep(&mut self.reached.open, fd))),
+            Err(e) => Err(e.wrap::<i64>()),
+        })
+    }
+    fallible fn overlaid(name, out) {
+        let files = match &self.files {
+            Some(f) if f.overlay => f,
+            _ => return None,
+        };
+        let n = files.find(name) ?? return Some(Err(ENOENT.wrap::<i64>()));
+        let key = Buf::from_slice(String::from_fmt(f"{n}").as_bytes());
+        if self.reached.read.get(&key).is_none() {
+            let r = match files.root(n) {
+                Some(d) => record(d),
+                None => Err(ENOENT),
+            };
+            self.reached.read.insert(key.clone(), r);
+        };
+        Some(first(&self.reached.read, &key, out).map(|_u| n))
+    }
+    fallible fn held(root, path, dir, out) {
+        let Some(files) = &self.files else { return Err(ENOENT.wrap::<i64>()) };
+        let key = Buf::from_slice(String::from_fmt(f"{root}/").as_bytes());
+        key.extend_from_slice(path);
+        if self.reached.read.get(&key).is_none() {
+            let r = match files.root(root) {
+                Some(d) => read(d, path, dir),
+                None => Err(ENOENT),
+            };
+            self.reached.read.insert(key.clone(), r);
+        };
+        first(&self.reached.read, &key, out)
+    }
+    fallible fn mapped(fd, out) {
+        if let Some(d) = nth(&self.reached.open, fd) { out.extend_from_slice(map_bytes(d)) }
+    }
+}
+
+// What was read under `key`, onto `out`.
+fn first(
+    of: &HashMap<Buf<u8>, Result<Buf<u8>, Int>>,
+    key: &Buf<u8>,
+    out: &mut Buf<u8>,
+) -> Result<Unit, i64> with Alloc {
+    match of.get(key) {
+        Some(Ok(b)) => {
+            out.extend_from_slice(b);
+            Ok(())
+        },
+        Some(Err(e)) => Err(e.wrap::<i64>()),
+        None => Err(ENOENT.wrap::<i64>()),
+    }
+}
+
+fn told(r: Result<i64, Int>) -> Result<i64, i64> {
+    r.map_err(|e| e.wrap::<i64>())
+}

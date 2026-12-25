@@ -1,0 +1,223 @@
+// The rows a program's types and handlers have in the code: a struct, a variant or a handler at its
+// type arguments, made where the code first meets one.
+use std::buf::{Buf};
+use std::string::{String};
+use ast;
+use check::canon::{fits};
+use check::kind::{Owns};
+use check::decl::{CapParam, EffectAt, HandlerId, Item};
+use check::types::{ERROR, Inst, ParamId, Region, Ty, TyId};
+use elab::name;
+use elab::name::{Name};
+use interp::code::{ClauseAt, Glue, HandlerAt, HandlerCode, Need, Serves, Shape, ShapeId, What};
+use interp::compile::call::{instance};
+use interp::compile::cx::{Cx, HandlerKey, Job, ShapeKey, count};
+use interp::compile::identity;
+use interp::compile::layout::{layout};
+use table::{List, Span, put, rows};
+
+// The shape of struct `t`, or of variant `v` of the enum it is; `None` for a type of another sort.
+pub fn shape(cc: &mut Cx, t: TyId, v: Option<u32>) -> Option<ShapeId> with Alloc, Panic {
+    let key = ShapeKey { ty: t, variant: v };
+    if let Some(&s) = cc.shapes.get(&key) { return Some(s) };
+    let Ty::Named(d, _, args) = cc.ty(t) else { return None };
+    let row = cc.decls.prog.data(d);
+    let (fields, arity, variant_name): (Buf<Name>, usize, Name) = match v {
+        None => {
+            let fields: Buf<Name> = Buf::new();
+            for f in cc.decls.prog.fields(d) { fields.push(f.name) };
+            let n = fields.len();
+            (fields, n, row.name)
+        },
+        Some(i) => {
+            let x = cc.decls.prog.variant(d, i);
+            (Buf::new(), cc.decls.types.tys(x.fields).len(), x.name)
+        },
+    };
+    let fields = put(&mut cc.out.field_names, &fields);
+    let generic = row.tparams.len != 0;
+    let destr = if generic && row.drop.is_some() { cc.decls.destr(t) } else { row.destr };
+    let owes = !generic && cc.decls.owns(t).any(Owns::NEEDS_DROP);
+    let placed = identity::names(cc, t);
+    let shown = cc.say_name(row.name);
+    let variant_shown = cc.say_name(variant_name);
+    let s = cc.out.shapes.push(Shape {
+        placed,
+        data: d,
+        ty: t,
+        variant: v,
+        name: row.name,
+        shown,
+        variant_shown,
+        variant_name,
+        fields,
+        arity: count(arity),
+        copy: row.copy,
+        generic,
+        destr,
+        owes,
+        affine: row.affine,
+        glue: None,
+        consumer: None,
+    });
+    cc.shapes.insert(key, s);
+    layout(cc, t);
+    // Its glue is code of its own, which may name the shape.
+    if let Some(caps) = row.drop {
+        let proc = cc.proc(row.name, What::Glue(d));
+        let inst = cc.decls.prog.inst(&cc.decls.types, row.tparams, args);
+        let caps = needs(cc, caps, &inst);
+        cc.out.shapes.at_mut(s).glue = Some(Glue { proc, caps });
+        cc.todo.push((proc, Job::Glue(s)))
+    };
+    if let Some(g) = row.on_abort {
+        let g = consumer(cc, t, g);
+        cc.out.shapes.at_mut(s).consumer = g
+    };
+    Some(s)
+}
+
+// The canonical abort consumer `g` of `t`, at the type arguments that make its parameter a `t`.
+fn consumer(cc: &mut Cx, t: TyId, g: Name) -> Option<Glue> with Alloc, Panic {
+    let Some(Item::Fn(f)) = cc.decls.prog.item(g) else { return None };
+    let row = cc.decls.prog.fun(f);
+    if row.params.len != 1 { return None };
+    let takes = rows(&cc.decls.prog.params, row.params)[0].ty;
+    let takes = cc.decls.types.bare(takes);
+    let inst = Inst::new();
+    if !fits(&mut cc.decls.types, takes, t, row.tparams, &mut inst) { return None };
+    let ps: Buf<ParamId> = Buf::new();
+    cc.decls.prog.types_of(row.tparams, &mut ps);
+    let args: Buf<TyId> = Buf::new();
+    for p in &ps { args.push(inst.types.iter().find(|x| x.0 == *p).map(|x| x.1) ?? ERROR) };
+    let args = cc.decls.types.list(&args);
+    let caps = needs(cc, row.caps, &inst);
+    Some(Glue { proc: instance(cc, f, args), caps })
+}
+
+// What the capability parameters `caps` of glue or of a consumer ask for.
+fn needs(cc: &mut Cx, caps: Span<CapParam>, inst: &Inst) -> Span<Need> with Alloc, Panic {
+    let out: Buf<Need> = Buf::new();
+    for i in 0..caps.count() {
+        let c: CapParam = rows(&cc.decls.prog.caps, caps)[i];
+        if let Some(n) = need(cc, c, inst) { out.push(n) }
+    };
+    put(&mut cc.out.needs, &out)
+}
+
+// The shapes of the variants of the enum `t`, for code that makes one; none for another type.
+pub fn variants(cc: &mut Cx, t: TyId) -> Span<ShapeId> with Alloc, Panic {
+    let Ty::Named(d, _, _) = cc.ty(t) else { return Span::none() };
+    let out: Buf<ShapeId> = Buf::new();
+    for i in 0..count(cc.decls.prog.variants_of(d).len()) {
+        if let Some(s) = shape(cc, t, Some(i)) { out.push(s) }
+    };
+    put(&mut cc.out.variants, &out)
+}
+
+// What capability parameter `c` of glue or of a consumer asks for.
+fn need(cc: &mut Cx, c: CapParam, inst: &Inst) -> Option<Need> with Alloc, Panic {
+    let ty = c.ty?;
+    let ty = cc.decls.types.cap_at(ty, inst);
+    let serves = match ty.region {
+        Some(Region::Home) => Serves::Home,
+        Some(Region::Heap) => Serves::Heap,
+        _ => Serves::Any,
+    };
+    let args = cc.decls.types.bare_all(ty.args);
+    Some(Need { effect: EffectAt { effect: ty.effect, args }, serves })
+}
+
+// The type that names struct or enum `d` at `args`.
+pub fn named(cc: &mut Cx, d: check::types::DataId, args: List<TyId>) -> TyId with Alloc, Panic {
+    let homed = cc.decls.prog.data(d).homed;
+    let home = if homed { Some(Region::Heap) } else { None };
+    cc.decls.types.of(Ty::Named(d, home, args))
+}
+
+// `Option<t>`, `Result<t, u>` and the prelude's other types, by name.
+pub fn prelude(cc: &mut Cx, n: Name, args: &[TyId]) -> TyId with Alloc, Panic {
+    let Some(Item::Data(d)) = cc.decls.prog.item(n) else { return ERROR };
+    let args = cc.decls.types.list(args);
+    named(cc, d, args)
+}
+
+// Whether clause `cl` is given its continuation: one that comes back to its perform has none to bind.
+fn takes(cl: check::decl::Clause) -> Bool {
+    cl.cont.is_some() && cl.kind is ast::Kind::Once | ast::Kind::Linear
+}
+
+// Whether a capability of `e` gives storage back, and so serves the region it is in.
+fn is_allocator(cc: &Cx, e: check::types::EffectId) -> Bool with Panic {
+    cc.decls.prog.effect_named(name::FREE).is_some_and(|f| cc.decls.prog.includes(e, f))
+}
+
+// Handler `h` at `args`, its clauses to be compiled.
+pub fn handler(cc: &mut Cx, h: HandlerId, args: List<TyId>) -> HandlerAt with Alloc, Panic {
+    let key = HandlerKey { h, args };
+    if let Some(&a) = cc.handlers.get(&key) { return a };
+    let row = cc.decls.prog.handler(h);
+    let inst = cc.decls.prog.inst(&cc.decls.types, row.tparams, args);
+    let effect = match row.effect {
+        Some(e) => {
+            let args = cc.decls.types.all_at(e.args, &inst);
+            EffectAt { effect: e.effect, args: cc.decls.types.bare_all(args) }
+        },
+        None => EffectAt { effect: check::types::EffectId(0), args: List(0) },
+    };
+    let fields: Buf<Name> = Buf::new();
+    for f in rows(&cc.decls.prog.params, row.fields) { fields.push(f.name) };
+    let fields = put(&mut cc.out.field_names, &fields);
+    let serves: Option<u32> = None;
+    if let Some(n) = row.serves {
+        for c in rows(&cc.decls.prog.caps, row.caps), i in 0u32.. {
+            if c.name == n { serves = Some(i) }
+        };
+        if serves.is_none() {
+            let (p, h) = (cc.decls.names.text(n), cc.decls.names.text(row.name));
+            cc.ill(&String::from_fmt(f"`region {p}` names no capability of `{h}`"));
+        }
+    };
+    let regional = cc.decls.prog.effect(effect.effect).regional;
+    let handled = Buf::from_slice(cc.decls.types.tys(effect.args));
+    let placed = identity::placed(cc, &inst, row.tparams, row.caps, row.fields, &handled);
+    let shown = cc.say_name(cc.decls.prog.effect(effect.effect).name);
+    let a = cc.out.handlers.push(HandlerCode {
+        decl: h,
+        name: row.name,
+        effect,
+        shown,
+        recv: row.recv,
+        policy: row.policy,
+        exclusive: row.recv is ast::Recv::Excl && row.fields.len != 0,
+        caps: row.caps.len,
+        fields,
+        regional,
+        opens: regional && serves.is_none() && is_allocator(cc, effect.effect),
+        serves,
+        clauses: Span::none(),
+        finally: None,
+        placed,
+    });
+    cc.handlers.insert(key, a);
+    cc.handler_args.push(args);
+    let clauses: Buf<ClauseAt> = Buf::new();
+    for i in 0..row.clauses.count() {
+        let cl = rows(&cc.decls.prog.clauses, row.clauses)[i];
+        let proc = cc.proc(cl.op, What::Clause(a, cl.op));
+        clauses.push(ClauseAt { op: cl.op, kind: cl.kind, takes: takes(cl), proc });
+        cc.todo.push((proc, Job::Clause(a, count(i))))
+    };
+    let clauses = put(&mut cc.out.clauses, &clauses);
+    let finally = if row.finally {
+        let proc = cc.proc(row.name, What::Finally(a));
+        cc.todo.push((proc, Job::Finally(a)));
+        Some(proc)
+    } else {
+        None
+    };
+    let to = cc.out.handlers.at_mut(a);
+    to.clauses = clauses;
+    to.finally = finally;
+    a
+}

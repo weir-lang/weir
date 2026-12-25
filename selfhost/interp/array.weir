@@ -1,0 +1,147 @@
+// Inline arrays: objects of a slot, or a byte, an element. docs/core.md R-Array.
+use std::buf::{Buf};
+use ast::{Mutability};
+use builtin;
+use builtin::{Array};
+use check::types::{ERROR, Ty, TyId, U8};
+use interp::arith::{fitted};
+use interp::bytes;
+use interp::called;
+use interp::code::{Builtin};
+use interp::machine::{Machine, Next};
+use interp::memory::{Is};
+use interp::own;
+use interp::place;
+use interp::place::{Found, Spot, follow};
+use interp::stop::{Stopped, ill};
+use interp::value::{ObjId, Value};
+use interp::watch::{Watch};
+use interp::way::{Zone};
+use interp::world::{Choose, World};
+use table::{rows};
+use token::{IntTy};
+
+// The most elements an array has.
+const MOST: u32 = 1 << 20;
+
+// The array of `vals`, of element type `elem`.
+pub fn made(m: &mut Machine, vals: &Buf<Value>, elem: TyId) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    m.pay(u64::try_from(vals.len() / 32) ?? 0);
+    let t = if elem == ERROR && vals.first().copied() is Some(Value::Num(IntTy::U8, _)) {
+        U8
+    } else {
+        elem
+    };
+    let o = if t == U8 {
+        let o = m.mem.bytes_room(Is::Array(U8), vals.len());
+        for v in vals, i in 0u32.. {
+            if !(v is Value::Num(IntTy::U8, _) | Value::Int(_)) {
+                ill("a byte built-in takes a `u8`")
+            };
+            m.mem.put(o.at(i), *v);
+        };
+        o
+    } else {
+        let fit: Buf<Value> = Buf::new();
+        for v in vals { fit.push(fitted(m.code, *v, t)) };
+        m.mem.make(Is::Array(t), &fit)
+    };
+    begun(m, o);
+    Value::Obj(o)
+}
+
+// The array that `v` borrows, and the zone past the borrow.
+fn borrowed(m: &mut Machine, v: Value) -> (ObjId, Zone) with Alloc, Panic, Throw<Stopped>, Watch {
+    let Found { spot: Spot::At(a), zone } = follow(m, v) else {
+        ill("an array built-in takes a borrow of an array")
+    };
+    match m.mem.get(a) {
+        Value::Obj(o) if m.mem.obj(o).is is Is::Array(_) => {
+            m.mem.alive(o);
+            (o, zone)
+        },
+        Value::Void => place::missing(m, Spot::At(a)),
+        Value::Uninit(_) => ill("read of an uninitialised value"),
+        _ => ill("an array built-in takes a borrow of an array"),
+    }
+}
+
+// The built-ins of `builtin::Array`.
+pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    let c = m.code;
+    let builtin::Op::Array(op) = b.op else { ill(f"`{b.op.name()}` is no array built-in") };
+    match op {
+        Array::Empty => {
+            let t = rows(&c.tys, b.types).first().copied() ?? ERROR;
+            Next::Value(made(m, &Buf::new(), t))
+        },
+        Array::Repeat => {
+            let n = bytes::place(args[1]).filter(|n| *n <= MOST) ?? {
+                let n = called::value(m, args[1]);
+                ill(f"`array_repeat` length {n} is outside `0..={MOST}`")
+            };
+            let elem = if let Ty::Array(_, t) = c.types.get(b.ret) { t } else { ERROR };
+            Next::Value(repeated(m, fitted(c, args[0], elem), n, elem))
+        },
+        Array::View | Array::ViewMut => {
+            let (o, zone) = borrowed(m, args[0]);
+            Watch.lent(m, args[0], zone.by);
+            let s = bytes::Span { at: o.at(0), len: m.mem.obj(o).len, zone };
+            Next::Value(s.lend(m, op is Array::ViewMut))
+        },
+        Array::Get | Array::Replace | Array::Ref | Array::Mut => {
+            let (o, zone) = borrowed(m, args[0]);
+            let len = m.mem.obj(o).len;
+            let i = bytes::place(args[1]).filter(|i| *i < len) ?? {
+                return bytes::trap(m, b, caps, args[1], len)
+            };
+            let f = Found { spot: Spot::At(o.at(i)), zone };
+            Next::Value(match op {
+                Array::Get => place::take(m, f),
+                Array::Replace => {
+                    let old = place::held(m, f.spot);
+                    if old is Value::Void { m.mem.empty(o.at(i)) };
+                    Watch.used(m, old);
+                    place::put(m, f, args[2])
+                },
+                _ => {
+                    let how = if op is Array::Mut { Mutability::Mut } else { Mutability::Shared };
+                    place::borrowed(m, f, how)
+                },
+            })
+        },
+    }
+}
+
+// `n` copies of `x`.
+fn repeated(m: &mut Machine, x: Value, n: u32, elem: TyId) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    if let Value::Num(IntTy::U8, b) = x {
+        m.pay(u64::from(n) / 512);
+        let o = m.mem.bytes_all(Is::Array(U8), usize::from(n), b.wrap::<u8>());
+        begun(m, o);
+        return Value::Obj(o)
+    };
+    let vals: Buf<Value> = Buf::new();
+    for i in 0..n { vals.push(if i == 0 { x } else { own::copy(m, x) }) };
+    if n == 0 {
+        own::dropped(m, x);
+    };
+    made(m, &vals, elem)
+}

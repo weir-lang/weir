@@ -1,0 +1,124 @@
+// The types that a built-in's signature leaves to its operands (check::sig `Term::Own`): what a
+// literal given to one is, and what it answers.
+use std::buf::{Buf};
+use ast::{Expr, Lane, Mutability};
+use builtin::{Array, Lanes, Op};
+use check::decl::{Item};
+use check::types::{Len, Ty, TyId, UNIT};
+use interp::compile::cx::{Cx};
+use interp::compile::uses::{bare};
+use token::{IntTy};
+
+// Whether `e` is a number of whatever type is wanted of it.
+pub fn is_free(e: &Expr) -> Bool {
+    bare(e) is Expr::Int(_) | Expr::IntLit(_, None) | Expr::FloatLit(_, None)
+}
+
+// Whether `e` is a number that takes its type from an operand after it, as an integer does and a
+// float does not (decision 3886).
+pub fn waits(e: &Expr) -> Bool {
+    bare(e) is Expr::Int(_) | Expr::IntLit(_, None)
+}
+
+// What `t`, or what it borrows, holds.
+fn element(cc: &Cx, t: TyId) -> Option<TyId> with Panic {
+    let t = cc.decls.types.stripped(t);
+    if let Ty::Array(_, u) | Ty::Slice(u) = cc.ty(t) { Some(u) } else { None }
+}
+
+// The type that operand `i` of `o` has, `of` the type of the first and `want` what is wanted of the
+// answer.
+pub fn wanted(
+    cc: &Cx,
+    o: Op,
+    i: usize,
+    given: &Buf<TyId>,
+    of: Option<TyId>,
+    want: Option<TyId>,
+) -> Option<TyId> with Panic {
+    match (o, i) {
+        (Op::Convert(_), 0) => given.first().copied(),
+        (Op::Replace, 1) => cc.decls.types.pointee(of?),
+        (Op::Array(Array::Replace), 2) => element(cc, of?),
+        (Op::Array(Array::Repeat), 0) => element(cc, want?),
+        (Op::Array(Array::Repeat), 1) => Some(check::types::USIZE),
+        _ => None,
+    }
+}
+
+// The length `e` writes, where it is a number or a `const`.
+fn length(cc: &mut Cx, e: &Expr) -> Len with Alloc, Panic {
+    match bare(e) {
+        Expr::IntLit(n, _) => Len::Lit(*n),
+        Expr::Int(n) => Len::Lit(n.wrap::<u64>()),
+        Expr::Const(n) | Expr::Var(n) => {
+            let n = cc.name(n);
+            if let Some(Item::Const(k)) = cc.decls.prog.item(n) {
+                Len::Const(k)
+            } else {
+                Len::Lit(0)
+            }
+        },
+        _ => Len::Lit(0),
+    }
+}
+
+// What `o` answers of operands `es`, the first of type `of` and the last of type `last`; `None`
+// where its signature says.
+pub fn answer(
+    cc: &mut Cx,
+    o: Op,
+    es: &Buf<Expr>,
+    given: &Buf<TyId>,
+    of: TyId,
+    last: TyId,
+) -> Option<TyId> with Alloc, Panic {
+    let first = given.first().copied();
+    Some(match o {
+        Op::Swap | Op::Lanes(Lanes::Store) => UNIT,
+        Op::Lanes(Lanes::Load | Lanes::Bitcast) => first?,
+        Op::Lanes(Lanes::Select) => last,
+        Op::Lanes(Lanes::Lookup16) => of,
+        Op::Lanes(Lanes::FromArray) => {
+            let Ty::Array(n, u) = cc.ty(of) else { return None };
+            let l = match cc.ty(u) {
+                Ty::Fixed(t) => Lane::Int(t),
+                Ty::Float(t) => Lane::Float(t),
+                _ => return None,
+            };
+            cc.decls.types.of(Ty::Simd(n, l))
+        },
+        Op::Lanes(l) if l is Lanes::Madd | Lanes::SaturatingMadd => {
+            let Ty::Simd(n, _) = cc.ty(of) else { return None };
+            let n = match n {
+                Len::Lit(n) => n,
+                Len::Const(k) => cc.decls.prog.constant(k).length ?? 0,
+            };
+            let to = if l is Lanes::Madd { IntTy::I32 } else { IntTy::I16 };
+            cc.decls.types.of(Ty::Simd(Len::Lit(n / 2), Lane::Int(to)))
+        },
+        Op::Array(Array::Empty) => cc.decls.types.of(Ty::Array(Len::Lit(0), first?)),
+        Op::Array(Array::Repeat) => {
+            let n = if 1 < es.len() { length(cc, &es[1]) } else { return None };
+            cc.decls.types.of(Ty::Array(n, of))
+        },
+        Op::Array(Array::Get | Array::Replace) => element(cc, of)?,
+        Op::Array(Array::Ref) => {
+            let u = element(cc, of)?;
+            cc.decls.types.borrow(Mutability::Shared, u)
+        },
+        Op::Array(Array::Mut) => {
+            let u = element(cc, of)?;
+            cc.decls.types.borrow(Mutability::Mut, u)
+        },
+        Op::Array(Array::View) => {
+            let u = element(cc, of)?;
+            cc.decls.types.view(Mutability::Shared, u)
+        },
+        Op::Array(Array::ViewMut) => {
+            let u = element(cc, of)?;
+            cc.decls.types.view(Mutability::Mut, u)
+        },
+        _ => return None,
+    })
+}

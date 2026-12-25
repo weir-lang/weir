@@ -1,0 +1,110 @@
+// Device calls: `sys_run[s](op_…(…))`, `sys_try`, `sys_run_in` and `slot_submit`, whose last operand
+// is the operation itself, so that the two are compiled together (docs/core.md R-Device clause 9).
+use std::string::{String};
+use ast;
+use ast::{Expr, Mutability};
+use builtin::{Op, Slot, Sys};
+use check::builtin::{term};
+use check::sig::{sig};
+use check::types::{ERROR, TyId};
+use elab::name;
+use interp::code;
+use interp::code::{Builtin, Reg};
+use interp::compile::call::{caps};
+use interp::compile::cx::{Cx, count};
+use interp::compile::expr::{expr, known};
+use interp::compile::place::{place};
+use interp::compile::shape;
+use interp::compile::uses::{bare};
+use table::{Row, Span};
+
+// Whether the last operand of `o` is a device operation.
+pub fn asks(o: Op) -> Bool {
+    o is Op::Sys(Run | Try | RunIn) | Op::Slot(Submit)
+}
+
+pub fn call(cc: &mut Cx, c: &ast::Call, o: Op, to: Reg) -> TyId with Alloc, Panic {
+    let (lead, table) = match o {
+        Op::Slot(Submit) => (3usize, true),
+        Op::Sys(RunIn) => (1usize, true),
+        _ => (0usize, false),
+    };
+    let what = |cc: &mut Cx| cc.ill(
+        &String::from_fmt(f"`{o.name()}` takes a device op as its last operand"),
+    );
+    if c.args.len() != lead + 1 { return what(cc) };
+    let Expr::Call(x) = bare(&c.args[lead]) else { return what(cc) };
+    let n = cc.name(&x.callee);
+    let Some(d) = cc.decls.names.op(n) else { return what(cc) };
+    let s = sig(d);
+    if !takes(o, d) || x.args.len() != s.params.len() { return what(cc) };
+    let from = caps(cc, &c.caps);
+    for e in &c.args[..lead], i in 0.. {
+        let r = cc.temp();
+        if table && i == 0 {
+            // It is read where it is, as every built-in of a table reads it.
+            let mark = cc.mark();
+            let (p, _) = place(cc, e);
+            cc.emit(code::Op::Lend(r, Mutability::Mut, p));
+            cc.free(mark)
+        } else {
+            expr(cc, e, None, r);
+        }
+    };
+    // A literal has its operand's type. Any other value of another type is refused where it is used.
+    for e in &x.args, p in s.params {
+        let r = cc.temp();
+        let want = term(&mut cc.decls, *p, ERROR) ?? ERROR;
+        expr(cc, e, known(want), r);
+    };
+    let answer = term(&mut cc.decls, s.ret, ERROR) ?? ERROR;
+    let asks = row(cc, d, answer, None);
+    let ret = match o {
+        Op::Sys(Run) => answer,
+        Op::Sys(_) => shape::prelude(cc, name::OPTION, &[answer]),
+        _ => check::types::UNIT,
+    };
+    let at = row(cc, o, ret, Some(asks));
+    let b = cc.out.builtins.at_mut(at);
+    b.to = to;
+    b.from = from;
+    b.caps = count(c.caps.len());
+    b.args = count(lead + x.args.len());
+    cc.emit(code::Op::Builtin(at));
+    cc.free(from);
+    ret
+}
+
+// Whether `o` takes the device operation `d`.
+fn takes(o: Op, d: Op) -> Bool {
+    match o {
+        // One a kernel may answer with "would block", and one whose wait a cancel can end.
+        Op::Sys(Try) => d is Op::Device(Recv | Send | Accept),
+        Op::Sys(RunIn) => d is Op::Device(Recv | Send | Accept | Connect | Poll | Timeout),
+        Op::Sys(_) => d is Op::Device(_),
+        // Never what is read where it is made.
+        _ => d is Op::Sys(ParkTimeout) | Op::Device(_)
+            && !(d is Op::Device(Now | Realtime | Getrandom)),
+    }
+}
+
+// The row of a call of `op` that answers `ret`, its registers left out.
+fn row(cc: &mut Cx, op: Op, ret: TyId, asks: Option<Row<Builtin>>) -> Row<Builtin> with
+    Alloc,
+    Panic,
+{
+    let makes = shape::variants(cc, ret);
+    cc.out.builtins.push(Builtin {
+        op,
+        to: code::RESULT,
+        from: code::RESULT,
+        caps: 0,
+        args: 0,
+        types: Span::none(),
+        on: ERROR,
+        ret,
+        makes,
+        asks,
+        scope: Span::none(),
+    })
+}

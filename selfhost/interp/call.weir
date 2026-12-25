@@ -1,0 +1,199 @@
+// Calls: activations of functions and closures, and their ends.
+use std::buf::{Buf};
+use ast::{Kind};
+use interp::chunk;
+use interp::code::{Invoke, Lambda, Limit, ProcId, RESULT, Reg, What};
+use interp::destroy;
+use interp::handler;
+use interp::machine::{Closure, Machine, Mode, On};
+use interp::memory::{Is};
+use interp::own;
+use interp::pause;
+use interp::own::{As};
+use interp::place;
+use interp::place::{Found, Spot};
+use interp::stop::{Monitor, Stopped, ill, violation};
+use interp::task;
+use interp::thread;
+use interp::value::{Access, Value};
+use interp::watch::{Charge, Watch};
+use interp::way;
+use interp::way::{OPEN};
+use interp::world::{Choose};
+use table::{Row, rows};
+
+// Enters `p` on top as `on`, with `vals` in the registers it takes.
+pub fn start(m: &mut Machine, p: ProcId, on: On, vals: &[Value]) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    ready(m, p, on, vals);
+    begins(m, p)
+}
+
+// An activation of `p` on top, with what it takes.
+fn ready(m: &mut Machine, p: ProcId, on: On, vals: &[Value]) with Alloc, Panic, Throw<Stopped> {
+    let c = m.code;
+    if vals.len() != usize::from(c.proc(p).takes) {
+        ill(f"`{c.names.text(c.proc(p).name)}` is given {vals.len()} operands")
+    };
+    m.enter(p, on);
+    for v in vals, i in 1u32.. { m.set(Reg(i), *v) }
+}
+
+// The activation of `p` on top has what it takes, and runs.
+fn begins(m: &mut Machine, p: ProcId) with Alloc, Panic, Throw<Stopped>, Watch {
+    let c = m.code;
+    for &k in rows(&c.marks, c.proc(p).marks) {
+        let v = match m.reg(k.reg) {
+            Value::Ref(a, by) => Value::Ref(a, Access { tag: m.ways.param(by.tag), ..by }),
+            Value::View(a, n, by) => {
+                Value::View(a, n, Access { tag: m.ways.param(by.tag), ..by })
+            },
+            v => v,
+        };
+        m.set(k.reg, v)
+    };
+    m.mode = Mode::Run;
+    let act = m.frame().act;
+    entered(m, act)
+}
+
+// Calls function `p` with what the running code has from `from` on.
+pub fn enter(m: &mut Machine, p: ProcId, from: Reg) with Alloc, Panic, Throw<Stopped>, Watch {
+    let c = m.code;
+    if let What::Extern(f, _) = c.proc(p).what { charged(m, Charge::Extern(f)) };
+    // Straight from one window to the other: a call allocates nothing.
+    let at = usize::from(m.base + from.0);
+    m.enter(p, On::Call);
+    for i in 0..c.proc(p).takes {
+        let v = replace(&mut m.regs[at + usize::from(i)], Value::Void);
+        m.set(Reg(1 + i), v)
+    };
+    begins(m, p)
+}
+
+// What a call of local `r` calls, for the time its arguments run: the closure it is, or a borrow of
+// the one that a box, which `r` is or borrows, holds.
+pub fn callee(m: &mut Machine, r: Reg) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+    let at = Found { spot: place::local(m, r), zone: OPEN };
+    let v = place::held(m, at.spot);
+    if v is Value::Fun(_) { return v };
+    while let Some(next) = place::below(m, at) { at = next };
+    let Spot::At(a) = at.spot else { return v };
+    Value::Ref(a, way::borrow(m, at.zone, false))
+}
+
+// Calls the closure, or the box of one, that `i.callee` holds or borrows.
+pub fn invoke(m: &mut Machine, i: Invoke) with Alloc, Panic, Throw<Stopped>, Watch {
+    let at = Found { spot: place::local(m, i.callee), zone: OPEN };
+    while let Some(next) = place::below(m, at) { at = next };
+    let f = place::held(m, at.spot);
+    if let Spot::At(a) = at.spot {
+        if m.mem.obj(a.obj).is is Is::Box { ill("a call of a value that is not callable") }
+    };
+    let vals = m.take_all(i.from, i.caps + i.args);
+    m.await_in(i.to);
+    if let Spot::At(a) = at.spot {
+        if m.mem.obj(a.obj).is is Is::Dyn { return chunk::apply(m, f, i.caps, &vals) }
+    };
+    apply(m, f, &vals)
+}
+
+// Calls `f`, its capabilities and then its arguments in `vals`.
+pub fn apply(m: &mut Machine, f: Value, vals: &[Value]) with Alloc, Panic, Throw<Stopped>, Watch {
+    let Value::Fun(id) = f else { ill("a call of a value that is not callable") };
+    task::called(m, id);
+    let f = *m.closures.at(id);
+    let all: Buf<Value> = Buf::from_slice(m.kept(f.env));
+    all.extend_from_slice(vals);
+    ready(m, f.proc, On::Call, &all);
+    let act = m.frame().act;
+    m.acts.at_mut(act).closure = Some(id);
+    begins(m, f.proc)
+}
+
+// `v` as it is once handed where a type says `within` limit `l`: a closure is another one there,
+// which the one it was is not held to.
+pub fn handed(m: &mut Machine, v: Value, l: Row<Limit>) -> Value with Alloc, Panic {
+    let Value::Fun(id) = v else { return v };
+    let f = *m.closures.at(id);
+    if f.within.is_some_and(|(k, _)| k == l) { return v };
+    let of = Some(f.of ?? id);
+    Value::Fun(m.closures.push(Closure { of, within: Some((l, id)), ..f }))
+}
+
+// The closure literal `.0` evaluated: what it captures is shared with the code around, each local
+// in storage of its own.
+pub fn closure(m: &mut Machine, l: Row<Lambda>) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+    let c = m.code;
+    let row = *c.lambdas.at(l);
+    if row.moves.len != 0 { return task::holding(m, l) };
+    let env: Buf<Value> = Buf::new();
+    for &r in rows(&c.regs, row.captures) { env.push(m.reg(r)) };
+    let env = m.keep(&env);
+    let f = m.closures.push(Closure { proc: row.proc, env, caps: row.caps, lambda: l });
+    enclosed(m, f);
+    Value::Fun(f)
+}
+
+// The running activation ends.
+pub fn left(m: &mut Machine) with Alloc, Panic, Throw<Stopped>, Watch {
+    let act = m.frame().act;
+    Watch.left(m, act)
+}
+
+// The control kind of the clause whose activation runs.
+pub fn clause_kind(m: &Machine) -> Option<Kind> with Alloc, Panic, Throw<Stopped> {
+    let c = m.code;
+    let What::Clause(h, op) = c.proc(m.acts.at(m.frame().act).proc).what else { return None };
+    Some(c.clause(h, op)?.kind)
+}
+
+// The code of the top frame returns what its result register holds.
+pub fn returned(m: &mut Machine) with Alloc, Panic, Throw<Stopped>, Watch, Choose {
+    let c = m.code;
+    let v = m.take(RESULT);
+    if !v.is_scalar() {
+        let act = m.frame().act;
+        gives(m, act, v)
+    };
+    left(m);
+    match m.frame().on {
+        On::Call => {
+            let pauses = m.acts.at(m.frame().act).pauses;
+            m.pop();
+            m.mode = Mode::Give(v);
+            if pauses { pause::point(m, v) }
+        },
+        On::Clause { of: i, loaned: excl, .. } => {
+            if clause_kind(m) is Some(Kind::Terminal) {
+                let op = c.proc(m.acts.at(m.frame().act).proc).name;
+                let what = f"terminal clause `{c.names.text(op)}` returned";
+                violation(Monitor::TerminalReturn, what)
+            };
+            m.pop();
+            if excl { m.insts.at_mut(i).loan = false };
+            m.mode = Mode::Give(v)
+        },
+        On::Finally(i) => {
+            if !own::dropped_as(m, v, As::What("finally value")) {
+                ill("a `finally` answers a value that is no `()`")
+            };
+            m.pop();
+            m.insts.at_mut(i).finalised = true;
+            handler::leave(m, i)
+        },
+        On::Glue(o) => {
+            if !own::dropped_as(m, v, As::What("drop glue value")) {
+                ill("a `drop` answers a value that is no `()`")
+            };
+            m.pop();
+            destroy::parts(m, o)
+        },
+        On::Branch(n) => thread::done(m, n, v),
+        _ => ill("code returns past a frame of its own"),
+    }
+}

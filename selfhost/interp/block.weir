@@ -1,0 +1,191 @@
+// Blocks of storage and what is placed on them: the root's allocator, the check that a block fits a
+// request, and the leases that keep two allocations off the same bytes (docs/core.md §8.20,
+// R-UnsafeScope clause 9).
+use ast::{RegionClass};
+use interp::code::{Layout, WORD};
+use interp::machine::{Machine};
+use interp::memory::{End, Is, MOST, Store};
+use interp::number::{width};
+use interp::own;
+use interp::state::region::{BlockId, Lease, LeaseId, Over};
+use interp::stop::{Limit, Monitor, Stopped, halt, ill, violation};
+use interp::value::{AreaId, At, HEAP, ObjId, Value};
+use interp::watch::{Watch};
+use token::{FloatTy};
+
+const UNFIT: Str = "an allocator returned a block that does not fit its request";
+
+// What native code aligns a block to whatever it is asked.
+const LEAST: u64 = 16;
+
+// The most a block is aligned to.
+const FURTHEST: u64 = 1 << 29;
+
+// What the storage of `v` is asked with.
+pub fn layout(m: &Machine, v: Value) -> Layout with Panic {
+    let c = m.code;
+    match v {
+        Value::Unit | Value::Bool(_) => Layout::square(1),
+        Value::Char(_) | Value::Float(FloatTy::F32, _) => Layout::square(4),
+        Value::Num(t, _) => Layout::square(u64::from(width(t).0 / 8)),
+        Value::View(_, _, _) | Value::Mem(_, _) | Value::Fun(_) => Layout::words(2),
+        Value::Waker(_, _) | Value::Queue(_) => Layout::words(2),
+        Value::Slots(_) => Layout::words(3),
+        Value::Owner(a) => if m.regions.area(a).class is Some(RegionClass::Pool) {
+            Layout::words(5)
+        } else {
+            Layout::words(6)
+        },
+        Value::Obj(o) => {
+            let row = m.mem.obj(o);
+            let n = u64::from(row.len);
+            let elem = |t| {
+                if row.store is Store::Bytes { return Layout::square(1) };
+                c.layouts.get(t).copied() ?? if n == 0 {
+                    WORD
+                } else {
+                    layout(m, m.mem.get(o.at(0)))
+                }
+            };
+            match row.is {
+                Is::Data(s) => c.layout(c.shape(s).ty),
+                Is::Array(t) => {
+                    let e = elem(t);
+                    Layout { size: e.size *| n, ..e }
+                },
+                Is::Vector(t) => c.layout(t),
+                _ => WORD,
+            }
+        },
+        _ => WORD,
+    }
+}
+
+// The `Layout` that asks for `l`.
+pub fn wanted(m: &mut Machine, l: Layout) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+    let Some(a) = m.code.allocator else { ill("the prelude declares no `Layout`") };
+    Value::Obj(own::stored(m, Is::Data(a.layout), &[Value::count(l.size), Value::count(l.align)]))
+}
+
+// What the `Layout` `v` asks for.
+pub fn asked(m: &Machine, v: Value) -> Layout with Alloc, Panic, Throw<Stopped> {
+    let Value::Obj(o) = v else { ill("an allocator op takes a `Layout`") };
+    match (m.mem.get(o.at(0)), m.mem.get(o.at(1))) {
+        (Value::Num(_, size), Value::Num(_, align)) => Layout { size, align },
+        _ => ill("a `Layout` with no size or alignment"),
+    }
+}
+
+// Notes that `o` is in `a`, whose release ends it.
+pub fn put_in(m: &mut Machine, a: AreaId, o: ObjId) with Alloc, Panic {
+    m.mem.obj_mut(o).area = a;
+    if a != HEAP { m.regions.area_mut(a).holds.push(o) }
+}
+
+// A block of `size` bytes in `a`, the first at address `at`.
+pub fn block(m: &mut Machine, a: AreaId, size: u32, over: Over, at: u32) -> ObjId with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let b = m.regions.blocks.push(interp::state::region::Block { over, at, lent: None });
+    // The values placed in it count, and what native code would only keep apart does not.
+    let o = m.mem.blank(Is::Block(b), usize::from(size), 0);
+    put_in(m, a, o);
+    begun(m, o);
+    o
+}
+
+// The root's `alloc`: a block of its own in `a`.
+pub fn root(m: &mut Machine, a: AreaId, l: Layout) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let size = u32::try_from(l.size) ?? throw(Stopped::Limit(Limit::Memory));
+    if MOST < usize::from(size) { throw(Stopped::Limit(Limit::Memory)) };
+    m.pay(l.size / 8192);
+    let at = l.align.max(LEAST).min(FURTHEST).next_power_of_two();
+    let o = block(m, a, size, Over::Root, at.wrap::<u32>());
+    Value::Mem(o.at(0), size)
+}
+
+// The root's `free` of `v`, which its `alloc` for `a` handed out.
+pub fn freed(m: &mut Machine, a: AreaId, v: Value) with Alloc, Panic, Throw<Stopped>, Watch {
+    let Value::Mem(at, _) = v else { ill("`free` takes a block") };
+    let row = m.mem.obj(at.obj);
+    let Is::Block(b) = row.is else { ill("`free` takes a block") };
+    let b = *m.regions.blocks.at(b);
+    if !(b.over is Over::Root) || at.slot != 0 || row.area != a {
+        violation(Monitor::Raw, "`free` of storage the root did not hand out")
+    };
+    if row.ended.is_some() { violation(Monitor::Raw, "`free` of storage already freed") };
+    if b.lent.is_some() { violation(Monitor::Raw, "`free` of storage lent to a live allocation") };
+    ended(m, at.obj);
+    m.mem.end(at.obj, End::Freed)
+}
+
+fn row(m: &Machine, o: ObjId) -> BlockId with Alloc, Panic, Throw<Stopped> {
+    let Is::Block(b) = m.mem.obj(o).is else { ill("a raw allocation is no storage block") };
+    b
+}
+
+// Refuses block `o` where its storage is over, for `what`.
+pub fn alive(m: &Machine, o: ObjId, what: Str) with Alloc, Panic, Throw<Stopped> {
+    if !(m.mem.obj(o).is is Is::Block(_)) {
+        violation(Monitor::Raw, f"{what}: a typed raw allocation is not storage")
+    };
+    if m.mem.obj(o).ended.is_some() { violation(Monitor::Raw, f"{what}: freed storage") };
+    match m.regions.blocks.at(row(m, o)).over {
+        Over::Root => (),
+        Over::Bytes(x, _) => {
+            if m.mem.obj(x).ended is Some(Scope) { m.mem.dropped(x) };
+            m.mem.alive(x)
+        },
+        Over::Lease(l) => alive(m, m.regions.lease(l).block, what),
+    }
+}
+
+// The address of byte `a.slot` of block `a.obj`.
+pub fn address(m: &Machine, a: At) -> u64 with Alloc, Panic, Throw<Stopped> {
+    u64::from(m.regions.blocks.at(row(m, a.obj)).at) + u64::from(a.slot)
+}
+
+// Where the block `v` that an `alloc` answered is, which must have room for `l`.
+pub fn fitted(m: &Machine, v: Value, l: Layout) -> At with Alloc, Panic, Throw<Stopped> {
+    let Value::Mem(at, size) = v else { ill("an `alloc` returned no block") };
+    if u64::from(size) < l.size || address(m, at) % l.align.max(1) != 0 { halt(UNFIT) };
+    at
+}
+
+// Places an allocation of `l` at `at`. `own`: in the bump of the owner that answered.
+pub fn place(m: &mut Machine, at: At, l: Layout, own: Bool) -> LeaseId with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+{
+    alive(m, at.obj, "an allocation placed in");
+    let b = row(m, at.obj);
+    let size = u32::try_from(l.size).expect("a block holds what fits it");
+    let align = l.align.max(1).min(FURTHEST).wrap::<u32>();
+    if !own && m.regions.is_lent(b, at.slot, size) {
+        violation(Monitor::Raw, "an allocation placed on storage lent to another live allocation")
+    };
+    let row = Lease { block: at.obj, off: at.slot, size, align, noted: !own, next: None };
+    m.regions.let_out(row, b)
+}
+
+// Lease `l` ends: the block its allocator is to have back.
+pub fn unplace(m: &mut Machine, l: LeaseId) -> Value with Alloc, Panic, Throw<Stopped> {
+    let b = row(m, m.regions.lease(l).block);
+    let l = m.regions.end_lease(l, b);
+    Value::Mem(l.block.at(l.off), l.size)
+}
+
+// Whether byte `a.slot` of `a.obj` is lent to a live allocation.
+pub fn is_lent(m: &Machine, a: At) -> Bool with Panic {
+    let Is::Block(b) = m.mem.obj(a.obj).is else { return false };
+    m.regions.is_lent(b, a.slot, 1)
+}

@@ -1,0 +1,785 @@
+// The code a program is compiled to before it runs: flat rows, read by the machine and written by
+// interp::compile alone, so every path of a search shares it.
+//
+// A proc is what is entered with a window of registers of its own: a function at its type arguments,
+// a closure, a clause, a `finally`, a struct's glue, a `par` branch. Register 0 is its result; then
+// come what it is entered with, in the order `Proc::takes` says, then its locals and temporaries,
+// numbered as they nest, so what a scope must end is a run of registers and what an abort finds in
+// flight is whatever the registers past a mark still hold.
+//
+// A body's types are settled here, not at run time: a proc is compiled once for each list of type
+// arguments, regions apart, and an op holds what its written types come to.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::id::{DeriveId, Id, IdMap, Table};
+use std::map::{HashMap};
+use ast::{BinOp, Destr, Kind, Mutability, Policy, Recv, RegionCap};
+use builtin;
+use check::decl::{Admits, EffectAt, FnId, HandlerId, Prog};
+use check::types::{CapTy, ConstId, DataId, Region, TyId, Types};
+use elab::name::{Name, Names};
+use interp::texts::{Texts};
+use interp::value::{TextId, Value};
+use table::{List, Row, Span, rows};
+
+// Register `.0` of the running activation's window.
+pub struct Reg(pub u32): forget copy;
+
+// Op `.0` of the running proc.
+pub struct Pc(pub u32): forget copy;
+
+pub struct ProcId(pub u32): forget copy;
+
+pub struct PlaceId(pub u32): forget copy;
+
+pub struct ShapeId(pub u32): forget copy;
+
+// A handler at its type arguments.
+pub struct HandlerAt(pub u32): forget copy;
+
+impl Id for ProcId = DeriveId;
+impl Eq for ProcId = DeriveEq;
+impl Id for PlaceId = DeriveId;
+impl Id for ShapeId = DeriveId;
+impl Eq for ShapeId = DeriveEq;
+impl Hash for ShapeId = DeriveHash;
+impl Id for HandlerAt = DeriveId;
+impl Eq for HandlerAt = DeriveEq;
+impl Eq for Reg = DeriveEq;
+impl Eq for Pc = DeriveEq;
+
+impl Reg {
+    pub fn after(self, n: u32) -> Reg {
+        Reg(self.0 +% n)
+    }
+}
+
+// Where a proc's own result goes.
+pub const RESULT: Reg = Reg(0);
+
+// What a value takes of storage, in bytes, as native code lays it out.
+pub struct Layout: forget copy {
+    pub size: u64,
+    pub align: u64,
+}
+
+impl Layout {
+    // One of `n` bytes, which is aligned to its size, and one of `n` words.
+    pub fn square(n: u64) -> Layout {
+        Layout { size: n, align: n }
+    }
+
+    pub fn words(n: u64) -> Layout {
+        Layout { size: n *| 8, align: 8 }
+    }
+}
+
+// The next multiple of `align` from `n` on; `n` where 64 bits hold none.
+pub fn aligned(n: u64, align: u64) -> u64 {
+    n.checked_next_multiple_of(align) ?? n
+}
+
+pub const WORD: Layout = Layout { size: 8, align: 8 };
+
+// What the interpreter itself performs on an allocator.
+pub struct Allocator: forget copy {
+    pub alloc: Name,
+    pub free: Name,
+    pub alloc_effect: EffectAt,
+    pub free_effect: EffectAt,
+    // The prelude's `Layout`, which `alloc` and `resize` are asked with.
+    pub layout: ShapeId,
+}
+
+pub enum What: forget copy {
+    Fn(FnId),
+    // An `extern`'s simulated body; `true`: an abort may cross it (`"C-unwind"`).
+    Extern(FnId, Bool),
+    Closure,
+    Branch,
+    // Op `.1` of a handler.
+    Clause(HandlerAt, Name),
+    Finally(HandlerAt),
+    Glue(DataId),
+    // The value of a constant.
+    Const,
+}
+
+// A parameter whose borrow is the only way to its storage while its call runs, or, `shared`, the
+// call's word that nothing writes it: a tag of its own tells what is done through it.
+pub struct Mark: forget copy {
+    pub reg: Reg,
+    pub name: Name,
+    pub shared: Bool,
+}
+
+pub struct Proc: forget copy {
+    pub name: Name,
+    pub what: What,
+    // Its ops, and as many lines.
+    pub ops: Span<Op>,
+    pub regs: u32,
+    // Registers 1 up to `takes + 1` are filled where it is entered: what a closure captured, or
+    // `self` and a handler's capabilities; its capabilities; its arguments; its continuation.
+    pub takes: u32,
+    // How many of those are its arguments, and the first.
+    pub args: u32,
+    pub first: Reg,
+    pub marks: Span<Mark>,
+    pub ret: TyId,
+    // The limit a function is declared `within`.
+    pub limit: Option<Row<Limit>>,
+    // The facts it requires, as the program writes them (`Fn::requires`).
+    pub facts: Span<TextId>,
+    // Whether a type of a function's signature says where storage lies, here where its type
+    // arguments are known; and what a closure's says.
+    pub placed: Bool,
+    pub signed: Option<Row<Signed>>,
+    pub named: Span<Named>,
+}
+
+// The local that a register is from op `from` of its proc up to `to`, by its name.
+pub struct Named: forget copy {
+    pub reg: Reg,
+    pub name: Name,
+    pub from: u32,
+    pub to: u32,
+}
+
+// Why nothing takes a value that an op drops.
+pub enum Waste: forget copy {
+    Statement,
+    // What a store took the place of.
+    Stored,
+    LoopBody,
+    Cleanup,
+}
+
+impl Waste {
+    // What a report calls the value.
+    pub fn name(self) -> Str {
+        match self {
+            Statement => "_",
+            Stored => "assigned-over value",
+            LoopBody => "loop body value",
+            Cleanup => "cleanup value",
+        }
+    }
+}
+
+// A type as the program writes it, its regions kept, and which registers of the code have the owner
+// or the capability that opens one it names (`Region::Lost`).
+pub struct Written: forget copy {
+    pub ty: TyId,
+    // The local that a `let` binds at it.
+    pub local: Option<Name>,
+    pub opens: Span<(Name, Reg)>,
+}
+
+// A closure literal's signature likewise, with the regions it binds, and what of the code around it
+// opens the regions named in it.
+pub struct Signed: forget copy {
+    pub binders: Span<Region>,
+    pub caps: List<CapTy>,
+    pub params: List<TyId>,
+    // The names of its capabilities and then of its parameters.
+    pub names: Span<Name>,
+    pub ret: TyId,
+    pub placed: Bool,
+    pub opens: Span<(Name, Reg)>,
+}
+
+// What a `within` lets run in what it limits (docs/core.md R-Residual).
+pub struct Limit: forget copy {
+    pub admits: Admits,
+    // Whether its edges hold A.
+    pub aborts: Bool,
+    // It as the program writes it.
+    pub text: TextId,
+}
+
+// Where a place starts, and the steps below.
+pub struct Place: forget copy {
+    pub base: Reg,
+    pub steps: Span<Step>,
+}
+
+pub enum Step: forget copy {
+    // `.f`, through whatever borrows, boxes and handles are on the way.
+    Field(Name),
+    // `*`; with the `Panic` a stale handle's check panics through.
+    Deref(Option<Reg>),
+    // The field or payload a `comptime` binder stands for.
+    Nth(u32),
+}
+
+// A struct, or a variant of an enum, at its type arguments.
+pub struct Shape: forget copy {
+    pub data: DataId,
+    pub ty: TyId,
+    // Its place among the enum's variants; `None`: a struct.
+    pub variant: Option<u32>,
+    // The type's name, and the variant's.
+    pub name: Name,
+    pub variant_name: Name,
+    // The two as a report shows them.
+    pub shown: TextId,
+    pub variant_shown: TextId,
+    // A struct's fields' names; a variant's have none.
+    pub fields: Span<Name>,
+    pub arity: u32,
+    // Whether it is declared `copy`, and generic, so that its fields have a say.
+    pub copy: Bool,
+    pub generic: Bool,
+    // `Linear` too for an instance that has glue and a linear argument, which runs none (R-Kinds
+    // clause 5).
+    pub destr: Destr,
+    // Whether its type is not generic and needs dropping, so that each of its values owes its end
+    // whatever it holds.
+    pub owes: Bool,
+    // Whether a type in it says where storage lies (interp::compile::identity).
+    pub placed: Bool,
+    // Whether its values stay on the thread that made them.
+    pub affine: Bool,
+    pub glue: Option<Glue>,
+    // Its canonical abort consumer.
+    pub consumer: Option<Glue>,
+}
+
+// Code that ends a value, and the capabilities it is given.
+pub struct Glue: forget copy {
+    pub proc: ProcId,
+    pub caps: Span<Need>,
+}
+
+// A capability looked up where it is needed: of an effect, that serves the region meant.
+pub struct Need: forget copy {
+    pub effect: EffectAt,
+    pub serves: Serves,
+}
+
+pub enum Serves: forget copy {
+    Any,
+    Heap,
+    // The region the value ended is in.
+    Home,
+}
+
+pub struct ClauseAt: forget copy {
+    pub op: Name,
+    pub kind: Kind,
+    // Whether it takes its continuation.
+    pub takes: Bool,
+    pub proc: ProcId,
+}
+
+pub struct HandlerCode: forget copy {
+    pub decl: HandlerId,
+    pub name: Name,
+    pub effect: EffectAt,
+    // The effect's name.
+    pub shown: TextId,
+    pub recv: Recv,
+    pub policy: Policy,
+    // Whether its clauses may write its state, so that one at a time is entered (R-Loan).
+    pub exclusive: Bool,
+    pub caps: u32,
+    pub fields: Span<Name>,
+    // Whether its capabilities serve a region, and the one of its own whose region that is; without,
+    // an allocator opens one.
+    pub regional: Bool,
+    pub serves: Option<u32>,
+    pub opens: Bool,
+    pub clauses: Span<ClauseAt>,
+    pub finally: Option<ProcId>,
+    // Whether a type of its header says where storage lies.
+    pub placed: Bool,
+    // What the code of its clauses may do by itself where it is installed by `canon`.
+    pub canonical: Option<Limit> = None,
+}
+
+// A closure literal: its proc, the registers whose locals and capabilities it names, and those of
+// them it moves in.
+pub struct Lambda: forget copy {
+    // What the body of a `dyn` literal may do by itself (R-Dyn clause 2).
+    pub boxed: Option<Limit> = None,
+    pub proc: ProcId,
+    pub captures: Span<Reg>,
+    pub moves: Span<Moved>,
+    pub caps: u32,
+    // Every capability in scope where `dyn` boxes it, the innermost first.
+    pub scope: Span<Reg>,
+}
+
+pub struct Moved: forget copy {
+    // Which capture.
+    pub nth: u32,
+    // What consumes it in a task that never starts.
+    pub guard: Option<ProcId>,
+}
+
+// `par[th] i in 0..n { … }`: `th` and `n` are at `from`, and its body is a literal whose one argument
+// is `i`; `op` is the op it performs on `th`.
+pub struct ParAt: forget copy {
+    pub from: Reg,
+    pub to: Reg,
+    pub lambda: Row<Lambda>,
+    pub op: Name,
+}
+
+pub struct Invoke: forget copy {
+    pub callee: Reg,
+    pub to: Reg,
+    // Its capabilities, then its arguments.
+    pub from: Reg,
+    pub caps: u32,
+    pub args: u32,
+}
+
+pub struct Perform: forget copy {
+    pub cap: Reg,
+    pub op: Name,
+    pub to: Reg,
+    pub from: Reg,
+    pub args: u32,
+}
+
+// A call of a built-in: its capabilities, then its operands. An operand that is a place its built-in
+// reads where it is (a queue, a table, what `replace` writes) is a borrow of it, which counts as
+// none.
+pub struct Builtin: forget copy {
+    pub op: builtin::Op,
+    pub to: Reg,
+    pub from: Reg,
+    pub caps: u32,
+    pub args: u32,
+    pub types: Span<TyId>,
+    // The type its signature is over (check::sig).
+    pub on: TyId,
+    // What it answers, `ERROR` where nothing here says, and the variants of that if it is an enum,
+    // in `Code::variants` (interp::plain `made`).
+    pub ret: TyId,
+    pub makes: Span<ShapeId>,
+    // The device operation that its last operands are of.
+    pub asks: Option<Row<Builtin>>,
+    // The symbol `fn_addr` is given, in `Code::symbols`.
+    pub symbol: Option<u32> = None,
+    // Every capability in scope, the innermost first, for one that ends a value.
+    pub scope: Span<Reg>,
+}
+
+// The access of place `.place`, whose way there a `Panic` guards, is about to be made: `.val` is
+// stored by it.
+pub struct Fresh: forget copy {
+    pub place: PlaceId,
+    pub val: Option<Reg>,
+    pub scope: Span<Reg>,
+}
+
+pub struct With: forget copy {
+    pub handler: HandlerAt,
+    // Where its capability is bound, where its capabilities and then its fields are, where its
+    // value goes and what runs then.
+    pub cap: Reg,
+    pub from: Reg,
+    pub to: Reg,
+    pub after: Pc,
+    // Whether `canon` installs it.
+    pub canonical: Bool,
+}
+
+pub struct New: forget copy {
+    pub cap: Reg,
+    pub to: Reg,
+    pub from: Reg,
+    // `None`: the one value at `from`.
+    pub shape: Option<ShapeId>,
+    pub ty: TyId,
+    pub scope: Span<Reg>,
+}
+
+pub struct Destroy: forget copy {
+    pub var: Reg,
+    pub to: Reg,
+    // The capabilities it names, then every one in scope, the innermost first.
+    pub caps: Span<Reg>,
+}
+
+// What drives a continuation: a clause that ends with it or that goes on after it, or a `finally`.
+pub enum Driver: forget copy {
+    Last,
+    Within,
+    Finally,
+}
+
+pub enum Op: forget copy {
+    Lit(Reg, Row<Value>),
+    // What reading local `.1` gives: a copy, or the value, which leaves it.
+    Read(Reg, Reg),
+    // A temporary, which leaves `.1`.
+    Move(Reg, Reg),
+    Load(Reg, PlaceId),
+    // Stores `.1`, which takes what was there.
+    Store(PlaceId, Reg),
+    Lend(Reg, Mutability, PlaceId),
+    // The value of a register as its written type has it: a number at its width.
+    Fit(Reg, TyId),
+    // A local that is borrowed or captured moves into storage of its own.
+    Settle(Reg, TextId),
+    // The scope of `.1` locals from `.0` on ends.
+    End(Reg, u32),
+    // A value nothing takes.
+    Drop(Reg, Waste),
+    // `.1 = .2 op .3`.
+    Binary(BinOp, Reg, Reg, Reg),
+    Jump(Pc),
+    Unless(Reg, Pc),
+    // The bounds of a counted loop, in `.0` and after it, agree on a type.
+    Count(Reg),
+    // Its next number in `.1`, or its end at `.2`; `true`: its bound is counted.
+    Next(Reg, Reg, Pc, Bool),
+    // The loop at `.0` does no more than destroy the slots its numbers are of, from the pointer in
+    // `.1` on: where each holds a scalar that is done here, and the loop is over.
+    Empty(Reg, Reg, Pc, Bool),
+    Make(Reg, ShapeId, Reg),
+    // `.2` elements from `.1` on, of type `.3`.
+    Array(Reg, Reg, u32, TyId),
+    // To the arm for the variant of `.2` that `.0` holds or borrows, by its place from
+    // `Code::arms[.1]` on.
+    Switch(Reg, u32, DataId),
+    // Takes `.1` apart into the `.2` registers from `.0`.
+    Open(Reg, Reg, u32),
+    // Borrows part `.2` of what `.1` borrows, as `.1` does.
+    Part(Reg, Reg, u32),
+    // Field `.2` of the temporary `.1`, whose others are dropped.
+    Project(Reg, Reg, Name),
+    // Proc `.0` into `.1`, what it takes from `.2` on.
+    Call(ProcId, Reg, Reg),
+    // The same on a cycle of calls that may suspend: its frame is the allocator's it is given.
+    Framed(ProcId, Reg, Reg),
+    Invoke(Row<Invoke>),
+    Perform(Row<Perform>),
+    Builtin(Row<Builtin>),
+    New(Row<New>),
+    Lambda(Reg, Row<Lambda>),
+    // `dyn[c] e`: literal `.1`, its allocator in `.2`.
+    Dyn(Reg, Row<Lambda>, Reg),
+    // What a call of local `.1` calls, which stays where it is.
+    Callee(Reg, Reg),
+    Return,
+    Event(Reg),
+    // `r.alloc` or `r.free` of the owner local `.1` is or borrows; `true`: where `with r { … }`
+    // encloses it.
+    OwnerCap(Reg, Reg, RegionCap, Bool),
+    // Panics where a handle on the way there is stale (R-GenCheck clause 7).
+    Fresh(Row<Fresh>),
+    With(Row<With>),
+    // The value of a `with`'s body, or of a branch's.
+    Yield(Reg),
+    // Leaves the innermost `with` of the code without its value, for a `break` or a `return`.
+    Quit,
+    // The code at `.0` runs where an abort leaves what follows, until `Pop`; what follows fills the
+    // registers from `.1` on, as for each of these.
+    Guard(Pc, Reg),
+    // A guard's code ends.
+    Guarded,
+    // A `break` or a `return` leaves a guard's code, which is cleanup.
+    Escape,
+    Shield(Reg),
+    Within(Row<Limit>, Reg),
+    // The closure in `.0` is handed where a type says `within` limit `.1`.
+    Hand(Reg, Row<Limit>),
+    // The value in `.0` is bound, or was just made, at type `.1`.
+    Typed(Reg, Span<Written>),
+    // The type arguments of the op that comes next.
+    Given(Span<Written>),
+    Pop,
+    Abort(Reg),
+    // `resume .0(.1)` into `.2`.
+    Resume(Reg, Reg, Reg, Driver),
+    Cancel(Reg, Reg, Driver),
+    // The continuation in local `.1` is to be driven once the scopes around are over, from `.0`, so
+    // it is not yet.
+    Driven(Reg, Reg),
+    // `with r { … }` begins, `r` the local `.0`.
+    Activate(Reg),
+    Discard(Reg, Name),
+    Forget(Reg, Name),
+    Destroy(Row<Destroy>),
+    // Destroys what the `.1` registers from row `.0`'s on hold, the last first: the fields of a
+    // literal that is left before it has all.
+    Unbuild(Row<Destroy>, u32),
+    // The canonical abort consumer of what row `.0`'s local holds.
+    Consume(Row<Destroy>),
+    Par(Row<ParAt>),
+    // The argument of a `held` parameter, a closure, takes what it copies along.
+    Hold(Reg),
+    // A copy of constant `.1`, and a borrow of the one storage it has.
+    Const(Reg, Row<Constant>),
+    Static(Reg, Row<Constant>, Mutability),
+    // The address of a `static`.
+    Storage(Reg, Row<Stored>),
+    // Static bytes, viewed.
+    Bytes(Reg, TextId),
+    // A canonical installation that takes itself: a run is too deep before it is made.
+    Endless,
+    // What is no well-formed Core W, and what is not compiled yet, met only where they are reached.
+    Ill(TextId),
+    Later(TextId),
+}
+
+// A constant the code names or borrows: a `const`, or one written where it is borrowed.
+pub struct Constant: forget copy {
+    pub proc: ProcId,
+    pub is: Known,
+}
+
+// What is known of a constant (interp::comptime).
+pub enum Known: forget copy {
+    Not,
+    // Its value, from row `.0` of `Code::fixed` on.
+    At(u32),
+    // It has none, as `.0` says, and what of its code is not run yet.
+    Never(TextId),
+    Later(TextId),
+}
+
+// A constant's value, a row for each part, the whole before its parts.
+pub enum Fixed: forget copy {
+    Scalar(Value),
+    // An array of bytes, and a view of static ones.
+    Bytes(TextId),
+    View(TextId),
+    // A struct or a variant, of as many parts as its shape has.
+    Data(ShapeId),
+    // `.1` elements of type `.0`, and as many that are each the one part that follows.
+    Array(TyId, u32),
+    Same(TyId, u32),
+    // A cell of the part that follows.
+    Cell,
+}
+
+// What a `static` starts as.
+pub enum Zeros: forget copy {
+    // The value whose first row of `Code::fixed` is `.0`.
+    At(u32),
+    // Its type's zeros are no value, as `.0` says.
+    Never(TextId),
+    // C's to make.
+    Theirs,
+}
+
+// A `static`: what it takes, its name in C, and whether each thread has its own.
+pub struct Stored: forget copy {
+    pub symbol: Option<Name>,
+    pub layout: Layout,
+    pub zeros: Zeros,
+    pub thread: Bool,
+}
+
+// Where a run starts: `main`, how many arguments it asks for, and the effects it is given.
+pub struct Entry: forget copy {
+    pub proc: ProcId,
+    pub caps: Span<Wanted>,
+}
+
+// A capability the root is asked for, and by which name.
+pub struct Wanted: forget copy {
+    pub name: Name,
+    pub of: EffectAt,
+}
+
+// The variants of the enums that the root's ops answer: `Result<usize, Int>`, `Result<Unit, Int>`
+// and `IsaLevel`.
+pub struct Answers: forget copy {
+    pub counted: Span<ShapeId>,
+    pub done: Span<ShapeId>,
+    pub level: Span<ShapeId>,
+}
+
+// What a `model` handler stands for where the root installs it: its op `.op` calls extern `.calls`
+// of the C library.
+pub struct Linked: forget copy {
+    pub model: HandlerAt,
+    pub op: Name,
+    pub calls: FnId,
+}
+
+pub struct Code {
+    // `main`, or the tests.
+    pub entries: Buf<Entry>,
+    pub wanted: Buf<Wanted>,
+    pub answers: Answers,
+    pub linked: Buf<Linked>,
+    // Whether a local starts as `uninit`, so that a value may have parts that are not set.
+    pub unset: Bool,
+    // `None`: the prelude has no allocator.
+    pub allocator: Option<Allocator>,
+    pub names: Names,
+    pub types: Types,
+    pub prog: Prog,
+    pub procs: Table<ProcId, Proc>,
+    pub marks: Buf<Mark>,
+    pub ops: Buf<Op>,
+    // The line of each op.
+    pub lines: Buf<u32>,
+    // The place of the expression begun last before each op and after the op before it; 0 where none
+    // was.
+    pub begun: Buf<u32>,
+    pub named: Buf<Named>,
+    pub lits: Table<Row<Value>, Value>,
+    // The text the program writes and what its constants made.
+    pub texts: Texts,
+    pub places: Table<PlaceId, Place>,
+    pub steps: Buf<Step>,
+    pub consts: Table<Row<Constant>, Constant>,
+    // The row of each `const` that the code or a fact names.
+    pub const_rows: HashMap<ConstId, Row<Constant>>,
+    pub fixed: Buf<Fixed>,
+    pub stores: Table<Row<Stored>, Stored>,
+    // The symbols that `fn_addr` is given, each once: a function's place is its address.
+    pub symbols: Buf<Buf<u8>>,
+    // The effects a `const` is given: the compile-time root's.
+    pub comptime: Buf<EffectAt>,
+    pub shapes: Table<ShapeId, Shape>,
+    // What the type of each shape is called, and its variant.
+    pub shown: Buf<(TextId, TextId)>,
+    // Of every type whose storage the code asks for.
+    pub layouts: IdMap<TyId, Layout>,
+    pub field_names: Buf<Name>,
+    pub variants: Buf<ShapeId>,
+    pub needs: Buf<Need>,
+    pub handlers: Table<HandlerAt, HandlerCode>,
+    pub clauses: Buf<ClauseAt>,
+    pub arms: Buf<Pc>,
+    pub lambdas: Table<Row<Lambda>, Lambda>,
+    pub pars: Table<Row<ParAt>, ParAt>,
+    pub moved: Buf<Moved>,
+    pub regs: Buf<Reg>,
+    pub tys: Buf<TyId>,
+    pub invokes: Table<Row<Invoke>, Invoke>,
+    pub performs: Table<Row<Perform>, Perform>,
+    pub builtins: Table<Row<Builtin>, Builtin>,
+    pub withs: Table<Row<With>, With>,
+    pub news: Table<Row<New>, New>,
+    pub destroys: Table<Row<Destroy>, Destroy>,
+    pub limits: Table<Row<Limit>, Limit>,
+    pub facts: Buf<TextId>,
+    pub written: Buf<Written>,
+    pub opens: Buf<(Name, Reg)>,
+    pub signed: Table<Row<Signed>, Signed>,
+    pub regions: Buf<Region>,
+    pub freshes: Table<Row<Fresh>, Fresh>,
+}
+
+// No arm of a `match` takes the variant.
+pub const NO_ARM: Pc = Pc(4294967295);
+
+impl Code {
+    pub fn new(names: Names, types: Types, prog: Prog) -> Code with Alloc {
+        Code {
+            entries: Buf::new(),
+            wanted: Buf::new(),
+            answers: Answers { counted: Span::none(), done: Span::none(), level: Span::none() },
+            linked: Buf::new(),
+            unset: false,
+            allocator: None,
+            names,
+            types,
+            prog,
+            procs: Table::new(),
+            marks: Buf::new(),
+            ops: Buf::new(),
+            lines: Buf::new(),
+            begun: Buf::new(),
+            named: Buf::new(),
+            lits: Table::new(),
+            texts: Texts::new(),
+            places: Table::new(),
+            steps: Buf::new(),
+            consts: Table::new(),
+            const_rows: HashMap::new(),
+            fixed: Buf::new(),
+            stores: Table::new(),
+            symbols: Buf::new(),
+            comptime: Buf::new(),
+            shapes: Table::new(),
+            shown: Buf::new(),
+            layouts: IdMap::new(),
+            field_names: Buf::new(),
+            variants: Buf::new(),
+            needs: Buf::new(),
+            handlers: Table::new(),
+            clauses: Buf::new(),
+            arms: Buf::new(),
+            lambdas: Table::new(),
+            pars: Table::new(),
+            moved: Buf::new(),
+            regs: Buf::new(),
+            tys: Buf::new(),
+            invokes: Table::new(),
+            performs: Table::new(),
+            builtins: Table::new(),
+            withs: Table::new(),
+            news: Table::new(),
+            destroys: Table::new(),
+            limits: Table::new(),
+            facts: Buf::new(),
+            written: Buf::new(),
+            opens: Buf::new(),
+            signed: Table::new(),
+            regions: Buf::new(),
+            freshes: Table::new(),
+        }
+    }
+
+    pub fn text(&self, t: TextId) -> &[u8] with Panic {
+        self.texts.get(t)
+    }
+
+    pub fn proc(&self, p: ProcId) -> &Proc with Panic {
+        self.procs.at(p)
+    }
+
+    pub fn shape(&self, s: ShapeId) -> &Shape with Panic {
+        self.shapes.at(s)
+    }
+
+    // A word for a type whose storage nothing asked for.
+    pub fn layout(&self, t: TyId) -> Layout {
+        self.layouts.get(t).copied() ?? WORD
+    }
+
+    // The name of the effect that `e` is of.
+    pub fn effect(&self, e: EffectAt) -> Name with Panic {
+        self.prog.effect(e.effect).name
+    }
+
+    pub fn handler(&self, h: HandlerAt) -> &HandlerCode with Panic {
+        self.handlers.at(h)
+    }
+
+    // The clause of `h` for `op`.
+    pub fn clause(&self, h: HandlerAt, op: Name) -> Option<ClauseAt> with Panic {
+        for &c in rows(&self.clauses, self.handler(h).clauses) { if c.op == op { return Some(c) } };
+        None
+    }
+
+    // The place of field `n` in the state of a handler.
+    pub fn state_field(&self, h: HandlerAt, n: Name) -> Option<u32> with Panic {
+        let fs = self.handler(h).fields;
+        for &f in rows(&self.field_names, fs), i in 0u32.. { if f == n { return Some(i) } };
+        None
+    }
+
+    // The place of field `n` in a struct of shape `s`.
+    pub fn field(&self, s: &Shape, n: Name) -> Option<u32> with Panic {
+        for &f in rows(&self.field_names, s.fields), i in 0u32.. { if f == n { return Some(i) } };
+        None
+    }
+
+    // Whether a capability for `have` is one for `want` (W-Cap clause 7).
+    pub fn serves(&self, have: EffectAt, want: EffectAt) -> Bool with Panic {
+        have.args == want.args && self.prog.includes(have.effect, want.effect)
+    }
+}

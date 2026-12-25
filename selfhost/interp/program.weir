@@ -1,0 +1,281 @@
+// A run of a program from `main` to its result (docs/core.md W-Root), and how it prints
+// (docs/commands.md "weir run").
+//
+// Which way its choices go, what hears it and what the host has are its caller's: interp::explore's
+// for a path, one like any other.
+use std::buf::{Buf};
+use std::string::{String, append_fmt};
+use check::decl::{EffectAt};
+use check::types::{EffectId, STR};
+use interp::call;
+use interp::code::{Code};
+use interp::comptime;
+use interp::comptime::{Frozen};
+use interp::machine::{Inst, Machine, Of, On, Out, Unwind, Why};
+use interp::memory::{Is};
+use interp::pause;
+use interp::monitor::{Seen, watched};
+use interp::region;
+use interp::show;
+use interp::statics;
+use interp::step;
+use interp::step::{Ended};
+use interp::stop::{Limit, Monitor, Stopped, ill, violation};
+use interp::suspend;
+use interp::value::{HEAP, Value};
+use interp::watch::{Noted, Watch};
+use interp::world::{Choose, World};
+use place::{Places, Sources};
+use table::{Span, rows};
+use token::{IntTy};
+
+pub enum End {
+    // Its value as an outcome shows it.
+    Value(String),
+    Unwind(String),
+    Exit(u8),
+    // A constant's.
+    Fixed(Frozen),
+    Stopped(Stopped),
+}
+
+// What a run came to: where it was then, what `event` and the root noted, and what the program
+// printed.
+pub struct Ran {
+    pub end: End,
+    pub line: u32,
+    pub trace: Buf<Buf<u8>>,
+    pub stdout: Buf<u8>,
+}
+
+pub handler Stops for Throw<Stopped> -> Option<End> {
+    fn throw(e) {
+        Some(End::Stopped(e))
+    }
+}
+
+impl End {
+    // The outcome of a run that came to one, as `weir run` prints it.
+    pub fn outcome(&self) -> Option<String> with Alloc {
+        match self {
+            End::Value(v) => Some(String::from_fmt(f"value {v}")),
+            End::Unwind(why) => Some(String::from_fmt(f"unwind {why:?}")),
+            End::Exit(n) => Some(String::from_fmt(f"exit {n}")),
+            End::Stopped(Stopped::Halt(why) | Stopped::Fatal(why, _)) => {
+                Some(String::from_fmt(f"halt {why:?}"))
+            },
+            End::Stopped(_) | End::Fixed(_) => None,
+        }
+    }
+}
+
+// Runs `c` on `m`, which is new or rested, every monitor on: to its end, or to where it rests, which
+// is `None`.
+pub fn run(m: &mut Machine, seen: &mut Seen) -> Option<Ran> with
+    Alloc,
+    Panic,
+    Watch,
+    Choose,
+    World,
+{
+    let end = match with Stops { watched(m, seen) }? {
+        // What a resumed body borrowed is over before it: the continuation outlived its scope.
+        End::Stopped(Stopped::Violation(BorrowLiveness, what)) if suspend::is_resumed(m) => {
+            End::Stopped(Stopped::Violation(Monitor::ContCapture, what))
+        },
+        end => end,
+    };
+    let Out { trace, stdout } = replace(&mut m.out, Out { trace: Buf::new(), stdout: Buf::new() });
+    Some(Ran { end, line: m.line, trace, stdout })
+}
+
+// The run itself, from `main`, or the constant `m` is for, or from where it rests; to its end, or to
+// where it rests again.
+pub fn path(m: &mut Machine) -> Option<End> with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    if let Some(k) = m.constant { return Some(End::Fixed(comptime::evaluated(m, k)?)) };
+    if m.acts.is_empty() { begins(m) };
+    Some(match step::run(m)? {
+        Ended::Value(v) => {
+            let code = exit_code(m, v);
+            let shown: Buf<u8> = Buf::new();
+            show::value(m, v, &mut shown);
+            region::swept(m, v);
+            match code {
+                Some(n) => End::Exit(n),
+                None => End::Value(String::from_utf8_lossy(&shown)),
+            }
+        },
+        // What is left in the heap is looked for however the run ends (docs/core.md §8.4).
+        Ended::Raised(u) => {
+            let end = raised(m, u);
+            region::swept(m, Value::Unit);
+            end
+        },
+    })
+}
+
+// `main` is entered with what the root has for it.
+fn begins(m: &mut Machine) with Alloc, Panic, Throw<Stopped>, Watch {
+    let c = m.code;
+    let Some(&main) = c.entries.as_slice().get(m.start) else { ill("the program has no `main`") };
+    m.pauses.on = pause::has_world(c);
+    statics::begins(m);
+    let given: Buf<Value> = Buf::new();
+    for &w in rows(&c.wanted, main.caps) {
+        let row = c.prog.effect(w.of.effect);
+        // One a C library handles, with nothing here to stand for it.
+        if !row.site.given && foreign(c, w.of.effect) { throw(Stopped::Limit(Limit::Model)) };
+        if !row.site.given || c.types.tys(w.of.args).iter().any(|t| *t != STR) {
+            let (of, by) = (c.names.text(row.name), c.names.text(w.name));
+            ill(f"the root supplies no `{of}` for `main`'s `{by}`")
+        };
+        let v = rooted(m, w.of);
+        if let Value::Cap(i) = v { Watch.noted(m, Noted::Installs(i)) };
+        given.push(v)
+    };
+    call::start(m, main.proc, On::Call, &given)
+}
+
+// The root's capability for `e`.
+pub fn rooted(m: &mut Machine, e: EffectAt) -> Value with Alloc, Panic {
+    Value::Cap(
+        m.insts.push(Inst {
+            of: Of::Root,
+            effect: e,
+            caps: Span::none(),
+            area: if m.code.prog.effect(e.effect).regional { Some(HEAP) } else { None },
+        }),
+    )
+}
+
+fn foreign(c: &Code, e: EffectId) -> Bool {
+    c.prog.handlers.iter().any(|h| h.foreign.is_some() && h.effect.is_some_and(|x| x.effect == e))
+}
+
+// The code an `ExitCode` that `main` answers is.
+fn exit_code(m: &Machine, v: Value) -> Option<u8> with Panic {
+    let c = m.code;
+    let Value::Obj(o) = v else { return None };
+    let Is::Data(s) = m.mem.obj(o).is else { return None };
+    if c.names.text(c.shape(s).name) != b"ExitCode" { return None };
+    match m.mem.get(o.at(0)) {
+        Value::Num(IntTy::U8, n) => u8::try_from(n),
+        _ => None,
+    }
+}
+
+// An abort that no handler of the program's took.
+fn raised(m: &Machine, u: Unwind) -> End with Alloc, Panic, Throw<Stopped> {
+    let c = m.code;
+    if !(m.inst(u.to).of is Of::Root) {
+        violation(
+            Monitor::Ambient,
+            f"abort `{u.why.name(c)}` reached the root with no active handler",
+        )
+    };
+    let Why::Raise(op, args) = u.why else {
+        violation(
+            Monitor::Ambient,
+            f"abort `{u.why.name(c)}` reached the root with no active handler",
+        )
+    };
+    let first = m.kept(args).first().copied();
+    if c.names.text(c.effect(m.inst(u.to).effect)) == b"Exit" {
+        let Some(Value::Num(IntTy::U8, n)) = first else { ill("`exit` takes a `u8`") };
+        return End::Exit(u8::try_from(n) ?? 0)
+    };
+    match first {
+        Some(Value::Str(t)) => End::Unwind(String::from_utf8_lossy(m.text(t))),
+        _ => End::Unwind(String::from_utf8_lossy(c.names.text(op))),
+    }
+}
+
+// Prints `r`, a run of at most `fuel` steps, places those of `at`; answers the exit code it earns.
+// `compiled`: the command that runs the program with no fuel, where there is one.
+pub fn told(
+    r: &Ran,
+    places: &Places,
+    at: &Sources,
+    fuel: u64,
+    compiled: Option<Str>,
+    out: &mut Buf<u8>,
+) -> u8 with Alloc, Panic {
+    append_fmt(out, f"{String::from_utf8_lossy(&r.stdout)}");
+    if let Some(&b) = r.stdout.last() { if b != b'\n' { out.push(b'\n') } };
+    let line = if let End::Stopped(Stopped::Fatal(_, sites)) = &r.end {
+        places.own(sites)
+    } else {
+        r.line
+    };
+    let here = match places.get(line) {
+        Some(p) if p.file == 0 => String::from_fmt(f" at {at.loc(p)}"),
+        Some(p) => String::from_fmt(f" at {at.at(p.file).name}:{at.loc(p)}"),
+        None => String::new(),
+    };
+    if let Some(o) = r.end.outcome() { append_fmt(out, f"outcome: {o}") };
+    let code = match &r.end {
+        End::Value(_) => 0,
+        End::Unwind(_) => FAILED,
+        End::Exit(n) => *n,
+        End::Fixed(_) => 0,
+        End::Stopped(s) => match s {
+            Stopped::Violation(m, what) => {
+                append_fmt(out, f"violation[{m.name()}]: {what}{here}");
+                VIOLATION
+            },
+            Stopped::IllFormed(what) => {
+                append_fmt(out, f"ill-formed: {what}{here}");
+                ILL_FORMED
+            },
+            Stopped::Halt(_) => FAILED,
+            Stopped::Fatal(_, _) => {
+                out.extend_from_slice(here.as_bytes());
+                FAILED
+            },
+            Stopped::Limit(l) => {
+                let why = match l {
+                    Fuel => "fuel limit exhausted",
+                    Depth => "depth limit exhausted",
+                    Deadlock => "deadlock",
+                    Memory => "memory limit exhausted",
+                    Threads => "threads limit exhausted",
+                    Model => "no model: `main` names a foreign effect with no `model` handler, and the interpreter runs no C",
+                };
+                append_fmt(out, f"outcome: inconclusive ({why}");
+                if l is Limit::Fuel {
+                    append_fmt(out, f": per-run limit {fuel}; raise it with `--max-fuel <n>`");
+                    if let Some(by) = compiled {
+                        append_fmt(out, f", or run it compiled, with no fuel: `{by}`")
+                    }
+                };
+                out.push(b')');
+                INCONCLUSIVE
+            },
+            Stopped::Later(what) => {
+                append_fmt(out, f"outside the slice: {what}{here}");
+                OUTSIDE
+            },
+            Stopped::Needs(_) => 0,
+        },
+    };
+    out.extend_from_slice(b"\ntrace: ");
+    for t in &r.trace, i in 0.. {
+        if i != 0 { out.extend_from_slice(b", ") };
+        append_fmt(out, f"{String::from_utf8_lossy(t)}")
+    };
+    out.push(b'\n');
+    code
+}
+
+const OUTSIDE: u8 = 2;
+const VIOLATION: u8 = 3;
+const INCONCLUSIVE: u8 = 4;
+const ILL_FORMED: u8 = 5;
+const FAILED: u8 = 9;

@@ -1,0 +1,195 @@
+// `with c = canon E<τ̄>[c̄] { … }`: the canonical handler of an effect at its types (docs/core.md
+// R-Canon). Every type is known here, so the declaration that serves it is found once, and the
+// installation is a `with` of its handler inside a `with` of each canonical handler that one takes.
+use std::buf::{Buf};
+use std::result::{catch};
+use std::string::{Display, String};
+use ast;
+use check::canon::{Search, Spend, fits, is_trait, matching_self, trait_cap};
+use check::decl::{Canon, EffectAt};
+use check::show;
+use check::types::{ERROR, Inst, Region, TyId};
+use interp::code::{Op, Pc, Reg, With};
+use interp::compile::call::{cap_effect, caps};
+use interp::compile::cx::{Around, Bind, Cx, count};
+use interp::compile::flow::{block};
+use interp::compile::identity;
+use interp::compile::limit;
+use interp::compile::shape;
+use interp::value::{TextId};
+use table::{List, Row, rows};
+
+// A capability the installation is given for its trait's row.
+struct Given: forget copy {
+    at: Reg,
+    of: Option<EffectAt>,
+}
+
+// Why an installation is none.
+enum Unserved: forget copy {
+    // The text says what it misses.
+    Not(TextId),
+    // It takes itself, or larger and larger ones: a run would install them until it is too deep.
+    Endless,
+}
+
+// How deep a handler's own capabilities nest.
+const NESTED: u32 = 256;
+
+// The resolution goes past its limit (R-Canon clause 13).
+handler Unended for Spend -> Option<(Canon, Inst)> {
+    fn spent() {
+        None
+    }
+}
+
+pub fn with_canon(cc: &mut Cx, w: &ast::WithCanon, want: Option<TyId>, to: Reg) -> TyId with
+    Alloc,
+    Panic,
+{
+    let n = cc.name(&w.effect);
+    let Some(effect) = cc.decls.prog.effect_named(n) else {
+        return cc.ill(f"no effect `{w.effect}`")
+    };
+    let args = cc.written_all(&w.targs);
+    let args = cc.decls.prog.filled(&mut cc.decls.types, effect, args);
+    let of = EffectAt { effect, args: cc.decls.types.bare_all(args) };
+    let mark = cc.mark();
+    let start = cc.here.ops.len();
+    let from = caps(cc, &w.caps);
+    let given: Buf<Given> = Buf::new();
+    for c in &w.caps, i in 0u32.. {
+        given.push(Given { at: from.after(i), of: cap_effect(cc, c) })
+    };
+    // The rows of the `with`s it takes, the outermost first.
+    let opened: Buf<Row<With>> = Buf::new();
+    let cap = match catch(|| installed(cc, of, &given, to, &mut opened, NESTED, Some(&w.targs))) {
+        Ok(r) => r,
+        Err(why) => {
+            cc.cut(start);
+            cc.free(mark);
+            cc.emit(match why {
+                Endless => Op::Endless,
+                Not(t) => Op::Ill(t),
+            });
+            return ERROR
+        },
+    };
+    let scope = cc.here.seen.len();
+    let name = cc.name(&w.cap);
+    cc.bind(name, Bind::Cap(cap, Some(of)));
+    for &row in &opened { cc.here.around.push(Around::With(cc.out.withs.at(row).from)) };
+    let r = cc.temp();
+    let ty = block(cc, &w.body, want, r);
+    for &row in opened.iter().rev() {
+        cc.emit(Op::Yield(r));
+        cc.here.around.pop();
+        cc.out.withs.at_mut(row).after = cc.pc();
+        r = cc.out.withs.at(row).to
+    };
+    cc.here.seen.truncate(scope);
+    cc.free(mark);
+    ty
+}
+
+// Installs the canonical handler of `at`, whose arguments the program writes as `written`, inside
+// those it takes, the outermost of which gives its value to `to`: the register of its capability.
+fn installed(
+    cc: &mut Cx,
+    at: EffectAt,
+    given: &Buf<Given>,
+    to: Reg,
+    opened: &mut Buf<Row<With>>,
+    depth: u32,
+    written: Option<&Buf<ast::Ty>>,
+) -> Reg with Alloc, Panic, Throw<Unserved> {
+    if depth == 0 { throw(Unserved::Endless) };
+    let (d, args) = serving(cc, at) ?? {
+        let of = show::cap(&cc.decls, at, None);
+        unserved(cc, f"no `canon {of}` resolves")
+    };
+    let h = cc.decls.prog.handler(d.handler);
+    if h.fields.len != 0 {
+        let n = String::from_fmt(f"canonical handler `{cc.text(h.name)}` has state fields");
+        unserved(cc, &n)
+    };
+    let inst = cc.decls.prog.inst(&cc.decls.types, h.tparams, args);
+    let takes: Buf<Reg> = Buf::new();
+    for i in 0..h.caps.count() {
+        if let Some(c) = trait_cap(&cc.decls, h, i) {
+            let need = concrete(cc, c, &inst);
+            takes.push(installed(cc, need, given, to, opened, depth - 1, None));
+            continue
+        };
+        let c = rows(&cc.decls.prog.caps, h.caps)[i].ty ?? {
+            let n = String::from_fmt(
+                f"canonical handler `{cc.text(h.name)}` takes no known effect",
+            );
+            unserved(cc, &n)
+        };
+        let need = concrete(cc, EffectAt { effect: c.effect, args: c.args }, &inst);
+        takes.push(
+            supplied(cc, need, given) ?? {
+                let (of, cap) = (show::effect(&cc.decls, at.effect), show::cap(
+                    &cc.decls,
+                    need,
+                    None,
+                ));
+                let what = f"`canon {of}` needs a `{cap}` capability, and none is given";
+                unserved(cc, what)
+            },
+        )
+    };
+    let to = if opened.is_empty() { to } else { cc.temp() };
+    let cap = cc.temp();
+    let from = cc.temps(count(takes.len()));
+    for &r in &takes, i in 0u32.. { cc.emit(Op::Read(from.after(i), r)) };
+    let handler = shape::handler(cc, d.handler, args);
+    if cc.out.handler(handler).canonical.is_none() {
+        let l = limit::canonical(cc, d.handler);
+        cc.out.handlers.at_mut(handler).canonical = Some(l)
+    };
+    if let Some(ts) = written { identity::given(cc, ts, at.args) };
+    let row = cc.out.withs.push(With { handler, cap, from, to, after: Pc(0), canonical: true });
+    cc.emit(Op::With(row));
+    opened.push(row);
+    cap
+}
+
+fn unserved<T: Display>(cc: &mut Cx, what: &T) -> ! with Alloc, Panic, Throw<Unserved> {
+    throw(Unserved::Not(cc.say(String::from_fmt(what).as_bytes())))
+}
+
+// What `c`, written with the parameters that `inst` gives, is one of.
+fn concrete(cc: &mut Cx, c: EffectAt, inst: &Inst) -> EffectAt with Alloc, Panic {
+    let args = cc.decls.types.all_at(c.args, inst);
+    EffectAt { effect: c.effect, args: cc.decls.types.bare_all(args) }
+}
+
+// The capability among `given` for `need`: one of its very effect before one that includes it.
+fn supplied(cc: &Cx, need: EffectAt, given: &Buf<Given>) -> Option<Reg> with Panic {
+    let wider: Option<Reg> = None;
+    for g in given {
+        let of = g.of ?? continue;
+        if of.args != need.args { continue };
+        if of.effect == need.effect { return Some(g.at) };
+        if cc.decls.prog.includes(of.effect, need.effect) { wider = wider.or(Some(g.at)) }
+    };
+    wider
+}
+
+// The declaration that serves `at`, and its handler's type arguments there.
+fn serving(cc: &mut Cx, at: EffectAt) -> Option<(Canon, List<TyId>)> with Alloc, Panic {
+    if !is_trait(&cc.decls, at.effect) { return None };
+    let &this = cc.decls.types.tys(at.args).first()?;
+    let s = Search::new(Region::Ambient);
+    let (d, sub) = with Unended { matching_self(&mut cc.decls, &mut s, at.effect, this) }?;
+    let n = cc.decls.types.tys(at.args).len();
+    if cc.decls.types.tys(d.of.args).len() != n { return None };
+    for i in 1..n {
+        let (p, u) = (cc.decls.types.tys(d.of.args)[i], cc.decls.types.tys(at.args)[i]);
+        if !fits(&mut cc.decls.types, p, u, d.tparams, &mut sub) { return None }
+    };
+    let args = cc.decls.types.all_at(d.args, &sub);
+    Some((d, cc.decls.types.bare_all(args)))
+}

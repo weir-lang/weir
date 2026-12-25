@@ -1,0 +1,168 @@
+// What a run tells its monitors. The machine performs these where the thing happens and knows no
+// monitor; each monitor is a handler that answers the events it reads and hands the rest on
+// (`..Watch`), keeps what it learnt in state of its own, and throws `Stopped::Violation` when it
+// fires. A run without monitors is `Blind`, whose events cost nothing.
+//
+// What a monitor may not do is change the run: it is handed the machine shared. A property the
+// machine cannot go on without (storage is live, a capability is there, a value is initialised) is
+// no monitor's but the machine's own, thrown where it is needed.
+use ast::{GroundSpec};
+use builtin::{Op};
+use check::decl::{FnId};
+use elab::name::{Name};
+use interp::code::{Written};
+use interp::code::{Pc};
+use interp::machine::{Machine, Unwind};
+use interp::memory::{Is};
+use interp::value::{Access, ActId, AreaId, At, BoardId, ClosureId, ContId, InstId, MutexId, ObjId, QueueId, Value};
+use rt::simdev::{Handle};
+use table::{Span};
+
+// What a bounded extent may exclude (docs/core.md §8.22).
+pub enum Charge: forget copy {
+    // Op `.1` is performed on, or a built-in uses, an instance.
+    Op(InstId, Name),
+    // Ground effects, of the built-in or the clause named.
+    Ground(GroundSpec, Str),
+    Extern(FnId),
+    // An `abort` in a clause of an instance (that a `raise` op aborts is its `Op`'s to say), and a
+    // suspension down to its `with`.
+    Aborts(InstId),
+    Suspends(InstId),
+}
+
+// The written type that a value meets (docs/core.md §8.25), but for those of a call and of what it
+// answers, which `entered` and `gives` say.
+pub enum Typed: forget copy {
+    // Of a `let`, or the type of a literal just made: a row of `Code::written`.
+    Written(Span<Written>),
+    // Argument `.2` of an op performed on an instance.
+    OpArg(InstId, Name, u32),
+    // What a `resume` gives the perform on an instance where the running code goes on.
+    Resumed(InstId),
+}
+
+// What threads share beside the storage of objects.
+pub enum Shared: forget copy {
+    // A table of continuations.
+    Table(BoardId),
+    Device,
+}
+
+// What a path's explanation names its rarer ways by (interp::explore::explain), and, from `Installs`
+// on, the rest of what a trace of the machine's steps tells (interp::explore::trace).
+pub enum Noted: forget copy {
+    // Operation `.0`, for which `.2` waits, completes on the simulated network.
+    Done(Op, How, ContId),
+    // A `slot_wake` made `.0` ready.
+    Woke(ContId),
+    // A world takes `.1`, parked or with operation `.0` in flight, to cancel it.
+    Waits(Option<Op>, ContId),
+    // The weak-memory choice just made is of the store `.0` before the latest, or puts one before
+    // the last `.0`.
+    Back(usize),
+    // `disk_settle(.0, .1)` and `disk_lose(.0, .1)` are about to change the simulated disk.
+    Settles(i64, i64),
+    Loses(Handle, i64),
+    Installs(InstId),
+    Uninstalls(InstId),
+    Captures(ContId),
+    // `resume` or `cancel`.
+    Drives(ContId),
+    // An abort begins, and reached the delimiter it is for.
+    Aborts(Unwind),
+    Catches(Unwind),
+    // It crosses the `with` of `.0`, whose exit runs.
+    Crosses(InstId),
+    // A guard begins, its code at `.0`, and ended: the abort goes on.
+    Guards(Pc),
+    Guarded(Unwind),
+    // `.1` goes on queue `.0`, and comes off it.
+    Pushes(QueueId, Value),
+    Pops(QueueId, Value),
+    // `.0` is about to start `.1` threads for a `par`.
+    Starts(InstId, u32),
+    // Thread `.0` goes on in place of the running one.
+    Switches(u32),
+    // The run's trace has a new last entry.
+    Says,
+    // The storage of `.0`, which held a `.1`, goes back.
+    Frees(ObjId, Is),
+    Destroys(ObjId),
+    Leaks(ObjId),
+    Opens(AreaId),
+    Releases(AreaId),
+    // So many allocations are left in the heap as the run ends.
+    Unfreed(usize),
+}
+
+pub enum How: forget copy {
+    Failed(i64),
+    Short { moved: usize, full: usize },
+    Whole,
+}
+
+pub effect Watch {
+    // Storage begins, which nothing names yet, and ends.
+    fallible fn begun(m: &Machine, o: ObjId);
+    fallible fn ended(m: &Machine, o: ObjId);
+    // The running code reads or writes `n` slots from `a` on, through the borrow `by` or, `None`,
+    // by the name of what holds them; what several borrows on the way come to is one (`Zone::by`).
+    // A value read, moved or stored whole is told an object at a time, each one it holds in place
+    // too; a move is a write, and the clock ticks before each store.
+    fallible fn read(m: &Machine, a: At, n: u32, by: Option<Access>);
+    fallible fn write(m: &Machine, a: At, n: u32, by: Option<Access>);
+    // It goes through the reference or the box in slot `a`, on its way to another place.
+    fallible fn passed(m: &Machine, a: At, by: Option<Access>);
+    // It follows the borrow `by`, wherever that is kept.
+    fallible fn followed(m: &Machine, by: Access);
+    // It borrows what `v`, a borrow or a view, names, or uses that view whole, which is no access.
+    fallible fn lent(m: &Machine, v: Value, by: Option<Access>);
+    // It uses `v`: reads, moves or copies it.
+    fallible fn used(m: &Machine, v: Value);
+    // An activation begins, its arguments in their registers, and ends.
+    fallible fn entered(m: &Machine, a: ActId);
+    fallible fn left(m: &Machine, a: ActId);
+    // The running code makes a closure.
+    fallible fn enclosed(m: &Machine, f: ClosureId);
+    // A clause of `i` is entered.
+    fallible fn clause(m: &Machine, i: InstId);
+    fallible fn charged(m: &Machine, x: Charge);
+    fallible fn typed(m: &Machine, v: Value, at: Typed);
+    // The call or the installation that comes next is given the type arguments `ts`.
+    fallible fn given(m: &Machine, ts: Span<Written>);
+    // Activation `a` answers `v`, before it is `left`.
+    fallible fn gives(m: &Machine, a: ActId, v: Value);
+    // The running thread takes mutex `x`, or gives it up.
+    fallible fn locked(m: &Machine, x: MutexId, taken: Bool);
+    // A built-in is about to run on `args`.
+    fallible fn asked(m: &Machine, b: Op, args: &[Value]);
+    // `s` is read or changed by a step that began before now: what a thread waited for, a task's end,
+    // an operation of the device's.
+    fallible fn reaches(m: &Machine, s: Shared);
+    fallible fn noted(m: &Machine, n: Noted);
+}
+
+// Sees nothing.
+pub handler Blind for Watch {
+    fallible fn begun(_m, _o) {}
+    fallible fn ended(_m, _o) {}
+    fallible fn read(_m, _a, _n, _by) {}
+    fallible fn write(_m, _a, _n, _by) {}
+    fallible fn passed(_m, _a, _by) {}
+    fallible fn followed(_m, _by) {}
+    fallible fn lent(_m, _v, _by) {}
+    fallible fn used(_m, _v) {}
+    fallible fn entered(_m, _a) {}
+    fallible fn left(_m, _a) {}
+    fallible fn enclosed(_m, _f) {}
+    fallible fn clause(_m, _i) {}
+    fallible fn charged(_m, _x) {}
+    fallible fn typed(_m, _v, _at) {}
+    fallible fn given(_m, _ts) {}
+    fallible fn gives(_m, _a, _v) {}
+    fallible fn locked(_m, _x, _taken) {}
+    fallible fn asked(_m, _b, _args) {}
+    fallible fn reaches(_m, _s) {}
+    fallible fn noted(_m, _n) {}
+}

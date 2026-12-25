@@ -1,0 +1,859 @@
+// A run's storage: objects, each a run of slots in one flat buffer, and the text it made. Bytes are
+// kept as bytes (interp::cells).
+//
+// An object is a *place*, not a value: the slots of a struct held in a local are where native code
+// has them, in the local. While nothing borrows inside it an object goes along with the value that is
+// moved; once something does (`lent`) it stays where it is, its contents leave it, and what named it
+// finds it ended (interp::own). So a borrow is an object and a slot, and whether it still names
+// what it did is one look at the object. An array alone goes along whole, since raw pointers and
+// views lead to its elements by address (`Gone`).
+use std::buf::{Buf};
+use std::clone::{Clone};
+use std::cmp::{DeriveEq, Eq};
+use std::id::{IdMap, Ids, Table};
+use std::slice::{copy_within};
+use std::string::{Display};
+use ast::{Count};
+use check::types::{TyId};
+use interp::cells::{Cells};
+use interp::code::{ShapeId};
+use interp::spare::{Spare};
+use interp::state::region::{BlockId, LeaseId, RawId};
+use interp::stop::{Limit, Monitor, Stopped, moved_out, violation};
+use interp::texts::{Texts};
+use interp::value::{AreaId, At, HEAP, InstId, ObjId, TextId, Value};
+use token::{IntTy};
+
+// What an object is the storage of.
+pub enum Is: forget copy {
+    // A local that is borrowed or captured: one slot.
+    // Its name; `None`: a slot of the machine's own, as a mutex's is.
+    Local(Option<TextId>),
+    Data(ShapeId),
+    // An array's elements, of this type, and a vector's lanes.
+    Array(TyId),
+    Vector(TyId),
+    // What an owned box holds, and a region's value or a pool's node: one slot. A counted cell has
+    // its handles' number in a second.
+    Box,
+    Counted(Count),
+    Cell,
+    // A boxed closure: the closure, then the boxes it captured.
+    Dyn,
+    State(InstId),
+    // A raw allocation's slots.
+    Raw(RawId),
+    // A block an allocator hands out, a slot each byte.
+    Block(BlockId),
+    // What a constant or a literal is borrowed from, for the whole run.
+    Static,
+}
+
+// Why storage ended, which says what a use of it after breaks.
+pub enum End: forget copy {
+    // Its scope did, or the value it was in was dropped.
+    Scope,
+    // Its value was moved away.
+    Moved,
+    // Its destructor ran, or a consumer took it apart.
+    Destroyed,
+    // Its region was released.
+    Released,
+    // Its raw allocation was freed, or its value left the slot it was in.
+    Freed,
+    // `realloc_raw` moved its raw allocation.
+    Carried,
+    // Its handler's `with` ended.
+    With,
+    // The enum it was a payload of became another variant.
+    Reshaped,
+}
+
+impl Eq for End = DeriveEq;
+
+impl End {
+    // What a use of the storage after breaks.
+    pub fn broken(self) -> Monitor {
+        match self {
+            Scope => Monitor::BorrowLiveness,
+            Moved | Destroyed | With => Monitor::ObjectLiveness,
+            Released => Monitor::RegionLiveness,
+            Freed | Carried => Monitor::Raw,
+            Reshaped => Monitor::Shape,
+        }
+    }
+
+    fn told(self) -> Str {
+        match self {
+            Scope => "its scope ended",
+            Moved => "its value was moved",
+            Destroyed => "its destructor ran",
+            Released => "its region was released",
+            Freed | Carried => "its raw slot was freed or emptied",
+            With => "its handler ended",
+            Reshaped => "its enum became another variant",
+        }
+    }
+}
+
+pub enum Store: forget copy {
+    Slots,
+    Bytes,
+}
+
+pub struct Obj: forget copy {
+    pub is: Is,
+    pub store: Store,
+    // Its slots, or its bytes, are `at..at + len` of their buffer.
+    pub at: u32,
+    pub len: u32,
+    // What its run has room for: raw storage has a run as far as it was ever set, and nothing past.
+    room: u32,
+    // What it counts against `MOST`.
+    pub cost: u32,
+    pub ended: Option<End>,
+    // Whether it was given up by `forget`, `discard` or `leak_ref`: nothing owes its end.
+    pub leaked: Bool,
+    // Whether something borrows it or a part of it.
+    pub lent: Bool,
+    // Of a box whose contents were taken out to end, their shape, which a use of it after is told by.
+    held: Option<ShapeId>,
+    // Of a handler's state, the effect it serves, as a report names it.
+    pub serves: Option<TextId>,
+    // The storage its contents were moved out of.
+    pub from: Option<ObjId>,
+    // The slot it was last put in, which `Memory::home` reads.
+    within: Option<At>,
+    // Its number among all there were, which no other has; a row is used again.
+    pub born: u32,
+    // Whether it is, or is in, an array that left a place it was in: `Memory::gone` says when.
+    pub went: Bool,
+    pub area: AreaId,
+    // Where an allocator put it.
+    pub placed: Option<LeaseId>,
+}
+
+// An array stays the storage it is wherever it goes, as an address in it says, while a borrow that
+// names a place in it stays with the place: one from before `at` finds `to` there, or nothing, which
+// breaks what `why` does.
+pub struct Gone: forget copy {
+    pub at: u32,
+    pub to: Option<ObjId>,
+    pub why: End,
+}
+
+// What a slot counts against `MOST`.
+const SLOT: usize = 16;
+
+// The bytes a run may hold live, counted alike on every host.
+pub const MOST: usize = 1 << 28;
+
+// Runs are used again by their length, those past this one by the power of two they fit in.
+const SMALL: usize = 64;
+
+// The class of a run of `n`, and what a run of it holds.
+fn class(n: usize) -> (usize, usize) with Panic {
+    if n <= SMALL { return (n, n) };
+    let room = n.next_power_of_two();
+    (SMALL + usize::from(room.ilog2()), room)
+}
+
+pub struct Memory {
+    slots: Buf<Value>,
+    bytes: Cells,
+    objs: Table<ObjId, Obj>,
+    // Rows and runs of slots nothing names any more, the runs by their length.
+    rows: Buf<ObjId>,
+    runs: Spare,
+    byte_runs: Spare,
+    // The texts of the code, and past them those the run made.
+    texts: Texts,
+    // What the type of each shape is called, and its variant.
+    shown: Buf<(TextId, TextId)>,
+    // By text, the static bytes it is viewed as.
+    fixed: IdMap<TextId, ObjId>,
+    pub gone: IdMap<ObjId, Gone>,
+    // Writes and clause entries so far: what a borrow's epoch is a reading of.
+    pub clock: u32,
+    born: u32,
+    // What is live, in bytes.
+    pub live: usize,
+}
+
+impl Memory {
+    // Becomes a copy of `o`, a memory of the same code.
+    pub fn becomes(&mut self, o: &Memory) with Alloc {
+        // Each field is named, so that none is left out.
+        let Memory { slots, bytes, objs, rows, runs, byte_runs,
+        // The code's.
+        shown: _, texts, fixed, gone, clock, born, live } = o;
+        self.slots.clear();
+        self.slots.extend_from_slice(&slots[..]);
+        self.bytes = bytes.clone();
+        self.objs = objs.clone();
+        self.rows = rows.clone();
+        self.runs = runs.clone();
+        self.byte_runs = byte_runs.clone();
+        self.texts = texts.clone();
+        self.fixed = fixed.clone();
+        self.gone = gone.clone();
+        self.clock = *clock;
+        self.born = *born;
+        self.live = *live
+    }
+
+    // An empty one, whose first texts are the code's.
+    pub fn new(texts: &Texts, shown: &Buf<(TextId, TextId)>) -> Memory with Alloc {
+        Memory {
+            slots: Buf::new(),
+            bytes: Cells::new(),
+            objs: Table::new(),
+            rows: Buf::new(),
+            runs: Spare::new(),
+            byte_runs: Spare::new(),
+            texts: texts.clone(),
+            shown: Buf::from_slice(shown),
+            fixed: IdMap::new(),
+            gone: IdMap::new(),
+            clock: 0,
+            born: 0,
+            live: 0,
+        }
+    }
+
+    // About how many values a copy of it moves.
+    pub fn size(&self) -> usize {
+        self.slots.len() +| self.objs.len() *| 3 +| self.bytes.len() / 16
+    }
+
+    pub fn obj(&self, o: ObjId) -> &Obj with Panic {
+        self.objs.at(o)
+    }
+
+    pub fn obj_mut(&mut self, o: ObjId) -> &mut Obj with Panic {
+        self.objs.at_mut(o)
+    }
+
+    // Storage for `vals`, one slot each.
+    pub fn make(&mut self, is: Is, vals: &[Value]) -> ObjId with Alloc, Panic, Throw<Stopped> {
+        // What only gives a value a place is no storage of its own.
+        let within = match is {
+            Is::Local(_) | Is::State(_) => true,
+            Is::Data(_) | Is::Array(_) | Is::Vector(_) => false,
+            _ => vals.first().is_some_and(|v| *v is Value::Obj(_)),
+        };
+        let o = self.slotted(is, vals.len(), if within { 0 } else { vals.len() * SLOT + SLOT });
+        let at = usize::from(self.obj(o).at);
+        for v in vals, i in 0.. {
+            self.slots[at + i] = *v;
+            if let Value::Obj(x) = *v { self.objs.at_mut(x).within = Some(o.at(small(i))) }
+        };
+        o
+    }
+
+    // Storage of `n` slots that hold nothing.
+    pub fn room(&mut self, is: Is, n: usize) -> ObjId with Alloc, Panic, Throw<Stopped> {
+        self.slotted(is, n, n * SLOT + SLOT)
+    }
+
+    // The same, which counts `cost` bytes.
+    fn slotted(&mut self, is: Is, n: usize, cost: usize) -> ObjId with
+        Alloc,
+        Panic,
+        Throw<Stopped>,
+    {
+        let cost = self.count(cost);
+        let at = self.slot_run(n);
+        let len = small(n);
+        self.row(Obj { len, at, room: small(class(n).1), cost, ..fresh(is, Store::Slots) })
+    }
+
+    // Raw storage of `n` slots, which counts `cost` bytes.
+    pub fn blank(&mut self, is: Is, n: usize, cost: usize) -> ObjId with
+        Alloc,
+        Panic,
+        Throw<Stopped>,
+    {
+        let cost = self.count(cost);
+        self.row(Obj { len: small(n), cost, ..fresh(is, Store::Slots) })
+    }
+
+    // A run of `n` slots, each `Void`.
+    fn slot_run(&mut self, n: usize) -> u32 with Alloc, Panic {
+        let (k, room) = class(n);
+        if let Some(at) = self.runs.take(k) { return at };
+        let at = small(self.slots.len());
+        self.slots.resize(self.slots.len() + room, Value::Void);
+        at
+    }
+
+    // A run of `n` byte cells, none set.
+    fn byte_run(&mut self, n: usize) -> u32 with Alloc, Panic {
+        let (k, room) = class(n);
+        self.byte_runs.take(k) ?? small(self.bytes.more(room))
+    }
+
+    // The run of `o` is empty and free again.
+    fn give_run(&mut self, o: Obj) with Alloc, Panic {
+        let at = usize::from(o.at);
+        let end = at + usize::from(o.room.min(o.len));
+        let (k, _) = class(usize::from(o.room));
+        match o.store {
+            Slots => {
+                self.slots[at..end].fill(Value::Void);
+                self.runs.give(k, o.at)
+            },
+            Bytes => {
+                self.bytes.wipe(at, end - at);
+                self.byte_runs.give(k, o.at)
+            },
+        }
+    }
+
+    // Storage of `n` bytes that are not set.
+    pub fn bytes_room(&mut self, is: Is, n: usize) -> ObjId with Alloc, Panic, Throw<Stopped> {
+        let cost = self.count(n + SLOT);
+        let at = self.byte_run(n);
+        let len = small(n);
+        self.row(Obj { len, at, room: small(class(n).1), cost, ..fresh(is, Store::Bytes) })
+    }
+
+    pub fn bytes_of(&mut self, is: Is, b: &[u8]) -> ObjId with Alloc, Panic, Throw<Stopped> {
+        let o = self.bytes_room(is, b.len());
+        let at = usize::from(self.obj(o).at);
+        self.bytes.write(at, b);
+        o
+    }
+
+    // Storage of the bytes of `t`.
+    pub fn bytes_text(&mut self, is: Is, t: TextId) -> ObjId with Alloc, Panic, Throw<Stopped> {
+        let o = self.bytes_room(is, self.texts.get(t).len());
+        let at = usize::from(self.obj(o).at);
+        self.bytes.write(at, self.texts.get(t));
+        o
+    }
+
+    // Storage of `n` bytes, each `b`.
+    pub fn bytes_all(&mut self, is: Is, n: usize, b: u8) -> ObjId with
+        Alloc,
+        Panic,
+        Throw<Stopped>,
+    {
+        let o = self.bytes_room(is, n);
+        let at = usize::from(self.obj(o).at);
+        self.bytes.fill(at, n, b);
+        o
+    }
+
+    fn row(&mut self, o: Obj) -> ObjId with Alloc, Panic {
+        self.born += 1;
+        let o = Obj { born: self.born, ..o };
+        match self.rows.pop() {
+            Some(i) => {
+                *self.objs.at_mut(i) = o;
+                i
+            },
+            None => self.objs.push(o),
+        }
+    }
+
+    // Counts `n` more bytes live, and answers them; past `MOST` the run is inconclusive.
+    pub fn count(&mut self, n: usize) -> u32 with Panic, Throw<Stopped> {
+        self.live = self.live.saturating_add(n);
+        if MOST < self.live { throw(Stopped::Limit(Limit::Memory)) };
+        small(n)
+    }
+
+    // What slot `a` holds, whatever became of its object.
+    pub fn get(&self, a: At) -> Value with Panic {
+        let o = self.obj(a.obj);
+        if o.len.min(o.room) <= a.slot { return Value::Void };
+        let i = usize::from(o.at) + usize::from(a.slot);
+        match o.store {
+            Slots => self.slots[i],
+            Bytes => match self.bytes.get(i) {
+                Some(b) => Value::Num(IntTy::U8, u64::from(b)),
+                None => Value::Void,
+            },
+        }
+    }
+
+    // Puts `v` in slot `a` and answers what was there. Bytes that are given anything but a byte are
+    // slots from then on.
+    pub fn put(&mut self, a: At, v: Value) -> Value with Alloc, Panic {
+        let old = self.get(a);
+        let Obj { room, at, store, .. } = *self.obj(a.obj);
+        if room <= a.slot {
+            if v is Value::Void { return old };
+            self.reach(a, v is Value::Num(IntTy::U8, _));
+            return self.put(a, v)
+        };
+        let i = usize::from(at) + usize::from(a.slot);
+        match (store, v) {
+            (Slots, Value::Obj(x)) => {
+                self.slots[i] = v;
+                self.objs.at_mut(x).within = Some(a)
+            },
+            (Slots, _) => self.slots[i] = v,
+            (Bytes, Value::Num(IntTy::U8, b)) => self.bytes.set(i, b.wrap::<u8>()),
+            (Bytes, Value::Int(b)) if 0 <= b < 256 => self.bytes.set(i, b.wrap::<u8>()),
+            (Bytes, Value::Void) => self.bytes.wipe(i, 1),
+            _ => {
+                self.spread(a.obj);
+                self.put(a, v);
+            },
+        };
+        old
+    }
+
+    // The run of `a`'s object, which is raw storage, goes as far as `a`; one of nothing yet is of
+    // bytes where `bytes` says so.
+    fn reach(&mut self, a: At, bytes: Bool) with Alloc, Panic {
+        let was = *self.obj(a.obj);
+        let n = usize::from(was.len).min(usize::from(a.slot).max(3) * 2);
+        let store = if was.room == 0 && bytes { Store::Bytes } else { was.store };
+        let (from, keep) = (usize::from(was.at), usize::from(was.room));
+        let at = if store is Store::Bytes {
+            let at = self.byte_run(n);
+            self.bytes.copy(from, keep, usize::from(at));
+            at
+        } else {
+            let at = self.slot_run(n);
+            copy_within(&mut self.slots[..], from, from + keep, usize::from(at));
+            at
+        };
+        if was.room != 0 { self.give_run(was) };
+        let row = self.objs.at_mut(a.obj);
+        row.at = at;
+        row.room = small(class(n).1);
+        row.store = store
+    }
+
+    fn spread(&mut self, o: ObjId) with Alloc, Panic {
+        let was = *self.obj(o);
+        let at = self.slot_run(usize::from(was.room));
+        for i in 0..self.used(o) { self.slots[usize::from(at + i)] = self.get(o.at(i)) };
+        self.give_run(was);
+        let row = self.objs.at_mut(o);
+        row.at = at;
+        row.store = Store::Slots
+    }
+
+    // How many of the first slots of `o` may hold something: raw storage may be far longer.
+    pub fn used(&self, o: ObjId) -> u32 with Panic {
+        let o = self.obj(o);
+        o.room.min(o.len)
+    }
+
+    // Puts `b` in the slots from `a` on.
+    pub fn fill(&mut self, a: At, b: &[u8]) with Alloc, Panic {
+        if b.is_empty() { return };
+        let last = a.slot + (small(b.len()) - 1);
+        if self.obj(a.obj).room <= last { self.reach(At { slot: last, ..a }, true) };
+        let o = self.obj(a.obj);
+        if o.store is Store::Slots {
+            for x in b, i in a.slot.. {
+                self.put(At { slot: i, ..a }, Value::Num(IntTy::U8, u64::from(*x)));
+            };
+            return
+        };
+        self.bytes.write(usize::from(o.at) + usize::from(a.slot), b)
+    }
+
+    // Whether each of the `n` slots from `a` on is there and holds a scalar.
+    pub fn are_scalars(&self, a: At, n: u32) -> Bool with Panic {
+        if self.used(a.obj) < a.slot + n { return false };
+        let o = self.obj(a.obj);
+        let at = usize::from(o.at + a.slot);
+        let n = usize::from(n);
+        match o.store {
+            Slots => self.slots[at..at + n].iter().all(|v| v.is_scalar()),
+            Bytes => self.bytes.read(at, n).is_some(),
+        }
+    }
+
+    // The `n` slots from `a` on, all of its run, hold nothing.
+    pub fn wipe(&mut self, a: At, n: u32) with Panic {
+        let o = self.obj(a.obj);
+        let at = usize::from(o.at + a.slot);
+        let n = usize::from(n);
+        match o.store {
+            Slots => self.slots[at..at + n].fill(Value::Void),
+            Bytes => self.bytes.wipe(at, n),
+        }
+    }
+
+    // The storage of `t` as static bytes, which is the run's own: it counts against no limit.
+    pub fn fixed_bytes(&mut self, t: TextId) -> ObjId with Alloc, Panic {
+        if let Some(&o) = self.fixed.get(t) { return o };
+        let text = self.texts.get(t);
+        let len = small(text.len());
+        let at = self.bytes.more(text.len());
+        self.bytes.write(at, text);
+        let row = fresh(Is::Static, Store::Bytes);
+        let o = Obj { at: small(at), len, room: len, leaked: true, lent: true, ..row };
+        let o = self.row(o);
+        self.fixed.insert(t, o);
+        o
+    }
+
+    // The slot that holds `o` in place.
+    pub fn home(&self, o: ObjId) -> Option<At> with Panic {
+        let a = self.obj(o).within?;
+        match self.get(a) {
+            Value::Obj(x) if x == o => Some(a),
+            _ => None,
+        }
+    }
+
+    // The storage `o` is a part of, itself where no slot holds it.
+    pub fn root(&self, o: ObjId) -> ObjId with Panic {
+        let o = o;
+        while let Some(a) = self.home(o) { o = a.obj };
+        o
+    }
+
+    // `o`, raw storage, has `n` slots from now on, which count `cost` bytes: the first of those it
+    // had.
+    pub fn resize(&mut self, o: ObjId, n: usize, cost: usize) with Alloc, Panic, Throw<Stopped> {
+        let was = self.obj(o);
+        self.live -= usize::from(was.cost);
+        let cost = self.count(cost);
+        let len = small(n);
+        for i in len..self.used(o) {
+            self.put(o.at(i), Value::Void);
+        };
+        let row = self.objs.at_mut(o);
+        row.len = len;
+        row.cost = cost
+    }
+
+    // The bytes `lo..lo + n` of `o` onto `out`; `false` where one is not set, or it holds no bytes.
+    pub fn view(&self, o: ObjId, lo: u32, n: u32, out: &mut Buf<u8>) -> Bool with Alloc, Panic {
+        let row = self.obj(o);
+        if row.store is Store::Bytes {
+            if row.room < lo + n { return false };
+            let at = usize::from(row.at) + usize::from(lo);
+            let Some(b) = self.bytes.read(at, usize::from(n)) else { return false };
+            out.extend_from_slice(b);
+            return true
+        };
+        for i in lo..lo + n {
+            match self.get(o.at(i)) {
+                Value::Num(IntTy::U8, b) => out.push(b.wrap::<u8>()),
+                _ => return false,
+            }
+        };
+        true
+    }
+
+    // Exchanges what `a` and `b` hold, each staying the place it is.
+    pub fn trade(&mut self, a: ObjId, b: ObjId) with Panic {
+        let (x, y) = (*self.obj(a), *self.obj(b));
+        let Obj { is, store, at, len, room, cost, .. } = y;
+        *self.objs.at_mut(a) = Obj { is, store, at, len, room, cost, ..x };
+        let Obj { is, store, at, len, room, cost, .. } = x;
+        *self.objs.at_mut(b) = Obj { is, store, at, len, room, cost, ..y };
+        self.settle(a);
+        self.settle(b)
+    }
+
+    // What `o` holds in place is in its slots.
+    fn settle(&mut self, o: ObjId) with Panic {
+        let row = self.obj(o);
+        if !(row.store is Store::Slots) { return };
+        for i in 0..self.used(o) {
+            let a = o.at(i);
+            if let Value::Obj(x) = self.get(a) { self.objs.at_mut(x).within = Some(a) }
+        }
+    }
+
+    // What box or cell `o` holds is about to be taken out to end: it is still called by that.
+    pub fn emptied(&mut self, o: ObjId) with Panic {
+        if self.obj(o).is is Is::Box | Is::Cell {
+            self.objs.at_mut(o).held = self.shape_in(o.at(0))
+        }
+    }
+
+    // `o` ends: its slots are free, and its row too where nothing can name it.
+    pub fn end(&mut self, o: ObjId, why: End) with Alloc, Panic {
+        let was = *self.obj(o);
+        if was.ended.is_some() { return };
+        // A box or a region's cell of a struct is called what the struct is, after both too.
+        if was.is is Is::Cell | Is::Box {
+            if let Value::Obj(x) = self.get(o.at(0)) { self.objs.at_mut(o).is = self.obj(x).is }
+        };
+        self.live -= usize::from(was.cost);
+        if was.room != 0 { self.give_run(was) };
+        let row = self.objs.at_mut(o);
+        row.room = 0;
+        row.ended = Some(why);
+        row.len = 0;
+        if !was.lent && was.is is Is::Data(_) | Is::Array(_) | Is::Vector(_) | Is::Local(_) {
+            self.rows.push(o)
+        }
+    }
+
+    fn shape_in(&self, a: At) -> Option<ShapeId> with Panic {
+        let Value::Obj(x) = self.get(a) else { return None };
+        if let Is::Data(s) = self.obj(x).is { Some(s) } else { None }
+    }
+
+    // The struct or enum that box `o` held last, which holds nothing now. No program the checker
+    // takes empties a box and keeps it, so nothing remembers what left.
+    pub fn taken_from(&self, o: ObjId) -> Option<ObjId> with Panic {
+        for x in self.objs.ids() {
+            let row = self.obj(x);
+            if row.is is Is::Data(_) && row.within == Some(o.at(0)) { return Some(x) }
+        };
+        None
+    }
+
+    // Refuses a use of `o` once it ended.
+    pub fn alive(&self, o: ObjId) with Alloc, Panic, Throw<Stopped> {
+        let Some(why) = self.obj(o).ended else { return };
+        // Moved out of a place that is over since, it is the place that is missed.
+        let at = o;
+        while let Some(p) = self.obj(at).from {
+            let row = self.obj(p);
+            if row.is is Is::Raw(_) {
+                why = End::Freed
+            } else if row.ended is Some(Scope) {
+                why = End::Scope
+            };
+            at = p
+        };
+        // A raw slot that was emptied may hold another variant by now, which is what is met there.
+        if why is Freed | Reshaped {
+            if let Some((was, now)) = self.became(o) {
+                let (was, now) = (self.text(was), self.text(now));
+                violation(
+                    Monitor::Shape,
+                    f"borrow into variant `{was}` read after enum became `{now}`",
+                )
+            }
+        };
+        if let (Freed | Carried, Some(p)) = (why, self.obj(at).within) {
+            if self.obj(p.obj).ended.is_some() {
+                self.unreachable("a borrow of a raw slot", p.obj)
+            };
+            if self.obj(p.obj).is is Is::Raw(_) { self.empty(p) }
+        };
+        if why is Released {
+            // A struct is what the region holds, or a part of that.
+            let part = match (self.obj(o).is, self.obj(o).within) {
+                (Is::Data(_) | Is::Array(_) | Is::Vector(_), Some(p)) => {
+                    self.obj(p.obj).is is Is::Data(_) | Is::Array(_) | Is::Vector(_)
+                },
+                _ => false,
+            };
+            let what = if part { "the region holding it" } else { "its region" };
+            violation(why.broken(), f"`{self.called(o)}` accessed after {what} was released")
+        };
+        if why is Scope {
+            if let Some(l) = self.local(at) {
+                violation(why.broken(), f"`{self.called(l)}` is used after its scope ended")
+            };
+            self.dropped(o)
+        };
+        self.missed(o, why)
+    }
+
+    // Refuses a use of `o`, which ended for `why`.
+    fn missed(&self, o: ObjId, why: End) -> ! with Alloc, Panic, Throw<Stopped> {
+        let ty = self.called(o);
+        match why {
+            Moved => violation(why.broken(), "a moved-out place is read"),
+            With => violation(why.broken(), f"state of an ended `{ty}` handler is used"),
+            Destroyed => violation(why.broken(), f"`{ty}` accessed after its destructor ran"),
+            _ => violation(why.broken(), f"storage is used after {why.told()}"),
+        }
+    }
+
+    // Refuses a use of the value that `o` was, which was dropped, by what it was.
+    pub fn dropped(&self, o: ObjId) -> ! with Alloc, Panic, Throw<Stopped> {
+        violation(
+            Monitor::BorrowLiveness,
+            f"`{self.called(o)}` accessed after its value was dropped",
+        )
+    }
+
+    // The variant that `o` or what it was a part of was, and the one that is in its place now.
+    fn became(&self, o: ObjId) -> Option<(TextId, TextId)> with Panic {
+        let at = Some(o);
+        while let Some(o) = at {
+            let row = self.obj(o);
+            if let Some(Value::Obj(n)) = row.within.map(|a| self.get(a)) {
+                if let (Is::Data(was), Is::Data(now)) = (row.is, self.obj(n).is) {
+                    let variant = |s: ShapeId| self.shown[usize::from(s.0)].1;
+                    if was != now { return Some((variant(was), variant(now))) }
+                }
+            };
+            at = row.from
+        };
+        None
+    }
+
+    // The local that `o` was last in.
+    fn local(&self, o: ObjId) -> Option<ObjId> with Panic {
+        let o = o;
+        // A row on the way may be another object's by now, so it need not end.
+        for _ in 0..64 {
+            let row = self.obj(o);
+            if row.is is Is::Local(_) { return Some(o) };
+            o = row.within?.obj
+        };
+        None
+    }
+
+    // The type of what `o` holds, or the local it is.
+    pub fn called(&self, o: ObjId) -> &[u8] with Panic {
+        match self.obj(o).is {
+            Is::Local(Some(n)) => self.text(n),
+            Is::Local(None) => b"<mutex>",
+            Is::Data(s) => self.text(self.shown[usize::from(s.0)].0),
+            Is::Array(_) | Is::Static => b"Array",
+            Is::Counted(Plain) => b"<rc>",
+            Is::Counted(Atomic) => b"<arc>",
+            Is::Dyn => b"<dyn>",
+            Is::State(_) => match self.obj(o).serves {
+                Some(t) => self.text(t),
+                None => b"<cell>",
+            },
+            _ if self.obj(o).ended.is_some() => match self.obj(o).held {
+                Some(s) => self.text(self.shown[usize::from(s.0)].0),
+                None => b"<cell>",
+            },
+            _ => match self.get(o.at(0)) {
+                Value::Obj(x) => self.called(x),
+                _ => b"<cell>",
+            },
+        }
+    }
+
+    // The type of what is the storage `is`, which may have ended.
+    pub fn typed(&self, is: Is) -> &[u8] with Panic {
+        match is {
+            Is::Data(s) => self.text(self.shown[usize::from(s.0)].0),
+            Is::Array(_) => b"Array",
+            Is::Counted(Plain) => b"<rc>",
+            Is::Counted(Atomic) => b"<arc>",
+            Is::Dyn => b"<dyn>",
+            _ => b"<cell>",
+        }
+    }
+
+    // Array `o` left its place just now, and what it holds in place with it: `to` is there instead.
+    pub fn go(&mut self, o: ObjId, to: Option<ObjId>, why: End) with Alloc, Panic {
+        self.objs.at_mut(o).went = true;
+        self.gone.insert(o, Gone { at: self.clock, to, why });
+        if !(self.obj(o).store is Store::Slots) { return };
+        for slot in 0..self.used(o) {
+            let Value::Obj(x) = self.get(o.at(slot)) else { continue };
+            let y = match self.get((to ?? o).at(slot)) {
+                Value::Obj(y) if to.is_some() => Some(y),
+                _ => None,
+            };
+            self.go(x, y, why)
+        }
+    }
+
+    // Where a borrow made at `epoch` of the place that slot `a` was in leads now.
+    pub fn led(&self, a: At, epoch: u32) -> At with Alloc, Panic, Throw<Stopped> {
+        let a = a;
+        while self.obj(a.obj).went {
+            let Some(&g) = self.gone.get(a.obj) else { break };
+            if g.at <= epoch { break };
+            a.obj = g.to ?? {
+                if g.why is Scope { self.dropped(a.obj) };
+                self.missed(a.obj, g.why)
+            }
+        };
+        a
+    }
+
+    // Refuses `by`, which goes by an address into `o`, over since.
+    pub fn unreachable<T: Display>(&self, by: &T, o: ObjId) -> ! with Alloc, Panic, Throw<Stopped> {
+        let row = self.obj(o);
+        let what = match row.is {
+            Is::Raw(_) | Is::Block(_) => if row.ended is Some(Carried) {
+                "a raw allocation `realloc_raw` moved"
+            } else {
+                "a freed raw allocation"
+            },
+            _ => "a view of an array whose storage ended",
+        };
+        violation(Monitor::Raw, f"{by} through {what}")
+    }
+
+    // Refuses a use of what slot `a` held, which holds nothing.
+    pub fn empty(&self, a: At) -> ! with Alloc, Panic, Throw<Stopped> {
+        if self.obj(a.obj).is is Is::Raw(_) | Is::Block(_) {
+            let what = f"a borrow of raw slot {a.slot} is used before it is initialised";
+            violation(Monitor::Raw, what)
+        };
+        moved_out()
+    }
+
+    // `o`, which ended, was last in slot `a`: what is there now says what became of it.
+    pub fn was_in(&mut self, o: ObjId, a: At) with Panic {
+        self.objs.at_mut(o).within = Some(a)
+    }
+
+    // `o` ended as its contents left `p`, whose row is kept for it.
+    pub fn left(&mut self, o: ObjId, p: ObjId) with Panic {
+        self.objs.at_mut(o).from = Some(p);
+        self.objs.at_mut(p).lent = true
+    }
+
+    pub fn text(&self, t: TextId) -> &[u8] with Panic {
+        self.texts.get(t)
+    }
+
+    pub fn say(&mut self, b: &[u8]) -> TextId with Alloc, Panic {
+        self.texts.push(b)
+    }
+
+    // The next reading of the clock: what is written now is written after every borrow made so far.
+    pub fn tick(&mut self) -> u32 with Panic {
+        self.clock += 1;
+        self.clock
+    }
+
+    // Every object there has been.
+    pub fn ids(&self) -> Ids<ObjId> {
+        self.objs.ids()
+    }
+
+    // How many objects there have been, ended ones that something may name included.
+    pub fn count_objs(&self) -> usize {
+        self.objs.len()
+    }
+}
+
+// A row that is live and holds nothing.
+fn fresh(is: Is, store: Store) -> Obj {
+    Obj {
+        is,
+        store,
+        at: 0,
+        len: 0,
+        room: 0,
+        cost: 0,
+        ended: None,
+        leaked: false,
+        lent: false,
+        held: None,
+        serves: None,
+        from: None,
+        within: None,
+        born: 0,
+        went: false,
+        area: HEAP,
+        placed: None,
+    }
+}
+
+fn small(n: usize) -> u32 with Panic {
+    u32::try_from(n).expect("a run has fewer than 2^32 slots")
+}

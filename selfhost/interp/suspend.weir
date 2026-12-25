@@ -1,0 +1,260 @@
+// Continuations: capturing the code down to a handler's delimiter, and running it again or
+// unwinding it. docs/core.md §3.3, R-Migrate.
+//
+// Captured code is the frames it was, off the stack: driving it puts them back over a frame
+// `On::Resumed`, which gives the code that drives it back what the clause lent. A continuation is
+// driven once, so its row says that frame's part too.
+use ast::{Policy};
+use elab::name::{Name};
+use interp::chunk;
+use interp::code::{ClauseAt, Reg, What};
+use interp::handler;
+use interp::machine::{Captured, Drive, Frame, Machine, Mode, Next, Of, On, Unwind, Why};
+use interp::pause::{is_paused};
+use interp::stop::{Monitor, Stopped, halt, ill, violation};
+use interp::storage;
+use interp::strand::{Sync, synced};
+use interp::task;
+use interp::thread;
+use interp::value::{ContId, FrameId, InstId, Value};
+use interp::watch::{Charge, Noted, Typed, Watch};
+use interp::world::{Choose, World};
+
+// The running stack down to a delimiter, and what on the way cannot be captured or cancelled.
+struct Stretch: forget copy {
+    top: FrameId,
+    bottom: FrameId,
+    frames: u32,
+    shielded: Bool,
+    foreign: Option<Name>,
+    threads: Bool,
+    owner: Bool,
+}
+
+// A `once` or `linear` op of `i`: the code above its delimiter becomes a continuation its clause
+// `cl` is given.
+pub fn capture(m: &mut Machine, i: InstId, cl: ClauseAt, args: &[Value]) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    reserve Choose,
+    reserve World,
+{
+    let c = m.code;
+    // The clause is entered here, whatever becomes of the capture.
+    handler::is_free(m, i, cl.op);
+    let op = c.names.text(cl.op);
+    let s = stretch(m, i) ?? {
+        violation(Monitor::Ambient, f"`{op}` suspends outside the body of its handler")
+    };
+    charged(m, Charge::Suspends(i));
+    m.pay(u64::from(s.frames));
+    if let Some(n) = s.foreign {
+        let what = f"suspension `{op}` crossed the frame of extern `{c.names.text(n)}`";
+        violation(Monitor::ForeignUnwind, what)
+    };
+    if s.threads { violation(Monitor::Ambient, f"`{op}` suspends out of a `par` branch") };
+    if s.owner { ill(f"`{op}` suspends out of a clause that an owner's storage waits for") };
+    let k = taken(m, i, s, cl.kind is Once);
+    if cl.kind is Once && !s.shielded && task::cancels(m, i, k) { return Next::Go };
+    chunk::clause(m, i, cl, args, k);
+    thread::point(m);
+    Next::Go
+}
+
+// What a task of `i` that pauses was doing, off the stack; nothing on the way forbids it
+// (interp::pause).
+pub fn paused(m: &mut Machine, i: InstId) -> ContId with Alloc, Panic, Throw<Stopped>, Watch {
+    let s = stretch(m, i) ?? ill("a task pauses outside its executor");
+    m.pay(u64::from(s.frames));
+    taken(m, i, s, true)
+}
+
+// Takes `s` off the stack, down to the delimiter of `i`.
+fn taken(m: &mut Machine, i: InstId, s: Stretch, once: Bool) -> ContId with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    m.unlink(s.bottom, s.frames);
+    // Its clause runs where the code below its delimiter does.
+    let worker = m.tasks.worker;
+    if let Some(home) = worker_below(m) { m.tasks.worker = home };
+    let k = m.conts.push(Captured {
+        is: Drive::Fresh,
+        inst: i,
+        top: s.top,
+        bottom: s.bottom,
+        frames: s.frames,
+        once,
+        shielded: s.shielded,
+        loan: false,
+        worker,
+        home: m.tasks.worker,
+        moves: false,
+        joined: false,
+        label: 0,
+    });
+    m.insts.at_mut(i).waiting += 1;
+    synced(m, Sync::Captured(k));
+    Watch.noted(m, Noted::Captures(k));
+    k
+}
+
+// The worker of the `with` or of the code driving a continuation that the top frame is.
+fn worker_below(m: &Machine) -> Option<u32> with Panic {
+    match m.frames.at(m.top?).on {
+        On::With(i, _) => Some(m.inst(i).worker),
+        On::Resumed(k) => Some(m.conts.at(k).worker),
+        _ => None,
+    }
+}
+
+// The running stack down to the delimiter of `i`, if it has one.
+fn stretch(m: &Machine, i: InstId) -> Option<Stretch> with Panic {
+    let c = m.code;
+    let top = m.top?;
+    let s = Stretch {
+        top,
+        bottom: top,
+        frames: 0,
+        shielded: false,
+        foreign: None,
+        threads: false,
+        owner: false,
+    };
+    loop {
+        let f = *m.frames.at(s.bottom);
+        s.frames += 1;
+        match f.on {
+            On::Body(j) | On::Base(j, _) if i == j => return Some(s),
+            On::Shield => s.shielded = true,
+            On::Call => if c.proc(m.acts.at(f.act).proc).what is What::Extern(_, _) {
+                s.foreign = s.foreign.or(Some(c.proc(m.acts.at(f.act).proc).name))
+            },
+            On::Branch(_) | On::Join(_) => s.threads = true,
+            On::Again | On::Down(_) => s.owner = true,
+            On::Rest(Storage, n) => s.owner |= storage::is_own(m, n),
+            _ => (),
+        };
+        s.bottom = f.below?
+    }
+}
+
+// The continuation `k`, which was neither resumed nor cancelled.
+pub fn undriven(m: &Machine, k: Value) -> ContId with Alloc, Panic, Throw<Stopped> {
+    let Value::Cont(k) = k else { ill("what is resumed is no continuation") };
+    match m.conts.at(k).is {
+        Fresh => k,
+        Resumed => violation(Monitor::Resume, "a continuation is resumed twice"),
+        Cancelled => violation(Monitor::Resume, "a continuation is resumed after cancel"),
+    }
+}
+
+// The program writes `cancel k`. A group's join is a `linear` clause's, which its table may hand out
+// as a `once` one's.
+pub fn cancellable(m: &Machine, k: Value) with Alloc, Panic, Throw<Stopped> {
+    if let Value::Cont(k) = k { if m.conts.at(k).joined { halt("cancel of a group's join") } }
+}
+
+// `resume k(v)`, or `cancel k` without `v`.
+pub fn resume(m: &mut Machine, k: Value, v: Option<Value>) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    reserve Choose,
+    reserve World,
+{
+    let k = undriven(m, k);
+    let v = if v.is_none() && is_paused(m, k) { Some(Value::Unit) } else { v };
+    let row = *m.conts.at(k);
+    if v.is_none() && row.shielded { halt("cancel of a suspension inside `shield`") };
+    m.pay(u64::from(row.frames));
+    let inst = m.insts.at_mut(row.inst);
+    inst.waiting -= 1;
+    let loan = replace(&mut inst.loan, false);
+    let is = if v.is_some() { Drive::Resumed } else { Drive::Cancelled };
+    let worker = m.tasks.worker;
+    *m.conts.at_mut(k) = Captured { is, loan, worker, ..row };
+    Watch.noted(m, Noted::Drives(k));
+    arrives(m, row);
+    // What drives it has nothing in flight of its own here.
+    let regs = m.acts.at(m.frame().act).regs;
+    m.push(On::Resumed(k), Reg(regs));
+    m.link(row.top, row.bottom, row.frames);
+    if let Some(v) = v { if !v.is_scalar() { typed(m, v, Typed::Resumed(row.inst)) } };
+    m.mode = match v {
+        Some(v) => Mode::Give(v),
+        None => Mode::Down(Unwind { to: row.inst, why: Why::Cancel }),
+    };
+    synced(m, Sync::Driven(k));
+    thread::point(m)
+}
+
+// The worker that what `row` captured runs on, which starts there now: another one where its clause
+// moved it, the one of the code driving it under a `strict` handler or once that code moved, else the
+// one it was captured on. The `with`s and drives inside it move along (R-Migrate clause 3).
+fn arrives(m: &mut Machine, row: Captured) with Panic {
+    let strict = match m.inst(row.inst).of {
+        Of::Handler(h) => m.code.handler(h).policy is Policy::Strict,
+        _ => false,
+    };
+    let here = if row.moves {
+        m.tasks.fresh_worker()
+    } else if strict || m.tasks.worker != row.home {
+        m.tasks.worker
+    } else {
+        row.worker
+    };
+    m.tasks.worker = here;
+    if here == row.worker { return };
+    let f = row.top;
+    for _ in 0..row.frames {
+        let at = *m.frames.at(f);
+        match at.on {
+            On::With(i, _) => m.insts.at_mut(i).worker = here,
+            On::Resumed(k) => m.conts.at_mut(k).worker = here,
+            _ => (),
+        };
+        f = at.below ?? break
+    }
+}
+
+// What `k` ran ended with `v`: the drive answers it, or `()` where it was cancelled.
+pub fn returned(m: &mut Machine, k: ContId, v: Value) with Alloc, Panic, Throw<Stopped> {
+    left(m, k);
+    m.mode = Mode::Give(if m.conts.at(k).is is Drive::Cancelled { Value::Unit } else { v })
+}
+
+// The drive of `k`, whose frame is on top, is over: its clause holds again what it lent.
+pub fn left(m: &mut Machine, k: ContId) with Alloc, Panic, Throw<Stopped> {
+    m.pop();
+    let row = *m.conts.at(k);
+    m.tasks.worker = row.worker;
+    m.insts.at_mut(row.inst).loan = row.loan;
+    synced(m, Sync::Returned(k))
+}
+
+// The `with` of `i`, whose frame was `with_`, is over before continuations of its body are: they go
+// on in an activation of their own, since its code uses the body's registers again.
+pub fn outlived(m: &mut Machine, i: InstId, with_: Frame) with Alloc, Panic {
+    let to = m.split(with_.act, with_.floor);
+    for k in m.conts.ids() {
+        let row = *m.conts.at(k);
+        if row.inst != i || !(row.is is Drive::Fresh) { continue };
+        let f = row.top;
+        for _ in 0..row.frames {
+            let at = *m.frames.at(f);
+            if at.act == with_.act { m.hand(f, to) };
+            f = at.below ?? break
+        }
+    }
+}
+
+// Whether the running stack is in what a `resume` or a `cancel` runs.
+pub fn is_resumed(m: &Machine) -> Bool {
+    m.stack().any(|(_, f)| f.on is On::Resumed(_))
+}

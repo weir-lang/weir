@@ -1,0 +1,173 @@
+// What the paths of an exploration ask of the host. The host is outside the program, which writes
+// nothing to it (interp::host `Process`), so each question has one answer however many paths ask it:
+// the thread that has the host keeps what it heard, and a thread that has not answers from that. A
+// path that asks what nobody heard yet is left to the one that can (interp::explore).
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::wire::{put_u64_le};
+use interp::world::{World};
+
+// An answer: whether there is one, or its number or errno, and its bytes.
+struct Said {
+    yes: Bool,
+    is: Option<Result<u32, i64>>,
+    bytes: Buf<u8>,
+}
+
+pub struct Heard {
+    said: HashMap<Buf<u8>, Said>,
+    // Whether the host did something that another path may not find done.
+    pub acts: Bool,
+}
+
+impl Said {
+    // Whether there is an answer, whose bytes go onto `out`.
+    fn tells(&self, out: &mut Buf<u8>) -> Bool with Alloc {
+        out.extend_from_slice(&self.bytes);
+        self.yes
+    }
+}
+
+impl Heard {
+    pub fn new() -> Heard with Alloc {
+        Heard { said: HashMap::new(), acts: false }
+    }
+}
+
+// A question, by what it is and what it is of.
+fn asked(what: u8, n: u64, of: &[u8]) -> Buf<u8> with Alloc {
+    let q: Buf<u8> = Buf::new();
+    q.push(what);
+    put_u64_le(&mut q, n);
+    q.extend_from_slice(of);
+    q
+}
+
+fn of_dir(name: Option<&[u8]>) -> Buf<u8> with Alloc {
+    if let Some(n) = name { asked(5, 1, n) } else { asked(5, 0, b"") }
+}
+
+fn of_held(root: u32, path: &[u8], dir: Bool) -> Buf<u8> with Alloc {
+    asked(if dir { 6 } else { 7 }, u64::from(root), path)
+}
+
+// The host, by who has it: `to` keeps what it says.
+pub handler Hears(mut to: &mut Heard) for World with Alloc, World {
+    fallible fn arg(i, out) {
+        let q = asked(0, u64::from(i), b"");
+        if let Some(s) = self.to.said.get(&q) { return s.tells(out) };
+        let bytes: Buf<u8> = Buf::new();
+        let yes = World.arg(i, &mut bytes);
+        out.extend_from_slice(&bytes);
+        self.to.said.insert(q, Said { yes, is: None, bytes });
+        yes
+    }
+    fallible fn var(name, out) {
+        let q = asked(1, 0, name);
+        if let Some(s) = self.to.said.get(&q) { return s.tells(out) };
+        let bytes: Buf<u8> = Buf::new();
+        let yes = World.var(name, &mut bytes);
+        out.extend_from_slice(&bytes);
+        self.to.said.insert(q, Said { yes, is: None, bytes });
+        yes
+    }
+    fallible fn var_at(i, out) {
+        let q = asked(2, u64::from(i), b"");
+        if let Some(s) = self.to.said.get(&q) { return s.tells(out) };
+        let bytes: Buf<u8> = Buf::new();
+        let yes = World.var_at(i, &mut bytes);
+        out.extend_from_slice(&bytes);
+        self.to.said.insert(q, Said { yes, is: None, bytes });
+        yes
+    }
+    fallible fn program(out) {
+        let bytes: Buf<u8> = Buf::new();
+        World.program(&mut bytes);
+        out.extend_from_slice(&bytes);
+        self.to.said.insert(asked(3, 0, b""), Said { yes: true, is: None, bytes });
+    }
+    fallible fn input(most, line, out) {
+        let had = out.len();
+        World.input(most, line, out);
+        if had < out.len() { self.to.acts = true }
+    }
+    fallible fn cpu(feature) {
+        let yes = World.cpu(feature);
+        self.to.said.insert(asked(4, 0, feature), Said { yes, is: None, bytes: Buf::new() });
+        yes
+    }
+    fallible fn device(op, fd, a, b, n, to) {
+        let r = World.device(op, fd, a, b, n, to);
+        if r.is_some() { self.to.acts = true };
+        r
+    }
+    fallible fn overlaid(name, out) {
+        let q = of_dir(name);
+        if let Some(s) = self.to.said.get(&q) {
+            s.tells(out);
+            return s.is
+        };
+        let bytes: Buf<u8> = Buf::new();
+        let is = World.overlaid(name, &mut bytes);
+        out.extend_from_slice(&bytes);
+        self.to.said.insert(q, Said { yes: true, is, bytes });
+        is
+    }
+    fallible fn held(root, path, dir, out) {
+        let q = of_held(root, path, dir);
+        if let Some(s) = self.to.said.get(&q) {
+            s.tells(out);
+            return done(s.is)
+        };
+        let bytes: Buf<u8> = Buf::new();
+        let is = World.held(root, path, dir, &mut bytes);
+        out.extend_from_slice(&bytes);
+        self.to.said.insert(q, Said { yes: true, is: Some(is.map(|_| 0)), bytes });
+        is
+    }
+    fallible fn mapped(fd, out) {
+        self.to.acts = true;
+        World.mapped(fd, out)
+    }
+}
+
+fn done(is: Option<Result<u32, i64>>) -> Result<Unit, i64> {
+    if let Some(Err(e)) = is { Err(e) } else { Ok(()) }
+}
+
+// The same, by one who has not: a path that asks what is not in `of` ends, `false`. The host has no
+// input and no device for an exploration, or it is not one for many threads (`Heard::acts`).
+pub handler Hearsay(of: &Heard) for World -> Bool with Alloc {
+    fallible fn arg(i, out) {
+        (self.of.said.get(&asked(0, u64::from(i), b"")) ?? abort(false)).tells(out)
+    }
+    fallible fn var(name, out) {
+        (self.of.said.get(&asked(1, 0, name)) ?? abort(false)).tells(out)
+    }
+    fallible fn var_at(i, out) {
+        (self.of.said.get(&asked(2, u64::from(i), b"")) ?? abort(false)).tells(out)
+    }
+    fallible fn program(out) {
+        (self.of.said.get(&asked(3, 0, b"")) ?? abort(false)).tells(out);
+    }
+    fallible fn input(_most, _line, _out) {}
+    fallible fn cpu(feature) {
+        (self.of.said.get(&asked(4, 0, feature)) ?? abort(false)).yes
+    }
+    fallible fn device(_op, _fd, _a, _b, _n, _to) {
+        None
+    }
+    fallible fn overlaid(name, out) {
+        let s = self.of.said.get(&of_dir(name)) ?? abort(false);
+        s.tells(out);
+        s.is
+    }
+    fallible fn held(root, path, dir, out) {
+        let s = self.of.said.get(&of_held(root, path, dir)) ?? abort(false);
+        s.tells(out);
+        done(s.is)
+    }
+    fallible fn mapped(_fd, _out) {
+        abort(false)
+    }
+}

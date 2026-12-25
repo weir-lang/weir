@@ -1,0 +1,216 @@
+// The threads of a `par` and where one gives way to another. Only one runs at a time, and it goes on
+// until it waits, ends or comes to a point where the run may switch (docs/core.md §4 *preemption*,
+// *hand-over*); which one goes on then is `Choose`'s to say.
+use std::buf::{Buf};
+use ast::{GroundAtom, GroundSpec};
+use check::limits::{bit};
+use elab::name;
+use interp::call;
+use interp::code::{ParAt, RESULT};
+use interp::device;
+use interp::machine::{Machine, Mode, Next, Of, On};
+use interp::own;
+use interp::state::task::{Par, Thread, Wait};
+use interp::stop::{Limit, Monitor, Stopped, ill, violation};
+use interp::strand::{Sync, synced};
+use interp::sync;
+use interp::value::{InstId, Value};
+use interp::watch::{Charge, Noted, Watch};
+use interp::world::{Choice, Choose};
+use table::{Row, rows};
+
+// The widest `par` there is (R-Par clause 3).
+const WIDEST: u32 = 256;
+
+// A step that others may see is done: another thread may go on before what this one does next, which
+// `m.mode` says.
+pub fn point(m: &mut Machine) with Alloc, Panic, Throw<Stopped>, Watch, Choose {
+    if m.tasks.threads.len() < 2 || spare(Choice::Preempt) == 0 { return };
+    let others = runnable(m);
+    if others.is_empty() { return };
+    let me = m.tasks.now;
+    let next = thread(m, Some(me), &others);
+    if next == me { return };
+    park(m, Wait::Ready);
+    switches(m, next)
+}
+
+// The step of a built-in that answers `v` is done, as `point` says.
+pub fn after(m: &mut Machine, v: Value) -> Next with Alloc, Panic, Throw<Stopped>, Watch, Choose {
+    if m.tasks.threads.len() < 2 { return Next::Value(v) };
+    m.mode = Mode::Give(v);
+    point(m);
+    Next::Go
+}
+
+// The running thread waits for `w`, and goes on then as `m.mode` says. Where no other can run, and
+// time passing changes nothing, the run is over.
+pub fn block(m: &mut Machine, w: Wait) with Alloc, Panic, Throw<Stopped>, Watch, Choose {
+    let me = m.tasks.now;
+    park(m, w);
+    let others = runnable(m);
+    while others.is_empty() && !can_run(m, me) && device::idle(m) { others = runnable(m) };
+    if !others.is_empty() { return switches(m, thread(m, None, &others)) };
+    if !can_run(m, me) { throw(Stopped::Limit(Limit::Deadlock)) };
+    switches(m, me)
+}
+
+// Thread `j` goes on, which may be the one that just stopped.
+fn switches(m: &mut Machine, j: u32) with Alloc, Panic, Throw<Stopped>, Watch {
+    if j != m.tasks.now { Watch.noted(m, Noted::Switches(j)) };
+    m.tasks.slept = device::slept(m, j);
+    load(m, j);
+    synced(m, Sync::Switched)
+}
+
+// The threads that can run but the current one, in order.
+fn runnable(m: &Machine) -> Buf<u32> with Alloc, Panic, Throw<Stopped> {
+    let out: Buf<u32> = Buf::new();
+    for j in 0..m.tasks.threads.len().wrap::<u32>() {
+        if j != m.tasks.now && can_run(m, j) { out.push(j) }
+    };
+    out
+}
+
+// Whether thread `j`, which does not run, may go on.
+pub fn can_run(m: &Machine, j: u32) -> Bool with Alloc, Panic, Throw<Stopped> {
+    match m.tasks.threads.at(j).wait {
+        Ready => true,
+        Running | Done => false,
+        Next(t) => {
+            let t = m.tasks.boards.at(t);
+            !t.ready.is_empty() || t.running == 0
+        },
+        Join(p) => m.tasks.pars.at(p).left == 0,
+        Lock(x) => sync::free(m, x),
+        Device(n) => device::ready(m, n),
+    }
+}
+
+// Keeps where the running thread goes on.
+fn park(m: &mut Machine, wait: Wait) with Panic {
+    let row = Thread {
+        wait,
+        worker: m.tasks.worker,
+        top: m.top,
+        mode: m.mode,
+        ops: m.ops,
+        pc: m.pc,
+        base: m.base,
+        depth: m.depth,
+        line: m.line,
+    };
+    *m.tasks.threads.at_mut(m.tasks.now) = row
+}
+
+fn load(m: &mut Machine, j: u32) with Panic {
+    let t = *m.tasks.threads.at(j);
+    m.tasks.threads.at_mut(j).wait = Wait::Running;
+    m.tasks.now = j;
+    m.tasks.worker = t.worker;
+    m.top = t.top;
+    m.mode = t.mode;
+    m.ops = t.ops;
+    m.pc = t.pc;
+    m.base = t.base;
+    m.depth = t.depth;
+    m.line = t.line
+}
+
+// `par[th] i in 0..n { … }`: branch 0 runs here above the join, each other on a thread of its own.
+// All of them are there before any takes a step.
+pub fn par(m: &mut Machine, p: ParAt) with Alloc, Panic, Throw<Stopped>, Watch, Choose {
+    let c = m.code;
+    let th = m.take(p.from);
+    let n = m.take(p.from.after(1));
+    let Value::Cap(th) = th else { ill("`par` is given no capability") };
+    m.await_in(p.to);
+    if !of_threads(m, th) {
+        violation(Monitor::Ambient, "`par` starts threads with no root `Threads` capability")
+    };
+    if !m.inst(th).active {
+        violation(Monitor::Ambient, "`par` uses an inactive `Threads` handler")
+    };
+    charged(m, Charge::Op(th, name::NONE));
+    // The threads it starts, and their records from the heap, under its lock (R-GroundCharge).
+    let atoms = bit(GroundAtom::Thread) | bit(GroundAtom::Heap) | bit(GroundAtom::Block);
+    charged(m, Charge::Ground(GroundSpec { except: false, atoms }, "par"));
+    // An unsigned width past what an `i64` holds is too wide, not negative.
+    let (width, over): (i64, Bool) = match n {
+        Value::Int(n) => (n, false),
+        Value::Num(t, n) => (n.wrap::<i64>(), t is Usize | U64 && 1 << 63 <= n),
+        _ => ill("a `par` width is not an integer"),
+    };
+    // A branch's number has the type of the width.
+    let numbered = |i: u32| match n {
+        Value::Num(t, _) => Value::Num(t, u64::from(i)),
+        _ => Value::Int(i64::from(i)),
+    };
+    if over || i64::from(WIDEST) < width { throw(Stopped::Limit(Limit::Threads)) };
+    if width < 1 {
+        m.mode = Mode::Give(Value::Unit);
+        return
+    };
+    let width = u32::try_from(width) ?? WIDEST;
+    if 1 < width { Watch.noted(m, Noted::Starts(th, width - 1)) };
+    let row = *c.lambdas.at(p.lambda);
+    let env: Buf<Value> = Buf::new();
+    for &r in rows(&c.regs, row.captures) { env.push(m.reg(r)) };
+    let me = m.tasks.now;
+    let id: Row<Par> = m.tasks.pars.next_id();
+    let first: u32 = m.tasks.threads.next_id();
+    let join = m.push_bare(On::Join(id));
+    m.tasks.pars.push(Par { parent: me, first, width, left: width, join });
+    park(m, Wait::Ready);
+    let home = *m.tasks.threads.at(me);
+    for i in 1..width {
+        let worker = m.tasks.fresh_worker();
+        m.tasks.threads.push(Thread { worker, top: None, depth: 0, ..home });
+        load(m, first + (i - 1));
+        env.push(numbered(i));
+        call::start(m, row.proc, On::Branch(id), &env);
+        env.pop();
+        park(m, Wait::Ready)
+    };
+    load(m, me);
+    env.push(numbered(0));
+    synced(m, Sync::Forked(id));
+    call::start(m, row.proc, On::Branch(id), &env);
+    point(m)
+}
+
+fn of_threads(m: &Machine, th: InstId) -> Bool with Panic {
+    let i = m.inst(th);
+    i.of is Of::Root && m.code.effect(i.effect) == name::THREADS
+}
+
+// The code of a branch of `par` `n` ended with `v`; the thread of branch 0 waits for the others.
+pub fn done(m: &mut Machine, n: Row<Par>, v: Value) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+{
+    // Where the value is an owner that runs code to go, the branch returns it again after.
+    m.pc -= 1;
+    m.set(RESULT, v);
+    if !own::dropped(m, v) { return };
+    m.pop();
+    let p = m.tasks.pars.at_mut(n);
+    p.left -= 1;
+    let p = *p;
+    m.mode = Mode::Give(Value::Unit);
+    if p.parent != m.tasks.now {
+        block(m, Wait::Done)
+    } else if p.left != 0 {
+        block(m, Wait::Join(n))
+    }
+}
+
+// Every branch of `par` `n` ended.
+pub fn joined(m: &mut Machine, n: Row<Par>) with Alloc, Panic, Throw<Stopped> {
+    m.pop();
+    synced(m, Sync::Joined(n));
+    m.mode = Mode::Give(Value::Unit)
+}

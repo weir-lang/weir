@@ -1,0 +1,209 @@
+// The root's handlers of the prelude's effects, which `main` is given (docs/core.md W-Root).
+use std::buf::{Buf};
+use elab::name;
+use elab::name::{Name};
+use interp::bytes;
+use interp::bytes::{read, span, span_mut, write};
+use interp::code::{Code, HandlerAt};
+use interp::machine::{Machine, Next, On, Unwind, Why};
+use interp::memory::{Is};
+use interp::own;
+use interp::plain;
+use interp::region;
+use interp::stop::{Stopped, halt, ill};
+use interp::sync;
+use interp::value::{HEAP, InstId, Value};
+use interp::watch::{Noted, Watch};
+use interp::world::{Choose, World};
+use table::{rows};
+use token::{IntTy};
+
+// Where the running code is, then where each code under it called what is above it, or for a clause
+// where its handler was installed: a halt within std is the program's own code's that is nearest.
+fn sites(m: &Machine) -> Buf<u32> with Alloc, Panic {
+    let c = m.code;
+    let out: Buf<u32> = Buf::new();
+    out.push(c.lines[usize::from(m.ops + m.pc.max(1) - 1)]);
+    // Whether the frame that comes next called the last; the handler whose `with` comes next.
+    let (called, down): (Bool, Option<InstId>) = (false, None);
+    for (_, f) in m.stack() {
+        if let Some(h) = down {
+            if let On::Body(i) = f.on { if i == h { down = None } };
+            continue
+        };
+        if called {
+            out.push(c.lines[usize::from(m.acts.at(f.act).ops + f.pc.max(1) - 1)]);
+            called = false
+        };
+        match f.on {
+            On::Call | Glue(_) => called = true,
+            On::Clause { of, .. } => {
+                out.push(m.inst(of).line);
+                down = Some(of)
+            },
+            _ => (),
+        }
+    };
+    out
+}
+
+// Performs `op` on the root's instance `i`.
+pub fn perform(m: &mut Machine, i: InstId, op: Name, args: &[Value]) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    let c = m.code;
+    let effect = c.names.text(c.effect(m.inst(i).effect));
+    let op_name = c.names.text(op);
+    match (effect, op_name) {
+        (b"Panic" | b"Fatal", _) => {
+            let t: Buf<u8> = Buf::new();
+            bytes::text(m, args[0], &mut t);
+            let told: Buf<u8> = Buf::from_slice(b"fatal:");
+            told.extend_from_slice(&t);
+            m.out.trace.push(told);
+            Watch.noted(m, Noted::Says);
+            throw(Stopped::Fatal(std::string::String::from_utf8_lossy(&t), sites(m)))
+        },
+        (b"Process", _) => halt("abort"),
+        (b"Throw" | b"Exit", _) => {
+            let why = Why::Raise(op, m.keep(args));
+            Watch.noted(m, Noted::Aborts(Unwind { to: i, why }));
+            m.abort(i, why)
+        },
+        (b"Signal", _) => told(m, "signal:", args[0]),
+        (b"Stderr", b"write" | b"write_bytes") => told(m, "stderr:", args[0]),
+        (b"Stderr", b"try_write") => {
+            // Bytes that are none leave no entry.
+            if bytes::size(args[0]) != 0 {
+                told(m, "stderr:", args[0]);
+            };
+            Next::Value(plain::made(m, c.answers.done, name::OK, &[Value::Unit]))
+        },
+        (b"Stdout", b"write" | b"write_bytes" | b"try_write") => {
+            let t: Buf<u8> = Buf::new();
+            bytes::taken(m, args[0], &mut t);
+            m.out.stdout.append(&mut t);
+            // What a run prints is kept, so no write of it fails.
+            Next::Value(
+                if op_name == b"try_write" {
+                    plain::made(m, c.answers.done, name::OK, &[Value::Unit])
+                } else {
+                    Value::Unit
+                },
+            )
+        },
+        (b"Stdin", b"read" | b"read_line") => {
+            let to = span_mut(m, args[0]);
+            let t: Buf<u8> = Buf::new();
+            input(usize::from(to.len), op_name == b"read_line", &mut t);
+            write(m, to, &t);
+            Next::Value(counted(m, t.len()))
+        },
+        (b"Env", _) => Next::Value(environment(m, op, args)),
+        (b"Cpu", _) => Next::Value(Value::Bool(cpu(op_name))),
+        (b"Terminal", _) => Next::Value(Value::Bool(false)),
+        (b"Threads", b"start") => Next::Value(Value::Unit),
+        (b"Alloc" | b"Free", _) => region::root(m, m.inst(i).area ?? HEAP, op, args),
+        (b"Lock", _) => sync::lock(m, op, args),
+        _ => ill(f"the root's `{effect}` has no op `{op_name}`"),
+    }
+}
+
+const ENOENT: i64 = 2;
+const EINVAL: i64 = 22;
+
+// Op `op` of the root's `Env`: as much of the text it finds as fits the view it is given, and its
+// whole length.
+fn environment(m: &mut Machine, op: Name, args: &[Value]) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    World,
+{
+    let c = m.code;
+    let t: Buf<u8> = Buf::new();
+    let nth = |v: Value| match v {
+        Value::Num(Usize, n) => n.wrap::<usize>(),
+        _ => ill("`Env` is asked for what is no `usize`"),
+    };
+    let found = match c.names.text(op) {
+        b"arg" => arg(nth(args[0]), &mut t),
+        b"var_at" => var_at(nth(args[0]), &mut t),
+        b"program" => {
+            program(&mut t);
+            !t.is_empty()
+        },
+        b"var" => {
+            let s = span(m, args[0]);
+            let n: Buf<u8> = Buf::new();
+            read(m, s, &mut n);
+            // No variable has such a name.
+            if n.is_empty() || n.contains(b'=') || n.contains(b'\0') {
+                return plain::made(m, c.answers.counted, name::ERR, &[Value::Int(EINVAL)])
+            };
+            var(&n, &mut t)
+        },
+        _ => ill(f"the root's `Env` has no op `{c.names.text(op)}`"),
+    };
+    if !found { return plain::made(m, c.answers.counted, name::ERR, &[Value::Int(ENOENT)]) };
+    let to = span_mut(m, args[args.len() - 1]);
+    write(m, to, &t[..t.len().min(usize::from(to.len))]);
+    counted(m, t.len())
+}
+
+fn counted(m: &mut Machine, n: usize) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+    plain::made(m, m.code.answers.counted, name::OK, &[Value::count(u64::from(n))])
+}
+
+// The instruction sets (docs/core.md W-Root clauses 1 and 9).
+
+// Installing handler `h` where it proves a feature asks whether the CPU has it.
+pub fn proves(c: &Code, h: HandlerAt) with Alloc, Panic, Throw<Stopped>, World {
+    let row = c.handler(h);
+    if row.caps == 0 || !c.prog.handler(row.decl).site.given { return };
+    let feature = c.names.text(c.effect(row.effect));
+    let op: &[u8] = match feature {
+        b"Sse42" => b"sse42",
+        b"Avx2" => b"avx2",
+        b"Bmi2" => b"bmi2",
+        b"Avx512" => b"avx512",
+        _ => return,
+    };
+    if !cpu(op) { halt(f"the CPU lacks `{feature}`") }
+}
+
+// `level()` of the prelude's handler `h`, which has no clause for it: the widest that `Widest`
+// tries, whatever `h` proves. `None` for another op.
+pub fn level(m: &mut Machine, h: HandlerAt, op: Name) -> Option<Value> with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    World,
+{
+    let c = m.code;
+    if !c.prog.handler(c.handler(h).decl).site.given || c.names.text(op) != b"level" {
+        return None
+    };
+    let v: usize = if !cpu(b"sse42") { 0 } else if cpu(b"avx2") && cpu(b"bmi2") { 2 } else { 1 };
+    let s = rows(&c.variants, c.answers.level).get(v).copied()?;
+    Some(Value::Obj(own::stored(m, Is::Data(s), &[])))
+}
+
+// A trace entry of the text of `v` after `head`, its line's own end left out.
+fn told(m: &mut Machine, head: Str, v: Value) -> Next with Alloc, Panic, Throw<Stopped>, Watch {
+    let t: Buf<u8> = Buf::from_slice(head.as_bytes());
+    bytes::text(m, v, &mut t);
+    if head == "stderr:" && t.last().copied() == Some(b'\n') {
+        t.pop();
+    };
+    m.out.trace.push(t);
+    Watch.noted(m, Noted::Says);
+    Next::Value(Value::Unit)
+}

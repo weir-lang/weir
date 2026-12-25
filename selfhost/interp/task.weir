@@ -1,0 +1,501 @@
+// Tasks: queues of continuations, the closures a handler keeps and what they move in, the
+// continuation `task(f)` makes of one, and its end. docs/core.md R-Held, R-FrameAlloc.
+//
+// A task that has not started is a captured stack of two frames that run no code: its base, where the
+// handler's delimiter is, and one that calls its closure once `resume` gives it `()`, or, unwound,
+// runs what is to consume the values the closure moved in.
+use std::buf::{Buf};
+use std::deque::{Deque};
+use ast::{Policy};
+use builtin::{Op, Tasks};
+use interp::call;
+use interp::code::{Builtin, Lambda, Layout, Moved, What};
+use interp::handler;
+use interp::machine::{Captured, Closure, Drive, Family, Machine, Mode, Next, Of, On, Unwind, Why};
+use interp::memory::{Is};
+use interp::own;
+use interp::pause;
+use interp::own::{As};
+use interp::place;
+use interp::place::{Found, Spot};
+use interp::region;
+use interp::slots;
+use interp::state::region::{Then};
+use interp::state::task::{Crowd, Fifo, Job, Load, Rest};
+use interp::stop::{Limit, Monitor, Stopped, halt, ill, moved_out, violation};
+use interp::storage;
+use interp::strand::{Sync, synced};
+use interp::suspend;
+use interp::unwind;
+use interp::value::{At, ClosureId, ContId, InstId, QueueId, Value};
+use interp::watch::{Noted, Watch};
+use interp::way::{OPEN};
+use interp::world::{Choice, Choose, World};
+use table::{Row, Span, rows};
+
+// The block a task's frame takes.
+const FRAME: Layout = Layout { size: 2048, align: 16 };
+
+// The built-ins of `builtin::Tasks` and `builtin::Slot`.
+pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    let t = match b.op {
+        Op::Slot(op) => return slots::call(m, op, b, args, caps),
+        Op::Tasks(t) => t,
+        _ => ill("a built-in that is no task's"),
+    };
+    Next::Value(match t {
+        Queue => {
+            let at = m.mem.room(Is::Cell, 1);
+            Value::Queue(m.tasks.queues.push(Fifo { held: Deque::new(), at }))
+        },
+        Push => {
+            let q = queue(m, args[0]);
+            m.tasks.queues.at_mut(q).held.push_back(args[1]);
+            Watch.noted(m, Noted::Pushes(q, args[1]));
+            Value::Unit
+        },
+        Pop => {
+            let q = queue(m, args[0]);
+            let v = m.tasks.queues.at_mut(q).held.pop_front() ?? halt("pop from an empty queue");
+            Watch.noted(m, Noted::Pops(q, v));
+            v
+        },
+        DropEmpty => {
+            let (_, Some(at)) = followed(m, args[0]) else { ill("`drop_empty` takes a queue") };
+            let v = place::take(m, Found { spot: Spot::At(at), zone: OPEN });
+            let Value::Queue(q) = v else { ill("`drop_empty` takes a queue") };
+            if !m.tasks.queues.at(q).held.is_empty() { halt("drop_empty on a non-empty queue") };
+            Value::Unit
+        },
+        Slots => return slots::new(m, region::backing(m, b, caps)),
+        Task => return task(m, args[0], None),
+        TaskIn => return task(m, args[1], Some(args[0])),
+        Migrate => {
+            migrates(m);
+            Value::Unit
+        },
+    })
+}
+
+// What `v` is or leads to through borrows and boxes, and the place that holds it.
+pub fn followed(m: &Machine, v: Value) -> (Value, Option<At>) with Alloc, Panic, Throw<Stopped> {
+    let v = v;
+    let at: Option<At> = None;
+    // A borrow may lead to itself, in a program the checker refuses.
+    let hops: u64 = 0;
+    loop {
+        hops += 1;
+        if m.fuel < hops { throw(Stopped::Limit(Limit::Fuel)) };
+        let next = match v {
+            Value::Local(o) | Value::Box(o) | Value::Rc(o) => o.at(0),
+            Value::Ref(a, _) => a,
+            Value::Void => moved_out(),
+            _ => return (v, at),
+        };
+        m.mem.alive(next.obj);
+        v = m.mem.get(next);
+        at = Some(next)
+    }
+}
+
+// The queue at the place `v` borrows, which the running code writes.
+fn queue(m: &Machine, v: Value) -> QueueId with Alloc, Panic, Throw<Stopped>, Watch {
+    let Value::Queue(q) = followed(m, v).0 else { ill("a value is not a queue") };
+    Watch.write(m, m.tasks.queues.at(q).at.at(0), 1, None);
+    q
+}
+
+// What giving up `v`, a queue or a table, leaves owed.
+pub fn owed(m: &Machine, v: Value) -> Monitor with Panic {
+    let full = match v {
+        Value::Queue(q) => !m.tasks.queues.at(q).held.is_empty(),
+        Value::Slots(t) => slots::holds(m, t),
+        _ => false,
+    };
+    if full { Monitor::Resume } else { Monitor::Linear }
+}
+
+// The rest of a built-in.
+
+// A frame on top that goes on with `r` once it is given a value.
+pub fn rests(m: &mut Machine, r: Rest) with Alloc, Panic, Throw<Stopped> {
+    let n = m.tasks.rests.push(r);
+    m.push_bare(On::Rest(Family::Task, n));
+}
+
+// Goes on with `r` once `from` gave a block of `l`.
+pub fn asks(m: &mut Machine, from: InstId, l: Layout, r: Rest) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    rests(m, r);
+    let n = storage::ask(m, from, l, Then::Fitted, Span::none());
+    came(m, r, n)
+}
+
+// Goes on with `r` once `to` has the block `mem` back.
+pub fn gives_back(m: &mut Machine, to: InstId, mem: Value, r: Rest) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    rests(m, r);
+    let n = storage::give(m, to, mem, Value::Unit);
+    came(m, r, n)
+}
+
+fn came(m: &mut Machine, r: Rest, n: Next) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    let Next::Value(v) = n else { return n };
+    m.pop();
+    goes_on(m, r, v)
+}
+
+// The code that row `n` waits for answered `v`.
+pub fn given(m: &mut Machine, n: u32, v: Value) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    let r = *m.tasks.rests.at(n);
+    if r is Rest::Start(_, _) | Rest::Guard(_) | Rest::Halt { if !own::dropped(m, v) { return } };
+    m.pop();
+    if let Next::Value(v) = goes_on(m, r, v) { m.mode = Mode::Give(v) }
+}
+
+fn goes_on(m: &mut Machine, r: Rest, v: Value) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    match r {
+        Start(f, _) => {
+            call::apply(m, f, &[]);
+            Next::Go
+        },
+        Guard(u) => {
+            m.mode = Mode::Down(u);
+            Next::Go
+        },
+        Table(i) => Next::Value(slots::made(m, i, v)),
+        Chunk { of, k, for_group } => slots::grown(m, of, k, for_group, v),
+        Room { of, for_group } => slots::room(m, of, for_group),
+        Frame(i, f, group) => made(m, i, f, group, Some(v)),
+        Next(t) => slots::next(m, t),
+        Release(t, j) => slots::release(m, t, j),
+        Ended(i, how) => {
+            finished(m, i, how);
+            Next::Go
+        },
+        Halt => halt("the executor cancelled the task"),
+        Paused(v) => Next::Value(v),
+    }
+}
+
+// An abort leaves row `n`.
+pub fn left(m: &mut Machine, n: u32, u: Unwind) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    reserve Choose,
+    reserve World,
+{
+    match *m.tasks.rests.at(n) {
+        Start(f, ran) => {
+            // A task that never starts: the guards of what it moved in run in their order, and what
+            // they left ends (R-Held clause 9).
+            if let Some((h, moves, g)) = held(m, f) {
+                if *m.tasks.loads.at(h) != Load::Spent {
+                    for i in ran..moves.len {
+                        let Some(p) = rows(&m.code.moved, moves)[usize::from(i)].guard else {
+                            continue
+                        };
+                        *m.tasks.rests.at_mut(n) = Rest::Start(f, i + 1);
+                        let env = Buf::from_slice(m.kept(g.env));
+                        rests(m, Rest::Guard(u));
+                        return call::start(m, p, On::Call, &env)
+                    };
+                    *m.tasks.rests.at_mut(n) = Rest::Start(f, moves.len);
+                    let row = m.wait(u);
+                    m.push_bare(On::Down(row));
+                    if !ends(m, f) { return };
+                    m.pop();
+                }
+            };
+        },
+        Frame(_, f, _) => {
+            let row = m.wait(u);
+            m.push_bare(On::Down(row));
+            if !literal_dropped(m, f) { return };
+            m.pop();
+        },
+        Guard(_) => violation(Monitor::CleanupEscape, "an abort escaped an `on_abort` block"),
+        // Whatever ends the task that its executor cancels, the executor has no value to give.
+        Halt => halt("the executor cancelled the task"),
+        _ => (),
+    };
+    m.pop();
+}
+
+// Closures that own what they move in.
+
+// Where what closure `f` moves in is owned, what that is, and the closure; `None` for one that moves
+// nothing in.
+fn held(m: &Machine, f: Value) -> Option<(Row<Load>, Span<Moved>, Closure)> with Panic {
+    let Value::Fun(id) = f else { return None };
+    let g = *m.closures.at(id);
+    Some((g.held?, m.code.lambdas.at(g.lambda).moves, g))
+}
+
+// Closure literal `l`, which moves values into the task it becomes: each into storage of its own,
+// which the closure's body ends.
+pub fn holding(m: &mut Machine, l: Row<Lambda>) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+    let c = m.code;
+    let row_of = *c.lambdas.at(l);
+    let env: Buf<Value> = Buf::new();
+    for &r in rows(&c.regs, row_of.captures) { env.push(m.reg(r)) };
+    for x in rows(&c.moved, row_of.moves) {
+        let nth = usize::from(x.nth);
+        let Value::Local(o) = env[nth] else { ill("a closure moves in what is no local") };
+        let v = place::consumed(m, rows(&c.regs, row_of.captures)[nth]);
+        let is = m.mem.obj(o).is;
+        env[nth] = Value::Local(own::stored(m, is, &[v]))
+    };
+    let env = m.keep(&env);
+    let held = Some(m.tasks.loads.push(Load::Literal));
+    let f = m.closures.push(Closure { proc: row_of.proc, env, caps: row_of.caps, lambda: l, held });
+    enclosed(m, f);
+    Value::Fun(f)
+}
+
+// The argument `v` for a `held` parameter: a closure whose copy values are copied into it, since the
+// task it becomes may run after the frames that hold them ended (R-Held clause 4).
+pub fn hold(m: &mut Machine, v: Value) -> Value with Alloc, Panic, Throw<Stopped>, Watch {
+    let c = m.code;
+    let Value::Fun(id) = v else { return v };
+    let f = *m.closures.at(id);
+    let env = Buf::from_slice(m.kept(f.env));
+    let moves = c.lambdas.at(f.lambda).moves;
+    for i in 0..env.len() {
+        let Value::Local(o) = env[i] else { continue };
+        if rows(&c.moved, moves).iter().any(|x| usize::from(x.nth) == i) { continue };
+        let v = m.mem.get(o.at(0));
+        if v is Value::Void || !own::copyable(m, v) { continue };
+        let v = own::copy(m, v);
+        env[i] = Value::Local(own::stored(m, Is::Local(None), &[v]))
+    };
+    let env = m.keep(&env);
+    Value::Fun(m.closures.push(Closure { env, of: Some(f.of ?? id), ..f }))
+}
+
+// Closure `f` is called: what it moved in is its body's from now on, once.
+pub fn called(m: &mut Machine, f: ClosureId) with Alloc, Panic, Throw<Stopped> {
+    let Some(h) = m.closures.at(f).held else { return };
+    if *m.tasks.loads.at(h) == Load::Spent {
+        violation(Monitor::ObjectLiveness, "a closure is called after what it moved in was spent")
+    };
+    *m.tasks.loads.at_mut(h) = Load::Spent
+}
+
+// A handle of the closure literal `v` is dropped: whether what it moved in, which goes with it, is
+// ended.
+pub fn literal_dropped(m: &mut Machine, v: Value) -> Bool with Alloc, Panic, Throw<Stopped>, Watch {
+    let Some((h, _, _)) = held(m, v) else { return true };
+    *m.tasks.loads.at(h) != Load::Literal || ends(m, v)
+}
+
+// Ends what closure `f` moved in, the last first: whether nothing had to run for it first.
+fn ends(m: &mut Machine, f: Value) -> Bool with Alloc, Panic, Throw<Stopped>, Watch {
+    let Some((h, moves, g)) = held(m, f) else { return true };
+    let i = moves.count();
+    while 0 < i {
+        i -= 1;
+        let nth = usize::from(rows(&m.code.moved, moves)[i].nth);
+        let v = m.kept(g.env)[nth];
+        if !unwind::end_local(m, v, As::What("a capture")) { return false }
+    };
+    *m.tasks.loads.at_mut(h) = Load::Spent;
+    true
+}
+
+// Tasks.
+
+// `task(f)`, or `task_in(g, f)`: the continuation that runs `f` under the delimiter of the handler
+// whose clause this is.
+fn task(m: &mut Machine, f: Value, g: Option<Value>) -> Next with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    if !(f is Value::Fun(_)) { ill("`task` takes a closure") };
+    let i = clause_of(m) ?? ill("`task` outside a clause");
+    let t = slots::table_of(m, i);
+    let group: Option<Row<Crowd>> = None;
+    if let Some(g) = g {
+        let t = t ?? ill("`task_in` in a clause of a handler with no one table");
+        let g = slots::group(m, t, g);
+        slots::group_enters(m, t, g);
+        group = Some(g)
+    };
+    let Some(t) = t else { return made(m, i, f, group, None) };
+    let from = m.tasks.boards.at(t).backing;
+    asks(m, from, FRAME, Rest::Frame(i, f, group))
+}
+
+// The instance whose clause the running code is written in.
+fn clause_of(m: &Machine) -> Option<InstId> with Panic {
+    let at = m.top;
+    while let Some(f) = at {
+        let r = *m.frames.at(f);
+        match r.on {
+            On::Clause { of: i, .. } | On::Finally(i) => return Some(i),
+            On::Call if !(m.code.proc(m.acts.at(r.act).proc).what is What::Closure) => return None,
+            On::Branch(n) => at = Some(m.tasks.pars.at(n).join),
+            _ => at = r.below,
+        }
+    };
+    None
+}
+
+// The continuation of a task of `i` that has not started, its frame in the block `frame`.
+fn made(
+    m: &mut Machine,
+    i: InstId,
+    f: Value,
+    group: Option<Row<Crowd>>,
+    frame: Option<Value>,
+) -> Next with Alloc, Panic, Throw<Stopped> {
+    let Value::Fun(id) = f else { ill("`task` takes a closure") };
+    let g = *m.closures.at(id);
+    if let Some(h) = g.held {
+        // The task owns what it moved in now, not the literal's handles.
+        if *m.tasks.loads.at(h) == Load::Literal { *m.tasks.loads.at_mut(h) = Load::Task }
+    };
+    let job = m.tasks.jobs.push(Job { group, frame });
+    let start = m.tasks.rests.push(Rest::Start(f, 0));
+    let (bottom, top) = m.apart(g.proc, On::Base(i, job), On::Rest(Family::Task, start));
+    let k = m.conts.push(Captured {
+        is: Drive::Fresh,
+        inst: i,
+        top,
+        bottom,
+        frames: 2,
+        shielded: false,
+        loan: false,
+        worker: m.tasks.worker,
+        home: m.tasks.worker,
+        moves: false,
+        joined: false,
+        label: 0,
+    });
+    m.insts.at_mut(i).waiting += 1;
+    let t = slots::crossed(m, i);
+    synced(m, Sync::Spawned(k, t));
+    Next::Value(Value::Cont(k))
+}
+
+// Task `n` of `i` comes to its base, on top: by its value, or by an abort, which stops there where it
+// is for `i`.
+pub fn ended(m: &mut Machine, i: InstId, n: Row<Job>, how: Mode) with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    m.pop();
+    if how is Mode::Give(_) { pause::ended(m, i) };
+    let job = *m.tasks.jobs.at(n);
+    let t = slots::table_of(m, i);
+    if stops(i, how) {
+        if let (Some(g), Some(t)) = (job.group, t) { slots::group_leaves(m, t, g) };
+        synced(m, Sync::TaskEnded(i))
+    };
+    m.mode = how;
+    let (Some(mem), Some(t)) = (job.frame, t) else { return finished(m, i, how) };
+    let to = m.tasks.boards.at(t).backing;
+    gives_back(m, to, mem, Rest::Ended(i, how));
+}
+
+// Whether what comes to the base of a task of `i` ends it there.
+fn stops(i: InstId, how: Mode) -> Bool {
+    if let Mode::Down(u) = how { u.to == i && !(u.why is Why::Exit) } else { true }
+}
+
+// The rest of a task's end, its frame given back.
+fn finished(m: &mut Machine, i: InstId, how: Mode) with Alloc, Panic, Throw<Stopped>, Watch {
+    match how {
+        Mode::Down(u) if stops(i, how) => handler::caught(m, i, u.why),
+        _ => m.mode = how,
+    }
+}
+
+// Whether the prelude's executor `i` cancels the suspension `k` instead of running its clause. The
+// run halts once it is unwound, since the executor has no value to give its `with`.
+pub fn cancels(m: &mut Machine, i: InstId, k: ContId) -> Bool with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+    Choose,
+    World,
+{
+    let c = m.code;
+    let Of::Handler(h) = m.inst(i).of else { return false };
+    let h = c.prog.handler(c.handler(h).decl);
+    let executor = h.site.given && c.names.text(h.name) is b"WorkStealing" | b"LocalExecutor";
+    if !executor || !choose(m, Choice::ExecutorCancel) { return false };
+    rests(m, Rest::Halt);
+    suspend::resume(m, Value::Cont(k), None);
+    true
+}
+
+// `migrate()`: the next `resume` of the continuation that this `strict` clause was given runs it on
+// another worker. Anywhere else it does nothing (R-Migrate clause 3).
+fn migrates(m: &mut Machine) with Panic {
+    for (_, f) in m.stack() {
+        match f.on {
+            On::Clause { of: i, given: k, .. } => {
+                let Of::Handler(h) = m.inst(i).of else { return };
+                if let (Some(k), Policy::Strict) = (k, m.code.handler(h).policy) {
+                    let k = m.conts.at_mut(k);
+                    if k.is is Drive::Fresh { k.moves = true }
+                };
+                return
+            },
+            On::Call => return,
+            _ => (),
+        }
+    }
+}

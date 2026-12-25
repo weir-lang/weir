@@ -1,0 +1,168 @@
+// The `data-race` monitor (docs/core.md §4 *Happens-before*, §8.16): two strands reach a slot, one
+// writes it, and neither happens before the other. Each slot has a shadow, the last write and the
+// reads since, kept from when a second strand starts [from FastTrack, Flanagan and Freund, PLDI
+// 2009]. The clocks are the machine's (interp::state::strand).
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::id::{IdMap};
+use interp::called;
+use interp::code::{Code};
+use interp::machine::{Machine};
+use interp::state::strand::{MAIN, Moment};
+use interp::stop::{Monitor, Stopped, violation};
+use interp::value::{At, ObjId};
+use interp::watch::{Watch};
+
+struct Shadow: forget copy {
+    // The last write; `NEVER` for none.
+    write: Moment,
+    // The reads since, one a strand: the first that did, and a list of the others.
+    read: Moment,
+    others: Option<u32>,
+}
+
+// What every strand comes after.
+const NEVER: Moment = Moment { strand: MAIN, time: 0 };
+
+const CLEAR: Shadow = Shadow { write: NEVER, read: NEVER, others: None };
+
+impl Shadow {
+    // Whether an access meets `y` as it does this one: a list of reads is one slot's.
+    fn like(self, y: Shadow) -> Bool {
+        let same = |a: Moment, b: Moment| a.time == b.time && a.strand.0 == b.strand.0;
+        same(self.write, y.write)
+            && same(self.read, y.read)
+            && self.others.is_none()
+            && y.others.is_none()
+    }
+}
+
+// What it learnt in the run so far.
+pub struct State {
+    // By object, the shadows of its slots, once one is reached.
+    rows: IdMap<ObjId, Row>,
+    lists: Buf<Buf<Moment>>,
+    spare: Buf<u32>,
+}
+
+struct Row {
+    of: Buf<Shadow>,
+}
+
+impl Clone for Row {
+    fn clone(&self) -> Row with Alloc {
+        Row { of: Buf::from_slice(&self.of) }
+    }
+}
+
+impl Clone for State = DeriveClone;
+
+impl State {
+    pub fn new() -> State with Alloc {
+        State { rows: IdMap::new(), lists: Buf::new(), spare: Buf::new() }
+    }
+
+    // About how many values a copy of it moves.
+    pub fn size(&self) -> usize {
+        let n: usize = 0;
+        for (_, row) in &self.rows { n +|= row.of.len() };
+        n *| 2
+    }
+
+    // The shadows of `o`, those of its first `n` slots among them, which leave `self`.
+    fn row(&mut self, m: &Machine, o: ObjId, n: u32) -> Row with Alloc, Panic {
+        let row = self.rows.remove(o) ?? Row { of: Buf::new() };
+        if row.of.len() < usize::from(n) {
+            // A pool's table grows.
+            let len = m.mem.obj(o).len;
+            let n = if n <= len { len } else { n.next_power_of_two() };
+            row.of.resize(usize::from(n), CLEAR)
+        };
+        row
+    }
+
+    // The running strand reaches the `n` slots from `a` on.
+    fn reach(&mut self, m: &Machine, a: At, n: u32, writes: Bool) with
+        Alloc,
+        Panic,
+        Throw<Stopped>,
+    {
+        if n == 0 || !m.sync.strands.many() { return };
+        let row = self.row(m, a.obj, a.slot + n);
+        let first = usize::from(a.slot);
+        let now = m.sync.strands.now();
+        // What the slot before had, and what it has now: slots reached together are mostly alike.
+        let (was, is) = (CLEAR, None);
+        for i in 0..n {
+            let k = first + usize::from(i);
+            let x = row.of[k];
+            if let Some(is) = is {
+                if x.like(was) {
+                    row.of[k] = is;
+                    continue
+                }
+            };
+            let y = self.met(m, At { slot: a.slot + i, ..a }, x, now, writes);
+            row.of[k] = y;
+            was = x;
+            is = if y.others.is_none() { Some(y) } else { None }
+        };
+        self.rows.insert(a.obj, row);
+    }
+
+    // The shadow of slot `a`, which was `x`, once the running strand reads or writes it at `now`.
+    fn met(&mut self, m: &Machine, a: At, x: Shadow, now: Moment, writes: Bool) -> Shadow with
+        Alloc,
+        Panic,
+        Throw<Stopped>,
+    {
+        let s = &m.sync.strands;
+        let beside = |t: Moment, what: Str| {
+            if t.strand == now.strand || s.knows(t) { return };
+            let does = if writes { "write" } else { "read" };
+            let here = f"{does} of `{called::slot(m, a)}` on thread {now.strand.0}";
+            violation(Monitor::DataRace, f"{here} races with a {what} on thread {t.strand.0}")
+        };
+        beside(x.write, "write");
+        if writes {
+            beside(x.read, "read");
+            if let Some(l) = x.others {
+                let l = usize::from(l);
+                for &t in &self.lists[l] { beside(t, "read") };
+                self.lists[l].clear();
+                self.spare.push(u32::try_from(l) ?? 0)
+            };
+            return Shadow { write: now, ..CLEAR }
+        };
+        if x.read.time == 0 || x.read.strand == now.strand { return Shadow { read: now, ..x } };
+        // What a strand knows of another's reads it may keep from a third (`release_to`), so each
+        // strand's own is kept.
+        let l = x.others ?? self.list();
+        let list = &mut self.lists[usize::from(l)];
+        list.retain(|t| t.strand != now.strand);
+        list.push(now);
+        Shadow { others: Some(l), ..x }
+    }
+
+    fn list(&mut self) -> u32 with Alloc, Panic {
+        if let Some(l) = self.spare.pop() { return l };
+        self.lists.push(Buf::new());
+        u32::try_from(self.lists.len() - 1).expect("fewer than 2^32 lists of reads")
+    }
+}
+
+pub handler Race(mut st: &mut State) for Watch with outer: Watch, Alloc, Panic, Throw<Stopped> {
+    fallible fn begun(m, o) {
+        self.st.rows.remove(o);
+        outer.begun(m, o)
+    }
+    fallible fn read(m, a, n, by) {
+        self.st.reach(m, a, n, false);
+        outer.read(m, a, n, by)
+    }
+    fallible fn write(m, a, n, by) {
+        self.st.reach(m, a, n, true);
+        outer.write(m, a, n, by)
+    }
+    ..outer
+}

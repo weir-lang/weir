@@ -1,0 +1,86 @@
+// The device: the simulated one, what is in flight under each table, and the calls that wait for it.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::id::{Table};
+use interp::code::{Builtin};
+use interp::state::task::{Key};
+use interp::value::{BoardId, ContId, ObjId, Value};
+use rt::simdev::{Handle, Sim};
+use rt::simfs::{NodeId};
+use table::{Row, Span};
+
+// An operation in flight.
+pub struct Flight: forget copy {
+    // Its number: the strand it runs on.
+    pub id: u32,
+    // Its table, and the key its continuation is parked under.
+    pub table: BoardId,
+    pub key: Row<Key>,
+    pub k: ContId,
+    // The operation, and its operands in `Machine::held`.
+    pub op: Builtin,
+    pub args: Span<Value>,
+    // Whether a cancel may take it, and whether one was asked for. A timed park's request is its
+    // key's (interp::state::task `Key`).
+    pub once: Bool,
+    pub cancel: Bool,
+    // Whether it is on the simulated network, and so completes when the program says.
+    pub loopback: Bool,
+    // When its timer is due.
+    pub due: Option<i64>,
+}
+
+// A blocking call of an operation, `sys_run` or, in table `.table`, `sys_run_in`.
+pub struct Blocking: forget copy {
+    pub call: Builtin,
+    pub op: Builtin,
+    pub args: Span<Value>,
+    pub table: Option<BoardId>,
+    // When the sleep it waits out ends; `None`: it waits for the operation to be enabled.
+    pub until: Option<i64>,
+    // The thread it blocks.
+    pub thread: u32,
+}
+
+// What goes on when a frame `On::Rest(Family::Device, _)` is given a value.
+pub enum Rest: forget copy {
+    Call(Blocking),
+    // `slot_reap` of the table, which had nothing to complete.
+    Reap { call: Builtin, of: BoardId, loopback: Bool },
+    // The answer of a completed operation for `k`, which the frame is on top of: `None`, it was
+    // cancelled.
+    Done { k: ContId, v: Option<Value>, slept: Bool },
+    // It went on.
+    Over,
+}
+
+pub struct State {
+    pub sim: Sim,
+    // The oldest first.
+    pub flights: Buf<Flight>,
+    pub launched: u32,
+    pub rests: Table<u32, Rest>,
+    // Whether this run's device completes the oldest operation first and not the one due first, once
+    // the two differ.
+    pub by_age: Option<Bool>,
+    // The storage of the bytes that open descriptors mapped, once viewed.
+    pub maps: Buf<(Handle, ObjId)>,
+    // The host's directories in the device's tree, by their numbers.
+    pub mounts: Buf<(u32, NodeId)>,
+}
+
+impl Clone for State = DeriveClone;
+
+impl State {
+    pub fn new() -> State with Alloc, Panic {
+        State {
+            sim: Sim::new(),
+            flights: Buf::new(),
+            launched: 0,
+            rests: Table::new(),
+            by_age: None,
+            maps: Buf::new(),
+            mounts: Buf::new(),
+        }
+    }
+}

@@ -1,0 +1,167 @@
+// Where a stack is in the program's own code: what a path's explanation says its rarer ways by. Std's
+// code is left out, so that the innermost of the program's stands at its call of it; and code that a
+// clause serves is under the clause, wherever its frames wait.
+use std::buf::{Buf};
+use std::bytes::{contains};
+use std::clone::{Clone, DeriveClone};
+use std::string::{String, append_fmt};
+use elab::name::{Name};
+use interp::code::{Code, HandlerAt, What};
+use interp::machine::{Below, Family, Frame, Machine, Of, On};
+use interp::state::task::{Rest};
+use interp::value::{ContId, FrameId, InstId, Value};
+use place::{Places, Sources};
+
+// A call that is running, of a closure where it has no name, and the place it is at.
+struct Call {
+    name: Option<String>,
+    at: u32,
+}
+
+impl Clone for Call = DeriveClone;
+
+// Those of a stack, the innermost first, down to where its code began. `task`: that is a task, whose
+// closure is the last.
+pub struct Calls {
+    calls: Buf<Call>,
+    task: Bool,
+}
+
+impl Clone for Calls = DeriveClone;
+
+impl Calls {
+    pub fn none() -> Calls with Alloc {
+        Calls { calls: Buf::new(), task: false }
+    }
+
+    // Prints ` at p.weir:17:24 in send ← answer (p.weir:79:56) ← task (p.weir:175:60)`.
+    pub fn tell(&self, places: &Places, at: &Sources, out: &mut Buf<u8>) with Alloc, Panic {
+        for (i, call) in self.calls.iter().enumerate() {
+            let place = places.get(call.at);
+            if i == 0 {
+                out.extend_from_slice(b" at ");
+                if let Some(p) = place { append_fmt(out, f"{at.shown(p)} ") };
+                out.extend_from_slice(b"in ")
+            } else {
+                append_fmt(out, f" ← ")
+            };
+            match &call.name {
+                Some(n) => append_fmt(out, f"{n}"),
+                None => {
+                    let task = self.task && i + 1 == self.calls.len();
+                    out.extend_from_slice(if task { b"task" } else { b"closure" })
+                },
+            };
+            if let (true, Some(p)) = (i != 0, place) { append_fmt(out, f" ({at.shown(p)})") }
+        }
+    }
+}
+
+// A walk came to where a task, or a stack that was resumed, began.
+struct Began: forget copy {}
+
+pub fn is_std(c: &Code, name: Name) -> Bool with Panic {
+    contains(c.names.text(name), b"__std__")
+}
+
+pub fn text(c: &Code, name: Name) -> String with Alloc, Panic {
+    String::from_utf8_lossy(c.names.text(name))
+}
+
+// Whether `i` answers what a program draws of `std::rand`.
+pub fn is_draw(m: &Machine, i: InstId) -> Bool with Panic {
+    m.code.names.text(m.code.effect(m.inst(i).effect)) == b"Draw__std__rand"
+}
+
+// The name of the handler that `i` is of; `None` for the root.
+pub fn handler(m: &Machine, i: InstId) -> Option<Name> with Panic {
+    match m.inst(i).of {
+        Handler(h) => Some(m.code.handler(h).name),
+        _ => None,
+    }
+}
+
+// Of the running code.
+pub fn running(m: &Machine) -> Calls with Alloc, Panic {
+    let at = m.code.lines[usize::from(m.ops + m.pc.max(1) - 1)];
+    let out = Calls::none();
+    walk(m, m.stack(), Some(at), &mut out);
+    out
+}
+
+// Of the code under a call or a clause, whose frame is on `top`.
+pub fn under(m: &Machine, top: Option<FrameId>) -> Calls with Alloc, Panic {
+    let out = Calls::none();
+    walk(m, m.down(top), None, &mut out);
+    out
+}
+
+// Of the code that waits in `k`; none where it goes on already.
+pub fn waiting(m: &Machine, k: ContId) -> Calls with Alloc, Panic {
+    let out = Calls::none();
+    walk(m, m.waiting(k), None, &mut out);
+    out
+}
+
+// Puts the calls of `frames` on `out`, the innermost at `at` or where its frame goes on. The place where
+// what is under them stands, if they tell it.
+fn walk(
+    m: &Machine,
+    frames: Below,
+    at: Option<u32>,
+    out: &mut Calls,
+) -> Result<Option<u32>, Began> with Alloc, Panic {
+    let c = m.code;
+    for (_, f) in frames {
+        let here = at ?? stands(m, f);
+        at = Some(here);
+        let p = c.proc(m.acts.at(f.act).proc);
+        match f.on {
+            Call => {
+                if p.what is What::Closure {
+                    // Under all of it is what supplies `main`'s capabilities, nobody's code.
+                    if f.below.is_some() { out.calls.push(Call { name: None, at: here }) }
+                } else if !is_std(c, p.name) {
+                    out.calls.push(Call { name: Some(text(c, p.name)), at: here })
+                };
+                at = None
+            },
+            Clause { given: k, .. } => {
+                if let What::Clause(h, op) = p.what {
+                    if !is_std(c, c.handler(h).name) {
+                        out.calls.push(Call { name: Some(clause(c, h, op)), at: here })
+                    }
+                };
+                at = None;
+                // Its performer waits in `k`, and under the clause is the code of the `with`.
+                if let Some(k) = k { at = walk(m, m.waiting(k), None, &mut *out)? }
+            },
+            Glue(_) => at = None,
+            Rest(Family::Task, n) => {
+                if let Rest::Start(Value::Fun(fun), _) = *m.tasks.rests.at(n) {
+                    let at = c.lines[usize::from(c.proc(m.closures.at(fun).proc).ops.at)];
+                    out.calls.push(Call { name: None, at });
+                    out.task = true;
+                    return Err(Began {})
+                }
+            },
+            Base(_, _) => {
+                out.task = true;
+                return Err(Began {})
+            },
+            Resumed(_) => return Err(Began {}),
+            _ => (),
+        }
+    };
+    Ok(at)
+}
+
+pub fn clause(c: &Code, h: HandlerAt, op: Name) -> String with Alloc, Panic {
+    String::from_fmt(f"{text(c, c.handler(h).name)}.{text(c, op)}")
+}
+
+// The place of the operation after which the code of `f` goes on.
+fn stands(m: &Machine, f: Frame) -> u32 with Panic {
+    let ops = m.acts.at(f.act).ops;
+    m.code.lines[usize::from(ops + f.pc.max(1) - 1)]
+}

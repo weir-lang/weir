@@ -1,0 +1,375 @@
+// The regions of a run and the storage in them: the heap, each owner's and each allocator's, the
+// blocks allocators hand out, and what is placed on those (docs/core.md R-Owner, §8.20).
+//
+// A *block* is an object of bytes with an address as far as its allocator promises one. A *lease* is
+// what an allocation placed on a block holds of it, so that no two are placed on the same bytes. The
+// values of an allocation are its own object's; a lease only says where native code has them.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::id::{DeriveId, Id, Table};
+use std::map::{HashMap};
+use ast::{RegionClass};
+use interp::code::{Layout, Reg};
+use interp::memory::{Is};
+use interp::value::{AreaId, InstId, ObjId, Value};
+use table::{Span};
+
+pub struct LeaseId(pub u32): forget copy;
+
+pub struct BlockId(pub u32): forget copy;
+
+pub struct RawId(pub u32): forget copy;
+
+impl Id for LeaseId = DeriveId;
+impl Eq for LeaseId = DeriveEq;
+impl Id for BlockId = DeriveId;
+impl Id for RawId = DeriveId;
+
+pub struct Lease: forget copy {
+    // The block's object, and the first byte.
+    pub block: ObjId,
+    pub off: u32,
+    pub size: u32,
+    pub align: u32,
+    // Whether the block knows of it: an owner keeps its own bump apart by itself.
+    pub noted: Bool,
+    // The next of the same block's.
+    pub next: Option<LeaseId>,
+}
+
+// What a block's bytes are.
+pub enum Over: forget copy {
+    // The root's, which its `free` ends.
+    Root,
+    // Those of byte array `.0` from `.1` on (`bytes_storage`).
+    Bytes(ObjId, u32),
+    // An owner's, on storage of its backing's.
+    Lease(LeaseId),
+}
+
+pub struct Block: forget copy {
+    pub over: Over,
+    // The address of its first byte: aligned to what native code promises there and to no more, so
+    // that a run never takes for aligned what might not be.
+    pub at: u32,
+    pub lent: Option<LeaseId>,
+}
+
+// The elements of a raw allocation.
+pub struct Raw: forget copy {
+    pub elem: u32,
+    pub align: u32,
+}
+
+pub enum Life: forget copy {
+    Live,
+    // What it holds is being destroyed.
+    Releasing,
+    Released,
+}
+
+pub enum Holds: forget copy {
+    // A value a handle names, or a block that none does.
+    Value(ObjId),
+    Block(ObjId),
+}
+
+// A slot of a pool's table.
+pub struct Node: forget copy {
+    // The number its handles have now.
+    pub made: u32,
+    pub holds: Option<Holds>,
+    // Its place in `Area::owed`.
+    owed: u32,
+}
+
+pub struct Caps(pub [Option<InstId>; 3]): forget copy;
+
+pub struct Area {
+    // `None`: the heap's, or an allocator's own.
+    pub class: Option<RegionClass>,
+    pub life: Life,
+    // The capability an owner takes its storage through and gives it back.
+    pub backing: Option<InstId>,
+    // What a release ends; the heap, which has none, does not list it.
+    pub holds: Buf<ObjId>,
+    // What a release destroys, in the order it was stored; `None`: moved out since.
+    owed: Buf<Option<ObjId>>,
+    // An arena's chunks, the oldest first, and what is free of the last.
+    pub chunks: Buf<ObjId>,
+    pub cur: u64,
+    pub end: u64,
+    // A pool's nodes, those free, and where its table is, with the slots that has.
+    pub nodes: Buf<Node>,
+    free: Buf<u32>,
+    pub table: Option<LeaseId>,
+    pub room: u32,
+    // How many of the nodes a release gave back.
+    given: usize,
+    // Its `alloc` where it is active and where not, and its `free`.
+    pub caps: Caps,
+    // What stands for all of this where strands race on it (`storage::told`).
+    pub stands: Option<ObjId>,
+}
+
+// What is done with storage once an allocator's code answered: the rest of the built-in that asked.
+pub enum Then: forget copy {
+    // The block is the value: an `alloc` performed on an owner.
+    Block,
+    // The same of one that is asked for storage of no value.
+    Fitted,
+    // The frame that row `.0` of what waits for one asked for (interp::chunk).
+    Frame(u32),
+    // `.0` is the value; the code gave storage back.
+    Kept(Value),
+    // The `panic` of a stale handle, which never answers: `.0` was to be stored.
+    Trapped(Value),
+    // A box or a counted cell of `.1`.
+    Boxed(Is, Value),
+    // `alloc_ref` of `v`, or `leak_ref`; then the row that destroys it.
+    Stored { v: Value, leaked: Bool },
+    Listed(Value),
+    // `gen_new` of `.0`.
+    Node(Value),
+    // `alloc_raw` of `len` slots.
+    Raw { of: Raw, len: u64 },
+    // `resize_raw` of `o` to `len` slots, whose block is lent in `lent`.
+    Resized { o: ObjId, len: u64, lent: ObjId },
+    // `realloc_raw`: the same through `by`, else the allocation moves to the storage.
+    Grown { o: ObjId, len: u64, lent: ObjId, by: InstId },
+    Moved { o: ObjId, len: u64, by: InstId },
+    // An owner's own requests: row `after` goes on with a part of the storage. The chunk's first
+    // allocation is at `first` and takes `need`; `alone`: no other goes there.
+    Chunk { owner: AreaId, first: u64, need: u64, alone: Bool, after: u32 },
+    Pooled { owner: AreaId, after: u32 },
+    Table { owner: AreaId, room: u32, node: LeaseId, after: u32 },
+    Placed { owner: AreaId, node: LeaseId, after: u32 },
+}
+
+pub struct Ask: forget copy {
+    pub layout: Layout,
+    pub then: Then,
+    // The region the storage is of.
+    pub area: AreaId,
+    // Whether an owner answered, out of storage it keeps apart itself.
+    pub own: Bool,
+    // The capabilities where it was asked, for a value that an abort leaves behind.
+    pub scope: Span<Reg>,
+}
+
+// Bytes `.1..` of array `.0`, `.2` of them.
+pub struct Range(pub ObjId, pub u32, pub u32): forget copy;
+
+impl Eq for Range = DeriveEq;
+impl Hash for Range = DeriveHash;
+
+pub struct State {
+    pub areas: Table<AreaId, Area>,
+    pub blocks: Table<BlockId, Block>,
+    pub raws: Table<RawId, Raw>,
+    // The block `bytes_storage` last made over each range of bytes.
+    pub ranges: HashMap<Range, ObjId>,
+    leases: Table<LeaseId, Lease>,
+    leases_free: Buf<LeaseId>,
+    asks: Table<u32, Ask>,
+    asks_free: Buf<u32>,
+}
+
+impl Clone for Area = DeriveClone;
+impl Clone for State = DeriveClone;
+
+impl State {
+    pub fn new() -> State with Alloc, Panic {
+        let s = State {
+            areas: Table::new(),
+            blocks: Table::new(),
+            raws: Table::new(),
+            ranges: HashMap::new(),
+            leases: Table::new(),
+            leases_free: Buf::new(),
+            asks: Table::new(),
+            asks_free: Buf::new(),
+        };
+        s.open(None, None);
+        s
+    }
+
+    pub fn open(&mut self, class: Option<RegionClass>, backing: Option<InstId>) -> AreaId with
+        Alloc,
+        Panic,
+    {
+        self.areas.push(Area {
+            class,
+            life: Life::Live,
+            backing,
+            holds: Buf::new(),
+            owed: Buf::new(),
+            chunks: Buf::new(),
+            cur: 0,
+            end: 0,
+            nodes: Buf::new(),
+            free: Buf::new(),
+            table: None,
+            room: 0,
+            given: 0,
+            caps: Caps([None; 3]),
+            stands: None,
+        })
+    }
+
+    pub fn area(&self, a: AreaId) -> &Area with Panic {
+        self.areas.at(a)
+    }
+
+    pub fn area_mut(&mut self, a: AreaId) -> &mut Area with Panic {
+        self.areas.at_mut(a)
+    }
+
+    pub fn is_released(&self, a: AreaId) -> Bool with Panic {
+        self.areas.at(a).life is Life::Released
+    }
+
+    pub fn is_owner(&self, a: AreaId) -> Bool with Panic {
+        self.areas.at(a).class.is_some()
+    }
+
+    pub fn lease(&self, l: LeaseId) -> Lease with Panic {
+        *self.leases.at(l)
+    }
+
+    // Keeps `l`, which its block knows of where it says so.
+    pub fn let_out(&mut self, l: Lease, block: BlockId) -> LeaseId with Alloc, Panic {
+        let l = if l.noted { Lease { next: self.blocks.at(block).lent, ..l } } else { l };
+        let i = if let Some(i) = self.leases_free.pop() {
+            *self.leases.at_mut(i) = l;
+            i
+        } else {
+            self.leases.push(l)
+        };
+        if l.noted { self.blocks.at_mut(block).lent = Some(i) };
+        i
+    }
+
+    // Lease `i` ends: its bytes may be handed out again.
+    pub fn end_lease(&mut self, i: LeaseId, block: BlockId) -> Lease with Alloc, Panic {
+        let l = self.lease(i);
+        self.leases_free.push(i);
+        if !l.noted { return l };
+        let head = self.blocks.at(block).lent;
+        if head == Some(i) {
+            self.blocks.at_mut(block).lent = l.next;
+            return l
+        };
+        let at = head;
+        while let Some(j) = at {
+            let next = self.lease(j).next;
+            if next == Some(i) {
+                self.leases.at_mut(j).next = l.next;
+                break
+            };
+            at = next
+        };
+        l
+    }
+
+    // Whether a lease that block `b` knows of has any of the `n` bytes from `lo` on.
+    pub fn is_lent(&self, b: BlockId, lo: u32, n: u32) -> Bool with Panic {
+        let at = self.blocks.at(b).lent;
+        while let Some(i) = at {
+            let l = self.lease(i);
+            if lo < l.off + l.size && l.off < lo + n { return true };
+            at = l.next
+        };
+        false
+    }
+
+    pub fn asked(&mut self, a: Ask) -> u32 with Alloc, Panic {
+        if let Some(n) = self.asks_free.pop() {
+            *self.asks.at_mut(n) = a;
+            return n
+        };
+        self.asks.push(a)
+    }
+
+    pub fn ask(&self, n: u32) -> Ask with Panic {
+        *self.asks.at(n)
+    }
+
+    pub fn ask_mut(&mut self, n: u32) -> &mut Ask with Panic {
+        self.asks.at_mut(n)
+    }
+
+    // Row `n`, which is over.
+    pub fn answered(&mut self, n: u32) -> Ask with Alloc, Panic {
+        self.asks_free.push(n);
+        self.ask(n)
+    }
+}
+
+impl Area {
+    // Its release destroys `o`.
+    pub fn owe(&mut self, o: ObjId) with Alloc {
+        self.owed.push(Some(o))
+    }
+
+    // What its release destroys, the last stored first.
+    pub fn to_destroy(&self) -> Buf<ObjId> with Alloc {
+        let out: Buf<ObjId> = Buf::new();
+        for o in self.owed.iter().rev() { if let Some(o) = *o { out.push(o) } };
+        out
+    }
+
+    // Whether the next node needs a slot that the table has not.
+    pub fn is_full(&self) -> Bool {
+        self.free.is_empty() && self.room.wrap::<usize>() <= self.nodes.len()
+    }
+
+    // `h` takes the slot freed last, else a new one: its place and number.
+    pub fn take(&mut self, h: Holds) -> (u32, u32) with Alloc, Panic {
+        let owed = u32::try_from(self.owed.len()).expect("a pool has fewer than 2^32 nodes");
+        if let Holds::Value(o) = h { self.owe(o) };
+        if let Some(i) = self.free.pop() {
+            let n = &mut self.nodes[usize::from(i)];
+            n.holds = Some(h);
+            n.owed = owed;
+            return (i, n.made)
+        };
+        self.nodes.push(Node { made: 1, holds: Some(h), owed });
+        (u32::try_from(self.nodes.len() - 1).expect("a pool has fewer than 2^32 nodes"), 1)
+    }
+
+    // The value that node `i` holds, made the `made`th time; `None`: the handle is stale.
+    pub fn node(&self, i: u32, made: u32) -> Option<ObjId> with Panic {
+        let i = usize::from(i);
+        if self.nodes.len() <= i || self.nodes[i].made != made { return None };
+        match self.nodes[i].holds {
+            Some(Value(o)) => Some(o),
+            _ => None,
+        }
+    }
+
+    // Takes out what `node` finds. A slot whose numbers ran out is not used again.
+    pub fn untake(&mut self, i: u32, made: u32) -> Option<ObjId> with Alloc, Panic {
+        let o = self.node(i, made)?;
+        let n = &mut self.nodes[usize::from(i)];
+        n.holds = None;
+        let owed = usize::from(n.owed);
+        if let Some(next) = made.checked_add(1) {
+            n.made = next;
+            self.free.push(i)
+        };
+        self.owed[owed] = None;
+        Some(o)
+    }
+
+    // What is still to give back of a pool, a node or a block at a time.
+    pub fn next_node(&mut self) -> Option<Holds> with Panic {
+        while self.given < self.nodes.len() {
+            let n = self.nodes[self.given];
+            self.given += 1;
+            if n.holds.is_some() { return n.holds }
+        };
+        None
+    }
+}

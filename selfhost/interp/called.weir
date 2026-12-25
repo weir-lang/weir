@@ -1,0 +1,135 @@
+// What a report calls storage: the local it is in, the handler whose state it is, or its type.
+//
+// A name is made where the violation is, never on the way to it.
+use std::buf::{Buf};
+use std::string::{String};
+use interp::code::{Reg};
+use interp::machine::{Machine, Of};
+use interp::memory::{Is, Store};
+use interp::show;
+use interp::value::{AreaId, At, InstId, ObjId, Value};
+use table::{rows};
+
+// `v` as an outcome shows it: `5`, `Some(..)`, `<ref>`.
+pub fn value(m: &Machine, v: Value) -> String with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    show::value(m, v, &mut out);
+    String::from_utf8_lossy(&out)
+}
+
+// Object `o` by its type: `Tx`, `Array`, `<rc>`, `<cell>`.
+pub fn object(m: &Machine, o: ObjId) -> String with Alloc, Panic {
+    String::from_fmt(f"{m.mem.called(o)}")
+}
+
+// The local that register `r` of the running code is, or a value on its way somewhere.
+pub fn local(m: &Machine, r: Reg) -> String with Alloc, Panic {
+    let c = m.code;
+    let Some(f) = m.top else { return String::from_str(OPERAND) };
+    let p = c.proc(m.acts.at(m.frames.at(f).act).proc);
+    // The machine is at the op that runs or just past it, and a register is one local at a time.
+    for n in rows(&c.named, p.named).iter().rev() {
+        if n.reg == r && n.from <= m.pc && m.pc <= n.to {
+            return String::from_fmt(f"{c.names.text(n.name)}")
+        }
+    };
+    String::from_str(OPERAND)
+}
+
+const OPERAND: Str = "evaluated operand";
+
+// What `v` is that register `r` of the running code owns: `tx: Tx`, or the local's name alone where
+// `v` is no object.
+pub fn owned(m: &Machine, r: Reg, v: Value) -> String with Alloc, Panic {
+    let n = local(m, r);
+    match v {
+        Value::Obj(o) | Value::Box(o) | Value::Rc(o) => String::from_fmt(f"{n}: {m.mem.called(o)}"),
+        _ => n,
+    }
+}
+
+// Slot `a`, as what two strands race on: `x`, `S.v`, `Array[1]`, `pool slot 0 of region r1`.
+pub fn slot(m: &Machine, a: At) -> String with Alloc, Panic {
+    let c = m.code;
+    let row = m.mem.obj(a.obj);
+    let ty = m.mem.called(a.obj);
+    match row.is {
+        Is::Local(Some(_)) => String::from_fmt(f"{ty}"),
+        Is::Local(None) => shared(m, a) ?? String::from_fmt(f"{ty}"),
+        Is::Data(s) => {
+            let s = c.shape(s);
+            match s.variant {
+                None => {
+                    let f = rows(&c.field_names, s.fields)[usize::from(a.slot)];
+                    String::from_fmt(f"{ty}.{c.names.text(f)}")
+                },
+                Some(_) => String::from_fmt(f"{ty}.{a.slot}"),
+            }
+        },
+        Is::Array(_) | Is::Vector(_) => match row.store {
+            Bytes => String::from_fmt(f"byte {a.slot} of a byte buffer"),
+            Slots => String::from_fmt(f"Array[{a.slot}]"),
+        },
+        Is::State(i) => field(m, i, a.slot) ?? String::from_fmt(f"self.{a.slot}"),
+        Is::Raw(_) => String::from_fmt(f"slot {a.slot} of a raw allocation"),
+        Is::Block(_) => String::from_fmt(f"byte {a.slot} of a byte buffer"),
+        _ => String::from_fmt(f"{ty}.{a.slot}"),
+    }
+}
+
+// Slot `n` of the state of handler `i`.
+fn field(m: &Machine, i: InstId, n: u32) -> Option<String> with Alloc, Panic {
+    let c = m.code;
+    let Of::Handler(h) = m.inst(i).of else { return None };
+    let f = rows(&c.field_names, c.handler(h).fields)[usize::from(n)];
+    Some(String::from_fmt(f"self.{c.names.text(f)}"))
+}
+
+// Storage that stands for what no place of the program is: a queue, or what the owner of a region
+// keeps of it (`storage::told`).
+fn shared(m: &Machine, a: At) -> Option<String> with Alloc, Panic {
+    for q in m.tasks.queues.iter() {
+        if q.at == a.obj { return Some(String::from_str("a queue")) }
+    };
+    for r in m.regions.areas.ids() {
+        if m.regions.area(r).stands != Some(a.obj) { continue };
+        return Some(
+            if a.slot == 0 {
+                String::from_fmt(f"the allocator of {region(r)}")
+            } else {
+                String::from_fmt(f"pool slot {a.slot - 1} of {region(r)}")
+            },
+        )
+    };
+    None
+}
+
+// Region `a` by its number: the heap is 0, and the others are in the order they were made.
+pub fn region(a: AreaId) -> String with Alloc {
+    String::from_fmt(f"region r{a.0}")
+}
+
+// The storage that `o` is a part of.
+pub fn storage(m: &Machine, o: ObjId) -> String with Alloc, Panic {
+    let o = m.mem.root(o);
+    match m.mem.obj(o).is {
+        Is::Local(_) => String::from_fmt(f"`{m.mem.called(o)}`"),
+        Is::State(_) => String::from_fmt(f"the state of a `{m.mem.called(o)}` handler"),
+        Is::Raw(_) | Is::Block(_) => String::from_str("a raw slot"),
+        _ if m.mem.called(o) == b"Array" => String::from_str("an array"),
+        _ => String::from_fmt(f"a `{m.mem.called(o)}`"),
+    }
+}
+
+// Slot `a` by itself, as what a borrow leads to.
+pub fn place(m: &Machine, a: At) -> String with Alloc, Panic {
+    let row = m.mem.obj(a.obj);
+    match (row.is, row.store) {
+        (Is::Local(_), _) => String::from_fmt(f"`{m.mem.called(a.obj)}`"),
+        (Is::State(_), _) => String::from_str("handler state"),
+        (Is::Raw(_) | Is::Block(_), _) => String::from_str("a raw slot"),
+        (Is::Array(_), Store::Bytes) => String::from_fmt(f"byte {a.slot} of a byte buffer"),
+        (Is::Array(_), Store::Slots) => String::from_fmt(f"element {a.slot} of an array"),
+        _ => String::from_fmt(f"field {a.slot} of a `{m.mem.called(a.obj)}`"),
+    }
+}
